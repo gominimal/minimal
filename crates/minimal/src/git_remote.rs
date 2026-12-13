@@ -1,13 +1,8 @@
 //! `git-remote-min`: the git remote-helper mode of the `min` binary.
 //!
-//! When the binary is invoked with the basename `git-remote-min` (a symlink
-//! to, or copy of, `min`), it speaks the [gitremote-helpers] line protocol on
-//! stdio instead of the normal CLI, letting `git push min://<session>` reach
-//! a session's workspace. Only the `connect` capability is supported: on
-//! `connect <service>` we open an SSH exec channel to minimald over its UDS —
-//! the same `russh` transport every other CLI codepath uses — and bridge
-//! git's pack-protocol conversation across it, with no external `ssh` or
-//! `socat` involved.
+//! Invoked with the basename `git-remote-min`, the binary speaks the [gitremote-helpers] line
+//! protocol on stdio instead of the normal CLI. Only the `connect` capability is supported: it
+//! opens an SSH exec channel to minimald over its UDS and bridges git's pack protocol across it.
 //!
 //! [gitremote-helpers]: https://git-scm.com/docs/gitremote-helpers
 
@@ -16,8 +11,6 @@ use std::process::ExitCode;
 use anyhow::{Context as _, bail};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _};
 
-/// Whether this process was invoked as the git remote helper: argv[0]'s
-/// basename is `git-remote-min`.
 pub fn invoked_as_remote_helper() -> bool {
     std::env::args_os()
         .next()
@@ -28,12 +21,8 @@ fn is_remote_helper_name(argv0: &std::path::Path) -> bool {
     argv0.file_name() == Some(std::ffi::OsStr::new("git-remote-min"))
 }
 
-/// Run the remote helper. `args` are the process arguments after argv[0]:
-/// git invokes helpers as `git-remote-min <remote-name> <url>`, so the URL
-/// (`min://<session>`) is the second argument.
-///
-/// Returns the exit code to terminate with — for a `connect`ed service,
-/// the remote process's exit status.
+/// git invokes helpers as `git-remote-min <remote-name> <url>`, so the URL (`min://<session>`) is
+/// the second argument.
 pub async fn run(args: &[String]) -> Result<ExitCode, anyhow::Error> {
     let url = args
         .get(1)
@@ -49,10 +38,6 @@ pub async fn run(args: &[String]) -> Result<ExitCode, anyhow::Error> {
     connect_and_bridge(&service, url, input, output).await
 }
 
-/// Drive the line-oriented phase of the helper protocol until git either
-/// finishes (EOF or a blank line) or asks to `connect`. Returns the
-/// requested service name on `connect <service>`, `None` on an orderly
-/// finish without a connect.
 async fn drive_protocol<R, W>(
     input: &mut R,
     output: &mut W,
@@ -88,10 +73,8 @@ where
     }
 }
 
-/// Open an exec channel to minimald for `<service> <url>` and bridge git's
-/// stdio conversation across it, per the `connect` contract: a blank line
-/// acknowledges the established connection, then stdio carries the pack
-/// protocol until the remote service exits.
+/// Per the `connect` contract, a blank line acknowledges the established connection, then stdio
+/// carries the pack protocol until the remote service exits.
 async fn connect_and_bridge<R, W>(
     service: &str,
     url: &str,
@@ -102,16 +85,13 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
-    // git only ever asks a `connect` helper for the two pack services;
-    // refuse anything else rather than forward an arbitrary command string.
+    // git asks a `connect` helper only for the two pack services. Anything else is refused rather
+    // than forwarded as an arbitrary command string.
     if !matches!(service, "git-upload-pack" | "git-receive-pack") {
         bail!("unsupported connect service {service:?}");
     }
 
-    // Same daemon path as the normal CLI — autospawn if it isn't running,
-    // then connect. git invokes the helper without any of our flags, so the
-    // no-flags `GlobalArgs` are the right ones, with the provider every
-    // flagless `min` command resolves.
+    // git invokes the helper without any of our flags, so the no-flags `GlobalArgs` apply.
     let mut global = crate::GlobalArgs::default();
     crate::hosts::resolve_default_provider(&mut global)?;
     crate::hosts::read_provider_alias(&mut global);
@@ -122,8 +102,6 @@ where
         .await
         .with_context(|| format!("start {service} for {url} (does the session exist?)"))?;
 
-    // Blank line: connection established. From here on stdio belongs to
-    // git's pack-protocol conversation with the remote service.
     output.write_all(b"\n").await.context("ack connect")?;
     output.flush().await.context("ack connect")?;
 
@@ -131,10 +109,8 @@ where
     Ok(ExitCode::from(u8::try_from(exit_status).unwrap_or(1)))
 }
 
-/// Bridge stdio to an exec channel: `input` streams into the channel (with
-/// EOF half-closing it so the remote service sees end-of-input), while
-/// channel data and extended data stream to `output` and stderr. Returns
-/// the remote exit status, or 0 if the server reported none.
+/// EOF on `input` half-closes the channel so the remote service sees end-of-input. Returns the
+/// remote exit status, or 0 if the server reported none.
 async fn bridge<R, W>(
     mut channel: russh::Channel<russh::client::Msg>,
     mut input: R,
@@ -145,9 +121,8 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut to_channel = channel.make_writer();
-    // Both results are deliberately dropped: the remote side may close the
-    // channel before consuming all our input (e.g. an early pack-protocol
-    // error), and that surfaces through the channel loop below, not here.
+    // Both results are dropped: the remote side may close the channel before consuming all input
+    // (an early pack-protocol error), and that surfaces through the channel loop below.
     let pump = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut input, &mut to_channel).await;
         let _ = to_channel.shutdown().await;
@@ -175,8 +150,7 @@ where
             _ => {}
         }
     }
-    // The channel is closed; the pump can only be parked on an input read
-    // whose result no longer matters.
+    // The pump can only be parked on an input read whose result no longer matters.
     pump.abort();
     Ok(exit_status)
 }
@@ -241,8 +215,6 @@ mod tests {
         );
     }
 
-    /// `connect` with a service outside the two git pack services must be
-    /// refused before anything is sent to the daemon.
     #[tokio::test]
     async fn arbitrary_connect_service_is_refused() {
         let err = connect_and_bridge("rm -rf /", "min://x", tokio::io::empty(), Vec::new())

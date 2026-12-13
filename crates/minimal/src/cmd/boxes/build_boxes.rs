@@ -1,13 +1,7 @@
-//! The client's half of build boxes: the trust root.
-//!
-//! At a box's creation `min` evaluates the project's upstreams on this machine,
-//! at the pins in its own file, and makes the box's table. On a VM-backed host
-//! the table goes to the VM host daemon on the host's control socket, which the
-//! guest cannot write. On a host with no VM it goes to the daemon. A box asks by
-//! spec hash alone, so nothing it changes later reaches the table.
-//!
-//! Nothing here stops an activation. A box with no table builds under its own
-//! rules, and a refusal says so when a build needs more.
+//! Makes a box's build table on this machine, from the project's upstreams at its own pins, and
+//! hands it to the host side at creation. On a VM-backed host the table goes to the VM host daemon
+//! on the control socket, which the guest cannot write. A box asks by spec hash alone, so nothing
+//! it changes later reaches the table. Nothing here stops an activation.
 
 use std::path::{Path, PathBuf};
 
@@ -19,35 +13,25 @@ use minimald_rpc::{
 
 use crate::GlobalArgs;
 
-/// The most bytes of grants in one filing: the host's control socket takes a
-/// request line of at most 64 KiB, and a whole registry's table is longer.
+/// The host's control socket takes request lines of at most 64 KiB.
 const FILING_BYTES: usize = 48 * 1024;
 
-/// The stack of the thread that evaluates the project: a whole registry
-/// recurses past a runtime thread's stack.
+/// A whole registry recurses past a runtime thread's stack.
 const EVALUATION_STACK: usize = 128 * 1024 * 1024;
 
-/// How long a start waits for the project's evaluation. An evaluation that
-/// has to fetch an upstream can take longer, and the start does not wait for
-/// it: the box gets no table, and its builds follow its own rules. Nothing
-/// files that table later.
+/// How long a start waits for the evaluation. One that has to fetch an upstream can take longer.
+/// The box then gets no table and nothing files one later.
 const EVALUATION_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// What this activation knows about the box it prepares.
 pub(crate) struct BuildBoxActivation<'a> {
     pub(crate) global: &'a GlobalArgs,
     pub(crate) session_id: boxes::SessionId,
     pub(crate) project_dir: PathBuf,
-    /// The host's control socket, on a VM-backed host.
     pub(crate) control_sock: Option<PathBuf>,
-    /// The task addresses of the box's own build row, if it has one.
     pub(crate) task_addresses: Vec<std::net::Ipv4Addr>,
-    /// The box's network mode. A `none` box gets no table.
     pub(crate) network: boxes::NetworkMode,
 }
 
-/// Makes the box's table and hands it to the host side, before any process of
-/// the box exists.
 pub(crate) async fn prepare_build_boxes(
     client: &mut minimal_client::Client,
     activation: BuildBoxActivation<'_>,
@@ -58,8 +42,6 @@ pub(crate) async fn prepare_build_boxes(
     .await;
 }
 
-/// [`prepare_build_boxes`], with `send` to put the `PrepareBuildBoxes`
-/// request to the daemon.
 async fn prepare_build_boxes_with(
     activation: BuildBoxActivation<'_>,
     send: impl AsyncFnOnce(
@@ -100,19 +82,10 @@ async fn prepare_build_boxes_with(
     }
 }
 
-/// Asks the VM host daemon to register the row of the builds of the box
-/// `box_id` on `host` when the daemon reports the box has none: a
-/// host-address box an earlier `min` created, or one whose registration
-/// failed at its start. The VM host daemon takes the row's rules from those
-/// it holds for the box, and the daemon gets the row's addresses. No table is
-/// filed: the box's builds follow its own rules. A box with a row, or one on
-/// a host with no VM, asks nothing. Nothing here stops the command that
-/// called it.
-///
-/// The box's own rules are admitted first, as an attach admits them before
-/// it starts the box ([`super::vm_host::rehold_held_name_before_attach`]): a
-/// VM host daemon that restarted, or one that an upgrade from 0.7 replaced,
-/// holds none for the box until then, and refuses the row without them.
+/// Registers a row for the box's builds when the daemon reports it has none. The VM host daemon
+/// takes the row's rules from those it holds for the box, and no table is filed. The box's own
+/// rules are admitted first, as an attach does, because a VM host daemon that restarted holds none
+/// for the box and refuses the row without them.
 pub(crate) async fn register_missing_build_row(
     host: &crate::cmd::list::LocalHost,
     box_id: boxes::SessionId,
@@ -151,10 +124,6 @@ pub(crate) async fn register_missing_build_row(
     .await;
 }
 
-/// Admits the rules of the box `box_id` on the VM host daemon beside the
-/// daemon socket `sock`, from the box's record, as an attach does before it
-/// starts the box. A record that cannot be read admits nothing, and the
-/// registration then says what the VM host daemon answered.
 async fn admit_box_rules(sock: &Path, box_id: boxes::SessionId) {
     match super::vm_host::attached_box_record(sock, box_id).await {
         Ok(record) => {
@@ -173,10 +142,6 @@ async fn admit_box_rules(sock: &Path, box_id: boxes::SessionId) {
     }
 }
 
-/// [`register_missing_build_row`] for the box `shown`, with `control_sock`
-/// the VM host daemon's, `admit` to admit the box's rules there before the
-/// row is asked for, and `send` to put the `PrepareBuildBoxes` request to
-/// the daemon. Returns whether the row was registered.
 async fn register_missing_build_row_with(
     control_sock: Option<&Path>,
     box_id: boxes::SessionId,
@@ -251,10 +216,6 @@ async fn register_missing_build_row_with(
     true
 }
 
-/// Hands `table` to the host side: on a VM-backed host, the VM host daemon
-/// on `control_sock`, and the daemon gets none. On a host with no VM the
-/// daemon gets it, returned here. For a box with `no_network`, the VM host
-/// daemon gets no table, only the box's network mode.
 async fn hand_over(
     control_sock: Option<&Path>,
     session_id: boxes::SessionId,
@@ -280,8 +241,6 @@ async fn hand_over(
     }
 }
 
-/// The table of a box whose network mode is `network`: none for a `none` box,
-/// whose builds get no grant, and otherwise [`table_within`].
 async fn box_table(
     network: boxes::NetworkMode,
     bound: std::time::Duration,
@@ -293,8 +252,6 @@ async fn box_table(
     table_within(bound, evaluation).await
 }
 
-/// The table `evaluation` makes, or an empty one when it fails or takes
-/// longer than `bound`. Either way the start goes on.
 async fn table_within(
     bound: std::time::Duration,
     evaluation: impl std::future::Future<Output = anyhow::Result<BuildGrantTable>>,
@@ -316,9 +273,8 @@ async fn table_within(
     }
 }
 
-/// The table of the project at `activation.project_dir`, from `min`'s own
-/// evaluation of it, for the target the box builds for: its hashes are the ones
-/// the box asks with.
+/// Evaluates for the target the box builds for, so the table's hashes are the ones the box asks
+/// with.
 async fn table_of_project(activation: &BuildBoxActivation<'_>) -> anyhow::Result<BuildGrantTable> {
     let mut config = mctx::ConfigBuilder::new().with_repo_dir(&activation.project_dir);
     if let Some(dir) = &activation.global.minimal_dir {
@@ -353,10 +309,6 @@ fn evaluate_table(config: mctx::Config) -> anyhow::Result<BuildGrantTable> {
         .collect())
 }
 
-/// Files `table` with the VM host daemon, waiting for its replies at most
-/// `bound` in all. A part it refuses leaves those packages to the box's own
-/// rules. A daemon that does not reply in time gets no further parts, and
-/// the start goes on.
 async fn file_with_vm_host(
     sock: &Path,
     session_id: boxes::SessionId,
@@ -390,9 +342,6 @@ async fn file_with_vm_host(
     }
 }
 
-/// Files with the VM host daemon that the box `session_id` has the network
-/// mode `none`, with no table, so it opens no grant for the box. A daemon
-/// that does not answer in time is logged, and the start goes on.
 async fn file_no_network_with_vm_host(sock: &Path, session_id: boxes::SessionId) {
     let request = BoxControlRequest::FileBuildTable(FileBuildTableRequest {
         session_id,
@@ -410,7 +359,6 @@ async fn file_no_network_with_vm_host(sock: &Path, session_id: boxes::SessionId)
     }
 }
 
-/// `table` in parts, each under [`FILING_BYTES`] when written out.
 fn filings(table: BuildGrantTable) -> Vec<BuildGrantTable> {
     let mut filings = Vec::new();
     let mut part = BuildGrantTable::new();
@@ -440,8 +388,6 @@ fn filings(table: BuildGrantTable) -> Vec<BuildGrantTable> {
 mod tests {
     use super::*;
 
-    /// NET-165: a whole registry's table reaches the host in parts that each
-    /// fit its control socket's request line, and no grant is lost.
     #[test]
     fn a_long_table_files_under_the_request_line_limit() {
         let table: BuildGrantTable = (0..4000)
@@ -468,8 +414,6 @@ mod tests {
         assert_eq!(joined, table);
     }
 
-    /// NET-165: a start waits for the evaluation only up to its bound, and
-    /// an evaluation that fails or runs past it leaves an empty table.
     #[tokio::test]
     async fn an_evaluation_past_its_bound_leaves_an_empty_table() {
         let bound = std::time::Duration::from_millis(50);
@@ -506,8 +450,6 @@ mod tests {
         .into()
     }
 
-    /// A VM host on `sock` that answers each request with `reply` and keeps
-    /// the requests it took.
     async fn fake_vm_host(
         sock: &Path,
         reply: BoxControlReply,
@@ -534,8 +476,6 @@ mod tests {
         seen
     }
 
-    /// NET-165: on a VM-backed host the table goes to the VM host daemon and
-    /// the daemon gets none. On a host with no VM the daemon gets it whole.
     #[tokio::test]
     async fn the_table_goes_to_the_vm_host_or_to_the_daemon() {
         let id = boxes::SessionId::mint();
@@ -556,8 +496,6 @@ mod tests {
         assert_eq!(filed.table, one_grant());
     }
 
-    /// NET-165: a VM host that cannot be reached leaves the box with no
-    /// table, and the start goes on.
     #[tokio::test]
     async fn an_unreachable_vm_host_files_nothing_and_the_start_goes_on() {
         let dir = tempfile::tempdir().unwrap();
@@ -568,8 +506,6 @@ mod tests {
         );
     }
 
-    /// NET-165: a VM host that takes the filing and never answers holds the
-    /// start only up to the filing's bound.
     #[tokio::test]
     async fn a_silent_vm_host_holds_the_filing_only_to_its_bound() {
         let dir = tempfile::tempdir().unwrap();
@@ -593,10 +529,6 @@ mod tests {
         held.abort();
     }
 
-    /// NET-169: only a host-address box on a VM-backed host registers a
-    /// row for its builds, and only when its rules admit something. The
-    /// row carries the box's own egress and returns its task addresses. A
-    /// refused registration leaves no row and the start goes on.
     #[tokio::test]
     async fn a_host_address_box_holds_a_build_row_on_its_own_rules() {
         let id = boxes::SessionId::mint();
@@ -673,9 +605,6 @@ mod tests {
         );
     }
 
-    /// NET-165: a box with network mode `none` gets no table: its project
-    /// is not evaluated, and the VM host daemon gets no table for it, only
-    /// the box's mode.
     #[tokio::test]
     async fn a_box_with_no_network_files_no_table() {
         let bound = std::time::Duration::from_secs(5);
@@ -708,14 +637,12 @@ mod tests {
         assert!(filed.table.is_empty(), "no table is filed");
     }
 
-    /// NET-165: an empty table files nothing.
     #[test]
     fn an_empty_table_files_nothing() {
         assert!(filings(BuildGrantTable::new()).is_empty());
     }
 
-    /// A project whose packages come from the `mctx` test packages, a
-    /// directory upstream, so its evaluation reaches no network.
+    /// Packages come from a directory upstream, so evaluation reaches no network.
     fn fixture_project() -> tempfile::TempDir {
         let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mctx/testdata/fakepkgs");
         let project = tempfile::tempdir().unwrap();
@@ -750,9 +677,6 @@ mod tests {
         }
     }
 
-    /// NET-165: `min` evaluates the project in its own directory. A project
-    /// with no pinned upstream package holds no grant. A project file that
-    /// does not parse is an error, so the box gets no table.
     #[tokio::test]
     async fn the_table_is_the_projects_own_evaluation() {
         let state = tempfile::tempdir().unwrap();
@@ -781,9 +705,6 @@ mod tests {
         );
     }
 
-    /// NET-165: the daemon gets the box's task addresses and, on a host with
-    /// no VM, its table. On a VM-backed host the table went to the VM host
-    /// daemon, and the daemon gets none.
     #[tokio::test]
     async fn the_daemon_gets_the_addresses_and_the_native_table() {
         let state = tempfile::tempdir().unwrap();
@@ -825,7 +746,6 @@ mod tests {
         assert_eq!(on_vm.table, None, "the VM host daemon has the table");
     }
 
-    /// A read of the box `id`, with `missing` as the daemon reports it.
     fn shown(id: boxes::SessionId, missing: bool) -> minimald_rpc::ShowBoxResponse {
         let mut shown: minimald_rpc::ShowBoxResponse = serde_json_lenient::from_str(&format!(
             r#"{{"record":{{"box_id":"{id}","state":"running","project_root":"/project"}}}}"#
@@ -835,11 +755,6 @@ mod tests {
         shown
     }
 
-    /// NET-169: a host-address box that the daemon reports with no row for
-    /// its builds asks the VM host daemon for one at its next start, naming
-    /// the box and no rule, and files no table. The daemon gets the row's
-    /// addresses and no table. A box with a row, or on a host with no VM,
-    /// asks nothing.
     #[tokio::test]
     async fn a_box_with_no_build_row_registers_one_at_its_start() {
         let id = boxes::SessionId::mint();
@@ -864,8 +779,6 @@ mod tests {
             }
         };
 
-        // How many requests the VM host daemon had seen each time the box's
-        // rules were admitted.
         let admitted = std::sync::Mutex::new(Vec::new());
         let admit = || async || admitted.lock().unwrap().push(seen.lock().unwrap().len());
 
@@ -914,8 +827,6 @@ mod tests {
         assert_eq!(request.table, None, "the daemon gets no table");
     }
 
-    /// NET-169: a VM host daemon that holds no rules for the box registers
-    /// no row, and the daemon is told nothing.
     #[tokio::test]
     async fn no_build_row_without_the_vm_hosts_rules() {
         let id = boxes::SessionId::mint();

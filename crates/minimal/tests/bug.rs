@@ -1,10 +1,4 @@
-//! Integration tests for `min bug` (the diagnostic bundle command).
-//!
-//! Each test runs `cmd_bug` against a real minimald `TestServer` (or a
-//! deliberately empty state dir) and unpacks the resulting tarball to assert
-//! the bundle contract: what's collected, what's redacted, what the manifest
-//! records for everything that's missing, and how the command degrades when
-//! the daemon is unreachable.
+//! Integration tests for `min bug`. Each runs `cmd_bug` and unpacks the resulting bundle.
 
 // The in-process daemon's async bodies are deep: rustc's default query depth (128)
 // overflows computing their layout (`queries overflow the depth limit!`), as the
@@ -56,10 +50,8 @@ fn find<'a>(files: &'a BTreeMap<String, Vec<u8>>, suffix: &str) -> Option<&'a Ve
         .map(|(_, contents)| contents)
 }
 
-/// A config dir with loadouts holding a canary secret, to prove
-/// redaction. One of each layout — `dev.toml` and `vc/loadout.toml` —
-/// so a directory-layout loadout is proved to be collected *and*
-/// redacted, not quietly skipped.
+/// A config dir with a canary secret in one loadout of each layout, `dev.toml` and
+/// `vc/loadout.toml`.
 fn fake_config_dir() -> tempfile::TempDir {
     let dir = tempfile::TempDir::new().unwrap();
     let root = dir.path().join("minimal");
@@ -144,14 +136,11 @@ async fn bug_without_daemon_still_produces_a_bundle() {
     assert_eq!(manifest["schema_version"], 1);
     assert!(!manifest["collected"].as_array().unwrap().is_empty());
 
-    // Host collection ran even though nothing else exists.
     assert!(find(&files, "host/system.json").is_some());
     assert!(find(&files, "host/env.json").is_some());
     assert!(find(&files, "host/dirs.txt").is_some());
     assert!(find(&files, "state/listing.txt").is_some());
 
-    // Nothing was ever spawned: the host and log absences are recorded
-    // as skips, not silently missing and not errors.
     let skipped_whats: Vec<&str> = manifest["skipped"]
         .as_array()
         .unwrap()
@@ -168,10 +157,8 @@ async fn bug_without_daemon_still_produces_a_bundle() {
     );
 }
 
-/// R2.10: the bundle describes the terminal `min bug` ran on. A rendering
-/// complaint is unjudgeable without it (#950), so the entry is unconditional
-/// — under `cargo test` the streams are pipes, and "not a terminal" is
-/// exactly the finding that separates a CI run from a real session.
+/// Under `cargo test` the streams are pipes, and "not a terminal" is exactly the finding that
+/// separates a CI run from a real session.
 #[tokio::test]
 async fn the_invoking_terminal_is_described() {
     let state = tempfile::TempDir::new().unwrap();
@@ -191,10 +178,8 @@ async fn the_invoking_terminal_is_described() {
         let stream = &terminal[name];
         let tty = stream["tty"].as_bool().expect("tty is probed as a bool");
         if tty {
-            // A terminal reports the size that explains its wrapping — but a
-            // failed `TIOCGWINSZ` is a null size, not a broken bundle, and the
-            // probe is specified best-effort. Demand well-formedness, not
-            // presence.
+            // A failed `TIOCGWINSZ` is a null size, not a broken bundle, so demand
+            // well-formedness, not presence.
             let size = &stream["size"];
             assert!(
                 size.is_null() || (size["rows"].is_u64() && size["cols"].is_u64()),
@@ -209,11 +194,8 @@ async fn the_invoking_terminal_is_described() {
     }
 }
 
-/// The bundle describes the host's answerer service (`minzoned`): the
-/// version and SHA-256 of the installed copy and of the copy `min` ships,
-/// and the service manager's view of the service. A part this host cannot
-/// give is a skip that says why, never a silent gap. Under `cargo test`
-/// neither copy is usually present, so each copy carries its reason.
+/// A part this host cannot give is a skip that says why. Under `cargo test` neither the installed
+/// nor the shipped `minzoned` is usually present, so each copy carries its reason.
 #[tokio::test]
 async fn the_answerer_service_is_described() {
     let state = tempfile::TempDir::new().unwrap();
@@ -256,7 +238,6 @@ async fn the_answerer_service_is_described() {
         "the copies are compared only when both hash: {report}"
     );
 
-    // The service state is a transcript, or a skip that says why.
     let skips: Vec<(String, String)> = manifest["skipped"]
         .as_array()
         .unwrap()
@@ -290,7 +271,6 @@ async fn the_answerer_service_is_described() {
             }
         }
     }
-    // macOS: the service's log, or a skip that says why it is absent.
     if cfg!(target_os = "macos") && find(&files, answerer::LOG_ENTRY).is_none() {
         let (_, reason) = skips
             .iter()
@@ -322,8 +302,6 @@ fn fixture_transcript(dir: &Path, name: &str, text: &str) -> answerer::CommandSp
     }
 }
 
-/// Collects the answerer entries from `sources` alone, and returns the
-/// unpacked bundle and its manifest's skips.
 async fn answerer_bundle(
     sources: &answerer::AnswererSources,
 ) -> (BTreeMap<String, Vec<u8>>, Vec<(String, String)>) {
@@ -355,11 +333,6 @@ async fn answerer_bundle(
     (files, skips)
 }
 
-/// The answerer service as a host that will not start it shows it: an
-/// installed copy and a shipped copy that differ, a service manager that
-/// reports exit 1, a journal, and a log with the service's last words. The
-/// bundle carries each copy's version and SHA-256, both transcripts and
-/// the log, byte for byte.
 #[tokio::test]
 async fn the_answerer_service_is_described_from_fixtures() {
     use sha2::Digest as _;
@@ -429,9 +402,6 @@ async fn the_answerer_service_is_described_from_fixtures() {
     );
 }
 
-/// A log that is not there is a skip that says why. A unit from before
-/// the log names none, and the skip names the command that adds it. A
-/// skip names that command only when the step has work to do.
 #[tokio::test]
 async fn the_answerer_service_is_described_when_its_log_is_absent() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -460,12 +430,10 @@ async fn the_answerer_service_is_described_when_its_log_is_absent() {
             .unwrap_or_else(|| panic!("the log is skipped: {skips:?}"))
     };
 
-    // No unit at all: the service is not installed.
     let (_, skips) = answerer_bundle(&sources).await;
     let reason = skip_of(&skips);
     assert!(reason.contains("not installed"), "{reason}");
 
-    // A unit from before the log.
     std::fs::write(&unit, "<key>ProgramArguments</key>\n").unwrap();
     let (files, skips) = answerer_bundle(&sources).await;
     assert!(find(&files, answerer::LOG_ENTRY).is_none());
@@ -475,9 +443,7 @@ async fn the_answerer_service_is_described_when_its_log_is_absent() {
         "{reason}"
     );
 
-    // A unit that names the log, whose file is gone. Every check of the
-    // step passes, so the skip names no command: the service makes the
-    // file again when it next starts.
+    // The service makes the file again when it next starts, so the skip names no command.
     std::fs::write(
         &unit,
         format!("<key>StandardErrorPath</key>\n<string>{log}</string>\n"),
@@ -517,7 +483,6 @@ async fn the_answerer_service_is_described_when_its_log_is_absent() {
         "{reason}"
     );
 
-    // No log source: no entry and no skip.
     sources.log = None;
     let (files, skips) = answerer_bundle(&sources).await;
     assert!(find(&files, answerer::LOG_ENTRY).is_none());
@@ -552,10 +517,7 @@ async fn bundle_for_project(repo_dir: Option<&Path>) -> BTreeMap<String, Vec<u8>
     unpack(&out).await
 }
 
-/// A bundle has to say which project it came from. Without it, two
-/// bundles from one machine and two checkouts read identically and the report
-/// lands on the wrong project. The identity is in the manifest — the first
-/// file a reader opens — as well as in the bundle.
+/// The identity is in the manifest, the first file a reader opens, as well as in the bundle.
 #[tokio::test]
 async fn the_bundle_names_the_project_it_came_from() {
     let project = fake_project();
@@ -586,20 +548,16 @@ async fn the_bundle_names_the_project_it_came_from() {
     assert_eq!(report["name"], scope["name"], "the two must not disagree");
     assert_eq!(report["root"], scope["root"]);
     assert_eq!(report["config"], scope["config"]);
-    // The field that separates "minimal read no config" from "minimal read the
-    // config one level up", so it has to be the directory the command really
-    // ran from — not the project root it resolved to.
+    // `invoked_from` separates "read no config" from "read the config one level up", so it is the
+    // directory the command ran from, not the project root it resolved to.
     assert_eq!(
         Path::new(report["invoked_from"].as_str().expect("an invocation dir")),
         std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
     );
 }
 
-/// `ProjectIdentity::root` is documented as an absolute path on the producing
-/// host, and a bundle is read on a different machine than it was made on — so
-/// whatever `--repo-dir` was typed, the recorded root has to be resolved, not
-/// echoed. A path threaded through `..` stands in for the general case: the
-/// resolver accepts it, and it would otherwise be written down verbatim.
+/// A bundle is read on a different machine than it was made on, so the recorded root is resolved
+/// whatever `--repo-dir` was typed. A path through `..` stands in for the general case.
 #[tokio::test]
 async fn the_recorded_project_root_is_resolved_not_echoed() {
     let project = fake_project();
@@ -620,12 +578,8 @@ async fn the_recorded_project_root_is_resolved_not_echoed() {
     );
 }
 
-/// R2.11: a malformed config is reported as malformed, without quoting the
-/// line it choked on — because that line is a line of the user's config, and
-/// a TOML parse error prints it verbatim. A bundle gets shared; a secret on
-/// the offending line would ride along in the manifest header, outside every
-/// redaction policy the collectors apply, and in the one field a reader is
-/// guaranteed to look at.
+/// A TOML parse error prints the offending line verbatim, and a bundle gets shared, so a secret on
+/// that line would ride along in the manifest outside every redaction policy.
 #[tokio::test]
 async fn a_malformed_config_is_reported_without_quoting_it() {
     let project = tempfile::TempDir::new().unwrap();
@@ -651,8 +605,6 @@ async fn a_malformed_config_is_reported_without_quoting_it() {
         "malformed must be reported as malformed: {reason}"
     );
 
-    // The whole point: the fact of the malformation travels, its contents do
-    // not — anywhere in the bundle, manifest and skip reasons included.
     for (path, contents) in &files {
         assert!(
             !String::from_utf8_lossy(contents).contains("canary-secret-value"),
@@ -661,9 +613,6 @@ async fn a_malformed_config_is_reported_without_quoting_it() {
     }
 }
 
-/// `min bug` is run from wherever the user is standing. Outside a project,
-/// the manifest records that as a finding with a reason, rather than leaving
-/// the reader to guess which project the bundle belongs to.
 #[tokio::test]
 async fn a_bundle_collected_outside_a_project_says_so() {
     let elsewhere = tempfile::TempDir::new().unwrap();
@@ -726,10 +675,7 @@ async fn planted_secrets_never_reach_the_bundle() {
 
     let files = unpack(&out).await;
 
-    // The symlink was refused at open, its target never read, and the
-    // refusal recorded.
     assert!(find(&files, "evil.toml.redacted").is_none());
-    // The symlinked directory was never descended into.
     assert!(find(&files, "evildir/loadout.toml.redacted").is_none());
     for contents in files.values() {
         assert!(
@@ -740,8 +686,6 @@ async fn planted_secrets_never_reach_the_bundle() {
         );
     }
 
-    // The loadout is included with its env-var value masked; keys and
-    // non-secret values survive so the config is still diagnosable.
     let loadout = find(&files, "loadouts/dev.toml.redacted").expect("redacted loadout");
     let loadout = String::from_utf8_lossy(loadout);
     assert!(loadout.contains("GITHUB_TOKEN"), "keys survive: {loadout}");
@@ -751,9 +695,6 @@ async fn planted_secrets_never_reach_the_bundle() {
         "masked value records its length: {loadout}"
     );
 
-    // The directory layout is collected under its own directory, and
-    // redacted by the same path — a loadout kept in git must not be a
-    // hole in the bundle's masking.
     let vc = find(&files, "loadouts/vc/loadout.toml.redacted")
         .expect("redacted directory-layout loadout");
     let vc = String::from_utf8_lossy(vc);
@@ -764,7 +705,6 @@ async fn planted_secrets_never_reach_the_bundle() {
         "masked value records its length: {vc}"
     );
 
-    // The canary value never appears anywhere in the archive.
     for (path, contents) in &files {
         assert!(
             !contents
@@ -774,7 +714,6 @@ async fn planted_secrets_never_reach_the_bundle() {
         );
     }
 
-    // The retired key is never collected, and no skip names it.
     assert!(find(&files, "client.key").is_none());
     let manifest: serde_json_lenient::Value =
         serde_json_lenient::from_slice(find(&files, "manifest.json").expect("manifest")).unwrap();
@@ -821,14 +760,9 @@ async fn logs_collects_newest_five_per_prefix_and_host_logs() {
     let host_dir = state.path().join("providers/local-minvmd0");
     std::fs::create_dir_all(&host_dir).unwrap();
     std::fs::write(host_dir.join("run.log"), "supervisor stderr\n").unwrap();
-    // The zone-table dump: the table the VM host daemon's
-    // answerer answered from, under the name the daemon writes — the
-    // bundle carries the table itself, not just its name in the dir
-    // listing.
     let zone_table = "[\n  {\n    \"name\": \"web.min.internal\",\n    \"address\": \"127.0.64.9\",\n    \"live\": true\n  }\n]";
     std::fs::write(host_dir.join(minvmd::diag::ZONE_TABLE_FILE), zone_table).unwrap();
-    // boot.log deliberately absent — recorded as a skip, not an error.
-    // A native host carries no zone dump either: same skip.
+    // boot.log is absent, and a native host has no zone dump either.
     let native = state.path().join("providers/local-minimald0");
     std::fs::create_dir_all(&native).unwrap();
     std::fs::write(native.join("run.log"), "native daemon stderr\n").unwrap();
@@ -860,8 +794,6 @@ async fn logs_collects_newest_five_per_prefix_and_host_logs() {
 
     assert!(find(&files, "providers/local-minvmd0/run.log").is_some());
     assert!(find(&files, "providers/remote-x/run.log").is_none());
-    // The zone table rides the bundle beside the logs, whole — a table
-    // this small is never tail-capped — and by its daemon-given name.
     let zone = find(
         &files,
         &format!("providers/local-minvmd0/{}", minvmd::diag::ZONE_TABLE_FILE),
@@ -896,9 +828,6 @@ async fn logs_collects_newest_five_per_prefix_and_host_logs() {
     assert_eq!(manifest["errors"].as_array().unwrap().len(), 0, "no errors");
 }
 
-/// The `--log-tail-bytes` cap reaches every log the collector bundles — the
-/// rotated host logs and the host-scoped ones — and the manifest labels
-/// each capped file so a reader can tell a truncated log from a short one.
 #[tokio::test]
 async fn a_custom_tail_cap_applies_to_every_log() {
     let state = tempfile::TempDir::new().unwrap();
@@ -937,17 +866,13 @@ async fn a_custom_tail_cap_applies_to_every_log() {
         .filter(|e| e["redaction"] == "tail-capped")
         .collect();
     assert_eq!(capped.len(), 2, "both logs recorded as tail-capped");
-    // Today the applied cap is only recoverable from a capped entry's own
-    // byte count; the manifest has no field naming it outright.
+    // The manifest has no field naming the cap, so a capped entry's byte count is its only record.
     assert!(
         capped.iter().all(|e| e["bytes"] == 100),
         "a capped entry's size is the cap: {capped:?}"
     );
 }
 
-/// R5.1–R5.3: the incident collectors (net/procs/power) land in the bundle,
-/// and interface MACs are masked to their vendor OUI. No daemon needed — these
-/// capture host state.
 #[tokio::test]
 async fn incident_collectors_land_and_mask_macs() {
     let state = tempfile::TempDir::new().unwrap();
@@ -972,8 +897,7 @@ async fn incident_collectors_land_and_mask_macs() {
         );
     }
 
-    // The panic-report capture is macOS-only: everywhere else the bundle
-    // still accounts for it, as a skip rather than a silent absence.
+    // The panic-report capture is macOS-only. Elsewhere the bundle records a skip.
     let manifest: serde_json_lenient::Value =
         serde_json_lenient::from_slice(find(&files, "manifest.json").expect("manifest")).unwrap();
     let panic_skipped = manifest["skipped"]
@@ -986,8 +910,7 @@ async fn incident_collectors_land_and_mask_macs() {
         "panic reports are either captured or recorded as skipped"
     );
 
-    // R5.1: no full MAC survives in the interfaces capture — every one is
-    // masked to its OUI, so a 17-char `xx:xx:xx:xx:xx:xx` token never appears.
+    // Every MAC is masked to its OUI, so a 17-char `xx:xx:xx:xx:xx:xx` token never appears.
     let interfaces = String::from_utf8_lossy(find(&files, "host/net/interfaces.txt").unwrap());
     for tok in interfaces.split_whitespace() {
         let is_mac = tok.len() == 17
@@ -1002,9 +925,6 @@ async fn incident_collectors_land_and_mask_macs() {
     }
 }
 
-/// R7.1–R7.3: against a live daemon the probe completes every stage, the
-/// daemon's own bundle is nested raw and passes its bounded-decode checks,
-/// and the redaction guarantees hold across both layers.
 #[tokio::test]
 async fn bug_with_daemon_nests_a_verified_guest_bundle() {
     let (_daemon, mut args) = setup().await;
@@ -1019,8 +939,6 @@ async fn bug_with_daemon_nests_a_verified_guest_bundle() {
     let manifest: serde_json_lenient::Value =
         serde_json_lenient::from_slice(find(&files, "manifest.json").expect("manifest")).unwrap();
 
-    // R7.1: every stage of the probe reached the live daemon, and the
-    // connection it opened was the one the download reused.
     let probe: serde_json_lenient::Value = serde_json_lenient::from_slice(
         find(&files, "local-minimald0/socket-probe.json").expect("probe"),
     )
@@ -1030,12 +948,10 @@ async fn bug_with_daemon_nests_a_verified_guest_bundle() {
     }
     assert!(probe["version"]["long_version"].is_string());
 
-    // R7.6: liveness status for the discovered host.
     assert!(find(&files, "local-minimald0/status.json").is_some());
     assert!(find(&files, "local-minimald0/dir-listing.txt").is_some());
 
-    // R7.3: the daemon bundle is nested raw (it decompresses on its own) and
-    // carries the Unit 6 manifest.
+    // The daemon bundle is nested raw: it decompresses on its own.
     let nested = find(&files, "guest/daemon-diag.tar.zst").expect("nested guest bundle");
     let nested_path = out_dir.path().join("nested.tar.zst");
     std::fs::write(&nested_path, nested).unwrap();
@@ -1050,7 +966,6 @@ async fn bug_with_daemon_nests_a_verified_guest_bundle() {
             .unwrap();
     assert_eq!(guest_meta["in_microvm"], false);
 
-    // The verification passed: no check recorded a failure against it.
     let errors = manifest["errors"].as_array().unwrap();
     assert!(
         !errors
@@ -1059,8 +974,6 @@ async fn bug_with_daemon_nests_a_verified_guest_bundle() {
         "guest collection recorded an error: {errors:?}"
     );
 
-    // Redaction holds across layers: the loadout canary appears nowhere, in
-    // the host bundle or the nested one, and key material is never collected.
     for layer in [&files, &guest_files] {
         for (path, contents) in layer.iter() {
             assert!(
@@ -1081,9 +994,6 @@ async fn bug_with_daemon_nests_a_verified_guest_bundle() {
     );
 }
 
-/// R7.1, R7.5: a socket file nothing listens on — the classic
-/// stale-socket-after-crash state — fails at the connect stage, and the
-/// volume fallback leaves its stall-dating record.
 #[tokio::test]
 async fn bug_with_stale_socket_reports_the_connect_stage_and_falls_back() {
     let state = tempfile::TempDir::new().unwrap();
@@ -1136,8 +1046,6 @@ async fn bug_with_stale_socket_reports_the_connect_stage_and_falls_back() {
     assert!(find(&files, "daemon-diag.tar.zst").is_none());
 }
 
-/// R7.4: `--no-guest` skips *all* daemon contact, including the probe — which
-/// handshakes — even when a healthy daemon is right there.
 #[tokio::test]
 async fn bug_no_guest_makes_no_daemon_contact() {
     let (_daemon, args) = setup().await;
@@ -1161,12 +1069,9 @@ async fn bug_no_guest_makes_no_daemon_contact() {
     // nothing touched the daemon.
     assert!(find(&files, "socket-probe.json").is_none());
     assert!(find(&files, "daemon-diag.tar.zst").is_none());
-    // Host-side per-host collection still ran.
     assert!(find(&files, "local-minimald0/status.json").is_some());
 }
 
-/// An invalid link table is reported as such, without the table header the
-/// parser quotes, the same reduction a malformed config gets.
 #[tokio::test]
 async fn an_invalid_link_table_is_reported_without_quoting_it() {
     let project = tempfile::TempDir::new().unwrap();

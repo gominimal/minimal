@@ -1,27 +1,11 @@
-//! The host-resolver side of in-zone name resolution.
+//! Points the host's native resolver at the daemon's `*.{ZONE}` answerer. It detects the per-OS hook
+//! (a resolver file on macOS, a systemd-resolved routing domain on Linux), renders the root script
+//! that installs or removes it (on macOS also the boot unit that reserves the local range), and
+//! reads the range's loopback state for the diagnostic bundle.
 //!
-//! A daemon answers `*.{ZONE}` lookups from a UDP answerer it holds on the
-//! host's loopback; the host's *native* resolver has to be pointed at that
-//! answerer before any process on the host can resolve a box name with no
-//! proxy settings. The hook that points it is per-OS: a resolver
-//! file under `/etc/resolver/` on macOS, a systemd-resolved routing domain
-//! on a link dedicated to the zone on Linux. This module detects the hook,
-//! renders the exact root script that installs it — and, on macOS, the boot
-//! step that reserves the local range in the same script (design §7.1,
-//! NET-123) — and the script that removes it again, reads the reserved range's loopback state for the diagnostic
-//! bundle, and, where the OS installs a range unit, checks its custody
-//! beside the hook it detected.
-//!
-//! Nothing here prompts. Detecting reads files and runs `resolvectl`
-//! read-only; the advisory is pure string assembly over what those reads
-//! found. The privilege prompt, when there is one, belongs to `min
-//! finalize-install`, which the user chooses to run — never to a session start, which
-//! prints no part of the script (NET-122: opt-in, "with no privilege
-//! prompt"; NET-123's interim arm: neither prompt nor hang).
+//! Nothing here prompts. Detecting reads files and runs `resolvectl` read-only. The privilege prompt
+//! belongs to `min finalize-install`, never to a session start.
 
-// The answerer-liveness query's wire codec: the same codec the VM host
-// daemon's answerer answers with, so the query and the answer agree by
-// construction instead of by copy.
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, RecordType};
@@ -31,75 +15,44 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 use switch::loopback::RangeProbe;
 
-/// The zone the daemon's answerer holds: the sessions zone's apex, the one
-/// spelling the daemons' registries read too.
 pub(crate) const ZONE: &str = boxes::core::zone_answer::ZONE_APEX;
 
-/// The link dedicated to [`ZONE`]'s DNS hook on Linux: a dummy interface
-/// the advisory's command creates, whose only job is to carry the routing
-/// domain that scopes the zone to the answerer (NET-122: the design's
-/// "dedicated link of routable scope"). The host's general-purpose DNS
-/// link keeps its servers, domains and default-route flag untouched — a
-/// link that exists for the zone alone is what keeps `resolvectl dns`'s
-/// replace-semantics from ever reaching the host's upstream resolution.
+/// A dummy interface that carries the zone's routing domain alone, so `resolvectl dns` replacing a
+/// link's servers never reaches the host's general-purpose DNS link.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ZONE_LINK: &str = "minzone0";
 
-/// The address [`ZONE_LINK`] carries, as a `/32` of global scope: the
-/// machine-internal plane's reserved-from-the-top address — the RFC 6598
-/// `100.64.0.0/10` block the switch's default `100.64.0.0/16` subnet also
-/// lives in, mirroring the switch's `host_alias` convention of reserving an
-/// infrastructure address at `broadcast - 1` of its block, outside that
-/// subnet's leases, and never one of [`RESERVED_LOCAL_RANGE`], whose aliases
-/// belong to `lo` and the boxes publishing from it.
+/// The `/32` address [`ZONE_LINK`] carries, taken from the RFC 6598 `100.64.0.0/10` block at
+/// `broadcast - 1`, outside the switch's leases and [`RESERVED_LOCAL_RANGE`].
 ///
-/// The address is what makes the link "of routable scope" at all:
-/// systemd-resolved consults a link's DNS servers and routing domains only
-/// while the link is *relevant* to it — up, with carrier, and carrying at
-/// least one address whose scope is below `RT_SCOPE_LINK` (v255's
-/// `link_relevant`/`link_address_relevant`) — and a link with no address
-/// never has its DNS scope allocated, so the routing domain the command
-/// sets is configuration nothing consults: the state the native lane's
-/// `getent` failed on before this address existed. A `/32` routes nowhere
-/// beyond the address itself.
+/// systemd-resolved consults a link's DNS servers and routing domains only while the link has an
+/// address of scope below `RT_SCOPE_LINK`, so on a link with no address the routing domain is
+/// configuration nothing reads.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ZONE_LINK_ADDR: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 254);
 
-/// The systemd unit that re-creates [`ZONE_LINK`] and its `resolvectl`
-/// settings at every boot (NET-122's Linux names step): the link is a dummy
-/// interface and resolved's per-link settings live in `/run`, so neither
-/// survives a restart without it.
+/// The systemd unit that re-creates [`ZONE_LINK`] at every boot, because the dummy interface and
+/// resolved's per-link settings in `/run` do not survive a restart.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ZONE_LINK_SYSTEMD_UNIT: &str = "minzone0-link";
 
-/// Where the names step writes [`ZONE_LINK_SYSTEMD_UNIT`]: root's unit
-/// directory, never a user-session unit.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ZONE_LINK_UNIT_PATH: &str = "/etc/systemd/system/minzone0-link.service";
 
-/// The link `systemctl enable` makes for [`ZONE_LINK_UNIT_PATH`]: its
-/// presence is what says the unit runs at boot.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ZONE_LINK_UNIT_WANTS_PATH: &str =
     "/etc/systemd/system/multi-user.target.wants/minzone0-link.service";
 
-/// The heredoc delimiter the names step writes the boot unit under.
 #[cfg(any(test, not(target_os = "macos")))]
 const ZONE_LINK_UNIT_HEREDOC: &str = "MINIMAL_ZONE_LINK_UNIT_EOF";
 
-/// The `ExecStart=` prefix of the boot unit's line that points the link at
-/// the answerer: the line the detection reads the unit's port from.
 #[cfg(any(test, not(target_os = "macos")))]
 fn zone_link_unit_dns_prefix() -> String {
     format!("ExecStart=resolvectl dns {ZONE_LINK} 127.0.0.1:")
 }
 
-/// The boot unit for the answerer on `port`: a oneshot that runs after
-/// systemd-resolved starts and applies the same settings the names step's
-/// own resolver lines apply. It runs no shell and reads no configuration.
-/// A link that is already there is not an error (the `-` prefix), and the
-/// address is replaced, so the unit is safe to run again. Its last line
-/// writes one info line to the system journal.
+/// The boot unit for the answerer on `port`. A link that already exists is not an error (the `-`
+/// prefix) and the address is replaced, so the unit is safe to run again.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn zone_link_boot_unit(port: u16) -> String {
     format!(
@@ -125,8 +78,6 @@ pub(crate) fn zone_link_boot_unit(port: u16) -> String {
     )
 }
 
-/// The answerer port an installed boot unit points the link at, read from
-/// its own text.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn zone_link_unit_port(text: &str) -> Option<u16> {
     let prefix = zone_link_unit_dns_prefix();
@@ -135,7 +86,6 @@ pub(crate) fn zone_link_unit_port(text: &str) -> Option<u16> {
         .and_then(|port| port.trim().parse().ok())
 }
 
-/// The boot unit's state on this host: the unit file and its enable link.
 #[cfg(not(target_os = "macos"))]
 async fn read_zone_link_boot_unit() -> BootUnit {
     let enabled = tokio::fs::symlink_metadata(ZONE_LINK_UNIT_WANTS_PATH)
@@ -149,93 +99,55 @@ async fn read_zone_link_boot_unit() -> BootUnit {
     }
 }
 
-/// The reserved local range the daemon publishes per-box addresses from and
-/// whose presence at session start NET-123's bind probe verifies: the one
-/// definition of the range, owned by the `switch` crate and re-exported by
-/// the daemon's DNS zone (`minimald::net::dns::RESERVED_LOCAL_RANGE`), so the
-/// probe here and the publish there are the same constant and cannot drift
-/// on where published addresses live.
+/// Owned by the `switch` crate and re-exported by the daemon's DNS zone, so the bind probe here and
+/// the daemon's publish cannot disagree on where published addresses live.
 pub(crate) use switch::RESERVED_LOCAL_RANGE;
 
-/// The resolver file the advisory's command writes on macOS. `nameserver`
-/// plus `port` is the format the loopback-alias spike verified against
-/// mDNSResponder (docs/spikes/2026-09-22-macos-loopback-alias.md).
+/// The resolver file macOS reads, with `nameserver` and `port` lines.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const RESOLVER_FILE: &str = "/etc/resolver/min.internal";
 
-/// The label of the LaunchDaemon unit the macOS advisory command installs
-/// beside the resolver file: the boot-time service that re-applies the
-/// reserved local range at every boot (design §7.1's privileged step,
-/// NET-123's macOS half). The unit's plist, its program, the command that
-/// installs both, and the custody checks over them, all name these three
-/// constants — one definition beside the command that writes them, so the
-/// installed unit, the advisory that reinstalls it, and the bundle that
-/// reads it cannot drift apart.
 pub(crate) const RANGE_UNIT_LABEL: &str = "dev.minimal.local-range";
 
-/// The root-owned path the unit's program is installed at, inside the
-/// system-managed helper directory — a path no user can write: `/Library`
-/// and every directory under it is root's, and the custody check
-/// ([`range_step_over`]) walks every directory component of both this
-/// path and the plist's, from `/` down, so a unit under `$HOME` or a
-/// user-owned Homebrew prefix fails custody whatever its files' own owner
-/// reads.
+/// The root-owned path the unit's program is installed at. The custody check ([`range_step_over`])
+/// walks every directory component of this path and the plist's, so a unit under `$HOME` or a
+/// user-owned Homebrew prefix fails custody.
 pub(crate) const RANGE_PROGRAM_PATH: &str =
     "/Library/PrivilegedHelperTools/dev.minimal.local-range";
 
-/// The root-owned path the unit's plist is installed at: the plist launchd
-/// scans at boot, which is what makes the range re-apply at every one.
 pub(crate) const RANGE_PLIST_PATH: &str = "/Library/LaunchDaemons/dev.minimal.local-range.plist";
 
-/// The directories the two files live in, which the command makes before it
-/// writes them: `mkdir -p`, because a stock host has no
-/// `/Library/PrivilegedHelperTools` and the command must not die on its
-/// first range step.
+/// The directories the command makes with `mkdir -p`, because a stock host has no
+/// `/Library/PrivilegedHelperTools`.
 #[cfg(any(test, target_os = "macos"))]
 const RANGE_PROGRAM_DIR: &str = "/Library/PrivilegedHelperTools";
 #[cfg(any(test, target_os = "macos"))]
 const RANGE_PLIST_DIR: &str = "/Library/LaunchDaemons";
 
-/// The range program's template
-/// ([`reserve-local-range.sh`](resolver/reserve-local-range.sh)): a `/bin/sh`
-/// script whose [`RANGE_ADDRESS_PLACEHOLDER`] list is replaced at command
-/// time with every usable host address of [`RESERVED_LOCAL_RANGE`]. The
-/// rendered program reads no argument, no environment variable and no file.
-/// The script writes both bodies under quoted heredocs (see
-/// [`macos_command`]), so nothing in them expands.
+/// The range program's template, a `/bin/sh` script. [`RANGE_ADDRESS_PLACEHOLDER`] is replaced with
+/// every usable host address of [`RESERVED_LOCAL_RANGE`]. The rendered program reads no argument,
+/// environment variable or file.
 #[cfg(any(test, target_os = "macos"))]
 const RANGE_PROGRAM_TEMPLATE: &str = include_str!("resolver/reserve-local-range.sh");
 
-/// The line of [`RANGE_PROGRAM_TEMPLATE`] the render replaces.
 #[cfg(any(test, target_os = "macos"))]
 const RANGE_ADDRESS_PLACEHOLDER: &str = "@RANGE_ADDRESSES@";
 
-/// The unit's plist, as the command writes it: label [`RANGE_UNIT_LABEL`],
-/// ProgramArguments the root-owned program path alone, `RunAtLoad` true, no
-/// `KeepAlive`, no `UserName` (it runs as root), no environment variables.
 #[cfg(any(test, target_os = "macos"))]
 const RANGE_UNIT_PLIST: &str = include_str!("resolver/dev.minimal.local-range.plist");
 
-/// The verb of the box-name service's program that applies the reserved
-/// local range (`minzoned reserve-local-range`): the range is compiled into
-/// the program, and the verb takes no argument and reads no environment
-/// variable and no file.
+/// The verb of `minzoned` that applies the reserved local range. The range is compiled in, and the
+/// verb reads no argument, environment variable or file.
 #[cfg(any(test, target_os = "macos"))]
 const RANGE_PROGRAM_VERB: &str = "reserve-local-range";
 
-/// The template of the unit's plist when its program is the box-name
-/// service's own program inside the root-owned app bundle
-/// ([`MACOS_ANSWERER_PROGRAM_PATH`]) and not the script
-/// ([`range_unit_bundle_plist`] renders it): the same label, `RunAtLoad`
-/// true, no `KeepAlive`, no `UserName` (it runs as root), no environment
-/// variables, and ProgramArguments the program and [`RANGE_PROGRAM_VERB`].
+/// The template of the unit's plist when its program is the box-name service's program inside the
+/// root-owned app bundle ([`range_unit_bundle_plist`] renders it).
 ///
-/// macOS lists a launchd job under an app's name and icon only when the
-/// job's program is code signed by the app's developer. A script carries no
-/// signature, and the unit that runs one is listed as an item from an
-/// unidentified developer. So where the step installs the signed bundle, the
-/// range unit runs the bundle's program, and `AssociatedBundleIdentifiers`
-/// names the bundle ([`ANSWERER_BUNDLE_IDENTIFIER`]).
+/// macOS lists a launchd job under an app's name and icon only when the job's program is code signed
+/// by the app's developer. A script carries no signature, so a unit that runs one is listed as from
+/// an unidentified developer. `AssociatedBundleIdentifiers` names the bundle
+/// ([`ANSWERER_BUNDLE_IDENTIFIER`]).
 #[cfg(any(test, target_os = "macos"))]
 const RANGE_UNIT_BUNDLE_PLIST_TEMPLATE: &str = "\
 <?xml version=\"1.0\" encoding=\"UTF-8\"?>
@@ -259,8 +171,6 @@ const RANGE_UNIT_BUNDLE_PLIST_TEMPLATE: &str = "\
 </plist>
 ";
 
-/// [`RANGE_UNIT_BUNDLE_PLIST_TEMPLATE`], rendered: constants alone fill it,
-/// so the plist is the same bytes on every host.
 #[cfg(any(test, target_os = "macos"))]
 fn range_unit_bundle_plist() -> String {
     RANGE_UNIT_BUNDLE_PLIST_TEMPLATE
@@ -269,58 +179,35 @@ fn range_unit_bundle_plist() -> String {
         .replace("__BUNDLE__", ANSWERER_BUNDLE_IDENTIFIER)
 }
 
-/// The heredoc delimiters the command carries the two files' bytes under.
-/// Distinctive enough that no rendered byte can close one early: the
-/// program's lines are `ifconfig` aliases and the plist's are XML, and
-/// neither can spell these. The leading `\` in the command quotes the
-/// delimiter, so the body's lines are written byte for byte, never expanded.
+/// Distinctive enough that no line of either body can close the heredoc early.
 #[cfg(any(test, target_os = "macos"))]
 const RANGE_PROGRAM_HEREDOC: &str = "MINIMAL_RANGE_PROGRAM_EOF";
 #[cfg(any(test, target_os = "macos"))]
 const RANGE_PLIST_HEREDOC: &str = "MINIMAL_RANGE_PLIST_EOF";
 
-/// Whether the script the advisory names also reserves the local range:
-/// on macOS the one root script writes the resolver file *and* installs
-/// the range unit (design §7.1's privileged step), so the advisory's lead
-/// sentence and its interim fact say so; on Linux the whole `127/8` is
-/// local to `lo`, the command configures the routing-domain link alone,
-/// and it takes no range step.
-///
-/// A constant of the platform, never of the render: the advisory is pure
-/// over the [`RangeStep`] it is handed (see [`advisory_at`]), so the suite
-/// unit-tests both arms' text on every platform it runs on, and this
-/// constant decides only what the *detection* reads on the host it runs
-/// against ([`read_range_step`]).
+/// Whether the script also reserves the local range. On macOS the one root script installs the range
+/// unit. On Linux all of `127/8` is local to `lo`, so the command takes no range step. This decides
+/// only what the detection reads on this host: the advisory is pure over the [`RangeStep`] it is
+/// handed (see [`advisory_at`]).
 #[cfg(target_os = "macos")]
 const COMMAND_RESERVES_THE_RANGE: bool = true;
 #[cfg(not(target_os = "macos"))]
 const COMMAND_RESERVES_THE_RANGE: bool = false;
 
-/// launchd's job label for the answerer service: the plist file is named
-/// after it.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const ANSWERER_LAUNCHD_LABEL: &str = "dev.gominimal.zone";
 
-/// systemd's unit name stem for the answerer service:
-/// `minzoned.socket` and `minzoned.service`, named after the program
-/// they run.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ANSWERER_SYSTEMD_UNIT: &str = "minzoned";
 
-/// The name of the app bundle `minzoned` ships in on macOS, and of the
-/// root-owned copy the step installs.
 const ANSWERER_BUNDLE_NAME: &str = "Minimal.app";
 
-/// The answerer program's path inside its app bundle.
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_BUNDLE_PROGRAM: &str = "Contents/MacOS/minzoned";
 
-/// The bundle's other files, by their paths inside it: the two a bundle is
-/// assembled from, the seal a signature adds, and the notarization ticket a
-/// staple adds. The step copies the ones the source bundle has. Only a
-/// signed bundle has the seal and only a stapled one the ticket, and the
-/// signature check on the root-owned copy is what refuses a release bundle
-/// that lacks a file its signature covers.
+/// The bundle's other files. The step copies the ones the source bundle has, because only a signed
+/// bundle has the seal and only a stapled one the ticket. The signature check on the root-owned copy
+/// refuses a bundle that lacks a file its signature covers.
 const ANSWERER_BUNDLE_FILES: &[&str] = &[
     "Contents/Info.plist",
     "Contents/Resources/AppIcon.icns",
@@ -328,161 +215,102 @@ const ANSWERER_BUNDLE_FILES: &[&str] = &[
     "Contents/CodeResources",
 ];
 
-/// The bundle's `CFBundleIdentifier` (`packaging/macos/Info.plist`), which
-/// both launchd plists name under `AssociatedBundleIdentifiers`. It is also
-/// the code-signing identifier the release signs the bundle under; the
-/// release build fails when the two differ.
+/// The bundle's `CFBundleIdentifier` (`packaging/macos/Info.plist`), which both launchd plists name
+/// under `AssociatedBundleIdentifiers`. The release signs the bundle under the same identifier and
+/// fails when the two differ.
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_BUNDLE_IDENTIFIER: &str = "dev.minimal.minzoned";
 
-/// The root-owned app bundle the step installs: `/Library/PrivilegedHelperTools`
-/// is the directory the range unit's files live in, every component of it
-/// root's.
-///
-/// The service's program lives in a bundle because macOS lists a launchd job
-/// under an app's name and icon (System Settings > General > Login Items &
-/// Extensions) only when the job's program belongs to an app bundle signed
-/// with the vendor's Developer ID. A bare program is listed under the
-/// developer's name with a placeholder icon.
+/// The root-owned app bundle the step installs. The service's program lives in a bundle so macOS
+/// lists its launchd job under the app's name and icon, as described at
+/// [`RANGE_UNIT_BUNDLE_PLIST_TEMPLATE`].
 #[cfg(any(test, target_os = "macos"))]
 const MACOS_ANSWERER_BUNDLE_PATH: &str = "/Library/PrivilegedHelperTools/Minimal.app";
 
-/// The directory of [`MACOS_ANSWERER_BUNDLE_PATH`] the program is copied into.
 #[cfg(any(test, target_os = "macos"))]
 const MACOS_ANSWERER_PROGRAM_DIR: &str =
     "/Library/PrivilegedHelperTools/Minimal.app/Contents/MacOS";
 
-/// The root-owned path the answerer program is copied to — never a
-/// user-writable binary: inside [`MACOS_ANSWERER_BUNDLE_PATH`], every
-/// component of it root's, so a user can neither replace
-/// the copy the service runs nor read what the step wrote before the
+/// The root-owned path the answerer program is copied to. It sits inside the root-owned bundle, so
+/// a user can neither replace the copy the service runs nor read what the step wrote before the
 /// ownership converged ([`answerer_step_over`] walks every component).
 pub(crate) const MACOS_ANSWERER_PROGRAM_PATH: &str =
     "/Library/PrivilegedHelperTools/Minimal.app/Contents/MacOS/minzoned";
 
-/// The path the step copied the answerer program to before it shipped in a
-/// bundle. A unit that still names it fails the step's check
-/// ([`answerer_step_over`]), so `min finalize-install` installs the bundle
-/// and removes this file, and the removal script removes it too.
+/// A program path outside the bundle. A unit that names it fails [`answerer_step_over`], and both
+/// the install and removal scripts remove the file.
 #[cfg(any(test, target_os = "macos"))]
 const LEGACY_MACOS_ANSWERER_PROGRAM_PATH: &str = "/Library/PrivilegedHelperTools/minzoned";
 
-/// The plist the answerer step installs: the file launchd scans at boot,
-/// which is what makes the service hold the sockets at every one.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const ANSWERER_PLIST_PATH: &str = "/Library/LaunchDaemons/dev.gominimal.zone.plist";
 
-/// The root-owned directory the macOS answerer service's log lives in. The
-/// step makes it, root's with mode 0755, before it loads the unit, and
-/// `--undo` removes it. A fixed path, never one under the operator's home
-/// or read from the caller's environment: launchd does not create a
-/// missing parent, so a log under a directory that can vanish stops the
-/// job from starting, and every directory the unit names is in the custody
-/// walk. `/private/var/log` is root's with no group write on a stock
-/// macOS, which the walk requires and `/Library/Logs` does not give.
+/// The root-owned directory of the macOS answerer service's log. The path is fixed because launchd
+/// does not create a missing parent, so a log under a directory that can vanish stops the job from
+/// starting, and every directory the unit names is in the custody walk. `/private/var/log` is
+/// root's with no group write on stock macOS, which the walk requires and `/Library/Logs` does not
+/// give.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const MACOS_ANSWERER_LOG_DIR: &str = "/private/var/log/minimal";
 
-/// The file the macOS answerer service's stdout and stderr go to
-/// (`StandardOutPath` and `StandardErrorPath`), and the file `min bug`
-/// collects. The step makes it the operator's, mode 0644, so the service
-/// and the size cap ([`ANSWERER_LOG_CAP_PLIST`]) both run as the operator.
+/// The file the service's stdout and stderr go to, and the file `min bug` collects. The step makes
+/// it the operator's, so the service and the size cap both run as the operator.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) const MACOS_ANSWERER_LOG_PATH: &str = "/private/var/log/minimal/minzoned.log";
 
-/// The size past which the cap job cuts the log down
-/// ([`ANSWERER_LOG_KEEP_BYTES`]): 1 MiB.
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
-/// What the cap job keeps of an oversized log: its last 256 KiB.
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_LOG_KEEP_BYTES: u64 = 256 * 1024;
 
-/// How often the cap job runs, in seconds: hourly.
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_LOG_CAP_INTERVAL_SECS: u32 = 3600;
 
-/// launchd's job label for the log's size cap.
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_LOG_CAP_LABEL: &str = "dev.gominimal.zone.logcap";
 
-/// The plist of the log's size cap ([`ANSWERER_LOG_CAP_TEMPLATE`]).
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_LOG_CAP_PLIST_PATH: &str = "/Library/LaunchDaemons/dev.gominimal.zone.logcap.plist";
 
-/// The root-owned path the answerer program is copied to on Linux — never
-/// a user-writable binary, the same rule as [`MACOS_ANSWERER_PROGRAM_PATH`]'s
-/// macOS arm: `/usr/local/lib/minimal` is root's alone, and the walk over
-/// it is what custody means here.
+/// The root-owned path the answerer program is copied to on Linux. `/usr/local/lib/minimal` is
+/// root's alone, and the walk over it is what custody means here.
 #[cfg(any(test, not(target_os = "macos")))]
 const LINUX_ANSWERER_PROGRAM_PATH: &str = "/usr/local/lib/minimal/minzoned";
 
-/// The root-owned program copy this host's step installs and its checks
-/// read back: [`MACOS_ANSWERER_PROGRAM_PATH`] on macOS,
-/// [`LINUX_ANSWERER_PROGRAM_PATH`] elsewhere. Both renders compile under
-/// test on either platform, each with its own platform's path.
 #[cfg(target_os = "macos")]
 pub(crate) const ANSWERER_PROGRAM_PATH: &str = MACOS_ANSWERER_PROGRAM_PATH;
 #[cfg(not(target_os = "macos"))]
 pub(crate) const ANSWERER_PROGRAM_PATH: &str = LINUX_ANSWERER_PROGRAM_PATH;
 
-/// The directory [`LINUX_ANSWERER_PROGRAM_PATH`] lives in, which the command
-/// makes before it copies.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const ANSWERER_PROGRAM_DIR: &str = "/usr/local/lib/minimal";
 
-/// The systemd socket unit the answerer step installs: the unit that
-/// holds both of the answerer's sockets for the machine — the datagram
-/// listener at the answerer's port on the host loopback and the unix
-/// stream channel at the channel's path — and hands them to the service
-/// at socket activation.
 #[cfg(any(test, not(target_os = "macos")))]
 const ANSWERER_UNIT_SOCKET_PATH: &str = "/etc/systemd/system/minzoned.socket";
 
-/// The systemd service unit the answerer step installs: the unit that
-/// runs the root-owned program copy as the operator and receives the
-/// sockets the socket unit holds.
 #[cfg(any(test, not(target_os = "macos")))]
 const ANSWERER_UNIT_SERVICE_PATH: &str = "/etc/systemd/system/minzoned.service";
 
-/// The unit files the step installs — launchd's one plist on macOS,
-/// systemd's socket+service pair on Linux — in the order the custody
-/// facts carry them and the walk covers them.
+/// The unit files the step installs, in the order the custody facts carry them and the walk covers
+/// them.
 #[cfg(target_os = "macos")]
 const ANSWERER_UNIT_PATHS: &[&str] = &[ANSWERER_PLIST_PATH];
 #[cfg(not(target_os = "macos"))]
 const ANSWERER_UNIT_PATHS: &[&str] = &[ANSWERER_UNIT_SOCKET_PATH, ANSWERER_UNIT_SERVICE_PATH];
 
-/// The launchd unit the answerer step installs, as the command writes
-/// it: label [`ANSWERER_LAUNCHD_LABEL`], `ProgramArguments` the root-owned
-/// `minzoned` copy and nothing else, `UserName` the operator
-/// the service manager runs it as — never root: the channel's uid gate
-/// serves the uid the unit names, so a root-run service is one no daemon
-/// of this operator could ever publish to — and the two sockets launchd
-/// itself holds and hands over at socket activation: the `Listener`
-/// datagram at [`minvmd::net::answerer::DEFAULT_ANSWERER_PORT`] on the
-/// host loopback (`SockType dgram`: launchd's default type is `stream`,
-/// which it cannot pair with UDP, and the name then activates no socket;
-/// `SockNodeName`, the key launchd binds by, else the port takes every
-/// interface) and the `Channel` unix stream at the channel's path,
-/// named exactly as [`minvmd::cmd::answerer::LISTENER_SOCKET_NAME`] and
-/// [`minvmd::cmd::answerer::CHANNEL_SOCKET_NAME`] spell them in code, so
-/// the names the service asks launchd for and the names this unit
-/// carries cannot drift apart. `SockPathOwner` the operator and
-/// `SockPathMode 0600`: the channel socket is owner-only — the connect
-/// is what every daemon the operator runs needs, and the answerer's own
-/// gate, the peer uid check, stays what decides who may publish, as
-/// defence in depth rather than the only check.
-/// `AssociatedBundleIdentifiers` names the app bundle the program sits in
-/// ([`ANSWERER_BUNDLE_IDENTIFIER`]), the key by which macOS lists the job
-/// under the bundle's name and icon. `StandardOutPath` and
-/// `StandardErrorPath` send the service's output to the root-owned
-/// [`MACOS_ANSWERER_LOG_PATH`], where `min bug` collects it: without them
-/// launchd drops it, and a service that exits at start leaves no record.
+/// The launchd unit the answerer step installs. It runs as the operator, never root: the channel's
+/// uid gate serves the uid the unit names, so a root-run service is one no daemon of this operator
+/// could publish to.
 ///
-/// Like [`RANGE_UNIT_PLIST`], the script writes the body under a quoted
-/// heredoc, so nothing in it expands.
+/// `SockType dgram` is required because launchd's default type is `stream`, which it cannot pair
+/// with UDP, and the name then activates no socket. `SockNodeName` is the key launchd binds by, and
+/// without it the port takes every interface. The channel socket is owner-only (`SockPathMode 0600`)
+/// and the answerer's peer uid check stays the gate on who may publish. `StandardOutPath` and
+/// `StandardErrorPath` send output to [`MACOS_ANSWERER_LOG_PATH`], because launchd otherwise drops it
+/// and a service that exits at start leaves no record. The socket names must equal
+/// [`minvmd::cmd::answerer::LISTENER_SOCKET_NAME`] and
+/// [`minvmd::cmd::answerer::CHANNEL_SOCKET_NAME`].
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_PLIST_TEMPLATE: &str = "\
 <?xml version=\"1.0\" encoding=\"UTF-8\"?>
@@ -540,17 +368,11 @@ const ANSWERER_PLIST_TEMPLATE: &str = "\
 </plist>
 ";
 
-/// The launchd unit that keeps the answerer's log ([`MACOS_ANSWERER_LOG_PATH`])
-/// bounded. launchd has no size limit for `StandardOutPath`, and the
-/// service holds the file open for as long as it runs, so a rename-based
-/// rotation would leave it writing to the renamed file. launchd opens the
-/// log for append, so a cut in place is safe: every
-/// [`ANSWERER_LOG_CAP_INTERVAL_SECS`], a log over [`ANSWERER_LOG_MAX_BYTES`]
-/// is cut to its last [`ANSWERER_LOG_KEEP_BYTES`]. The job runs as the
-/// operator, who owns the log, never as root.
-///
-/// The script writes the body under a quoted heredoc, so nothing in it
-/// expands. `__SCRIPT__` is XML-escaped text.
+/// The launchd unit that keeps the answerer's log ([`MACOS_ANSWERER_LOG_PATH`]) bounded. launchd has
+/// no size limit for `StandardOutPath` and the service holds the file open, so a rename-based
+/// rotation would leave it writing to the renamed file. launchd opens the log for append, so a cut
+/// in place is safe. The job runs as the operator, who owns the log. `__SCRIPT__` is XML-escaped
+/// text.
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_LOG_CAP_TEMPLATE: &str = "\
 <?xml version=\"1.0\" encoding=\"UTF-8\"?>
@@ -575,24 +397,14 @@ const ANSWERER_LOG_CAP_TEMPLATE: &str = "\
 </plist>
 ";
 
-/// The heredoc delimiter the cap's plist is written under.
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_LOG_CAP_HEREDOC: &str = "MINIMAL_ANSWERER_LOGCAP_EOF";
 
-/// The systemd socket unit the answerer step installs, as the command
-/// writes it: both sockets held by the machine's service manager — the
-/// datagram listener at [`minvmd::net::answerer::DEFAULT_ANSWERER_PORT`]
-/// on the host loopback, the unix stream channel at the machine-global
-/// path — with `SocketUser` the operator and `SocketMode 0600` for the
-/// channel (the connect is what every daemon of the operator needs; the
-/// answerer's uid gate decides who may publish, defence in depth rather
-/// than the only check), and the channel's directory the unit's own
-/// `RuntimeDirectory` (`/run/minimal`, root's, made when the sockets are
-/// bound and removed with them). `WantedBy=sockets.target` is what makes
-/// `enable` hold the sockets at every boot after the step runs.
-///
-/// The script writes the body under a quoted heredoc, so nothing in it
-/// expands.
+/// The systemd socket unit the answerer step installs. The channel is `SocketMode 0600` because the
+/// connect is all every daemon of the operator needs, and the answerer's uid gate decides who may
+/// publish. The channel's directory is the unit's own `RuntimeDirectory` (`/run/minimal`), made when
+/// the sockets are bound and removed with them. `WantedBy=sockets.target` is what makes `enable` hold
+/// the sockets at every boot.
 #[cfg(any(test, not(target_os = "macos")))]
 const ANSWERER_SOCKET_TEMPLATE: &str = "\
 [Unit]
@@ -609,14 +421,9 @@ __RUNTIME_DIRECTORY__Service=minzoned.service
 WantedBy=sockets.target
 ";
 
-/// The systemd service unit the answerer step installs, as the command
-/// writes it: the root-owned `minzoned` copy, run as the operator — `User=` is the uid the channel's
-/// gate serves, the one whose daemons may publish — and restarted when
-/// it dies, because the sockets it serves belong to the socket unit, not
-/// the process: a service that comes back serves from the same
-/// manager-held sockets without a session's action.
-///
-/// Written under a quoted heredoc, like [`ANSWERER_SOCKET_TEMPLATE`].
+/// The systemd service unit the answerer step installs. `User=` is the uid the channel's gate
+/// serves. `Restart=on-failure` is enough because the sockets belong to the socket unit, so a
+/// restarted service serves from the same manager-held sockets.
 #[cfg(any(test, not(target_os = "macos")))]
 const ANSWERER_SERVICE_TEMPLATE: &str = "\
 [Unit]
@@ -629,10 +436,7 @@ User=__OPERATOR__
 Restart=on-failure
 ";
 
-/// The heredoc delimiters the command carries the unit files' bytes
-/// under, beside [`RANGE_PROGRAM_HEREDOC`]'s pair: quoted delimiters, so
-/// the bodies write byte for byte — the plist is XML and the unit files
-/// are INI, and neither can spell these.
+/// Distinctive enough that no line of the bodies can close a heredoc early.
 #[cfg(any(test, target_os = "macos"))]
 const ANSWERER_PLIST_HEREDOC: &str = "MINIMAL_ANSWERER_PLIST_EOF";
 #[cfg(any(test, not(target_os = "macos")))]
@@ -640,22 +444,12 @@ const ANSWERER_SOCKET_HEREDOC: &str = "MINIMAL_ANSWERER_SOCKET_EOF";
 #[cfg(any(test, not(target_os = "macos")))]
 const ANSWERER_SERVICE_HEREDOC: &str = "MINIMAL_ANSWERER_SERVICE_EOF";
 
-/// The range program, rendered from [`RANGE_PROGRAM_TEMPLATE`] with every
-/// usable host address of the reserved range
-/// ([`switch::loopback::range_hosts`], host parts 1 to 254 — the addresses
-/// the bind probe reads) filled in at render time, one literal address per
-/// word of the list the program walks. The rendered script reads no
-/// argument, no environment variable and no file — its one read is the
-/// interface's own state, reported by the same absolute-path system tool
-/// the aliases are added with, so nothing user-writable can change what it
-/// applies — and it applies exactly the reserved range and nothing else:
-/// each address is one `/32` lo0 alias, the mask given with `ifconfig`'s
-/// `netmask` keyword (without it the alias takes the `/8` of its class), and
-/// an address `lo0` already carries with that mask is skipped rather than
-/// re-added, so a re-run over a fully- or partially-applied range adds only
-/// what is missing. An address carried with any other mask is applied
-/// again, to set its mask: the one case where the program relies on
-/// `ifconfig` accepting an address the interface already carries.
+/// The range program, rendered from [`RANGE_PROGRAM_TEMPLATE`] with every usable host address of the
+/// reserved range ([`switch::loopback::range_hosts`]) filled in. Its one read is lo0's own state,
+/// through the same absolute-path system tool the aliases are added with, so nothing user-writable
+/// can change what it applies. Each address is one `/32` alias given with `ifconfig`'s `netmask`
+/// keyword, because without it the alias takes the `/8` of its class. An address lo0 already carries
+/// with that mask is skipped, and one carried with another mask is applied again to set its mask.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn range_program() -> String {
     let addresses = switch::loopback::range_hosts()
@@ -665,35 +459,24 @@ pub(crate) fn range_program() -> String {
     RANGE_PROGRAM_TEMPLATE.replace(RANGE_ADDRESS_PLACEHOLDER, &addresses)
 }
 
-/// One path's custody facts, as the range unit's checks read them: the
-/// owner uid and the permission bits of a file or a directory component.
-/// `mode` is what `stat` reports, `st_mode & 0o7777`.
+/// One path's owner uid and permission bits (`st_mode & 0o7777`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct FileCustody {
-    /// The owning uid.
     pub owner: u32,
     /// The permission bits, base 8 (`0644` reads `420`).
     pub mode: u32,
 }
 
 impl FileCustody {
-    /// Whether this is root's file, with no group or other write: the
-    /// custody every component of the unit's paths and both its files must
-    /// hold — uid 0 owning, and nobody but root able to change what sits
-    /// there.
+    /// Whether this is root's file with no group or other write.
     pub(crate) fn root_owned(&self) -> bool {
         self.owner == 0 && self.mode & 0o022 == 0
     }
 }
 
-/// The state of the range step on this host, as the advisory, the
-/// session-start log line, and the bundle print it: the one-line view of
-/// [`RangeStep`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub(crate) enum RangeStepState {
-    /// This host's OS installs no range unit: the whole `127/8` is local
-    /// to its loopback (Linux), the advisory's command configures the
-    /// resolver alone, and no custody question arises.
+    /// Linux: the whole `127/8` is local to `lo`, so no range unit exists.
     #[default]
     NotNeeded,
     /// macOS: nothing is installed at the unit's paths.
@@ -703,49 +486,24 @@ pub(crate) enum RangeStepState {
     Installed,
     /// macOS: a custody check failed — [`RangeStep::failed_check`] names it.
     CustodyFailed,
-    /// macOS: the unit is installed and every custody check holds, but lo0
-    /// carries an address of the range with a mask other than `/32` —
-    /// [`RangeStep::failed_check`] names the address and its mask. The
-    /// installed program is one that applies the wrong mask, so the step
-    /// runs again to replace it.
+    /// macOS: custody holds, but lo0 carries a range address with a mask other than `/32`
+    /// ([`RangeStep::failed_check`] names it). The installed program applies the wrong mask, so the
+    /// step runs again to replace it.
     WrongMask,
 }
 
-/// The range step on this host, as the detection reads it beside the hook:
-/// the macOS range unit's state, the custody check that failed when one
-/// did, and the facts the `min bug` bundle records — whether the unit is
-/// installed, the owner and mode of its plist and its program, the
-/// program path the plist runs, and the program path the loaded job runs.
-/// On a host whose OS needs no step, the state alone says so.
-///
-/// The advisory, the log and the bundle are pure over this: the tests hand
-/// the render functions either arm's step and assert its text, so the
-/// suite covers both platforms' behaviour on every platform it runs on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RangeStep {
-    /// The one-line view.
     pub state: RangeStepState,
-    /// The check that failed, spelled out for the advisory and the bundle,
-    /// when one did: a custody check, or the mask lo0 carries the range
-    /// with.
+    /// The failed custody check, or the mask lo0 carries the range with.
     pub failed_check: Option<String>,
-    /// The program file's owner and mode, when it exists.
     pub program: Option<FileCustody>,
-    /// The plist file's owner and mode, when it exists.
     pub plist: Option<FileCustody>,
-    /// The program path the plist's `ProgramArguments` names, when it
-    /// names one.
     pub plist_program: Option<String>,
-    /// The program path the loaded job's `Program`/`ProgramArguments`
-    /// names, when a job is loaded under the unit's label.
     pub loaded_program: Option<String>,
 }
 
 impl RangeStep {
-    /// The step a host whose OS installs no range unit carries: no state
-    /// to read, no custody to check, nothing for the bundle to record —
-    /// Linux's `lo` is the whole `127/8`, so the command the advisory
-    /// names configures the resolver and nothing else.
     pub(crate) fn not_needed() -> Self {
         RangeStep {
             state: RangeStepState::NotNeeded,
@@ -757,14 +515,9 @@ impl RangeStep {
         }
     }
 
-    /// Whether the step's custody holds — the fact the advisory's quiet
-    /// arm needs beside the probe's present (NET-123: the advisory stops
-    /// re-surfacing for the range once the probe reads present *and*
-    /// custody holds). A host that needs no step holds vacuously; an
-    /// absent unit does not — a range with no unit behind it is a range
-    /// the next boot removes. Neither does a unit over a range carried with
-    /// the wrong mask: its program is the one that applied that mask, and
-    /// the next boot runs it again.
+    /// A host that needs no step holds vacuously. An absent unit does not, because a range with no
+    /// unit behind it is removed at the next boot. Neither does a unit over a wrongly masked range,
+    /// because the next boot runs the program that applied that mask.
     pub(crate) fn custody_holds(&self) -> bool {
         matches!(
             self.state,
@@ -773,11 +526,6 @@ impl RangeStep {
     }
 }
 
-/// The facts the range unit's custody checks decide on, as the macOS
-/// detection gathers them and [`range_step_over`] reads them. Pure data,
-/// so the checks over it — the path walk, the file ownership, the plist's
-/// and the loaded job's program paths — are unit-tested on every platform
-/// the suite runs on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub(crate) struct RangeFacts {
     /// The owner and mode of every directory component of both the unit's
@@ -785,15 +533,9 @@ pub(crate) struct RangeFacts {
     /// entry here did not read; the verdict treats it as unverified, never
     /// as passing.
     pub components: Vec<(String, FileCustody)>,
-    /// The program file's owner and mode, when it exists.
     pub program: Option<FileCustody>,
-    /// The plist file's owner and mode, when it exists.
     pub plist: Option<FileCustody>,
-    /// The program path the plist's `ProgramArguments` names, when it
-    /// names one.
     pub plist_program: Option<String>,
-    /// The program path the loaded job's `Program`/`ProgramArguments`
-    /// names, when a job is loaded under the unit's label.
     pub loaded_program: Option<String>,
     /// The first address of the range that lo0 carries with a mask other
     /// than `/32` ([`wide_range_alias`]), when it carries one. `None` also
@@ -802,32 +544,17 @@ pub(crate) struct RangeFacts {
     pub wide_alias: Option<String>,
 }
 
-/// The mask `ifconfig` prints for a `/32` alias: the mask the range step
-/// gives every address of the range.
 const RANGE_ALIAS_MASK: &str = "0xffffffff";
 
-/// The first address of the reserved local range that `ifconfig lo0 inet`
-/// output lists with a mask other than `/32`, as `<address> with netmask
-/// <mask>`. `None` when every listed range address reads `/32`.
+/// The first address of the reserved local range that `ifconfig lo0 inet` output lists with a mask
+/// other than `/32`, as `<address> with netmask <mask>`.
 ///
-/// An earlier range step added each alias without the `netmask` keyword,
-/// so each took the `/8` of its class. Such an address still binds, so the
-/// bind probe reads the range present. The root-owned program that added it
-/// runs again at every boot, and this is the read that tells an installed
-/// unit from one whose program still applies the wrong mask. Pure over
-/// the output, so the parse is unit-tested on every platform the suite
-/// runs on.
+/// Such an address still binds, so the bind probe reads the range present. This read tells an
+/// installed unit from one whose program applies the wrong mask.
 ///
-/// An address listed twice, once at `/32` and once wider, counts as wide.
-/// That is stricter than the range program's own skip, which looks only for
-/// the `/32` line, and it is on purpose. An interface holds one entry per
-/// address, so applying an address it already carries updates that entry:
-/// on a host that carried the range at `/8`, the re-applied address read
-/// one line at `/32` and none at `/8`. No host is known to list an address
-/// twice, and no command of the range program would repair one that did.
-/// So if one ever does, this read keeps the step open and names the
-/// address, where the looser check would report a finished install over a
-/// `/8` line.
+/// An address listed twice, once at `/32` and once wider, counts as wide. That is stricter than the
+/// range program's own skip, which looks only for the `/32` line. No host is known to list an
+/// address twice, and if one did, this read keeps the step open and names the address.
 pub(crate) fn wide_range_alias(present: &str) -> Option<String> {
     present.lines().find_map(|line| {
         let mut words = line.split_whitespace();
@@ -842,13 +569,9 @@ pub(crate) fn wide_range_alias(present: &str) -> Option<String> {
     })
 }
 
-/// Every directory component of `path`, from `/` down: the walk the
-/// custody check makes, so a path under `$HOME` or a user-owned Homebrew
-/// prefix fails on the component that makes it user-writable, never on the
-/// files' own owner alone. The path's last component — the file — is not a
-/// directory and is not walked here; its custody is checked beside the
-/// walk. Pure, so the walk is unit-tested on every platform the suite runs
-/// on.
+/// Every directory component of `path`, from `/` down, so a path under `$HOME` or a user-owned
+/// Homebrew prefix fails on the component that makes it user-writable. The last component, the
+/// file, is not included.
 pub(crate) fn path_components(path: &str) -> Vec<String> {
     let mut components = vec!["/".to_string()];
     let mut prefix = String::new();
@@ -861,7 +584,6 @@ pub(crate) fn path_components(path: &str) -> Vec<String> {
     components
 }
 
-/// The custody wording for a path that is not root's, with what it read.
 fn not_root_owned(what: &str, path: &str, custody: &FileCustody) -> String {
     format!(
         "{what} {path} is owned by uid {} with mode {:o}, not root with \
@@ -870,13 +592,9 @@ fn not_root_owned(what: &str, path: &str, custody: &FileCustody) -> String {
     )
 }
 
-/// The program the range unit runs, read from what its plist names: the
-/// box-name service's program inside the root-owned app bundle
-/// ([`MACOS_ANSWERER_PROGRAM_PATH`]) when the plist names that, and the
-/// script ([`RANGE_PROGRAM_PATH`]) otherwise. The step installs the first
-/// where it installs the bundle and the second where it has no bundle to
-/// install; both are root-owned paths, and the custody checks hold the unit
-/// to whichever one its plist names.
+/// The program the range unit runs, read from what its plist names: the bundle's program when the
+/// plist names that, the script otherwise. Both are root-owned paths, and the custody checks hold
+/// the unit to whichever one its plist names.
 pub(crate) fn range_program_path(plist_program: Option<&str>) -> &'static str {
     if plist_program == Some(MACOS_ANSWERER_PROGRAM_PATH) {
         MACOS_ANSWERER_PROGRAM_PATH
@@ -885,21 +603,13 @@ pub(crate) fn range_program_path(plist_program: Option<&str>) -> &'static str {
     }
 }
 
-/// The range step the custody facts decide (NET-123's privileged step's
-/// custody, checked where the hook is detected): absent when neither of
-/// the unit's files is installed; wrong mask when every check holds but
-/// lo0 carries an address of the range with a mask other than `/32`;
-/// installed when every check holds — every
-/// directory component of both paths root-owned with no group or other
-/// write, both files root-owned with no group or other write, the plist's
-/// `ProgramArguments` naming the root-owned program path, and the loaded
-/// job's `Program`/`ProgramArguments` in `launchctl print` naming that
-/// same path, so a job loaded from elsewhere under the label fails
-/// custody; custody failed, naming the first check that did not hold.
-///
-/// Pure over the facts, so every check is unit-tested on every platform
-/// the suite runs on; the macOS detection is the reader that gathers them
-/// ([`range_unit_state`]).
+/// Decides the range step from the custody facts. It is absent when neither file is installed, wrong
+/// mask when every check holds but lo0 carries a range address with a mask other than `/32`,
+/// installed when every check holds, and otherwise custody failed, naming the first check that did
+/// not hold. The checks are: every directory component of both paths and both files root-owned with
+/// no group or other write, the plist's `ProgramArguments` naming the root-owned program path, and
+/// the loaded job in `launchctl print` naming that same path, so a job loaded from elsewhere under
+/// the label fails.
 pub(crate) fn range_step_over(facts: &RangeFacts) -> RangeStep {
     let mut step = RangeStep {
         state: RangeStepState::CustodyFailed,
@@ -909,15 +619,11 @@ pub(crate) fn range_step_over(facts: &RangeFacts) -> RangeStep {
         plist_program: facts.plist_program.clone(),
         loaded_program: facts.loaded_program.clone(),
     };
-    // Nothing at either path: the unit is not installed, the interim's
-    // and the missing-range facts' state, and no custody question arises.
     if facts.program.is_none() && facts.plist.is_none() {
         step.state = RangeStepState::Absent;
         return step;
     }
-    // The walk, from `/` down over both paths, in the order the checks are
-    // stated: a directory a user can write is a unit a user can replace,
-    // whatever the files' own owner reads.
+    // A directory a user can write is a unit a user can replace, whatever the files' own owner reads.
     let program_path = range_program_path(facts.plist_program.as_deref());
     let mut walked = Vec::new();
     for path in [program_path, RANGE_PLIST_PATH] {
@@ -942,7 +648,6 @@ pub(crate) fn range_step_over(facts: &RangeFacts) -> RangeStep {
             checks.push(not_root_owned("its directory", component, custody));
         }
     }
-    // Both files, then what each of them points at.
     for (what, path, custody) in [
         ("its program", program_path, facts.program),
         ("its plist", RANGE_PLIST_PATH, facts.plist),
@@ -979,8 +684,6 @@ pub(crate) fn range_step_over(facts: &RangeFacts) -> RangeStep {
     }
     match (checks.first(), &facts.wide_alias) {
         (Some(check), _) => step.failed_check = Some(check.clone()),
-        // Custody holds, so the unit is the one that runs at boot; the mask
-        // it left on the range is the one thing still to check.
         (None, Some(alias)) => {
             step.state = RangeStepState::WrongMask;
             step.failed_check = Some(format!("lo0 carries {alias}, not {RANGE_ALIAS_MASK}"));
@@ -990,10 +693,7 @@ pub(crate) fn range_step_over(facts: &RangeFacts) -> RangeStep {
     step
 }
 
-/// The program path the plist's `ProgramArguments` names: the first
-/// `<string>` after the `ProgramArguments` key, as launchd reads it.
-/// `None` when the key or its argument is not there. Pure over the file's
-/// bytes, so the parse is unit-tested on every platform the suite runs on.
+/// The first `<string>` after the plist's `ProgramArguments` key.
 pub(crate) fn plist_program_argument(text: &str) -> Option<&str> {
     let key = text.find("<key>ProgramArguments</key>")?;
     let argument = text[key..].find("<string>")? + key;
@@ -1001,12 +701,8 @@ pub(crate) fn plist_program_argument(text: &str) -> Option<&str> {
     Some(text[argument + "<string>".len()..end].trim())
 }
 
-/// The program path a `launchctl print` names for the unit: its `program`
-/// line, else the first argument of its `program arguments` block — the
-/// two fields a loaded job's program reaches the reader through.
-/// `None` when neither reads (an output of a job that is not loaded, or
-/// one whose arguments carry nothing). Pure, so the parse is unit-tested
-/// on every platform the suite runs on.
+/// The program path a `launchctl print` names for the unit: its `program` line, else the first
+/// argument of its `program arguments` block.
 pub(crate) fn launchctl_program_path(output: &str) -> Option<&str> {
     for line in output.lines() {
         if let Some(program) = line.trim().strip_prefix("program = ") {
@@ -1027,7 +723,6 @@ pub(crate) fn launchctl_program_path(output: &str) -> Option<&str> {
     None
 }
 
-/// The owner and mode of `path`, when it exists.
 async fn file_custody(path: &str) -> Option<FileCustody> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let metadata = tokio::fs::metadata(path).await.ok()?;
@@ -1037,9 +732,8 @@ async fn file_custody(path: &str) -> Option<FileCustody> {
     })
 }
 
-/// The owner and mode of every directory component of `paths`, from `/`
-/// down, in walk order. A component that did not read simply carries no
-/// facts; the verdict treats that as unverified, never as passing.
+/// The owner and mode of every directory component of `paths`. A component that did not read
+/// carries no facts, and the verdict treats it as unverified, never as passing.
 async fn path_component_custody(paths: &[&str]) -> Vec<(String, FileCustody)> {
     let mut components = Vec::new();
     for path in paths {
@@ -1052,12 +746,9 @@ async fn path_component_custody(paths: &[&str]) -> Vec<(String, FileCustody)> {
     components
 }
 
-/// The program path the loaded job under [`RANGE_UNIT_LABEL`] names, from
-/// `launchctl print`'s output: `None` when no job is loaded under the
-/// label, or the print could not be read within [`LAUNCHCTL_BOUND`]. One
-/// read-only call of the system's own service manager; nothing it does can
-/// prompt, and a wedged launchd reads as unread — custody unverified, so
-/// the advisory re-surfaces — rather than hanging the activate or `min ls`.
+/// The program path the loaded job under [`RANGE_UNIT_LABEL`] names. `None` when no job is loaded or
+/// the print does not finish within [`LAUNCHCTL_BOUND`]. A wedged launchd reads as unread, so custody
+/// is unverified and the advisory re-surfaces, rather than hanging the activate or `min ls`.
 async fn launchctl_print_program() -> Option<String> {
     let output = tokio::time::timeout(
         LAUNCHCTL_BOUND,
@@ -1079,12 +770,9 @@ async fn launchctl_print_program() -> Option<String> {
     launchctl_program_path(&String::from_utf8(output.stdout).ok()?).map(str::to_string)
 }
 
-/// [`wide_range_alias`] over this host's lo0: one read-only call of the
-/// absolute-path system tool the aliases are added with, run with an empty
-/// environment and bounded by [`LAUNCHCTL_BOUND`]. `None` when the call
-/// does not run, fails or outlives the bound, the same as a loopback that
-/// carries no wide alias: an unread interface is never a reason to offer
-/// the step again.
+/// [`wide_range_alias`] over this host's lo0, read with an empty environment and bounded by
+/// [`LAUNCHCTL_BOUND`]. `None` when the call fails or outlives the bound, because an unread
+/// interface is never a reason to offer the step again.
 async fn lo0_wide_range_alias() -> Option<String> {
     let output = tokio::time::timeout(
         LAUNCHCTL_BOUND,
@@ -1106,16 +794,8 @@ async fn lo0_wide_range_alias() -> Option<String> {
     wide_range_alias(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// The range unit's state on this host, read where the hook is detected:
-/// both files' presence, owner and mode; every directory component of both
-/// their paths, from `/` down; the program path the plist's
-/// `ProgramArguments` names; and the program path the loaded job's
-/// `Program`/`ProgramArguments` names in `launchctl print`; and whether lo0
-/// carries an address of the range with a mask other than `/32` — the facts
-/// [`range_step_over`] decides the step over. Read-only, and nothing
-/// prompts: the same discipline as the hook detection it sits beside, and
-/// the command that fixes what it finds is the user's to run, never the
-/// session start's.
+/// The range unit's state on this host, from the facts [`range_step_over`] decides over. Read-only,
+/// and nothing prompts.
 pub(crate) async fn range_unit_state() -> RangeStep {
     let plist_program = tokio::fs::read_to_string(RANGE_PLIST_PATH)
         .await
@@ -1133,12 +813,6 @@ pub(crate) async fn range_unit_state() -> RangeStep {
     range_step_over(&facts)
 }
 
-/// The range step this host's detection reads beside its hook, for the
-/// advisory, the session-start log line, and the bundle: the unit's state
-/// and custody where the host's OS installs one
-/// ([`COMMAND_RESERVES_THE_RANGE`] — macOS, whose one advisory command
-/// configures the resolver *and* reserves the range); the no-step state
-/// everywhere else, where the loopback already carries the whole `127/8`.
 async fn read_range_step() -> RangeStep {
     if COMMAND_RESERVES_THE_RANGE {
         range_unit_state().await
@@ -1147,19 +821,9 @@ async fn read_range_step() -> RangeStep {
     }
 }
 
-/// The box-zone answerer's step on this host, as the detection reads it
-/// beside the hook and the advisory, the session-start note, and the
-/// bundle print it: the one-line view of the service NET-122's privileged
-/// step installs — a host service whose two sockets the machine's service
-/// manager holds, running as the operator, from a root-owned program copy
-/// ([`ANSWERER_PROGRAM_PATH`]).
-///
-/// The states are the range step's ([`RangeStepState`]) with one the
-/// range never carries: the installed copy can *fall behind* — speak a
-/// channel protocol this daemon no longer understands — and that state
-/// re-surfaces the advisory exactly like a custody failure, so an
-/// upgrade that changes the wire re-runs the step and re-copies the
-/// program the new daemon speaks.
+/// The box-zone answerer service's state on this host. Beyond the range step's states it has some
+/// for an installed copy that has fallen behind, and these re-surface the advisory like a custody
+/// failure, so an upgrade that changes the wire re-copies the program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) enum AnswererStep {
     /// The service is installed and holds: root-owned program copy and
@@ -1171,19 +835,13 @@ pub(crate) enum AnswererStep {
     Absent,
     /// A custody check failed — `failed_check` names the first one, in
     /// the range step's wording.
-    CustodyFailed {
-        /// The first check that did not hold.
-        failed_check: String,
-    },
-    /// The installed copy speaks another channel protocol than this
-    /// daemon — or did not answer the probe at all (`installed` `None`:
-    /// a program from before the probe existed). The step re-runs to
-    /// re-copy the program this daemon ships.
+    CustodyFailed { failed_check: String },
+    /// The installed copy speaks another channel protocol than this daemon, or did not answer the
+    /// probe (`installed` is `None`). The step re-runs to re-copy the program this daemon ships.
     ProtocolMismatch {
         /// The protocol version the installed copy answered with, when
         /// it answered.
         installed: Option<u32>,
-        /// The protocol version this daemon speaks.
         daemon: u32,
     },
     /// The installed copy passes every check and speaks this daemon's
@@ -1195,58 +853,35 @@ pub(crate) enum AnswererStep {
     /// the service manager holds the port, and the program keeps exiting.
     /// The step re-runs to reinstall it.
     NotRunning,
-    /// The step's copy source — this machine's `minzoned` — passed the
-    /// identity check the advisory runs before offering the privileged step
-    /// ([`answerer_step_with_source`]), and its bytes are pinned: the
-    /// command carries the step, copying exactly those bytes or nothing.
-    /// `service` is the service state the detection read underneath.
+    /// The copy source passed the identity check ([`answerer_step_with_source`]) and its bytes are
+    /// pinned. `service` is the service state the detection read underneath.
     SourceVerified {
-        /// The service state the checks read: what the host is missing.
         service: Box<AnswererStep>,
-        /// The verified source and its pin.
         source: VerifiedSource,
     },
-    /// The step's copy source failed the identity check the advisory runs
-    /// before offering the privileged step ([`answerer_step_with_source`]):
-    /// on macOS, the Developer ID requirement. The command then carries no
-    /// answerer step at all. `service` is the service state the detection
-    /// read underneath it, so the fact that names what the host is missing
-    /// survives; `reason` names the check that failed.
+    /// The copy source failed the identity check ([`answerer_step_with_source`]), on macOS the
+    /// Developer ID requirement, so the command carries no answerer step. `service` is the state read
+    /// underneath, so the fact that names what the host is missing survives.
     SourceRefused {
-        /// The service state the checks read: what the host is missing
-        /// while the source cannot be copied.
         service: Box<AnswererStep>,
-        /// The named check that failed on the copy source.
         reason: String,
     },
-    /// The step cannot be offered at all, for a named reason no check could
-    /// change: this release ships no `minzoned`, or this build carries
-    /// no signing identity to verify one by. The step is said to be
-    /// unavailable — never silently dropped — and the command carries none.
+    /// The step cannot be offered, for a reason no check could change: this release ships no
+    /// `minzoned`, or this build carries no signing identity to verify one by. It is said to be
+    /// unavailable, never silently dropped.
     SourceUnavailable {
-        /// The service state the checks read: what the host is missing.
         service: Box<AnswererStep>,
-        /// Why the step is unavailable.
         reason: String,
     },
 }
 
 impl AnswererStep {
-    /// Whether the step is done — the service is there, root-owned, and
-    /// speaks this daemon's channel protocol. This is the fact the
-    /// advisory's quiet arm needs beside the hook and the range: the
-    /// advisory re-surfaces until the host service exists, and
-    /// re-surfaces again the moment the installed copy falls behind.
     pub(crate) fn holds(&self) -> bool {
         matches!(self, AnswererStep::Installed)
     }
 
-    /// Whether the service is installed but stale or failing — a copy that
-    /// speaks another protocol, a copy that differs from the shipped
-    /// `minzoned`, or a job that is loaded and not running — read through
-    /// the copy source's verdict. These are the states where the installed
-    /// service can hold the port while no daemon's channel reaches it, and
-    /// where the step reinstalls the service instead of waiting on a daemon.
+    /// Whether the installed service is stale or failing, the states where it can hold the port
+    /// while no daemon's channel reaches it and the step reinstalls it.
     pub(crate) fn installed_but_stale_or_failing(&self) -> bool {
         match self {
             AnswererStep::ProtocolMismatch { .. }
@@ -1263,12 +898,8 @@ impl AnswererStep {
         }
     }
 
-    /// Whether `min finalize-install --show` prints a script that
-    /// reinstalls the service for this step: the service is stale or
-    /// failing, the copy source passed its identity check, and the step
-    /// can carry it ([`answerer_install`]). A custody failure, a refused
-    /// source and an unavailable one are not offered, so a surface that
-    /// names the command for a failing service asks this first.
+    /// Whether `min finalize-install --show` prints a script that reinstalls the service. A custody
+    /// failure, a refused source and an unavailable one are not offered.
     pub(crate) fn reinstall_offered(&self) -> bool {
         match self {
             AnswererStep::SourceVerified { service, source } => {
@@ -1279,15 +910,11 @@ impl AnswererStep {
     }
 }
 
-/// The state of the installed DNS service's job, as the service manager
-/// reports it: launchd's `dev.gominimal.zone` job on macOS, systemd's
-/// `minzoned.service` on Linux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum AnswererJob {
     /// No job is loaded, or the read did not decide: no claim either way.
     #[default]
     Unknown,
-    /// The job is loaded and its program runs.
     Running,
     /// The job is loaded and its program is not running: launchd's
     /// `KeepAlive` job between respawns, or a systemd service that failed
@@ -1295,11 +922,9 @@ pub enum AnswererJob {
     NotRunning,
 }
 
-/// The job state `launchctl print system/dev.gominimal.zone` reports: the
-/// first `state = ` line, which is the job's own (nested sections follow
-/// it). `running` is running. Every other state of a loaded `KeepAlive`
-/// job — `not running`, `spawn scheduled`, `exited` — is a program that
-/// is not running. Pure over the output.
+/// The job state `launchctl print system/dev.gominimal.zone` reports. The first `state = ` line is
+/// the job's own, and nested sections follow it. Every state other than `running` of a loaded
+/// `KeepAlive` job (`not running`, `spawn scheduled`, `exited`) is a program that is not running.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn launchd_job_state(output: &str) -> AnswererJob {
     let state = output
@@ -1313,11 +938,9 @@ pub(crate) fn launchd_job_state(output: &str) -> AnswererJob {
     }
 }
 
-/// The job state `systemctl show minzoned.service
-/// --property=LoadState,ActiveState,SubState` reports. A failed service,
-/// or one waiting to restart, is not running. An active one runs. An
-/// inactive one is a socket-activated service that has not started yet,
-/// which claims nothing. Pure over the output.
+/// The job state `systemctl show minzoned.service --property=LoadState,ActiveState,SubState`
+/// reports. A failed service, or one waiting to restart, is not running. An inactive one is a
+/// socket-activated service that has not started yet, which claims nothing.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn systemd_job_state(output: &str) -> AnswererJob {
     let property = |name: &str| {
@@ -1336,13 +959,10 @@ pub(crate) fn systemd_job_state(output: &str) -> AnswererJob {
     }
 }
 
-/// The bound on the one service-manager read of the job state.
 const ANSWERER_JOB_READ_BOUND: Duration = Duration::from_secs(1);
 
-/// The installed DNS service's job state, read from this host's service
-/// manager, blocking and bounded by [`ANSWERER_JOB_READ_BOUND`]. A read
-/// that does not finish in time is killed. A read that does not finish,
-/// or does not run, is [`AnswererJob::Unknown`].
+/// The installed DNS service's job state from this host's service manager, bounded by
+/// [`ANSWERER_JOB_READ_BOUND`]. A read that does not run or finish is [`AnswererJob::Unknown`].
 pub(crate) fn answerer_job_blocking() -> AnswererJob {
     #[cfg(target_os = "macos")]
     let (program, args, parse): (&str, Vec<String>, fn(&str) -> AnswererJob) = (
@@ -1420,18 +1040,11 @@ pub(crate) async fn answerer_job() -> AnswererJob {
         .unwrap_or(AnswererJob::Unknown)
 }
 
-/// The facts the answerer service's checks decide on, as the detection
-/// gathers them and [`answerer_step_over`] reads them — the answerer's
-/// counterpart of [`RangeFacts`]. Pure data, so the checks over it are
-/// unit-tested on every platform the suite runs on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub(crate) struct AnswererFacts {
-    /// The owner and mode of every directory component of the program
-    /// copy's path and every unit's, from `/` down, in walk order. A
-    /// component with no entry here did not read; the verdict treats it
-    /// as unverified, never as passing.
+    /// Every directory component of the program copy's and units' paths. A component with no entry
+    /// did not read, and the verdict treats it as unverified, never as passing.
     pub components: Vec<(String, FileCustody)>,
-    /// The program copy's owner and mode, when it exists.
     pub program: Option<FileCustody>,
     /// The unit files' owner and mode, in [`ANSWERER_UNIT_PATHS`] order,
     /// each when it exists.
@@ -1444,15 +1057,11 @@ pub(crate) struct AnswererFacts {
     /// `StandardErrorPath` on macOS — when it names one. Linux reads none:
     /// the journal keeps the service's output there.
     pub unit_log: Option<String>,
-    /// The mode of the installed channel socket's node, when it exists.
-    /// The unit the step installs binds it owner-only; an install that
-    /// predates that — or one a foreign hand relaxed — is re-surfaced,
-    /// so a step re-run re-binds it.
+    /// The mode of the installed channel socket's node, when it exists. The unit binds it
+    /// owner-only, and a relaxed node is re-surfaced so a step re-run re-binds it.
     pub channel_mode: Option<u32>,
-    /// The owning uid of the installed channel socket's node, read with
-    /// [`AnswererFacts::channel_mode`]: the unit the step installs binds it
-    /// as the operator's, so a node anyone else owns is re-surfaced the
-    /// same way.
+    /// The owning uid of the channel socket's node. The unit binds it as the operator's, so a node
+    /// anyone else owns is re-surfaced.
     pub channel_owner: Option<u32>,
     /// The operator's uid ([`account_uid`]), the owner the channel socket
     /// must carry; `None` when the operator's name resolves to no account.
@@ -1465,22 +1074,16 @@ pub(crate) struct AnswererFacts {
     /// Linux keeps the service's output in the journal, which has its
     /// own cap.
     pub log_cap: Option<FileCustody>,
-    /// The `ProgramArguments` the size-cap unit names, unescaped, when it
-    /// reads.
     pub log_cap_arguments: Option<Vec<String>>,
-    /// The SHA-256 of the installed copy's bytes, when it reads.
     pub installed_sha256: Option<String>,
     /// The SHA-256 of the `minzoned` this machine ships — the copy source
     /// beside this `min` or on `PATH` — when there is one and it reads.
     pub shipped_sha256: Option<String>,
-    /// The installed service's job state, as the service manager reports it.
     pub job: AnswererJob,
 }
 
-/// The program path a systemd service unit's `ExecStart=` names: the
-/// first word of the first such line, as systemd reads it. `None` when
-/// no `ExecStart=` line is there. Pure over the file's bytes, so the
-/// parse is unit-tested on every platform the suite runs on.
+/// The program path a systemd service unit's `ExecStart=` names: the first word of the first such
+/// line.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn service_exec_start(text: &str) -> Option<&str> {
     let line = text
@@ -1490,10 +1093,8 @@ pub(crate) fn service_exec_start(text: &str) -> Option<&str> {
     start.split_whitespace().next()
 }
 
-/// The program path the unit that runs the answerer names: the plist's
-/// `ProgramArguments` on macOS, the service unit's `ExecStart` on Linux —
-/// the one fact that says the installed service runs the root-owned
-/// copy, not some other program.
+/// The program path the unit that runs the answerer names: the plist's `ProgramArguments` on macOS,
+/// the service unit's `ExecStart` on Linux.
 #[cfg(target_os = "macos")]
 fn unit_program_argument(text: &str) -> Option<&str> {
     plist_program_argument(text)
@@ -1504,40 +1105,26 @@ fn unit_program_argument(text: &str) -> Option<&str> {
     service_exec_start(text)
 }
 
-/// The answerer step the facts decide (`daemon` is the channel protocol
-/// version this daemon speaks — [`minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION`],
-/// the version of the daemon this CLI links and spawns): absent when
-/// neither the program copy nor any unit file is installed; installed
-/// when every check holds — every directory component of every path
-/// root-owned with no group or other write, the copy and every unit
-/// file root-owned the same, the unit naming the copy, the channel
-/// socket owner-only and the operator's when it exists — *and* the copy
-/// answers the probe with this daemon's version; custody failed, naming
-/// the first check that did not hold; protocol mismatch when the copy
-/// answers anything else, or nothing at all. The macOS log checks
-/// ([`answerer_log_checks`]) come after the protocol, the bytes and the
-/// job: they fail on every install older than the log, and must not hide
-/// a copy that speaks an older protocol behind a custody failure, which
-/// `min finalize-install` does not reinstall while that copy holds the
-/// port ([`AnswererStep::reinstall_offered`]).
-///
-/// Pure over the facts, so every check is unit-tested on every platform
-/// the suite runs on; the detection is the reader that gathers them
-/// ([`read_answerer_step`]).
+/// The answerer step the facts decide, where `daemon` is the channel protocol version this daemon
+/// speaks ([`minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION`]). Absent when neither the program
+/// copy nor any unit file is installed. Installed when every custody check holds (every directory
+/// component, the copy and unit files root-owned with no group or other write, the unit naming the
+/// copy, the channel socket owner-only and the operator's when it exists) and the copy answers the
+/// probe with this daemon's version. Custody failed names the first check that did not hold, and
+/// protocol mismatch covers a copy that answers anything else or nothing. The macOS log checks
+/// ([`answerer_log_checks`]) come after the protocol, the bytes and the job, so a copy that speaks
+/// an older protocol is not hidden behind a custody failure, which `min finalize-install` does not
+/// reinstall while that copy holds the port ([`AnswererStep::reinstall_offered`]).
 pub(crate) fn answerer_step_over(facts: &AnswererFacts, daemon: u32) -> AnswererStep {
     answerer_step_over_with_log(facts, daemon, answerer_log_checks(facts))
 }
 
-/// [`answerer_step_over`] with the failed log check, if any, read
-/// beforehand ([`answerer_log_checks`]), so its order against the protocol,
-/// the bytes and the job is unit-tested on every platform the suite runs on.
+/// [`answerer_step_over`] with the failed log check, if any, read beforehand.
 fn answerer_step_over_with_log(
     facts: &AnswererFacts,
     daemon: u32,
     log_check: Option<String>,
 ) -> AnswererStep {
-    // Nothing at any path: the service is not installed, and no custody
-    // question arises.
     if facts.program.is_none() && facts.units.iter().all(Option::is_none) {
         return AnswererStep::Absent;
     }
@@ -1592,11 +1179,8 @@ fn answerer_step_over_with_log(
             Some(_) => {}
         }
     }
-    // The channel socket's mode, only when the service is installed
-    // enough to have one: an absent node carries no facts and no check,
-    // but one the unit did not bind owner-only — an install that
-    // predates the mode, or a hand that relaxed it — is re-surfaced, so
-    // the step re-runs and re-binds it.
+    // An absent node carries no check. One the unit did not bind owner-only is re-surfaced, so the
+    // step re-runs and re-binds it.
     if let Some(mode) = facts.channel_mode
         && mode & 0o177 != 0
     {
@@ -1605,9 +1189,6 @@ fn answerer_step_over_with_log(
             minvmd::net::answerer::resolve_channel_sock().display()
         ));
     }
-    // The channel socket's owner, on the same terms: a node another
-    // account owns (an install that predates the owner, or a hand that
-    // changed it) is re-surfaced, and an absent node carries no check.
     if let Some(owner) = facts.channel_owner
         && Some(owner) != facts.operator_uid
     {
@@ -1658,14 +1239,10 @@ fn answerer_step_over_with_log(
     }
 }
 
-/// The first of the macOS unit's log checks that fails: the log the unit
-/// names, then the log's size cap. An install from before the unit kept a
-/// log, or before the cap, fails them, and the step re-runs and writes
-/// both. [`answerer_step_over`] reads them only once the copy speaks this
-/// daemon's protocol, matches the shipped bytes and runs, so an older
-/// install that also speaks an older protocol reads as the protocol
-/// mismatch it is. `None` on Linux, whose service
-/// keeps its output in the journal.
+/// The first failing check of the macOS unit's log, then of the log's size cap.
+/// [`answerer_step_over`] reads them only once the copy speaks this daemon's protocol, matches the
+/// shipped bytes and runs, so an install that also speaks an older protocol reads as the protocol
+/// mismatch. `None` on Linux, whose service keeps its output in the journal.
 fn answerer_log_checks(facts: &AnswererFacts) -> Option<String> {
     #[cfg(target_os = "macos")]
     if facts.units.iter().all(Option::is_some) {
@@ -1677,10 +1254,6 @@ fn answerer_log_checks(facts: &AnswererFacts) -> Option<String> {
     None
 }
 
-/// The check on the log the macOS unit names (`unit_log`, its
-/// `StandardErrorPath`): `None` when it is [`MACOS_ANSWERER_LOG_PATH`],
-/// else the check that failed. Pure, so it is unit-tested on every
-/// platform the suite runs on.
 #[cfg(any(test, target_os = "macos"))]
 fn answerer_log_check(unit_log: Option<&str>) -> Option<String> {
     match unit_log {
@@ -1694,10 +1267,6 @@ fn answerer_log_check(unit_log: Option<&str>) -> Option<String> {
     }
 }
 
-/// The check on the log's size-cap unit (`custody` and `arguments`, its
-/// file and its `ProgramArguments`): `None` when the unit is root-owned
-/// and runs the cap ([`answerer_log_cap_script`]), else the check that
-/// failed. Pure, so it is unit-tested on every platform the suite runs on.
 #[cfg(any(test, target_os = "macos"))]
 fn answerer_log_cap_check(
     custody: Option<FileCustody>,
@@ -1725,10 +1294,7 @@ fn answerer_log_cap_check(
     }
 }
 
-/// The `<string>` values of the plist array under the key `key`, with the
-/// XML escapes undone, as launchd reads them. `None` when the key is not
-/// there or its value is not an array. Pure, so the parse is unit-tested
-/// on every platform the suite runs on.
+/// The `<string>` values of the plist array under `key`, with the XML escapes undone.
 #[cfg(any(test, target_os = "macos"))]
 fn plist_string_array(text: &str, key: &str) -> Option<Vec<String>> {
     let marker = format!("<key>{key}</key>");
@@ -1756,10 +1322,8 @@ fn xml_unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// The log paths whose directories the custody walk covers: the macOS log
-/// when the unit names it. A unit that names no log, or another one, fails
-/// [`answerer_log_check`] instead, so its directories are not walked. Linux
-/// keeps the service's output in the journal and walks none.
+/// The log path whose directories the custody walk covers: the macOS log, when the unit names it. A
+/// unit that names another log fails [`answerer_log_check`] instead. Linux walks none.
 fn answerer_log_walk(unit_log: Option<&str>) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
     if unit_log == Some(MACOS_ANSWERER_LOG_PATH) {
@@ -1769,8 +1333,6 @@ fn answerer_log_walk(unit_log: Option<&str>) -> Option<&'static str> {
     None
 }
 
-/// The log file the unit names: the plist's `StandardErrorPath` on macOS.
-/// Linux's units name none.
 #[cfg(target_os = "macos")]
 fn unit_log_path(text: &str) -> Option<&str> {
     plist_string_value(text, "StandardErrorPath")
@@ -1781,10 +1343,7 @@ fn unit_log_path(_text: &str) -> Option<&str> {
     None
 }
 
-/// The `<string>` value right after the plist key `key`, as launchd reads
-/// it. `None` when the key is not there or its value is not a string.
-/// Pure over the file's bytes, so the parse is unit-tested on every
-/// platform the suite runs on.
+/// The `<string>` value right after the plist key `key`.
 pub(crate) fn plist_string_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let marker = format!("<key>{key}</key>");
     let at = text.find(&marker)? + marker.len();
@@ -1793,26 +1352,14 @@ pub(crate) fn plist_string_value<'a>(text: &'a str, key: &str) -> Option<&'a str
     Some(value[..end].trim())
 }
 
-/// The inputs the answerer install renders from that only the running
-/// machine knows, gathered once per render: the operator the unit runs
-/// the service as, the machine-global channel the unit holds, the
-/// `minzoned` program on this machine the step copies, and the control
-/// sockets of the VM host daemons the step asks to release the hook port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AnswererInstall {
-    /// The user the unit runs the service as.
     pub operator: String,
-    /// The uid the channel socket's owner is set to — launchd's
-    /// `SockPathOwner` takes an integer uid, systemd's `SocketUser=` the
-    /// operator's name: the socket stays owner-only, and the answerer's
-    /// own uid gate stays what decides who may publish.
+    /// launchd's `SockPathOwner` takes an integer uid, systemd's `SocketUser=` the operator's name.
     pub operator_uid: u32,
-    /// The channel socket's path, absolute.
     pub channel: String,
-    /// The channel socket's directory.
     pub channel_dir: String,
-    /// The `minzoned` program the step copies — beside this `min`, or
-    /// on `PATH`; never a bare name the shell might resolve to anything.
+    /// The `minzoned` program the step copies, beside this `min` or on `PATH`, never a bare name.
     pub source: String,
     /// The SHA-256 of the source bytes verified at render time: the
     /// privileged step refuses a root-owned copy that hashes otherwise.
@@ -1832,16 +1379,11 @@ pub(crate) struct AnswererInstall {
     pub controls: Vec<String>,
 }
 
-/// The program the answerer step copies: `minzoned`, the dedicated
-/// answerer binary — never `minvmd`, and never a bare name.
 pub(crate) const ANSWERER_PROGRAM_NAME: &str = "minzoned";
 
-/// The operator the answerer unit runs the service as: the user this CLI
-/// runs as, read the way launchd and every login shell record it
-/// (`USER`, then `LOGNAME`), falling back to the password database for
-/// the uid the process carries — never root by choice, and empty only
-/// when no name reads at all, a unit the manager refuses to load rather
-/// than a service run as the wrong user.
+/// The user this CLI runs as, read from `USER`, then `LOGNAME`, then the password database. It is
+/// empty only when no name reads, which gives a unit the manager refuses to load rather than a
+/// service run as the wrong user.
 pub(crate) fn operator_name() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
@@ -1855,11 +1397,8 @@ pub(crate) fn operator_name() -> String {
         .unwrap_or_default()
 }
 
-/// The uid of the account `name`, when the password database has one —
-/// for the operator [`operator_name`] names, the socket owner the
-/// channel's unit sets. `None` when the name resolves to no account: the
-/// step then cannot be offered ([`require_operator_account`]), and no
-/// other uid stands in for it.
+/// The uid of the account `name`. `None` when it resolves to no account, so the step cannot be
+/// offered ([`require_operator_account`]) and no other uid stands in.
 fn account_uid(name: &str) -> Option<u32> {
     nix::unistd::User::from_name(name)
         .ok()
@@ -1867,8 +1406,6 @@ fn account_uid(name: &str) -> Option<u32> {
         .map(|user| user.uid.as_raw())
 }
 
-/// Why the step is unavailable when the operator's name resolves to no
-/// account: the unit would own the channel socket by that account's uid.
 fn operator_unresolved(name: &str) -> String {
     if name.is_empty() {
         "no account name could be read for the DNS service to run as".to_string()
@@ -1879,9 +1416,8 @@ fn operator_unresolved(name: &str) -> String {
     }
 }
 
-/// `step`, unless it still needs the service step and the operator's
-/// name (`name`, resolved to `uid`) is no account on this machine: then
-/// the step cannot be offered, and says so, naming the account. Pure.
+/// `step`, unless it still needs the service step and the operator's name is no account on this
+/// machine: then the step is unavailable, naming the account.
 fn require_operator_account(step: AnswererStep, name: &str, uid: Option<u32>) -> AnswererStep {
     if step.holds() || uid.is_some() {
         return step;
@@ -1892,20 +1428,15 @@ fn require_operator_account(step: AnswererStep, name: &str, uid: Option<u32>) ->
     }
 }
 
-/// What a channel socket another operator's account owns means: the
-/// host's DNS service is that account's. The same sentence the daemons
-/// say when the socket refuses their connect.
+/// What a channel socket owned by another operator's account means. The daemons say the same
+/// sentence when the socket refuses their connect.
 const FOREIGN_OPERATOR_SERVICE: &str = "the host's DNS service belongs to another account; \
      hosts with more than one operator are not supported";
 
-/// `step`, unless the channel socket's owner (`owner`) is another
-/// existing account than the operator's (`operator_uid`) — not root, and
-/// `owner_is_account` true: then the service is another operator's, and
-/// reinstalling it would take it over, so the step is unavailable,
-/// saying so. A root-owned socket, or one whose uid names no account, is
-/// a stale or relaxed install the custody check re-surfaces, and a
-/// socket left behind with no service installed ([`AnswererStep::Absent`])
-/// is one the step's install replaces. Pure.
+/// `step`, unless the channel socket's owner is another existing account than the operator's: that
+/// service is another operator's, and reinstalling it would take it over. A root-owned socket and
+/// one whose uid names no account are stale or relaxed installs the custody check re-surfaces, and
+/// a socket left with no service installed ([`AnswererStep::Absent`]) is replaced by the install.
 fn refuse_foreign_operator(
     step: AnswererStep,
     owner: Option<u32>,
@@ -1929,14 +1460,10 @@ fn refuse_foreign_operator(
     }
 }
 
-/// Where the answerer program is on this machine, pure over where to look:
-/// beside the running `min` first (a release ships the two together; a dev
-/// build puts them in one target dir), then each directory of `path`. Only
-/// `minzoned` is ever named — never `minvmd`, whatever sits beside it —
-/// and `None` when no such file exists, so the advisory names no program
-/// it cannot find. On macOS the program inside its app bundle
-/// ([`BUNDLED_ANSWERER_SOURCE`]) is found before a bare one in the same
-/// directory.
+/// Where the answerer program is: beside the running `min` first, then each directory of `path`.
+/// Only `minzoned` is named, never `minvmd`, and `None` when no such file exists, so the advisory
+/// names no program it cannot find. On macOS the program in its app bundle
+/// ([`BUNDLED_ANSWERER_SOURCE`]) is found before a bare one in the same directory.
 pub(crate) fn answerer_source_in(
     exe_dir: Option<&std::path::Path>,
     path: Option<&std::ffi::OsStr>,
@@ -1944,8 +1471,6 @@ pub(crate) fn answerer_source_in(
     answerer_source_named(ANSWERER_SOURCE_NAMES, exe_dir, path)
 }
 
-/// The answerer program inside its app bundle, relative to the directory
-/// the bundle sits in: where a macOS release ships it.
 const BUNDLED_ANSWERER_SOURCE: &str = "Minimal.app/Contents/MacOS/minzoned";
 
 /// The names the answerer program is looked for under in each directory, in
@@ -1974,9 +1499,6 @@ fn answerer_source_named(
         .map(|found| found.display().to_string())
 }
 
-/// The app bundle a copy source sits in, when it sits in one: the source's
-/// path up to and including [`ANSWERER_BUNDLE_NAME`] when it ends with the
-/// program's path inside the bundle. `None` for a bare program.
 fn bundle_root_of(source: &str) -> Option<&str> {
     let before = source.strip_suffix(BUNDLED_ANSWERER_SOURCE)?;
     before
@@ -1984,20 +1506,15 @@ fn bundle_root_of(source: &str) -> Option<&str> {
         .then(|| &source[..before.len() + ANSWERER_BUNDLE_NAME.len()])
 }
 
-/// One file of the app bundle the copy source sits in, pinned beside the
-/// program: the privileged step copies it into the root-owned bundle and
-/// refuses a copy that hashes otherwise.
+/// One file of the app bundle, pinned beside the program. The privileged step refuses a copy that
+/// hashes otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct BundleFile {
-    /// The file's path inside the bundle, one of [`ANSWERER_BUNDLE_FILES`].
     pub path: String,
     /// Lowercase hex SHA-256 of the bytes read at render time.
     pub sha256: String,
 }
 
-/// The files of the bundle `source` sits in, each with its SHA-256: every
-/// one of [`ANSWERER_BUNDLE_FILES`] that exists. Empty for a bare program,
-/// and for a bundle that holds the program alone.
 async fn bundle_files_of(source: &str) -> std::io::Result<Vec<BundleFile>> {
     let Some(root) = bundle_root_of(source) else {
         return Ok(Vec::new());
@@ -2016,9 +1533,7 @@ async fn bundle_files_of(source: &str) -> std::io::Result<Vec<BundleFile>> {
     Ok(files)
 }
 
-/// The answerer program this machine's step copies ([`answerer_source_in`]
-/// over this `min`'s directory and `PATH`); the not-found arm is asserted
-/// on the pure half.
+/// The answerer program this machine's step copies, found over this `min`'s directory and `PATH`.
 pub(crate) fn answerer_source() -> Option<String> {
     let exe = std::env::current_exe().ok();
     answerer_source_in(
@@ -2027,35 +1542,26 @@ pub(crate) fn answerer_source() -> Option<String> {
     )
 }
 
-/// The stand-in program path the suite's fixed installs carry.
 #[cfg(test)]
 pub(crate) const TEST_ANSWERER_SOURCE: &str = "/opt/minimal-test/bin/minzoned";
 
-/// The control sockets the answerer step asks to release the hook port,
-/// set by the `min finalize-install` run that renders the advisory (its own state dir's
-/// daemons: the running VM host daemons, see `running_vm_controls` in
-/// `cmd/session.rs`, or the native daemon).
+/// The control sockets the answerer step asks to release the hook port, set by the
+/// `min finalize-install` run that renders the advisory.
 static HANDOVER_CONTROLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Records the control sockets the next render's answerer step releases.
 pub(crate) fn set_handover_controls(controls: Vec<String>) {
     *HANDOVER_CONTROLS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = controls;
 }
 
-/// [`AnswererInstall`] for this machine and the copy source the advisory
-/// verified — `None` when a value it would carry cannot be quoted.
-/// The channel path is the daemon's own resolution —
-/// [`minvmd::net::answerer::resolve_channel_sock`], the machine-global path
-/// every node connects to — so the socket the unit holds and the socket
-/// the daemons connect to are one path by one definition.
+/// [`AnswererInstall`] for this machine and the verified copy source. `None` when a value it would
+/// carry cannot be quoted. The channel path is [`minvmd::net::answerer::resolve_channel_sock`], so
+/// the socket the unit holds and the one the daemons connect to share one definition.
 pub(crate) fn answerer_install(verified: &VerifiedSource) -> Option<AnswererInstall> {
     let channel = minvmd::net::answerer::resolve_channel_sock();
     let operator = operator_name();
-    // The detection already turned an unresolved operator into an
-    // unavailable step ([`require_operator_account`]); an account gone
-    // since is left out the same way, never owned by a stand-in uid.
+    // An account gone since the detection is left out, never owned by a stand-in uid.
     let Some(operator_uid) = account_uid(&operator) else {
         tracing::warn!(
             "the answerer service step is left out of the advisory: {}",
@@ -2090,11 +1596,8 @@ pub(crate) fn answerer_install(verified: &VerifiedSource) -> Option<AnswererInst
     Some(install)
 }
 
-/// The first value of `install` the root script could not carry inside
-/// its double quotes — any quote, `$`, backtick, backslash or line break
-/// in an interpolated path would end that quoting context, or expand, in
-/// a root-run script. `None` when every
-/// value is safe to render.
+/// The first value of `install` that would end the root script's double quoting or expand inside
+/// it: any quote, `$`, backtick, backslash or line break.
 fn unquotable_value(install: &AnswererInstall) -> Option<&str> {
     let unsafe_char = |c: char| matches!(c, '\'' | '"' | '$' | '`' | '\\' | '\n' | '\r' | '\0');
     [
@@ -2109,39 +1612,27 @@ fn unquotable_value(install: &AnswererInstall) -> Option<&str> {
     .find(|value| value.chars().any(unsafe_char))
 }
 
-/// The Developer ID team the release signs `minzoned` with, compiled in
-/// from `MINIMAL_ZONED_TEAMID` by the release build of this CLI — the
-/// `<TEAMID>` of [`answerer_requirement`]. A release build without it
-/// carries no signing identity and offers no answerer step on macOS (see
-/// [`macos_answerer_requirement`]); there is no fallback to a bare
-/// `codesign --strict`, which any ad-hoc signature passes.
+/// The Developer ID team the release signs `minzoned` with, compiled in from
+/// `MINIMAL_ZONED_TEAMID`. A release build without it offers no answerer step on macOS
+/// ([`macos_answerer_requirement`]), because a bare `codesign --strict` passes any ad-hoc
+/// signature.
 #[cfg(all(target_os = "macos", not(any(test, debug_assertions))))]
 const ANSWERER_SIGNING_TEAMID: Option<&str> = option_env!("MINIMAL_ZONED_TEAMID");
 
-/// The code-signing identifier the release signs `minzoned` under
-/// (`codesign --identifier`), compiled in from `MINIMAL_ZONED_IDENTIFIER`
-/// beside [`ANSWERER_SIGNING_TEAMID`] and required the same way.
+/// The code-signing identifier the release signs `minzoned` under, compiled in from
+/// `MINIMAL_ZONED_IDENTIFIER` and required the same way as [`ANSWERER_SIGNING_TEAMID`].
 #[cfg(all(target_os = "macos", not(any(test, debug_assertions))))]
 const ANSWERER_SIGNING_IDENTIFIER: Option<&str> = option_env!("MINIMAL_ZONED_IDENTIFIER");
 
-/// The reason the step is unavailable when this machine has no
-/// `minzoned` to copy: the release this `min` came from shipped none
-/// beside it, and none is on `PATH`.
 const ANSWERER_NOT_SHIPPED: &str = "this release ships no minzoned";
 
-/// The reason the step is unavailable on a macOS release build that was
-/// compiled without [`ANSWERER_SIGNING_TEAMID`] or
-/// [`ANSWERER_SIGNING_IDENTIFIER`]: there is no requirement to verify the
-/// copy source against, so nothing is offered.
 #[cfg(any(test, all(target_os = "macos", not(debug_assertions))))]
 const ANSWERER_NO_SIGNING_IDENTITY: &str = "this build carries no signing identity";
 
-/// The designated requirement `minzoned` must satisfy on macOS: signed
-/// by Apple's Developer ID chain (the intermediate's Developer ID marker,
-/// the leaf's Developer ID Application marker), by this team, under this
-/// identifier. `None` when either value holds anything but ASCII letters,
-/// digits, `.`, `-` or `_`: the requirement rides inside the privileged
-/// command's quotes, so a value that could end them is never rendered.
+/// The designated requirement `minzoned` must satisfy on macOS: signed by Apple's Developer ID
+/// chain, by this team, under this identifier. `None` when either value holds anything but ASCII
+/// letters, digits, `.`, `-` or `_`, because the requirement rides inside the privileged command's
+/// quotes.
 #[cfg(any(test, all(target_os = "macos", not(debug_assertions))))]
 fn answerer_requirement(teamid: &str, identifier: &str) -> Option<String> {
     let safe = |value: &str| {
@@ -2159,10 +1650,6 @@ fn answerer_requirement(teamid: &str, identifier: &str) -> Option<String> {
     })
 }
 
-/// The requirement a macOS release build checks the copy source against,
-/// from the signing identity compiled into it — or, when none is, the
-/// named reason the step is unavailable. Pure over the two compiled-in
-/// values, so the no-identity arm is asserted in the suite.
 #[cfg(any(test, all(target_os = "macos", not(debug_assertions))))]
 fn macos_answerer_requirement(
     teamid: Option<&str>,
@@ -2174,66 +1661,39 @@ fn macos_answerer_requirement(
         .ok_or_else(|| SourceProblem::Unavailable(ANSWERER_NO_SIGNING_IDENTITY.to_string()))
 }
 
-/// The copy source the advisory verified, as the step renders it: the path,
-/// the SHA-256 of the bytes the verification read — the pin the privileged
-/// step re-hashes its root-owned copy against — and, on a macOS release
-/// build, the designated requirement the privileged step re-verifies the
-/// copy with ([`answerer_requirement`]).
+/// The copy source the advisory verified: its path, the SHA-256 the privileged step re-hashes its
+/// copy against, and on a macOS release build the requirement it re-verifies the copy with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct VerifiedSource {
-    /// The `minzoned` the step copies.
     pub path: String,
-    /// Lowercase hex SHA-256 of the bytes verified at render time.
     pub sha256: String,
-    /// The other files of the app bundle the program sits in, each pinned
-    /// like the program ([`bundle_files_of`]). Empty when the source is a
-    /// bare program, as it is on Linux and in a dev build.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bundle: Vec<BundleFile>,
-    /// The designated requirement the root step re-checks the copy with;
-    /// `None` on Linux, where the hash pin is the identity, and in debug
-    /// and test builds.
+    /// `None` on Linux, where the hash pin is the identity, and in debug and test builds.
     pub requirement: Option<String>,
 }
 
-/// Why the copy source cannot be offered: refused, with the named check it
-/// failed, or unavailable, with the named reason no check could run. The
-/// identity check's `Ok` is the requirement the root step re-checks the
-/// copy with, where there is one ([`VerifiedSource::requirement`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SourceProblem {
-    /// The source failed the identity check; the reason names it.
     Refused(String),
-    /// No identity check can run, or there is no source to check; the
-    /// reason names why.
     Unavailable(String),
 }
 
-/// The bound on the user-side `codesign` run: a verification that wedges
-/// costs the read that ran it a few seconds, never the verb.
 #[cfg(all(target_os = "macos", not(any(test, debug_assertions))))]
 const ANSWERER_IDENTITY_BOUND: Duration = Duration::from_secs(5);
 
-/// The identity check on the copy source, run unprivileged before the step
-/// is offered. It is a pre-check only: the source sits beside `min` in a
-/// prefix its user can write, so the check that counts is the privileged
-/// step's own, on the root-owned copy (design §7.1, post-install custody).
-///
-/// On a macOS release build: `codesign --verify --strict -R` against the
-/// Developer ID requirement this build carries ([`answerer_requirement`]),
-/// or unavailable when it carries none. On Linux the identity is the
-/// SHA-256 pin alone ([`answerer_step_with_source`]); link-cleanliness is
-/// proven at release (`scripts/check-zoned-links.sh`), not here.
-///
-/// Skipped for debug and test builds under the same gate as the
-/// channel-path override (`debug_path_override` in minvmd's answerer
-/// module): a dev tree's binaries carry no Developer ID signature.
+/// The identity check on the copy source, run unprivileged before the step is offered. It is a
+/// pre-check only, because the source sits beside `min` in a prefix its user can write, so the check
+/// that counts is the privileged step's own on the root-owned copy. On a macOS release build it runs
+/// `codesign --verify --strict -R` against the requirement this build carries
+/// ([`answerer_requirement`]) and is unavailable when it carries none. On Linux the identity is the
+/// SHA-256 pin alone. Debug and test builds skip it, because a dev tree's binaries carry no
+/// Developer ID signature.
 #[cfg(any(test, debug_assertions))]
 async fn answerer_source_identity(_source: String) -> Result<Option<String>, SourceProblem> {
     Ok(None)
 }
 
-/// The macOS release half of [`answerer_source_identity`].
 #[cfg(all(target_os = "macos", not(any(test, debug_assertions))))]
 async fn answerer_source_identity(source: String) -> Result<Option<String>, SourceProblem> {
     let requirement =
@@ -2266,29 +1726,21 @@ async fn answerer_source_identity(source: String) -> Result<Option<String>, Sour
     }
 }
 
-/// The Linux release half of [`answerer_source_identity`]: no signature to
-/// check, so the source is verified by the SHA-256 pin alone.
 #[cfg(all(not(target_os = "macos"), not(any(test, debug_assertions))))]
 async fn answerer_source_identity(_source: String) -> Result<Option<String>, SourceProblem> {
     Ok(None)
 }
 
-/// The lowercase hex SHA-256 of `path`'s bytes.
 pub(crate) async fn sha256_of(path: &str) -> std::io::Result<String> {
     use sha2::Digest as _;
     let bytes = tokio::fs::read(path).await?;
     Ok(hex::encode(sha2::Sha256::digest(&bytes)))
 }
 
-/// The answerer step with its copy source's verdict folded in — the half of
-/// [`read_answerer_step`] that runs after the service state is read, with
-/// the identity check injected so the suite drives it without a real
-/// `codesign`. Only a step that would carry the copy is touched: a held or
-/// not-offered step comes back as it went in. Otherwise the source is
-/// unavailable (none shipped, or no identity to check it by), refused (it
-/// failed the check), or verified — and only a verified source is pinned:
-/// its bytes are hashed after the check passes, and the privileged step
-/// refuses a copy whose hash differs. A source inside an app bundle has the
+/// The answerer step with its copy source's verdict folded in, with the identity check injected. A
+/// held or not-offered step comes back as it went in. Otherwise the source is unavailable, refused,
+/// or verified, and only a verified source is pinned: its bytes are hashed after the check passes,
+/// and the privileged step refuses a copy whose hash differs. A source inside an app bundle has the
 /// bundle's other files pinned with it.
 pub(crate) async fn answerer_step_with_source<F, Fut>(
     step: AnswererStep,
@@ -2337,20 +1789,14 @@ where
     }
 }
 
-/// The deadline on the installed copy's one protocol probe: the second
-/// the detection's other bounded reads carry, so a copy that wedges —
-/// or a program from before the probe, one that starts serving instead
-/// of answering — costs one second of the verb that read it, never the
-/// verb itself.
+/// The deadline on the installed copy's one protocol probe, so a copy that wedges or starts serving
+/// instead of answering costs the verb one second and never hangs it.
 const ANSWERER_VERSION_PROBE_BOUND: Duration = Duration::from_secs(1);
 
-/// The channel protocol version the installed copy speaks, asked of the
-/// copy itself: `{ANSWERER_PROGRAM_PATH} --protocol-version`,
-/// which prints the version and exits — never serving, never binding.
-/// `None` when the copy is missing, does not answer within
-/// [`ANSWERER_VERSION_PROBE_BOUND`], or does not name a number: a program from
-/// before the probe reads the same as one that speaks no protocol, and
-/// the advisory re-runs the step for both.
+/// The channel protocol version the installed copy speaks, asked of the copy itself with
+/// `--protocol-version`, which prints the version and exits. `None` when the copy is missing, does
+/// not answer within [`ANSWERER_VERSION_PROBE_BOUND`], or does not print a number, and the advisory
+/// re-runs the step for each.
 async fn installed_protocol_version() -> Option<u32> {
     let output = tokio::time::timeout(
         ANSWERER_VERSION_PROBE_BOUND,
@@ -2371,14 +1817,8 @@ async fn installed_protocol_version() -> Option<u32> {
     String::from_utf8(output.stdout).ok()?.trim().parse().ok()
 }
 
-/// The answerer service's step on this host, read where the hook is
-/// detected (NET-122's host service): the program copy's and the unit
-/// files' presence, owner and mode; every directory component of their
-/// paths, from `/` down; the program the unit names; and the channel
-/// protocol version the installed copy speaks, asked of the copy itself.
-/// Read-only, bounded, and nothing prompts: the same discipline as the
-/// range step it sits beside, and the command that fixes what it finds
-/// is the user's to run, never the session start's.
+/// The answerer service's step on this host, read where the hook is detected. Read-only, bounded,
+/// and nothing prompts.
 pub(crate) async fn read_answerer_step() -> AnswererStep {
     read_answerer_step_with_job(answerer_job().await).await
 }
@@ -2460,43 +1900,32 @@ pub(crate) async fn read_answerer_step_with_job(job: AnswererJob) -> AnswererSte
     if matches!(step, AnswererStep::SourceUnavailable { .. }) {
         return step;
     }
-    // The copy source's identity, only when the step would carry the copy
-    // (NET-122's privileged step copies this program as root): checked
-    // unprivileged before the step is ever offered, and pinned by hash for
-    // the privileged step to re-check ([`answerer_step_with_source`]).
+    // The copy source's identity is checked unprivileged, and only when the step would carry the
+    // copy. The source is pinned by hash for the privileged step to re-check.
     answerer_step_with_source(step, shipped, answerer_source_identity).await
 }
 
-/// `/etc/resolv.conf`: the file every host process's lookup reads (through
-/// the `dns` NSS module), and so the one that must name resolved's stub for
-/// the routing-domain link to matter to host processes at all.
+/// The file every host lookup reads, so the one that must name resolved's stub for the
+/// routing-domain link to matter to host processes.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const RESOLV_CONF: &str = "/etc/resolv.conf";
 
-/// systemd-resolved's stub address, as `/etc/resolv.conf` names it on every
-/// host resolved serves.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const RESOLVED_STUB: &str = "127.0.0.53";
 
-/// `/etc/nsswitch.conf`: the file that names the sources a host lookup
-/// consults, in the order it consults them — the routing the stub-bypass
-/// blocker reads before it decides a foreign `/etc/resolv.conf` can keep
-/// this host's lookups from systemd-resolved.
+/// The file that names the sources a host lookup consults, which the stub-bypass blocker reads
+/// before it decides a foreign `/etc/resolv.conf` can keep lookups from systemd-resolved.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const NSSWITCH_CONF: &str = "/etc/nsswitch.conf";
 
-/// The `resolve` NSS source's module, by the exact name glibc dlopen's for
-/// it: the file whose presence makes a `resolve` entry in the `hosts:` chain
-/// a source host lookups can consult at all.
+/// The `resolve` NSS source's module, which glibc dlopens for a `resolve` entry in the `hosts:`
+/// chain.
 #[cfg(any(test, not(target_os = "macos")))]
 const NSS_RESOLVE_MODULE: &str = "libnss_resolve.so.2";
 
-/// The directories glibc finds NSS service modules in, on the layouts the
-/// shipped hosts run: Debian and Ubuntu's multiarch directories, then the
-/// `/usr/lib64` layout Fedora and Alpine use, then the unmerged `/lib` and
-/// the plain `/usr/lib` of a 32-bit host. A host with the module somewhere
-/// else keeps the blocker — the safe arm, naming no command rather than
-/// naming one this cannot prove the chain reaches.
+/// The directories glibc finds NSS service modules in on the supported layouts. A host with the
+/// module elsewhere keeps the blocker, the safe arm: it names no command rather than one this cannot
+/// prove the chain reaches.
 #[cfg(any(test, not(target_os = "macos")))]
 const NSS_MODULE_DIRS: &[&str] = &[
     "/usr/lib/x86_64-linux-gnu",
@@ -2510,40 +1939,28 @@ const NSS_MODULE_DIRS: &[&str] = &[
     "/usr/lib",
 ];
 
-/// The state of the host resolver's hook for [`ZONE`]: what was read, and
-/// the port it points the zone's lookups at, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Hook {
     /// What was read: the resolver file (macOS), the link carrying the
     /// routing domain (Linux), or the reason nothing could be read.
     pub source: String,
-    /// The port the hook points the zone's lookups at, when the state
-    /// names one.
     pub port: Option<u16>,
-    /// One line describing the state, for the advisory and the bundle.
     pub detail: String,
     /// The unit that re-applies the hook at every boot, where the host's
     /// hook needs one (Linux).
     pub boot_unit: BootUnit,
 }
 
-/// The state of the unit that re-applies the Linux hook at every boot
-/// ([`ZONE_LINK_SYSTEMD_UNIT`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub(crate) enum BootUnit {
     /// Not read: this host's hook survives a restart on its own (macOS's
     /// resolver file), or nothing read it.
     #[default]
     NotRead,
-    /// The unit file or its enable link is not there.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Absent,
-    /// The unit is installed and enabled, pointing the link at `port`.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    Installed {
-        /// The answerer port the unit's `resolvectl dns` line names.
-        port: Option<u16>,
-    },
+    Installed { port: Option<u16> },
 }
 
 impl Hook {
@@ -2565,7 +1982,6 @@ impl Hook {
         }
     }
 
-    /// This hook with the boot unit's state beside it.
     #[cfg(any(test, not(target_os = "macos")))]
     pub(crate) fn with_boot_unit(self, boot_unit: BootUnit) -> Self {
         Hook { boot_unit, ..self }
@@ -2582,9 +1998,7 @@ impl Hook {
         }
     }
 
-    /// Whether this hook routes [`ZONE`] lookups to the answerer on
-    /// `answerer_port` — the one condition NET-122's advisory stays quiet
-    /// under (once the interim is out of the picture).
+    /// Whether this hook routes [`ZONE`] lookups to the answerer on `answerer_port`.
     pub(crate) fn routes(&self, answerer_port: u16) -> bool {
         self.port == Some(answerer_port)
     }
@@ -2600,9 +2014,7 @@ fn directive<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// The macOS hook: parse a `/etc/resolver/min.internal` file's contents
-/// (or `None` for its absence) into a [`Hook`]. Pure, so it is unit-tested
-/// on every platform the suite runs on.
+/// The macOS hook: parses a `/etc/resolver/min.internal` file's contents, `None` for its absence.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn resolver_file_hook(contents: Option<&str>) -> Hook {
     let Some(text) = contents else {
@@ -2686,9 +2098,8 @@ fn answerer_port_on_link(dns_output: &str, link: &str) -> Option<u16> {
     None
 }
 
-/// The Linux hook: parse `resolvectl domain` and `resolvectl dns` output
-/// (either `None` when the call could not be made) into a [`Hook`]. Pure,
-/// so it is unit-tested on every platform the suite runs on.
+/// The Linux hook: parses `resolvectl domain` and `resolvectl dns` output, each `None` when the call
+/// could not be made.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn routing_domain_hook(domain_output: Option<&str>, dns_output: Option<&str>) -> Hook {
     let Some(domain_output) = domain_output else {
@@ -2731,21 +2142,14 @@ pub(crate) fn routing_domain_hook(domain_output: Option<&str>, dns_output: Optio
     }
 }
 
-/// What an `nsswitch.conf` action rule makes the chain do after the source
-/// it follows reports a status.
 #[cfg(any(test, not(target_os = "macos")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChainAction {
-    /// Stop the walk and return what this source reported.
     Return,
-    /// Walk on to the next source.
     Continue,
-    /// Take this source's answer and walk on anyway.
     Merge,
 }
 
-/// One status an NSS source reports for a lookup, as `nsswitch.conf`'s
-/// action rules name them.
 #[cfg(any(test, not(target_os = "macos")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LookupStatus {
@@ -2755,12 +2159,9 @@ enum LookupStatus {
     TryAgain,
 }
 
-// The NSS-chain machinery (this impl, `HostsRule`'s and `HostsSource`'s, the
-// parsers below) is Linux-only, but gated `any(test, …)` so the suite unit-
-// tests it everywhere — the macOS unit lane builds this crate's *lib* with
-// no test cfg (`cargo test -p minimal` is off there: the CLI's dev-deps pull
-// the Linux-only daemon), so the three impls carry the same cfg as their
-// types or that lane dies on `cannot find type`.
+// The NSS-chain types and their impls are gated `any(test, ...)` and not only non-macOS, so the
+// suite tests them everywhere. The macOS lib build has no test cfg, so the impls need the same cfg
+// as their types or it fails on `cannot find type`.
 #[cfg(any(test, not(target_os = "macos")))]
 impl LookupStatus {
     /// The statuses a source that does not hold the zone's names can report
@@ -2785,10 +2186,8 @@ impl LookupStatus {
     }
 }
 
-/// One `[STATUS=action]` rule of `nsswitch.conf`, the `!` negation included.
 #[cfg(any(test, not(target_os = "macos")))]
 struct HostsRule {
-    /// The status the rule names, or `None` when it names none.
     status: Option<LookupStatus>,
     /// Whether the rule decides every status *but* the one it names.
     negated: bool,
@@ -2797,8 +2196,6 @@ struct HostsRule {
 
 #[cfg(any(test, not(target_os = "macos")))]
 impl HostsRule {
-    /// Whether this rule is the one that decides `status`: a plain rule
-    /// decides the status it names, a negated one every status except it.
     fn decides(&self, status: LookupStatus) -> bool {
         match self.status {
             None => true,
@@ -2807,8 +2204,6 @@ impl HostsRule {
     }
 }
 
-/// One source of an `nsswitch.conf` `hosts:` chain: its name and the action
-/// rules written after it.
 #[cfg(any(test, not(target_os = "macos")))]
 struct HostsSource {
     name: String,
@@ -2834,8 +2229,6 @@ impl HostsSource {
         action
     }
 
-    /// Whether a lookup this source cannot answer walks on to the next one:
-    /// every miss continues, the defaults included.
     fn passes_a_miss_by(&self) -> bool {
         LookupStatus::misses()
             .iter()
@@ -2903,24 +2296,16 @@ fn hosts_chain(nsswitch: &str) -> Option<Vec<HostsSource>> {
     Some(chain)
 }
 
-/// Whether this host's `hosts:` lookups consult systemd-resolved — the fact
-/// that decides a foreign `/etc/resolv.conf` is not the bypass it looks like.
-/// The `resolve` NSS source asks resolved directly, never the file's
-/// servers, so where a lookup reaches it, a host process's question reaches
-/// resolved however the file is written and the routing-domain command
-/// works.
+/// Whether this host's `hosts:` lookups consult systemd-resolved, which decides that a foreign
+/// `/etc/resolv.conf` is not the bypass it looks like. The `resolve` NSS source asks resolved
+/// directly, never the file's servers.
 ///
-/// Proved only in its strictest form, because what this clears is the
-/// blocker that withholds NET-122's command: `resolve` is in the chain and
-/// its module is installed; the walk reaches it — nothing before it asks
-/// `/etc/resolv.conf`'s servers (`dns`, the bypass this names, whose answer
-/// or search-domain guess could end the walk before resolved is asked), and
-/// no rule before it returns on a miss; and the walk stops where it answers
-/// (`[SUCCESS=continue]` lets the sources after it answer after resolved
-/// already has). Anything else — a chain with no `resolve`, a missing
-/// module, a rule that passes it by, or no chain this could read at all —
-/// leaves the blocker standing, so the advisory withholds a command it
-/// cannot prove works rather than naming one that does nothing.
+/// Proved only in its strictest form. `resolve` is in the chain and its module is installed. The
+/// walk reaches it: nothing before it is `dns`, whose answer or search-domain guess could end the
+/// walk before resolved is asked, and no rule before it returns on a miss. The walk stops where it
+/// answers, because `[SUCCESS=continue]` lets later sources answer after resolved already has.
+/// Anything else leaves the blocker standing, so the advisory withholds a command it cannot prove
+/// works.
 #[cfg(any(test, not(target_os = "macos")))]
 fn lookups_reach_resolved(nsswitch: Option<&str>, module_installed: bool) -> bool {
     let Some(chain) = nsswitch.and_then(hosts_chain) else {
@@ -2936,8 +2321,6 @@ fn lookups_reach_resolved(nsswitch: Option<&str>, module_installed: bool) -> boo
             .all(|source| source.name != "dns" && source.passes_a_miss_by())
 }
 
-/// The paths the `resolve` source's module could be installed at, in the
-/// order they are tried.
 #[cfg(any(test, not(target_os = "macos")))]
 fn resolve_module_candidates() -> impl Iterator<Item = String> {
     NSS_MODULE_DIRS
@@ -2945,13 +2328,10 @@ fn resolve_module_candidates() -> impl Iterator<Item = String> {
         .map(|dir| format!("{dir}/{NSS_RESOLVE_MODULE}"))
 }
 
-/// Whether the `resolve` source's module is installed where glibc finds it:
-/// one `stat` per candidate directory, read-only. glibc dlopen's
-/// `libnss_<source>.so.2` for every source the chain names, and a missing
-/// module reads as UNAVAIL — the walk passes `resolve` by and lands on the
-/// foreign `/etc/resolv.conf` servers, which is exactly the bypass the
-/// blocker names, so a chain that names `resolve` without the module
-/// clears nothing.
+/// Whether the `resolve` source's module is installed where glibc finds it, by one read-only `stat`
+/// per candidate directory. glibc dlopens `libnss_<source>.so.2` for every source the chain names,
+/// and a missing module reads as UNAVAIL: the walk passes `resolve` by and lands on the foreign
+/// `/etc/resolv.conf` servers, so a chain that names `resolve` without the module clears nothing.
 #[cfg(not(target_os = "macos"))]
 async fn resolve_module_installed() -> bool {
     for path in resolve_module_candidates() {
@@ -2962,23 +2342,15 @@ async fn resolve_module_installed() -> bool {
     false
 }
 
-/// Why no routing-domain command would reach this host's lookups, when none
-/// would: `/etc/resolv.conf` names a resolver other than systemd-resolved's
-/// stub, and the `hosts:` chain a host lookup walks does not consult
-/// `nss-resolve` first, so the lookup never travels through resolved and a
-/// link's routing domain — however exactly it is configured — never applies
-/// to it. The command NET-122's advisory names configures resolved; on this
-/// host that is configuration nothing consults, so the advisory says this
-/// instead of naming it.
+/// Why no routing-domain command would reach this host's lookups, when none would: `/etc/resolv.conf`
+/// names a resolver other than systemd-resolved's stub, and the `hosts:` chain does not consult
+/// `nss-resolve` first, so the lookup never travels through resolved and a link's routing domain
+/// never applies to it.
 ///
-/// `domain_read` is whether `resolvectl domain` answered: a host with no
-/// resolved at all has no routing-domain command to withhold, so the blocker
-/// is absent there. Also `None` when the stub is named (the command works,
-/// alone or beside foreign servers — glibc asks every listed resolver), when
-/// the file could not be read or names nothing, and when the chain consults
-/// `nss-resolve` (see [`lookups_reach_resolved`]): there the command reaches
-/// host lookups whatever the file names. Pure over the reads, so it is
-/// unit-tested on every platform the suite runs on.
+/// `domain_read` is whether `resolvectl domain` answered: a host with no resolved has no command to
+/// withhold. Also `None` when the stub is named (the command works, alone or beside foreign servers,
+/// because glibc asks every listed resolver), when the file could not be read or names nothing, and
+/// when the chain consults `nss-resolve` ([`lookups_reach_resolved`]).
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn stub_bypass_blocker(
     domain_read: Option<&str>,
@@ -3016,44 +2388,23 @@ pub(crate) fn stub_bypass_blocker(
     ))
 }
 
-/// How long the detection's two `resolvectl` queries may take between
-/// them before detection gives up on both: the deadline is the *pair's*,
-/// paid once — the queries run together ([`host_detection`]), so a wedged
-/// systemd-resolved costs the verb that reads this one wait, not one wait
-/// per query. A healthy systemd-resolved answers in milliseconds, but a
-/// wedged one — or its D-Bus bus — blocks each call indefinitely, and the
-/// session start this deadline was sized for must neither prompt nor hang;
-/// a query the deadline outlives reads as absent, the arm the
-/// advisory is safe under, instead of wedging the activate. Generous on
-/// purpose: a loaded host's slow-but-healthy query must not misread. The
-/// queries this bounds run on Linux; macOS's detection is one file read
-/// that carries no deadline.
+/// The deadline for the detection's two `resolvectl` queries together, paid once because they run
+/// together ([`host_detection`]). A wedged systemd-resolved or its D-Bus bus blocks each call
+/// indefinitely, so a query the deadline outlives reads as absent, the arm the advisory is safe
+/// under, instead of wedging the activate. It is generous so a loaded host's slow query does not
+/// misread. macOS's detection is one file read with no deadline.
 const RESOLVECTL_BOUND: Duration = Duration::from_secs(5);
 
-/// The same deadline sized for the verb that must not wait:
-/// [`ls_detection`] — `min ls`'s form of the same detection — reads under
-/// this one. The list is the most frequently-invoked verb, run in loops
-/// and from shell prompts, and its read of the host's resolver must stay
-/// a status read, not a wait, so this is the deadline the list's own
-/// host-side subprocess probes already carry (`minimal-client`'s
-/// `GIT_PROBE_TIMEOUT`: "a list response must stay fast even when a
-/// session's project sits on a wedged filesystem"). A wedged
-/// systemd-resolved costs a `min ls` this one second — not the session
-/// start's five, and not ten when its two queries each pay that five —
-/// and a read the deadline outlives reads as absent, which is the
-/// proxy's arm: the verdict that cannot strand the user (NET-019 keeps
-/// the proxy serving), and the verdict a wedged resolver genuinely
-/// leaves. The queries this bounds run on Linux; macOS's detection is one
-/// file read that carries no deadline.
+/// The same deadline for [`ls_detection`], `min ls`'s form of the detection. `min ls` runs in loops
+/// and from shell prompts and must stay a status read, so this matches the list's own host-side
+/// probes (`GIT_PROBE_TIMEOUT` in `minimal-client`). A read the deadline outlives reads as absent,
+/// the proxy's arm, which cannot strand the user. macOS's detection is one file read with no
+/// deadline.
 const LIST_RESOLVECTL_BOUND: Duration = Duration::from_secs(1);
 
-/// One read-only query of `program`, or `None` when the binary is missing,
-/// the call failed, or its output is not UTF-8. Reading through
-/// systemd-resolved's read API writes nothing, so it cannot prompt.
-/// `kill_on_drop` reaps a query the caller's deadline abandons — the
-/// deadline itself is the caller's, over the pair of queries
-/// [`host_detection`] makes — so a wedged call leaves no process behind
-/// on the host it hung.
+/// One read-only query of `program`, or `None` when the binary is missing, the call failed, or its
+/// output is not UTF-8. `kill_on_drop` reaps a query the caller's deadline abandons, so a wedged
+/// call leaves no process behind.
 #[cfg(any(test, not(target_os = "macos")))]
 async fn query(program: &str, args: &[&str]) -> Option<String> {
     let output = tokio::process::Command::new(program)
@@ -3071,34 +2422,20 @@ async fn query(program: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-/// [`query`] under `bound`: the form the deadline's mechanism is tested
-/// in. The production reads run the pair under one deadline instead
-/// ([`host_detection`]); this stays the seam that proves the mechanism —
-/// a call that outlives its bound reads as absent and leaves nothing
-/// behind on the host it hung.
 #[cfg(all(test, not(target_os = "macos")))]
 async fn bounded_query(program: &str, args: &[&str], bound: Duration) -> Option<String> {
-    // A query that outlived its bound reads as absent.
     tokio::time::timeout(bound, query(program, args))
         .await
         .unwrap_or_default()
 }
 
-/// The query program a test installed in place of `resolvectl`, when one is
-/// installed. A wedged `resolvectl`, or a slow-but-healthy one, is not a
-/// state this host can be put in, so the tests that need one write a
-/// stand-in script and install its path here — the same stand-in discipline
-/// the daemon's tests use for their loopback probe. Process-global: under
-/// libtest the tests of one binary share a process, so the tests that use
-/// it hold the stand-in mutex in the tests module below for the whole
-/// install→assert→clear window; the other detection readers assert on no
-/// particular arm, so a stand-in they read by accident is a slower pass,
-/// not a wrong one.
+/// The query program a test installed in place of `resolvectl`. Process-global, so the tests that
+/// use it hold the stand-in mutex in the tests module for the whole install, assert and clear
+/// window. The other detection readers assert on no particular arm, so a stand-in they read by
+/// accident is a slower pass, not a wrong one.
 #[cfg(all(test, not(target_os = "macos")))]
 static QUERY_STANDIN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// The program the detection's queries run: `resolvectl`, or the stand-in
-/// a test installed.
 #[cfg(all(test, not(target_os = "macos")))]
 fn query_program() -> String {
     QUERY_STANDIN
@@ -3108,68 +2445,41 @@ fn query_program() -> String {
         .unwrap_or_else(|| "resolvectl".to_string())
 }
 
-/// Reads the host's current hook state (NET-122's detection proper), the
-/// reason no zone command would reach this host's lookups, when there is
-/// one, and the range step this host's OS carries — its unit's state and
-/// custody where it installs one, the no-step state where it does not
-/// (NET-123's privileged step, checked where the hook is detected). The
-/// three facts are one read of one host: the advisory, the verdict, the
-/// session-start log line and the bundle all draw from it and cannot
-/// disagree about the host. Detection is read-only and never prompts: on
-/// Linux, two `resolvectl` queries under one [`RESOLVECTL_BOUND`] deadline
-/// — run together, so the deadline is paid once, and a wedged
-/// systemd-resolved reads as absent rather than hanging the activate —
-/// and three file reads; on macOS, one file read and the range unit's
-/// custody facts.
+/// Reads the host's hook state, the reason no zone command would reach this host's lookups when
+/// there is one, and the range step this host's OS carries. These are one read of one host, so the
+/// advisory, the log line and the bundle cannot disagree about it. It is read-only and never
+/// prompts. On Linux it runs two `resolvectl` queries together under one [`RESOLVECTL_BOUND`]
+/// deadline, so a wedged systemd-resolved reads as absent rather than hanging the activate, and
+/// three file reads.
 pub(crate) async fn session_detection() -> (Hook, Option<String>, RangeStep) {
     host_detection(RESOLVECTL_BOUND).await
 }
 
-/// The deadline on the macOS range-unit read's one `launchctl print`: the
-/// list's second, on both verbs, since the call is the same and a wedged
-/// launchd must cost neither a wait.
+/// The deadline on the range-unit read's one `launchctl print`, so a wedged launchd costs neither
+/// verb a wait.
 const LAUNCHCTL_BOUND: Duration = Duration::from_secs(1);
 
-/// [`session_detection`] at [`LIST_RESOLVECTL_BOUND`], the deadline the
-/// list's read carries: `min ls` is the most frequently-invoked verb, so
-/// the same host state it reads must not make it a wait — the verdict a
-/// wedged systemd-resolved leaves is decided inside this one second, and
-/// it is the proxy's arm, the one that cannot strand the user, so the
-/// worst a wedged resolver costs a list is a second, never the session
-/// start's five.
+/// [`session_detection`] at [`LIST_RESOLVECTL_BOUND`], so a wedged systemd-resolved costs `min ls`
+/// at most a second.
 async fn ls_detection() -> (Hook, Option<String>, RangeStep) {
     host_detection(LIST_RESOLVECTL_BOUND).await
 }
 
 #[cfg(target_os = "macos")]
 async fn host_detection(_bound: Duration) -> (Hook, Option<String>, RangeStep) {
-    // macOS's resolver consults the resolver file directly — there is no
-    // stub for host lookups to bypass, so nothing can block the command;
-    // the range unit's one `launchctl print` carries its own
-    // [`LAUNCHCTL_BOUND`], so this read never waits on launchd.
-    (
-        host_hook().await,
-        None,
-        // The range unit's state and custody, read beside the hook: the
-        // same read-only detection, no prompt, and the facts the advisory
-        // and the bundle draw on. The range's own presence stays the bind
-        // probe's fact (see [`live_name_surface_with_range_at`]).
-        read_range_step().await,
-    )
+    // macOS's resolver consults the resolver file directly, so there is no stub to bypass and
+    // nothing can block the command.
+    (host_hook().await, None, read_range_step().await)
 }
 
 #[cfg(not(target_os = "macos"))]
 async fn host_detection(bound: Duration) -> (Hook, Option<String>, RangeStep) {
-    // The queries' program: the stand-in a test installed, else
-    // `resolvectl` itself.
     #[cfg(test)]
     let program = query_program();
     #[cfg(not(test))]
     let program = "resolvectl".to_string();
-    // Both queries under the one deadline, run together: the deadline is
-    // the pair's, paid once, so a wedged systemd-resolved costs the verb
-    // that reads this one wait — not one per query — and a pair that
-    // outlives it reads as absent, both queries reaped where they hang.
+    // One deadline for both queries, run together, so a wedged systemd-resolved costs one wait and
+    // both queries are reaped where they hang.
     let (domain, dns) = tokio::time::timeout(bound, async {
         tokio::join!(query(&program, &["domain"]), query(&program, &["dns"]))
     })
@@ -3187,11 +2497,6 @@ async fn host_detection(bound: Duration) -> (Hook, Option<String>, RangeStep) {
             nsswitch.as_deref(),
             resolve_module,
         ),
-        // No range step on this host: `lo` carries the whole `127/8`, so
-        // the command's job ends at the resolver. Read through
-        // [`read_range_step`] — the one place the platform's step is
-        // decided — so the state the detection reports is the same fact
-        // the advisory and the render parameterize on.
         read_range_step().await,
     )
 }
@@ -3205,23 +2510,15 @@ async fn host_hook() -> Hook {
     }
 }
 
-/// The lines every host-setup script opens with: the interpreter, the
-/// sentence that says what the script does, how to run it, and `set -eu`.
-/// `what` is that sentence, without its final period: the lead-in
-/// [`macos_command`] and [`linux_command`] pick for the steps they carry,
-/// or the removal [`undo_command`] renders. `verb` is the `min` invocation
-/// that prints the script.
+/// The lines every host-setup script opens with: the interpreter, a sentence saying what the script
+/// does and how to run it, and `set -eu`. `what` is that sentence without its final period, and
+/// `shown_by` is the `min` invocation that prints the script.
 ///
-/// `set -e` stops the script at the first step that fails, and every step
-/// is its own statement — never part of an `&&` list, where POSIX ignores
-/// `-e` for every command but the last, so a step that failed inside one
-/// would short-circuit its list silently and the script would run on over
-/// a host it half-configured. `set -u` stops it at the first variable it
-/// reads unset. Every variable the scripts read is one the script itself
-/// set. The `min finalize-install` script runs each item's block in a
-/// subshell of its own under `set -e`, so there the first failure stops
-/// that item's block and the blocks after it still run
-/// (`cmd::finalize_install::Plan::script`).
+/// `set -e` stops the script at the first failing step, and every step is its own statement, never
+/// part of an `&&` list, where POSIX ignores `-e` for every command but the last. `set -u` stops it
+/// at the first unset variable, and every variable the scripts read is one the script set. The
+/// `min finalize-install` script runs each item's block in a subshell under `set -e`, so a failure
+/// stops that block and the blocks after it still run.
 pub(crate) fn script_header(what: &str, shown_by: &str) -> String {
     format!(
         "#!/bin/sh\n\
@@ -3231,50 +2528,30 @@ pub(crate) fn script_header(what: &str, shown_by: &str) -> String {
     )
 }
 
-/// The verb whose `--show --script` prints the install script, the one
-/// [`script_header`] names.
 pub(crate) const FINALIZE_SHOWN_BY: &str = "min finalize-install --show --script";
 
-/// The verb whose `--show --script` prints the removal script.
 pub(crate) const UNDO_SHOWN_BY: &str = "min finalize-install --undo --show --script";
 
-/// The exact script that points macOS's resolver at the answerer *and*
-/// installs the range unit that reserves the local range at boot — the one
-/// privileged step `min finalize-install` runs, carrying the range step
-/// NET-123's interim ends with (design §7.1: one script, one privilege
-/// elevation, for one host's configuration).
+/// The script that points macOS's resolver at the answerer and installs the range unit that
+/// reserves the local range at boot, as the one privileged step `min finalize-install` runs.
 ///
-/// The steps, in the order they run, each block under a comment that says
-/// what it does: make the three directories the files live in (`mkdir -p`
-/// because a stock host has no `/etc/resolver` until the first hook and no
-/// [`RANGE_PROGRAM_DIR`] either, and a re-run must not die on `File
-/// exists`), write the resolver file, then write the unit's program and its
-/// plist **from the bytes this script itself carries** — the heredoc bodies
-/// are the rendered [`range_program`] and [`RANGE_UNIT_PLIST`], under
-/// quoted delimiters (`<<\\…`) so nothing inside expands — so no staged
-/// copy, no `$PATH` lookup, no argument and no environment feeds either
-/// file. `chown root:wheel` and the `0755`/`0644` modes then converge both
-/// files to the exact state the custody checks ([`range_step_over`])
-/// verify, whatever a previous attempt or a tampered host left there. The
-/// boot step loads next: `launchctl bootout` of the old unit first —
-/// guarded, because a first run has nothing to boot out — then `bootstrap`
-/// loads the new unit into the system domain, where launchd starts it at
-/// once, asynchronously, so the range appears on the loopback within about
-/// a second of the script returning, and [`RANGE_UNIT_PLIST`]'s `RunAtLoad`
-/// re-applies it at every boot after. A re-run replaces the unit and
-/// re-runs the program rather than dying on a label collision.
+/// The directories are made with `mkdir -p`, because a stock host has no `/etc/resolver` or
+/// [`RANGE_PROGRAM_DIR`] and a re-run must not die on `File exists`. The unit's program and plist
+/// are written from bytes the script itself carries, under quoted heredoc delimiters so nothing
+/// expands, so no staged copy, `$PATH` lookup, argument or environment feeds either file.
+/// `chown root:wheel` and the `0755` and `0644` modes converge both files to the state the custody
+/// checks ([`range_step_over`]) verify, whatever a previous attempt or a tampered host left there.
+/// `launchctl bootout` of the old unit is guarded because a first run has nothing to boot out. Then
+/// `bootstrap` loads the new unit, which launchd starts at once and asynchronously, so the range
+/// appears within about a second, and `RunAtLoad` re-applies it at every boot. A re-run replaces the
+/// unit rather than dying on a label collision. Last, the script flushes the system resolver cache,
+/// each step `|| true`, so a negative answer cached before the resolver file existed does not
+/// outlive it.
 ///
-/// Last, the script flushes the system resolver cache
-/// (`dscacheutil -flushcache`, `killall -HUP mDNSResponder`, each
-/// `|| true`), so a negative answer cached before the resolver file existed
-/// does not outlive it.
-///
-/// Where the step installs the answerer, its verified copy runs before all
-/// of the above ([`macos_names_steps`]): the copy's checks are the ones that
-/// can refuse, so a refusal leaves no resolver file and no range behind.
-/// Where that copy is the answerer's app bundle, the range unit runs the
-/// program inside it ([`macos_range_bundle_steps`]) and carries no script
-/// of its own.
+/// Where the step installs the answerer, its verified copy runs first ([`macos_names_steps`]),
+/// because its checks can refuse and a refusal then leaves no resolver file and no range behind.
+/// Where that copy is the answerer's app bundle, the range unit runs the program inside it
+/// ([`macos_range_bundle_steps`]) and carries no script of its own.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn macos_command(port: u16, install: Option<&AnswererInstall>) -> String {
     let what = if install.is_some() {
@@ -3290,14 +2567,10 @@ pub(crate) fn macos_command(port: u16, install: Option<&AnswererInstall>) -> Str
     )
 }
 
-/// The steps of [`macos_command`] without its header: the block the
-/// finalize-install script carries for the names item, under the one
-/// header that script renders for every item.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn macos_names_steps(port: u16, install: Option<&AnswererInstall>) -> String {
-    // The copy goes first: its checks are the ones that can refuse, and
-    // nothing before them changes the host, so a refusal leaves no
-    // resolver file and no range behind.
+    // The copy goes first: its checks can refuse and nothing before them changes the host, so a
+    // refusal leaves no resolver file and no range behind.
     let mut script = String::new();
     if let Some(install) = install {
         script.push_str(&macos_answerer_copy_steps(install));
@@ -3310,15 +2583,11 @@ pub(crate) fn macos_names_steps(port: u16, install: Option<&AnswererInstall>) ->
          \n",
     ));
     match install {
-        // The step installed the app bundle: the range unit runs the
-        // program inside it.
         Some(install) if !install.bundle.is_empty() => {
             script.push_str(&macos_range_bundle_steps());
             script.push('\n');
             script.push_str(&macos_answerer_unit_steps(install));
         }
-        // A bare program, or none: the range unit runs the script this
-        // command carries.
         _ => {
             script.push_str(&macos_range_script_steps());
             if let Some(install) = install {
@@ -3327,9 +2596,8 @@ pub(crate) fn macos_names_steps(port: u16, install: Option<&AnswererInstall>) ->
             }
         }
     }
-    // The resolver file and the answerer are in place; configd loads the
-    // file on its own schedule and keeps its negative cache, so ask the
-    // system to re-read the first and drop the second.
+    // configd loads the file on its own schedule and keeps its negative cache, so ask the system to
+    // re-read the file and drop the cache.
     script.push_str(
         "\n\
          # Reload the resolver: the file is read on demand, and cached\n\
@@ -3340,10 +2608,6 @@ pub(crate) fn macos_names_steps(port: u16, install: Option<&AnswererInstall>) ->
     script
 }
 
-/// The range steps of [`macos_names_steps`] that install the unit with the
-/// script as its program: both files written from the bytes this command
-/// carries, converged to root's ownership and modes, and the unit loaded.
-/// The form a host takes when the step has no app bundle to install.
 #[cfg(any(test, target_os = "macos"))]
 fn macos_range_script_steps() -> String {
     let program = range_program();
@@ -3365,18 +2629,9 @@ fn macos_range_script_steps() -> String {
     )
 }
 
-/// The range steps of [`macos_names_steps`] that install the unit with the
-/// box-name service's program as its program ([`range_unit_bundle_plist`]):
-/// the plist written from the bytes this command carries and converged to
-/// root's ownership and mode, the old unit booted out, the script an
-/// earlier install left removed, and the unit loaded. They run after the
-/// bundle is in place ([`bundle_copy_steps`]), so the program the plist
-/// names is the verified, root-owned copy.
-///
-/// The unit's program is signed code inside the bundle, which is what
-/// lets macOS list the unit under the bundle's name; a script has no
-/// signature for it to read. The range the program applies is compiled into
-/// it, so the unit still reads no configuration.
+/// The plist names the program inside the bundle, so these steps run after the bundle is in place.
+/// That program is signed code in the bundle, which lets macOS list the unit under the bundle's
+/// name.
 #[cfg(any(test, target_os = "macos"))]
 fn macos_range_bundle_steps() -> String {
     let range = range_text();
@@ -3395,12 +2650,9 @@ fn macos_range_bundle_steps() -> String {
     )
 }
 
-/// How many quarter-second polls the step waits for the service's channel
-/// to come up once it starts the unit: 20, five seconds.
+/// Twenty quarter-second polls, five seconds, for the service's channel to come up.
 const UNIT_UP_POLLS: &str = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20";
 
-/// The `--control` arguments the handover verbs carry, each path
-/// double-quoted.
 fn control_args(install: &AnswererInstall) -> String {
     install
         .controls
@@ -3409,10 +2661,6 @@ fn control_args(install: &AnswererInstall) -> String {
         .collect()
 }
 
-/// The comment over the step that starts the answerer service: with
-/// daemons to ask (`controls` non-empty), they release the hook port
-/// first; with none, `start` alone. Either way the script then waits for
-/// the service to come up.
 fn handover_comment(controls: &str, start: &str) -> String {
     if controls.is_empty() {
         format!("# Start the service: {start}, and the script waits for it to come up.\n")
@@ -3424,12 +2672,6 @@ fn handover_comment(controls: &str, start: &str) -> String {
     }
 }
 
-/// The script's block that fails the answerer step: `cleanup`'s lines,
-/// which remove what the step installed, then — when the script knows any
-/// daemon — the copy's `release-cancel`, asking those daemons to re-bind
-/// their interims before the copy is removed, then the reason on stderr,
-/// and exit 1. Rendered after a `||`, so it runs only when the step before
-/// it failed.
 fn answerer_fail_block(
     install: &AnswererInstall,
     copy: &str,
@@ -3454,31 +2696,13 @@ fn answerer_fail_block(
     )
 }
 
-/// The privileged step's verified copy of the answerer program (design
-/// §7.1, post-install custody): the user-side checks ran on a source in a
-/// prefix its user can write, so these are the checks that count, run as
-/// root on the root-owned copy before anything names it. In order:
-///
-/// 1. `dir` and every ancestor of it, up to `/`, must be a root-owned
-///    directory with no group or other write. Otherwise someone
-///    else could swap the copy, or rename a directory on its path away,
-///    between the check and the rename. The step names the first offender
-///    and refuses before it copies anything.
-/// 2. `install` copies the source, root's and mode 0755, to an exclusive
-///    `mktemp` name inside `dir`.
-/// 3. The temp copy is hashed (`shasum -a 256` on macOS, `sha256sum` on
-///    Linux) and compared with the SHA-256 `min finalize-install` pinned when it
-///    verified the source; a mismatch removes the temp copy and exits
-///    non-zero naming both hashes.
-/// 4. On macOS, when the install carries a requirement, `codesign --verify
-///    --strict -R` re-verifies the temp copy against it.
-/// 5. The copy is renamed into `dest` atomically; the caller writes and
-///    loads the unit or plist only after this, naming only `dest`.
-///
-/// Nothing here touches the running service or the units, so a refusal
-/// leaves the host as it was. Every interpolated path is double-quoted,
-/// and [`unquotable_value`] has already refused any that could end the
-/// quote.
+/// Runs as root on the root-owned copy. `dir` and every ancestor up to `/` must be a root-owned
+/// directory with no group or other write, otherwise someone else could swap the copy or rename a
+/// directory on its path between the check and the rename. A hash mismatch against the pin removes
+/// the temp copy. Nothing here touches the running service or the units, so a refusal leaves the
+/// host as it was, and the caller writes the unit only after the rename, naming only `dest`. Every
+/// interpolated path is double-quoted, and [`unquotable_value`] has already refused any that could
+/// end the quote.
 fn verified_copy_steps(install: &AnswererInstall, dir: &str, dest: &str, macos: bool) -> String {
     let (group, hash) = if macos {
         ("wheel", "shasum -a 256")
@@ -3517,34 +2741,18 @@ fn verified_copy_steps(install: &AnswererInstall, dir: &str, dest: &str, macos: 
     )
 }
 
-/// How many symbolic links [`root_dir_steps`] follows on one path before it
-/// refuses: the walk ends on a loop, and on a chain no host needs.
+/// Bounds the symbolic links [`root_dir_steps`] follows on one path, so a loop ends the walk.
 const ROOT_DIR_MAX_LINKS: u32 = 40;
 
-/// The shell function every root-owned destination check calls:
-/// `minimal_root_dirs <dir> <what>` walks `<dir>` and every ancestor up to
-/// `/`, refusing at the first component that fails, and the refusal says
-/// that `<what>` was not installed. A directory passes when it is
-/// root-owned and closed to group and other writes. A symbolic link passes
-/// when root owns it (its parent, walked next, is what keeps others from
-/// replacing it) and its target passes the same walk: the target itself and
-/// every ancestor of it up to `/`, a link among them under the same rule.
-/// So `/usr/local` as a root-owned link to a root-owned `/var/usrlocal`
-/// (Fedora atomic) passes, and a link others own, or one that leads
-/// through a directory others can write, refuses. The targets wait on the
-/// function's own argument list, and the walk refuses past
-/// [`ROOT_DIR_MAX_LINKS`] links, which ends a loop. A relative target is
-/// joined to the link's directory and walked as written, `..` included:
-/// each prefix the walk checks is resolved by the kernel the way the
-/// destination's path is. `readlink` without `-f` prints the target on
-/// Linux and macOS alike; the `x` echoed after it keeps a target's trailing
-/// newlines, and the substitution exits 1 when `readlink` fails, with no
-/// `&&` list for `set -e` to skip. The sticky bit is not checked: it only
-/// narrows who may rename or remove an entry, and macOS sets it on
+/// A symbolic link passes when root owns it (its parent, walked next, keeps others from replacing
+/// it) and its target passes the same walk, so `/usr/local` as a root-owned link to a root-owned
+/// `/var/usrlocal` (Fedora atomic) passes. A relative target is joined to the link's directory and
+/// walked as written, `..` included, because each prefix the walk checks is resolved by the kernel
+/// the way the destination's path is. `readlink` without `-f` prints the target on Linux and macOS
+/// alike. The `x` echoed after it keeps a target's trailing newlines, and the substitution exits 1
+/// when `readlink` fails, with no `&&` list for `set -e` to skip. The sticky bit is not checked: it
+/// only narrows who may rename or remove an entry, and macOS sets it on
 /// `/Library/PrivilegedHelperTools` on some hosts.
-///
-/// A script defines it once, at its top level, ahead of every step
-/// ([`with_root_dirs_function`]): each step's subshell inherits it.
 pub(crate) fn root_dirs_function() -> String {
     let refuse = |what: &str| {
         format!("{{ echo \"minimal: {what}; $rd_what was not installed\" >&2 ; exit 1 ; }}")
@@ -3593,12 +2801,8 @@ pub(crate) fn root_dirs_function() -> String {
     )
 }
 
-/// The line that calls [`root_dirs_function`], and the marker a script
-/// looks for to know it needs the definition.
 const ROOT_DIRS_CALL: &str = "minimal_root_dirs \"";
 
-/// `steps` with [`root_dirs_function`] defined ahead of them when any step
-/// calls it, and `steps` alone otherwise.
 pub(crate) fn with_root_dirs_function(steps: &str) -> String {
     if steps.contains(ROOT_DIRS_CALL) {
         format!("{}\n{steps}", root_dirs_function())
@@ -3607,12 +2811,8 @@ pub(crate) fn with_root_dirs_function(steps: &str) -> String {
     }
 }
 
-/// The first check of a step that writes into a root-owned directory (the
-/// privileged copy's, [`verified_copy_steps`] and [`bundle_copy_steps`], and
-/// the egress classifier's steps): make `dir` root-owned at 0755 when it is
-/// not there, then check it and every ancestor with
-/// [`root_dirs_function`], whose refusal says `what` was not installed. The
-/// step creates and writes nothing in `dir` before both pass.
+/// Makes `dir` root-owned at 0755 when it is not there, then checks it and every ancestor with
+/// [`root_dirs_function`]. The step creates and writes nothing in `dir` before both pass.
 pub(crate) fn root_dir_steps(dir: &str, group: &str, what: &str) -> String {
     format!(
         "[ -d \"{dir}\" ] || install -d -m 0755 -o root -g {group} \"{dir}\" \
@@ -3622,34 +2822,14 @@ pub(crate) fn root_dir_steps(dir: &str, group: &str, what: &str) -> String {
     )
 }
 
-/// What a refusal of the DNS service's steps says was not installed.
 const DNS_SERVICE: &str = "Minimal's DNS service";
 
-/// The privileged step's verified copy of the answerer's app bundle: the
-/// macOS form of [`verified_copy_steps`] for a source that sits in a bundle,
-/// with the same order of checks and the same rule that nothing reaches the
-/// root-owned path unverified. `dir` is the root-owned directory the bundle
-/// is installed in and `bundle` the bundle's path inside it.
-///
-/// 1. `dir` and every ancestor of it pass [`root_dir_steps`].
-/// 2. `mktemp -d` makes an exclusive directory inside `dir`, root's alone
-///    (mode 0700), and the bundle is built in it: nobody else can read a
-///    file there until every check has passed.
-/// 3. The program and every bundle file the render pinned
-///    ([`AnswererInstall::bundle`]) are copied in, root's, each hashed and
-///    compared with its pin. A mismatch removes the directory and exits
-///    non-zero naming the file and both hashes. Every file is pinned, not
-///    only the program, because the signature does not cover the stapled
-///    ticket and a dev build's bundle carries no signature at all.
-/// 4. When the install carries a requirement, `codesign --verify --strict
-///    -R` verifies the built bundle against it: the program's signature,
-///    and through it the files the signature seals.
-/// 5. The directory is opened to 0755 and renamed to `bundle`. A bundle
-///    already there is renamed aside first and removed after, so a failed
-///    rename never leaves a half-replaced bundle.
-///
-/// Nothing here touches the running service or the units, so a refusal
-/// leaves the host as it was.
+/// The bundle is built in a `mktemp -d` directory inside `dir`, root's alone (mode 0700), so nobody
+/// else can read a file there until every check has passed. Every bundle file is pinned, not only
+/// the program, because the signature does not cover the stapled ticket and a dev build's bundle
+/// carries no signature at all. A bundle already at `bundle` is renamed aside first and removed
+/// after, so a failed rename never leaves a half-replaced bundle. A refusal leaves the host as it
+/// was.
 #[cfg(any(test, target_os = "macos"))]
 fn bundle_copy_steps(install: &AnswererInstall, dir: &str, bundle: &str) -> String {
     let source_bundle = bundle_root_of(&install.source).unwrap_or(&install.source);
@@ -3731,17 +2911,8 @@ fn bundle_copy_steps(install: &AnswererInstall, dir: &str, bundle: &str) -> Stri
     script
 }
 
-/// The lines that take the macOS answerer service down and remove what
-/// its step installed: boot the job out (guarded — a host where it is not
-/// loaded has nothing to boot out), then remove its plist and its channel
-/// socket ([`macos_unit_removal`]), then its root-owned app bundle, a bundle
-/// an interrupted replace left aside, and the program an install from
-/// before the bundle left ([`LEGACY_MACOS_ANSWERER_PROGRAM_PATH`]). Shared
-/// by the failure block of a step that copied a bare program
-/// ([`macos_answerer_unit_steps`]) and the removal script
-/// ([`macos_undo_command`]), so a failed install and an undo remove the
-/// same files. `indent` prefixes every line.
-/// `root` prefixes every path, as in [`macos_undo_command_under`].
+/// Shared by the failure block of a step that copied a bare program and the removal script, so a
+/// failed install and an undo remove the same files.
 #[cfg(any(test, target_os = "macos"))]
 fn macos_service_removal(root: &str, channel: &str, indent: &str) -> String {
     format!(
@@ -3752,12 +2923,8 @@ fn macos_service_removal(root: &str, channel: &str, indent: &str) -> String {
     )
 }
 
-/// The lines that take the macOS answerer service down and remove its
-/// plist and its channel socket, leaving the app bundle: what the step's
-/// failure block runs where the range unit runs the bundle's program
-/// ([`macos_range_bundle_steps`]), so a service that failed to start does
-/// not take the range unit's program with it. `indent` prefixes every line.
-/// `root` prefixes every path, as in [`macos_undo_command_under`].
+/// Leaves the app bundle: the step's failure block runs this where the range unit runs the
+/// bundle's program, so a service that failed to start does not take that program with it.
 #[cfg(any(test, target_os = "macos"))]
 fn macos_unit_removal(root: &str, channel: &str, indent: &str) -> String {
     format!(
@@ -3766,21 +2933,13 @@ fn macos_unit_removal(root: &str, channel: &str, indent: &str) -> String {
     )
 }
 
-/// The macOS answerer steps of the privileged script (NET-122's host
-/// service) come in two halves. This one copies `minzoned` to the
-/// root-owned path, verified first: with its app bundle when the source
-/// sits in one ([`bundle_copy_steps`]), and alone when it is a bare
-/// program ([`verified_copy_steps`]), as a dev build's is.
-/// [`macos_answerer_unit_steps`] is the other half.
-///
-/// A copy that fails its hash pin or its Developer ID re-check never
-/// reaches the root-owned path, and the running service is left as it was.
+/// A copy that fails its hash pin or its Developer ID re-check never reaches the root-owned path,
+/// and the running service is left as it was.
 #[cfg(any(test, target_os = "macos"))]
 fn macos_answerer_copy_steps(install: &AnswererInstall) -> String {
     if install.bundle.is_empty() {
-        // A bare program replaces whatever bundle an earlier install left:
-        // its other files go, so no signature sits beside a program it does
-        // not cover.
+        // A bare program removes the bundle's other files, so no signature sits beside a program it
+        // does not cover.
         let stale: String = ANSWERER_BUNDLE_FILES
             .iter()
             .map(|path| format!(" \"{MACOS_ANSWERER_BUNDLE_PATH}/{path}\""))
@@ -3807,17 +2966,10 @@ fn macos_answerer_copy_steps(install: &AnswererInstall) -> String {
     }
 }
 
-/// The unit half of the macOS answerer steps, after the copy
-/// ([`macos_answerer_copy_steps`]): boot out a running service; remove the
-/// program an install from before the bundle left; write the plist naming
-/// the copy, root's; ask this CLI's VM host daemons
-/// to release the hook port (the copy's `release` verb, which waits up to
-/// 2 s for the port to be free); then load the plist and wait up to 5 s
-/// for the channel. Either wait running out asks the daemons to re-bind
-/// their interims (`release-cancel`), boots the half-installed service
-/// out, removes its files and exits non-zero naming the reason, so the
-/// host is never left with nobody answering. With no daemon known, the
-/// unit is loaded directly.
+/// If the copy's `release` (up to 2 s) or the wait for the channel (up to 5 s) runs out, the step
+/// asks the daemons to re-bind their interims (`release-cancel`), boots the half-installed service
+/// out, removes its files and exits non-zero naming the reason, so the host is never left with
+/// nobody answering.
 #[cfg(any(test, target_os = "macos"))]
 fn macos_answerer_unit_steps(install: &AnswererInstall) -> String {
     let controls = control_args(install);
@@ -3893,11 +3045,6 @@ fn macos_answerer_unit_steps(install: &AnswererInstall) -> String {
     )
 }
 
-/// The answerer's launchd unit, rendered from [`ANSWERER_PLIST_TEMPLATE`]
-/// for this host: the root-owned program copy the step installs, the
-/// operator the unit runs it as, and the channel path the daemon this CLI
-/// spawns publishes to — the same three facts the step's checks read back
-/// ([`answerer_step_over`]).
 #[cfg(any(test, target_os = "macos"))]
 fn answerer_unit_plist(install: &AnswererInstall) -> String {
     ANSWERER_PLIST_TEMPLATE
@@ -3908,10 +3055,8 @@ fn answerer_unit_plist(install: &AnswererInstall) -> String {
         .replace("__CHANNEL__", &install.channel)
 }
 
-/// The shell line the cap job runs ([`ANSWERER_LOG_CAP_TEMPLATE`]): when
-/// the log is over [`ANSWERER_LOG_MAX_BYTES`], copy its tail to a temp
-/// file and write it back over the log. The operator cannot create a file
-/// in the root-owned log directory, so the temp file is `mktemp`'s.
+/// The operator cannot create a file in the root-owned log directory, so the temp file is
+/// `mktemp`'s.
 #[cfg(any(test, target_os = "macos"))]
 fn answerer_log_cap_script() -> String {
     format!(
@@ -3923,8 +3068,6 @@ fn answerer_log_cap_script() -> String {
     )
 }
 
-/// The cap's launchd unit, rendered from [`ANSWERER_LOG_CAP_TEMPLATE`]
-/// for the operator the answerer runs as.
 #[cfg(any(test, target_os = "macos"))]
 fn answerer_log_cap_plist(install: &AnswererInstall) -> String {
     ANSWERER_LOG_CAP_TEMPLATE
@@ -3933,8 +3076,6 @@ fn answerer_log_cap_plist(install: &AnswererInstall) -> String {
         .replace("__INTERVAL__", &ANSWERER_LOG_CAP_INTERVAL_SECS.to_string())
 }
 
-/// `text` with the five XML special characters escaped, for a value the
-/// plist carries inside a `<string>`.
 #[cfg(any(test, target_os = "macos"))]
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -3944,15 +3085,11 @@ fn xml_escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// The answerer's systemd socket unit, rendered from
-/// [`ANSWERER_SOCKET_TEMPLATE`] for this host: the channel path and its
-/// directory ([`answerer_unit_plist`]'s three facts, Linux's pair — the
-/// program is a constant path on this platform too).
 #[cfg(any(test, not(target_os = "macos")))]
 fn answerer_socket_unit(install: &AnswererInstall) -> String {
-    // The channel's directory is the unit's `RuntimeDirectory` when it sits
-    // directly under `/run` — the machine-global path always does; a test
-    // build's overridden path elsewhere carries none.
+    // The channel's directory is the unit's `RuntimeDirectory` when it sits directly under `/run`,
+    // as the machine-global path always does. A test build's overridden path elsewhere carries
+    // none.
     let runtime = std::path::Path::new(&install.channel_dir)
         .strip_prefix("/run")
         .ok()
@@ -3965,9 +3102,6 @@ fn answerer_socket_unit(install: &AnswererInstall) -> String {
         .replace("__RUNTIME_DIRECTORY__", &runtime)
 }
 
-/// The answerer's systemd service unit, rendered from
-/// [`ANSWERER_SERVICE_TEMPLATE`] for this host: the root-owned program copy
-/// and the operator.
 #[cfg(any(test, not(target_os = "macos")))]
 fn answerer_service_unit(install: &AnswererInstall) -> String {
     ANSWERER_SERVICE_TEMPLATE
@@ -3975,41 +3109,13 @@ fn answerer_service_unit(install: &AnswererInstall) -> String {
         .replace("__OPERATOR__", &install.operator)
 }
 
-/// The exact script that points systemd-resolved at the answerer *and*
-/// installs the box-zone answerer as the host service the machine's
-/// service manager holds (NET-122's privileged step): one script, one
-/// privilege elevation, for one host's configuration.
-///
-/// The dedicated link exists because `resolvectl dns` and `resolvectl
-/// domain` *replace* a link's server and domain lists: on the host's
-/// general-purpose link they would wipe its upstream resolvers and search
-/// domains, and a link whose only server is the answerer — which holds
-/// just the zone and forwards nothing — must not carry the host's other
-/// queries either.
-///
-/// The steps, in the order they run: create the dedicated link if this
-/// host does not have it yet (a re-run after `resolvectl revert`, which
-/// undoes the DNS configuration but not the link, must not die on `File
-/// exists` — the guard covers the link, and `ip addr replace` covers its
-/// address), bring it up, give it [`ZONE_LINK_ADDR`] — the fact that makes
-/// resolved treat the link as routable and ever consult its routing
-/// domain — take it off the default route, then give it the answerer as
-/// its server and the zone as its routing domain. `default-route false`
-/// comes *before* the server because a link with servers and no routing
-/// domain is a default-route link implicitly — the flag first means no
-/// partially-run script ever routes non-zone queries here.
-///
-/// Where the step installs the answerer, its verified copy runs before all
-/// of the above ([`linux_answerer_copy_steps`]), so a refusal leaves no
-/// resolver link behind, and its units after
-/// ([`linux_answerer_unit_steps`]): the program copy is the install — the
-/// program is the daemon's own binary and cannot ride in the script the way
-/// [`RANGE_PROGRAM_TEMPLATE`] does; the rule the range steps carry (nothing
-/// copied in from anywhere, user-writable or not) is the *destination's*
-/// custody here: root-owned at a path no user can write, which is what
-/// [`answerer_step_over`] checks back. A re-run over a running service is
-/// the upgrade path: the unit files are re-written, the copy re-copied,
-/// and the restart re-holds.
+/// The dedicated link exists because `resolvectl dns` and `resolvectl domain` replace a link's
+/// server and domain lists: on the host's general-purpose link they would wipe its upstream
+/// resolvers and search domains. Creating the link is guarded and `ip addr replace` covers its
+/// address, so a re-run after `resolvectl revert` does not die on `File exists`. [`ZONE_LINK_ADDR`]
+/// is what makes resolved treat the link as routable and consult its routing domain. `default-route
+/// false` comes before the server because a link with servers and no routing domain is a
+/// default-route link implicitly, so no partially-run script ever routes non-zone queries here.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn linux_command(port: u16, install: Option<&AnswererInstall>) -> String {
     let what = if install.is_some() {
@@ -4025,13 +3131,10 @@ pub(crate) fn linux_command(port: u16, install: Option<&AnswererInstall>) -> Str
     )
 }
 
-/// The steps of [`linux_command`] without its header: the block the
-/// finalize-install script carries for the names item.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn linux_names_steps(port: u16, install: Option<&AnswererInstall>) -> String {
-    // The copy goes first: its checks are the ones that can refuse, and
-    // nothing before them changes the host, so a refusal leaves no resolver
-    // link behind.
+    // The copy goes first: its checks can refuse and nothing before them changes the host, so a
+    // refusal leaves no resolver link behind.
     let mut script = String::new();
     if let Some(install) = install {
         script.push_str(&linux_answerer_copy_steps(install));
@@ -4054,10 +3157,7 @@ pub(crate) fn linux_names_steps(port: u16, install: Option<&AnswererInstall>) ->
     script
 }
 
-/// The boot half of the Linux resolver step: write the root-owned unit
-/// that re-creates [`ZONE_LINK`] and its settings at every boot
-/// ([`zone_link_boot_unit`]) and enable it. The link is already set up by
-/// the lines before, so the unit is enabled, not started.
+/// The link is already set up by the lines before, so the unit is enabled, not started.
 #[cfg(any(test, not(target_os = "macos")))]
 fn linux_zone_link_unit_steps(port: u16) -> String {
     format!(
@@ -4075,10 +3175,7 @@ fn linux_zone_link_unit_steps(port: u16) -> String {
     )
 }
 
-/// The lines that remove the boot unit: disable it (tolerating a unit that
-/// is not there), remove its file and reload the manager. They run before
-/// the link is deleted, so nothing re-creates it.
-/// `root` prefixes every path, as in [`linux_undo_command_under`].
+/// These lines run before the link is deleted, so nothing re-creates it.
 #[cfg(any(test, not(target_os = "macos")))]
 fn linux_zone_link_unit_removal(root: &str) -> String {
     format!(
@@ -4088,14 +3185,8 @@ fn linux_zone_link_unit_removal(root: &str) -> String {
     )
 }
 
-/// The lines that take the Linux answerer service down and remove what its
-/// step installed: disable and stop both units (tolerating units that are
-/// not there), remove the unit files and the root-owned program copy, and
-/// reload the manager so it forgets them. Shared by the step's failure
-/// block ([`linux_answerer_unit_steps`]) and the removal script
-/// ([`linux_undo_command`]), so a failed install and an undo remove the
-/// same files. `indent` prefixes every line.
-/// `root` prefixes every path, as in [`linux_undo_command_under`].
+/// Shared by the step's failure block and the removal script, so a failed install and an undo
+/// remove the same files.
 #[cfg(any(test, not(target_os = "macos")))]
 fn linux_service_removal(root: &str, indent: &str) -> String {
     format!(
@@ -4107,14 +3198,8 @@ fn linux_service_removal(root: &str, indent: &str) -> String {
     )
 }
 
-/// The copy half of the Linux answerer steps (NET-122's host service),
-/// ahead of the resolver's: copy `minzoned` to the root-owned path, verified
-/// first ([`verified_copy_steps`]). It runs before anything else in the
-/// script, so a refusal leaves the host as it was.
-/// [`linux_answerer_unit_steps`] is the other half.
-///
-/// A copy that fails its hash pin never reaches the root-owned path, and
-/// the running service is left as it was.
+/// Runs before anything else in the script, so a refusal leaves the host as it was. A copy that
+/// fails its hash pin never reaches the root-owned path, and the running service is left as it was.
 #[cfg(any(test, not(target_os = "macos")))]
 fn linux_answerer_copy_steps(install: &AnswererInstall) -> String {
     format!(
@@ -4130,17 +3215,10 @@ fn linux_answerer_copy_steps(install: &AnswererInstall) -> String {
     )
 }
 
-/// The unit half of the Linux answerer steps, after the copy
-/// ([`linux_answerer_copy_steps`]) and the resolver's: stop a running service; write
-/// the socket and service units naming the copy, root's both, and enable
-/// the socket for every boot without starting it; ask this CLI's daemons
-/// to release the hook port (the copy's `release` verb, which waits up to
-/// 2 s for the port to be free); then start the socket unit and wait up to
-/// 5 s for it to be active with its channel bound. Either wait running out
-/// asks the daemons to re-bind their interims (`release-cancel`), disables
-/// and removes what the step installed, and exits non-zero naming the
-/// reason, so the host is never left with nobody answering. With no daemon
-/// known, the unit is started directly.
+/// If the copy's `release` (up to 2 s) or the wait for the active unit and bound channel (up to
+/// 5 s) runs out, the step asks the daemons to re-bind their interims (`release-cancel`), removes
+/// what the step installed and exits non-zero naming the reason, so the host is never left with
+/// nobody answering.
 #[cfg(any(test, not(target_os = "macos")))]
 fn linux_answerer_unit_steps(install: &AnswererInstall) -> String {
     let controls = control_args(install);
@@ -4195,11 +3273,8 @@ fn linux_answerer_unit_steps(install: &AnswererInstall) -> String {
     )
 }
 
-/// The exact script that configures this host's resolver for [`ZONE`] at
-/// `port` — the script `min finalize-install` runs and `min finalize-install --show --script`
-/// prints. `install` is the answerer step's inputs when the step is
-/// offered and this machine has a `minzoned` to copy; `None` renders the
-/// resolver (and, on macOS, the range) alone.
+/// `install` is the answerer step's inputs. `None` renders the resolver (and, on macOS, the range)
+/// alone.
 #[cfg(target_os = "macos")]
 pub(crate) fn command(port: u16, install: Option<&AnswererInstall>) -> String {
     macos_command(port, install)
@@ -4210,8 +3285,6 @@ pub(crate) fn command(port: u16, install: Option<&AnswererInstall>) -> String {
     linux_command(port, install)
 }
 
-/// The names item's steps for this host, without a header: what the
-/// finalize-install script carries for the item, under its one header.
 #[cfg(target_os = "macos")]
 pub(crate) fn names_steps(port: u16, install: Option<&AnswererInstall>) -> String {
     macos_names_steps(port, install)
@@ -4222,16 +3295,13 @@ pub(crate) fn names_steps(port: u16, install: Option<&AnswererInstall>) -> Strin
     linux_names_steps(port, install)
 }
 
-/// The lead-in sentence of the removal script on macOS.
 #[cfg(any(test, target_os = "macos"))]
 const MACOS_UNDO_WHAT: &str = "Remove what `min finalize-install` installed on this host: the \
      resolver setting for box names, the boot-time setup for the loopback IPs boxes use, and \
      Minimal's DNS service";
 
-/// The note the macOS removal prints when a VM is running, in place of
-/// taking the range aliases off lo0. The check matches any `minvmd`
-/// process on the host, not only the caller's VM, so the note covers one
-/// left behind too. Echoed inside single quotes, so it holds none.
+/// The check matches any `minvmd` process on the host, not only the caller's VM. Echoed inside
+/// single quotes, so it holds none.
 #[cfg(any(test, target_os = "macos"))]
 const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: a VM is running, so the loopback IPs boxes use \
      stay on lo0. The other items come off without stopping a VM, and min finalize-install can \
@@ -4239,7 +3309,6 @@ const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: a VM is running, so the loopback
      host stop <host> for each host that min host list shows as running, and end any minvmd \
      process still running), then run min finalize-install --undo again";
 
-/// The lead-in sentence of the removal script on Linux.
 #[cfg(any(test, not(target_os = "macos")))]
 const LINUX_UNDO_WHAT: &str = "Remove what `min finalize-install` installed on this host: the \
      resolver setting for box names, Minimal's DNS service, the user-namespace profile, \
@@ -4247,50 +3316,36 @@ const LINUX_UNDO_WHAT: &str = "Remove what `min finalize-install` installed on t
      the next login after the TPM device group membership is gone, an encrypted file store \
      whose key the TPM sealed does not open";
 
-/// The AppArmor profile directory the user-namespace profile installs under.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const APPARMOR_DIR: &str = "/etc/apparmor.d";
 
-/// The classifier tree the privileged step lays out
-/// (`sandbox::classifier::TREE_ROOT`, spelled here because the CLI does
-/// not build the sandbox crate on every host).
+/// `sandbox::classifier::TREE_ROOT`, spelled here because the CLI does not build the sandbox crate
+/// on every host.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const CLASSIFIER_TREE_ROOT: &str = "/sys/fs/cgroup/minimald.slice";
 
-/// The record the step leaves when it adds the operator to the `kvm`
-/// group, naming the user it added, so the removal takes back only the
-/// membership the step gave.
+/// Names the user the step added to `kvm`, so the removal takes back only the membership the step
+/// gave.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const KVM_GROUP_RECORD: &str = "/var/lib/minimal/finalize-install-kvm-group";
 
-/// The record the step leaves when it adds the operator to the group of
-/// the TPM device: the group and the user it added, on one line, so the
-/// removal takes back only the membership the step gave.
+/// Holds the group and the user on one line, so the removal takes back only the membership the
+/// step gave.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const TPM_GROUP_RECORD: &str = "/var/lib/minimal/finalize-install-tpm-group";
 
-/// The record the step leaves when it installs the user-namespace
-/// profile, so the removal takes away only a profile the step put there;
-/// one installed another way (`install-apparmor-profile.sh`) stays.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const APPARMOR_PROFILE_RECORD: &str =
     "/var/lib/minimal/finalize-install-apparmor-profile";
 
-/// The record the step leaves when it installs the classifier tree, so
-/// the removal takes away only a tree the step put there; one installed
-/// another way (the script by hand) stays.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const CLASSIFIER_TREE_RECORD: &str = "/var/lib/minimal/finalize-install-classifier";
 
-/// The heredoc delimiter the classifier's installer rides under in a
-/// script.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const CLASSIFIER_SCRIPT_HEREDOC: &str = "MINIMAL_CLASSIFIER_SCRIPT_EOF";
 
-/// The classifier's privileged step, the very file the native lane runs:
-/// the install step writes it to [`CLASSIFIER_PROGRAM_PATH`] and runs it,
-/// and the removal script carries it whole and runs its `--uninstall`.
-/// This binary is its one source: nothing is fetched.
+/// The classifier's privileged step, the file the native lane runs. The install step writes it to
+/// [`CLASSIFIER_PROGRAM_PATH`] and runs it, and the removal script carries it whole.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const CLASSIFIER_SCRIPT: &str =
     include_str!("../../../scripts/install-host-classifier.sh");
@@ -4301,54 +3356,37 @@ pub(crate) const CLASSIFIER_SCRIPT: &str =
 pub(crate) const CLASSIFIER_PROGRAM_PATH: &str =
     "/usr/local/lib/minimal/install-host-classifier.sh";
 
-/// The systemd unit pair that places the daemon's listener in its leaf on
-/// every daemon start: a socket unit at [`paths::PLACE_REQUEST_SOCKET`], which the
-/// daemon connects to once its own listener is bound, and the template
-/// service systemd starts for each connection, which runs the step's
-/// `--place-listener`. The pair is why no daemon restart needs a root step
-/// of its own. A socket in `/run` that systemd itself created needs no
-/// inotify watch, which SELinux policy can deny systemd for a socket under
-/// the account's home.
+/// A socket unit the daemon connects to once its listener is bound, and a template service started
+/// per connection that runs the step's `--place-listener`, so no daemon restart needs a root step.
+/// A socket in `/run` that systemd itself created needs no inotify watch, which SELinux policy can
+/// deny systemd for a socket under the account's home.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const PLACE_SYSTEMD_UNIT: &str = "minimald-place";
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const PLACE_UNIT_SOCKET_PATH: &str = "/etc/systemd/system/minimald-place.socket";
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const PLACE_UNIT_SERVICE_PATH: &str = "/etc/systemd/system/minimald-place@.service";
-/// The path unit and its oneshot an earlier install placed the daemon with,
-/// by watching the daemon's socket. The install removes them before it
-/// writes the socket pair, and `--undo` removes whichever it finds.
+/// A path unit and its oneshot that place the daemon by watching its socket. The install removes
+/// them before it writes the socket pair, and `--undo` removes whichever it finds.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const LEGACY_PLACE_UNIT_PATH_PATH: &str = "/etc/systemd/system/minimald-place.path";
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const LEGACY_PLACE_UNIT_SERVICE_PATH: &str =
     "/etc/systemd/system/minimald-place.service";
 
-/// The boot unit: a oneshot that re-runs the classifier's step from the
-/// root-owned copy at every boot, which the placement service is ordered
-/// after. The tree lives in cgroupfs and the table in the kernel, so
-/// neither survives a reboot on its own; without this unit the first
-/// placement request after a boot would find no tree to place the daemon
-/// in.
+/// The tree lives in cgroupfs and the table in the kernel, so neither survives a reboot: this
+/// oneshot re-runs the classifier's step from the root-owned copy at every boot, before the
+/// placement service.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const CLASSIFIER_SYSTEMD_UNIT: &str = "minimald-classifier";
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const CLASSIFIER_UNIT_SERVICE_PATH: &str =
     "/etc/systemd/system/minimald-classifier.service";
 
-/// The lines that remove the Linux items beyond the names: the
-/// user-namespace profile (unloaded, then its files), the classifier tree
-/// (the step's own `--uninstall`, run only while the tree exists) with its
-/// units and the root-owned copy of the step, and the
-/// `kvm` membership the step recorded adding. The profile and the tree
-/// come away only by the step's records: one without its record was
+/// The profile and the tree come away only by the step's records: one without its record was
 /// installed another way and stays, named in a note. The classifier's removal runs last and its
-/// failure is held to the end — the tree is still held while minimald or
-/// a box has a leaf, and the script is `set -e` — so every other item's
-/// removal runs whatever it does, and the script still exits non-zero
-/// with the note that names what to stop. Every other line tolerates what
-/// is already gone.
-/// `root` prefixes every path, as in [`linux_undo_command_under`].
+/// failure is held to the end, because the tree stays held while minimald or a box has a leaf and
+/// the script is `set -e`.
 #[cfg(any(test, not(target_os = "macos")))]
 fn linux_host_items_removal(root: &str) -> String {
     format!(
@@ -4423,11 +3461,8 @@ fn linux_host_items_removal(root: &str) -> String {
     )
 }
 
-/// The lines that remove the answerer channel's directories when nothing
-/// else is in them: `channel_dir` itself, then its parent when that is
-/// named `minimal` — the directory the step's `mkdir -p` made for it.
-/// `rmdir` removes only an empty directory, and its failure is tolerated,
-/// so a directory holding anything else stays.
+/// The parent is removed only when it is named `minimal`, the directory the step's `mkdir -p`
+/// made.
 fn channel_dir_removal(channel: &str) -> String {
     let channel = std::path::Path::new(channel);
     let mut lines = String::new();
@@ -4449,36 +3484,17 @@ fn channel_dir_removal(channel: &str) -> String {
     lines
 }
 
-/// The script that removes everything [`macos_command`] installs (NET-122's
-/// removal): the box-name service — booted out, its plist, channel socket
-/// and app bundle removed ([`macos_service_removal`]), with the program an
-/// install from before the bundle left, its channel's directories when
-/// empty — then the range unit, booted out and its plist and script
-/// removed (a unit that runs the bundle's program has no script, and its
-/// program went with the bundle), every alias in its reserved range taken
-/// off lo0 (the range is reserved, so this includes one the range program
-/// found already there and skipped) unless a VM host daemon is running
-/// (its boxes use them; the script names the way to finish with
-/// [`MACOS_UNDO_VM_RUNNING_NOTE`]), then the resolver file and its
-/// directory when empty. Every step tolerates what is already gone — a
-/// job that is not loaded, a file that is not there — so the script succeeds on a host it already cleaned, or on one
-/// `min finalize-install` never touched. `channel` is the machine-global
-/// channel path the step's plist names.
-///
-/// The removal ends with the same flush the install step ends with: the
-/// resolver's cached answers outlive both the file it read and the answerer
-/// they came from, so taking the zone away also drops what the system
-/// already resolved through it.
+/// The aliases stay while a VM host daemon runs, because its boxes use them. Every step tolerates
+/// what is already gone, so the script succeeds on a host it already cleaned or one `min
+/// finalize-install` never touched.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn macos_undo_command(channel: &str) -> String {
     macos_undo_command_under("", channel)
 }
 
-/// [`macos_undo_command`] for the host whose `/` is `root`: every absolute
-/// path the script names, tools and `channel` included, is `root` followed
-/// by that path, so a test gives one temp dir and the script reaches
-/// nothing outside it. `root` is empty for the host itself, and the script
-/// is then byte for byte the one `--show --script` prints.
+/// `root` is the host's `/`: every absolute path the script names is prefixed with it, so a test
+/// reaches nothing outside a temp dir. Empty for the host itself, where the script is byte for byte
+/// the one `--show --script` prints.
 #[cfg(any(test, target_os = "macos"))]
 fn macos_undo_command_under(root: &str, channel: &str) -> String {
     let aliases = switch::loopback::range_hosts()
@@ -4525,27 +3541,15 @@ fn macos_undo_command_under(root: &str, channel: &str) -> String {
     )
 }
 
-/// The script that removes everything [`linux_command`] installs (NET-122's
-/// removal): the box-name service — both units disabled and stopped, their
-/// files and the program copy removed and the manager reloaded, by the
-/// same lines the step's own failure block runs ([`linux_service_removal`])
-/// — its channel socket and the program's and channel's directories when
-/// empty, then the dedicated link: its DNS configuration reverted and the
-/// link deleted, when the host has it. Every step tolerates what is
-/// already gone, so the script succeeds on a host it already cleaned, or
-/// on one `min finalize-install` never touched. `channel` is the machine-global
-/// channel path the step's socket unit names.
+/// Every step tolerates what is already gone, so the script succeeds on a host it already cleaned
+/// or one `min finalize-install` never touched.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn linux_undo_command(channel: &str) -> String {
     linux_undo_command_under("", channel)
 }
 
-/// [`linux_undo_command`] for the host whose `/` is `root`: every absolute
-/// path the script names, `channel` included, is `root` followed by that
-/// path, so a test gives one temp dir and the script reaches nothing
-/// outside it. `root` is empty for the host itself, and the script is then
-/// byte for byte the one `--show --script` prints. The classifier's own
-/// step rides whole in a heredoc to `bash`, which a test stands in for.
+/// `root` is the host's `/`, as in [`macos_undo_command_under`]. The classifier's own step rides
+/// whole in a heredoc to `bash`, which a test stands in for.
 #[cfg(any(test, not(target_os = "macos")))]
 fn linux_undo_command_under(root: &str, channel: &str) -> String {
     format!(
@@ -4575,10 +3579,7 @@ fn linux_undo_command_under(root: &str, channel: &str) -> String {
     )
 }
 
-/// The script that removes what `min finalize-install` installs on this host
-/// ([`macos_undo_command`] or [`linux_undo_command`]), for the
-/// machine-global channel this build's daemons resolve. It reads nothing
-/// from a daemon: removal works with nothing running.
+/// Reads nothing from a daemon: removal works with nothing running.
 #[cfg(target_os = "macos")]
 pub(crate) fn undo_command() -> String {
     macos_undo_command(
@@ -4597,10 +3598,6 @@ pub(crate) fn undo_command() -> String {
     )
 }
 
-/// The operator an installed launchd plist runs its job as: the
-/// `<string>` after its `UserName` key. `None` when the key or its value
-/// is not there. Pure over the file's bytes, so the parse is unit-tested
-/// on every platform the suite runs on.
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn plist_user_name(text: &str) -> Option<&str> {
     let key = text.find("<key>UserName</key>")?;
@@ -4609,9 +3606,6 @@ pub(crate) fn plist_user_name(text: &str) -> Option<&str> {
     Some(text[value + "<string>".len()..end].trim())
 }
 
-/// The operator an installed systemd service unit runs as: the value of
-/// its first `User=` line. `None` when there is none. Pure, like
-/// [`plist_user_name`].
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn service_user(text: &str) -> Option<&str> {
     text.lines()
@@ -4619,13 +3613,6 @@ pub(crate) fn service_user(text: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// The refusal `min finalize-install` prints before it runs anything, when the
-/// box-name service this host already has is another user's: `unit_text`
-/// is the installed unit that names the operator (the plist on macOS, the
-/// service unit on Linux), `None` when there is none, and `me` the user
-/// the script would install the service as. `None` — nothing to refuse —
-/// when no unit is installed, when it names no operator, or when it names
-/// `me`. Pure, so the decision is unit-tested without a root-owned path.
 pub(crate) fn other_operator_refusal(
     unit_text: Option<&str>,
     operator_of: fn(&str) -> Option<&str>,
@@ -4642,8 +3629,6 @@ pub(crate) fn other_operator_refusal(
     })
 }
 
-/// [`other_operator_refusal`] over this host's installed answerer unit and
-/// the operator this CLI runs as.
 pub(crate) fn other_operator_refusal_on_this_host() -> Option<String> {
     #[cfg(target_os = "macos")]
     let (path, operator_of): (&str, fn(&str) -> Option<&str>) =
@@ -4655,14 +3640,8 @@ pub(crate) fn other_operator_refusal_on_this_host() -> Option<String> {
     other_operator_refusal(text.as_deref(), operator_of, &operator_name())
 }
 
-/// The command [`command`] renders for this host with the answerer step
-/// carried, from the same reads `min finalize-install` makes — so a
-/// test can run the exact privileged command without starting a daemon.
-/// An error when the step cannot be carried (no `minzoned` beside this
-/// `min` or on `PATH`, or a path the command cannot quote): a test must
-/// not pass on a command without the service in it. Debug builds only,
-/// where the identity check offers every source (see
-/// [`answerer_source_identity`]).
+/// An error when the step cannot be carried, so a test cannot pass on a command without the
+/// service. Debug builds only, where the identity check offers every source.
 #[cfg(debug_assertions)]
 pub(crate) async fn answerer_command_for_this_host() -> anyhow::Result<String> {
     let step = read_answerer_step().await;
@@ -4677,12 +3656,8 @@ pub(crate) async fn answerer_command_for_this_host() -> anyhow::Result<String> {
     ))
 }
 
-/// The answerer service's own state as an advisory fact, beside the
-/// range's. Every state but the first two is a fact the user has no other
-/// way to see; `carried` is whether the step this item names carries the
-/// service step, and only then does the fact say it installs or
-/// reinstalls it — a step rendered without the service must never claim
-/// it.
+/// `carried` is whether the command carries the service step. Only then does the fact say it
+/// installs or reinstalls it: a step rendered without the service must never claim it.
 fn answerer_fact(answerer: &AnswererStep, carried: bool) -> Option<String> {
     let remedy = |verb: &str| {
         if carried {
@@ -4727,95 +3702,23 @@ fn answerer_fact(answerer: &AnswererStep, carried: bool) -> Option<String> {
             "Minimal's DNS service is installed but not running{}",
             remedy("reinstalls it from this machine's own copy")
         )),
-        // The refusal itself is said beside this one (see [`advisory_at`]):
-        // what the host is missing is still a fact, and the service state
-        // underneath the refusal is the one the detection read.
+        // `names_verdict_at` says the refusal itself beside this one.
         AnswererStep::SourceVerified { service, .. }
         | AnswererStep::SourceRefused { service, .. }
         | AnswererStep::SourceUnavailable { service, .. } => answerer_fact(service, carried),
     }
 }
 
-/// The advisory `min finalize-install` renders, as a function of the hook state, the
-/// daemon's interim verdict, whether the reserved local range read present
-/// on this host's own loopback, the range step and the answerer step this
-/// host's detection read beside the hook, and whether anything blocks the
-/// command. Pure.
+/// `None` when nothing is missing and nothing blocks the command. Custody is part of the quiet
+/// condition: a probe that reads present over a unit whose files are not root's is a range the
+/// next boot does not re-apply.
 ///
-/// `None` — nothing to say — when the hook already routes the zone to this
-/// answerer, the daemon did not publish at the interim, the range read
-/// present on this host's own loopback, the range step holds custody, the
-/// answerer service is installed and speaks this daemon's channel
-/// protocol, *and* nothing blocks the command. Otherwise the advisory says
-/// what is missing and names the exact command. The interim re-surfaces
-/// the advisory even when the hook routes (NET-123: "re-surface the
-/// advisory of NET-122"): a session on the interim is a fact the user has
-/// no other way to see. The interim fact names the step that ends it —
-/// installing the range on the host — and whose job that step is is the
-/// platform's: on macOS the same advisory command does it
-/// ([`COMMAND_RESERVES_THE_RANGE`]'s platform — [`macos_command`]'s one
-/// root script installs the range unit beside the resolver file it
-/// writes), so the fact says this step installs the range and
-/// ends the interim; on Linux the whole `127/8` is local to `lo`, no
-/// install is needed, and the fact names the range as what is missing
-/// and stops there.
+/// `range_present` is this host's own read of the range, not the daemon's interim flag, which on a
+/// VM-backed host reads the guest's loopback and always says present. `None` claims nothing.
 ///
-/// `answerer` is the box-zone answerer service's step (see
-/// [`AnswererStep`]) — NET-122's host service, installed by the same
-/// privileged step the command carries. Its holding is part of the quiet
-/// arm, so the advisory re-surfaces until the service exists and again
-/// the moment the installed copy falls behind this daemon's channel
-/// protocol: an upgrade that changes the wire re-runs the step and
-/// re-copies the program. The Absent fact says what the service is for —
-/// the zone answers only while a session's daemon holds it, and this
-/// step installs the one service that answers between sessions
-/// and across them — and the CustodyFailed and ProtocolMismatch facts
-/// name their check and their versions the way the range's do. Either way
-/// the command the advisory names is the whole of the host's missing
-/// configuration: the script's header says what it does — on macOS "configure
-/// the host's resolver, reserve the local range, and install the
-/// Minimal box-name service (DNS and addresses for boxes)", on Linux
-/// "configure the host's resolver and install the Minimal box-name service
-/// (DNS and addresses for boxes)" — and nothing the note
-/// asks for stands beside that command unprovided. String assembly only.
-///
-/// `range_step` is what the detection read beside the hook: the range
-/// unit's state and custody where the host's OS installs one, the no-step
-/// state where none is needed (see [`read_range_step`]). Its custody is
-/// part of the quiet arm — NET-123 stops the advisory re-surfacing for the
-/// range "once the probe reads present and custody holds", and custody
-/// holding is [`RangeStep::custody_holds`]: a probe that reads present over
-/// a unit whose files are not root's, or whose plist points at another
-/// program, is a range the next boot does not re-apply, so the advisory
-/// says the check that failed and names the command that reinstalls both
-/// files. A unit whose files read absent on a probe that reads present —
-/// the aliases without the boot step behind them — is said too, for the
-/// same reason: the range would not survive the next boot.
-///
-/// `range_present` is this host's own read of the range — the one read the
-/// live-surface verdict shares with this advisory (see
-/// [`session_advisory_at`]) — and not the daemon's interim flag, which on a
-/// VM-backed host reads the guest's loopback and always says present, so a
-/// daemon's `false` cannot vouch for the host whose names the verdict
-/// decides. A read that says absent keeps the advisory from falling quiet
-/// on a hook that routes — the very state whose verdict names the proxy for
-/// exactly that missing range — and adds the fact saying so. `None`, no
-/// read made, claims nothing: the advisory stays quiet where it did, the
-/// one start that reaches its quiet arm without a read being a reply whose
-/// answerer is not bound, where no verdict prints beside it to disagree.
-///
-/// `blocker` names why the command would do nothing on this host — a host
-/// whose lookups never reach the resolver the command configures — in which
-/// case the advisory says that instead of naming a command: NET-122's
-/// "exact command" is only ever one that works, and printing a dead one
-/// would take a privilege prompt in exchange for configuration no host
-/// process would ever consult. That holds on a hook that routes too: the
-/// bypass leaves the configured hook as dead as an unconfigured one, so
-/// the blocker is still said (and is then the whole of the note, no fact
-/// being missing — a hook that routes is not a fact the note can lean on).
-///
-/// `min finalize-install` renders the verdict itself (its names item);
-/// this is the note-and-script form the table tests assert it through.
+/// A `blocker` replaces the command with its reason, because a command that no host process's
+/// lookups would honour costs a privilege prompt for nothing. That holds when the hook routes too,
+/// since the bypass leaves the hook as dead as an unconfigured one.
 #[cfg(test)]
 pub(crate) fn advisory_at(
     hook: &Hook,
@@ -4838,9 +3741,6 @@ pub(crate) fn advisory_at(
         NamesVerdict::Done => None,
         NamesVerdict::Blocked { note } => Some(note),
         NamesVerdict::Missing { facts, install } => {
-            // The note's facts, then the script itself: the sentence that
-            // says what the script does is the first comment of its header,
-            // so the script `min finalize-install --show --script` prints carries it too.
             let command = command(port, install.as_ref());
             let facts = facts.join("; ");
             Some(format!("note: {facts}.\n{command}"))
@@ -4848,37 +3748,22 @@ pub(crate) fn advisory_at(
     }
 }
 
-/// The names item's state on this host, as [`advisory_at`] decides it: done
-/// (the hook routes, the range and the service hold), missing (the facts
-/// that say what is missing, and the service step's inputs when the step
-/// is carried), or blocked by a host fact no script changes (the note that
-/// says so, with no script to name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NamesVerdict {
-    /// Nothing to do: `*.{ZONE}` resolves natively on this host.
     Done,
-    /// The names step is wanted: `facts` says what is missing, `install`
-    /// the service step's inputs when the step is carried.
     Missing {
-        /// What is missing, one short line each, in the order the note
-        /// says it (no trailing periods).
+        /// One short line each, in the order the note says them, with no trailing periods.
         facts: Vec<String>,
-        /// The answerer step's inputs, when the command carries it.
         install: Option<AnswererInstall>,
     },
-    /// A host fact no script changes blocks every names script.
     Blocked {
-        /// The full note, `note: …`.
         note: String,
     },
 }
 
-/// The names item's fact for a Linux host whose hook routes now but has
-/// no boot unit to re-apply it.
 pub(crate) const BOOT_UNIT_MISSING: &str =
     "box names stop resolving after a restart until `min finalize-install` runs again";
 
-/// [`advisory_at`]'s decision, before it is rendered: see [`NamesVerdict`].
 pub(crate) fn names_verdict_at(
     hook: &Hook,
     port: u16,
@@ -4888,25 +3773,10 @@ pub(crate) fn names_verdict_at(
     answerer: &AnswererStep,
     blocker: Option<&str>,
 ) -> NamesVerdict {
-    // A hook routing this answerer's port is configured, but only on a
-    // host whose lookups reach the resolver it points at. A blocker says
-    // they do not, so it outranks the quiet arm: staying silent there
-    // would tell the user their resolver is set up while no host process's
-    // lookup consults it, and `*.{ZONE}` would not resolve — NET-122's
-    // WHILE clause is about the resolver that works, not the one whose
-    // configuration is on paper. The range beside them is the host's own
-    // read, the verdict's read — and custody is the second half of the
-    // range's own quiet condition, so a unit whose files are not
-    // root's does not let the note fall quiet on a probe that reads
-    // present: that is a range the next boot does not re-apply, not a
-    // host whose missing configuration has nothing left to name. The
-    // answerer service is the same half of its own condition (NET-122's
-    // host service): a host without it is one whose zone answers only
-    // while a session holds it, which is a fact the note says, not one
-    // it hides.
-    // The Linux hook lives in `/run` and on a dummy link, so a hook that
-    // routes now with no boot unit behind it stops routing at the next
-    // restart: that is a missing part of the item too.
+    // A blocker outranks the quiet arm: a configured hook is dead when the host's lookups never
+    // reach the resolver it points at. Custody and the answerer service are part of the quiet
+    // condition too. The Linux hook lives in `/run` and on a dummy link, so a hook with no boot
+    // unit behind it stops routing at the next restart.
     if hook.routes(port)
         && !interim
         && !matches!(range_present, Some(false))
@@ -4919,14 +3789,9 @@ pub(crate) fn names_verdict_at(
     }
     let mut facts = Vec::new();
     if interim {
-        // The interim ends when the range is installed on the host, and
-        // whose job that install is is the platform's: on macOS the same
-        // advisory command installs the range unit (design §7.1 folds the
-        // privileged step into the one root script the note names), so the
-        // fact says this step adds the box IPs and ends the interim; on
-        // Linux the whole `127/8` is local to `lo` and the fact names the
-        // range as what is missing and stops there — there is no step the
-        // command could claim to run.
+        // On macOS the same command installs the range unit, so the fact says this step ends the
+        // interim. On Linux the whole `127/8` is local to `lo`, so the fact names the range as
+        // missing and stops.
         let installs_the_range = if range_step.state == RangeStepState::NotNeeded {
             ""
         } else {
@@ -4939,12 +3804,8 @@ pub(crate) fn names_verdict_at(
             range_text()
         ));
     } else if matches!(range_present, Some(false)) {
-        // The same missing range without the interim behind it: the daemon
-        // published this session from the range — its flag says no interim —
-        // so the names that resolve answer with addresses from a range this
-        // host's loopback does not carry, and the host cannot reach them.
-        // The verdict says the proxy for exactly this fact; the
-        // advisory says the fact.
+        // The daemon published from the range, so the names that resolve answer with addresses this
+        // host's loopback does not carry.
         facts.push(format!(
             "the loopback IPs boxes use ({}) are not on this \
              machine's loopback, so this session's box names resolve to \
@@ -4953,14 +3814,8 @@ pub(crate) fn names_verdict_at(
         ));
     }
     if !range_step.custody_holds() {
-        // The range step's own state, beside the probe's. A failed custody
-        // check is said whenever it reads, over an interim or a missing
-        // range or neither: it is the one fact that says *which* step of
-        // the unit is not root's, and this step is the one that
-        // reinstalls both files. An absent unit is said only when no other
-        // fact already names the range as missing — under the interim, or
-        // on a probe that reads absent, the missing range is the fact and
-        // the command already ends it.
+        // A failed custody check is said whenever it reads. An absent unit is said only when no
+        // other fact already names the range as missing.
         match range_step.state {
             RangeStepState::CustodyFailed => {
                 let check = range_step
@@ -4973,9 +3828,8 @@ pub(crate) fn names_verdict_at(
                     range_text()
                 ));
             }
-            // Said beside whatever else is missing: the range is on the
-            // loopback, so no other fact names it, and this step is what
-            // replaces the program that applied the mask.
+            // Said beside whatever else is missing: no other fact names a range that is on the
+            // loopback.
             RangeStepState::WrongMask => {
                 facts.push(format!(
                     "the loopback IPs boxes use ({}) have the wrong network \
@@ -4993,17 +3847,14 @@ pub(crate) fn names_verdict_at(
             _ => {}
         }
     }
-    // The step's inputs, when the advisory verified and pinned the copy
-    // source: only then does the command carry the step. Every other state
-    // of a step the host still needs is said, never silently dropped.
+    // The command carries the step only when the advisory verified and pinned the copy source.
+    // Every other state of a step the host still needs is said, never dropped.
     let install = match answerer {
         AnswererStep::SourceVerified { source, .. } => answerer_install(source),
         _ => None,
     };
     if !answerer.holds() && install.is_none() {
         facts.push(match answerer {
-            // The identity check refused the copy source: the reason names
-            // the check that failed.
             AnswererStep::SourceRefused { reason, .. } => format!(
                 "this machine's DNS service program {ANSWERER_PROGRAM_NAME} failed the \
                  check Minimal runs before copying it ({reason}), so this step leaves \
@@ -5018,8 +3869,6 @@ pub(crate) fn names_verdict_at(
                  privileged command cannot quote safely, so this step leaves the \
                  DNS service out"
                 .to_string(),
-            // A state no source verdict was folded into: nothing vouches for
-            // the bytes the step would copy, so it is not carried.
             _ => format!(
                 "this machine's DNS service program {ANSWERER_PROGRAM_NAME} was not \
                  verified, so this step leaves the DNS service out"
@@ -5035,14 +3884,11 @@ pub(crate) fn names_verdict_at(
              this machine"
         ));
     } else if hook.boot_unit_missing(port) {
-        // Said only while the hook routes: a hook that does not route is
-        // already the fact above, and the step installs both.
+        // The hook that does not route is already the fact above, and the step installs both.
         facts.push(BOOT_UNIT_MISSING.to_string());
     }
     match blocker {
-        // The note is built from the parts that are there. A blocker can be
-        // the whole of it — the hook routes, so no fact is missing — and a
-        // missing fact must not print as a dangling `; ` after the colon.
+        // A blocker can be the whole note, and a missing fact must not print as a dangling `; `.
         Some(blocker) if facts.is_empty() => NamesVerdict::Blocked {
             note: format!("note: {blocker}."),
         },
@@ -5053,38 +3899,9 @@ pub(crate) fn names_verdict_at(
     }
 }
 
-/// The advisory to print at this session's start, given what the daemon
-/// reported on its create response and a detection the caller already read
-/// — the session-start path's form, so the advisory and the live-surface
-/// verdict printed below it share one read of this host's resolver state
-/// and cannot disagree about it.
-///
-/// `zone_answerer_port` is `None` while the daemon is still bringing its
-/// answerer up (or from a daemon predating the field, which the create's
-/// version gate already refuses); there is then no port to point a command
-/// at, so the advisory stays quiet rather than naming a command that
-/// cannot work. `interim_loopback` is the daemon's NET-123 verdict: its
-/// session-start bind probe found the reserved range absent and it
-/// published this session at the 127.0.0.1 interim. `range_present` is
-/// *this* host's own read of the same range — the read the surface verdict
-/// the same start decides, passed back here so both lines draw the one
-/// fact from the one probe: the daemon's interim flag is not that fact on
-/// a VM-backed host, where it reads the guest's loopback and always says
-/// present, and a host whose own loopback lacks the range is one the
-/// verdict calls the proxy, so the advisory must say the range is what is
-/// missing there instead of going quiet. `None`, no read made, claims
-/// nothing (see [`advisory_at`]). On a host whose `/etc/resolv.conf`
-/// bypasses systemd-resolved's stub *and* whose `hosts:` lookups do not
-/// consult `nss-resolve`, the advisory says so and names no command (see
-/// [`session_detection`]): none would reach host lookups there.
-///
-/// `answerer` is this host's answerer service step
-/// ([`read_answerer_step`]), read beside the detection: the advisory
-/// re-surfaces until the service is installed and speaks this daemon's
-/// channel protocol (see [`advisory_at`]).
-///
-/// `min finalize-install` prints its note to stderr and runs (or, with
-/// `--show --script`, prints) its script; a session start prints none of it.
+/// `zone_answerer_port` is `None` while the daemon is still bringing its answerer up, so there is
+/// no port to name and the advisory stays quiet. `range_present` is this host's own read, shared
+/// with the live-surface verdict so both lines draw from one probe.
 #[cfg(test)]
 pub(crate) fn session_advisory_at(
     detection: &(Hook, Option<String>, RangeStep),
@@ -5106,47 +3923,24 @@ pub(crate) fn session_advisory_at(
     )
 }
 
-/// The surface a `*.{ZONE}` name resolves through on this host, as the two
-/// verbs that can print it report it. [`LiveSurface::Native`] is
-/// native DNS: the host's own resolver answers the zone from the daemon's
-/// answerer, no proxy settings involved. [`LiveSurface::Proxy`] is the
-/// hostname proxy: names resolve only through the listener an
-/// `HTTP(S)_PROXY` export points at.
-///
-/// It lives here, beside the detection and the advisory, because the
-/// verdict is the *host's* — the one place it can be computed is the host
-/// the names resolve on — so `min session activate` and `min ls` both
-/// print from the one function that reads it and cannot disagree about
-/// one host. T65's verbs inherit it unchanged.
+/// The surface a `*.{ZONE}` name resolves through on this host. `Native` is the host's own
+/// resolver answering from the daemon's answerer. `Proxy` is names resolving only through the
+/// hostname proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveSurface {
-    /// Native DNS: the host resolver answers `*.{ZONE}` from the answerer.
     Native,
-    /// The hostname proxy: names resolve only through it.
     Proxy,
-    /// The hostname proxy, with the named cause for its *not serving* —
-    /// the terminal publish outcome the VM host daemon reports: the
-    /// port another process on the host holds, or the redraws that ran
-    /// out — or that its publish is unconfirmed (the VM is up, the publish
-    /// is not one the host saw land). Carries its own port because the
-    /// status that reported it named the port the failure is about, which
-    /// is not the serving port a reply's discovery field would carry — and
-    /// names the cause because "not serving" alone does not tell a user
-    /// which thing to free.
-    ProxyNotServing { port: u16, cause: ProxyDownCause },
+    /// The hostname proxy with the cause it is not serving. `port` is the port the failure is
+    /// about, not a serving port.
+    ProxyNotServing {
+        port: u16,
+        cause: ProxyDownCause,
+    },
 }
 
-/// Design §7.1's supersession condition, as the three facts it is: this
-/// host's resolver hook routes [`ZONE`] to the answerer on `answerer_port`
-/// — with no [`stub_bypass_blocker`], because on a host whose lookups
-/// bypass the resolver a routing-domain hook configures, the hook is
-/// configuration no host process consults — the daemon's box-zone answerer
-/// is bound in its own namespace, and the reserved local range whose
-/// addresses the boxes publish from is present on this host's loopback.
-/// Native DNS is live only when all three hold; any one of them missing
-/// and the hostname proxy is the only surface that answers a box name.
-/// Pure, so the table is unit-testable on every platform the suite runs
-/// on, whatever that host's own files say.
+/// Native DNS is live only when the hook routes the zone to the bound answerer, the reserved range
+/// is present, and there is no stub-bypass blocker: a host whose lookups bypass the resolver a
+/// routing-domain hook configures never consults the hook.
 pub(crate) fn native_surface_at(
     hook: &Hook,
     answerer_port: u16,
@@ -5157,45 +3951,16 @@ pub(crate) fn native_surface_at(
     answerer_bound && hook.routes(answerer_port) && range_present && blocker.is_none()
 }
 
-/// The verdict [`live_name_surface_at`] decides, with the range fact of the
-/// host's own read carried back beside it — the form `min session activate`
-/// logs at session start (NET-018's host-side record): the daemon's line can
-/// name only the answerer *it* binds, so the surface a host's names actually
-/// resolve through is the host's to record, logged where the host read it.
-/// [`Self::range_present`] is `None` when the two cheap facts settled the
-/// proxy without a probe — the honest record: a range never read is not a
-/// range reported present or absent.
 pub(crate) struct LiveSurfaceVerdict {
-    /// Which surface the three facts decided is live.
     pub surface: LiveSurface,
-    /// Whether the reserved range read present on this host's loopback,
-    /// when the verdict read it.
+    /// `None` when the two cheap facts settled the proxy without a probe: a range never read is not
+    /// reported present or absent.
     pub range_present: Option<bool>,
 }
 
-/// The live surface for the facts one reply carries, from a detection the
-/// caller already read, with the range fact of the host's own read beside
-/// the verdict — `min session activate`'s form: the session start reads
-/// this host's resolver state once (see [`session_advisory_at`]) and
-/// decides the advisory, this verdict, and the log that records it from
-/// that one read, carrying [`LiveSurfaceVerdict::range_present`] back to
-/// the advisory so the two lines draw the range from the one probe and
-/// cannot disagree about the host whose loopback it read.
-///
-/// `None` — nothing to print — when the daemon's answerer is not bound in
-/// its own namespace (`answerer_bound` false, or the reply carrying no
-/// port): there is then no native surface to name, the proxy is the only
-/// surface and the port lines and the advisory already tell its story, and
-/// — the same read — a daemon old enough to predate the field is not
-/// evidence its answerer serves, so silence is the arm that cannot
-/// misreport (see the field's doc in `minimald-rpc`). Otherwise the
-/// verdict is the three facts': native when they all hold, the proxy when
-/// any one of them does not.
-///
-/// The published-range fact is read last, and only behind the two cheap
-/// ones: a host whose resolver does not route the zone to the answerer —
-/// or one whose lookups bypass the resolver a hook would configure —
-/// cannot read native whatever the range says, so it pays no bind probe.
+/// `None` when the answerer is not bound or the reply carries no port: a daemon old enough to
+/// predate the field is not evidence its answerer serves. The range is read last, behind the two
+/// cheap facts, so a host that cannot read native pays no bind probe.
 pub(crate) async fn live_name_surface_with_range_at(
     detection: &(Hook, Option<String>, RangeStep),
     zone_answerer_port: Option<u16>,
@@ -5206,10 +3971,6 @@ pub(crate) async fn live_name_surface_with_range_at(
         return None;
     }
     let (hook, blocker, _) = detection;
-    // The two cheap facts first: a host whose resolver does not route the
-    // zone to the answerer — or one whose lookups bypass the resolver a
-    // hook would configure — cannot read native whatever the range says,
-    // so it settles on the proxy without paying the bind probe below.
     if !hook.routes(port) || blocker.is_some() {
         return Some(LiveSurfaceVerdict {
             surface: LiveSurface::Proxy,
@@ -5227,10 +3988,6 @@ pub(crate) async fn live_name_surface_with_range_at(
     })
 }
 
-/// [`live_name_surface_with_range_at`] as the printed verdict alone — the
-/// form `min ls` reads and the table tests assert: just the surface, the
-/// facts it was decided from staying where the caller that holds them (the
-/// detection, the reply) can log them.
 pub(crate) async fn live_name_surface_at(
     detection: &(Hook, Option<String>, RangeStep),
     zone_answerer_port: Option<u16>,
@@ -5241,29 +3998,9 @@ pub(crate) async fn live_name_surface_at(
         .map(|verdict| verdict.surface)
 }
 
-/// [`live_name_surface_at`] with the detection this verb reads itself —
-/// `min ls`'s form, one verdict per VM the list spans: the list has no
-/// session-start advisory to share a read with, so the same bounded,
-/// read-only detection runs here — at [`ls_detection`]'s
-/// [`LIST_RESOLVECTL_BOUND`], the list's deadline, not the session
-/// start's, because the list is the most frequently-invoked verb and its
-/// read must stay a status read — and only when some VM's daemon reports
-/// its answerer bound (the cheap half each reply carries). The answerer
-/// is bound on every current daemon, so this read is not one only rare
-/// hosts pay: `cmd_ls` runs it in the modes that print the verdict alone,
-/// which is where the read belongs.
-///
-/// The list spans every VM on the host, and the verdict is the
-/// VM's, not the host's alone: each VM's daemon publishes its answerer on
-/// a host port of its own, so the host's resolver hook routes
-/// the zone to one VM's answerer and a sibling VM's names answer through
-/// its proxy. One detection read decides every VM's verdict — the pair of
-/// queries it runs is paid once for the whole list, never once per VM,
-/// and at most one VM's verdict reaches the bind probe behind the two
-/// cheap facts — so a wedged systemd-resolved costs the list the same one
-/// second however many VMs it lists. A VM whose daemon reports no bound
-/// answerer contributes `None`, the arm that cannot misreport (see the
-/// field's doc in `minimald-rpc`).
+/// Each VM's daemon publishes its answerer on a host port of its own, so the host's resolver hook
+/// routes the zone to one VM's answerer and a sibling VM's names answer through its proxy. One
+/// detection read decides every VM's verdict, so its queries are paid once per list.
 pub(crate) async fn live_name_surfaces(
     vms: impl Iterator<Item = (Option<u16>, bool)>,
 ) -> Vec<Option<LiveSurface>> {
@@ -5285,67 +4022,26 @@ pub(crate) async fn live_name_surfaces(
     surfaces
 }
 
-/// The host answerer's state as the two verbs consume it on a VM-backed
-/// host: the port the VM host daemon's status read reported, the
-/// liveness proof this CLI ran itself against that port, and the machine
-/// fact that says this VM's names are not answered on the host at all.
-///
-/// The status read says *where to look and who holds the port*; the query
-/// proves the answerer is live — the pair the directive's condition (b)
-/// names, and the reason [`Self::answerer_bound`] is this CLI's own read
-/// and not the status's word: a holder that has since died still reports
-/// itself held, so the verdict pays one bounded query before it says
-/// native. [`Self::port`] is `None` while the acquisition loop has not run
-/// its first pass — the pre-acquisition state, which the verbs treat as
-/// "nothing to say yet" rather than a verdict, exactly as a daemon still
-/// bringing its answerer up is.
+/// `answerer_bound` is this CLI's own query and not the status's word, because a holder that has
+/// since died still reports itself held. `port` is `None` before the acquisition loop's first pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostAnswererRead {
-    /// The port the VM host daemon reported, when its acquisition loop has
-    /// decided one.
     pub port: Option<u16>,
-    /// Whether this CLI's own A query for [`minvmd::net::answerer::HOST_NAME`]
-    /// answered 127.0.0.1 from that port — the answerer-live proof.
     pub answerer_bound: bool,
-    /// Whether the port is held by a process no zone-answerer channel
-    /// reaches: this VM's table is not in any daemon's answers, so this
-    /// VM's names are not answered on the host and the proxy is the
-    /// surface. The liveness query is not run in this arm — the status
-    /// already says the port is no daemon's answerer, so a reply from it
-    /// would be some other process's behaviour, not this zone's.
+    /// The liveness query does not run in this arm: the status says the port is no daemon's
+    /// answerer, so a reply would be some other process's.
     pub held_no_channel: bool,
-    /// The terminal hostname-proxy publish outcome the VM host daemon
-    /// reported: the port the failure is about and its named cause —
-    /// another process on the host holds the port, or the redraws ran out.
-    /// Rides the read from the reply's `proxy_down` sibling in every state,
-    /// because the proxy's publish outcome is a fact about the proxy, not a
-    /// state of the answerer: a reply may carry both an answerer verdict
-    /// and a proxy cause, and the reads the verdict earns still run. The
-    /// old daemon's substituting state carries its cause in the state
-    /// itself; that arm reads it from there.
+    /// Rides the read in every state, because the proxy's publish outcome is a fact about the
+    /// proxy, not the answerer.
     pub proxy_down: Option<(u16, ProxyDownCause)>,
 }
 
-/// [`HostAnswererRead`] from the reply the VM host daemon's control
-/// socket answered: the answerer's own state — `Holder` and `Registered`
-/// and `ManagerHeld` name their port and earn the one bounded liveness
-/// query that proves it answers; `PortHeldNoChannel` names its port with
-/// no query to run; `Starting` claims nothing — with the proxy's publish
-/// outcome, when the reply carries one, riding beside it as the sibling
-/// it now is. An old daemon's substituting `ProxyNotServing` state still
-/// reads as the old arm did: the cause rides the read, the answerer
-/// claims nothing, and the CLI keeps that mapping for the daemons that
-/// still send it.
 pub(crate) async fn host_answerer_read(reply: AnswererStatusReply) -> HostAnswererRead {
     host_answerer_read_probing(reply, answerer_bound_at).await
 }
 
-/// [`host_answerer_read`] with the liveness query passed in: `probe` is
-/// called at most once, with the port of an arm that earns the query, and
-/// its answer is [`HostAnswererRead::answerer_bound`]. The verbs pass
-/// [`answerer_bound_at`]; a unit test passes its own answer, so a zone
-/// answerer some other daemon on the machine holds at the reply's port
-/// cannot decide the test's read.
+/// `probe` is called at most once. A unit test passes its own, so a zone answerer some other daemon
+/// holds at the reply's port cannot decide the read.
 async fn host_answerer_read_probing<P, F>(reply: AnswererStatusReply, probe: P) -> HostAnswererRead
 where
     P: FnOnce(u16) -> F,
@@ -5360,10 +4056,7 @@ where
             port: None,
             answerer_bound: false,
             held_no_channel: false,
-            // The pre-acquisition answerer and a proxy cause are two
-            // facts about two services: a daemon too early in its boot to
-            // have an answerer verdict may still have a proxy verdict,
-            // so the sibling rides even here rather than being dropped.
+            // A daemon early in its boot may have a proxy verdict before an answerer verdict.
             proxy_down,
         },
         ZoneAnswererStatus::PortHeldNoChannel { port } => HostAnswererRead {
@@ -5384,31 +4077,16 @@ where
             port: None,
             answerer_bound: false,
             held_no_channel: false,
-            // The old daemon's substituting shape carries the cause in
-            // the state itself and no sibling; a newer daemon sends the
-            // answerer's own state beside the sibling, so this arm —
-            // which names no answerer fact — takes the cause from
-            // wherever the reply put it, the sibling first.
+            // An old daemon sends the cause in this state with no sibling. Take it from the sibling
+            // first, else from the state.
             proxy_down: proxy_down.or(Some((port, cause))),
         },
     }
 }
 
-/// The liveness proof behind `answerer_bound` on a VM-backed host: this
-/// CLI's own bounded A query for the host's row —
-/// [`minvmd::net::answerer::HOST_NAME`], the name the answerer itself holds
-/// at 127.0.0.1 (NET-003's host half) — expecting the answer 127.0.0.1, in
-/// the same wire codec the answerer answers with, so the question and the
-/// answer agree by construction instead of by copy. `false` on anything
-/// else — no reply inside the window, a reply that does not decode, or one
-/// answering any other name or address — because every verb reading this
-/// may not say native without the proof.
-///
-/// One UDP datagram to the machine's own loopback, under
-/// [`ANSWERER_PROBE_BOUND`]: a status read, paid only on a VM-backed host
-/// whose status read named a holder, so `min ls` stays the status read it
-/// is. Blocking, so on a blocking thread; a task that panics or is lost
-/// reads as not bound.
+/// False unless a reply answers the host row with 127.0.0.1, because the verbs may not say native
+/// without the proof. One UDP datagram to loopback under [`ANSWERER_PROBE_BOUND`]. A task that
+/// panics or is lost reads as not bound.
 pub(crate) async fn answerer_bound_at(port: u16) -> bool {
     tokio::task::spawn_blocking(move || answerer_bound_blocking(port))
         .await
@@ -5422,15 +4100,10 @@ pub(crate) async fn answerer_bound_at(port: u16) -> bool {
         })
 }
 
-/// The bound on the answerer liveness query's reply window: generous for a
-/// loopback datagram — the answerer answers in well under the round trip —
-/// and short enough that a wedged holder costs the verb a fraction of its
-/// own detection budget ([`LIST_RESOLVECTL_BOUND`], the tighter of the two
-/// the verbs read under), never a wait of its own.
+/// Short enough that a wedged holder costs the verb a fraction of its detection budget, never a
+/// wait of its own.
 const ANSWERER_PROBE_BOUND: Duration = Duration::from_millis(250);
 
-/// [`answerer_bound_at`]'s blocking half: one query datagram out, one
-/// bounded reply window, the answer decoded and judged.
 #[expect(
     clippy::indexing_slicing,
     reason = "recv_from's length is bounded by the buffer it filled, so the \
@@ -5459,15 +4132,10 @@ fn answerer_bound_blocking(port: u16) -> bool {
     }
 }
 
-/// The largest reply the liveness query reads: the answer it wants is one A
-/// record, and a reply that does not fit here is not one it would accept
-/// either — larger than the classic minimal UDP datagram, so no real
-/// single-record answer is lost to it.
+/// A reply larger than the classic 512-byte UDP datagram is not the single A record the query
+/// wants.
 const MAX_ANSWERER_DATAGRAM: usize = 512;
 
-/// The A query for the host's row, on the wire: the same scaffolding the
-/// answerer's own tests drive, so the query proves the same wire the
-/// answers are given by.
 fn host_row_query() -> Vec<u8> {
     let name = Name::from_utf8(minvmd::net::answerer::HOST_NAME).expect("the host row name parses");
     let mut query = Message::query();
@@ -5475,10 +4143,6 @@ fn host_row_query() -> Vec<u8> {
     query.to_vec().expect("the liveness query encodes")
 }
 
-/// Whether `reply` is the proof the query was after: NoError, answering
-/// the host's row with 127.0.0.1. Anything else — a negative response, a
-/// different name, a different address — is not a live answerer, whatever
-/// the status said.
 fn reply_answers_host_row(reply: &Message) -> bool {
     reply.metadata.response_code == ResponseCode::NoError
         && reply.answers.iter().any(|record| {
@@ -5490,19 +4154,6 @@ fn reply_answers_host_row(reply: &Message) -> bool {
         })
 }
 
-/// `min ls`'s DNS SERVICE line from a control socket's status read
-/// — a VM host daemon's, or a native minimald's, which answers
-/// the same verb — printed when the listing's daemon reports no answerer
-/// port of its own: the line that says who answers this VM's box names,
-/// as the status read reported it: this VM's host daemon when it holds the
-/// port, another VM host daemon when this one's table is registered with
-/// it, or the installed DNS service (NET-122's host service) when that
-/// holds the port. The
-/// fourth arm is the one that must not claim an answer: a port held by a
-/// process no channel reaches means this VM's names are not answered, and
-/// the line says that instead. `None` for the pre-acquisition state —
-/// nothing to name yet, and the verb prints nothing for a listener still
-/// coming up, exactly as a native daemon's absent port does.
 #[must_use]
 pub fn vm_host_answerer_line(status: ZoneAnswererStatus) -> Option<String> {
     match status {
@@ -5516,42 +4167,23 @@ pub fn vm_host_answerer_line(status: ZoneAnswererStatus) -> Option<String> {
         ZoneAnswererStatus::ManagerHeld { port } => Some(format!(
             "Minimal's DNS service answers this VM's box names on 127.0.0.1:{port} (UDP)"
         )),
-        // Worded with no host kind, like [`port_held_no_channel_warning`]:
-        // a native minimald reports this state over the same control
-        // socket, and `min ls` prints it for that host too.
+        // Worded with no host kind: a native minimald reports this state over the same socket.
         ZoneAnswererStatus::PortHeldNoChannel { port } => Some(format!(
             "box names are not answered: another program holds 127.0.0.1:{port} (UDP)"
         )),
-        // The status that carries the hostname proxy's terminal publish
-        // failure says nothing about the zone answerer, so the answerer
-        // row claims nothing for it — the same silence the
-        // pre-acquisition state keeps. The proxy's own named cause
-        // prints in the BOX NAMES row below, which is where the
-        // directive puts it.
+        // The proxy's publish failure says nothing about the zone answerer. Its cause prints in the
+        // BOX NAMES row.
         ZoneAnswererStatus::ProxyNotServing { .. } => None,
     }
 }
 
-/// The installed DNS service's state, as a command reads it once for every
-/// line it prints: its job state, and whether `min finalize-install
-/// --show` prints a script that reinstalls it
-/// ([`AnswererStep::reinstall_offered`]). The default claims nothing, so a
-/// line printed without the read names no failing service.
+/// The default claims nothing, so a line printed without the read names no failing service.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DnsServiceState {
-    /// The job state the service manager reports.
     pub job: AnswererJob,
-    /// Whether `min finalize-install --show` offers the reinstall.
     pub reinstall_offered: bool,
 }
 
-/// [`vm_host_answerer_line`] with the installed DNS service's state read
-/// beside it: when another program holds the answerer's port, and that
-/// program is Minimal's own DNS service job — loaded, holding the port its
-/// unit binds, and not running — the line names that service in place of
-/// "another program". It names `min finalize-install` only when that
-/// command offers the reinstall. `min ls` and the session start both print
-/// this line. Pure.
 #[must_use]
 pub fn vm_host_answerer_line_beside(
     status: ZoneAnswererStatus,
@@ -5568,8 +4200,6 @@ pub fn vm_host_answerer_line_beside(
     }
 }
 
-/// Whether a status read names the state where the DNS service's own job
-/// can hold the port: the port it binds, held with no channel behind it.
 pub(crate) fn port_held_by_service_job(status: &ZoneAnswererStatus) -> bool {
     matches!(
         status,
@@ -5578,10 +4208,8 @@ pub(crate) fn port_held_by_service_job(status: &ZoneAnswererStatus) -> bool {
     )
 }
 
-/// The installed DNS service's state on this host, read once for every
-/// status a command prints. The job state is read only when one of
-/// `statuses` is the port held with no channel, and the service step only
-/// when that job is not running. Every other read claims nothing.
+/// The job state is read only when a status is the port held with no channel, and the service
+/// step only when that job is not running.
 pub async fn dns_service_state_on_this_host<'a>(
     statuses: impl IntoIterator<Item = &'a ZoneAnswererStatus>,
 ) -> DnsServiceState {
@@ -5601,11 +4229,6 @@ pub async fn dns_service_state_on_this_host<'a>(
     }
 }
 
-/// The DNS SERVICE line for Minimal's own DNS service when its job holds
-/// the port and its program is not running. The line names `min
-/// finalize-install` only when `reinstall_offered`: that command then
-/// offers the reinstall ([`AnswererStep::reinstall_offered`]). Otherwise
-/// the line states the situation and stops.
 #[must_use]
 pub fn failing_dns_service_line(port: u16, reinstall_offered: bool) -> String {
     let line = format!(
@@ -5619,27 +4242,8 @@ pub fn failing_dns_service_line(port: u16, reinstall_offered: bool) -> String {
     }
 }
 
-/// The live surface from the reply a control socket answered — the VM host
-/// daemon's, or a native minimald's beside its ssh socket, which answers
-/// the same status verb — `min ls`'s form. The no-channel state
-/// settles the proxy by the status's own word, without paying the
-/// detection or the liveness query: the port is no daemon's answerer, so
-/// the two reads could only misreport native. The two decided states read
-/// the list's own bounded detection and this CLI's liveness query at the
-/// port the status named — the same facts the session start reads, at the
-/// list's own deadline, as [`live_name_surfaces`] does for a native host —
-/// and now they do so **while the proxy is down or its publish unconfirmed
-/// too**: the sibling cause is a fact about the proxy, not a verdict on
-/// the answerer, so a proxy that failed to publish no longer keeps the
-/// host read from running; the cause prints on its own line beside
-/// whatever the detection decided. The pre-acquisition state claims
-/// nothing: no port named, no verdict to print, exactly as a native
-/// daemon's absent port is. The old daemon's substituting
-/// `ProxyNotServing` state still settles the proxy with its named cause
-/// carried whole — no detection or liveness query runs, because that
-/// daemon's verdict on the proxy's publication is the fact, and the row
-/// below must name why the proxy is not serving, not re-derive that it
-/// is not.
+/// `Starting`, `PortHeldNoChannel` and `ProxyNotServing` settle from the status alone, with no
+/// detection or liveness query.
 pub(crate) async fn vm_host_name_surface(reply: AnswererStatusReply) -> Option<LiveSurface> {
     match reply.answerer {
         ZoneAnswererStatus::Starting => None,
@@ -5657,24 +4261,15 @@ pub(crate) async fn vm_host_name_surface(reply: AnswererStatusReply) -> Option<L
     }
 }
 
-/// The hostname-proxy port a surface line may name as serving: the
-/// port the daemon reported, unless the VM host daemon's reply carries a
-/// proxy-down sibling — then `None`, because the host-side verdict is that
-/// the proxy is not seen serving, and a BOX NAMES line or a `listening
-/// on` row naming the reported port as live would contradict the cause
-/// line printed beside it.
+/// `None` when the reply carries a proxy-down sibling, because a line naming the reported port as
+/// live would contradict the cause line printed beside it.
 #[must_use]
 pub fn serving_proxy_port(reported: Option<u16>, proxy_down: Option<&ProxyDown>) -> Option<u16> {
     if proxy_down.is_some() { None } else { reported }
 }
 
-/// The surface verdict with a proxy-down sibling folded in: a
-/// `Proxy` or `ProxyNotServing` verdict beside the VM host daemon's cause
-/// becomes a plain [`LiveSurface::Proxy`], so the BOX NAMES line
-/// ([`name_surface_line_beside`]) says the cause's headline and does not
-/// repeat its detail. The cause prints once, on the HOSTNAME PROXY row
-/// ([`proxy_down_line_beside`]), as NET-020 says. A `Native`
-/// verdict is returned unchanged.
+/// The cause prints once, on the HOSTNAME PROXY row, so a `Proxy` or `ProxyNotServing` verdict
+/// beside a cause becomes a plain `Proxy`.
 #[must_use]
 pub fn surface_beside_proxy_down(
     surface: LiveSurface,
@@ -5686,11 +4281,6 @@ pub fn surface_beside_proxy_down(
     }
 }
 
-/// The standalone proxy-down line for the HOSTNAME PROXY row:
-/// the [`proxy_down_line`] whenever the VM host daemon reports a cause,
-/// whatever the surface verdict. The BOX NAMES line beside it never names
-/// the cause, because [`surface_beside_proxy_down`] folds the cause out of
-/// it, so the cause is named exactly once.
 #[must_use]
 pub fn proxy_down_line_beside(
     surface: Option<&LiveSurface>,
@@ -5703,21 +4293,12 @@ pub fn proxy_down_line_beside(
     proxy_down.map(proxy_down_line)
 }
 
-/// The proxy's publish outcome as its own printed line: the same
-/// named cause — the port the failure is about, the thing to free — said
-/// beside the answerer's own facts instead of in place of them, and
-/// without the BOX NAMES row's claim that the proxy is the surface a
-/// name resolves through, because the reply that carries the cause also
-/// carries the answerer's state, and the two may disagree about which
-/// surface is live. The cause wordings mirror [`name_surface_line`]'s,
-/// with the same ports and the same things to free. Pure, so both verbs
-/// print the same words and tests assert the wording without capturing
-/// output.
+/// Said beside the answerer's own facts and without the BOX NAMES row's claim that the proxy is
+/// the surface names resolve through, because the reply carries both and they may disagree about
+/// which surface is live.
 #[must_use]
 pub fn proxy_down_line(proxy_down: &ProxyDown) -> String {
     match &proxy_down.cause {
-        // NET-021: the VM host daemon retries a held port while the VM
-        // runs, so the line says the proxy comes back by itself.
         ProxyDownCause::PortHeld => format!(
             "the hostname proxy is not serving: {}",
             held_port_detail(None, proxy_down.port)
@@ -5727,16 +4308,12 @@ pub fn proxy_down_line(proxy_down: &ProxyDown) -> String {
              it was already taken; the last was 127.0.0.1:{}",
             proxy_down.port
         ),
-        // Said as unconfirmed, never as serving, until the guest's report
-        // clears it — the same words the surface row prints for it.
         ProxyDownCause::PublishUnconfirmed => format!(
             "the hostname proxy is not confirmed yet: the VM is up, but the VM \
              host daemon has not seen it listening on 127.0.0.1:{}; box \
              names may not open through it yet",
             proxy_down.port
         ),
-        // A running VM's state: the port, who holds it, and that the
-        // proxy serves once the port frees.
         ProxyDownCause::PortHeldAfterStart { holder } => format!(
             "the hostname proxy is not serving: {}",
             held_port_detail(holder.as_deref(), proxy_down.port)
@@ -5744,12 +4321,8 @@ pub fn proxy_down_line(proxy_down: &ProxyDown) -> String {
     }
 }
 
-/// The cause of a proxy whose port another program holds: who
-/// holds it, the port, and that the proxy starts serving by itself once the
-/// port is free. The VM host daemon retries the port while the VM runs, so
-/// the words carry no restart. The process that holds the port chooses its
-/// own name, so control characters in it are dropped: an escape sequence in
-/// a process name never reaches the terminal.
+/// The VM host daemon retries the port while the VM runs, so the words carry no restart. Control
+/// characters in the holder's name are dropped so an escape sequence never reaches the terminal.
 fn held_port_detail(holder: Option<&str>, port: u16) -> String {
     let holder: String = holder
         .unwrap_or("another program on this machine")
@@ -5762,16 +4335,6 @@ fn held_port_detail(holder: Option<&str>, port: u16) -> String {
     )
 }
 
-/// The warning every session start prints when the answerer's port is held
-/// by a process no channel reaches: the box names do not resolve
-/// through DNS on this machine. Printed to stderr unconditionally — the
-/// directive's "at every session start, TTY and non-TTY" — because the fact
-/// it names is the one a user relying on the names needs before the first
-/// lookup fails; the verdict printed below it says which surface the names
-/// do route through. The wording names no host kind: a VM host daemon and a
-/// native daemon report the same state, and the names it fails are the
-/// machine's either way. Pure, so tests assert the wording without
-/// capturing stderr.
 #[must_use]
 pub fn port_held_no_channel_warning(port: u16) -> String {
     format!(
@@ -5780,12 +4343,6 @@ pub fn port_held_no_channel_warning(port: u16) -> String {
     )
 }
 
-/// The sentence `min ls` and `min session activate` print for one mirrored
-/// port that collided on the host: a `host_ip` box on a VM
-/// host listens on `port`, and the VM host daemon cannot open it at the
-/// node's address because another program holds it. The VM host daemon's
-/// `mirror_collisions` read is the code path that makes it true. Pure, so
-/// tests pin the wording.
 #[must_use]
 pub fn mirror_collision_sentence(port: u16) -> String {
     format!(
@@ -5794,8 +4351,6 @@ pub fn mirror_collision_sentence(port: u16) -> String {
     )
 }
 
-/// The lines `min session activate` prints for a `host_ip` box on a VM
-/// host: one [`mirror_collision_sentence`] per collided port, in order.
 #[must_use]
 pub fn mirror_collision_lines(ports: &[u16]) -> Vec<String> {
     ports
@@ -5805,22 +4360,11 @@ pub fn mirror_collision_lines(ports: &[u16]) -> Vec<String> {
         .collect()
 }
 
-/// The sentence `min ls` and `min session activate` print for a VM host
-/// whose VM host daemon did not answer the collided-port read: no socket
-/// file, a timeout, or a daemon without the read. A read that did not
-/// happen is never shown as a VM with no collisions (§7.1). Pure, so tests
-/// pin the wording.
 #[must_use]
 pub fn mirror_collision_unread_sentence() -> &'static str {
     "the VM did not report which ports are held by another program on this machine."
 }
 
-/// Reads the collided mirror ports from the VM host daemon's control socket
-/// and prints one line per port on stderr. `min session activate` calls it
-/// for a `host_ip` box on a VM host, after the activation and only when it
-/// does not attach. A socket that is not there, or a daemon that does not
-/// answer the read, prints [`mirror_collision_unread_sentence`]. Returns the
-/// lines it printed.
 pub(crate) async fn print_mirror_collisions(
     control_sock: Option<std::path::PathBuf>,
 ) -> Vec<String> {
@@ -5842,13 +4386,8 @@ pub(crate) async fn print_mirror_collisions(
     lines
 }
 
-/// Whether the reserved local range is present on *this* host's loopback:
-/// the same bind probe the daemon runs at session start (`switch::loopback`,
-/// one definition next to the range it probes), run where the verdict is
-/// decided — the CLI's own host, which is the host whose processes resolve
-/// the names, on a VM-backed one and a native one alike. Blocking, so on a
-/// blocking thread; a probe task that panics or is lost reads as absent,
-/// because without a verdict the verbs may not say native.
+/// Runs on the CLI's own host, whose processes resolve the names. A probe task that panics or is
+/// lost reads as absent, because without a verdict the verbs may not say native.
 async fn range_present_on_host() -> bool {
     tokio::task::spawn_blocking(switch::loopback::probe)
         .await
@@ -5863,37 +4402,21 @@ async fn range_present_on_host() -> bool {
         })
 }
 
-/// The command the install clause points at: the installed CLI's
-/// own verb, named and never run.
 pub const FINALIZE_INSTALL: &str = "min finalize-install";
 
-/// The install facts the host line reads beyond the surface verdict:
-/// the names item is the surface verdict itself, so only the
-/// other items' state travels here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostInstall {
-    /// A finalize-install item other than names is not done on this host —
-    /// the ones `min finalize-install --show` lists for it, under the same
-    /// scoping the plan applies (a VM-backed daemon carries no classifier
-    /// item, a native one no KVM item).
+    /// A finalize-install item other than names is not done. A VM-backed daemon carries no
+    /// classifier item and a native one no KVM item.
     pub other_items_unfinished: bool,
-    /// The installed DNS service's state, which the `DNS SERVICE` line
-    /// reads to name a failing service. Read once per command.
     pub dns_service: DnsServiceState,
 }
 
-/// Whether this host's install is unfinished: the names
-/// item is done exactly when the surface is native, and any other item
-/// not done counts the same.
 #[must_use]
 pub fn install_unfinished(surface: &LiveSurface, host: HostInstall) -> bool {
     *surface != LiveSurface::Native || host.other_items_unfinished
 }
 
-/// The install clause both verbs end their surface line with while this
-/// host's install is unfinished: the one command that
-/// finishes it. Empty on a finished host, so the line carries no pointer
-/// then.
 #[must_use]
 pub fn install_clause(unfinished: bool) -> &'static str {
     if unfinished {
@@ -5903,11 +4426,6 @@ pub fn install_clause(unfinished: bool) -> &'static str {
     }
 }
 
-/// `line` with the install pointer after it while this host's install is
-/// unfinished, the same on both verbs. A line that ends
-/// a sentence, such as the held-port cause, gets the pointer as a sentence
-/// of its own. Any other line gets [`install_clause`]. A finished host
-/// gets the line unchanged.
 #[must_use]
 pub fn with_install_pointer(line: String, unfinished: bool) -> String {
     if !unfinished {
@@ -5919,21 +4437,6 @@ pub fn with_install_pointer(line: String, unfinished: bool) -> String {
     }
 }
 
-/// The line under a start's result line that says how the box's name
-/// opens on this host, or `None` when the result line's
-/// `<box>.min.internal` is the whole answer. The result line names the box
-/// and its address. This line adds the hostname proxy's port when the proxy
-/// is the path that opens the name: `opens through the HTTP proxy at
-/// 127.0.0.1:<port>` where native DNS is not deployed, and `resolves on this
-/// machine; open it through the HTTP proxy at 127.0.0.1:<port>` where it is
-/// but the box's ports answer only at the `127.0.0.1` fallback. A box that
-/// opens at its own name gets no such line. Independently, the line carries
-/// the clause `; finish setup: min finalize-install` while any
-/// finalize-install item is not done, and is that clause alone when there
-/// is nothing else to say. The words are [`box_name_opens`]'s, which the
-/// `min ls` BOX NAMES row prints too. Pure, so tests assert the words
-/// without capturing stderr. [`host_line_beside`] is the same line with a
-/// proxy-down cause in place of the resolution half.
 #[must_use]
 pub fn host_line(
     surface: &LiveSurface,
@@ -5943,17 +4446,8 @@ pub fn host_line(
     host_line_beside(surface, proxy_port, host, None, true)
 }
 
-/// [`host_line`] beside a proxy-down cause, for a box whose ports
-/// answer at its own address (`at_own_address`) or only at the `127.0.0.1`
-/// fallback, as the `min ls` BOX NAMES row reads the same fact from the
-/// box's report. When the hostname proxy failed to bind — the VM host
-/// daemon's sibling cause, or a native daemon's own report — the cause
-/// replaces the resolution half, `the hostname proxy is not serving:
-/// <cause>`, whatever the surface verdict says, because a name the line
-/// claims resolves while the proxy is down is the claim a failing lookup
-/// contradicts first. The install clause is still the verdict's: a host
-/// whose native DNS is deployed and whose every item is done has nothing
-/// to finish, proxy down or not.
+/// A proxy-down cause replaces the resolution half whatever the surface verdict says. The install
+/// clause still follows the verdict.
 #[must_use]
 pub fn host_line_beside(
     surface: &LiveSurface,
@@ -5964,12 +4458,7 @@ pub fn host_line_beside(
 ) -> Option<String> {
     let opens = match proxy_cause {
         Some(cause) => Some(format!("the hostname proxy is not serving: {cause}")),
-        // The result line's address is the whole answer: the name opens
-        // there directly. With no proxy port and only the fallback, there
-        // is no path by name to add.
         None if *surface == LiveSurface::Native && (at_own_address || proxy_port.is_none()) => None,
-        // The words `min ls` prints, without the name the result line
-        // already carries.
         None => Some(
             box_name_opens("", surface, proxy_port, at_own_address)
                 .trim_start_matches([':', ' '])
@@ -5983,18 +4472,8 @@ pub fn host_line_beside(
     }
 }
 
-/// How a box name opens on this host: the one statement the
-/// activate host line ([`host_line_beside`]) and the `min ls` BOX NAMES row
-/// ([`name_surface_line_at`]) both print, so the two verbs say it in the
-/// same words. `name` is the name as the line prints it, such as
-/// `web.min.internal` or `<box>.min.internal`.
-///
-/// With native DNS live, the words depend on where the box's ports answer.
-/// At the box's own address (`at_own_address`) the name opens directly and
-/// the proxy opens it too. At the `127.0.0.1` fallback the name only
-/// resolves, and the proxy is the path that opens it. Without native DNS
-/// the proxy is the only path, and the not-serving arms name the box and
-/// then the cause.
+/// The activate host line and the `min ls` BOX NAMES row both print this, so the two verbs use the
+/// same words.
 #[must_use]
 pub fn box_name_opens(
     name: &str,
@@ -6035,11 +4514,7 @@ pub fn box_name_opens(
     }
 }
 
-/// The proxy-down cause a session start's host line names, from
-/// either report the create reply can carry: the VM host daemon's sibling
-/// cause, in the words [`name_surface_line`]'s folded arm uses, or a native
-/// daemon's own reason for its hostname proxy not serving. `None` while the
-/// proxy serves. The sibling wins where both are present: it names the
+/// The VM host daemon's sibling cause wins over a native daemon's report, because it names the
 /// port the host reserved, which the daemon inside the VM cannot see.
 #[must_use]
 pub fn host_line_proxy_cause(
@@ -6051,11 +4526,6 @@ pub fn host_line_proxy_cause(
         .or_else(|| routing_unavailable.map(str::to_string))
 }
 
-/// The named cause of a proxy that is not serving, the words both
-/// verbs' lines carry after their own prefix: the port the failure is
-/// about and the thing to free — another process on the host, or a redraw
-/// that ran out of tries — because a user who cannot resolve a name needs
-/// which port to check, not the fact that something failed.
 fn proxy_down_detail(port: u16, cause: &ProxyDownCause) -> String {
     match cause {
         ProxyDownCause::PortHeld => held_port_detail(None, port),
@@ -6063,42 +4533,23 @@ fn proxy_down_detail(port: u16, cause: &ProxyDownCause) -> String {
             "every port Minimal tried for it was already taken; the last was \
              127.0.0.1:{port}"
         ),
-        // The VM is up, but the VM host daemon never saw the publish land:
-        // no report from the guest, and no listener on the port it could
-        // attribute to this VM. Said as unconfirmed, never as serving,
-        // until the guest's report clears it.
         ProxyDownCause::PublishUnconfirmed => format!(
             "the VM is up, but the VM host daemon has not seen it listening on \
              127.0.0.1:{port}; box names may not open through it yet"
         ),
-        // The port was held at the start or after it: the VM runs with no
-        // hostname proxy, and the VM host daemon publishes the port once it
-        // frees, so the words name the holder and no restart.
+        // The VM host daemon publishes the port once it frees, so the detail names the holder and
+        // never a restart.
         ProxyDownCause::PortHeldAfterStart { holder } => held_port_detail(holder.as_deref(), port),
     }
 }
 
-/// NET-018's report: the BOX NAMES row `min ls` prints, naming the surface
-/// [`live_name_surfaces`] decided is live, in the words the activate host
-/// line uses ([`box_name_opens`]) for `<box>.min.internal`. `proxy_port` is
-/// the port the same reply carries, when the proxy came up: NET-019 keeps
-/// it serving beside native DNS, and the row says so. With no port the
-/// proxy is down, and the row says that rather than claiming it still
-/// serves. A native verdict reads the own-address form, because it holds
-/// the reserved range on this host's loopback. Pure, so tests assert the
-/// words without capturing output.
 #[must_use]
 pub fn name_surface_line(surface: LiveSurface, proxy_port: Option<u16>) -> String {
     name_surface_line_at(surface, proxy_port, true)
 }
 
-/// [`name_surface_line`] for a listing that knows where its boxes' ports
-/// answer. The row speaks for every box, so pass `at_own_address`
-/// as `true` only when the listing proves a box at its own address and
-/// reports none at the `127.0.0.1` fallback. A listing that reports no
-/// fallback fact, such as one from a daemon that predates the fact, cannot
-/// prove the stronger claim: pass `false`, and the row reads the fallback
-/// form. Only [`name_surface_line`] defaults to the own-address form.
+/// Pass `at_own_address` as `true` only when the listing proves the boxes answer at their own
+/// address. A listing without the fallback fact cannot prove it.
 #[must_use]
 pub fn name_surface_line_at(
     surface: LiveSurface,
@@ -6113,12 +4564,8 @@ pub fn name_surface_line_at(
     )
 }
 
-/// [`name_surface_line_at`] beside a proxy-down sibling:
-/// pass the surface folded by [`surface_beside_proxy_down`]. A `Proxy`
-/// verdict beside a cause keeps the cause's headline, "not serving" or
-/// "not confirmed yet", so the row agrees with the HOSTNAME PROXY row. It
-/// leaves out the detail, because that row names it once. Any other
-/// verdict, or no cause, reads as [`name_surface_line_at`].
+/// A `Proxy` verdict beside a cause keeps only the cause's headline, because the HOSTNAME PROXY
+/// row names the detail.
 #[must_use]
 pub fn name_surface_line_beside(
     surface: LiveSurface,
@@ -6140,24 +4587,17 @@ pub fn name_surface_line_beside(
     }
 }
 
-/// The reserved range as `network/prefix`, the form the advisory and the
-/// bundle print.
 pub(crate) fn range_text() -> String {
     let (network, prefix) = RESERVED_LOCAL_RANGE;
     format!("{network}/{prefix}")
 }
 
-/// The bind probe's result as the bundle records it: the same probe the
-/// daemon runs at session start (`switch::loopback`, one definition next to
-/// the range it probes), with its refusal spelled out for a JSON reader.
+/// The bind probe's result as the bundle records it, the same probe the daemon runs at session
+/// start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct BindProbe {
-    /// How many addresses in the range accepted a bind.
     pub bound: usize,
-    /// How many addresses were probed — every usable host address in the
-    /// range.
     pub probed: usize,
-    /// The first address that refused, and why, when one did.
     pub first_refusal: Option<(String, String)>,
 }
 
@@ -6173,41 +4613,19 @@ impl From<&RangeProbe> for BindProbe {
     }
 }
 
-/// The host's naming surface for the diagnostic bundle: the resolver hook
-/// state (the macOS resolver file or the Linux routing-domain link), the
-/// loopback aliases the bind probe found, the probe's result, whether the
-/// host is on the 127.0.0.1 interim, and the range step the detection read
-/// beside the hook — on macOS, whether the range unit is installed, the
-/// owner and mode of its plist and its program, the program path the plist
-/// runs, and the custody verdict over all of it.
 #[derive(Debug, Serialize)]
 pub(crate) struct NamingSurface {
-    /// The zone the hooks and the range serve.
     pub zone: &'static str,
-    /// The reserved local range, as `network/prefix`.
     pub reserved_range: String,
-    /// The host resolver's hook state for the zone.
     pub resolver_hook: Hook,
-    /// Whether every address in the reserved range accepted a bind.
     pub loopback_aliases_present: bool,
-    /// The bind probe that decided the aliases question.
     pub bind_probe: BindProbe,
-    /// Whether the host is on the 127.0.0.1 interim.
     pub interim_loopback: bool,
-    /// The range step this host carries: on macOS the range unit's state
-    /// and custody — whether it is installed, the owner and mode of its
-    /// plist and its program, the program path the plist runs, and the
-    /// custody verdict — else the no-step state of a host whose OS needs
-    /// none. Beside the bind probe's result, so a macOS host still on the
-    /// interim, or holding a unit whose custody fails, reads why.
     pub range_step: RangeStep,
 }
 
-/// Reads everything [`NamingSurface`] holds, for `min bug` to record.
 pub(crate) async fn naming_surface() -> NamingSurface {
     let (hook, _, range_step) = session_detection().await;
-    // The daemon's session-start probe, run here on the CLI's own host:
-    // blocking, so on a blocking thread.
     let probe = tokio::task::spawn_blocking(switch::loopback::probe)
         .await
         .unwrap_or_else(|join| {
@@ -6232,10 +4650,6 @@ pub(crate) async fn naming_surface() -> NamingSurface {
 #[cfg(test)]
 pub(crate) mod tests {
 
-    // `min session activate` of a `host_ip` box on a VM host
-    // reads the collided mirror ports over the VM host daemon's control
-    // socket and prints one sentence per port. A socket that is not there
-    // prints the unread sentence.
     #[tokio::test]
     async fn activate_names_collided_mirror_ports() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -6273,8 +4687,6 @@ pub(crate) mod tests {
                     .to_string(),
             ]
         );
-        // A VM host that gave no answer says so, and never looks like one
-        // with no collisions: the same wording `min ls` prints.
         let unread = vec![
             "the VM did not report which ports are held by another program on this machine."
                 .to_string(),
@@ -6287,8 +4699,6 @@ pub(crate) mod tests {
     }
     use super::*;
 
-    /// The CLI's zone spellings are the sessions zone's, byte for byte: the
-    /// hook's zone is the apex, and the macOS resolver file is named for it.
     #[test]
     fn zone_spellings_are_the_sessions_zone() {
         assert_eq!(ZONE, "min.internal");
@@ -6296,9 +4706,6 @@ pub(crate) mod tests {
         assert_eq!(RESOLVER_FILE, format!("/etc/resolver/{ZONE}"));
     }
 
-    /// The answerer step's inputs as a test renders them: the stand-in
-    /// program, the operator, the machine-global channel, and two control
-    /// sockets for the handover's verbs.
     fn test_install() -> AnswererInstall {
         let channel = minvmd::net::answerer::resolve_channel_sock();
         AnswererInstall {
@@ -6317,13 +4724,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The pin [`test_install`] carries: the SHA-256 of the empty input.
     const TEST_ANSWERER_SHA256: &str =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-    /// `step` with a verified, pinned copy source folded in — what
-    /// [`read_answerer_step`] returns for a host that still needs the step
-    /// and has a `minzoned` that passed its identity check.
     fn verified(step: AnswererStep) -> AnswererStep {
         AnswererStep::SourceVerified {
             service: Box::new(step),
@@ -6336,7 +4739,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// [`answerer_install`] over the verified source [`verified`] folds in.
     fn verified_install() -> Option<AnswererInstall> {
         answerer_install(&VerifiedSource {
             path: TEST_ANSWERER_SOURCE.to_string(),
@@ -6346,8 +4748,6 @@ pub(crate) mod tests {
         })
     }
 
-    /// The fragments the advisory must carry on this platform: the exact
-    /// command differs per OS, and each lane checks its own.
     #[cfg(target_os = "macos")]
     fn command_markers(port: u16) -> Vec<String> {
         vec![
@@ -6369,10 +4769,6 @@ pub(crate) mod tests {
         ]
     }
 
-    // NET-138: the VM-backed host's answerer lines. The state the VM host
-    // daemon's control socket answers is the fact both verbs surface, and
-    // the wording is pinned here because the session e2e greps `min ls`
-    // for exactly this line.
     #[test]
     fn answerer_fact_claims_the_step_only_when_the_command_carries_it() {
         let states = [
@@ -6449,23 +4845,18 @@ pub(crate) mod tests {
 
     #[test]
     fn vm_host_answerer_line_names_the_holder() {
-        // The lone-holder shape: this VM's minvmd holds the port.
         let line = vm_host_answerer_line(ZoneAnswererStatus::Holder { port: 7_656 })
             .expect("the holder state prints its line");
         assert_eq!(
             line,
             "this VM's host daemon answers its box names on 127.0.0.1:7656 (UDP)"
         );
-        // The co-resident shape: another daemon holds, this one registered.
         let line = vm_host_answerer_line(ZoneAnswererStatus::Registered { port: 7_656 })
             .expect("the registered state prints its line");
         assert_eq!(
             line,
             "another VM host daemon answers this VM's box names on 127.0.0.1:7656 (UDP)"
         );
-        // The arm that must not claim an answer: a port held by a process
-        // no channel reaches means this VM's names are not answered, and
-        // saying something answers them there would be the lie.
         let line = vm_host_answerer_line(ZoneAnswererStatus::PortHeldNoChannel { port: 7_656 })
             .expect("the no-channel state prints its line");
         assert_eq!(
@@ -6476,15 +4867,9 @@ pub(crate) mod tests {
             !line.contains("answers") && !line.contains("answering"),
             "a port with no daemon behind it is not an answered zone: {line}"
         );
-        // The pre-acquisition state prints nothing, like a daemon still
-        // bringing a listener up.
         assert_eq!(vm_host_answerer_line(ZoneAnswererStatus::Starting), None);
     }
 
-    /// The hook probe's two answers about who holds the zone: the installed
-    /// DNS service when it holds the port, a VM host daemon when one hosts
-    /// the interim. Pinned because the session e2e greps the installed
-    /// service's wording after the handover.
     #[test]
     fn vm_host_answerer_line_says_dns_service_or_host_daemon() {
         let line = vm_host_answerer_line(ZoneAnswererStatus::ManagerHeld { port: 7_656 })
@@ -6515,11 +4900,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// NET-138's session-start warning: the fact and its cause, the exact
-    /// text every session start prints when the port is held by a process
-    /// no channel reaches — pinned because the warning rides stderr at
-    /// every start, TTY and non-TTY, and a wrong fact there strands the
-    /// user at the first failed lookup.
     #[test]
     fn port_held_no_channel_warning_says_names_do_not_resolve() {
         assert_eq!(
@@ -6529,13 +4909,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The verdict the status decides on its own, without reading this
-    /// host's files: the no-channel state settles the proxy by the status's
-    /// word (the port is no daemon's answerer, so no hook or range could
-    /// make it native), and the pre-acquisition state claims nothing. The
-    /// two decided states' arms read this host's own resolver state, so
-    /// they are the e2e's to prove on a real VM host, not a unit test's to
-    /// pin against whatever machine runs it.
     #[tokio::test]
     async fn vm_host_name_surface_decides_the_status_settled_arms_alone() {
         assert_eq!(
@@ -6556,9 +4929,6 @@ pub(crate) mod tests {
             Some(LiveSurface::Proxy),
             "a port held by a process no channel reaches is the proxy's verdict"
         );
-        // The old daemon's substituting state still settles the proxy with
-        // its named cause carried whole, whichever half of the reply a
-        // daemon that old put it in.
         assert_eq!(
             vm_host_name_surface(AnswererStatusReply {
                 answerer: ZoneAnswererStatus::ProxyNotServing {
@@ -6576,15 +4946,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The liveness query's negative arms, the ones a unit test can pin
-    /// without the answerer: a port nothing answers — held by a silent
-    /// process, or free — is not a bound answerer, whatever the status
-    /// read said, because the query is the proof and the status only the
-    /// pointer. The positive arm (the answerer answering this exact query)
-    /// is the minvmd answerer tests' wire and the session e2e's dig.
     #[tokio::test]
     async fn answerer_bound_at_reads_silent_and_closed_ports_as_not_bound() {
-        // A silent holder: a socket bound on loopback that never answers.
         let silent = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .expect("the silent stand-in binds");
         let port = silent.local_addr().expect("the port is named").port();
@@ -6592,7 +4955,6 @@ pub(crate) mod tests {
             !answerer_bound_at(port).await,
             "a silent port is not a bound answerer"
         );
-        // A free port: the query's datagram has nothing to reach.
         let probe =
             std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("the probe binds");
         let free = probe.local_addr().expect("the port is named").port();
@@ -6603,11 +4965,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Whether `/bin/sh` parses `script`: the shell `sudo sh` runs the setup
-    /// script in. Parse only — nothing runs, so no privilege is ever asked
-    /// for — and a shell that could not be spawned reads as a script that
-    /// does not parse, never as one that does. The script goes in on stdin:
-    /// some `dash` builds ignore `-n` beside `-c` and run the script.
+    /// A shell that cannot be spawned reads as a script that does not parse. The script goes in on
+    /// stdin because some `dash` builds ignore `-n` beside `-c` and run the script.
     fn sh_parses(script: &str) -> bool {
         use std::io::Write as _;
         let Ok(mut child) = std::process::Command::new("/bin/sh")
@@ -6626,13 +4985,7 @@ pub(crate) mod tests {
         child.wait().is_ok_and(|status| status.success()) && written
     }
 
-    /// Root's custody facts, the state [`macos_command`] installs: every
-    /// directory component of both the unit's paths root-owned with no
-    /// group or other write, both files root-owned at their modes, and the
-    /// plist and the loaded job both naming the root-owned program path.
-    /// The pure verdict over these facts ([`range_step_over`]) is the
-    /// installed state the advisory's quiet arm needs beside the probe's
-    /// present.
+    /// Root's custody facts: the state [`macos_command`] installs.
     fn root_owned_facts() -> RangeFacts {
         let mut components = Vec::new();
         for path in [RANGE_PROGRAM_PATH, RANGE_PLIST_PATH] {
@@ -6662,19 +5015,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The installed range step: the verdict over root's facts, the state
-    /// every custody check holds in.
     fn installed_range_step() -> RangeStep {
         range_step_over(&root_owned_facts())
     }
 
-    /// The range step this platform's advisory renders over — the step its
-    /// own detection reads on a healthy host: an installed unit on macOS,
-    /// the no-step state on Linux. The render's *other* arm is passed
-    /// explicitly by the tests that assert its text (NET-123's
-    /// platform-parameterized tests below): the platform is a parameter of
-    /// the render ([`advisory_at`] takes [`RangeStep`]), never a cfg the
-    /// tests read.
     #[cfg(target_os = "macos")]
     fn range_step_on_this_os() -> RangeStep {
         installed_range_step()
@@ -6685,15 +5029,9 @@ pub(crate) mod tests {
         RangeStep::not_needed()
     }
 
-    // NET-122's test name. The advisory `min finalize-install` prints names the
-    // exact script and nothing in its path prompts: every builder here is
-    // pure over strings and the reads behind `detect` are read-only — no
-    // reader is ever opened, so the "no privilege prompt" clause holds by
-    // construction and the assertions below pin the text it produces.
     #[test]
     fn finalize_install_names_missing_items_and_runs_the_script() {
         let port = 15353;
-        // An unconfigured host is advised, with the exact command to run.
         let unconfigured = Hook::absent("test", "no hook for the zone");
         let advisory = advisory_at(
             &unconfigured,
@@ -6716,9 +5054,6 @@ pub(crate) mod tests {
             "an advisory never asks a question — it names a command: {advisory}"
         );
 
-        // A hook already routing this answerer is not advised again — on a
-        // host whose own loopback carries the range, the quiet arm's every
-        // fact holds.
         let configured = Hook::configured("test", Some(port), "routes the zone");
         assert!(
             advisory_at(
@@ -6734,8 +5069,6 @@ pub(crate) mod tests {
             "a configured host must not be re-advised"
         );
 
-        // A hook routing a *stale* port is advised: the command points the
-        // resolver at this daemon's answerer, not the old one's.
         let stale = Hook::configured("test", Some(port - 1), "routes the zone elsewhere");
         let advisory = advisory_at(
             &stale,
@@ -6754,8 +5087,6 @@ pub(crate) mod tests {
             );
         }
 
-        // NET-123's interim arm: a session published at the 127.0.0.1
-        // interim re-surfaces the advisory even when the hook routes.
         let interim = advisory_at(
             &configured,
             port,
@@ -6771,12 +5102,6 @@ pub(crate) mod tests {
             "the interim advisory must name the interim: {interim}"
         );
         assert!(interim.contains(&range_text()));
-        // The interim fact names what is missing — the range on the host's
-        // loopback — and whose step ends it is this platform's: the fact's
-        // platform arms (does this step end the interim, or is
-        // nothing left for it to install?) are pinned by
-        // `interim_advisory_says_the_command_ends_it_on_macos`, on both
-        // arms' steps.
         assert!(
             interim.contains("are not on this machine's loopback"),
             "the interim advisory must name the missing range: {interim}"
@@ -6792,8 +5117,6 @@ pub(crate) mod tests {
             );
         }
 
-        // The Linux hook routes now but has no boot unit behind it: the
-        // item names the missing unit and the script that installs it.
         for stale_unit in [
             BootUnit::Absent,
             BootUnit::Installed {
@@ -6842,8 +5165,6 @@ pub(crate) mod tests {
             .is_none(),
             "a hook whose boot unit re-applies it is not re-advised"
         );
-        // A hook that does not route says that, and not the boot unit too:
-        // the step installs both.
         let advisory = advisory_at(
             &unconfigured.clone().with_boot_unit(BootUnit::Absent),
             port,
@@ -6857,13 +5178,6 @@ pub(crate) mod tests {
         assert!(!advisory.contains(BOOT_UNIT_MISSING), "{advisory}");
     }
 
-    // The full path on this host: whatever `detect` finds, the advisory
-    // either stays quiet because the hook already routes the port, the
-    // range step holds and nothing blocks the command, or says what the
-    // host needs — this
-    // platform's exact command, or the blocker that makes it dead. Either
-    // arm is a pass; only the mismatch — advised without anything to say,
-    // or quiet while the host cannot resolve the zone — fails.
     #[tokio::test]
     async fn session_advisory_agrees_with_the_hook_it_detected() {
         let port = 15353;
@@ -6905,27 +5219,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn session_advisory_without_a_port_stays_quiet() {
-        // `None` is the daemon still bringing its answerer up — there is no
-        // port to point a command at, so nothing is printed rather than a
-        // command that cannot work.
         let detection = session_detection().await;
         assert!(
             session_advisory_at(&detection, None, false, None, &AnswererStep::Installed).is_none()
         );
     }
 
-    /// A routing hook for the answerer's port, the state a host is in once
-    /// the advisory's command has run.
     fn routing_hook() -> Hook {
         Hook::configured("test", Some(15353), "test hook routes the zone")
     }
 
-    /// NET-122's opt-in: a session start never prints the privileged step.
-    /// While the host is not set up for native names the host line under
-    /// the start's result line ends with the `min finalize-install` pointer — one line,
-    /// never a block, no script and no advisory. A host whose install is
-    /// finished carries no pointer; `min ls`'s own surface row carries the
-    /// pointer only as the same install clause, never on its own words.
     #[test]
     fn session_start_points_at_finalize_install_without_the_advisory() {
         let unfinished = host_line(&LiveSurface::Proxy, Some(15390), HostInstall::default())
@@ -6966,14 +5269,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// NET-018, NET-142: the start's result line names the box and its
-    /// address, and the line under it says how the name opens when the
-    /// address alone does not: through the proxy's port while native DNS is
-    /// not deployed. Independently, that line carries `; finish setup: min
-    /// finalize-install` while any finalize-install item is not done, and
-    /// is that clause alone on a native host with another item open. A
-    /// proxy-down cause replaces the resolution half in both
-    /// forms, with the clause as it was.
     #[test]
     fn activate_prints_one_host_line_per_install_state() {
         let others_open = HostInstall {
@@ -6986,14 +5281,10 @@ pub(crate) mod tests {
             unfinished,
             "opens through the HTTP proxy at 127.0.0.1:7654; finish setup: min finalize-install"
         );
-        // Names alone open: the names item is the surface verdict itself,
-        // so the clause rides without any other item.
         assert_eq!(
             host_line(&LiveSurface::Proxy, Some(7654), HostInstall::default()).as_deref(),
             Some(unfinished.as_str())
         );
-        // Native names with another item still open: the address is the
-        // whole answer, and the clause is the line.
         let names_done = host_line(&LiveSurface::Native, Some(7654), others_open)
             .expect("an item is still open");
         assert_eq!(names_done, "finish setup: min finalize-install");
@@ -7002,8 +5293,6 @@ pub(crate) mod tests {
             None,
             "a finished native host prints the result line alone"
         );
-        // NET-020: a proxy-down cause replaces the resolution half, and the
-        // rest of the line is unchanged.
         let down = host_line(
             &LiveSurface::ProxyNotServing {
                 port: 7654,
@@ -7019,11 +5308,6 @@ pub(crate) mod tests {
              127.0.0.1:7654. It starts serving by itself when the port is free. Finish setup: \
              min finalize-install"
         );
-        // NET-020 in both forms: the cause the start reads beside its
-        // verdict replaces the resolution half whether the verdict was the
-        // proxy's or native DNS, and the clause stays the pre-fold
-        // verdict's: a finished native host grows none, an unfinished one
-        // keeps it.
         let sibling = ProxyDown {
             port: 7654,
             cause: ProxyDownCause::PortHeld,
@@ -7056,8 +5340,6 @@ pub(crate) mod tests {
              127.0.0.1:7654. It starts serving by itself when the port is free. Finish setup: \
              min finalize-install"
         );
-        // A native daemon's own report — no VM sibling — is the cause in the
-        // daemon's words, and a Proxy verdict beside it never claims a port.
         let daemon_cause = host_line_proxy_cause(
             None,
             Some("could not bind 127.0.0.1:7654: address in use. Remedy: free the port"),
@@ -7080,8 +5362,6 @@ pub(crate) mod tests {
             !proxy_down_native_daemon.contains("opens through the HTTP proxy at"),
             "a down proxy is never named as the route: {proxy_down_native_daemon}"
         );
-        // The sibling wins where both are present, and nothing is a cause
-        // while the proxy serves.
         assert_eq!(
             host_line_proxy_cause(Some(&sibling), Some("stale")).as_deref(),
             Some(
@@ -7110,12 +5390,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// NET-142, T110: the line under the result line is keyed on the
-    /// host-DNS state. Native DNS deployed, a box whose ports answer at its
-    /// own address opens at its name, so no line prints. One that answers
-    /// only at the `127.0.0.1` fallback resolves, and opens through the
-    /// proxy. Not deployed, the name opens through the proxy's port, and
-    /// the native words never print.
     #[test]
     fn activate_host_line_names_native_dns_when_deployed() {
         for host in [
@@ -7134,8 +5408,6 @@ pub(crate) mod tests {
                 "the name opens at its address: the proxy is not the path"
             );
             assert_eq!(host_line(&LiveSurface::Native, None, host), clause_alone);
-            // The `127.0.0.1` fallback: the name resolves, and the proxy
-            // is the path that opens it.
             assert_eq!(
                 host_line_beside(&LiveSurface::Native, Some(7654), host, None, false),
                 Some(format!(
@@ -7158,10 +5430,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// NET-142: the install clause `; finish setup: min finalize-install`
-    /// rides the line while any finalize-install item is not done —
-    /// names (the surface not native) or any other item, in whichever
-    /// state short of done — and is absent once every item is done.
     #[test]
     fn activate_host_line_carries_finish_setup_clause_while_items_missing() {
         let others_open = HostInstall {
@@ -7197,11 +5465,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// NET-122's removal: `min finalize-install --undo` renders one annotated
-    /// script per OS that removes everything the setup step installs, and
-    /// every step of it tolerates what is already gone — a job or unit
-    /// that is not loaded, a file or link that is not there — so it
-    /// succeeds on a host it already cleaned.
     #[test]
     fn finalize_install_undo_removes_what_the_step_installs() {
         let channel = "/Library/Application Support/minimal/run/answerer.sock";
@@ -7226,11 +5489,6 @@ pub(crate) mod tests {
             }
         }
 
-        // macOS: both jobs booted out (tolerating a job not loaded), the
-        // two plists, the app bundle, the range script and the program an
-        // install from before the bundle left removed, the range's
-        // loopback aliases taken off, the resolver file with its
-        // directory, and the channel's directories only when empty.
         let addresses = switch::loopback::range_hosts()
             .map(|addr| addr.to_string())
             .collect::<Vec<_>>()
@@ -7262,8 +5520,8 @@ pub(crate) mod tests {
             !mac.contains("rmdir \"/Library/Application Support\""),
             "a directory that is not the step's is never removed: {mac}"
         );
-        // The aliases come off only after the range unit is booted out, so
-        // its program cannot put them back.
+        // The aliases come off after the range unit is booted out, so its program cannot put them
+        // back.
         let bootout_range = mac
             .find(&format!("launchctl bootout system/{RANGE_UNIT_LABEL}"))
             .expect("the range unit is booted out");
@@ -7274,7 +5532,6 @@ pub(crate) mod tests {
             bootout_range < vm_check,
             "the range unit is booted out before its aliases come off: {mac}"
         );
-        // The service's removal is the step's own failure cleanup.
         assert!(
             mac.contains(&macos_service_removal("", channel, "")),
             "{mac}"
@@ -7288,10 +5545,6 @@ pub(crate) mod tests {
             "the setup's failure block removes the same files"
         );
 
-        // Linux: both units disabled and stopped (tolerating units that
-        // are absent), the unit files and the program removed, the manager
-        // reloaded, and the dedicated link reverted and deleted only when
-        // the host has it.
         for step in [
             format!(
                 "systemctl disable --now {ANSWERER_SYSTEMD_UNIT}.socket \
@@ -7324,11 +5577,6 @@ pub(crate) mod tests {
         );
         assert!(!linux.contains("rmdir \"/run\""), "{linux}");
         assert!(linux.contains(&linux_service_removal("", "")), "{linux}");
-        // Linux: the other items the step installs come away too — the
-        // user-namespace profile unloaded and its files removed, the
-        // classifier tree by the step's own `--uninstall` (the script
-        // carried whole, run only while the tree exists), and the kvm
-        // membership the step recorded adding.
         for step in [
             format!("if [ -f {APPARMOR_PROFILE_RECORD} ] ; then"),
             format!("  if [ -f {APPARMOR_DIR}/minimald ] ; then"),
@@ -7375,8 +5623,6 @@ pub(crate) mod tests {
                 "the Linux removal runs {step:?}: {linux}"
             );
         }
-        // The classifier's removal, the one that can fail while the tree
-        // is held, runs after every other item's.
         assert!(
             linux.find("gpasswd -d").unwrap() < linux.find("bash -s -- --uninstall").unwrap()
                 && linux.find("apparmor_parser --remove").unwrap()
@@ -7403,12 +5649,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The tools the removal scripts run by name that change the host.
-    /// [`run_confined`] finds each one in the test's stand-ins directory:
-    /// the test's own stand-in, or one it writes that fails the way the
-    /// real tool fails on a host without the item. `bash` is among them
-    /// because it runs the classifier's step, and that heredoc names the
-    /// real cgroup paths.
+    /// The tools the removal scripts run by name that change the host. `bash` is among them
+    /// because it runs the classifier's step, and that heredoc names the real cgroup paths.
     const HOST_TOOLS: &[&str] = &[
         "apparmor_parser",
         "bash",
@@ -7422,17 +5664,11 @@ pub(crate) mod tests {
         "systemctl",
     ];
 
-    /// The absolute paths a confined script may name outside its root.
-    /// The script only reads or runs them; it changes neither. `/` and the
-    /// `/*` pattern are the directory check's ([`root_dirs_function`]),
-    /// which only reads.
+    /// The absolute paths a confined script may name outside its root. None of them is changed.
     const HOST_PATHS_ALLOWED: &[&str] = &["/bin/sh", "/dev/null", "/", "/*"];
 
-    /// Every absolute path `script` names where the shell acts on it. It
-    /// skips comment lines and heredoc bodies: a heredoc body is input to
-    /// the command before it, and [`run_confined`] stands that command in.
-    /// A path starts at a `/` that opens a word, and ends at the next
-    /// space, quote or shell operator.
+    /// Every absolute path `script` names where the shell acts on it, skipping comment lines and
+    /// heredoc bodies (input to a command that [`run_confined`] stands in).
     fn absolute_paths(script: &str) -> Vec<String> {
         let opens = |b: u8| b" \t\"'=(<>:;|&`".contains(&b);
         let closes = |b: u8| b" \t\"';)|&`<>".contains(&b);
@@ -7476,8 +5712,6 @@ pub(crate) mod tests {
         paths
     }
 
-    /// The absolute paths `script` names outside `root`, less
-    /// [`HOST_PATHS_ALLOWED`]: the host paths a run of it could change.
     fn paths_outside(script: &str, root: &str) -> Vec<String> {
         absolute_paths(script)
             .into_iter()
@@ -7489,21 +5723,12 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// `path` on the host whose `/` is `root`: the file a script rendered
-    /// under `root` names for it.
     fn rooted(root: &std::path::Path, path: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(format!("{}{path}", root.display()))
     }
 
-    /// Runs a removal script rendered under `root` with `/bin/sh`, with
-    /// `stubs` first on `PATH` and then `/usr/bin:/bin`. Before it runs
-    /// anything, it asserts that the script names no host path outside
-    /// `root`, so a test that renders a script for the host fails here.
-    /// It never reaches `rm`. Every tool in [`HOST_TOOLS`] that `stubs`
-    /// lacks gets a stand-in that exits 1.
-    /// A `find` stand-in for the directory check under `tree`: inside it,
-    /// the real `find` with `-user root` read as this user; outside it, every
-    /// path passes, as a stock host's ancestors do.
+    /// A `find` stand-in for the directory check under `tree`: inside it, `-user root` reads as
+    /// this user. Outside it every path passes, as a stock host's ancestors do.
     pub(crate) fn root_dirs_find_stub(tree: &str) -> String {
         format!(
             "#!/bin/sh\n\
@@ -7513,6 +5738,9 @@ pub(crate) mod tests {
         )
     }
 
+    /// Runs a removal script rendered under `root` with `/bin/sh` and `stubs` first on `PATH`. It
+    /// asserts first that the script names no host path outside `root`. Every tool in
+    /// [`HOST_TOOLS`] that `stubs` lacks gets a stand-in that exits 1.
     pub(crate) fn run_confined(
         root: &std::path::Path,
         stubs: &std::path::Path,
@@ -7530,10 +5758,6 @@ pub(crate) mod tests {
             "the script names host paths outside {root_str}, so the test does not run it: \
              {outside:?}\n{script}"
         );
-        // The directory check asks `find` whether root owns each directory
-        // on a path. Under the root, the stand-in answers for this user, so
-        // a test's temp tree reads as root's while its modes still count;
-        // above the root, it answers as root's.
         let find = stubs.join("find");
         if !find.exists() {
             std::fs::write(&find, root_dirs_find_stub(root_str)).unwrap();
@@ -7553,11 +5777,6 @@ pub(crate) mod tests {
             .expect("sh runs")
     }
 
-    /// The removal scripts come from one root: rendered under a root, every
-    /// path they name is inside it, and without that root they are byte
-    /// for byte the scripts the host runs. So a test that renders under a
-    /// temp root cannot miss a path, and the prefix changes nothing on the
-    /// host.
     #[test]
     fn finalize_install_undo_renders_every_path_under_one_root() {
         let root = "/minimal-undo-test-root";
@@ -7582,9 +5801,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The guard [`run_confined`] runs catches a script rendered for the
-    /// host: the host's removal scripts name the unit files, the program
-    /// copies and the records, and none is inside a temp root.
     #[test]
     fn finalize_install_undo_guard_catches_host_paths() {
         let root = "/minimal-undo-test-root";
@@ -7610,8 +5826,8 @@ pub(crate) mod tests {
         for path in [RESOLVER_FILE, RANGE_PLIST_PATH, "/sbin/ifconfig"] {
             assert!(mac.iter().any(|named| named == path), "{path}: {mac:?}");
         }
-        // The classifier's own step in its heredoc is not scanned: `bash`,
-        // the command it is fed to, is always a stand-in.
+        // The classifier's heredoc is not scanned: `bash`, which it is fed to, is always a
+        // stand-in.
         assert!(
             !linux.iter().any(|named| named.contains("cgroup.procs")),
             "{linux:?}"
@@ -7622,11 +5838,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The removal succeeds on a clean host: every step run against an
-    /// empty root, with every system tool a stand-in that fails the way
-    /// the real one does when its target is not there, exits 0. The
-    /// stand-ins record what ran, and the macOS script's absolute-path
-    /// `ifconfig` is a stand-in under the root.
     #[test]
     fn finalize_install_undo_succeeds_on_a_clean_host() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -7654,8 +5865,6 @@ exit 1
             .unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // `rm -f` succeeds on a missing file; the stand-in records and
-        // succeeds the same way.
         let rm = stubs.join("rm");
         std::fs::write(
             &rm,
@@ -7666,8 +5875,8 @@ exit 0
         )
         .unwrap();
         std::fs::set_permissions(&rm, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // The script sends `ifconfig`'s stderr to /dev/null, so its
-        // stand-in logs its calls to a file.
+        // The script sends `ifconfig`'s stderr to /dev/null, so its stand-in logs its calls to a
+        // file.
         let calls = root.join("calls");
         let ifconfig = rooted(root, "/sbin/ifconfig");
         std::fs::create_dir_all(ifconfig.parent().unwrap()).unwrap();
@@ -7701,8 +5910,6 @@ exit 0
                 "no profile to unload and no membership to take back on a clean host: {stderr}"
             );
         }
-        // No VM running (`pgrep` exits 1): the macOS removal takes every
-        // range alias off lo0, with no note.
         let calls_made = std::fs::read_to_string(&calls).unwrap_or_default();
         for addr in switch::loopback::range_hosts() {
             assert!(
@@ -7711,8 +5918,6 @@ exit 0
             );
         }
 
-        // A VM running (`pgrep` exits 0): the aliases stay, the note says
-        // how to finish, and the rest of the removal still runs and succeeds.
         std::fs::remove_file(&calls).unwrap();
         let pgrep = stubs.join("pgrep");
         std::fs::write(&pgrep, "#!/bin/sh\necho \"$0 $*\" >&2\nexit 0\n").unwrap();
@@ -7722,8 +5927,6 @@ exit 0
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}\n{script}");
         assert!(stderr.contains(MACOS_UNDO_VM_RUNNING_NOTE), "{stderr}");
-        // The note asks for the VMs to stop only to take the IPs
-        // off, and says the other items need no VM stopped.
         let note = MACOS_UNDO_VM_RUNNING_NOTE;
         assert!(
             note.starts_with(
@@ -7748,10 +5951,6 @@ exit 0
         );
     }
 
-    /// The profile comes away only when the step's record says the step
-    /// installed it: with the record, the removal unloads it, removes its
-    /// files and the record; without, a profile that is there (installed
-    /// by `install-apparmor-profile.sh`) stays, named in a note.
     #[test]
     fn finalize_install_undo_removes_only_the_profile_it_recorded() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -7759,8 +5958,8 @@ exit 0
         let root = host.path();
         let stubs = root.join("stubs");
         std::fs::create_dir(&stubs).unwrap();
-        // The stubs log their calls to a file: the script sends
-        // `apparmor_parser`'s stderr to /dev/null, so stderr cannot tell.
+        // The script sends `apparmor_parser`'s stderr to /dev/null, so the stubs log their calls
+        // to a file.
         let calls = root.join("calls");
         for (tool, code) in [
             ("apparmor_parser", 0),
@@ -7787,7 +5986,6 @@ exit 0
         let tunable = apparmor_dir.join("tunables/minimald");
         let local = apparmor_dir.join("tunables/minimald.d/local");
         let script = linux_undo_command_under(root.to_str().unwrap(), "/run/minimal/answerer.sock");
-        // Runs the removal; gives back the stubs' calls and the stderr.
         let run = || {
             let _ = std::fs::remove_file(&calls);
             let output = run_confined(root, &stubs, &script);
@@ -7802,7 +6000,6 @@ exit 0
             )
         };
 
-        // A profile the step did not record: it stays, with the note.
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         for file in [&profile, &tunable, &local] {
             std::fs::write(file, "x").unwrap();
@@ -7822,7 +6019,6 @@ exit 0
             "the note names the profile and how to remove it: {stderr}"
         );
 
-        // The same profile with the record: unloaded, removed, record gone.
         std::fs::write(&record, "").unwrap();
         let (calls, stderr) = run();
         assert!(calls.contains("apparmor_parser --remove"), "{calls}");
@@ -7835,7 +6031,6 @@ exit 0
             "the empty local dir goes too"
         );
 
-        // Nothing at all: silent.
         let (calls, stderr) = run();
         assert!(
             !calls.contains("apparmor_parser") && !stderr.contains("note:"),
@@ -7843,11 +6038,6 @@ exit 0
         );
     }
 
-    /// A classifier tree still held (minimald or a box has a leaf) fails
-    /// the step's own `--uninstall`, and the script is `set -e`: that
-    /// removal runs last, so the kvm membership and its record (and every
-    /// item before) still come away, and the script ends non-zero with
-    /// the note naming what to stop.
     #[test]
     fn finalize_install_undo_removes_the_other_items_before_a_held_classifier_tree() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -7856,8 +6046,6 @@ exit 0
         let stubs = root.join("stubs");
         std::fs::create_dir(&stubs).unwrap();
         let calls = root.join("calls");
-        // `bash` stands for the classifier's `--uninstall`, failing the way
-        // `die` does on a held tree; the service tools are absent-tolerant.
         for (tool, code) in [
             ("bash", 1),
             ("gpasswd", 0),
@@ -7882,7 +6070,6 @@ exit 0
         std::fs::create_dir_all(tree_record.parent().unwrap()).unwrap();
         std::fs::write(&tree_record, "").unwrap();
         let record = rooted(root, KVM_GROUP_RECORD);
-        // Two users ran the step: both memberships come away.
         std::fs::write(&record, "alice\nbob\n").unwrap();
         let tpm_record = rooted(root, TPM_GROUP_RECORD);
         std::fs::write(&tpm_record, "tss alice\n").unwrap();
@@ -7916,10 +6103,6 @@ exit 0
         );
     }
 
-    /// The classifier tree comes away only when the step's record says
-    /// the step installed it: with the record, the step's own `--uninstall`
-    /// runs and the record goes; without, a tree that is there (the script
-    /// run by hand) stays, named in a note, and the script still exits 0.
     #[test]
     fn finalize_install_undo_removes_only_the_classifier_tree_it_recorded() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -7928,7 +6111,6 @@ exit 0
         let stubs = root.join("stubs");
         std::fs::create_dir(&stubs).unwrap();
         let calls = root.join("calls");
-        // `bash` stands for the classifier's `--uninstall`, succeeding.
         for (tool, code) in [
             ("bash", 0),
             ("gpasswd", 0),
@@ -7966,7 +6148,6 @@ exit 0
             )
         };
 
-        // A tree the step did not record: it stays, with the note.
         let (calls, stderr) = run();
         assert!(
             !calls.contains("bash -s -- --uninstall"),
@@ -7979,15 +6160,12 @@ exit 0
             "the note names the tree and how to remove it: {stderr}"
         );
 
-        // The same tree with the record: uninstalled, record gone.
         std::fs::write(&tree_record, "").unwrap();
         let (calls, stderr) = run();
         assert!(calls.contains("bash -s -- --uninstall"), "{calls}");
         assert!(!stderr.contains("note:"), "{stderr}");
         assert!(!tree_record.exists(), "the record goes with the tree");
 
-        // A record over no tree (the tree removed by hand): the record
-        // goes, nothing runs.
         std::fs::write(&tree_record, "").unwrap();
         std::fs::remove_dir(&tree).unwrap();
         let (calls, _) = run();
@@ -7995,11 +6173,6 @@ exit 0
         assert!(!tree_record.exists(), "a stale record is cleared");
     }
 
-    /// The service is machine-wide and runs as one operator: `min
-    /// finalize-install` refuses, before it runs anything, when the installed unit
-    /// names another user, and runs over a unit that names this user or
-    /// over none at all. The parse reads the unit's own bytes, so the
-    /// decision is tested without a root-owned path.
     #[test]
     fn finalize_install_refuses_another_users_service() {
         let install = AnswererInstall {
@@ -8037,10 +6210,6 @@ exit 0
         }
     }
 
-    /// The log's size-cap unit is one of the step's custody checks: the
-    /// unit the step writes passes, and a missing unit, one root does not
-    /// own, or one that runs other arguments re-surfaces the step. A cap
-    /// that launchd did not load is removed, so the next read fails too.
     #[test]
     fn answerer_plist_sets_a_log_path_and_checks_its_cap() {
         let install = test_install();
@@ -8080,11 +6249,6 @@ exit 0
         );
     }
 
-    /// The answerer's launchd unit sends its stdout and stderr to a fixed,
-    /// root-owned log, the file `min bug` collects, so a service that exits
-    /// at start leaves its reason there. The step makes the log's directory
-    /// before it loads the unit, caps the log's size, and `--undo` removes
-    /// both. A unit from before the log re-surfaces the step.
     #[test]
     fn answerer_plist_sets_a_log_path() {
         let install = test_install();
@@ -8116,7 +6280,6 @@ exit 0
             None
         );
 
-        // A unit from before the log names none, and re-surfaces the step.
         let old = plist.replace(
             &format!("\t<key>StandardErrorPath</key>\n\t<string>{log}</string>\n"),
             "",
@@ -8128,8 +6291,6 @@ exit 0
             .expect("a unit with another log fails");
         assert!(check.contains(log), "{check}");
 
-        // The step makes the directory root's and the file the operator's,
-        // before launchd loads the unit that names them.
         let steps = macos_answerer_unit_steps(&install);
         let load = steps
             .find(&format!("launchctl bootstrap system {ANSWERER_PLIST_PATH}"))
@@ -8148,7 +6309,6 @@ exit 0
             assert!(at < load, "{line} runs before the unit loads:\n{steps}");
         }
 
-        // The size cap: written root's, loaded, and run as the operator.
         let cap = answerer_log_cap_plist(&install);
         assert!(steps.contains(&cap), "{steps}");
         assert!(
@@ -8177,7 +6337,6 @@ exit 0
             assert!(script.contains(&part), "{part}: {script}");
         }
 
-        // `--undo` unloads the cap and removes its plist and the log.
         let undo = macos_undo_command("/run/answerer.sock");
         for line in [
             format!("(launchctl bootout system/{ANSWERER_LOG_CAP_LABEL} 2>/dev/null || true)\n"),
@@ -8194,13 +6353,10 @@ exit 0
         let port = 15353;
         let routes = routing_hook();
         let blocker: Option<&str> = None;
-        // All three facts: native DNS is live.
         assert!(
             native_surface_at(&routes, port, true, true, blocker),
             "a routing hook on a bound answerer over a present range is native DNS"
         );
-        // Each fact on its own is the difference between native and the
-        // proxy, so each missing one must drop the verdict.
         assert!(
             !native_surface_at(&routes, port, false, true, blocker),
             "an unbound answerer cannot answer the zone natively"
@@ -8213,10 +6369,6 @@ exit 0
             !native_surface_at(&routes, port, true, false, blocker),
             "a host without the reserved range has no published addresses to resolve"
         );
-        // A dead hook: the routing-domain hook is
-        // configured — it routes — but the stub-bypass blocker says no host
-        // process's lookups consult what it configures, so it is dead
-        // configuration and the verdict must not be native on its word.
         assert!(
             !native_surface_at(&routes, port, true, true, Some("lookups bypass resolved")),
             "a hook no host process consults does not make native DNS live"
@@ -8225,13 +6377,6 @@ exit 0
 
     #[tokio::test]
     async fn live_surface_prints_nothing_until_the_answerer_binds() {
-        // No port on the reply — the daemon still bringing its answerer up
-        // — and no bound report are both the read that changes nothing:
-        // nothing prints, and an old daemon's silence is never mistaken
-        // for an answerer that serves. The list's form reads the host not
-        // at all until some VM's daemon reports a bound answerer, and a
-        // VM that reports none keeps the arm that cannot misreport even
-        // when a sibling VM's report paid for the read.
         let detection = (routing_hook(), None, RangeStep::not_needed());
         assert!(live_name_surface_at(&detection, None, true).await.is_none());
         assert!(
@@ -8239,9 +6384,6 @@ exit 0
                 .await
                 .is_none()
         );
-        // And the list's form: no VM reporting a bound answerer means no
-        // verdict for any of them — the read that changes nothing, however
-        // many VMs carry it.
         let list = live_name_surfaces([(None, true), (Some(15353), false)].into_iter()).await;
         assert_eq!(
             list,
@@ -8254,7 +6396,6 @@ exit 0
     #[tokio::test]
     async fn live_surface_is_the_proxy_when_either_cheap_fact_is_missing() {
         let port = 15353;
-        // A hook that does not route: proxy, settled without a probe.
         let absent = (
             Hook::absent("test", "no hook"),
             None,
@@ -8265,9 +6406,6 @@ exit 0
             Some(LiveSurface::Proxy),
             "a host whose resolver does not route the zone prints the proxy as live"
         );
-        // A dead hook: a routing hook whose stub-bypass blocker
-        // makes it configuration no host process consults — the proxy, and
-        // both verbs must read it, never native on the hook's word alone.
         let blocked = (
             routing_hook(),
             Some("lookups bypass resolved".to_string()),
@@ -8280,15 +6418,8 @@ exit 0
         );
     }
 
-    /// NET-018's positive arm on the real host, on NET-018's verify line:
-    /// the routing hook and the bound answerer are the two facts a table
-    /// can spell, but the third — the reserved range on this host's own
-    /// loopback — is a fact about a real loopback, so this arm runs the
-    /// verdict's own bind probe against the host the suite runs on. Linux
-    /// only: the whole `127/8` is local to `lo` there, so the probe always
-    /// reads the range present and the arm takes the real path both verbs
-    /// take to a native verdict — the same probe the daemon's
-    /// session-start one mirrors.
+    /// Runs the verdict's own bind probe against the suite's host. Linux only: all of `127/8` is
+    /// local to `lo` there, so the probe always reads the range present.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn activate_and_ls_report_native_surface_verdict_on_host() {
@@ -8309,10 +6440,6 @@ exit 0
     #[tokio::test]
     async fn native_verdict_and_advisory_cannot_disagree() {
         let port = 15353;
-        // The two lines share one read, so the states they print from are
-        // the same: a host the verdict calls native is a host the advisory
-        // has nothing to say about, and a host the advisory must warn is
-        // one the verdict calls the proxy.
         let detection = (routing_hook(), None, RangeStep::not_needed());
         let advisory = session_advisory_at(
             &detection,
@@ -8345,13 +6472,6 @@ exit 0
             !native_surface_at(&blocked.0, port, true, true, blocked.1.as_deref()),
             "and it is the proxy the verdict names for the same read"
         );
-        // The range-absent arm, the one state the daemon's interim flag
-        // cannot vouch for: on a VM-backed host that flag reads the guest's
-        // loopback, which always carries the range, so a host whose own
-        // loopback lacks it is one only this host's read can name — and the
-        // two lines must read it the one way. The verdict calls the proxy
-        // for exactly this fact, so the advisory says the range is what is
-        // missing rather than staying quiet on the daemon's `false`.
         let absent = session_advisory_at(
             &detection,
             Some(port),
@@ -8370,11 +6490,6 @@ exit 0
         );
     }
 
-    /// One proxy verdict per surface: with a proxy-down
-    /// sibling, the standalone cause line always prints, and the BOX NAMES
-    /// line beside it never repeats the cause, whatever the verdict
-    /// (Native, Proxy, none, or the pre-acquisition `ProxyNotServing`
-    /// arm). No line names the reported port as serving or routing.
     #[test]
     fn a_proxy_down_sibling_is_named_once_beside_any_verdict() {
         let causes = [
@@ -8411,7 +6526,6 @@ exit 0
                 if let Some(surface) = folded.clone() {
                     let names = name_surface_line_beside(surface, serving, true, Some(&down));
                     if folded == Some(LiveSurface::Proxy) {
-                        // The headline agrees with the HOSTNAME PROXY row.
                         let headline = match cause {
                             ProxyDownCause::PublishUnconfirmed => {
                                 "<box>.min.internal: the hostname proxy is not confirmed yet"
@@ -8445,7 +6559,6 @@ exit 0
                 );
             }
         }
-        // Without a sibling nothing folds and no cause line prints.
         assert_eq!(
             surface_beside_proxy_down(LiveSurface::Proxy, None),
             LiveSurface::Proxy
@@ -8456,9 +6569,6 @@ exit 0
         );
     }
 
-    /// The install clause is the same words on both verbs: `min ls` appends
-    /// [`install_clause`] to its surface row, and the host line ends with
-    /// it, so the two cannot drift apart.
     #[test]
     fn both_verbs_end_with_the_same_install_clause() {
         let host = HostInstall {
@@ -8510,12 +6620,6 @@ exit 0
         );
     }
 
-    /// The `min ls` BOX NAMES row states how a box name opens in the
-    /// same words the activate host line uses, for every surface: with the
-    /// box's ports at its own address, at the `127.0.0.1` fallback, through
-    /// the proxy alone, and with the proxy not serving. The row says
-    /// `<box>` where the line names the box, and the finish-setup clause
-    /// is the same on both.
     #[test]
     fn ls_name_surface_matches_activate_host_line() {
         let held = LiveSurface::ProxyNotServing {
@@ -8546,9 +6650,6 @@ exit 0
                             name_surface_line_at(surface.clone(), port, at_own_address),
                             install_unfinished(&surface, host),
                         );
-                        // Where the address alone opens the box, the start
-                        // prints no line under its result line, or the
-                        // install clause alone.
                         let opens_at_address =
                             surface == LiveSurface::Native && (at_own_address || port.is_none());
                         let Some(activate) = activate else {
@@ -8558,14 +6659,11 @@ exit 0
                             );
                             continue;
                         };
-                        // The install pointer never follows a full stop as
-                        // a clause: after a sentence it is a sentence.
                         assert!(!activate.contains(".;"), "{activate}");
                         if opens_at_address {
                             assert_eq!(activate, "finish setup: min finalize-install");
                             continue;
                         }
-                        // The words after the name are the row's.
                         let row = row.replace("<box>.min.internal", "");
                         assert_eq!(
                             activate,
@@ -8613,15 +6711,6 @@ exit 0
         );
     }
 
-    /// The BOX NAMES row and the session-start message name *why*
-    /// the hostname proxy is not serving — the port the failure is about
-    /// and the cause the VM host daemon reported — instead of a bare "not
-    /// serving". The two named causes are the two terminal publish
-    /// outcomes: a port another program on this machine holds, and a
-    /// redraw that ran out of tries. The old daemon's substituting state carries
-    /// the cause in the state itself; the answerer row beside it claims
-    /// nothing the status did not say, and the session start's read of
-    /// it carries the cause whole, claiming no answerer facts of its own.
     #[tokio::test]
     async fn name_surface_names_why_the_proxy_is_not_serving() {
         let held = AnswererStatusReply {
@@ -8667,8 +6756,6 @@ exit 0
             "a proxy the VM host daemon reported down must not be said to serve: {line}"
         );
 
-        // The session start's read of the same reply: the named cause is
-        // the machine fact, and no answerer fact is claimed beside it.
         let read = host_answerer_read(redrawn.clone()).await;
         assert_eq!(
             read.proxy_down,
@@ -8685,12 +6772,6 @@ exit 0
         );
     }
 
-    /// T93's sibling: a reply that carries the answerer's own state *and*
-    /// the proxy's publish outcome keeps both — the answerer's facts ride
-    /// beside the cause, not displaced by it, because the cause is a fact
-    /// about the proxy and no verdict on the answerer. This is the shape
-    /// the fix exists for: a hostname proxy down or unconfirmed no longer
-    /// makes the answerer line or the answerer's reads vanish.
     #[tokio::test]
     async fn the_answerer_facts_ride_beside_a_down_proxy_sibling() {
         let reply = AnswererStatusReply {
@@ -8700,11 +6781,8 @@ exit 0
                 cause: ProxyDownCause::RedrawsRanOut,
             }),
         };
-        // The session start's read: the answerer's port and its liveness
-        // query still run, and the cause rides whole beside them. The
-        // query is this test's own stand-in, never a datagram to
-        // 127.0.0.1:7656: any daemon's zone answerer on the machine running
-        // the test holds that port, and would answer a real query.
+        // The liveness query is a stand-in: any daemon's zone answerer on the machine running the
+        // test holds 127.0.0.1:7656 and would answer a real query.
         let probed = std::cell::Cell::new(None);
         let read = host_answerer_read_probing(reply.clone(), |port| {
             probed.set(Some(port));
@@ -8734,7 +6812,6 @@ exit 0
             Some((19_911, ProxyDownCause::RedrawsRanOut)),
             "the sibling cause rides the same read whole"
         );
-        // A query the holder answers is the proof, cause or no cause.
         let live = host_answerer_read_probing(reply.clone(), |_| std::future::ready(true)).await;
         assert!(
             live.answerer_bound && live.port == Some(7_656),
@@ -8745,15 +6822,11 @@ exit 0
             Some((19_911, ProxyDownCause::RedrawsRanOut)),
             "and the cause still rides beside it"
         );
-        // The answerer row prints from the answerer field, not from the
-        // cause — the DNS SERVICE line names the holder.
         assert_eq!(
             vm_host_answerer_line(reply.answerer.clone()),
             Some("this VM's host daemon answers its box names on 127.0.0.1:7656 (UDP)".to_string()),
             "the answerer line names the holder, cause or no cause"
         );
-        // And the cause has a line of its own, naming neither surface as
-        // live — the surface is the detection's to decide.
         assert_eq!(
             proxy_down_line(
                 reply
@@ -8767,10 +6840,6 @@ exit 0
         );
     }
 
-    /// A VM whose publish the VM host daemon could not confirm — no
-    /// report from the guest, and no listener on the port it could
-    /// attribute to this VM — is shown as unconfirmed on the BOX NAMES
-    /// row, never as serving, even beside a serving port the reply carries.
     #[tokio::test]
     async fn name_surface_shows_an_unconfirmed_publish_as_unconfirmed() {
         let unconfirmed = AnswererStatusReply {
@@ -8800,10 +6869,6 @@ exit 0
         );
     }
 
-    /// A refusal the guest reports after an unconfirmed start leaves
-    /// the VM up with no hostname proxy. The row and the session start say
-    /// so — the port, its holder, and that the VM is up — never in the
-    /// start failure's words.
     #[tokio::test]
     async fn name_surface_names_a_late_refusal_as_a_running_vm_without_a_proxy() {
         let late = AnswererStatusReply {
@@ -8844,12 +6909,6 @@ exit 0
         );
     }
 
-    /// NET-021, NET-022: a held proxy port, at the start or after it, reads
-    /// the same on the activate `names:` line and the `min ls` HOSTNAME
-    /// PROXY row: the holder, the port, and that the proxy serves by itself
-    /// once the port frees. The folded BOX NAMES row does not repeat it.
-    /// No surface tells the user to run `min stop` or to restart
-    /// the VM.
     #[test]
     fn proxy_held_line_names_holder_without_restart() {
         let named = ProxyDown {
@@ -8870,16 +6929,12 @@ exit 0
                 "the hostname proxy is not serving: {holder} holds 127.0.0.1:7654. It \
                  starts serving by itself when the port is free."
             );
-            // The `min ls` HOSTNAME PROXY row.
             assert_eq!(proxy_down_line(down), sentence);
-            // The BOX NAMES row folded beside a Proxy verdict: no cause.
             let folded = surface_beside_proxy_down(LiveSurface::Proxy, Some(down));
             assert_eq!(
                 name_surface_line_beside(folded, None, true, Some(down)),
                 "<box>.min.internal: the hostname proxy is not serving"
             );
-            // The line under a start's result line, on a finished host and
-            // on one whose install pointer rides after the sentence.
             let cause = host_line_proxy_cause(Some(down), None).expect("the cause");
             let names = host_line_beside(
                 &LiveSurface::Native,
@@ -8986,14 +7041,11 @@ exit 0
 
         assert_eq!(routing_domain_hook(None, None).port, None);
 
-        // The bare (search-and-routing) form of the zone still routes it.
         let domain = "Link 2 (enp3s0): min.internal\n";
         let dns = "Link 2 (enp3s0): 1.1.1.1 127.0.0.1:15353\n";
         let hook = routing_domain_hook(Some(domain), Some(dns));
         assert_eq!(hook.port, Some(15353));
 
-        // A carrying link whose DNS server is not the answerer is a hook
-        // that does not route — the advisory must say so, not stay quiet.
         let dns = "Link 2 (enp3s0): 192.168.1.1\n";
         let hook = routing_domain_hook(Some(domain), Some(dns));
         assert_eq!(hook.port, None);
@@ -9012,20 +7064,11 @@ exit 0
         assert!(command.starts_with("#!/bin/sh\n"), "{command}");
     }
 
-    /// Both macOS scripts end by asking the system to re-read its resolver
-    /// configuration and drop the cache it holds: the install script after
-    /// the answerer is up (configd loads the file on its own schedule, and
-    /// a negative answer cached before the file existed must not stand),
-    /// the undo script after the resolver file is gone (its answers must
-    /// not outlive it). Each line tolerates the tool being absent — the
-    /// scripts must succeed on a host without them, `set -eu` and all.
     #[cfg(any(test, target_os = "macos"))]
     #[test]
     fn macos_scripts_flush_the_system_resolver_cache() {
         let flush = "dscacheutil -flushcache 2>/dev/null || true";
         let hup = "killall -HUP mDNSResponder 2>/dev/null || true";
-        // With the answerer step: the flush follows the channel coming up,
-        // so the cache is dropped over a zone the answerer already serves.
         let install = test_install();
         let script = macos_names_steps(15353, Some(&install));
         let up_at = script
@@ -9040,8 +7083,6 @@ exit 0
                 "the flush follows the answerer's channel coming up: {script}"
             );
         }
-        // Without the answerer step the flush still runs, after the range
-        // unit the script installs.
         let bare = macos_names_steps(15353, None);
         let range_at = bare
             .find(&format!("launchctl bootstrap system {RANGE_PLIST_PATH}"))
@@ -9053,8 +7094,6 @@ exit 0
                 "the flush follows the range unit's load: {bare}"
             );
         }
-        // The undo script flushes after the resolver file and its
-        // directory are gone, so its cached answers do not outlive them.
         let undo = macos_undo_command(&install.channel);
         let gone_at = undo
             .find(&format!("rm -f {RESOLVER_FILE}"))
@@ -9072,10 +7111,8 @@ exit 0
         }
     }
 
-    // The answerer's copy can refuse (a directory on its path that fails
-    // custody, a hash that moved, a failed Developer ID check), so it runs
-    // before the step changes anything: a refusal leaves no resolver file
-    // and no range unit behind.
+    // The answerer's copy can refuse (custody, a moved hash, a failed Developer ID check), so it
+    // runs before the step changes anything.
     #[test]
     fn copy_runs_before_anything_changes_the_host() {
         let bare = test_install();
@@ -9115,22 +7152,10 @@ exit 0
         }
     }
 
-    // NET-123's privileged step, in the one script NET-122 already
-    // renders (design §7.1): the script's own bytes do the whole install —
-    // the program and the plist are written from what the command carries,
-    // not staged, not copied, not read from anywhere user-writable — and
-    // the boot step loads last, so a re-run replaces the unit rather than
-    // dying on its label. Pinned here on the text the render builds from
-    // the same templates the e2e runs; the operator-run
-    // `local_range_reserved_by_privileged_step` (MINIMAL_E2E_PRIVILEGED=1,
-    // a macOS host with passwordless sudo) proves this command against a
-    // real launchd.
     #[test]
     fn advisory_command_reserves_the_range_on_macos() {
         let install = test_install();
         let command = macos_command(15353, Some(&install));
-        // The three files, written in order: the resolver file first
-        // (NET-122's step, unchanged), then the unit's program and plist.
         let resolver_at = command
             .find(RESOLVER_FILE)
             .expect("the resolver step is named");
@@ -9145,20 +7170,12 @@ exit 0
             "the resolver file is written before the range step's files: {command}"
         );
         assert!(program_at < plist_at, "{command}");
-        // The directories the three files live in are made first — a stock
-        // host has no `/etc/resolver` and no `/Library/PrivilegedHelperTools`
-        // either.
         let mkdir_at = command
             .find(&format!(
                 "mkdir -p /etc/resolver {RANGE_PROGRAM_DIR} {RANGE_PLIST_DIR}"
             ))
             .expect("the directory step is named");
         assert!(mkdir_at < resolver_at, "{command}");
-        // The bytes the command writes are the bytes the render builds: the
-        // heredoc bodies are byte-identical to the rendered program and to
-        // the plist template, under their quoted delimiters — no staged
-        // copy, no `$PATH` lookup, no argument, no environment, no file
-        // read feeds either one.
         let program = range_program();
         assert!(
             command.contains(&program),
@@ -9173,20 +7190,12 @@ exit 0
                 && command.contains(&format!("<<\\{RANGE_PLIST_HEREDOC}")),
             "the heredoc delimiters are quoted, so the bodies write byte for byte: {command}"
         );
-        // The script must parse in the shell `sudo sh` runs it in.
         assert!(
             sh_parses(&command),
             "the script must parse in the shell it runs in: {command}"
         );
-        // Fail closed: the script opens with `set -eu`, and every step is
-        // its own statement, because POSIX ignores `-e` for every command
-        // of an `&&` list except its last: a `mkdir` or `printf` that
-        // failed inside one would short-circuit its list silently and the
-        // script would run on, the plist landing beside a resolver file
-        // that did not, `launchctl bootstrap` loading the stale program,
-        // and the script exiting 0 over a host it half-configured. As
-        // statements, the first failure stops the script before any later
-        // step runs.
+        // Every step is its own statement: POSIX ignores `-e` for all but the last command of an
+        // `&&` list, so a failed `mkdir` or `printf` inside one would be skipped silently.
         assert!(
             command.lines().any(|line| line == "set -eu"),
             "the script fails closed — set -eu before any step: {command}"
@@ -9196,12 +7205,8 @@ exit 0
             "no step hides inside an && list, where set -e reaches only the \
              last command: {command}"
         );
-        // The range's steps outside the two bodies substitute nothing — no
-        // `$`, no backtick — and the bodies themselves are quoted-delimiter
-        // (asserted above), so a backtick inside one (the program's comments
-        // carry markdown) writes rather than runs. The log cap's plist is a
-        // quoted-delimiter body too: its shell line runs under launchd, not
-        // here.
+        // The bodies are quoted-delimiter, so a backtick inside one (the program's comments carry
+        // markdown) is written, not run. The steps outside them substitute nothing.
         let steps_only = command
             .replace(&root_dirs_function(), "")
             .replace(&program, "")
@@ -9218,9 +7223,6 @@ exit 0
             "the range's steps substitute nothing — the bytes they write are the bytes \
              they carry: {range_steps}"
         );
-        // The answerer's steps substitute only the verified copy's own
-        // names: the path component it walks, the links it follows on the
-        // way and its count of them, its temp file and its hash.
         let copy_names = answerer_steps
             .replace("$(dirname ", "")
             .replace("${p%\"${p##*[!/]}\"}", "")
@@ -9243,11 +7245,6 @@ exit 0
             !copy_names.contains('$'),
             "the answerer's steps substitute nothing but the copy's own names: {answerer_steps}"
         );
-        // The range's steps copy nothing in from anywhere, user-writable or
-        // not. The answerer service's step after them (NET-122's host
-        // service) copies exactly one program — the daemon's own binary,
-        // which cannot ride in the command — and only to the root-owned
-        // path its custody checks read back, through a pinned temp copy.
         assert!(
             !script_statements(range_steps)
                 .iter()
@@ -9267,8 +7264,6 @@ exit 0
                 .contains(&format!("mv -f \"$t\" \"{MACOS_ANSWERER_PROGRAM_PATH}\"")),
             "the copy lands at the root-owned path: {answerer_steps}"
         );
-        // Root owns both files, at the exact modes the custody checks
-        // verify, before launchd ever reads them.
         assert!(
             command.contains(&format!(
                 "chown root:wheel {RANGE_PROGRAM_PATH} {RANGE_PLIST_PATH}"
@@ -9283,12 +7278,6 @@ exit 0
             command.contains(&format!("chmod 0644 {RANGE_PLIST_PATH}")),
             "the plist is root's alone to write: {command}"
         );
-        // The boot step loads last: the old unit is booted out first — so a
-        // re-run replaces it and re-runs the program rather than dying on
-        // the label collision — then the new one is bootstrapped, which
-        // loads it into the system domain, where launchd starts it at once,
-        // asynchronously, so the range appears within about a second, and
-        // its RunAtLoad re-applies the range at every boot after.
         let bootout = format!("(launchctl bootout system/{RANGE_UNIT_LABEL} 2>/dev/null || true)");
         let bootout_at = command.find(&bootout).expect("the boot-out step is named");
         let bootstrap = format!("launchctl bootstrap system {RANGE_PLIST_PATH}");
@@ -9303,9 +7292,6 @@ exit 0
             bootout_at < bootstrap_at,
             "the old unit is booted out before the new one loads: {command}"
         );
-        // The answerer's copy runs before all of it, and its unit after:
-        // the copy is the part that can refuse, the unit the part that
-        // needs the range.
         assert!(
             command
                 .find("\n# The box-name service's program")
@@ -9320,25 +7306,12 @@ exit 0
                     .expect("the answerer service's unit step is named"),
             "the range unit loads before the answerer service's unit: {command}"
         );
-        // And the resolver step is still NET-122's: the same file, the same
-        // port, in the same one command — the range step stands beside it,
-        // not in front of it.
         assert!(
             command.contains("nameserver 127.0.0.1\\nport 15353\\n"),
             "{command}"
         );
     }
 
-    /// The rendered program applies exactly the reserved range and nothing
-    /// else: the addresses it walks are exactly the usable host
-    /// addresses of the /24 — the addresses the bind probe probes — each one
-    /// applied by a single absolute-path `ifconfig` alias as a `/32` on lo0,
-    /// and an address lo0 already carries is skipped rather than re-added,
-    /// so a re-run adds only the missing aliases and removes nothing. The
-    /// program reads no argument, no environment variable and no file — its
-    /// one read is the interface's own state, reported by the same
-    /// absolute-path tool — so nothing user-writable can change what the
-    /// boot step applies.
     #[test]
     fn range_program_applies_exactly_the_reserved_range() {
         let program = range_program();
@@ -9348,8 +7321,6 @@ exit 0
             Some(&"#!/bin/sh"),
             "the unit's program is a /bin/sh script: {program}"
         );
-        // The walk: exactly the range's host addresses, in probe order, and
-        // no address outside the range.
         let walk = lines
             .iter()
             .find(|line| line.starts_with("for addr in ") && line.ends_with("; do"))
@@ -9368,8 +7339,6 @@ exit 0
             "the program walks exactly the addresses the bind probe probes — every \
              usable host address of the /24 and no address outside it: {program}"
         );
-        // The one application form: an absolute-path `ifconfig` alias with
-        // the /32 mask, guarded by the skip over what lo0 already carries.
         assert!(
             program.contains(
                 "case \"$present\" in *\"inet $addr netmask 0xffffffff\"*) ;; *) \
@@ -9385,9 +7354,6 @@ exit 0
             "ifconfig appears exactly twice — the read of the interface's own state \
              and the alias — both by absolute path: {program}"
         );
-        // No address outside the range is named anywhere the program acts:
-        // every IPv4-shaped literal on its working lines is one of the
-        // walked addresses or the /32 mask.
         let addresses: std::collections::BTreeSet<String> = expected.iter().cloned().collect();
         for line in lines.iter().filter(|line| !line.starts_with('#')) {
             for word in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
@@ -9400,10 +7366,6 @@ exit 0
                 }
             }
         }
-        // The program substitutes nothing but its own reads: no positional
-        // argument, no environment variable, no file read in — the only
-        // identifiers behind its `$` signs are its own two and the one
-        // command substitution.
         for rest in program.split('$').skip(1) {
             let name: String = rest
                 .chars()
@@ -9429,33 +7391,18 @@ exit 0
         );
     }
 
-    /// The custody checks over the range unit — NET-123's privileged step,
-    /// checked where the hook is detected: root owns both files with no
-    /// group or other write, the plist's `ProgramArguments` names the
-    /// root-owned program path, and the loaded job under the label runs
-    /// that same path, so files copied in without the unit behind them — or
-    /// a job loaded from elsewhere under the label — are not mistaken for
-    /// the unit. The first check that does not hold is the one the advisory
-    /// and the bundle name.
     #[test]
     fn range_step_custody_is_root_owned() {
-        // Root's facts: the state the command installs — installed, custody
-        // holding, which is the advisory's quiet arm beside the probe's
-        // present.
         let step = range_step_over(&root_owned_facts());
         assert_eq!(step.state, RangeStepState::Installed);
         assert!(step.custody_holds(), "root's files hold custody: {step:?}");
         assert_eq!(step.failed_check, None);
 
-        // Neither file: absent, and no custody question arises — the
-        // interim's state, whose fact is the range's, not the unit's.
         assert_eq!(
             range_step_over(&RangeFacts::default()).state,
             RangeStepState::Absent
         );
 
-        // The program a user owns, however it reads otherwise: custody
-        // fails, naming the file and the ownership it read.
         let mut facts = root_owned_facts();
         facts.program = Some(FileCustody {
             owner: 501,
@@ -9470,7 +7417,6 @@ exit 0
             "the check names the owner it read: {check}"
         );
 
-        // Group-writable is not root's alone, whoever owns it.
         let mut facts = root_owned_facts();
         facts.plist = Some(FileCustody {
             owner: 0,
@@ -9484,9 +7430,6 @@ exit 0
             "the check names the file and the mode it read: {check}"
         );
 
-        // One file without the other is not the unit: the plist without its
-        // program fails custody on the missing file, not on the ones that
-        // read.
         let mut facts = root_owned_facts();
         facts.program = None;
         let step = range_step_over(&facts);
@@ -9497,9 +7440,6 @@ exit 0
             "the check names the file that is not there: {check}"
         );
 
-        // The plist's ProgramArguments must name the root-owned program:
-        // a plist pointing anywhere else — the easy way to run another
-        // program under a root label — fails custody on exactly that.
         let mut facts = root_owned_facts();
         facts.plist_program = Some("/Users/runner/pwned".to_string());
         let step = range_step_over(&facts);
@@ -9509,7 +7449,6 @@ exit 0
             check.contains("/Users/runner/pwned") && check.contains(RANGE_PROGRAM_PATH),
             "the check names the program the plist runs and the one it must: {check}"
         );
-        // A plist that names no program at all does not pass either.
         let mut facts = root_owned_facts();
         facts.plist_program = None;
         assert_eq!(
@@ -9518,10 +7457,6 @@ exit 0
             "a plist with no ProgramArguments is no unit"
         );
 
-        // And the loaded job must run that same path: a job loaded from
-        // elsewhere under the label — or no job loaded at all — fails
-        // custody, so the installed files alone are never mistaken for a
-        // unit that runs.
         let mut facts = root_owned_facts();
         facts.loaded_program = Some("/Users/runner/pwned".to_string());
         let step = range_step_over(&facts);
@@ -9542,15 +7477,8 @@ exit 0
         );
     }
 
-    /// The walk: every directory component of both the unit's paths, from
-    /// `/` down, is checked — not just the files' own owner. That is what
-    /// makes a unit under `$HOME` or a user-owned Homebrew prefix fail
-    /// custody: the component a user can write is inside the unit's path,
-    /// and the failure names it.
     #[test]
     fn range_step_custody_walks_every_path_component() {
-        // The walk, from `/` down — the directories, never the file itself
-        // (the file's custody is its own check, beside this one).
         assert_eq!(
             path_components(RANGE_PROGRAM_PATH),
             ["/", "/Library", "/Library/PrivilegedHelperTools"]
@@ -9559,15 +7487,10 @@ exit 0
             path_components(RANGE_PLIST_PATH),
             ["/", "/Library", "/Library/LaunchDaemons"]
         );
-        // A home-directory path walks the same way — and that is the point:
-        // the walk is what makes a unit under `$HOME` fail custody on the
-        // component a user owns, never on the files' own owner alone.
         assert_eq!(
             path_components("/Users/runner/dev.minimal.local-range"),
             ["/", "/Users", "/Users/runner"]
         );
-        // A user-owned component of the unit's own path fails custody, at
-        // that component, however root-owned both files are.
         let mut facts = root_owned_facts();
         let tampered = facts
             .components
@@ -9585,8 +7508,6 @@ exit 0
             check.contains("its directory /Library/PrivilegedHelperTools is owned by uid 501"),
             "the check names the directory and the ownership it read: {check}"
         );
-        // A component that did not read is never counted as passing: the
-        // walk's honest gap is said, not assumed.
         let mut facts = root_owned_facts();
         facts.components.clear();
         let step = range_step_over(&facts);
@@ -9599,9 +7520,6 @@ exit 0
         );
     }
 
-    /// `script` with every quoted heredoc's body removed: the bytes between
-    /// a `<<\\DELIM` line and its `DELIM` line are a file's contents, not
-    /// statements the shell runs.
     fn without_heredoc_bodies(script: &str) -> String {
         let mut out = String::new();
         let mut delimiter: Option<String> = None;
@@ -9623,8 +7541,6 @@ exit 0
         out
     }
 
-    /// The lines of `script` a shell runs: every line that is not a
-    /// comment.
     fn script_statements(script: &str) -> Vec<&str> {
         script
             .lines()
@@ -9632,12 +7548,6 @@ exit 0
             .collect()
     }
 
-    /// The setup step is one readable POSIX script: `#!/bin/sh`,
-    /// a header that says what it configures and that it runs as root, `set
-    /// -eu` before any step, and a comment over every step's block. It
-    /// carries no `sh -c` wrapper and no outer quoting layer, and nothing
-    /// inside it escalates on its own: the one elevation is the `sudo sh`
-    /// that runs the file, however many files the script writes.
     #[test]
     fn finalize_install_show_script_is_an_annotated_posix_script() {
         let mac = macos_command(15353, Some(&test_install()));
@@ -9725,14 +7635,9 @@ exit 0
             linux_command(15353, None).contains("# Configure the host's resolver for the zone.\n"),
             "without the service the lead-in names the resolver alone"
         );
-        // The macOS script's paths are absolute, never shell-expanded.
         assert!(!mac.contains('~'), "{mac}");
     }
 
-    /// The read that tells a `/32` range from one an earlier step added
-    /// without the `netmask` keyword: only an address of the range counts,
-    /// only a mask other than `/32` makes it wide, and the first such
-    /// address is the one named.
     #[test]
     fn wide_range_alias_names_the_first_range_address_off_the_host_mask() {
         let lo0 = |range_mask: &str| {
@@ -9746,20 +7651,15 @@ exit 0
             }
             out
         };
-        // The healthy host: 127.0.0.1 keeps its own /8, which is not the
-        // range's business.
         assert_eq!(wide_range_alias(&lo0("0xffffffff")), None);
-        // A bare loopback carries no range address, so none is wide.
         assert_eq!(
             wide_range_alias("\tinet 127.0.0.1 netmask 0xff000000\n"),
             None
         );
-        // The host an earlier step left: every range address at /8.
         assert_eq!(
             wide_range_alias(&lo0("0xff000000")).as_deref(),
             Some("127.0.64.1 with netmask 0xff000000")
         );
-        // One address still wide among 253 repaired ones.
         let mixed = lo0("0xffffffff").replace(
             "inet 127.0.64.10 netmask 0xffffffff",
             "inet 127.0.64.10 netmask 0xff000000",
@@ -9768,7 +7668,6 @@ exit 0
             wide_range_alias(&mixed).as_deref(),
             Some("127.0.64.10 with netmask 0xff000000")
         );
-        // An address listed at /32 and again at /8 is still wide.
         let twice = format!(
             "{}\tinet 127.0.64.1 netmask 0xff000000\n",
             lo0("0xffffffff")
@@ -9779,13 +7678,6 @@ exit 0
         );
     }
 
-    /// A unit that passes every custody check over a range lo0 carries with
-    /// the wrong mask is not a finished step. The bind probe reads that
-    /// range present, so without this the names item reads done and the
-    /// root-owned program that applies the wrong mask is never replaced.
-    /// The advisory comes back, says the mask is wrong in plain words, and
-    /// carries the script that writes the program again. It falls quiet
-    /// once the range reads `/32`.
     #[test]
     fn range_alias_with_a_wide_mask_resurfaces_the_advisory() {
         let port = 15353;
@@ -9826,8 +7718,6 @@ exit 0
             !advisory.contains("safety check"),
             "a wrong mask is not a custody failure: {advisory}"
         );
-        // The script the names step carries on macOS writes the program
-        // again, with the mask keyword, and reloads the unit that runs it.
         let script = macos_command(port, None);
         assert!(
             script.contains(&format!("cat > {RANGE_PROGRAM_PATH} <<"))
@@ -9835,11 +7725,8 @@ exit 0
                 && script.contains(&format!("launchctl bootstrap system {RANGE_PLIST_PATH}")),
             "{script}"
         );
-        // Custody failing on the same host is still the fact that is said
-        // first: the reinstall is the same script either way.
         facts.plist_program = Some("/Users/runner/pwned".to_string());
         assert_eq!(range_step_over(&facts).state, RangeStepState::CustodyFailed);
-        // The repaired host: quiet again.
         assert!(
             advisory_at(
                 &configured,
@@ -9853,7 +7740,6 @@ exit 0
             .is_none(),
             "a range at /32 behind an installed unit is the quiet arm"
         );
-        // A unit that is not installed stays absent, whatever lo0 carries.
         let absent = range_step_over(&RangeFacts {
             wide_alias: Some("127.0.64.1 with netmask 0xff000000".to_string()),
             ..RangeFacts::default()
@@ -9861,18 +7747,10 @@ exit 0
         assert_eq!(absent.state, RangeStepState::Absent);
     }
 
-    /// NET-123's re-surface clause, the custody half: the advisory that
-    /// fell quiet on a hook that routes comes back when the unit's custody
-    /// fails — naming the failed check, and the command that reinstalls
-    /// both files — and goes quiet again only when custody holds, the
-    /// probe reading present beside it. The probe's own half is
-    /// `bind_probe_reads_present_after_the_range_step`'s.
     #[test]
     fn range_step_custody_failure_resurfaces_the_advisory() {
         let port = 15353;
         let configured = routing_hook();
-        // The host the command leaves behind: quiet — the probe present,
-        // custody holding.
         assert!(
             advisory_at(
                 &configured,
@@ -9886,9 +7764,6 @@ exit 0
             .is_none(),
             "custody holding over a present range is the quiet arm's whole condition"
         );
-        // Custody failing on the same host: the advisory re-surfaces,
-        // naming the check that failed, whatever the probe says — custody
-        // is the fact the next boot turns on.
         let mut facts = root_owned_facts();
         facts.plist_program = Some("/Users/runner/pwned".to_string());
         let failed = range_step_over(&facts);
@@ -9919,9 +7794,6 @@ exit 0
             advisory.contains(&command(port, None)),
             "and names the script that reinstalls both files: {advisory}"
         );
-        // The same failure under the interim: the interim is said, and the
-        // custody check with it — the one fact that says *which* step of
-        // the unit is not root's.
         let interim = advisory_at(
             &configured,
             port,
@@ -9936,9 +7808,6 @@ exit 0
             interim.contains(check),
             "the check is said under the interim too: {interim}"
         );
-        // And an absent unit over a probe that reads present: the aliases
-        // without the boot step behind them are a range the next boot
-        // removes, not a host with nothing left to say.
         let advisory = advisory_at(
             &configured,
             port,
@@ -9955,14 +7824,6 @@ exit 0
         );
     }
 
-    /// The Linux command's resolver steps are the ones NET-122 shipped, now
-    /// as `set -e` statements: the range step the macOS arm carries must
-    /// not touch them. Linux takes no range step — `lo` carries the whole
-    /// `127/8` — and the dedicated link keeps its address, so the advisory
-    /// over the not-needed step says nothing of the range's unit, its
-    /// paths or its install. What stands around the resolver steps is the
-    /// answerer service's (NET-122's host service), never the range's: its
-    /// verified copy ahead of them, its units after.
     #[test]
     fn linux_advisory_command_is_unchanged() {
         let port = 15353;
@@ -9976,8 +7837,6 @@ resolvectl default-route minzone0 false
 resolvectl dns minzone0 127.0.0.1:15353
 resolvectl domain minzone0 '~min.internal'
 ";
-        // The resolver's boot unit follows its steps (NET-122's restart
-        // half, pinned by `linux_zone_link_restored_at_boot`).
         let boot_unit_steps = linux_zone_link_unit_steps(port);
         let alone = linux_command(port, None);
         assert!(
@@ -10004,7 +7863,6 @@ resolvectl domain minzone0 '~min.internal'
             !command.contains(RANGE_UNIT_LABEL) && !command.contains("local-range"),
             "the Linux command carries no range step: {command}"
         );
-        // The quiet arm over the Linux step: the resolver's alone.
         let configured = routing_hook();
         assert!(
             advisory_at(
@@ -10038,8 +7896,6 @@ resolvectl domain minzone0 '~min.internal'
             !advisory.contains("ends the interim"),
             "the Linux facts claim no range step: {advisory}"
         );
-        // The interim arm over the Linux step: the fact names the range
-        // and stops — no claim that a command installs what it does not.
         let interim = advisory_at(
             &configured,
             port,
@@ -10056,17 +7912,8 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// The probe's own half of the range step: the addresses the installed
-    /// program applies are exactly the addresses the bind probe probes, so
-    /// the probe that read absent — the interim the advisory names — reads
-    /// present once the step has run. Pinned purely, over the program's
-    /// own bytes and the probe's injected bind (`probe_over`'s stand-in for
-    /// a loopback); the operator-run e2e case (the local-range one, under
-    /// its opt-in) proves the same fact against a real lo0.
     #[test]
     fn bind_probe_reads_present_after_the_range_step() {
-        // The addresses the program applies, parsed from its own bytes: the
-        // list its one walk carries.
         let program = range_program();
         let walk = program
             .lines()
@@ -10085,9 +7932,6 @@ resolvectl domain minzone0 '~min.internal'
             254,
             "the program applies every usable host address: {program}"
         );
-        // The host the step has not run on: none of the range is aliased,
-        // and the probe — the same address list it always reads — reads
-        // absent, the interim.
         let before = switch::loopback::probe_over(applied.iter().copied(), |_| {
             Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable))
         });
@@ -10095,10 +7939,6 @@ resolvectl domain minzone0 '~min.internal'
             before.interim(),
             "a host whose lo0 carries none of the range is on the interim"
         );
-        // The host after the step: the program's own addresses are the ones
-        // aliased, and the probe over the range's addresses — the exact
-        // list the daemon and the CLI read — finds every one of them. That
-        // is the fact that ends the interim.
         let after = switch::loopback::probe_over(switch::loopback::range_hosts(), |addr| {
             if applied.contains(&addr) {
                 Ok(())
@@ -10115,18 +7955,10 @@ resolvectl domain minzone0 '~min.internal'
         assert!(!after.interim());
     }
 
-    /// NET-123's interim fact, in the platform's arms: on macOS the same
-    /// command ends the interim — the range step is folded into the one
-    /// `sudo` the note names — and on Linux nothing the command runs
-    /// installs a range, so the fact names the range and stops. The render
-    /// takes the step as its parameter, so both arms' text is asserted
-    /// wherever the suite runs.
     #[test]
     fn interim_advisory_says_the_command_ends_it_on_macos() {
         let port = 15353;
         let configured = routing_hook();
-        // The macOS arm: the fact says this step adds the box IPs and
-        // ends the interim.
         let interim = advisory_at(
             &configured,
             port,
@@ -10145,8 +7977,6 @@ resolvectl domain minzone0 '~min.internal'
             interim.contains("this step adds them and ends the interim"),
             "the macOS interim fact names the command that ends it: {interim}"
         );
-        // The Linux arm: the same fact, no claim about a step the command
-        // does not carry.
         let interim = advisory_at(
             &configured,
             port,
@@ -10164,17 +7994,10 @@ resolvectl domain minzone0 '~min.internal'
     }
 
     #[cfg(any(test, not(target_os = "macos")))]
-    // NET-122 on Linux: the resolver link and its settings live on a dummy
-    // interface and in `/run`, so the names step installs a root-owned
-    // boot unit that re-applies exactly what the step's own lines apply,
-    // after systemd-resolved starts, at every boot; the detection reads the
-    // unit back, and the removal takes it away before the link.
     #[test]
     fn linux_zone_link_restored_at_boot() {
         let port = 15353;
         let unit = zone_link_boot_unit(port);
-        // Ordered after systemd-resolved, wanted at every boot, a oneshot
-        // that stays active, with one info line for the journal.
         for line in [
             "After=systemd-resolved.service",
             "Wants=systemd-resolved.service",
@@ -10191,8 +8014,6 @@ resolvectl domain minzone0 '~min.internal'
             1,
             "one journal line when the unit re-applies the link: {unit}"
         );
-        // The unit runs no shell and reads no configuration: every command
-        // is a plain `ip` or `resolvectl` call.
         let exec: Vec<&str> = unit
             .lines()
             .filter_map(|l| l.strip_prefix("ExecStart="))
@@ -10204,9 +8025,6 @@ resolvectl domain minzone0 '~min.internal'
             "{unit}"
         );
         assert!(!unit.contains("sh -c") && !unit.contains('%'), "{unit}");
-        // It re-applies every setting the step's own resolver lines apply,
-        // with the same values: the link, its address, its server and its
-        // routing domain.
         let script = linux_names_steps(port, None);
         for setting in [
             format!("ip link add {ZONE_LINK} type dummy"),
@@ -10223,14 +8041,11 @@ resolvectl domain minzone0 '~min.internal'
         }
         assert!(script.contains(&format!("resolvectl domain {ZONE_LINK} '~{ZONE}'")));
         assert!(exec.contains(&format!("resolvectl domain {ZONE_LINK} ~{ZONE}").as_str()));
-        // A link that is already there does not fail the unit.
         assert!(
             unit.contains(&format!("ExecStart=-ip link add {ZONE_LINK} type dummy")),
             "{unit}"
         );
 
-        // The step writes the unit root-owned and enables it, after the
-        // resolver lines and under its own comment.
         for statement in [
             format!("cat > {ZONE_LINK_UNIT_PATH} <<\\{ZONE_LINK_UNIT_HEREDOC}"),
             format!("chown root:root {ZONE_LINK_UNIT_PATH}"),
@@ -10255,12 +8070,9 @@ resolvectl domain minzone0 '~min.internal'
         assert!(sh_parses(&full), "{full}");
         assert!(full.contains(&zone_link_boot_unit(port)), "{full}");
 
-        // The detection reads the port back from the unit's own text.
         assert_eq!(zone_link_unit_port(&unit), Some(port));
         assert_eq!(zone_link_unit_port("[Unit]\n"), None);
 
-        // The removal disables and removes the unit before it deletes the
-        // link, so nothing re-creates the link once it is gone.
         let undo = linux_undo_command("/run/minimal/answerer.sock");
         assert!(sh_parses(&undo), "{undo}");
         let disable = undo
@@ -10280,11 +8092,6 @@ resolvectl domain minzone0 '~min.internal'
     #[test]
     fn linux_command_targets_a_dedicated_link_off_the_default_route() {
         let command = linux_command(15353, Some(&test_install()));
-        // The hook rides a link dedicated to the zone, never the host's
-        // general-purpose DNS link: `resolvectl dns` and `resolvectl
-        // domain` replace a link's lists, so on the general-purpose link
-        // this command would wipe the host's upstream resolvers and search
-        // domains.
         assert!(
             command.contains(&format!("ip link add {ZONE_LINK} type dummy")),
             "{command}"
@@ -10297,13 +8104,6 @@ resolvectl domain minzone0 '~min.internal'
             command.contains(&format!("resolvectl domain {ZONE_LINK} '~{ZONE}'")),
             "{command}"
         );
-        // The link carries an address of global scope — the fact that makes
-        // systemd-resolved treat it as relevant and ever consult its routing
-        // domain. A bare dummy link has no address, is not relevant to
-        // resolved, and its routing domain is configuration nothing consults:
-        // the state the native lane's resolution check failed on. `replace`,
-        // not `add`: a re-run on a host that still has the link must re-apply
-        // the servers, not die on `File exists` before it reaches them.
         let address = format!("ip addr replace {ZONE_LINK_ADDR}/32 dev {ZONE_LINK}");
         assert!(command.contains(&address), "{command}");
         assert!(
@@ -10318,11 +8118,6 @@ resolvectl domain minzone0 '~min.internal'
             up_at < address_at,
             "the link must be up before it carries the address: {command}"
         );
-        // The dedicated link never carries non-zone queries: it is
-        // explicitly off the default route, and that flag is set before
-        // its server, so not even a partially-run command leaves it a
-        // default-route link (a link with servers and no routing domain is
-        // one implicitly).
         let isolate = format!("resolvectl default-route {ZONE_LINK} false");
         let isolate_at = command
             .find(&isolate)
@@ -10338,17 +8133,10 @@ resolvectl domain minzone0 '~min.internal'
             address_at < serve_at,
             "the routable address must precede the server it routes: {command}"
         );
-        // A host that already has the link — a re-run after
-        // `resolvectl revert`, which undoes the DNS configuration but not
-        // the link — can run the command again: creation is guarded, the
-        // rest re-applies.
         assert!(
             command.contains(&format!("[ -e /sys/class/net/{ZONE_LINK} ] || ")),
             "{command}"
         );
-        // And it is one privileged script the user opts into, not the
-        // session start (NET-122: no privilege prompt — the prompt, if any,
-        // is the `sudo sh` that runs it).
         assert!(command.starts_with("#!/bin/sh\n"), "{command}");
     }
 
@@ -10356,10 +8144,6 @@ resolvectl domain minzone0 '~min.internal'
     #[test]
     fn a_stub_bypassing_host_is_advised_without_a_dead_command() {
         let domain = "Global Domains: ~.\nLink 2 (enp3s0): lab.example.com\n";
-        // A resolv.conf naming anything but resolved's stub, on a host whose
-        // resolved answered and whose lookups walk a chain with no `resolve`
-        // source in it: host lookups bypass resolved, and the routing-domain
-        // command would configure nothing they consult.
         let resolv_conf = "search example.com\nnameserver 192.168.1.1\nnameserver 1.1.1.1\n";
         let nsswitch = "hosts: files dns myhostname\n";
         let blocker = stub_bypass_blocker(Some(domain), Some(resolv_conf), Some(nsswitch), false)
@@ -10397,11 +8181,6 @@ resolvectl domain minzone0 '~min.internal'
             "an advisory never asks a question — it says what is wrong: {advisory}"
         );
 
-        // The same host whose hook already routes this answerer's port —
-        // `minzone0` configured earlier, `/etc/resolv.conf` since rewritten
-        // to bypass the stub — is advised too, and by the blocker alone:
-        // nothing is missing there, so the note carries no dangling `; `
-        // where a fact would sit and no dead command either.
         let routed = Hook::configured("test", Some(15353), "the routing domain routes the zone");
         let advisory = advisory_at(
             &routed,
@@ -10419,8 +8198,6 @@ resolvectl domain minzone0 '~min.internal'
             "the note is the blocker alone, with no empty facts to separate: {advisory}"
         );
 
-        // The stub named — alone or beside foreign servers — is a host the
-        // command works on: no blocker, the command is named.
         assert!(
             stub_bypass_blocker(
                 Some(domain),
@@ -10440,13 +8217,8 @@ resolvectl domain minzone0 '~min.internal'
             .is_none()
         );
 
-        // No resolved to configure — `resolvectl domain` did not run — no
-        // routing-domain command to withhold, however foreign the file: the
-        // advisory's mechanism question does not arise on that host.
         assert!(stub_bypass_blocker(None, Some(resolv_conf), Some(nsswitch), false).is_none());
 
-        // An unreadable or empty resolv.conf is no evidence against the stub:
-        // the command is named rather than withheld for no reason.
         assert!(stub_bypass_blocker(Some(domain), None, Some(nsswitch), false).is_none());
         assert!(
             stub_bypass_blocker(
@@ -10460,22 +8232,12 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    // A host whose `hosts:` lookups consult `nss-resolve` is a host the
-    // routing-domain command reaches however its `/etc/resolv.conf` is
-    // written: the `resolve` source asks resolved directly, never the file's
-    // servers. The blocker clears on that chain only, never on a bare
-    // `resolve` token — the finding this answers: the token alone used to
-    // read as a bypass and withheld a command the host's lookups could use.
     #[cfg(any(test, not(target_os = "macos")))]
     #[test]
     fn nss_resolved_lookups_clear_the_stub_bypass_blocker() {
         let domain = "Global Domains: ~.\n";
         let resolv_conf = "search example.com\nnameserver 192.168.1.1\nnameserver 1.1.1.1\n";
-        // systemd's own recommended chain: `files` first, `resolve` before
-        // `dns`, with `!UNAVAIL=return` so a resolved that is down falls
-        // through to `dns` — a hit still ends the walk, and `files`'s miss
-        // walks on. The negated rule is lower-case on purpose: the statuses
-        // and actions are matched case-insensitively, as they are written.
+        // The mixed case checks that statuses and actions match case-insensitively.
         let resolved_host =
             "passwd: files systemd\nhosts: files resolve [!unavail=Return] dns myhostname\n";
         assert!(
@@ -10484,7 +8246,6 @@ resolvectl domain minzone0 '~min.internal'
             "a chain whose lookups reach resolved is not a bypassing host"
         );
 
-        // Which is the whole point: that host's advisory names the command.
         let hook = Hook::absent("test", "no link carries a routing domain for the zone");
         let advisory = advisory_at(
             &hook,
@@ -10501,15 +8262,11 @@ resolvectl domain minzone0 '~min.internal'
             "the script is named, not withheld: {advisory}"
         );
 
-        // A bare `resolve` token clears nothing without the module behind
-        // it: glibc reads a missing module as UNAVAIL and walks on to `dns`,
-        // the file's foreign servers.
         assert!(
             stub_bypass_blocker(Some(domain), Some(resolv_conf), Some(resolved_host), false)
                 .is_some(),
             "a `resolve` token without libnss_resolve is a bypassing host"
         );
-        // Nor does a chain that names no `resolve` source at all.
         assert!(
             stub_bypass_blocker(
                 Some(domain),
@@ -10519,10 +8276,6 @@ resolvectl domain minzone0 '~min.internal'
             )
             .is_some()
         );
-        // Nor one whose earlier rule ends the walk on a miss before it: for
-        // the zone's names `mdns4_minimal` passes by, but the rule cannot be
-        // read as passing them, and the blocker is the arm that withholds
-        // what this cannot prove works.
         assert!(
             stub_bypass_blocker(
                 Some(domain),
@@ -10532,7 +8285,6 @@ resolvectl domain minzone0 '~min.internal'
             )
             .is_some()
         );
-        // Nor one that asks the file's servers before it.
         assert!(
             stub_bypass_blocker(
                 Some(domain),
@@ -10542,7 +8294,6 @@ resolvectl domain minzone0 '~min.internal'
             )
             .is_some()
         );
-        // Nor one whose rules walk past resolved's own answer.
         assert!(
             stub_bypass_blocker(
                 Some(domain),
@@ -10552,7 +8303,6 @@ resolvectl domain minzone0 '~min.internal'
             )
             .is_some()
         );
-        // Nor a chain this cannot read at all.
         assert!(
             stub_bypass_blocker(Some(domain), Some(resolv_conf), None, true).is_some(),
             "no `hosts:` chain to read proves nothing about where lookups go"
@@ -10569,10 +8319,8 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    // glibc dlopen's an NSS source's module by the exact name
-    // `libnss_<source>.so.2`, out of the directories it searches, so the
-    // paths this probes are load-bearing: a wrong name or a relative
-    // directory is a host whose blocker never clears.
+    // glibc loads an NSS source from `libnss_<source>.so.2` in the directories it searches, so a
+    // wrong name or a relative directory leaves the blocker uncleared.
     #[cfg(any(test, not(target_os = "macos")))]
     #[test]
     fn the_resolve_module_is_looked_up_under_glibcs_module_name() {
@@ -10586,9 +8334,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// The bundle's record of the probe carries the same counts and the
-    /// refusal spelled out, so the record and the daemon's verdict cannot
-    /// disagree about one host.
     #[test]
     fn the_bundle_record_mirrors_the_probe() {
         let refused = RangeProbe {
@@ -10628,10 +8373,6 @@ resolvectl domain minzone0 '~min.internal'
                 probed: 254,
                 first_refusal: None,
             },
-            // The range step's record beside the probe's result (NET-123's
-            // diagnostics): whether the unit is installed, its files' owner
-            // and mode, the program path the plist runs, and the custody
-            // verdict over all of it.
             range_step: installed_range_step(),
         };
         let json = serde_json_lenient::to_string_pretty(&surface).unwrap();
@@ -10665,10 +8406,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    // The mechanism under the detection's deadlines: a wedged
-    // systemd-resolved — or its D-Bus bus — blocks the call indefinitely,
-    // and no verb that reads it may hang. A call past its bound
-    // reads as absent, the arm the advisory is safe under.
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_query_outliving_its_bound_reads_absent_instead_of_hanging() {
@@ -10682,9 +8419,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    // The arms besides the bound: a query that answers within it reads as
-    // its stdout, and a binary that does not exist reads as absent — the
-    // call a host with no systemd-resolved at all makes.
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_query_within_its_bound_reads_and_a_missing_one_reads_absent() {
@@ -10700,28 +8434,13 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    // NET-018's list read, and the deadline it carries, sized for the
-    // list's frequency: `min ls`
-    // is the most frequently-invoked verb, run in loops and from shell
-    // prompts, and the session start's generous deadline was never a choice
-    // a list made. The two halves of the answer, each made testable by the
-    // query stand-in: a wedged resolver costs the list one deadline, not a
-    // hang, and the deadline is the pair's — paid once by the two queries
-    // that run under it together, not once per query.
-    //
-    /// Serializes the window in which a query stand-in is installed: the
-    /// stand-in is process-global (`query_program`), so under libtest —
-    /// where every test in this binary shares one process — a detection
-    /// driven by another test would read it too. Nextest runs each test
-    /// in its own process; the mutex keeps the in-process runner as safe.
+    /// Serializes tests that install a query stand-in. The stand-in is process-global
+    /// (`query_program`) and libtest runs the tests of this binary in one process.
     #[cfg(not(target_os = "macos"))]
     static QUERY_STANDIN_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// One stand-in `resolvectl`: `script` written executable into a fresh
-    /// tempdir and installed as the detection's query program. Dropping the
-    /// guard clears the install and the script together; hold the stand-in
-    /// mutex for the whole install→assert window, because the slot is
-    /// process-global.
+    /// A stand-in `resolvectl` script, installed as the detection's query program until dropped.
+    /// Hold `QUERY_STANDIN_MUTEX` while it is installed.
     #[cfg(not(target_os = "macos"))]
     struct QueryStandin {
         _script: tempfile::TempDir,
@@ -10746,14 +8465,6 @@ resolvectl domain minzone0 '~min.internal'
         QueryStandin { _script: dir }
     }
 
-    /// A wedged resolver: a systemd-resolved wedged hard
-    /// enough that both queries hang — the exact case the deadline exists
-    /// for. The list still answers, inside its own one-second deadline and
-    /// not the session start's five, and the verdict it prints is the
-    /// proxy's — the arm a wedged resolver genuinely leaves, and the one
-    /// that cannot strand the user, because the proxy keeps serving.
-    // The window is held across the awaited read on purpose: the stand-in
-    // it installs is the point of the test.
     #[expect(
         clippy::await_holding_lock,
         reason = "the stand-in window must span the awaited read it stands in for"
@@ -10786,16 +8497,8 @@ resolvectl domain minzone0 '~min.internal'
         drop(standin);
     }
 
-    /// The deadline is the pair's, paid once: two queries that each answer
-    /// in 600 ms — slow but healthy, faster than the deadline — read whole
-    /// under the one second the list allows, because they run together. A
-    /// pair run one after the other instead would lose the second query to
-    /// the same deadline (it starts at 600 ms and the deadline fires at
-    /// 1 s), and a hook that reads takes both queries' facts together —
-    /// the routing domain from `domain`, the 127.0.0.1:<port> server from
-    /// `dns` — so the hook that routes is the proof both landed.
-    // The window is held across the awaited read on purpose: the stand-in
-    // it installs is the point of the test.
+    /// Each stand-in query answers in 600 ms. Run in sequence, the second would start at 600 ms
+    /// and lose to the one-second deadline.
     #[expect(
         clippy::await_holding_lock,
         reason = "the stand-in window must span the awaited read it stands in for"
@@ -10821,13 +8524,8 @@ resolvectl domain minzone0 '~min.internal'
         drop(standin);
     }
 
-    /// The answerer service's custody facts as the step leaves them: every
-    /// directory component of the program copy's path and every unit's
-    /// root-owned with no group or other write, the copy and every unit
-    /// file root's, the unit naming the copy, and the copy answering
-    /// `version` to the protocol probe.
+    /// The answerer service's custody facts as the install step leaves them.
     fn root_owned_answerer_facts(version: Option<u32>) -> AnswererFacts {
-        // macOS's unit names its log, and the walk covers its directory.
         let unit_log = cfg!(target_os = "macos").then(|| MACOS_ANSWERER_LOG_PATH.to_string());
         let mut components = Vec::new();
         for path in std::iter::once(ANSWERER_PROGRAM_PATH)
@@ -10865,7 +8563,6 @@ resolvectl domain minzone0 '~min.internal'
             channel_owner: Some(1000),
             operator_uid: Some(1000),
             installed_version: version,
-            // macOS's step installs the log's size cap as well.
             log_cap: cfg!(target_os = "macos").then_some(FileCustody {
                 owner: 0,
                 mode: 0o644,
@@ -10879,19 +8576,11 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    // NET-122's host service, on the advisory's one privileged step: the
-    // command copies `minzoned` to a root-owned path and installs the
-    // service unit pointing at that copy — a launchd plist with socket
-    // activation on macOS, a systemd socket and service pair on Linux —
-    // run as the operator, never at the user-writable binary it copied
-    // from; and the advisory re-surfaces until that service holds.
     #[test]
     fn advisory_installs_manager_held_answerer() {
         let install = test_install();
         let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
 
-        // macOS: the copy, root's, and the plist naming it with both
-        // sockets launchd holds.
         let mac = macos_command(15353, Some(&install));
         let copy = format!(
             "install -m 0755 -o root -g wheel \"{}\" \"$t\"",
@@ -10974,9 +8663,6 @@ resolvectl domain minzone0 '~min.internal'
         );
         assert!(sh_parses(&mac), "the macOS command parses: {mac}");
 
-        // Linux: the copy, root's, and a system socket+service pair naming
-        // it, run as the operator, the channel's directory the socket
-        // unit's RuntimeDirectory.
         let linux = linux_command(15353, Some(&install));
         let copy = format!(
             "install -m 0755 -o root -g root \"{}\" \"$t\"",
@@ -11037,8 +8723,6 @@ resolvectl domain minzone0 '~min.internal'
             "system units, never a user-session unit"
         );
         assert!(sh_parses(&linux), "the Linux command parses: {linux}");
-        // The install marker the daemons decide "installed" by is the unit
-        // file this step writes.
         #[cfg(target_os = "macos")]
         assert_eq!(minvmd::net::answerer::INSTALL_MARKER, ANSWERER_PLIST_PATH);
         #[cfg(not(target_os = "macos"))]
@@ -11047,8 +8731,6 @@ resolvectl domain minzone0 '~min.internal'
             ANSWERER_UNIT_SOCKET_PATH
         );
 
-        // The step's checks read that state back as installed, and a unit
-        // that names any other program fails custody.
         assert_eq!(
             answerer_step_over(&root_owned_answerer_facts(Some(daemon)), daemon),
             AnswererStep::Installed
@@ -11063,11 +8745,6 @@ resolvectl domain minzone0 '~min.internal'
             "a unit naming a user-writable binary fails custody"
         );
 
-        // The channel socket the step binds is owner-only; an install
-        // whose socket anyone else can connect to fails custody, naming
-        // the socket so the step re-runs and re-binds it — and an absent
-        // socket node (the service down, or its facts unread) stays
-        // what the other checks say it is.
         let mut world_connectable = root_owned_answerer_facts(Some(daemon));
         world_connectable.channel_mode = Some(0o666);
         let step = answerer_step_over(&world_connectable, daemon);
@@ -11077,8 +8754,6 @@ resolvectl domain minzone0 '~min.internal'
                 && failed_check.contains("is connectable by others, not owner-only")),
             "a world-connectable channel socket fails custody: {step:?}"
         );
-        // A socket node another account owns fails custody the same way,
-        // with its own check naming the owner.
         let mut foreign_owned = root_owned_answerer_facts(Some(daemon));
         foreign_owned.channel_owner = Some(0);
         let step = answerer_step_over(&foreign_owned, daemon);
@@ -11088,9 +8763,6 @@ resolvectl domain minzone0 '~min.internal'
                 && failed_check.contains("is owned by uid 0, not the operator's")),
             "a channel socket another account owns fails custody: {step:?}"
         );
-        // A root-owned socket, or one whose uid names no account, is a
-        // stale or relaxed install: it stays a custody failure, the step
-        // re-runs and re-binds it.
         assert_eq!(
             refuse_foreign_operator(step.clone(), Some(0), Some(1000), true),
             step,
@@ -11104,16 +8776,11 @@ resolvectl domain minzone0 '~min.internal'
             step,
             "a channel socket whose owner is no account stays a custody failure"
         );
-        // A socket another account's service left behind, with no service
-        // installed: the step's install replaces it, so it is offered.
         assert_eq!(
             refuse_foreign_operator(AnswererStep::Absent, Some(4242), Some(1000), true),
             AnswererStep::Absent,
             "a leftover socket with no service installed refuses nothing"
         );
-        // One another existing account owns is that operator's service:
-        // the step is unavailable, saying so, and carries nothing that
-        // would take the service over.
         let other_operator = refuse_foreign_operator(step.clone(), Some(4242), Some(1000), true);
         assert_eq!(
             other_operator,
@@ -11153,8 +8820,6 @@ resolvectl domain minzone0 '~min.internal'
             "an absent socket node changes no verdict"
         );
 
-        // The advisory re-surfaces until the service holds, naming the
-        // command that installs it; it falls quiet once it does.
         let port = 15353;
         let configured = Hook::configured("test", Some(port), "routes the zone");
         let advisory = advisory_at(
@@ -11191,10 +8856,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    // NET-122's upgrade path: the hook probe compares the installed copy's
-    // channel protocol version with the daemon's and re-surfaces the
-    // advisory on a mismatch — including a copy that does not answer the
-    // probe at all — so an upgrade re-runs the step.
     #[test]
     fn hook_probe_resurfaces_advisory_on_protocol_mismatch() {
         let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
@@ -11256,10 +8917,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    // D3472: an upgrade that ships a new `minzoned` speaking the same
-    // protocol leaves the old root-owned copy in place. The step compares
-    // the copy's SHA-256 with the shipped program's, and a copy that
-    // differs is a step that replaces it.
     #[test]
     fn answerer_step_over_reinstalls_a_copy_that_differs_from_the_shipped_minzoned() {
         let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
@@ -11295,7 +8952,6 @@ resolvectl domain minzone0 '~min.internal'
             "the advisory carries the step that replaces the copy: {advisory}"
         );
 
-        // The same bytes on both sides, or a side that did not read, holds.
         let current = AnswererFacts {
             installed_sha256: Some("a".repeat(64)),
             shipped_sha256: Some("a".repeat(64)),
@@ -11310,12 +8966,6 @@ resolvectl domain minzone0 '~min.internal'
         assert!(answerer_step_over(&unread, daemon).holds());
     }
 
-    // A macOS service installed before its unit
-    // kept a log fails the log checks, and its copy speaks an older
-    // protocol, so it holds the port with no daemon's channel behind it.
-    // The protocol, the bytes and the job decide the step before the log
-    // checks do, so `min finalize-install` offers the reinstall instead of
-    // reporting a custody failure and waiting on a daemon.
     #[test]
     fn a_stale_copy_outranks_a_unit_from_before_the_log() {
         let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
@@ -11343,8 +8993,6 @@ resolvectl domain minzone0 '~min.internal'
             );
             assert!(verified(step).reinstall_offered(), "{log_check}");
 
-            // A copy that answers the version probe with nothing reads as a
-            // protocol mismatch too.
             let silent = root_owned_answerer_facts(None);
             let step = answerer_step_over_with_log(&silent, daemon, Some(log_check.clone()));
             assert_eq!(
@@ -11375,8 +9023,6 @@ resolvectl domain minzone0 '~min.internal'
             assert!(verified(step).reinstall_offered(), "{log_check}");
         }
 
-        // A current copy that runs still fails the log check, which the
-        // step re-runs to add.
         let current = answerer_step_over_with_log(
             &root_owned_answerer_facts(Some(daemon)),
             daemon,
@@ -11389,8 +9035,6 @@ resolvectl domain minzone0 '~min.internal'
             }
         );
 
-        // A current copy that fails both a log check and another custody
-        // check names the other check.
         let mut misnamed = root_owned_answerer_facts(Some(daemon));
         misnamed.unit_program = Some("/usr/local/bin/minzoned".to_string());
         assert_eq!(
@@ -11403,8 +9047,6 @@ resolvectl domain minzone0 '~min.internal'
             }
         );
 
-        // A custody check outranks the protocol: a program another account
-        // owns is a custody failure whatever it answers.
         let mut foreign = root_owned_answerer_facts(Some(daemon - 1));
         foreign.program = Some(FileCustody {
             owner: 501,
@@ -11416,8 +9058,6 @@ resolvectl domain minzone0 '~min.internal'
         ));
     }
 
-    // D3472: a loaded job whose program keeps exiting holds the port with
-    // no channel behind it. The step reads the job state and reinstalls.
     #[test]
     fn answerer_step_over_reinstalls_a_job_that_keeps_exiting() {
         let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
@@ -11446,7 +9086,6 @@ resolvectl domain minzone0 '~min.internal'
         assert!(!AnswererStep::Installed.installed_but_stale_or_failing());
         assert!(!AnswererStep::Absent.installed_but_stale_or_failing());
 
-        // The service managers' own reports of such a job.
         let launchd = "system/dev.gominimal.zone = {\n\tactive count = 0\n\tpath = \
                        /Library/LaunchDaemons/dev.gominimal.zone.plist\n\tstate = not running\n\
                        \n\truns = 41\n\tlast exit code = 1\n\tsockets = {\n\t\tstate = active\n\t}\n}\n";
@@ -11482,9 +9121,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    // D3472: when the port is held with no channel and the holder is
-    // Minimal's own DNS service job, loaded and not running, the DNS
-    // SERVICE line names that service and the command that fixes it.
     #[test]
     fn vm_host_answerer_line_names_a_failing_dns_service() {
         let port = minvmd::net::answerer::DEFAULT_ANSWERER_PORT;
@@ -11493,8 +9129,6 @@ resolvectl domain minzone0 '~min.internal'
             job: AnswererJob::NotRunning,
             reinstall_offered,
         };
-        // `min finalize-install --show` offers the reinstall: the line
-        // names the command.
         assert_eq!(
             vm_host_answerer_line_beside(held.clone(), failing(true)).as_deref(),
             Some(
@@ -11506,8 +9140,6 @@ resolvectl domain minzone0 '~min.internal'
                 .as_str()
             )
         );
-        // No reinstall is offered (a custody failure, or no verified copy
-        // source): the line states the situation and stops.
         assert_eq!(
             vm_host_answerer_line_beside(held.clone(), failing(false)).as_deref(),
             Some(
@@ -11518,7 +9150,6 @@ resolvectl domain minzone0 '~min.internal'
                 .as_str()
             )
         );
-        // A running job, or no read, keeps the other-program line.
         for job in [AnswererJob::Running, AnswererJob::Unknown] {
             let service = DnsServiceState {
                 job,
@@ -11534,19 +9165,16 @@ resolvectl domain minzone0 '~min.internal'
             vm_host_answerer_line_beside(held.clone(), DnsServiceState::default()),
             vm_host_answerer_line(held.clone())
         );
-        // A port the job does not bind is another program's.
         let other = ZoneAnswererStatus::PortHeldNoChannel { port: port + 1 };
         assert_eq!(
             vm_host_answerer_line_beside(other.clone(), failing(true)),
             vm_host_answerer_line(other)
         );
-        // The other states print as before.
         let holder = ZoneAnswererStatus::Holder { port };
         assert_eq!(
             vm_host_answerer_line_beside(holder.clone(), failing(true)),
             vm_host_answerer_line(holder)
         );
-        // Only the service's own port held with no channel asks for a read.
         assert!(port_held_by_service_job(&held));
         assert!(!port_held_by_service_job(
             &ZoneAnswererStatus::PortHeldNoChannel { port: port + 1 }
@@ -11555,7 +9183,6 @@ resolvectl domain minzone0 '~min.internal'
             port
         }));
 
-        // The reinstall is offered only over a verified copy source.
         let source = VerifiedSource {
             path: TEST_ANSWERER_SOURCE.to_string(),
             sha256: "0".repeat(64),
@@ -11585,15 +9212,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// NET-122's identity check, through the real wiring
-    /// ([`answerer_step_with_source`], the half of [`read_answerer_step`]
-    /// after the service state is read) with the identity checker injected:
-    /// a source that fails it is refused with the reason and never carried;
-    /// a source that passes is pinned, and the rendered command carries the
-    /// SHA-256 of exactly the bytes that were checked. The source sits in a
-    /// prefix its user can write, so this is the pre-check; the privileged
-    /// step's own re-check of the root-owned copy is
-    /// `privileged_copy_refuses_a_source_swapped_after_render`.
     #[tokio::test]
     async fn advisory_refuses_an_unsigned_or_link_unclean_source() {
         use sha2::Digest as _;
@@ -11617,7 +9235,6 @@ resolvectl domain minzone0 '~min.internal'
         let source = source.display().to_string();
         let pinned = hex::encode(sha2::Sha256::digest(bytes));
 
-        // A source that fails its identity check: refused, with the reason.
         let reason = "failed its Developer ID check: codesign --verify --strict -R did not \
                       accept it (test-requirement: code failed to satisfy specified code \
                       requirement(s))";
@@ -11659,8 +9276,6 @@ resolvectl domain minzone0 '~min.internal'
             "the command is the resolver's alone: {advisory}"
         );
 
-        // A source that passes: verified and pinned to its bytes' SHA-256,
-        // with the requirement the root step re-checks the copy by.
         let requirement =
             answerer_requirement("3G47C5HY64", "dev.minimal.minzoned").expect("safe values");
         let checked = std::sync::Mutex::new(None);
@@ -11707,9 +9322,6 @@ resolvectl domain minzone0 '~min.internal'
             "the root step re-verifies the copy against the requirement: {advisory}"
         );
 
-        // The checker this build really runs — the debug-and-test half of
-        // the gate — verifies without a requirement, and the pin still
-        // applies.
         let real = answerer_step_with_source(
             AnswererStep::Absent,
             Some(source.clone()),
@@ -11725,7 +9337,6 @@ resolvectl domain minzone0 '~min.internal'
             "{real:?}"
         );
 
-        // A source that cannot be read is refused, never pinned to nothing.
         let unreadable = answerer_step_with_source(
             AnswererStep::Absent,
             Some(dir.path().join("absent").display().to_string()),
@@ -11738,7 +9349,6 @@ resolvectl domain minzone0 '~min.internal'
             "{unreadable:?}"
         );
 
-        // A held step is not touched: no source is checked.
         for step in [AnswererStep::Installed] {
             let untouched =
                 answerer_step_with_source(step.clone(), Some(source.clone()), |_| async {
@@ -11749,9 +9359,6 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// When the release ships no `minzoned`, or the build carries no
-    /// signing identity to verify one by, the step is unavailable and the
-    /// advisory says so by name — it never silently drops the step.
     #[tokio::test]
     async fn advisory_names_an_unavailable_answerer_step() {
         let port = 15353;
@@ -11796,9 +9403,6 @@ resolvectl domain minzone0 '~min.internal'
             "the command carries no answerer step: {advisory}"
         );
 
-        // An operator whose name resolves to no account: the unit would own
-        // the channel socket by that account's uid, so the step is
-        // unavailable, naming the account — no other uid stands in.
         assert_eq!(account_uid("root"), Some(0));
         assert_eq!(account_uid("minimal-no-such-account"), None);
         let unresolved =
@@ -11833,7 +9437,6 @@ resolvectl domain minzone0 '~min.internal'
             "a resolved operator leaves the step as it was"
         );
 
-        // A macOS release build with no TEAMID or identifier compiled in.
         let no_identity = macos_answerer_requirement(None, Some("dev.minimal.minzoned"))
             .expect_err("no TEAMID, no requirement");
         assert_eq!(
@@ -11860,7 +9463,6 @@ resolvectl domain minzone0 '~min.internal'
             "never a fallback to a weaker check: {advisory}"
         );
 
-        // The requirement a build that does carry one checks by.
         assert_eq!(
             macos_answerer_requirement(Some("3G47C5HY64"), Some("dev.minimal.minzoned")),
             Ok(
@@ -11879,12 +9481,8 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// A temp tree the privileged copy fragment runs in, unprivileged:
-    /// `install` is stubbed to a plain `cp` (ownership needs root), and
-    /// `find` delegates to the real one inside the tree with `-user root`
-    /// mapped to `COPY_ROOT` (this user unless a test says otherwise), or
-    /// for a symbolic link to `COPY_LINK_ROOT` when a test sets it, and
-    /// answers as root's for the ancestors above the tree.
+    /// A temp tree the privileged copy fragment runs in, unprivileged. `install` is a plain `cp`
+    /// and `find` answers as root's above the tree.
     struct CopyHarness {
         _root: tempfile::TempDir,
         stubs: std::path::PathBuf,
@@ -11917,8 +9515,8 @@ resolvectl domain minzone0 '~min.internal'
                 std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             };
-            // `install -m 0755 -o root -g <group> <src> <dst>`: the last two
-            // arguments are the copy.
+            // `install -m 0755 -o root -g <group> <src> <dst>`: the last two arguments are the
+            // copy.
             stub(
                 "install",
                 "if [ \"$1\" = -d ]; then while [ $# -gt 1 ]; do shift; done; \
@@ -11951,15 +9549,10 @@ resolvectl domain minzone0 '~min.internal'
             }
         }
 
-        /// Runs the rendered fragment the way the setup script runs it —
-        /// after its `set -eu` — with `COPY_ROOT` as the owner the `find`
-        /// stub calls root.
         fn run(&self, copy_root: Option<&str>) -> std::process::Output {
             self.run_as(copy_root, None)
         }
 
-        /// [`CopyHarness::run`] with `COPY_LINK_ROOT`, when given, as the
-        /// owner the `find` stub calls root of a symbolic link.
         fn run_as(&self, copy_root: Option<&str>, link_root: Option<&str>) -> std::process::Output {
             let macos = cfg!(target_os = "macos");
             let install = AnswererInstall {
@@ -11997,7 +9590,6 @@ resolvectl domain minzone0 '~min.internal'
             command.output().expect("sh runs")
         }
 
-        /// The temp copies left in the destination directory.
         fn leftovers(&self) -> Vec<String> {
             std::fs::read_dir(&self.dest_dir)
                 .unwrap()
@@ -12006,9 +9598,6 @@ resolvectl domain minzone0 '~min.internal'
                 .collect()
         }
 
-        /// Asserts a refusal that names `offender` as the first component
-        /// of the destination's path that fails custody, with nothing
-        /// copied.
         fn assert_refused_at(&self, output: &std::process::Output, offender: &std::path::Path) {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(!output.status.success(), "refused: {stderr}");
@@ -12026,9 +9615,6 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// A stock host has no destination dir until the first install: the
-    /// root step creates it root-owned at 0755 (never the umask's mode)
-    /// before the ancestor walk, which then checks the new dir with the rest.
     #[test]
     fn privileged_copy_creates_a_missing_destination() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -12050,10 +9636,6 @@ resolvectl domain minzone0 '~min.internal'
         assert_eq!(std::fs::read(&harness.dest).unwrap(), harness.checked);
     }
 
-    /// The privileged step's verified copy (design §7.1): the rendered copy
-    /// fragment copies the pinned bytes into place, and refuses a source
-    /// swapped after the render, removing its temp copy and naming both
-    /// hashes.
     #[test]
     fn privileged_copy_refuses_a_source_swapped_after_render() {
         use sha2::Digest as _;
@@ -12087,13 +9669,9 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// Every ancestor of the destination counts, not only the directory
-    /// itself: one that others can write lets a user rename the directory
-    /// away between the check and the rename, so the step refuses and names
-    /// it before anything is copied. The sticky bit alone refuses nothing:
-    /// on a directory closed to group and other writes it grants no one
-    /// anything, and macOS sets it on `/Library/PrivilegedHelperTools` on
-    /// some hosts.
+    /// Every ancestor of the destination counts. The sticky bit alone refuses nothing: on a
+    /// directory closed to group and other writes it grants no one anything, and macOS sets it on
+    /// `/Library/PrivilegedHelperTools` on some hosts.
     #[test]
     fn privileged_copy_refuses_a_user_writable_ancestor() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -12116,10 +9694,7 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// A destination directory root does not own is refused before
-    /// anything is copied: the real `find` says so of this user-owned temp
-    /// tree, the destination directory the first component it walks. A
-    /// suite run as root owns the tree, so the test asserts only off root.
+    /// A suite run as root owns the tree, so this test asserts only off root.
     #[test]
     fn privileged_copy_refuses_a_user_owned_destination() {
         if nix::unistd::geteuid().is_root() {
@@ -12131,11 +9706,8 @@ resolvectl domain minzone0 '~min.internal'
     }
 
     impl CopyHarness {
-        /// Moves the destination behind a symbolic link the way Fedora
-        /// atomic lays out `/usr/local`: `tree/usr/local` is a link
-        /// to `target` (`../var/usrlocal` there), and the destination is
-        /// `tree/usr/local/minimal`, a directory in `tree/var/usrlocal`.
-        /// Every directory is 0755. Returns `tree/usr/local`.
+        /// Moves the destination behind a symbolic link, as Fedora atomic lays out `/usr/local`.
+        /// Returns `tree/usr/local`, a link to `target` that holds the destination `minimal`.
         fn behind_a_link(&mut self, target: &str) -> std::path::PathBuf {
             use std::os::unix::fs::PermissionsExt as _;
             let real = self.tree.join("var/usrlocal/minimal");
@@ -12156,10 +9728,6 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// A root-owned link to a root-owned directory closed to group
-    /// and other writes passes, whether its target is relative (Fedora
-    /// atomic's `/usr/local -> ../var/usrlocal`) or absolute, and the copy
-    /// installs through it.
     #[test]
     fn privileged_copy_accepts_a_root_owned_link_to_a_closed_directory() {
         for relative in [true, false] {
@@ -12184,9 +9752,6 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// A link counts only as much as what it leads to: a target that group
-    /// or others can write refuses, named as the walk reaches it, and so
-    /// does a target whose ancestor others can write. Nothing is copied.
     #[test]
     fn privileged_copy_refuses_a_link_to_a_writable_directory() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -12216,10 +9781,6 @@ resolvectl domain minzone0 '~min.internal'
         harness.assert_refused_at(&output, &harness.tree.join("usr/../var"));
     }
 
-    /// A link on the way to the target gets the same rule as the first
-    /// one: `tree/usr/local` leads to a link in a directory others can
-    /// write, which refuses although the directory both links resolve to
-    /// is closed.
     #[test]
     fn privileged_copy_refuses_a_link_chain_through_a_writable_directory() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -12233,11 +9794,7 @@ resolvectl domain minzone0 '~min.internal'
         harness.assert_refused_at(&output, &harness.tree.join("usr/../pub"));
     }
 
-    /// A link root does not own refuses, named as the link, even when what
-    /// it leads to passes: its owner could point it elsewhere. The real
-    /// `find` says so of this user's link once the stub calls only root
-    /// the owner of a link. A suite run as root owns the link, so the test
-    /// asserts only off root.
+    /// A suite run as root owns the link, so this test asserts only off root.
     #[test]
     fn privileged_copy_refuses_a_link_root_does_not_own() {
         if nix::unistd::geteuid().is_root() {
@@ -12261,10 +9818,8 @@ resolvectl domain minzone0 '~min.internal'
         assert!(harness.leftovers().is_empty(), "{:?}", harness.leftovers());
     }
 
-    /// The walk follows at most [`ROOT_DIR_MAX_LINKS`] links, which ends a
-    /// loop. It counts every link it walks, and a relative target walks
-    /// the links above it again, so ten nested relative links refuse
-    /// although the kernel resolves them.
+    /// The walk counts every link, and a relative target walks the links above it again. Ten nested
+    /// relative links refuse although the kernel resolves them.
     #[test]
     fn privileged_copy_refuses_past_the_link_limit() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -12294,11 +9849,6 @@ resolvectl domain minzone0 '~min.internal'
         assert!(!harness.dest.exists(), "nothing reaches the destination");
     }
 
-    /// NET-122's upgrade path the other way: a root-owned copy OLDER than
-    /// this daemon — what a release upgrade leaves behind — re-surfaces
-    /// the advisory the way a newer one does, and the command it names
-    /// re-copies the program, so an old root copy never runs silently
-    /// against a new channel.
     #[test]
     fn advisory_resurfaces_when_service_binary_is_older() {
         let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
@@ -12315,9 +9865,6 @@ resolvectl domain minzone0 '~min.internal'
         );
         assert!(!older.holds(), "a behind copy does not hold");
 
-        // Even with the hook routing the zone and everything else held, a
-        // behind copy re-surfaces the advisory: the host service exists,
-        // and it still speaks the box a release upgrade replaced.
         let advisory = advisory_at(
             &configured,
             port,
@@ -12333,7 +9880,6 @@ resolvectl domain minzone0 '~min.internal'
                 && advisory.contains(&format!("not this daemon's {daemon}")),
             "the advisory names both versions: {advisory}"
         );
-        // And the command it names re-copies the root-owned program.
         let install = verified_install().expect("the step's inputs");
         assert!(
             advisory.contains(&command(port, Some(&install))),
@@ -12367,12 +9913,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// The handover's order (NET-122's privileged step): the command
-    /// installs the units without starting the port socket, asks each of
-    /// this CLI's daemons to release the hook port, and only then starts
-    /// the unit and waits for it; either wait running out removes what the
-    /// step installed, asks the daemons to re-bind, and exits non-zero —
-    /// and with no daemon known the unit starts directly.
     #[test]
     fn advisory_releases_the_port_before_starting_the_unit() {
         let install = test_install();
@@ -12409,8 +9949,6 @@ resolvectl domain minzone0 '~min.internal'
             3,
             "every failed wait asks the daemons to re-bind: {linux}"
         );
-        // Each re-bind runs the copy before the failure's cleanup removes
-        // it: a cancel after the `rm` would name a program that is gone.
         for block in linux.split(&cancel).skip(1) {
             let rm_at = block
                 .find(&format!("rm -f {ANSWERER_UNIT_SOCKET_PATH}"))
@@ -12420,12 +9958,6 @@ resolvectl domain minzone0 '~min.internal'
                 "the cancel is the copy's last use before it is removed: {block}"
             );
         }
-        // Those three, and the verified copy's seven refusals (creating the
-        // destination dir; in its ancestor walk, a directory, a link root
-        // does not own, too many links and a link that cannot be read, with
-        // the `readlink` substitution's own exit; the copy; the hash pin),
-        // which run before anything is released and so have nothing to
-        // re-bind.
         assert_eq!(
             linux.matches("exit 1").count(),
             11,
@@ -12448,7 +9980,6 @@ resolvectl domain minzone0 '~min.internal'
         );
         assert!(sh_parses(&mac), "{mac}");
 
-        // No daemon known: the unit starts directly, nothing to release.
         let alone = AnswererInstall {
             controls: Vec::new(),
             ..install
@@ -12464,18 +9995,8 @@ resolvectl domain minzone0 '~min.internal'
         assert!(sh_parses(&direct), "{direct}");
     }
 
-    /// NET-122's host service on a native host: the advisory offers the
-    /// same privileged step a VM-backed host gets — the root-owned copy of
-    /// `minzoned`, released out of the daemon serving this session and
-    /// then started as the manager-held answerer — and the socket the
-    /// command asks to release is the native daemon's own, the control
-    /// socket beside its ssh socket in the Minimald host dir this
-    /// CLI's state dir resolves. The advisory goes quiet only once the
-    /// service holds the zone, never when the resolver step alone is done.
     #[test]
     fn native_advisory_installs_manager_held_answerer() {
-        // The control socket a native session start records, by the same
-        // rule the start itself uses: beside the daemon's ssh socket.
         let native_control = crate::cmd::control_sock_beside(
             &crate::client::resolve_socket_path(
                 Some(std::path::Path::new("/state/minimal")),
@@ -12499,9 +10020,6 @@ resolvectl domain minzone0 '~min.internal'
         let _reset = ControlsReset;
 
         let port = 15353;
-        // A host without the service: the step is offered, and the
-        // command asks the native daemon to release the interim before the
-        // manager-held answerer takes the port.
         let unconfigured = Hook::absent("test", "no hook for the zone");
         let advisory = advisory_at(
             &unconfigured,
@@ -12544,9 +10062,6 @@ resolvectl domain minzone0 '~min.internal'
             "release the interim before the service takes the port: {advisory}"
         );
 
-        // The resolver step alone no longer quiets a native host: with the
-        // hook routing and the range present, the advisory still names the
-        // missing service, and goes quiet only once it holds the zone.
         assert!(
             advisory_at(
                 &routing_hook(),
@@ -12576,10 +10091,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// `answerer_source` resolves `minzoned` — beside this `min`, then
-    /// on `PATH` — and never names `minvmd`, nor a bare name: with no
-    /// `minzoned` anywhere it finds nothing, however many `minvmd`s
-    /// sit where it looks.
     #[test]
     fn answerer_source_never_names_an_absent_minvmd() {
         let beside = tempfile::TempDir::new().expect("a dir beside min");
@@ -12614,8 +10125,7 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// [`test_install`] for a copy source that sits in an app bundle, with
-    /// every bundle file pinned: what a macOS release's `min` renders from.
+    /// [`test_install`] for a copy source in an app bundle, with every bundle file pinned.
     fn bundled_install() -> AnswererInstall {
         AnswererInstall {
             source: format!("/opt/minimal-test/bin/{BUNDLED_ANSWERER_SOURCE}"),
@@ -12630,10 +10140,8 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// The bundle's layout is stated in four places: the paths here, the
-    /// bundle's `Info.plist`, the script that assembles it, and the release's
-    /// component table. They agree, so the bundle `min` looks for is the one
-    /// a release ships and the identifier both plists name is the bundle's.
+    /// The bundle layout is stated in four places: these paths, the bundle's `Info.plist`, the
+    /// assembly script and the release's component table. They must agree.
     #[test]
     fn the_app_bundle_layout_matches_packaging() {
         assert_eq!(
@@ -12678,10 +10186,6 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// On macOS the program is looked for inside its app bundle before a
-    /// bare one in the same directory, a directory is exhausted before the
-    /// next is tried, and only a path that ends with the bundle's own layout
-    /// reads as bundled.
     #[test]
     fn answerer_source_prefers_the_app_bundle() {
         let names = &[BUNDLED_ANSWERER_SOURCE, ANSWERER_PROGRAM_NAME];
@@ -12735,9 +10239,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// A verified source inside an app bundle has every bundle file that
-    /// exists pinned beside the program, by its path inside the bundle; a
-    /// bare program has none.
     #[tokio::test]
     async fn a_bundled_source_pins_every_bundle_file() {
         use sha2::Digest as _;
@@ -12746,7 +10247,6 @@ resolvectl domain minzone0 '~min.internal'
         let program = dir.path().join(BUNDLED_ANSWERER_SOURCE);
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         std::fs::write(&program, b"program").unwrap();
-        // Two of the four: an unsigned bundle has no seal and no ticket.
         let present = ["Contents/Info.plist", "Contents/Resources/AppIcon.icns"];
         for path in present {
             let file = bundle.join(path);
@@ -12792,12 +10292,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    // NET-122 and NET-123 on macOS where the release ships the answerer in
-    // an app bundle: the one privileged step copies the bundle to a
-    // root-owned path, and both launchd units run the program inside that
-    // copy and name the bundle, so macOS lists them under the bundle's name.
-    // The range unit carries no script: its program is signed code, and the
-    // range it applies is compiled into that program.
     #[test]
     fn advisory_runs_both_units_from_the_app_bundle_on_macos() {
         let install = bundled_install();
@@ -12809,7 +10303,6 @@ resolvectl domain minzone0 '~min.internal'
             assert!(!statement.contains("sudo"), "{statement}");
         }
 
-        // The bundle is in place before either unit is written or loaded.
         let source_bundle = bundle_root_of(&install.source).expect("the source is bundled");
         let program_copy = format!(
             "install -m 0755 -o root -g wheel \"{}\" \"$t/{ANSWERER_BUNDLE_PROGRAM}\"",
@@ -12849,8 +10342,6 @@ resolvectl domain minzone0 '~min.internal'
             "copy, then the range unit, then the service: {mac}"
         );
 
-        // The range unit: the bundle's program and its verb, nothing else to
-        // read, and no script.
         let range_plist = range_unit_bundle_plist();
         assert!(mac.contains(&range_plist), "{mac}");
         assert_eq!(
@@ -12880,7 +10371,6 @@ resolvectl domain minzone0 '~min.internal'
             MACOS_ANSWERER_PROGRAM_PATH
         );
 
-        // Both units name the bundle.
         let service_plist = answerer_unit_plist(&install);
         assert!(mac.contains(&service_plist), "{mac}");
         let association = format!(
@@ -12891,8 +10381,6 @@ resolvectl domain minzone0 '~min.internal'
             assert!(plist.contains(&association), "{plist}");
         }
 
-        // What an install from before the bundle left is removed, and a
-        // service that fails to start leaves the bundle the range unit runs.
         assert!(
             mac.contains(&format!("rm -f \"{LEGACY_MACOS_ANSWERER_PROGRAM_PATH}\"\n")),
             "{mac}"
@@ -12906,7 +10394,6 @@ resolvectl domain minzone0 '~min.internal'
             "{mac}"
         );
 
-        // A bare program is copied alone, and the range unit keeps its script.
         let bare = macos_command(15353, Some(&test_install()));
         assert!(
             bare.contains(&format!("cat > {RANGE_PROGRAM_PATH}")),
@@ -12921,10 +10408,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// The range unit's custody follows the program its plist names: the
-    /// bundle's program holds exactly as the script does, a loaded job that
-    /// still runs the other one fails, and so does a bundle directory
-    /// someone else can write.
     #[test]
     fn range_step_custody_follows_the_program_the_plist_names() {
         let root = |mode| FileCustody { owner: 0, mode };
@@ -12973,10 +10456,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// A host whose service was installed before the program shipped in a
-    /// bundle has a unit naming the old path and nothing at the new one: the
-    /// step does not hold, so `min finalize-install` runs again and installs
-    /// the bundle.
     #[test]
     fn a_service_installed_before_the_bundle_resurfaces_the_step() {
         let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
@@ -13019,11 +10498,9 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// A temp tree the bundle copy fragment runs in, unprivileged, like
-    /// [`CopyHarness`]: `install` is a plain `cp` or `mkdir -p`, `find`
-    /// answers as root's above the tree, `shasum` is whichever SHA-256 tool
-    /// the host has, and `codesign` records its arguments and fails when
-    /// `CODESIGN_FAILS` is set.
+    /// A temp tree the bundle copy fragment runs in, unprivileged. `install` is a plain `cp` or
+    /// `mkdir -p`, `find` answers as root's above the tree, and `codesign` records its arguments
+    /// and fails when `CODESIGN_FAILS` is set.
     struct BundleHarness {
         _root: tempfile::TempDir,
         stubs: std::path::PathBuf,
@@ -13113,8 +10590,6 @@ resolvectl domain minzone0 '~min.internal'
             }
         }
 
-        /// Runs the rendered fragment for `install` the way the setup script
-        /// runs it, after its `set -eu`.
         fn run(&self, install: &AnswererInstall, codesign_fails: bool) -> std::process::Output {
             let fragment = bundle_copy_steps(
                 install,
@@ -13144,7 +10619,6 @@ resolvectl domain minzone0 '~min.internal'
             command.output().expect("sh runs")
         }
 
-        /// What sits in the destination directory beside the bundle.
         fn leftovers(&self) -> Vec<String> {
             std::fs::read_dir(&self.dest_dir)
                 .unwrap()
@@ -13154,10 +10628,6 @@ resolvectl domain minzone0 '~min.internal'
         }
     }
 
-    /// The privileged step's verified copy of the app bundle: every pinned
-    /// file reaches the root-owned bundle with the bytes that were checked,
-    /// a bundle already there is replaced whole, and nothing is left beside
-    /// it.
     #[test]
     fn privileged_bundle_copy_installs_every_pinned_file() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -13193,11 +10663,6 @@ resolvectl domain minzone0 '~min.internal'
         );
     }
 
-    /// A bundle file swapped after the render is refused like a swapped
-    /// program: the refusal names the file and both hashes, the temp
-    /// directory is removed, and the bundle already installed stays as it
-    /// was. The ticket is the file no signature covers, so it is the one
-    /// swapped here.
     #[test]
     fn privileged_bundle_copy_refuses_a_bundle_file_swapped_after_render() {
         use sha2::Digest as _;
@@ -13235,8 +10700,6 @@ resolvectl domain minzone0 '~min.internal'
         assert!(harness.leftovers().is_empty(), "{:?}", harness.leftovers());
     }
 
-    /// A bundle file that cannot be copied is refused by its own name, not
-    /// the program's, and nothing is installed.
     #[test]
     fn privileged_bundle_copy_names_the_file_that_could_not_be_copied() {
         let harness = BundleHarness::new();
@@ -13258,9 +10721,6 @@ resolvectl domain minzone0 '~min.internal'
         assert!(harness.leftovers().is_empty(), "{:?}", harness.leftovers());
     }
 
-    /// With a requirement, the built bundle is verified against it as a
-    /// bundle before it is renamed into place, and a bundle that fails is
-    /// removed with nothing installed.
     #[test]
     fn privileged_bundle_copy_verifies_the_bundle_signature() {
         let harness = BundleHarness::new();

@@ -1,7 +1,4 @@
-//! Loadout selection, composition, and the `minimal loadout list`
-//! command. Backed by the on-disk primitives in
-//! [`boxes::client::disk`] and driven from the client `config.toml`
-//! (see [`crate::config`]).
+//! Loadout selection and composition for session activation, and `loadout list`.
 
 use anyhow::{Context as _, bail};
 use std::path::PathBuf;
@@ -10,24 +7,15 @@ use std::time::Duration;
 use crate::config::{read_client_config, read_user_policy, resolve_minimal_config_dir};
 use crate::{GlobalArgs, LoadoutListArgs};
 
-/// The user's choice of which loadouts to apply for a session
-/// activation, resolved from CLI flags before disk I/O begins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LoadoutSelection {
-    /// `--no-loadouts` set — apply nothing regardless of config.
     None,
-    /// `--loadout` set (one or more) — apply exactly these names,
-    /// config defaults ignored.
     Cli(Vec<String>),
-    /// Neither flag set — apply `[loadouts].default_loadouts` from
-    /// the client config (which may itself be empty).
     Defaults,
 }
 
 impl LoadoutSelection {
-    /// Fold `--loadout` and `--no-loadouts` into a single value.
-    /// Clap enforces the mutual exclusion via `conflicts_with`, so
-    /// the two flags together never reach here.
+    /// Clap rejects both flags together, so they never both reach here.
     pub(crate) fn from_flags(cli_loadouts: &[String], no_loadouts: bool) -> Self {
         if no_loadouts {
             Self::None
@@ -39,21 +27,8 @@ impl LoadoutSelection {
     }
 }
 
-/// The loadout gate of `entry`, the entry a box creation expands, in the
-/// `minimal.toml` whose bytes are `bytes`. It reads the layers up to and
-/// including the entry, the type chain's constraints and `named`, the
-/// loadouts a `--loadout` flag names, and never a loadout file. So a
-/// sealed box reads no default loadout.
-///
-/// An entry whose type does not resolve takes the defaults and the
-/// constraints of its type name when that name is built in.
-///
-/// # Errors
-///
-/// The refusals of [`mfile::expand::loadout_gate`], each with exit 3, and
-/// a legacy table this release no longer reads. An entry whose type name
-/// is not built in and does not resolve fails with
-/// [`mfile::Error::BoxType`], exit 3.
+/// Reads the layers up to `entry` and the loadouts a `--loadout` flag names, never a loadout
+/// file, so a sealed box reads no default loadout.
 pub(crate) fn entry_loadout_gate(
     bytes: Option<&[u8]>,
     entry: &mfile::entry::BoxEntry,
@@ -65,14 +40,6 @@ pub(crate) fn entry_loadout_gate(
     Ok(mode)
 }
 
-/// The facts that admit `entry` to `min box start` or `min box run`: its
-/// `pty_enabled`, its run command and its `lifetime`, read from the same
-/// layers as [`entry_loadout_gate`] with no named loadout.
-///
-/// # Errors
-///
-/// The refusals of [`entry_gate_layers`] and of
-/// [`mfile::expand::verb_facts`], each with exit 3.
 pub(crate) fn entry_verb_facts(
     bytes: Option<&[u8]>,
     entry: &mfile::entry::BoxEntry,
@@ -81,14 +48,6 @@ pub(crate) fn entry_verb_facts(
     mfile::expand::verb_facts(entry, &layers)
 }
 
-/// The layers up to and including `entry` in the `minimal.toml` whose
-/// bytes are `bytes`: the file's defaults, the type chain's defaults and
-/// constraints, and `named`.
-///
-/// # Errors
-///
-/// A legacy table this release no longer reads, and an entry whose type
-/// name is not built in and does not resolve, each with exit 3.
 pub(crate) fn entry_gate_layers(
     bytes: Option<&[u8]>,
     entry: &mfile::entry::BoxEntry,
@@ -117,10 +76,9 @@ pub(crate) fn entry_gate_layers(
     };
     let (type_defaults, type_constraints) = match resolved {
         Ok(resolved) => (resolved.defaults, resolved.constraints),
-        // A built-in type name keeps its built-in defaults and its built-in
-        // constraints, so a `build` entry that sets `open` is refused. Any
-        // other name has constraints the gate cannot read, so the gate
-        // refuses the entry rather than decide the mode without them.
+        // A built-in type name keeps its built-in defaults and constraints, so a `build` entry
+        // that sets `open` is refused. Another name has constraints the gate cannot read, so the
+        // gate refuses the entry.
         Err(error) => match builtin_type_layer(entry) {
             Some(layer) => {
                 tracing::debug!(%error, "the loadout gate reads the entry with its built-in type");
@@ -139,12 +97,8 @@ pub(crate) fn entry_gate_layers(
     Ok(layers)
 }
 
-/// A type chain's layers: its defaults and its constraints, each by type.
 type TypeLayer = (Vec<(String, toml::Table)>, Vec<(String, toml::Table)>);
 
-/// The type layer of an entry whose type does not resolve: the built-in
-/// defaults and the built-in constraints of its type name, when the name
-/// is built in.
 fn builtin_type_layer(entry: &mfile::entry::BoxEntry) -> Option<TypeLayer> {
     entry
         .box_type
@@ -158,10 +112,7 @@ fn builtin_type_layer(entry: &mfile::entry::BoxEntry) -> Option<TypeLayer> {
         })
 }
 
-/// `selection` under the box's loadout `mode`. A sealed box selects no
-/// loadout, so its default loadouts are never read and nothing prints
-/// about them. [`entry_loadout_gate`] already refused
-/// a `--loadout` for a sealed box.
+/// A sealed box selects no loadout, so its default loadouts are never read.
 pub(crate) fn gate_selection(
     selection: LoadoutSelection,
     mode: mfile::expand::LoadoutMode,
@@ -172,22 +123,12 @@ pub(crate) fn gate_selection(
     }
 }
 
-/// Filename stem of the `default` loadout, which applies when no flag is
-/// given and `default_loadouts` is empty.
 const DEFAULT_LOADOUT_NAME: &str = "default";
 
-/// The `default` loadout that `min` writes to an empty loadouts directory.
 pub(crate) const SHIPPED_DEFAULT_LOADOUT: &str = include_str!("default-loadout.toml");
 
-/// Whether `dir` holds a loadout in either layout, a broken one included:
-/// a `<name>.toml` entry, a `<name>/loadout.toml` entry, or a symlink whose
-/// target is missing, which may be either. A directory without
+/// A symlink whose target is missing counts, because it may be either layout. A directory without
 /// `loadout.toml` is the asset directory of a flat loadout, not a loadout.
-/// A missing `dir` holds none.
-///
-/// # Errors
-///
-/// `dir` or one of its entries does not read.
 fn holds_a_loadout(dir: &std::path::Path) -> std::io::Result<bool> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -207,13 +148,8 @@ fn holds_a_loadout(dir: &std::path::Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// Whether `path` exists, a dangling symlink included. A missing path, or a
-/// parent that is not a directory, is absence.
-///
-/// # Errors
-///
-/// Any other error, such as a directory that cannot be searched, so the
-/// caller does not read it as absence.
+/// A dangling symlink is present. A missing path or a parent that is not a directory is absence,
+/// and any other error propagates so the caller does not read it as absence.
 fn present(path: &std::path::Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -229,11 +165,8 @@ fn present(path: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
-/// Writes [`SHIPPED_DEFAULT_LOADOUT`] as `<loadouts_dir>/default.toml` when
-/// `enabled` is set and the directory holds no loadout in either layout,
-/// a broken one included. The write never replaces a file: when another
-/// process writes `default.toml` first, that file stays. A failure is
-/// logged and leaves the directory as it was, so the start goes on.
+/// The write never replaces a file, so a `default.toml` written first by another process stays.
+/// A failure is logged and the start goes on.
 fn write_default_loadout(loadouts_dir: &paths::HostAbsPath, enabled: bool) {
     use std::io::Write as _;
     if !enabled {
@@ -266,37 +199,19 @@ fn write_default_loadout(loadouts_dir: &paths::HostAbsPath, enabled: bool) {
     }
 }
 
-/// The loadouts resolved for a session activation.
 #[derive(Debug)]
 pub(crate) struct ActiveLoadouts {
-    /// The loadouts to compose, in application order.
     pub(crate) loadouts: Vec<boxes::core::loadout::Loadout>,
-    /// The directory these loadouts were read from — whatever
-    /// `--config-dir` / `$XDG_CONFIG_HOME` resolved to for this run.
-    ///
-    /// Travels with the loadouts rather than being recomputed by each
-    /// consumer, so everything anchored at a loadout's own directory
-    /// (`<dir>/<name>/`) — its external hook scripts, and
-    /// `$LOADOUT_ROOT` in its patch sources — resolves against the
-    /// directory the files actually came from.
+    /// Travels with the loadouts so everything anchored at a loadout's own directory (hook scripts,
+    /// `$LOADOUT_ROOT` in patch sources) resolves against the directory the files came from.
     pub(crate) loadouts_dir: paths::HostAbsPath,
-    /// One hint for each 0.7 variable key that a loadout file still sets,
-    /// which this release read as `env_vars`. Each names
-    /// the file. Nothing printed them.
+    /// One hint for each 0.7 variable key that a loadout file sets. Each names the file.
     pub(crate) legacy_hints: Vec<String>,
 }
 
-/// Resolve the loadout names to apply for a session activation
-/// and load each from disk.
-///
-/// Errors out on any missing or malformed loadout so the user
-/// doesn't get a silently-empty session when their config is
-/// broken.
-///
-/// With no flags and an empty `default_loadouts`, applies the `default`
-/// loadout when one is on disk, in either layout, and nothing otherwise.
-/// Before it looks, it writes the shipped `default` loadout to a loadouts
-/// directory that holds none, unless `[loadouts].write_default` is false.
+/// With no flags and an empty `default_loadouts`, applies the `default` loadout when one is on
+/// disk, in either layout. Before it looks, writes the shipped one to a loadouts directory that
+/// holds none, unless `[loadouts].write_default` is false.
 pub(crate) fn resolve_active_loadouts(
     selection: LoadoutSelection,
     cfg: &boxes::client::config::Config,
@@ -316,11 +231,8 @@ pub(crate) fn resolve_active_loadouts(
             let configured = cfg.loadouts.default_loadouts.clone();
             if configured.is_empty() {
                 write_default_loadout(&loadouts_dir, cfg.loadouts.write_default);
-                // Probed through the resolver rather than a bare
-                // `exists()` so both layouts are found by one rule,
-                // and so a `default` that exists but is broken
-                // (malformed TOML, both layouts at once) is reported
-                // as the error it is instead of being read as absence.
+                // Probed through the resolver so both layouts are found by one rule, and a broken
+                // `default` is reported as an error instead of read as absence.
                 if !default_loadout_exists(&loadouts_dir)? {
                     return Ok(ActiveLoadouts {
                         loadouts: Vec::new(),
@@ -337,16 +249,10 @@ pub(crate) fn resolve_active_loadouts(
     let loadouts = names
         .iter()
         .map(|name| {
-            // Validate before the name reaches a path join. Without
-            // this, `--loadout ../../evil` would be interpolated
-            // straight into a filename and read an arbitrary `.toml`
-            // off disk — the post-read stem check does not catch it,
-            // since `file_stem("../../evil.toml")` is just `evil`.
-            //
-            // `LoadoutName`'s own error is the nutype-generated
-            // "failed the predicate test", which tells the user
-            // nothing about what a loadout name may contain — so the
-            // rule is spelled out here instead.
+            // Validate before the name reaches a path join: `--loadout ../../evil` would read an
+            // arbitrary `.toml`, and the post-read stem check misses it because
+            // `file_stem("../../evil.toml")` is `evil`. `LoadoutName`'s own error says only
+            // "failed the predicate test", so the rule is spelled out here.
             let name = boxes::core::loadout::LoadoutName::try_new(name)
                 .map_err(|_| {
                     anyhow::anyhow!(
@@ -359,9 +265,6 @@ pub(crate) fn resolve_active_loadouts(
             // `LoadError`'s Display already embeds its I/O source, so flatten
             // it to a leaf before adding context; otherwise anyhow re-renders
             // the underlying error a second time from the chain.
-            // BCLI-034: a loadout name with no loadout file is not found
-            // (exit 4), from `--loadout` and `default_loadouts` alike. The
-            // text is the same as before.
             let dir = loadouts_dir.as_utf8_path().as_std_path();
             // The loadout keeps its file, so a refusal of its keys names
             // the file.
@@ -389,16 +292,6 @@ pub(crate) fn resolve_active_loadouts(
     })
 }
 
-/// Reads the 0.7 variable keys of each of `loadouts`, `[vars]` and
-/// `[[vars_lenient]]`, as `env_vars`, and returns the loadouts with one
-/// hint for each key read. Each hint names the loadout's file.
-///
-/// # Errors
-///
-/// Exit 3 ([`crate::ProjectFileInvalid`]) when this release no longer
-/// reads a 0.7 key, or when a loadout sets one variable to two values. The
-/// hints of the loadouts read before it ride the error as a
-/// [`crate::FileRefusal`], so they print before it.
 fn settle_legacy_keys(
     mut loadouts: Vec<boxes::core::loadout::Loadout>,
 ) -> Result<(Vec<boxes::core::loadout::Loadout>, Vec<String>), anyhow::Error> {
@@ -427,17 +320,12 @@ fn settle_legacy_keys(
     Ok((loadouts, hints))
 }
 
-/// A loadout name, from `--loadout` or `default_loadouts`, that no loadout
-/// file carries. The run ends with exit 4 (`main.rs`), the architecture's
-/// code for a thing not found.
 #[derive(Debug)]
 pub struct LoadoutNotFound {
-    /// The loader's own text, which names the paths it looked at.
     pub message: String,
 }
 
 impl LoadoutNotFound {
-    /// The architecture's exit code for a thing not found.
     pub const EXIT_CODE: u8 = 4;
 }
 
@@ -449,13 +337,7 @@ impl std::fmt::Display for LoadoutNotFound {
 
 impl std::error::Error for LoadoutNotFound {}
 
-/// Whether a `default` loadout is on disk, in either layout.
-///
-/// Absence is the normal answer here, so [`LoadError::NotFound`] maps
-/// to `Ok(false)`. Every other error means the file is there and
-/// unusable, which the user wants told rather than silently skipped.
-///
-/// [`LoadError::NotFound`]: boxes::client::disk::LoadError::NotFound
+/// Only a not-found is absence. Any other error means the file is there and unusable.
 fn default_loadout_exists(loadouts_dir: &paths::HostAbsPath) -> Result<bool, anyhow::Error> {
     let name = boxes::core::loadout::LoadoutName::try_new(DEFAULT_LOADOUT_NAME)
         .expect("`default` is a valid loadout name");
@@ -466,26 +348,15 @@ fn default_loadout_exists(loadouts_dir: &paths::HostAbsPath) -> Result<bool, any
     }
 }
 
-/// The loadouts directory an activation reads from:
-/// `<config>/minimal/loadouts`, under whatever
-/// [`resolve_minimal_config_dir`] resolved for this run.
+/// UTF-8 is required because the directory anchors a loadout's own files (hook scripts,
+/// `$LOADOUT_ROOT` patch sources), and those anchors travel through UTF-8 path types to the
+/// daemon.
 ///
-/// UTF-8 is required rather than best-effort: the directory is joined
-/// with a loadout's name to anchor that loadout's own files (hook
-/// scripts, `$LOADOUT_ROOT` patch sources), and those anchors travel
-/// through UTF-8 path types all the way to the daemon.
-///
-/// A **relative** `--config-dir` is anchored at the process working
-/// directory rather than refused. Every other consumer of the flag
-/// reads it straight off the CWD, so refusing one here would break
-/// `--config-dir some/rel/dir` for every activation — including ones
-/// that apply no loadouts at all — over an anchor those runs never use.
-/// The join is lexical (no `canonicalize`): the directory need not
-/// exist yet, and resolving symlinks here would quietly change which
-/// path a loadout's hook scripts are checked against. One consequence:
-/// a relative dir containing `..` stays unnormalized, so a loadout
-/// under it that uses `$LOADOUT_ROOT` fails expansion, which rejects
-/// `..` in any pattern.
+/// A relative `--config-dir` is anchored at the working directory rather than refused, because
+/// every other consumer of the flag reads it off the CWD. The join is lexical: the directory need
+/// not exist, and resolving symlinks would change which path a loadout's hook scripts are checked
+/// against. A relative dir containing `..` stays unnormalized, so `$LOADOUT_ROOT` expansion, which
+/// rejects `..`, fails under it.
 fn resolve_loadouts_dir_for_activation(
     global: &GlobalArgs,
 ) -> Result<paths::HostAbsPath, anyhow::Error> {
@@ -504,9 +375,6 @@ fn resolve_loadouts_dir_for_activation(
     }
 }
 
-/// Human-readable list of the active loadouts, as interpolated into the
-/// orientation banner via `$MINIMAL_LOADOUTS`: comma-joined names, or
-/// `none` when no loadout applies.
 pub(crate) fn loadout_display_list(active: &ActiveLoadouts) -> String {
     if active.loadouts.is_empty() {
         return "none".to_string();
@@ -519,10 +387,6 @@ pub(crate) fn loadout_display_list(active: &ActiveLoadouts) -> String {
         .join(", ")
 }
 
-/// Build the [`ComposeOptions`] the client passes to
-/// `UserComposer::compose`, translating relevant config fields.
-///
-/// [`ComposeOptions`]: boxes::core::compose::ComposeOptions
 pub(crate) fn compose_options_from_config(
     cfg: &boxes::client::config::Config,
 ) -> boxes::core::compose::ComposeOptions {
@@ -530,20 +394,8 @@ pub(crate) fn compose_options_from_config(
         .with_follow_symlinks(cfg.loadouts.follow_symlinks)
 }
 
-/// Resolve and validate every external hook script the active loadouts
-/// declare, ready to upload.
-///
-/// Run before the daemon connection is opened so a mistyped script path
-/// fails on this machine, naming the file, instead of surfacing after a
-/// session already exists on the daemon.
-///
-/// Only *loadout* scripts are staged here. A project's external scripts
-/// live in the project tree, which the daemon already has from the
-/// workspace upload, so it resolves those itself —
-/// [`check_project_hooks`] validates them without staging them.
-///
-/// Returns an empty list when hooks are disabled — `--no-hooks` means
-/// nothing is staged, uploaded, or run.
+/// Only loadout scripts are staged. The daemon resolves a project's external scripts from the
+/// uploaded workspace, and [`check_project_hooks`] validates them without staging them.
 pub(crate) fn stage_loadout_hook_scripts(
     active: &ActiveLoadouts,
     project_root: &paths::HostAbsPath,
@@ -576,25 +428,10 @@ pub(crate) fn stage_loadout_hook_scripts(
     stage_external_scripts(&hooks, &anchors).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Validate the hooks a project declares, before a session exists.
-///
-/// The daemon composes these from the uploaded mfile, so nothing here is
-/// staged or sent — but every reason a hook would fail later is knowable
-/// now, on the machine that owns the file:
-///
-/// - an **external** script that is missing, is not a regular file, or
-///   traverses a symlink. The daemon would surface this only when the
-///   hook ran, which for `on_destroy` is at teardown, long after the
-///   mistake.
-/// - an **inline** script that is empty, which can only ever be a typo:
-///   it declares a transition and then does nothing at it.
-///
-/// A project with no mfile, or one that does not parse, is not this
-/// function's problem — the activation has its own handling for both, and
-/// duplicating it here would report the same fault twice.
-///
-/// The load's legacy-table hints and unknown-field warnings go to
-/// `diagnostics`. It prints none of them.
+/// Refuses an external script that is missing, not a regular file or reached through a symlink,
+/// and an empty inline script. The daemon would surface these only when the hook ran, which for
+/// `on_destroy` is at teardown. A project with no mfile, or one that does not parse, is left to
+/// the activation's own handling.
 pub(crate) fn check_project_hooks(
     project_root: &paths::HostAbsPath,
     diagnostics: &mut crate::FileDiagnostics,
@@ -663,20 +500,10 @@ pub(crate) fn check_project_hooks(
     Ok(())
 }
 
-/// The wall-clock the daemon may spend running `on_activate` hooks inside a
-/// single `FinalizeSession`: the summed declared timeouts of every
-/// activation hook the client can see — the active loadouts' plus the
-/// project's. Setup hooks run sequentially and without an aggregate budget
-/// on the daemon, so this sum bounds the round-trip, and it is known before
-/// the call — which is what lets the `FinalizeSession` deadline be sized to
-/// it so a hook declaring more than the base oneshot timeout can still
-/// finish.
-///
-/// Zero when hooks are disabled or nothing declares an `on_activate`. The
-/// project's `minimal.toml` is read the same way [`check_project_hooks`]
-/// reads it; an unreadable or session-less file contributes nothing. The
-/// load's legacy-table hints and unknown-field warnings go to
-/// `diagnostics`, and it prints none of them.
+/// The summed `on_activate` timeouts of the active loadouts' and the project's hooks, so the
+/// `FinalizeSession` deadline can be sized to cover them. The daemon runs setup hooks in sequence
+/// with no aggregate budget, so this sum bounds the call. Zero when hooks are disabled. An
+/// unreadable or session-less project file contributes nothing.
 pub(crate) fn activate_hook_budget(
     active: &ActiveLoadouts,
     project_root: &camino::Utf8Path,
@@ -711,23 +538,9 @@ pub(crate) fn activate_hook_budget(
     loadout + project
 }
 
-/// Compose the resolved [`ActiveLoadouts`] into a
-/// [`boxes::wire::request::WireContribution`] under the user's
-/// [`UserPolicy`] loaded from `user_policy.toml`. User-origin items
-/// auto-pass the allow step but the policy's `deny` / `ignore` rules
-/// still apply, so a loadout patch matching a deny rule fails the
-/// composition here rather than at the daemon.
-///
-/// The contribution also carries the first-prompt orientation as a
-/// first-class field (never a var): the loadout display list computed
-/// via [`loadout_display_list`], which the daemon seeds into the banner
-/// env (`MINIMAL_LOADOUTS`) in the launcher baseline.
-///
-/// Returns the possibly-mutated policy alongside the wire
-/// contribution — a hook (interactive prompt) may have appended
-/// allow/ignore/deny rules and the caller wants to persist them.
-///
-/// [`UserPolicy`]: boxes::core::policy::UserPolicy
+/// User-origin items pass the allow step, but the policy's `deny` and `ignore` rules still apply,
+/// so a loadout patch matching a deny rule fails here rather than at the daemon. Returns the policy
+/// because a hook (interactive prompt) may have appended rules the caller persists.
 pub(crate) fn compose_user_contribution(
     active: ActiveLoadouts,
     policy: boxes::core::policy::UserPolicy,
@@ -741,12 +554,9 @@ pub(crate) fn compose_user_contribution(
     anyhow::Error,
 > {
     let loadouts_display = loadout_display_list(&active);
-    // `--no-hooks` strips the loadouts' transition scripts here, before
-    // they reach the composer, rather than filtering them out after
-    // composition: a hook the user opted out of then never participates
-    // in composition, never rides the wire, and has no script staged for
-    // it. The daemon applies the same flag to the project's hooks, and
-    // the session record carries it for the later transitions.
+    // `--no-hooks` strips the loadouts' transition scripts before they reach the composer, so a
+    // hook the user opted out of never participates in composition, rides the wire or has a script
+    // staged. The daemon applies the same flag to the project's hooks.
     let loadouts: Vec<_> = if hooks_enabled {
         active.loadouts
     } else {
@@ -759,9 +569,6 @@ pub(crate) fn compose_user_contribution(
 
     let mut composer = boxes::client::composer::UserComposer::new()
         .with_orientation(boxes::core::compose::Orientation { loadouts_display })
-        // Anchors `$LOADOUT_ROOT` in the loadouts' patch sources at the
-        // directory they were read from, so a loadout can patch in files
-        // shipped beside it without naming an absolute config path.
         .with_loadouts_dir(active.loadouts_dir);
     composer
         .add_all(loadouts)
@@ -771,89 +578,50 @@ pub(crate) fn compose_user_contribution(
         .map_err(|e| anyhow::anyhow!("composing loadouts: {e}"))
 }
 
-// =========================================================================
-// Shared activation inputs
-// =========================================================================
-
-/// Everything a session activation resolves from the client's config and
-/// loadouts before it touches the daemon: the composed contribution, the
-/// staged loadout hook scripts, the finalize hook budget, and the user policy
-/// the composition may have amended.
-///
 /// The CLI-only fields ([`Self::initial_policy`], [`Self::compose_options`],
-/// [`Self::loadout_names`]) exist so the interactive-pending flows can drive
-/// their gating and print their orientation line without re-reading the
-/// config; the dashboard ignores them.
+/// [`Self::loadout_names`]) let the interactive-pending flows gate and print their orientation line
+/// without re-reading the config. The dashboard ignores them.
 pub struct ActivationInputs {
     pub contribution: boxes::wire::request::WireContribution,
     pub hook_scripts: Vec<boxes::client::hookscripts::StagedScript>,
     pub hook_budget: Duration,
     pub user_policy: boxes::core::policy::UserPolicy,
-    /// The user policy before composition, so a caller that drives
-    /// interactive gating can tell whether a prompt appended rules worth
-    /// saving.
     pub initial_policy: boxes::core::policy::UserPolicy,
-    /// The compose options the daemon-side pending gate re-uses.
     pub compose_options: boxes::core::compose::ComposeOptions,
-    /// The active loadouts' names, for the CLI's "Applying loadouts" line.
     pub loadout_names: Vec<String>,
-    /// The project `minimal.toml`'s legacy-table hints and unknown-field
-    /// warnings, each once. Nothing printed them: the CLI prints them on
-    /// stderr, and the dashboard puts them on its status line.
+    /// The CLI prints these on stderr, and the dashboard puts them on its status line.
     pub diagnostics: crate::FileDiagnostics,
 }
 
 impl ActivationInputs {
-    /// Print the "Applying loadouts" orientation line the CLI emits at
-    /// session start. Never called by the dashboard, which owns its screen.
+    /// Never called by the dashboard, which owns its screen.
     pub(crate) fn announce_loadouts(&self) {
         if let Some(line) = self.loadouts_line() {
             eprintln!("{line}");
         }
     }
 
-    /// The line [`Self::announce_loadouts`] prints, or `None` when no
-    /// loadout applies, so a sealed box prints nothing.
     pub(crate) fn loadouts_line(&self) -> Option<String> {
         (!self.loadout_names.is_empty())
             .then(|| format!("Applying loadouts: {}", self.loadout_names.join(", ")))
     }
 }
 
-/// What [`prepare_activation_inputs_with_config`] does with lifecycle hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookPrep {
-    /// Stage the loadouts' scripts, check the project's own hooks, and size
-    /// the finalize budget: `min session activate` and the dashboard create,
-    /// which upload the project tree and so carry the hooks to the daemon.
     Enforce,
-    /// Stage the loadouts' scripts and size the budget, but leave the
-    /// project's own hooks unchecked. `min task run` shares this prep, never
-    /// checked them before the helper was shared, and has no `--no-hooks` to
-    /// get past a refusal.
+    /// Stage the loadouts' scripts and size the budget, leaving the project's own hooks unchecked.
+    /// `min task run` has no `--no-hooks` to get past a refusal.
     StageOnly,
-    /// Leave every hook alone: `--no-hooks` already disabled them.
     Disabled,
 }
 
-/// Read the user policy, resolve `selection` into the active loadouts, and
-/// stage/validate/compose everything an activation needs: the one sequence
-/// `min session activate`, `min task run`, and the dashboard all run. `cfg`
-/// is the client config, which the caller reads first: the read can print
-/// store-rule refusals and organization-file errors, and the `min dash` TUI
-/// must print them before it takes over the screen. `project` is the
-/// activation's project root: the loadout hook scripts are anchored against
-/// it, its own hooks are checked, and its `[session]` hook timeouts size the
-/// finalize budget.
-///
-/// Run before the daemon connection: a missing loadout, a malformed config, or
-/// a mistyped hook script must fail on this machine, not after a session
-/// exists on the daemon.
-///
-/// `user_policy_override` short-circuits the policy read. A caller that has
-/// already read — and possibly amended — the policy passes it so composition
-/// and the later pending gate run under those rules even when persisting them
-/// failed.
+/// Runs before the daemon connection, so a missing loadout, a malformed config or a mistyped hook
+/// script fails on this machine before a session exists.
+/// `cfg` is read by the caller first, because the read can print store-rule refusals and
+/// organization-file errors, and `min dash` must print them before it takes over the screen.
+/// `user_policy_override` lets a caller that already read and amended the policy compose and gate
+/// under those rules even when persisting them failed.
 pub(crate) fn prepare_activation_inputs_with_config(
     cfg: &boxes::client::config::Config,
     global: &GlobalArgs,
@@ -873,17 +641,14 @@ pub(crate) fn prepare_activation_inputs_with_config(
     let initial_policy = user_policy.clone();
     let compose_options = compose_options_from_config(cfg);
     let active = resolve_active_loadouts(selection, cfg, global)?;
-    // The hints for a loadout's 0.7 keys go where the hints for
-    // minimal.toml's legacy tables go. A refusal below carries them, so they
-    // print before it, as a refused minimal.toml's hints print before its
-    // error.
+    // A refusal below carries the hints for a loadout's 0.7 keys, so they print before it.
     let mut diagnostics = crate::FileDiagnostics::default();
     diagnostics.add_lines(&active.legacy_hints);
     let refuse = |error: anyhow::Error, diagnostics: &crate::FileDiagnostics| {
         crate::FileRefusal::with_lines(error, diagnostics)
     };
-    // BOX-172: the gate read the mode before any loadout, so a loadout's
-    // `loadout_mode` would do nothing. Refuse it, so its author learns.
+    // The gate reads the mode before any loadout, so a loadout's `loadout_mode` would do nothing.
+    // Refuse it so its author learns.
     if let Some(loadout) = active.loadouts.iter().find(|l| l.sets_loadout_mode()) {
         return Err(refuse(
             crate::ProjectFileInvalid {
@@ -895,9 +660,8 @@ pub(crate) fn prepare_activation_inputs_with_config(
             &diagnostics,
         ));
     }
-    // BOX-206, BOX-207: a variable name that is not POSIX-shaped, a 0.7
-    // key's included, is refused here as the expansion refuses it, so a
-    // start with no minimal.toml refuses it too.
+    // A variable name that is not POSIX-shaped, a 0.7 key's included, is refused here as the
+    // expansion refuses it, so a start with no minimal.toml refuses it too.
     for loadout in &active.loadouts {
         let layer = crate::loadout_layer(loadout, None)?;
         mfile::expand::check_loadout_vars(&layer)
@@ -910,9 +674,7 @@ pub(crate) fn prepare_activation_inputs_with_config(
         .collect();
     let hook_scripts = stage_loadout_hook_scripts(&active, project, hooks_enabled)
         .map_err(|error| refuse(error, &diagnostics))?;
-    // The project's hooks reach the daemon inside the uploaded mfile, so they
-    // never pass through the staging above; the checks a staging pass would
-    // have made are still worth making here, for the callers that ask.
+    // The project's hooks reach the daemon inside the uploaded mfile and skip the staging above.
     if hooks == HookPrep::Enforce {
         check_project_hooks(project, &mut diagnostics)?;
     }
@@ -936,13 +698,6 @@ pub(crate) fn prepare_activation_inputs_with_config(
     })
 }
 
-// =========================================================================
-// `minimal loadout list` — enumerate discovered loadouts.
-// =========================================================================
-
-/// Resolve the loadouts directory. Order of precedence:
-/// `--dir` on the subcommand, then `--config-dir` via
-/// [`resolve_minimal_config_dir`], then the platform default.
 fn resolve_loadouts_dir(args: &LoadoutListArgs, global: &GlobalArgs) -> PathBuf {
     if let Some(dir) = &args.dir {
         return dir.clone();
@@ -950,20 +705,10 @@ fn resolve_loadouts_dir(args: &LoadoutListArgs, global: &GlobalArgs) -> PathBuf 
     resolve_minimal_config_dir(global).join("loadouts")
 }
 
-/// List loadouts discovered in the loadouts directory, in both
-/// layouts (`<name>.toml` and `<name>/loadout.toml`). One row per
-/// parseable loadout; ones that fail to load — a parse error, or a
-/// name defined in both layouts at once — are reported on stderr and
-/// make the command exit non-zero, leaving the table of valid
-/// loadouts intact. Loadouts named in
-/// `[loadouts].default_loadouts` in the client config are marked
-/// with a leading `*`.
 pub fn cmd_loadout_list(args: LoadoutListArgs, global: &GlobalArgs) -> Result<(), anyhow::Error> {
     let dir = resolve_loadouts_dir(&args, global);
     let entries = match boxes::client::disk::list_loadouts(&dir) {
         Ok(entries) => entries,
-        // A missing directory means no loadouts yet. Note where to add
-        // one and continue.
         Err(boxes::client::disk::ListError::NotFound { path }) => {
             eprintln!(
                 "No loadouts directory at {} yet — add your own as `<name>.toml` \
@@ -975,21 +720,13 @@ pub fn cmd_loadout_list(args: LoadoutListArgs, global: &GlobalArgs) -> Result<()
         Err(e) => bail!("{e}"),
     };
 
-    // Load `<config>/minimal/config.toml` to discover which
-    // loadouts should be marked as defaults. Missing file → no
-    // defaults; malformed file → error out so the user can see it.
-    // Routes through `read_client_config` so this and `cmd_activate`
-    // share one config-loading path.
     let defaults: std::collections::HashSet<String> = read_client_config(global)?
         .loadouts
         .default_loadouts
         .into_iter()
         .collect();
 
-    // Warn about defaults that don't have a matching file — a
-    // silent typo in `default_loadouts` would otherwise be
-    // invisible until the user wondered why their loadout wasn't
-    // active.
+    // A typo in `default_loadouts` would otherwise be invisible.
     let present: std::collections::HashSet<&str> =
         entries.iter().map(|e| e.name.as_str()).collect();
     defaults
@@ -1003,19 +740,14 @@ pub fn cmd_loadout_list(args: LoadoutListArgs, global: &GlobalArgs) -> Result<()
             );
         });
 
-    // Partition discovered entries: parsed loadouts become table rows,
-    // while parse failures go to stderr and force a non-zero exit so a
-    // script running `loadout list` can detect a broken file. Keeping
-    // failures out of the table also preserves the layout their
-    // multi-line parse errors would otherwise corrupt.
+    // Parse failures go to stderr and force a non-zero exit so a script can detect a broken file.
+    // Keeping them out of the table preserves the layout their multi-line errors would corrupt.
     let mut rows: Vec<LoadoutRow> = Vec::with_capacity(entries.len());
     let mut failures = 0usize;
     for entry in &entries {
         match &entry.loadout {
             Ok(loadout) => rows.push(LoadoutRow::from_entry(entry, loadout, &defaults)),
             Err(e) => {
-                // `LoadError`'s Display already names the file, so the
-                // path is not repeated here.
                 eprintln!("{e}");
                 failures += 1;
             }
@@ -1056,10 +788,6 @@ pub fn cmd_loadout_list(args: LoadoutListArgs, global: &GlobalArgs) -> Result<()
     Ok(())
 }
 
-/// One row of `loadout list` output. Kept as a struct rather than a
-/// tuple so the marker / name / description / counts columns can be
-/// widened independently at print time — mirrors the `DirRow` shape
-/// used by `crate::dirs`.
 struct LoadoutRow {
     marker: &'static str,
     name: String,
@@ -1068,9 +796,6 @@ struct LoadoutRow {
 }
 
 impl LoadoutRow {
-    /// Build a row from a successfully parsed loadout. Parse failures
-    /// never reach here — the caller reports them on stderr and keeps
-    /// them out of the table (see [`cmd_loadout_list`]).
     fn from_entry(
         entry: &boxes::client::disk::LoadoutEntry,
         loadout: &boxes::core::loadout::Loadout,
@@ -1114,9 +839,6 @@ mod tests {
         assert_eq!(row.counts, "0 pkg / 2 var / 0 patch");
     }
 
-    /// `HookPrep::StageOnly` leaves alone a project whose hooks the staging
-    /// check would reject: `min task run` never refused one before the prep
-    /// was shared, and it has no `--no-hooks` to get past a refusal.
     #[test]
     fn hook_prep_stage_only_keeps_task_runs_pre_shared_behaviour() {
         let dir = tempfile::tempdir().unwrap();
@@ -1149,15 +871,11 @@ mod tests {
         );
     }
 
-    /// The directory these tests pretend their hand-built loadouts were
-    /// read from. Nothing here declares a `$LOADOUT_ROOT` patch source
-    /// or an external hook script, so the path only has to be
-    /// well-formed — it is never touched on disk.
+    /// Never touched on disk, so the path only has to be well-formed.
     fn stub_loadouts_dir() -> paths::HostAbsPath {
         paths::HostAbsPath::try_new("/nonexistent/minimal/loadouts").unwrap()
     }
 
-    /// `LoadoutSelection::from_flags` — full truth table.
     #[test]
     fn loadout_selection_from_flags_truth_table() {
         assert!(matches!(
@@ -1175,10 +893,6 @@ mod tests {
         }
     }
 
-    /// `resolve_active_loadouts` on `LoadoutSelection::None` returns
-    /// an empty vec without touching the filesystem. Uses a bogus
-    /// config-dir override so a stray disk read would surface as a
-    /// panic-shaped failure.
     #[test]
     fn resolve_active_loadouts_none_short_circuits() {
         let cfg = boxes::client::config::Config::default();
@@ -1197,10 +911,6 @@ mod tests {
         assert_eq!(loadout_display_list(&out), "none");
     }
 
-    /// `resolve_active_loadouts` errors when a `--loadout NAME`
-    /// selection names a loadout that is on disk in neither layout,
-    /// and the message names both places it looked — a user who
-    /// mistyped needs to know where the file was expected.
     #[test]
     fn resolve_active_loadouts_cli_missing_file_errors() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1223,16 +933,6 @@ mod tests {
         assert!(rendered.contains("missing/loadout.toml"), "got: {rendered}");
     }
 
-    /// The `--loadout NAME` error names the underlying failure exactly
-    /// once. `LoadError`'s Display already embeds its source, so the
-    /// context chain must not re-render it (see the flatten in
-    /// [`resolve_active_loadouts`]).
-    ///
-    /// Exercised through a malformed file rather than a missing one:
-    /// absence is now [`LoadError::NotFound`], which has no source to
-    /// double, so it could not catch a regression here.
-    ///
-    /// [`LoadError::NotFound`]: boxes::client::disk::LoadError::NotFound
     #[test]
     fn resolve_active_loadouts_cli_error_not_doubled() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1254,8 +954,6 @@ mod tests {
         let err = resolve_active_loadouts(selection, &cfg, &global)
             .expect_err("a malformed --loadout file must error");
         let rendered = format!("{err:#}");
-        // The parse-error text belongs to `toml`, so derive it from the
-        // same failing parse and assert it appears once, not twice.
         let needle = toml::from_str::<boxes::core::loadout::LoadoutFile>(malformed)
             .expect_err("the fixture must not parse")
             .to_string();
@@ -1266,17 +964,10 @@ mod tests {
         );
     }
 
-    /// A `--loadout` value is validated as a name before it is joined
-    /// into a path. Without that, `../../evil` would be interpolated
-    /// straight into a filename and read an arbitrary `.toml` off
-    /// disk — the stem check downstream does not catch it, because
-    /// `file_stem("../../evil.toml")` is just `evil`.
     #[test]
     fn resolve_active_loadouts_rejects_a_traversing_name() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("minimal/loadouts")).unwrap();
-        // Plant the file the traversal would have reached, so the test
-        // fails loudly if the name ever gets through.
         std::fs::write(
             tmp.path().join("evil.toml"),
             "description = \"should never load\"\n",
@@ -1307,14 +998,6 @@ mod tests {
         }
     }
 
-    /// A loadout that declares a session transition script contributes
-    /// it, alongside its other items.
-    ///
-    /// This inverts what the test asserted while hooks were gated off:
-    /// the hook used to be stripped unconditionally before composition,
-    /// and now rides the contribution unless `--no-hooks` is given (see
-    /// [`no_hooks_strips_loadout_hooks_from_the_contribution`] for the
-    /// opt-out direction).
     #[test]
     fn loadout_lifecycle_hook_composes_alongside_other_items() {
         let loadout: boxes::core::loadout::Loadout = toml::from_str(
@@ -1330,7 +1013,6 @@ on_activate = { type = "inline", value = "echo activated" }
 "#,
         )
         .expect("loadout parses");
-        // Sanity: the hook really is present on the loadout we feed in.
         assert_eq!(loadout.lifecycle_hooks().len(), 1);
 
         let (wire, _policy) = compose_user_contribution(
@@ -1345,23 +1027,16 @@ on_activate = { type = "inline", value = "echo activated" }
         )
         .expect("composition succeeds with the declared hook");
 
-        // The declared hook rides the contribution...
         assert_eq!(
             wire.lifecycle_hooks.len(),
             1,
             "declared lifecycle hook must reach the contribution"
         );
-        // ...while the loadout's other items compose normally.
         assert_eq!(wire.requested_packages.len(), 1);
         assert_eq!(wire.vars.len(), 1);
-        // The orientation rides as a first-class field, never a var.
         assert_eq!(wire.orientation.loadouts_display, "dev");
     }
 
-    /// A loadout `on_activate` declaring more than the base oneshot RPC
-    /// timeout yields a finalize budget equal to its declared timeout, so
-    /// the `FinalizeSession` deadline (base + budget) clears the point at
-    /// which such a hook was previously cut off. `--no-hooks` zeroes it.
     #[test]
     fn activate_hook_budget_reflects_declared_on_activate_timeout() {
         let loadout: boxes::core::loadout::Loadout = toml::from_str(
@@ -1378,8 +1053,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             loadouts_dir: stub_loadouts_dir(),
             legacy_hints: Vec::new(),
         };
-        // A tempdir with no minimal.toml: the project side contributes
-        // nothing, isolating the loadout hook's declared timeout.
         let tmp = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
 
@@ -1394,14 +1067,12 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         );
     }
 
-    /// A client config with `[loadouts].write_default = false`.
     fn config_without_write() -> boxes::client::config::Config {
         let mut cfg = boxes::client::config::Config::default();
         cfg.loadouts.write_default = false;
         cfg
     }
 
-    /// `GlobalArgs` whose config directory is `dir`.
     fn global_in(dir: &std::path::Path) -> GlobalArgs {
         GlobalArgs {
             config_dir: Some(dir.to_path_buf()),
@@ -1409,10 +1080,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         }
     }
 
-    /// With no loadout on disk, the default selection writes the shipped
-    /// `default` loadout and applies it. It names the `github` service and
-    /// sets no variable: the banner and the prompt come with the session
-    /// shell.
     #[test]
     fn default_selection_writes_the_shipped_default_into_an_empty_dir() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1441,10 +1108,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert_eq!(loadout_display_list(&out), "default");
     }
 
-    /// No file is written when `write_default` is false, when the
-    /// directory holds any loadout, a broken link included, or when a
-    /// selection other than the defaults is made. An edited `default.toml`
-    /// is never replaced.
     #[test]
     fn default_loadout_is_written_only_into_an_empty_dir() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1480,7 +1143,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             assert!(!default.exists(), "a broken {link} link");
             std::fs::remove_file(loadouts.join(link)).unwrap();
         }
-        // A loadout directory that cannot be searched is not read as absence.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1507,8 +1169,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         );
     }
 
-    /// The display list interpolated into the banner: comma-joined names
-    /// for loadouts, `none` for an empty set.
     #[test]
     fn loadout_display_list_joins_names() {
         let mk = |name: &str| -> boxes::core::loadout::Loadout {
@@ -1522,11 +1182,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert_eq!(loadout_display_list(&active), "helix, fish");
     }
 
-    /// The composed contribution carries the loadout display list as a
-    /// first-class orientation field — never a var, so user vars and
-    /// user policy cannot collide with it. (No blueprint field either:
-    /// that is a session-filesystem fact the banner templates test
-    /// in-shell at print time.)
     #[test]
     fn compose_carries_orientation_as_field_not_var() {
         let (wire, _policy) = compose_user_contribution(
@@ -1547,8 +1202,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         );
     }
 
-    /// No flags, an empty `default_loadouts`, `write_default = false` and
-    /// no `default` loadout on disk apply no loadout.
     #[test]
     fn resolve_active_loadouts_defaults_without_a_default_applies_none() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1569,8 +1222,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert_eq!(loadout_display_list(&out), "none");
     }
 
-    /// A `default.toml` on disk applies when no flag is given and
-    /// `default_loadouts` is empty.
     #[test]
     fn resolve_active_loadouts_reads_the_default_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1598,12 +1249,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert_eq!(loadout_display_list(&out), "default");
     }
 
-    /// A `--loadout NAME` resolves the directory layout,
-    /// `<loadouts>/<name>/loadout.toml`, exactly as it resolves the
-    /// flat file — same name, same contents, and the same
-    /// `loadouts_dir` anchor, which is what makes `$LOADOUT_ROOT` and
-    /// the loadout's hook scripts land in `<loadouts>/<name>/` either
-    /// way.
     #[test]
     fn resolve_active_loadouts_reads_the_directory_layout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1639,8 +1284,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert_eq!(out.loadouts_dir.as_str(), loadouts.to_str().unwrap());
     }
 
-    /// One name in both layouts is refused rather than resolved by
-    /// precedence, and the error names both files.
     #[test]
     fn resolve_active_loadouts_refuses_a_name_in_both_layouts() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1673,8 +1316,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert!(rendered.contains("loadout.toml"), "got: {rendered}");
     }
 
-    /// A `default/loadout.toml` applies just as `default.toml` does: the
-    /// probe looks in both layouts.
     #[test]
     fn resolve_active_loadouts_reads_the_directory_default() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1702,9 +1343,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert_eq!(loadout_display_list(&out), "default");
     }
 
-    /// The probe reports a `default` that is present but unusable,
-    /// instead of reading the failure as absence and applying nothing,
-    /// which would leave the user wondering why their file had no effect.
     #[test]
     fn resolve_active_loadouts_reports_a_broken_user_default() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1727,14 +1365,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         );
     }
 
-    /// Every resolution carries the loadouts directory it read from,
-    /// and that directory follows `--config-dir` — this is what makes
-    /// `$LOADOUT_ROOT` (and a loadout's hook scripts) resolve against
-    /// the files that are actually in play, not a platform default.
-    ///
-    /// Asserted across all three exits: the `--no-loadouts`
-    /// short-circuit, no `default` loadout on disk, and a real file read
-    /// from disk.
     #[test]
     fn resolve_active_loadouts_carries_the_effective_loadouts_dir() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1773,14 +1403,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert_eq!(named.loadouts[0].name().as_ref(), "dev");
     }
 
-    /// A relative `--config-dir` still resolves: it is anchored at the
-    /// working directory, the way every other consumer of the flag
-    /// reads it.
-    ///
-    /// Regression guard. `$LOADOUT_ROOT` needs an absolute anchor, but
-    /// that requirement must not leak back onto the flag — a run with
-    /// no loadouts at all (or none using the reference) has no business
-    /// failing because the config dir was spelled relatively.
     #[test]
     fn resolve_active_loadouts_anchors_a_relative_config_dir_at_the_cwd() {
         let cfg = boxes::client::config::Config::default();
@@ -1802,16 +1424,11 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         );
     }
 
-    /// A malformed loadout file makes `cmd_loadout_list` exit non-zero
-    /// instead of silently returning `Ok`, so a script can detect the
-    /// broken file. The parse error is surfaced on stderr, not folded
-    /// into the table.
     #[test]
     fn cmd_loadout_list_errors_on_malformed_entry() {
         let tmp = tempfile::tempdir().unwrap();
         let loadouts = tmp.path().join("loadouts");
         std::fs::create_dir_all(&loadouts).unwrap();
-        // Valid TOML, wrong schema: `packages` is a list → parse failure.
         std::fs::write(loadouts.join("broken.toml"), "packages = 1\n").unwrap();
         let args = LoadoutListArgs {
             dir: Some(loadouts),
@@ -1828,9 +1445,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert!(cmd_loadout_list(args, &global).is_err());
     }
 
-    /// A name defined in both layouts is a listing failure, exactly as
-    /// a malformed file is: reported on stderr and a non-zero exit,
-    /// with the valid loadouts beside it still listed.
     #[test]
     fn cmd_loadout_list_errors_on_a_name_in_both_layouts() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1858,10 +1472,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert!(cmd_loadout_list(args, &global).is_err());
     }
 
-    /// The listing shows both layouts, and a `<name>/` directory that
-    /// holds no `loadout.toml` is not one of them — it is the asset
-    /// directory beside a flat `<name>.toml`, and listing it would
-    /// invent a loadout that does not exist.
     #[test]
     fn cmd_loadout_list_lists_both_layouts() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1873,7 +1483,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
             "description = \"dir\"\n",
         )
         .unwrap();
-        // Assets beside `flat.toml`: a directory, but not a loadout.
         std::fs::create_dir_all(loadouts.join("flat")).unwrap();
         std::fs::write(loadouts.join("flat").join("config.toml"), "x = 1\n").unwrap();
 
@@ -1897,13 +1506,6 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         assert!(cmd_loadout_list(args, &global).is_ok());
     }
 
-    /// A loadout carrying a hook contributes it when hooks are on and
-    /// contributes nothing when `--no-hooks` turns them off.
-    ///
-    /// The off case is the one that matters: the hook must be absent
-    /// from the *wire contribution*, not merely skipped at run time, so
-    /// that a hook the user opted out of is never shipped to the daemon
-    /// and never has a script staged for it.
     #[test]
     fn no_hooks_strips_loadout_hooks_from_the_contribution() {
         use boxes::core::lifecyclehook::{HookScript, LifecycleHook};

@@ -1,10 +1,9 @@
-//! `min auth`: sign in to GitHub under the Minimal-published GitHub App,
-//! report the held sign-in, and sign out.
+//! `min auth`: sign in to GitHub under the Minimal-published GitHub App, report the held
+//! sign-in, and sign out.
 //!
-//! The sign-in lives in one host keychain item (`bep::signin`), never in a
-//! file. `min auth status` reads the item's metadata and never the token.
-//! Renewal is the proxy's work: this client never presents or refreshes the
-//! token.
+//! The sign-in lives in one host keychain item (`bep::signin`), never in a file. `min auth status`
+//! reads the item's metadata and never the token. The proxy renews the token, and this client
+//! never presents or refreshes it.
 
 use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,41 +17,29 @@ use zeroize::Zeroize as _;
 
 use crate::{AuthLoginArgs, GlobalArgs};
 
-/// The client id of the Minimal-published GitHub App.
 pub(crate) const CLIENT_ID: &str = "Iv23liv6KetAFJp4Eb5K";
 
-/// The App's public client secret, embedded at build time. A build without
-/// it ships no browser flow, so its bare `min auth login` takes the device
+/// The App's public client secret, embedded at build time. A build without it takes the device
 /// flow.
 const BUILT_IN_SECRET: Option<&str> = option_env!("MINIMAL_GITHUB_APP_CLIENT_SECRET");
 
 /// The callback path the App registers, on `http://127.0.0.1`, any port.
 const CALLBACK_PATH: &str = "/callback";
 
-/// How long the browser flow waits for the browser to come back.
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How long one connection to the callback listener has to send its request
-/// line and headers.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long the browser flow holds the browser's response while it
-/// exchanges the code and reads the account and the App's installations.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How often the browser flow re-reads the App's installations while it
-/// waits for an installation.
 const INSTALL_POLL: Duration = Duration::from_secs(5);
 
-/// Where a person installs the App and chooses its repositories. The page
-/// also lists the accounts and organizations that already have it, and each
-/// one opens its installation's configure page.
+/// The install page also lists the accounts and organizations that already have the App, each
+/// linking to its installation's configure page.
 pub(crate) const INSTALL_URL: &str = "https://github.com/apps/gominimal/installations/new";
 
-// The sentences the terminal and the browser page share. The page renders a
-// backticked span as a command chip.
+// The terminal and the browser page share these sentences.
 
-/// The next step of every failure.
 pub(crate) const TRY_AGAIN: &str = "Run `min auth login` to try again.";
 const NOTHING_SAVED: &str = "Nothing was saved.";
 const CANCELLED: &str = "The sign-in was cancelled on GitHub.";
@@ -73,9 +60,7 @@ const STOPPED_WAITING: &str =
 /// Where the sign-in talks to GitHub. Tests point it at a local server.
 #[derive(Debug, Clone)]
 pub(crate) struct Endpoints {
-    /// `https://github.com`: the device-code, authorize and token endpoints.
     pub oauth: String,
-    /// `https://api.github.com`: the signed-in user.
     pub api: String,
 }
 
@@ -88,24 +73,16 @@ impl Endpoints {
     }
 }
 
-/// Opens a URL in the person's browser.
 pub(crate) type Opener = dyn Fn(&str) -> std::io::Result<()> + Sync;
 
-/// One `min auth login`, with everything that reaches outside the process
-/// passed in.
 pub(crate) struct Login<'a> {
     pub keychain: &'a dyn Keychain,
     pub endpoints: &'a Endpoints,
-    /// The App's client secret. With none, the bare verb takes the device
-    /// flow.
     pub client_secret: Option<&'a str>,
-    /// `--device`.
     pub device: bool,
     pub open_browser: &'a Opener,
 }
 
-/// The flow a `min auth login` takes: the browser flow wherever it is
-/// shipped, the device flow under `--device` or in a build with no secret.
 pub(crate) fn choose_flow(device: bool, client_secret: Option<&str>) -> Flow {
     match (device, client_secret) {
         (false, Some(s)) if !s.is_empty() => Flow::Browser,
@@ -113,7 +90,6 @@ pub(crate) fn choose_flow(device: bool, client_secret: Option<&str>) -> Flow {
     }
 }
 
-/// `min auth login [--device]`.
 pub async fn cmd_auth_login(global: &GlobalArgs, args: AuthLoginArgs) -> anyhow::Result<()> {
     // Asked before the sign-in starts, so nobody signs in at GitHub for a
     // token that this host then does not keep.
@@ -134,7 +110,6 @@ pub async fn cmd_auth_login(global: &GlobalArgs, args: AuthLoginArgs) -> anyhow:
     Ok(())
 }
 
-/// `min auth status`.
 pub fn cmd_auth_status(global: &GlobalArgs) -> anyhow::Result<()> {
     let identity = crate::mint::identity_path();
     let status = write_status(
@@ -233,7 +208,6 @@ pub(crate) fn no_box_sign_in(cause: &NativeProviderCause) -> [String; 2] {
     [NO_BOX_SIGN_IN.to_owned(), why]
 }
 
-/// `min auth logout`.
 pub async fn cmd_auth_logout(_global: &GlobalArgs) -> anyhow::Result<()> {
     let logout = Logout {
         keychain: &HostKeychain,
@@ -244,32 +218,23 @@ pub async fn cmd_auth_logout(_global: &GlobalArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What `min auth logout` prints on stdout once the item is deleted.
 pub(crate) const SIGNED_OUT: &str =
     "Signed out of GitHub. Boxes created before now lose GitHub access at their next request.";
 
-/// What `min auth logout` prints on stderr when GitHub did not confirm the
-/// revocation. The local deletion is the enforcement.
 pub(crate) const NOT_CONFIRMED: &str = "GitHub did not confirm the sign-out. \
 The sign-in is removed from this machine. \
 To be sure GitHub revoked it, revoke the app at https://github.com/settings/apps/authorizations.";
 
-/// Why the logout failed when the token is still in the host keychain.
 pub(crate) const NOT_REMOVED: &str =
     "The GitHub sign-in was not removed, so you are still signed in";
 
-/// Why the logout failed when the host keychain could not be read after a
-/// failed delete.
 pub(crate) const NOT_KNOWN: &str = "The GitHub sign-in may still be in the host keychain, \
 because the keychain could not be read after the delete. \
 Run `min auth status` to check";
 
-/// Why the logout failed when the token is gone but the rest of the item
-/// is still held.
 pub(crate) const PARTLY_REMOVED: &str = "Part of the GitHub sign-in is still in the host keychain. \
 Run `min auth logout` again to remove it";
 
-/// The sign-in item, as `min auth logout` deletes it.
 pub(crate) trait SignInItem: Keychain + Sync {
     /// Delete both parts of the item. Deleting an item that is not held is
     /// not an error.
@@ -285,10 +250,9 @@ impl SignInItem for signin::MemoryKeychain {
 
 impl SignInItem for HostKeychain {
     fn delete(&self) -> anyhow::Result<()> {
-        // BEP-069: the delete holds the item lock, so a renewal at the proxy
-        // cannot check the item before the delete and write it back after.
-        // A lock that is not taken does not stop the delete: the delete is
-        // the enforcement.
+        // The delete holds the item lock, so a renewal at the proxy cannot check the item before
+        // the delete and write it back after. A lock that is not taken does not stop the delete:
+        // the delete is the enforcement.
         let _lock = signin::lock_item()
             .inspect_err(|error| {
                 tracing::warn!(%error, "the sign-in was deleted without the item lock");
@@ -311,10 +275,7 @@ fn confirm_deleted(item: &dyn Keychain) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Delete the metadata item under [`signin::META_SERVICE`], then the item
-/// under [`signin::SERVICE`], which holds the token. The token goes last: a
-/// delete that stops part way keeps the token, so "still signed in" stays
-/// true.
+/// The metadata is the item's comment, so one delete removes both.
 #[cfg(target_os = "macos")]
 fn host_delete() -> anyhow::Result<()> {
     // `security` exits 44 when no item matches.
@@ -343,6 +304,8 @@ fn host_delete() -> anyhow::Result<()> {
     host_delete_in(&bep::host_items::HostItems::new())
 }
 
+/// The metadata item goes first and the token item last: a delete that stops part way keeps the
+/// token, so "still signed in" stays true.
 #[cfg(target_os = "linux")]
 fn host_delete_in(items: &impl bep::secret_items::Items) -> anyhow::Result<()> {
     use bep::secret_items::Cause;
@@ -385,8 +348,6 @@ fn keychain_tool(tool: &str, args: &[&str]) -> anyhow::Result<std::process::Outp
         .with_context(|| format!("could not run the host keychain tool `{tool}`"))
 }
 
-/// One `min auth logout`, with everything that reaches outside the process
-/// passed in.
 pub(crate) struct Logout<'a> {
     pub keychain: &'a dyn SignInItem,
     pub endpoints: &'a Endpoints,
@@ -394,21 +355,16 @@ pub(crate) struct Logout<'a> {
     pub client_secret: Option<&'a str>,
 }
 
-/// What a logout did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LoggedOut {
-    /// No sign-in was held, and nothing changed.
     NotSignedIn,
-    /// The item is deleted. `confirmed` is whether GitHub confirmed the
-    /// revocation.
     Deleted { confirmed: bool },
 }
 
-/// Delete the sign-in item, then ask GitHub to revoke the sign-in, best
-/// effort. A refused or unreachable revocation is reported, and
-/// the logout still succeeds. Deleting the item refuses every reference to
-/// it at its next request: the proxy reads the item for each request, and a
-/// later sign-in is a new instance that no earlier reference names.
+/// Deletes the item, then asks GitHub to revoke the sign-in, best effort. A revocation that fails
+/// is reported and the logout still succeeds. Every earlier reference is refused at its next
+/// request: the proxy reads the item for each request, and a later sign-in is a new instance
+/// that no earlier reference names.
 pub(crate) async fn run_logout(
     logout: &Logout<'_>,
     out: &mut (dyn Write + Send),
@@ -495,7 +451,6 @@ async fn revoke(endpoints: &Endpoints, secret: &str, token: &str) -> Result<(), 
     }
 }
 
-/// Sign in, store the sign-in in the keychain item, and print the account.
 pub(crate) async fn run_login(
     login: &Login<'_>,
     out: &mut (dyn Write + Send),
@@ -543,16 +498,13 @@ pub(crate) async fn run_login(
     }
 }
 
-/// A token, the account it signs in, and the App's installations it
-/// reaches.
 struct Signed {
     token: Token,
     account: String,
     installs: Installs,
 }
 
-/// Read the account a new token signs in, and the App's installations it
-/// reaches. A failed read of the installations does not fail the sign-in.
+/// A failed read of the installations does not fail the sign-in.
 async fn read_sign_in(
     http: &reqwest::Client,
     endpoints: &Endpoints,
@@ -573,8 +525,7 @@ async fn read_sign_in(
     })
 }
 
-/// Store a sign-in in the keychain item. Returns the stored item and a copy
-/// of the access token, for the browser flow's later reads of the App's
+/// Returns a copy of the access token, for the browser flow's later reads of the App's
 /// installations.
 fn save(
     login: &Login<'_>,
@@ -608,10 +559,6 @@ fn save(
     Ok((stored, access))
 }
 
-/// After a sign-in that went to the encrypted file store, say why it is
-/// there, where the store is and how its key is held. A sign-in in the
-/// host keychain prints nothing.
-///
 /// The keychain names the file store only when the sign-in is read from
 /// it. The sign-in was written a moment ago, so it is there because the
 /// write found no Secret Service keyring to take it.
@@ -628,8 +575,6 @@ fn note_file_store(keychain: &dyn Keychain, err: &mut (dyn Write + Send)) -> any
     Ok(())
 }
 
-/// Print the account, then where the App's installations let boxes reach,
-/// or the install URL as the one next step. The browser page says the same.
 fn report(
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
@@ -654,14 +599,12 @@ fn report(
     Ok(())
 }
 
-/// The sentence that names where boxes reach repositories. `accounts` is
-/// already joined, as plain text or as HTML.
+/// `accounts` is already joined, as plain text or as HTML.
 fn reach_sentence(accounts: &str) -> String {
     format!("Your boxes can reach repositories on {accounts} through the Minimal GitHub App.")
 }
 
-/// The sentence that says what one installation reaches. `selection` is
-/// what [`selection`] returns.
+/// `selection` is what [`selection`] returns.
 fn reach_there(selection: &str) -> String {
     format!("Your boxes can reach {selection} there.")
 }
@@ -675,9 +618,8 @@ fn join(items: &[String]) -> String {
     }
 }
 
-/// Print the held sign-in's standing, then one line for each proxy key in
-/// Secret Service. Reads the item's metadata, never its token.
-/// Reads the proxy's published identity at `identity` for the keys.
+/// Reads the item's metadata, never its token. Reads the proxy's published identity at `identity`
+/// for the keys.
 pub(crate) fn write_status(
     keychain: &dyn Keychain,
     identity: Option<&std::path::Path>,
@@ -691,13 +633,11 @@ pub(crate) fn write_status(
     signed_in
 }
 
-/// One line for each proxy key that a program running as the user can
-/// copy: a software key in Secret Service or, on a Linux host
-/// with none, in Minimal's encrypted file store. The line names the store
-/// that the proxy published for the key. A key in the TPM or the keychain
-/// prints nothing. So does a missing identity
-/// file, because then no proxy published its keys here. Any other failure
-/// to read the file prints why, so silence never stands for safe custody.
+/// One line for each proxy key that a program running as the user can copy: a software key in
+/// Secret Service or, on a Linux host with none, in Minimal's encrypted file store. A key in the
+/// TPM or the keychain prints nothing. So does a missing identity file, because then no proxy
+/// published its keys here. Any other failure to read the file prints why, so silence never
+/// stands for safe custody.
 fn write_software_keys(
     identity: Option<&std::path::Path>,
     out: &mut dyn Write,
@@ -845,7 +785,6 @@ struct User {
     login: String,
 }
 
-/// One installation of the App that the signed-in user can reach.
 #[derive(Deserialize, Clone)]
 struct Installation {
     id: u64,
@@ -871,11 +810,8 @@ struct RepositoryCount {
     total_count: u64,
 }
 
-/// The App's installations a sign-in reaches, as far as `min` could read
-/// them.
 enum Installs {
     Listed(Vec<Installation>),
-    /// The read failed.
     Unread,
 }
 
@@ -886,8 +822,7 @@ impl Installs {
     }
 }
 
-/// Send one form POST and read the whole reply. An error here is a network
-/// error or a timeout: the request or its reply did not get through.
+/// An error here is a network error or a timeout: the request or its reply did not get through.
 async fn send_form(
     http: &reqwest::Client,
     url: &str,
@@ -918,22 +853,18 @@ fn parse_reply<T: serde::de::DeserializeOwned>(mut text: String) -> serde_json_l
     parsed
 }
 
-/// The OAuth error fields of a refused request's reply.
 #[derive(Deserialize)]
 struct Refusal {
     error: Option<String>,
     error_description: Option<String>,
 }
 
-/// The OAuth errors that go away when the same request is sent again later.
 fn transient(error: &str) -> bool {
     matches!(error, "slow_down" | "temporarily_unavailable")
 }
 
-/// The message for a non-success reply. It carries GitHub's `error` and
-/// `error_description` when the reply has them, and zeroizes the text.
-/// `retry` is the command that sends the request again, when a transient
-/// error makes that the next step.
+/// Zeroizes the text. `retry` is the command that sends the request again, shown when a
+/// transient error makes that the next step.
 fn refusal(
     url: &str,
     status: reqwest::StatusCode,
@@ -980,8 +911,7 @@ async fn post_form<T: serde::de::DeserializeOwned>(
     parse_reply(text).with_context(|| format!("GitHub answered {url} with an unexpected reply"))
 }
 
-/// One poll of the device flow's token endpoint. `None` is a transient
-/// failure: a network error, a timeout or a 5xx. The poll loop retries it
+/// `None` is a transient failure: a network error, a timeout or a 5xx. The poll loop retries it
 /// while the code is live.
 async fn poll_device_token(
     http: &reqwest::Client,
@@ -1011,7 +941,6 @@ async fn poll_device_token(
     }
 }
 
-/// The OAuth device flow.
 async fn device_flow(
     http: &reqwest::Client,
     endpoints: &Endpoints,
@@ -1072,9 +1001,7 @@ async fn device_flow(
     }
 }
 
-/// The authorization-code flow with PKCE, back through a listener on
-/// `127.0.0.1`. The listener answers each request with a page
-/// that states the real outcome.
+/// The authorization-code flow with PKCE, back through a listener on `127.0.0.1`.
 struct Browser {
     callback: Callback,
     state: String,
@@ -1086,8 +1013,6 @@ struct Browser {
 }
 
 impl Browser {
-    /// Open the listener, print the authorize URL, and open it in the
-    /// browser.
     async fn open(
         endpoints: &Endpoints,
         open_browser: &Opener,
@@ -1132,10 +1057,8 @@ impl Browser {
         })
     }
 
-    /// Serve the callback until a request carries a code with the expected
-    /// state. Hold that request's response until the code is exchanged, the
-    /// account and the App's installations are read and the sign-in is
-    /// stored, then answer it with the page for the outcome.
+    /// Holds the response to the request that carries the code until the code is exchanged, the
+    /// account and the App's installations are read and the sign-in is stored.
     async fn sign_in(
         &mut self,
         http: &reqwest::Client,
@@ -1182,8 +1105,6 @@ impl Browser {
         }
     }
 
-    /// Exchange the code, read the account and the App's installations
-    /// under [`FINISH_TIMEOUT`], then store the sign-in.
     async fn finish(
         &self,
         http: &reqwest::Client,
@@ -1235,9 +1156,7 @@ impl Browser {
     /// already held, and an install's code is issued without the PKCE
     /// challenge. The callback need not carry the state, because GitHub may
     /// not pass it through the install. A request that carries another
-    /// state gets the expired-link page. At the deadline, or when the
-    /// listener fails, the terminal says the wait stopped and gives the
-    /// install URL again.
+    /// state gets the expired-link page.
     async fn await_install(
         &mut self,
         http: &reqwest::Client,
@@ -1338,8 +1257,6 @@ async fn installed(
     Ok(Some((chosen.account.login.clone(), selection)))
 }
 
-/// What one installation lets boxes reach: "all repositories", or how many
-/// were selected.
 async fn selection(
     http: &reqwest::Client,
     endpoints: &Endpoints,
@@ -1365,7 +1282,6 @@ async fn selection(
     }
 }
 
-/// The App's installations the token reaches.
 async fn list_installations(
     http: &reqwest::Client,
     endpoints: &Endpoints,
@@ -1397,7 +1313,6 @@ async fn get_json<T: serde::de::DeserializeOwned>(
         .with_context(|| format!("GitHub answered {url} with an unexpected reply"))
 }
 
-/// One parsed request to the callback path.
 struct Query(Vec<(String, String)>);
 
 impl Query {
@@ -1413,8 +1328,6 @@ impl Query {
 /// request target.
 type Request = (tokio::net::TcpStream, String);
 
-/// The callback listener.
-///
 /// Each connection is read in its own task under [`REQUEST_READ_TIMEOUT`],
 /// so a connection that sends nothing, such as a browser's speculative
 /// connection, never holds up the callback.
@@ -1430,8 +1343,7 @@ impl Callback {
         Callback { listener, tx, rx }
     }
 
-    /// The next request to the callback path. A request to any other path
-    /// gets the not-found page.
+    /// A request to any other path gets the not-found page.
     async fn next(&mut self) -> anyhow::Result<(tokio::net::TcpStream, Query)> {
         loop {
             let (mut conn, target) = tokio::select! {
@@ -1499,7 +1411,6 @@ async fn respond(conn: &mut tokio::net::TcpStream, page: &Page) {
     let _ = conn.shutdown().await;
 }
 
-/// The status glyph a page shows.
 #[derive(Clone, Copy)]
 enum Glyph {
     Done,
@@ -1507,8 +1418,7 @@ enum Glyph {
     Failed,
 }
 
-/// One page the callback listener answers with. `heading` and `body` are
-/// HTML: every value from GitHub in them is escaped.
+/// `heading` and `body` are HTML: every value from GitHub in them is escaped.
 struct Page {
     status: &'static str,
     title: &'static str,
@@ -1662,7 +1572,6 @@ Connection: close\r\n\r\n{document}",
     }
 }
 
-/// The page's Content-Security-Policy: no script, no external request.
 const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:";
 
 fn choose_button() -> String {
@@ -1700,8 +1609,7 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// The `minimal` mark (`docs/public/minimal-mark-{light,dark}.svg`), filled
-/// with the page's text colour so one copy serves light and dark.
+/// The `minimal` mark, filled with the page's text colour so one copy serves light and dark.
 const MARK: &str = r#"<svg class="mark" width="48" height="24" viewBox="0 0 48 24" fill="currentColor" role="img" aria-label="Minimal" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" clip-rule="evenodd" d="M10.2734 0.000213623H18.1767L29.2412 16V23.9999H21.338L10.2734 8.00011V0.000213623Z"/><path fill-rule="evenodd" clip-rule="evenodd" d="M3.16132 23.9999L0 19.4285V11.4286H7.90326L11.0645 16V23.9999H3.16132Z"/><path fill-rule="evenodd" clip-rule="evenodd" d="M28.4531 0.000213623H36.3564L47.4208 16V23.9999H39.5176L28.4531 8.00011V0.000213623Z"/></svg>"#;
 
 const PAGE_STYLE: &str = ":root{color-scheme:light dark;--bg:#f5f5f4;--card:#fff;--fg:#141414;--muted:#5c5c5c;--line:#e5e5e5;--chip:#f0f0ef;--done:#1a7f37;--stopped:#9a6700;--failed:#cf222e;--button:#141414;--button-fg:#fff}\
@@ -1782,8 +1690,6 @@ mod tests {
     use bep::signin::{META_SERVICE, MemoryKeychain, Metadata, SERVICE, valid_account};
     use std::sync::{Arc, Mutex};
 
-    /// The note prints only on Linux with the native provider, and its
-    /// second sentence follows why the native provider is in use.
     #[test]
     fn native_provider_note_names_why_boxes_get_no_sign_in() {
         use super::{NativeProviderCause as Cause, native_provider_cause, no_box_sign_in};
@@ -1869,8 +1775,6 @@ mod tests {
         );
     }
 
-    // On Linux, signing out clears both sign-in items and leaves every
-    // other item, and a locked keyring refuses with its reason.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_sign_out_clears_the_two_sign_in_items() {
@@ -1887,7 +1791,6 @@ mod tests {
         host_delete_in(&items).unwrap();
         assert_eq!(items.len(), 1);
         assert!(items.lookup(&[("service", "other")]).unwrap().is_some());
-        // Nothing left to delete is not a failure.
         host_delete_in(&items).unwrap();
 
         items
@@ -1898,7 +1801,6 @@ mod tests {
             host_delete_in(&items).unwrap_err().to_string(),
             "the host keychain refused to delete the GitHub sign-in: a matching item is locked. Unlock the login keyring, then run the command again"
         );
-        // A delete with no answer can still be made, and the error says so.
         items.set_locked(false);
         items.set_failure(Some(bep::secret_items::Cause::NoAnswer(
             std::time::Duration::from_secs(60),
@@ -1909,9 +1811,6 @@ mod tests {
         );
     }
 
-    // A user whose secrets were in Secret Service, signing out from a
-    // session that cannot reach it, is refused, and the copy in the
-    // encrypted file store stays.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_sign_out_without_the_keyring_that_held_the_sign_in_is_refused() {
@@ -1957,8 +1856,6 @@ mod tests {
         );
     }
 
-    // A failed removal of the sign-in's metadata does not stop the removal
-    // of its token, and the first failure is the one reported.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_sign_out_removes_the_token_when_the_metadata_removal_fails() {
@@ -2017,7 +1914,6 @@ mod tests {
     struct FakeGitHub {
         endpoints: Endpoints,
         seen: Seen,
-        /// The PKCE challenge the authorize URL carried.
         challenge: Arc<Mutex<Option<String>>>,
         /// The reply to `GET /user/installations`. It starts with one
         /// installation, on the signed-in account, with all repositories.
@@ -2257,12 +2153,8 @@ mod tests {
         )
     }
 
-    /// The encrypted file store, as the host keychain names it.
     const FILE_STORE: &str = "the encrypted file store in /home/u/.local/share/minimal/secrets, with its key sealed by the TPM";
 
-    // A sign-in that went to the encrypted file store says why it is
-    // there, where it is and how its key is held, on stderr, after the
-    // account. One in the host keychain adds no line.
     #[tokio::test]
     async fn auth_login_names_the_file_store_that_took_the_sign_in() {
         let gh = fake_github("octocat").await;
@@ -2311,7 +2203,6 @@ mod tests {
         assert_eq!(stored.metadata.account, "octocat");
         assert_eq!(stored.metadata.flow, Flow::Device);
         assert_eq!(device_requests(&gh), 1);
-        // The pending answer was polled through to the token.
         let polls = gh
             .seen
             .lock()
@@ -2345,8 +2236,6 @@ mod tests {
             .count()
     }
 
-    // BEP-001: a reset connection and a 5xx during the poll do not end the
-    // sign-in while the code is live.
     #[tokio::test]
     async fn auth_login_device_poll_retries_transient_failures() {
         let gh = fake_github_scripted("octocat", Script::Flaky).await;
@@ -2358,8 +2247,6 @@ mod tests {
         assert!(keychain.raw().is_some());
     }
 
-    // BEP-002: a token the item cannot store saves nothing, and the held
-    // sign-in stays as it was.
     #[tokio::test]
     async fn auth_login_with_an_odd_token_keeps_the_held_item() {
         let keychain = MemoryKeychain::default();
@@ -2386,8 +2273,6 @@ mod tests {
         assert_eq!(keychain.raw(), before);
     }
 
-    // D3576: a refused device code request shows GitHub's error, its
-    // description, and the command to send the request again.
     #[tokio::test]
     async fn device_code_refusal_shows_github_error() {
         let gh = fake_github_scripted("octocat", Script::DeviceCodeSlowDown).await;
@@ -2416,8 +2301,6 @@ mod tests {
         assert!(keychain.raw().is_none());
     }
 
-    // A refusal with no OAuth error and a refusal with a permanent one get
-    // no retry hint.
     #[test]
     fn refusal_without_a_transient_error_has_no_retry_hint() {
         let status = reqwest::StatusCode::BAD_REQUEST;
@@ -2437,7 +2320,6 @@ mod tests {
         );
     }
 
-    // BEP-001, the browser flow
     #[tokio::test]
     async fn auth_login_completes_browser_pkce_flow() {
         let gh = fake_github("octocat").await;
@@ -2481,7 +2363,6 @@ mod tests {
         );
     }
 
-    /// One step of a scripted browser.
     #[derive(Clone)]
     enum Visit {
         /// Go to the URL built from the redirect URI and the state.
@@ -2490,7 +2371,6 @@ mod tests {
         Install(String),
     }
 
-    /// What the browser got back for one visit.
     struct Got {
         status: u16,
         headers: reqwest::header::HeaderMap,
@@ -2591,7 +2471,6 @@ mod tests {
         }
     }
 
-    // The browser page: signed in, and the App is installed.
     #[tokio::test]
     async fn browser_page_names_the_installed_accounts() {
         let gh = fake_github("octocat").await;
@@ -2623,10 +2502,6 @@ mod tests {
         );
     }
 
-    // The browser page: signed in with no installation offers the install,
-    // and GitHub's return from the install renders the installed page from
-    // a fresh read of the installations, without exchanging the install's
-    // code.
     #[tokio::test]
     async fn browser_page_offers_choose_repositories_then_confirms_the_install() {
         let gh = fake_github("octocat").await;
@@ -2690,8 +2565,6 @@ mod tests {
         );
     }
 
-    // GitHub may send the browser back from the install to a port nothing
-    // listens on. The re-read of the installations still ends the wait.
     #[tokio::test]
     async fn an_install_the_browser_does_not_return_from_ends_the_wait() {
         let gh = fake_github("octocat").await;
@@ -2710,8 +2583,6 @@ mod tests {
         assert_eq!(got.len(), 1);
     }
 
-    // A failed read of the installations does not prove that none exists,
-    // so the sign-in does not wait for an install.
     #[tokio::test]
     async fn unread_installations_do_not_start_the_wait() {
         let gh = fake_github("octocat").await;
@@ -2737,7 +2608,6 @@ mod tests {
         assert_eq!(got.len(), 1);
     }
 
-    // At the deadline the wait says it stopped and gives the install URL.
     #[tokio::test]
     async fn the_install_wait_gives_the_install_url_at_the_deadline() {
         let gh = fake_github("octocat").await;
@@ -2765,8 +2635,6 @@ mod tests {
         );
     }
 
-    // A re-read that GitHub never answers does not hold the wait past its
-    // deadline: the wait stops at the deadline, not at FINISH_TIMEOUT.
     #[tokio::test]
     async fn a_stalled_install_read_does_not_outlive_the_deadline() {
         let gh = fake_github("octocat").await;
@@ -2814,9 +2682,6 @@ mod tests {
         );
     }
 
-    // A request whose Host is not the callback's own 127.0.0.1:<port>, as a
-    // page that reaches the listener through DNS rebinding sends, gets no
-    // reply, so it cannot read the account a callback page names.
     #[tokio::test]
     async fn a_callback_with_another_host_gets_no_reply() {
         let gh = fake_github("octocat").await;
@@ -2861,8 +2726,6 @@ mod tests {
         assert!(!own.await.expect("join").is_empty());
     }
 
-    // The install callback's re-read is bounded by the deadline too: a
-    // callback near the deadline does not hold the wait past it.
     #[tokio::test]
     async fn a_stalled_install_read_on_the_callback_does_not_outlive_the_deadline() {
         let gh = fake_github("octocat").await;
@@ -2918,8 +2781,6 @@ mod tests {
                 .expect("utf8")
                 .starts_with("Stopped waiting."),
         );
-        // A read cut short does not show that no installation exists, so
-        // the held page says the read failed.
         let page = page.await.expect("join");
         assert!(
             page.contains("could not read where the Minimal GitHub App is installed."),
@@ -2927,7 +2788,6 @@ mod tests {
         );
     }
 
-    // A failed exchange renders the not-finished page, never a success.
     #[tokio::test]
     async fn browser_page_says_not_finished_when_the_exchange_fails() {
         let gh = fake_github_scripted("octocat", Script::ExchangeFails).await;
@@ -2956,7 +2816,6 @@ mod tests {
         );
     }
 
-    // The browser page: cancelled on GitHub, and refused by GitHub.
     #[tokio::test]
     async fn browser_page_says_cancelled_and_not_approved() {
         let gh = fake_github("octocat").await;
@@ -2998,8 +2857,6 @@ mod tests {
         );
     }
 
-    // The browser page: an expired link and an unknown path answer, and the
-    // listener keeps serving the real callback.
     #[tokio::test]
     async fn browser_pages_for_expired_link_and_unknown_path_keep_the_listener() {
         let gh = fake_github("octocat").await;
@@ -3030,7 +2887,6 @@ mod tests {
         );
     }
 
-    // Names from GitHub are escaped on the page.
     #[tokio::test]
     async fn browser_page_escapes_names_from_github() {
         let gh = fake_github("octocat").await;
@@ -3061,7 +2917,6 @@ mod tests {
         assert!(!installed.contains("<img"), "{installed}");
     }
 
-    // The device flow prints the same install line as the browser flow.
     #[tokio::test]
     async fn device_sign_in_without_installation_prints_the_install_url() {
         let gh = fake_github("octocat").await;
@@ -3077,7 +2932,6 @@ mod tests {
         );
     }
 
-    // BEP-001: no browser flow is shipped without the secret
     #[tokio::test]
     async fn auth_login_without_built_in_secret_takes_device_flow() {
         assert_eq!(choose_flow(false, None), Flow::Device);
@@ -3097,8 +2951,6 @@ mod tests {
         let gh = fake_github("octocat").await;
         let keychain = MemoryKeychain::default();
         login_with(&keychain, &gh, None, true, &no_browser).await;
-        // The token item holds the secret. The metadata item, which
-        // `min auth status` reads, holds no token.
         let secret = keychain.item(SERVICE).expect("token item");
         let meta = keychain.item(META_SERVICE).expect("metadata item");
         assert!(secret.contains(ACCESS) && secret.contains(REFRESH));
@@ -3111,7 +2963,6 @@ mod tests {
         assert_eq!(material.refresh_token, REFRESH);
     }
 
-    // BEP-002: a first sign-in, and a sign-in after a logout
     #[tokio::test]
     async fn a_sign_in_with_no_held_item_is_a_new_instance() {
         let gh = fake_github("octocat").await;
@@ -3127,13 +2978,10 @@ mod tests {
         let (after_logout, _, _) = login_with(&keychain, &gh, None, true, &no_browser).await;
         assert!(after_logout.new_instance);
         assert_ne!(first.metadata.instance, after_logout.metadata.instance);
-        // A different account is a new instance too.
         let other = fake_github("hubot").await;
         let (switched, _, _) = login_with(&keychain, &other, None, true, &no_browser).await;
         assert!(switched.new_instance);
         assert_ne!(switched.metadata.instance, after_logout.metadata.instance);
-        // The token item names its own instance: the new one, never the
-        // instance of the item it replaced.
         let material = keychain.material().expect("read").expect("held");
         assert_eq!(material.instance, switched.metadata.instance);
         let secret = keychain.item(SERVICE).expect("token item");
@@ -3143,7 +2991,6 @@ mod tests {
         assert_eq!(material.instance, meta.instance);
     }
 
-    // BEP-002: the same account replaces the material in place
     #[tokio::test]
     async fn re_login_to_the_same_account_keeps_the_instance() {
         let gh = fake_github("octocat").await;
@@ -3163,7 +3010,6 @@ mod tests {
         keychain.write(&held, &old).expect("seed");
         let (stored, _, err) = login_with(&keychain, &gh, None, true, &no_browser).await;
         assert!(!stored.new_instance);
-        // Every sign-in says where the App's installations let boxes reach.
         assert!(
             err.ends_with(
                 "Your boxes can reach repositories on octocat through the Minimal GitHub App.\n"
@@ -3199,7 +3045,6 @@ mod tests {
         }
     }
 
-    // BEP-002: a refused read is not "no item held", so it mints no instance
     #[tokio::test]
     async fn re_login_with_a_refused_keychain_read_writes_nothing() {
         let gh = fake_github("octocat").await;
@@ -3266,7 +3111,6 @@ mod tests {
         assert!(!lapsed.contains(ACCESS) && !lapsed.contains(REFRESH));
     }
 
-    // BEP-004: an expired token with live refresh material
     #[test]
     fn auth_status_reports_renewal_of_expired_sign_in() {
         let now = 1_792_411_200;
@@ -3279,8 +3123,6 @@ mod tests {
         assert!(!out.contains(ACCESS) && !out.contains(REFRESH));
     }
 
-    // A sign-in read from the encrypted file store names that store, its
-    // directory and how its key is held. Not signed in names none.
     #[test]
     fn auth_status_names_the_file_store_that_holds_the_sign_in() {
         let now = 1_792_411_200;
@@ -3298,8 +3140,6 @@ mod tests {
         );
     }
 
-    // BEP-090: each proxy key in Secret Service is named after the sign-in
-    // line. A key in the TPM or the keychain prints nothing.
     #[test]
     fn auth_status_reports_software_key_custody() {
         use bep::publish::{Identity, PublishedKey};
@@ -3341,8 +3181,6 @@ mod tests {
             )
         );
 
-        // On a Linux host with no Secret Service the software keys are in
-        // the encrypted file store, and the line says how its key is held.
         #[cfg(target_os = "linux")]
         {
             let sealed = Identity {
@@ -3371,7 +3209,6 @@ mod tests {
         };
         assert_eq!(report(&hardware), sign_in);
 
-        // No identity file: the sign-in line alone.
         let mut out = Vec::new();
         write_status(
             &keychain,
@@ -3382,8 +3219,6 @@ mod tests {
         .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), sign_in);
 
-        // An identity file that does not read says why, after the sign-in
-        // line, so silence never stands for safe custody.
         std::fs::write(&path, b"not json").unwrap();
         let mut out = Vec::new();
         write_status(&keychain, Some(&path), now, &mut out).unwrap();
@@ -3425,9 +3260,6 @@ mod tests {
         }
     }
 
-    // BEP-069: the proxy alone presents and renews the token. After sign-in
-    // the client reads only the item's metadata, whatever the token's
-    // standing, and never sends a refresh grant.
     #[tokio::test]
     async fn client_never_presents_or_refreshes_the_token() {
         let gh = fake_github("octocat").await;
@@ -3481,8 +3313,6 @@ mod tests {
             !seen.iter().any(|r| r.contains("grant_type=refresh_token")),
             "{seen:?}"
         );
-        // The requests that carry the token are the sign-in's account
-        // lookup and its one read of the App's installations.
         assert_eq!(
             seen.iter().filter(|r| r.starts_with("GET /user ")).count(),
             1
@@ -3637,14 +3467,11 @@ mod tests {
             .collect()
     }
 
-    // BEP-044: logout deletes the item, asks GitHub to revoke the sign-in,
-    // and reports a refused or unreachable revocation without failing.
     #[tokio::test]
     async fn logout_revokes_at_github_best_effort() {
         let deleted =
             |k: &MemoryKeychain| k.item(SERVICE).is_none() && k.item(META_SERVICE).is_none();
 
-        // GitHub confirms the revocation.
         let gh = fake_github("octocat").await;
         let keychain = MemoryKeychain::default();
         login_with(&keychain, &gh, None, true, &no_browser).await;
@@ -3660,7 +3487,6 @@ mod tests {
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert!(asked[0].contains(ACCESS), "the revocation names the token");
 
-        // GitHub refuses the revocation: the logout still succeeds.
         let refusing = fake_github_scripted("octocat", Script::RevokeRefused).await;
         login_with(&keychain, &refusing, None, true, &no_browser).await;
         let (done, out, err) =
@@ -3693,7 +3519,6 @@ mod tests {
         assert_eq!(err, format!("{NOT_CONFIRMED}\n"));
         assert!(deleted(&keychain));
 
-        // A build with no client secret cannot ask GitHub, and says so.
         login_with(&keychain, &gh, None, true, &no_browser).await;
         let (done, _, err) = logout_with(&keychain, &gh.endpoints, None).await;
         assert_eq!(
@@ -3704,15 +3529,12 @@ mod tests {
         assert!(deleted(&keychain));
         assert_eq!(revocations(&gh).len(), 1, "GitHub was not asked again");
 
-        // Nothing held: nothing to delete and nothing to revoke.
         let (done, out, err) = logout_with(&keychain, &gh.endpoints, Some("test-secret")).await;
         assert_eq!(done.expect("logout"), LoggedOut::NotSignedIn);
         assert_eq!(out, "Not signed in to GitHub.\n");
         assert_eq!(err, "");
         assert_eq!(revocations(&gh).len(), 1);
 
-        // A keychain that refuses the delete fails the logout, keeps the
-        // item and asks GitHub nothing.
         let stuck = Undeletable::default();
         login_with(&stuck.0, &gh, None, true, &no_browser).await;
         let (done, out, _) = logout_with(&stuck, &gh.endpoints, Some("test-secret")).await;
@@ -3723,9 +3545,6 @@ mod tests {
         assert!(stuck.0.raw().is_some());
         assert_eq!(revocations(&gh).len(), 1);
 
-        // A delete that stops after the token item is gone: every reference
-        // is refused, so GitHub is still asked, and the command says what
-        // is left and how to remove it.
         let half = Broken::new(After::TokenGone);
         login_with(&half.inner, &gh, None, true, &no_browser).await;
         let (done, out, err) = logout_with(&half, &gh.endpoints, Some("test-secret")).await;
@@ -3736,8 +3555,6 @@ mod tests {
         assert_eq!(err, "");
         assert_eq!(revocations(&gh).len(), 2, "GitHub was asked to revoke");
 
-        // A failed delete whose read-back also fails cannot say whether the
-        // sign-in is held: the logout fails, says so, and asks GitHub nothing.
         let unread = Broken::new(After::ReadsRefused);
         login_with(&unread.inner, &gh, None, true, &no_browser).await;
         let (done, out, err) = logout_with(&unread, &gh.endpoints, Some("test-secret")).await;
@@ -3748,8 +3565,6 @@ mod tests {
         assert_eq!(err, "");
         assert_eq!(revocations(&gh).len(), 2);
 
-        // The host keychain's read-back after a delete: a read that fails is
-        // an error, never "deleted".
         let e = confirm_deleted(&RefusingKeychain::default()).expect_err("refused read-back");
         assert!(format!("{e:#}").contains("locked"), "{e:#}");
         let held = MemoryKeychain::default();
@@ -3761,7 +3576,6 @@ mod tests {
         held.clear();
         confirm_deleted(&held).expect("an empty keychain is deleted");
 
-        // The stderr line gives each fact its own sentence.
         assert!(!NOT_CONFIRMED.contains(';'), "{NOT_CONFIRMED}");
     }
 
@@ -3792,9 +3606,6 @@ mod tests {
         }
     }
 
-    // BEP-044: a sign-in after a logout is redeemed through the references
-    // minted from it, and every reference minted before the logout stays
-    // refused.
     #[tokio::test]
     async fn sign_in_after_logout_revives_no_earlier_reference() {
         use bep::boxes::{Boxes, Stance};
@@ -3907,11 +3718,9 @@ mod tests {
             done.expect("logout"),
             LoggedOut::Deleted { confirmed: true }
         );
-        // Every reference is refused at its next request.
         assert!(!admitted("b1", &before_1), "refused after logout");
         assert!(!admitted("b2", &before_2), "refused after logout");
 
-        // The same account signs in again: a new instance.
         let (second, _, _) = login_with(&keychain.0, &gh, None, true, &no_browser).await;
         assert!(second.new_instance);
         assert_ne!(second.metadata.instance, first.metadata.instance);

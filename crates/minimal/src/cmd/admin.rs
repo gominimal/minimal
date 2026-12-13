@@ -1,18 +1,5 @@
 use super::*;
 
-/// Bidirectionally pipe stdio to a daemon UDS socket.
-///
-/// Intended for use as an SSH `ProxyCommand`: ssh writes to our stdin and
-/// reads from our stdout, while we bridge both directions to the UDS.
-/// Without an explicit socket path, ensures the selected daemon is running
-/// and resolves its socket. An owner PID or lock enables the lifetime watch
-/// described by [`owner_gone`]; detecting owner loss closes the socket and
-/// returns successfully.
-///
-/// # Errors
-///
-/// Propagates daemon startup, socket resolution, connection, and bridge I/O
-/// errors. Broken-pipe errors during copying are treated as normal termination.
 pub async fn cmd_proxy(global: &GlobalArgs, args: ProxyArgs) -> Result<(), anyhow::Error> {
     let socket_path = match args.socket {
         Some(socket_path) => socket_path,
@@ -38,16 +25,6 @@ pub async fn cmd_proxy(global: &GlobalArgs, args: ProxyArgs) -> Result<(), anyho
     .await
 }
 
-/// Bridges stdio to the daemon, watching for owner loss when `owner` or
-/// `lock` is supplied (see [`owner_gone`]). With neither, waits only for
-/// [`proxy_bridge`], which drains daemon output after stdin closes.
-/// Detecting owner loss cancels the bridge and returns `Ok(())`, closing
-/// the daemon socket without waiting for pending output.
-///
-/// # Errors
-///
-/// Propagates bridge copy and socket shutdown errors if the bridge finishes
-/// first; broken-pipe copy errors are treated as normal termination.
 async fn proxy_while_owner_lives<I, O>(
     stream: tokio::net::UnixStream,
     stdin: I,
@@ -72,34 +49,20 @@ where
     }
 }
 
-/// How often the proxy looks for its owner.
 const OWNER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Resolves once the `min` process this proxy serves is gone.
 ///
-/// ssh is that process's child and this proxy is ssh's. A `min session exec`
-/// that dies without a chance to take ssh down (SIGKILL, an OOM kill; the
-/// catchable signals are handled in the exec path) leaves both running with
-/// the daemon's socket open, and the daemon, which learns of a lost client
-/// only from its connection closing, keeps the command running — a silent
-/// `sleep` outlived its killed client indefinitely (lab scenario 732).
-/// Polled, since the owner is a grandparent this process cannot wait on.
+/// If `min session exec` dies without taking ssh down (SIGKILL, an OOM kill), ssh and this proxy
+/// keep the daemon socket open. The daemon only learns of a lost client from its connection
+/// closing, so the command would keep running. The owner is a grandparent this process cannot
+/// wait on, so it is polled.
 ///
-/// The lock is the watch: the owner holds an exclusive `flock` on `lock`
-/// for its life, and the kernel releases it when the process's descriptors
-/// close at exit — before any reaping, so a SIGKILLed owner its parent has
-/// not waited on reads as gone too. The path is unique to that one process
-/// (pid and start time), so a recycled pid names a different file. The pid
-/// is the fallback where no lock was handed (an older `min`): gone when
-/// `kill(pid, 0)` finds nothing or, on Linux, when the process is a zombie
-/// (`EPERM` is alive). A pid that does not fit a `pid_t` names no process
+/// The owner holds an exclusive `flock` on `lock` for its life, and the kernel releases it when
+/// the process's descriptors close at exit, before any reaping. The path is unique to that
+/// process (pid and start time), so a recycled pid names a different file. The pid is the
+/// fallback where no lock was handed over. A pid that does not fit a `pid_t` names no process
 /// and reads as gone.
-///
-/// Checks immediately, then every 250 ms. When `lock` is supplied, ignores
-/// the PID and resolves if the file cannot be opened for any reason or its
-/// lock can be acquired; lock-acquisition errors keep the watch running.
-/// With no lock and no usable PID, resolves immediately. Filesystem and
-/// process-probe errors are handled by the watch and do not reach callers.
 async fn owner_gone(pid: Option<u32>, lock: Option<PathBuf>) {
     let pid = pid.and_then(|pid| i32::try_from(pid).ok().map(nix::unistd::Pid::from_raw));
     loop {
@@ -115,7 +78,6 @@ async fn owner_gone(pid: Option<u32>, lock: Option<PathBuf>) {
             return;
         }
         if lock.is_none() && pid.is_none() {
-            // A pid that fit no `pid_t` and no lock: nothing to watch.
             return;
         }
         tokio::time::sleep(OWNER_POLL).await;
@@ -124,8 +86,6 @@ async fn owner_gone(pid: Option<u32>, lock: Option<PathBuf>) {
 
 /// Whether a pid no longer names a live process: nothing answers to it, or
 /// (Linux) it is a zombie, exited and not yet reaped by its parent.
-/// Signal-probe errors other than `ESRCH` do not establish process loss;
-/// an unreadable or unrecognized Linux proc status is also inconclusive.
 fn pid_gone(pid: nix::unistd::Pid) -> bool {
     if matches!(
         nix::sys::signal::kill(pid, None),
@@ -146,14 +106,8 @@ fn pid_gone(pid: nix::unistd::Pid) -> bool {
     false
 }
 
-/// Returns `true` if the owner's lock file is gone (the owner unlinked it on
-/// its way out) or its exclusive `flock` can be acquired. Any other error,
-/// opening the file (`EACCES`, `EMFILE`) or taking the lock, returns `false`:
-/// a watch that cannot tell keeps watching, rather than ending a live attach
-/// over a transient fault of its own.
-///
-/// On acquiring the lock, attempts to unlink its file while still holding
-/// the lock, then releases it. An unlink failure does not change the result.
+/// Returns `true` if the owner's lock file is gone or its exclusive `flock` can be acquired.
+/// Any other error returns `false`, so a transient fault does not end a live attach.
 fn owner_lock_is_free(path: &std::path::Path) -> bool {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -180,9 +134,8 @@ mod owner_watch_tests {
     use std::time::Duration;
     use tokio::io::AsyncReadExt as _;
 
-    /// A SIGKILLed owner its parent has not reaped is a zombie, which
-    /// `kill(pid, 0)` still answers for: the pid watch reads it as gone
-    /// anyway. The child is reaped only after the assertion.
+    /// A SIGKILLed owner its parent has not reaped is a zombie, which `kill(pid, 0)` still
+    /// answers for.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_zombie_owner_reads_as_gone() {
@@ -198,9 +151,6 @@ mod owner_watch_tests {
         child.wait().expect("sleep is reaped");
     }
 
-    /// The path the fix relies on end to end: while the owner holds its
-    /// lock the proxy bridges, and once the lock is released the proxy
-    /// returns and the daemon side of the socket reads EOF.
     #[tokio::test]
     async fn the_daemon_reads_eof_once_the_owner_is_gone() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -237,8 +187,6 @@ mod owner_watch_tests {
         assert_eq!(n, 0, "the daemon side should read EOF");
     }
 
-    /// The pid fallback holds while the owner lives and resolves once it is
-    /// gone.
     #[tokio::test]
     async fn the_watch_resolves_when_the_owner_dies() {
         let mut child = std::process::Command::new("sleep")
@@ -259,10 +207,6 @@ mod owner_watch_tests {
             .expect("the watch did not resolve after the owner died");
     }
 
-    /// The lock watch holds while the owner holds its lock and resolves
-    /// once the lock is released — what the kernel does for a process that
-    /// ends any way at all, SIGKILL included. The pid handed beside it is a
-    /// live one (this process), so only the lock can end the watch.
     #[tokio::test]
     async fn the_watch_resolves_when_the_owner_lock_is_released() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -291,17 +235,12 @@ mod owner_watch_tests {
     }
 }
 
-/// Connect to the daemon UDS, retrying a bounded number of times when the
-/// connect is refused.
+/// Connects to the daemon socket, retrying a refused connect.
 ///
-/// A burst of concurrent connects to the daemon socket can overflow the
-/// daemon's accept backlog, so a single refused connect must not fail the
-/// proxy outright. A full backlog surfaces as `ConnectionRefused` on macOS
-/// and as `WouldBlock` (`EAGAIN` from the non-blocking connect) on Linux, so
-/// both are retried. A `NotFound` (no socket file) fails immediately: it
-/// usually means the daemon is not running, but it also covers the short
-/// unlink-then-bind window of a daemon re-binding its socket, which this
-/// helper does not retry.
+/// A burst of concurrent connects can overflow the daemon's accept backlog. That surfaces as
+/// `ConnectionRefused` on macOS and as `WouldBlock` (`EAGAIN` from the non-blocking connect) on
+/// Linux, so both are retried. `NotFound` fails immediately, which also covers the
+/// unlink-then-bind window of a daemon re-binding its socket.
 async fn connect_with_retry(socket_path: &str) -> Result<tokio::net::UnixStream, anyhow::Error> {
     let mut last_err = None;
     for _ in 0..client::CONNECT_RETRIES {
@@ -325,13 +264,10 @@ async fn connect_with_retry(socket_path: &str) -> Result<tokio::net::UnixStream,
         .with_context(|| format!("connect to {}", socket_path))
 }
 
-/// Bridge proxy stdio to the daemon socket until either side closes.
+/// Bridges proxy stdio to the daemon socket until either side closes.
 ///
-/// The socket half (`from_sock`) reaching EOF means the daemon has torn the
-/// socket down; returning then — instead of waiting on stdin, which the
-/// driving `ssh` holds open indefinitely — is what keeps the proxy from
-/// lingering against a dead socket. When stdin closes first, its write half
-/// is shut down and any remaining daemon output is drained before exit.
+/// Returns when the socket reaches EOF without waiting on stdin, which the driving `ssh` holds
+/// open indefinitely.
 pub(crate) async fn proxy_bridge<I, O>(
     stream: tokio::net::UnixStream,
     mut stdin: I,
@@ -372,14 +308,10 @@ where
     Ok(())
 }
 
-/// Treat a `BrokenPipe` from the socket-to-stdout copy as normal termination.
+/// Maps a `BrokenPipe` from the socket-to-stdout copy to a zero-byte success.
 ///
-/// The reader on the downstream side may close the pipe before the copy
-/// finishes (for example `yes | ssh host 'cmd'`, where `cmd` never reads
-/// stdin): the peer tears the stream down and `tokio::io::copy` reports
-/// `BrokenPipe`. That is not a proxy failure, so it is mapped to a
-/// successful zero-byte copy instead of surfacing `error: proxy: Broken
-/// pipe (os error 32)`.
+/// The downstream reader can close early (for example `yes | ssh host 'cmd'` where `cmd` never
+/// reads stdin), which would otherwise surface as `error: proxy: Broken pipe (os error 32)`.
 fn ignore_broken_pipe(result: std::io::Result<u64>) -> std::io::Result<u64> {
     match result {
         Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
@@ -390,15 +322,8 @@ fn ignore_broken_pipe(result: std::io::Result<u64>) -> std::io::Result<u64> {
     }
 }
 
-/// The local mesh-enrolment record path. `--minimal-dir` still wins for
-/// the historical "everything lives under the state dir" workflow;
-/// otherwise falls through to the loadout-subsystem's config dir
-/// so `--config-dir` moves the mesh enrolment along with everything
-/// else.
-///
-/// Not gated behind `remote-access`: it is a pure path helper the `min bug`
-/// diagnostic bundle captures regardless of whether the mesh commands are
-/// compiled in.
+/// Not gated behind `remote-access`: the `min bug` diagnostic bundle captures this path whether
+/// or not the mesh commands are compiled in.
 pub fn mesh_enrolment_path(global: &GlobalArgs) -> PathBuf {
     let base = match &global.minimal_dir {
         Some(dir) => dir.clone(),
@@ -407,8 +332,6 @@ pub fn mesh_enrolment_path(global: &GlobalArgs) -> PathBuf {
     base.join("mesh-enrolment")
 }
 
-/// Show this minimald's WireGuard mesh status (R4.6): own public key, the
-/// switch subnets it advertises, and each peer's last handshake.
 #[cfg(feature = "remote-access")]
 pub async fn cmd_mesh_status(global: &GlobalArgs) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
@@ -454,13 +377,8 @@ pub async fn cmd_mesh_status(global: &GlobalArgs) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// Record this machine's enrolment into a remote minimald's mesh (R4.3, v1
-/// manual key exchange) and print the steps to complete the key swap.
 #[cfg(feature = "remote-access")]
 pub fn cmd_mesh_join(global: &GlobalArgs, args: MeshJoinArgs) -> Result<(), anyhow::Error> {
-    // Validate the endpoint at the point of entry so a typo never lands a bad
-    // enrolment on disk for a later consumer to choke on. The CLI contract is
-    // `host:port`; require a non-empty host and a parseable u16 port.
     let Some((host, port)) = args.address.rsplit_once(':') else {
         bail!("mesh join address must be host:port, e.g. mesh.example.com:51820")
     };
@@ -489,8 +407,6 @@ pub fn cmd_mesh_join(global: &GlobalArgs, args: MeshJoinArgs) -> Result<(), anyh
     Ok(())
 }
 
-/// Drop this machine's local mesh enrolment (R4.3). Remote peer entries are
-/// removed on the remote host (manual v1).
 #[cfg(feature = "remote-access")]
 pub fn cmd_mesh_leave(global: &GlobalArgs) -> Result<(), anyhow::Error> {
     let path = mesh_enrolment_path(global);
@@ -510,32 +426,15 @@ pub fn cmd_mesh_leave(global: &GlobalArgs) -> Result<(), anyhow::Error> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Build-system commands (local, no daemon).
-//
-// These mirror the legacy `minimal` binary's `init`, `add`, and `update`
-// subcommands. They operate directly against the local package graph,
-// VCS checkouts, and `minimal.toml` — they do not go through minimald.
-// -----------------------------------------------------------------------
-
-/// Draw the client's activity spinner on stderr for `args.seconds`
-/// (or until Ctrl-C), then clear it. Ticks the byte counter as it
-/// runs so the `{bytes}` / `{bytes_per_sec}` placeholders in the
-/// spinner template look alive instead of stuck at zero — makes it
-/// easier to eyeball the animation next to realistic template
-/// content.
 #[cfg(debug_assertions)]
 pub async fn cmd_spin(_global: &GlobalArgs, args: SpinArgs) -> Result<(), anyhow::Error> {
     use std::time::Duration;
     let bar = client::add_spinner_bar("Spinner demo");
     let deadline = tokio::time::sleep(Duration::from_secs(args.seconds));
     tokio::pin!(deadline);
-    // ~80 KB/s of fake throughput. Below indicatif's rate-average
-    // window smoothing so the reported `{bytes_per_sec}` stays
-    // legible instead of dancing every tick.
     let mut fake_throughput = tokio::time::interval(Duration::from_millis(50));
-    // Registered once, outside the loop, for the same reason as `net forward`:
-    // a fresh `ctrl_c()` per iteration can drop a SIGINT between arms.
+    // Registered once, outside the loop: a fresh `ctrl_c()` per iteration can drop a SIGINT
+    // between arms.
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
     loop {
@@ -549,16 +448,10 @@ pub async fn cmd_spin(_global: &GlobalArgs, args: SpinArgs) -> Result<(), anyhow
     Ok(())
 }
 
-/// Print CLI and daemon version information.
+/// Prints CLI and daemon versions. Does not autospawn the daemon, so it never starts a VM.
 ///
-/// Always shows the CLI version. If the daemon is reachable, also shows
-/// the daemon version and stdlib version. Unlike other commands, this does
-/// not autospawn the daemon — it is a lightweight diagnostic that should
-/// report versions without starting a VM.
-///
-/// The output goes to the caller's writer rather than to stdout directly,
-/// so a reader that has gone away (e.g. `min version | head -1`) surfaces
-/// as a broken-pipe error instead of a `println!` panic.
+/// Output goes to `out` so a reader that has gone away (`min version | head -1`) surfaces as a
+/// broken-pipe error instead of a `println!` panic.
 pub async fn cmd_version<W: std::io::Write>(
     global: &GlobalArgs,
     out: &mut W,
@@ -574,9 +467,8 @@ pub async fn cmd_version<W: std::io::Write>(
         }
     };
 
-    // Deliberately not version-gated: reporting the two versions is how an
-    // operator sees a skew at all, so this must answer on a skewed pair rather
-    // than refuse — and the gate's own check is this very RPC.
+    // Runs on every version pair, because it is how an operator sees a skew, and the version
+    // gate itself uses this RPC.
     let mut client = match client::Client::connect(&sock).await {
         Ok(c) => c,
         Err(e) => {
@@ -604,9 +496,6 @@ pub async fn cmd_version<W: std::io::Write>(
 mod tests {
     use super::*;
 
-    /// A refused connect is retried: a listener that comes up after the first
-    /// attempt is still reached, so a burst of concurrent proxies that
-    /// overflows the daemon's accept backlog does not fail spuriously.
     #[tokio::test]
     async fn connect_with_retry_reaches_a_late_listener() {
         let dir = tempfile::tempdir().expect("a temp dir for the socket");
@@ -618,8 +507,6 @@ mod tests {
         let stale = std::os::unix::net::UnixListener::bind(&sock).expect("stale bind");
         drop(stale);
 
-        // A listener comes up after the first refused attempt, exercising the
-        // retry path.
         let bind_sock = sock.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -635,9 +522,6 @@ mod tests {
         drop(stream);
     }
 
-    /// A missing socket path fails immediately: `NotFound` is not retried, so
-    /// a proxy against a daemon that is not running does not hang for the
-    /// full retry window.
     #[tokio::test]
     async fn connect_with_retry_fails_fast_on_missing_socket() {
         let dir = tempfile::tempdir().expect("a temp dir for the socket");
@@ -660,10 +544,8 @@ mod tests {
         );
     }
 
-    /// A would-block connect is retried: on Linux a full accept backlog makes
-    /// the non-blocking connect fail with `EAGAIN` (`WouldBlock`), and a
-    /// listener that drains its backlog after the first attempt is still
-    /// reached.
+    /// On Linux a full accept backlog makes the non-blocking connect fail with `EAGAIN`
+    /// (`WouldBlock`).
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn connect_with_retry_retries_a_would_block_on_a_full_backlog() {
@@ -672,14 +554,12 @@ mod tests {
         let sock_path = sock.to_str().unwrap().to_string();
 
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
-        // Shrink the accept backlog so a couple of connects fill it.
         nix::sys::socket::listen(
             &listener,
             nix::sys::socket::Backlog::new(0).expect("a zero backlog"),
         )
         .expect("shrink the backlog");
 
-        // Fill the backlog until a connect would block.
         let mut held = Vec::new();
         loop {
             match tokio::net::UnixStream::connect(&sock).await {
@@ -692,8 +572,6 @@ mod tests {
             }
         }
 
-        // Drain the backlog after the first retried attempt, then accept the
-        // retried connect too.
         let pending = held.len() + 1;
         let acceptor = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(150));
@@ -710,7 +588,6 @@ mod tests {
         acceptor.join().expect("the acceptor thread");
     }
 
-    /// A downstream writer that fails every write with the given error kind.
     struct FailingWriter(std::io::ErrorKind);
 
     impl tokio::io::AsyncWrite for FailingWriter {
@@ -737,8 +614,6 @@ mod tests {
         }
     }
 
-    /// Write a couple of bytes down the daemon side and then shut it down, so
-    /// the bridge's socket-to-stdout copy has something to deliver.
     fn writing_daemon(mut stream: tokio::net::UnixStream) {
         tokio::spawn(async move {
             stream
@@ -749,7 +624,6 @@ mod tests {
         });
     }
 
-    /// A shared buffer the DEBUG capture subscriber renders into.
     #[derive(Clone, Default)]
     struct DebugLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -768,16 +642,13 @@ mod tests {
     }
 
     impl DebugLog {
-        /// Everything rendered so far.
         fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().expect("the test owns the log")).into_owned()
         }
     }
 
-    /// Capture every DEBUG line the current thread emits while the guard
-    /// lives. The current-thread test runtime drives the bridge on the test's
-    /// own thread, so the thread-local default subscriber sees its lines; no
-    /// global subscriber is installed.
+    /// The current-thread test runtime drives the bridge on the test's own thread, so the
+    /// thread-local default subscriber sees its lines.
     fn capture_debug_lines() -> (DebugLog, tracing::subscriber::DefaultGuard) {
         let log = DebugLog::default();
         let writer = log.clone();
@@ -790,10 +661,6 @@ mod tests {
         (log, guard)
     }
 
-    /// When the downstream reader closes early (BrokenPipe), the bridge treats
-    /// it as normal termination rather than surfacing `error: proxy: Broken
-    /// pipe (os error 32)`. The swallow is still visible as a DEBUG line
-    /// naming the side whose pipe broke.
     #[tokio::test]
     async fn proxy_bridge_exits_quietly_on_broken_pipe() {
         let (bridge, daemon) = tokio::net::UnixStream::pair().expect("socket pair");
@@ -811,8 +678,6 @@ mod tests {
         );
     }
 
-    /// Any error other than BrokenPipe is still surfaced with the `proxy`
-    /// context intact.
     #[tokio::test]
     async fn proxy_bridge_reports_non_broken_pipe_errors() {
         let (bridge, daemon) = tokio::net::UnixStream::pair().expect("socket pair");
@@ -828,12 +693,8 @@ mod tests {
         );
     }
 
-    /// When the daemon stops reading first, the stdin-to-socket copy hits
-    /// `BrokenPipe`. The bridge treats that as normal termination — logged as
-    /// a DEBUG line naming the stdin→daemon side — and still drains the
-    /// daemon's remaining output to stdout instead of failing or truncating
-    /// it. Linux only: there a write to a peer that shut down its read side
-    /// fails with `EPIPE` at once.
+    /// Linux only: there a write to a peer that shut down its read side fails with `EPIPE` at
+    /// once.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn proxy_bridge_drains_daemon_output_after_stdin_broken_pipe() {

@@ -1,8 +1,4 @@
-//! Client-side config-dir resolution and `config.toml` loading.
-//!
-//! Both the loadouts and dirs subsystems route through this module so
-//! `--config-dir`, `paths::minimal_config_dir()`, and the on-disk
-//! `config.toml` layout are all resolved in one place.
+//! Client config-dir resolution, `config.toml` loading, and edits to its `[secret-store-rules]`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,27 +7,17 @@ use boxes::core::bep::{StoreAction, StoreDenySet, StoreRules, check_store_rules}
 
 use crate::GlobalArgs;
 
-/// Resolve `<config>/minimal` on the platform's user config dir,
-/// or the `--config-dir` override if the caller passed one. The
-/// base for both the loadouts subdir and the client config file.
-/// Delegates to `paths::minimal_config_dir_with_override`, which the
-/// attach path also uses, so every reader sees the same layout.
+/// Resolve `<config>/minimal` on the platform's user config dir, or the `--config-dir` override.
 pub fn resolve_minimal_config_dir(global: &GlobalArgs) -> PathBuf {
     paths::minimal_config_dir_with_override(global.config_dir.as_deref())
 }
 
-/// Read the client config once, so both loadout resolution and
-/// compose-option handling see the same values without hitting the
-/// disk twice.
+/// Read the client config, printing each refused `[secret-store-rules]` rule on stderr once per
+/// file in a process.
 ///
-/// It also reads `[secret-store-rules]` and prints each refused rule on
-/// stderr, as [`read_client_config_and_store_rules`] does, once per file
-/// in a process. These callers use no store rules, so an organization
-/// file that is not read or does not parse does not fail them: its error
-/// prints once on stderr and its rules are left out. Box creation reads
-/// the rules for a box that declares a store reference through
-/// [`read_client_config_and_store_rules`], so this reader never decides
-/// a store reference.
+/// An organization file that is not read or does not parse does not fail this reader. Its error
+/// prints once and its rules are left out. This reader never decides a store reference, which
+/// [`read_client_config_and_store_rules`] does.
 pub fn read_client_config(
     global: &GlobalArgs,
 ) -> Result<boxes::client::config::Config, anyhow::Error> {
@@ -40,10 +26,8 @@ pub fn read_client_config(
     Ok(config)
 }
 
-/// [`read_client_config`], returning the organization-file error and the
-/// refused store rules as lines for the caller to show, and printing
-/// nothing: the `min dash` TUI owns the screen. A line is returned on the
-/// first read in a process only, as [`read_client_config`] prints it.
+/// [`read_client_config`], returning the organization-file error and the refused store rules as
+/// lines instead of printing them, because the `min dash` TUI owns the screen.
 pub fn read_client_config_with_diagnostics(
     global: &GlobalArgs,
 ) -> Result<(boxes::client::config::Config, Vec<String>), anyhow::Error> {
@@ -58,20 +42,17 @@ fn print_lines(lines: &[String]) {
     }
 }
 
-/// Read the client config and the `[secret-store-rules]` of the user and
-/// the organization client configuration. Each rule the deny set refuses
-/// is printed on stderr, naming its file, and left out of the
-/// returned rules. A user rule replaces the fields of an organization rule
-/// for the same item, but keeps the stricter of the two actions, as
-/// [`boxes::client::config::merge_store_rules`] says. A rule that the deny set refuses still sets
-/// that floor. An item that has only refused rules gets a `deny` rule with
-/// no upstream, so a store reference to it is denied. The refusals of a file print on its first
-/// read in a process only, so a command that reads the config more than
-/// once prints each one once.
+/// Read the client config and the `[secret-store-rules]` of the user and the organization client
+/// configuration. Each rule the deny set refuses is printed on stderr, naming its file, and left
+/// out of the returned rules. A refusal prints on its file's first read in a process only.
 ///
-/// Use this reader, and not [`read_client_config`], on a path that
-/// enforces store consent or store references. It fails closed on an
-/// organization file that is not read or does not parse.
+/// A user rule replaces the fields of an organization rule for the same item but keeps the
+/// stricter action, as [`boxes::client::config::merge_store_rules`] says. A refused rule still
+/// sets that floor. An item with only refused rules gets a `deny` rule with no upstream, so a
+/// store reference to it is denied.
+///
+/// Use this reader, and not [`read_client_config`], on a path that enforces store consent or store
+/// references. It fails closed on an organization file that is not read or does not parse.
 ///
 /// # Errors
 ///
@@ -84,11 +65,9 @@ pub fn read_client_config_and_store_rules(
     Ok((config, rules))
 }
 
-/// [`read_client_config_and_store_rules`], with an organization file that
-/// is not read or does not parse fatal only when `org_required` is set.
-/// The merge is [`boxes::client::config::read_client_store_rules`], the
-/// same one `bep serve` redeems under. It prints nothing: the lines for the
-/// person come back last, each on its first read in a process only.
+/// [`read_client_config_and_store_rules`], where an organization file that is not read or does
+/// not parse is fatal only when `org_required` is set. The merge is the one `bep serve` redeems
+/// under. It prints nothing and returns the lines, each on its first read in a process only.
 fn read_client_and_org_config(
     global: &GlobalArgs,
     org_required: bool,
@@ -115,8 +94,7 @@ fn read_client_and_org_config(
     Ok((read.config, read.rules, lines))
 }
 
-/// On its first call in this process, the text that says the organization
-/// file was not read and that its secret-store rules do not apply.
+/// On its first call in this process, the text saying the organization file was not read.
 fn org_read_error_once(error: &boxes::client::config::ConfigError) -> Option<String> {
     static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     tracing::debug!(file = ORGANIZATION_CONFIG_PATH, %error, "organization config not read");
@@ -130,9 +108,8 @@ fn org_read_error_once(error: &boxes::client::config::ConfigError) -> Option<Str
     ))
 }
 
-/// The refusals in `refused` that name `path`, one line each, on the first
-/// read of `path` in this process only. It logs one debug line naming each
-/// one on every read.
+/// The refusals in `refused` that name `path`, one line each, on the first read of `path` in this
+/// process only. It logs them on every read.
 fn refusals_once(refused: &[boxes::core::bep::StoreRuleRefused], path: &Path) -> Vec<String> {
     static PRINTED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -156,8 +133,8 @@ fn refusals_once(refused: &[boxes::core::bep::StoreRuleRefused], path: &Path) ->
     refused.iter().map(ToString::to_string).collect()
 }
 
-/// Read the client config at `path` and take its `[secret-store-rules]`
-/// out of it. A missing file is the default config with no rules.
+/// Read the client config at `path` and take its `[secret-store-rules]` out of it. A missing file
+/// is the default config with no rules.
 ///
 /// # Errors
 ///
@@ -169,9 +146,8 @@ pub fn read_config_parts(
     boxes::client::config::read_config_parts(path).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Check `rules`, read from `path`, against the deny set. Writes
-/// each refusal to `out` for the person, logs one debug line naming each
-/// refused rule and why, and returns the rules that pass.
+/// Check `rules`, read from `path`, against the deny set. Writes each refusal to `out` and returns
+/// the rules that pass.
 pub fn refuse_store_rules(rules: StoreRules, path: &Path, out: &mut impl Write) -> StoreRules {
     let module_hosts = store_module_hosts();
     let deny = store_deny_set(&module_hosts);
@@ -192,28 +168,24 @@ pub fn refuse_store_rules(rules: StoreRules, path: &Path, out: &mut impl Write) 
     accepted
 }
 
-/// The user-level client configuration file: `config.toml` in the resolved
-/// config dir. `min secret set` writes store rules here and nowhere else.
+/// The user-level client configuration file, the only one `min secret set` writes.
 #[must_use]
 pub fn user_config_path(global: &GlobalArgs) -> PathBuf {
     resolve_minimal_config_dir(global).join("config.toml")
 }
 
-/// What [`write_store_rule`] or [`remove_store_rule`] changed: the file it
-/// wrote, after any symlink, with its bytes before and after the write.
-/// [`restore_config`] puts the old bytes back.
+/// What [`write_store_rule`] or [`remove_store_rule`] changed, for [`restore_config`].
 #[derive(Debug)]
 pub struct ConfigSnapshot {
-    /// The file that was written. A symlinked `config.toml` names its target.
+    /// A symlinked `config.toml` names its target.
     file: PathBuf,
-    /// The bytes before the write, or `None` when there was no file.
+    /// `None` when there was no file.
     before: Option<Vec<u8>>,
-    /// The bytes the write left in the file.
     written: Vec<u8>,
 }
 
-/// The file a write to `path` changes: the target when `path` is a
-/// symlink, so the rename keeps the link. A dangling link stays `path`.
+/// The file a write to `path` changes: the target when `path` is a symlink, so the rename keeps
+/// the link.
 ///
 /// # Errors
 ///
@@ -223,23 +195,16 @@ fn write_target(path: &Path) -> Result<PathBuf, anyhow::Error> {
     write_target_outside(path, Path::new(ORGANIZATION_CONFIG_PATH))
 }
 
-/// Where a write to `path` lands, for comparing two paths. A path that does
-/// not exist yet is resolved through its longest existing ancestor, and the
-/// rest is applied part by part: the write creates each missing directory
-/// as a real one, so a missing directory followed by `..` cancels out,
-/// and a part that exists is resolved before a `..` is applied to
-/// it, so a symlink followed by `..` goes where the kernel goes. The result
-/// is resolved again, so a symlink that the rest reaches after a `..` counts
-/// as well. A path with no existing ancestor is returned with
-/// its `.` and `..` applied by name.
-/// `None` when `passes` run out before the path settles: the guard then
-/// cannot tell where the write lands, and refuses it.
+/// Where a write to `path` lands, for comparing two paths. The part of the path that does not
+/// exist yet is applied part by part, because the write creates each missing directory as a real
+/// one, so a missing directory followed by `..` cancels out. A part that exists is resolved before
+/// a `..` is applied, so a symlink followed by `..` goes where the kernel goes.
+///
+/// `None` when `passes` run out before the path settles, and the guard then refuses the write.
 fn resolved_for_write(path: &Path, passes: usize) -> Option<PathBuf> {
     use std::path::Component;
     let mut current = path.to_path_buf();
-    // Each pass either resolves the path or removes a `..` or `.`, so the
-    // loop ends well within the bound; the bound only guards against a
-    // filesystem that changes under it.
+    // The bound only guards against a filesystem that changes under the loop.
     for _ in 0..passes {
         if let Ok(real) = std::fs::canonicalize(&current) {
             return Some(real);
@@ -257,10 +222,6 @@ fn resolved_for_write(path: &Path, passes: usize) -> Option<PathBuf> {
         let mut next = base;
         for part in rest {
             match part {
-                // The kernel follows a symlink before it applies the `..`
-                // after it, so a part that exists is resolved first. A
-                // missing directory is not a symlink, and the write creates
-                // it as a real one, so its `..` cancels it by name.
                 Component::ParentDir => {
                     if let Ok(real) = std::fs::canonicalize(&next) {
                         next = real;
@@ -293,12 +254,9 @@ fn write_target_outside_within(
     organization: &Path,
     passes: usize,
 ) -> Result<PathBuf, anyhow::Error> {
-    // The file the shared writer replaces: the end of any chain of
-    // links, a file that does not exist yet included. The snapshot, and so the
-    // rollback, name that file and never the link.
+    // The snapshot, and so the rollback, name the end of any chain of links and never the link.
     let file = crate::client_file::target_of(path);
-    // A relative path is made absolute first, so a leading `..` past a
-    // missing directory is applied to the working directory and not lost.
+    // A leading `..` past a missing directory must apply to the working directory.
     let absolute = std::path::absolute(&file).map_err(|error| {
         anyhow::anyhow!(
             "min secret refused to write `{}`: its full path could not be worked out \
@@ -332,11 +290,9 @@ fn write_target_outside_within(
     Ok(file)
 }
 
-/// Write `rule` as the `[secret-store-rules.<id>]` rule of the client
-/// configuration at `path`, replacing any rule for `id` there. Every other
-/// line of the file stays as it is. The file is replaced in one rename, so a
-/// failed write leaves the old file. A symlinked file is written at its
-/// target. Returns the file as it was before.
+/// Write `rule` as the `[secret-store-rules.<id>]` rule of the client configuration at `path`,
+/// replacing any rule for `id`. Every other line stays as it is. The file is replaced in one
+/// rename, so a failed write leaves the old file. Returns the file as it was before.
 ///
 /// # Errors
 ///
@@ -387,17 +343,13 @@ pub fn write_store_rule(
     })
 }
 
-/// Remove the `[secret-store-rules.<id>]` rule from the client
-/// configuration at `path` (`min secret rm`). Every other line of the file
-/// stays as it is, and a `[secret-store-rules]` table that the removal
-/// leaves empty goes too. The file is replaced in one rename, so a failed
-/// write leaves the old file. A symlinked file is written at its target.
-/// Returns the file as it was before, or `None` when there is no file or
-/// no rule for `id` in it, and nothing was written.
+/// Remove the `[secret-store-rules.<id>]` rule from the client configuration at `path`. Every
+/// other line stays as it is, and a `[secret-store-rules]` table left empty goes too. Returns the
+/// file as it was before, or `None` when there is no file or no rule for `id` and nothing was
+/// written.
 ///
-/// `confirmed` is the rule the person agreed to remove. The file is read
-/// again here, and a rule for `id` that differs from it stays: the file
-/// changed after the confirmation.
+/// `confirmed` is the rule the person agreed to remove. A rule for `id` that differs from it stays,
+/// because the file changed after the confirmation.
 ///
 /// # Errors
 ///
@@ -453,9 +405,8 @@ pub fn remove_store_rule(
     }))
 }
 
-/// The lines of the `[secret-store-rules.<id>]` section for `rule`, as the
-/// person adds them to a client file that `min` cannot write. A rule
-/// holds the authorities and the injection form of an item and never its value.
+/// The lines of the `[secret-store-rules.<id>]` section for `rule`, for a client file that `min`
+/// cannot write.
 #[must_use]
 pub fn store_rule_lines(id: &str, rule: &boxes::core::bep::StoreRuleConfig) -> Vec<String> {
     let mut rules = toml_edit::Table::new();
@@ -497,9 +448,8 @@ fn store_rule_table(rule: &boxes::core::bep::StoreRuleConfig) -> toml_edit::Tabl
     table
 }
 
-/// Put the file that `snapshot` names back as it was before the write: its
-/// old bytes, or no file when there was none. A file that changed after the
-/// write stays as it is, so no other edit is lost.
+/// Put the file that `snapshot` names back as it was before the write. A file that changed after
+/// the write stays as it is, so no other edit is lost.
 ///
 /// # Errors
 ///
@@ -528,10 +478,9 @@ pub fn restore_config(snapshot: &ConfigSnapshot) -> Result<(), anyhow::Error> {
     }
 }
 
-/// Replace the client file at `path` with `bytes` by the one rule for client
-/// files ([`crate::client_file::replace`]). The error holds a
-/// [`crate::client_file::WriteError`], so a caller tells a file `min` cannot
-/// replace from a write that failed.
+/// Replace the client file at `path` with `bytes` through [`crate::client_file::replace`]. The
+/// error holds a [`crate::client_file::WriteError`], so a caller tells a file `min` cannot replace
+/// from a write that failed.
 fn write_config_bytes(path: &Path, bytes: &[u8]) -> Result<(), anyhow::Error> {
     crate::client_file::replace(path, bytes).map_err(anyhow::Error::new)
 }
@@ -546,9 +495,8 @@ pub fn store_module_hosts() -> Vec<&'static str> {
         .collect()
 }
 
-/// What a store rule or a store reference can never name, over
-/// the module hosts [`store_module_hosts`] gives. Reading the
-/// configuration and creating a box judge against this one set.
+/// What a store rule or a store reference can never name, over the module hosts
+/// [`store_module_hosts`] gives.
 #[must_use]
 pub fn store_deny_set<'a>(module_hosts: &'a [&'a str]) -> StoreDenySet<'a> {
     StoreDenySet {
@@ -558,9 +506,8 @@ pub fn store_deny_set<'a>(module_hosts: &'a [&'a str]) -> StoreDenySet<'a> {
     }
 }
 
-/// Read the user policy from `<config>/minimal/user_policy.toml`.
-/// A missing file returns [`UserPolicy::empty`] — a fresh install
-/// activates fine without needing the file to exist.
+/// Read the user policy from `<config>/minimal/user_policy.toml`. A missing file returns
+/// [`UserPolicy::empty`].
 ///
 /// [`UserPolicy::empty`]: boxes::core::policy::UserPolicy::empty
 pub fn read_user_policy(
@@ -570,16 +517,12 @@ pub fn read_user_policy(
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Absolute path to `user_policy.toml` under the resolved config
-/// dir. Exposed separately so callers that need to save (not just
-/// read) — e.g. after an interactive prompt appends a rule — can
-/// reuse the same resolution.
+/// Absolute path to `user_policy.toml` under the resolved config dir.
 pub fn user_policy_path(global: &GlobalArgs) -> PathBuf {
     resolve_minimal_config_dir(global).join("user_policy.toml")
 }
 
-/// The organization-level client configuration. An administrator writes it,
-/// and it applies to every user of this machine.
+/// The organization-level client configuration, written by an administrator.
 pub use boxes::client::config::ORGANIZATION_CONFIG_PATH;
 
 /// Whether the user or the organization client configuration sets
@@ -594,8 +537,7 @@ pub fn full_breadth_acknowledged(global: &GlobalArgs) -> Result<bool, anyhow::Er
     acknowledged_in(&[user, PathBuf::from(ORGANIZATION_CONFIG_PATH)])
 }
 
-/// Whether any of `paths` sets the acknowledgement. The first file that
-/// sets it decides.
+/// Whether any of `paths` sets the acknowledgement. The first file that sets it decides.
 ///
 /// # Errors
 ///
@@ -610,15 +552,11 @@ pub fn acknowledged_in(paths: &[PathBuf]) -> Result<bool, anyhow::Error> {
     Ok(false)
 }
 
-/// The `trusted_cas` items of the organization and the user client
-/// configuration, the organization's first, each as a table with its one
-/// source, for [`mfile::expand::Layers::client_trusted_cas`]. Both lists
-/// apply: they add up. A relative `file` is made absolute against the
-/// directory of the `config.toml` that names it. A missing file names
-/// none.
+/// The `trusted_cas` items of the organization and the user client configuration, the
+/// organization's first, for [`mfile::expand::Layers::client_trusted_cas`]. The two lists add up.
+/// A relative `file` is made absolute against the directory of the `config.toml` that names it.
 ///
-/// Only `trusted_cas` is read, so a fault in another section of either
-/// file leaves the create to the read that needs that section.
+/// Only `trusted_cas` is read, so a fault in another section is left to the read that needs it.
 ///
 /// # Errors
 ///
@@ -631,9 +569,8 @@ pub fn client_trusted_cas(global: &GlobalArgs) -> Result<Vec<toml::Value>, anyho
     ])
 }
 
-/// A client `config.toml` that does not parse, or whose `trusted_cas` is
-/// not valid. A create that reads it ends with exit 3, the code for invalid
-/// configuration. Its source is the read's error.
+/// A client `config.toml` that does not parse, or whose `trusted_cas` is not valid. A create that
+/// reads it ends with exit 3, the code for invalid configuration.
 #[derive(Debug)]
 pub struct TrustedCasConfigInvalid(pub boxes::client::config::ConfigError);
 
@@ -649,8 +586,7 @@ impl std::error::Error for TrustedCasConfigInvalid {
     }
 }
 
-/// The `trusted_cas` items of each of `paths`, in order, as
-/// [`client_trusted_cas`] reads them.
+/// The `trusted_cas` items of each of `paths`, in order.
 ///
 /// # Errors
 ///
@@ -666,8 +602,7 @@ pub fn trusted_cas_in(paths: &[PathBuf]) -> Result<Vec<toml::Value>, anyhow::Err
         })?;
         let dir = path.parent().unwrap_or_else(|| Path::new("/"));
         for mut item in read {
-            // `~` alone and `~/...` name the home directory. Any other
-            // name, `~certs` included, is relative to the file.
+            // Only `~` and `~/...` name the home directory. `~certs` is relative to the file.
             if let Some(file) = &item.file
                 && !(file == "~" || file.starts_with("~/"))
                 && Path::new(file).is_relative()
@@ -688,9 +623,6 @@ pub fn trusted_cas_in(paths: &[PathBuf]) -> Result<Vec<toml::Value>, anyhow::Err
 mod tests {
     use super::*;
 
-    /// The organization's and the user's `trusted_cas` add up, the
-    /// organization's first, and a relative `file` is relative to the
-    /// directory of the config.toml that names it.
     #[test]
     fn trusted_cas_read_from_both_files_with_relative_files_made_absolute() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -715,8 +647,6 @@ mod tests {
             .iter()
             .map(|item| item.get("file").and_then(toml::Value::as_str))
             .collect();
-        // `~certs` is a name in the file's directory, not the home
-        // directory.
         let relative = org.parent().unwrap().join("certs/ca.pem");
         let tilde_named = org.parent().unwrap().join("~certs/ca.pem");
         assert_eq!(
@@ -736,8 +666,6 @@ mod tests {
         );
         assert_eq!(items[5].get("pem").and_then(toml::Value::as_str), Some("x"));
 
-        // An item with two sources fails the read, naming the file, as an
-        // invalid configuration.
         std::fs::write(&org, "trusted_cas = [{ file = \"a\", pem = \"b\" }]\n").unwrap();
         let err = trusted_cas_in(std::slice::from_ref(&org)).unwrap_err();
         assert!(format!("{err:#}").contains("trusted_cas"), "{err:#}");
@@ -747,9 +675,6 @@ mod tests {
         );
     }
 
-    /// BEP-057: the `[secrets]` table the refusal text names parses through
-    /// the client configuration reader, so `min session` still starts, and
-    /// the acknowledgement reads as set.
     #[test]
     fn secrets_table_reads_through_client_config() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -769,9 +694,6 @@ mod tests {
         assert!(full_breadth_acknowledged(&global).expect("reads"));
     }
 
-    /// BEP-034: a `[secret-store-rules]` table reads through the client
-    /// configuration, and a rule aimed at a GitHub host or the Host header
-    /// is refused by name on stderr and left out.
     #[test]
     fn store_rules_read_through_client_config() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -808,8 +730,6 @@ mod tests {
         );
     }
 
-    /// A config.toml that holds `[secret-store-rules]` still parses through
-    /// the reader the attach path uses, which keeps the rules in `Config`.
     #[test]
     fn store_rules_parse_through_attach_reader() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -841,8 +761,8 @@ mod tests {
         }
     }
 
-    /// BEP-079: the write and the restore go through a symlinked
-    /// `config.toml` to its target, and the link stays a link.
+    /// The write and the restore go through a symlinked `config.toml` to its target, and the link
+    /// stays a link.
     #[cfg(unix)]
     #[test]
     fn secret_set_partial_failure_restores_both_through_symlink() {
@@ -873,8 +793,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "# mine\n");
     }
 
-    // A user configuration that is the organization's file, by a symlink
-    // or by its own path, is never written; an ordinary symlink is.
     #[test]
     fn write_target_refuses_the_organization_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -899,9 +817,6 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
 
-        // A user directory that links to the organization's directory, with
-        // no organization file yet, is refused before the file is created;
-        // a missing file in a directory of the user's own is not.
         let org_dir = dir.path().join("etc-minimal");
         std::fs::create_dir(&org_dir).unwrap();
         let user_dir = dir.path().join("user-minimal");
@@ -920,11 +835,8 @@ mod tests {
         );
     }
 
-    // A path that reaches the organization file through a directory
-    // that does not exist yet and `..` is refused. The write creates the
-    // missing directory, so the path would land on the organization file.
-    // A symlink reached after the `..` counts too, and a missing directory
-    // of the user's own is still allowed.
+    // The write creates the missing directory, so a path through it and `..` lands on the
+    // organization file.
     #[test]
     fn write_target_refuses_the_organization_file_through_a_missing_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -953,8 +865,7 @@ mod tests {
             .join("..")
             .join("org-link")
             .join("config.toml");
-        // A symlink followed by `..`: the kernel follows the link first, so
-        // `link-to-child/..` is the organization directory, not `dir`.
+        // The kernel follows the link first, so `link-to-child/..` is the organization directory.
         let child = org_dir.join("child");
         std::fs::create_dir(&child).unwrap();
         let link_to_child = dir.path().join("link-to-child");
@@ -975,10 +886,8 @@ mod tests {
             );
         }
         assert!(!org_dir.join("not-created").exists());
-        // A relative path from the working directory: a missing first
-        // directory, then one `..` for it and one for each component of the
-        // working directory below the root, then the organization file's
-        // own components. The test does not change the working directory.
+        // One `..` for the missing directory and one for each component of the working directory,
+        // then the organization file's own components.
         let cwd = std::env::current_dir().unwrap();
         let depth = cwd
             .components()
@@ -1000,8 +909,7 @@ mod tests {
             "{}: {err:#}",
             relative.display()
         );
-        // A path whose full path cannot be worked out is refused, naming
-        // --config-dir: `std::path::absolute` refuses an empty path.
+        // `std::path::absolute` refuses an empty path.
         let err = write_target_outside(Path::new(""), &organization).expect_err("refused");
         let text = format!("{err:#}");
         assert!(
@@ -1016,8 +924,6 @@ mod tests {
         );
         let own = dir.path().join("home").join("not-yet").join("config.toml");
         assert!(write_target_outside(&own, &organization).is_ok());
-        // A path the resolver cannot settle within its passes is refused:
-        // the guard does not compare a half-resolved path.
         let err = write_target_outside_within(&own, &organization, 0).expect_err("refused");
         assert_eq!(
             format!("{err:#}"),
@@ -1032,8 +938,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
     }
 
-    // `min secret rm`: the last rule goes with its table, other settings
-    // stay, and a file or rule that is not there changes nothing.
     #[test]
     fn remove_store_rule_keeps_other_settings() {
         let dir = tempfile::tempdir().unwrap();
@@ -1064,8 +968,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
-    // BEP-053: a rule that changed after the confirmation stays, and the
-    // file is not written.
     #[test]
     fn remove_store_rule_keeps_a_rule_changed_after_confirmation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1086,8 +988,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
-    /// BEP-079: an edit made after the rule write is not lost by the
-    /// restore. The restore refuses and names the file.
     #[test]
     fn secret_set_partial_failure_restores_both_keeps_later_edit() {
         let dir = tempfile::tempdir().unwrap();

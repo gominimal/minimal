@@ -4,11 +4,8 @@ use super::*;
 /// (`<project>/minimal.toml`) or `.minimal/`
 /// (`<project>/.minimal/minimal.toml`) layout.
 ///
-/// Uses [`mfile::File::from_dir`] — the same resolver the CLI loads config
-/// with — rather than a naive `join(MFILE_NAME)`, so detection matches the
-/// path the init writer would target and we never scaffold over a config
-/// living under `.minimal/`. Any outcome other than [`mfile::Error::NotFound`]
-/// (including a present-but-malformed file) counts as "exists".
+/// Uses [`mfile::File::from_dir`], so a config under `.minimal/` is found too. Any outcome other
+/// than [`mfile::Error::NotFound`], including a malformed file, counts as present.
 pub(crate) fn project_has_mfile(project_path: &camino::Utf8Path) -> bool {
     !matches!(
         mfile::File::from_dir(project_path.as_std_path()),
@@ -16,20 +13,10 @@ pub(crate) fn project_has_mfile(project_path: &camino::Utf8Path) -> bool {
     )
 }
 
-/// Offer to initialize a `minimal.toml` at the project path when it has
-/// none, on the way into an activation or a `min add`.
+/// Offers to create a `minimal.toml` at the project path when it has none.
 ///
-/// Purely an offer: declining or skipping returns `Ok` and leaves the
-/// project untouched. `decline_notice`, when `Some`, is printed in that
-/// case. `min session start` passes the session-specific wording; `min
-/// add` passes `None` and reports its own `min init` hint if the project
-/// still has no config afterwards.
-///
-/// The daemon never reads this path — it is a path on the *client's*
-/// machine — and fabricates a default shell-stack `minimal.toml` inside the
-/// session's own workspace instead, so a session comes up either way.
-/// Scaffolding here is a convenience for the interactive case (the project
-/// gets a real config it can grow), not a precondition.
+/// Declining or skipping returns `Ok` and leaves the project untouched. `decline_notice`, when
+/// `Some`, is printed in that case.
 pub(crate) fn offer_mfile_scaffold(
     project_path: &camino::Utf8Path,
     global: &GlobalArgs,
@@ -40,18 +27,14 @@ pub(crate) fn offer_mfile_scaffold(
     }
 
     // Off a terminal with no notice to give, the caller's own error says
-    // there is no file, so this line would only say it twice (#4006).
+    // there is no file, so this line would only say it twice.
     let can_ask = !global.no_input && std::io::stdin().is_terminal();
     if can_ask || decline_notice.is_some() {
         eprintln!("\nNo {} found at {}.", mfile::MFILE_NAME, project_path);
     }
 
-    // `confirm` treats empty/EOF input as "yes", so on non-interactive
-    // stdin (CI, pipes, agents) it would silently default this scaffold to
-    // "yes" — and, when a config is discovered under `.minimal/`, the init
-    // writer would clobber it. Only prompt on a real terminal that hasn't
-    // been told to skip prompts (--no-input); anywhere else (and on a
-    // declined prompt) carry on without scaffolding.
+    // `confirm` treats empty/EOF input as "yes", so on non-interactive stdin it would default this
+    // scaffold to "yes" and could overwrite a config discovered under `.minimal/`.
     if global.no_input
         || !std::io::stdin().is_terminal()
         || !confirm("Would you like to create one?", true)?
@@ -74,25 +57,21 @@ pub(crate) fn offer_mfile_scaffold(
             .build()
             .map_err(|e| anyhow::anyhow!("{e}"))?
     };
-    // stderr, unlike `cmd_init`: this scaffold runs inside `min activate`,
-    // whose stdout is reserved for the bare session id that scripted callers
-    // read (`id=$(min activate)`). A result line on stdout here would land
-    // ahead of that id and corrupt the capture.
+    // stderr, unlike `cmd_init`: stdout of `min activate` carries only the bare session id that
+    // scripted callers capture (`id=$(min activate)`).
     if let Some(line) = run_init_flow(config, false, false, true)?.result_line() {
         eprintln!("{line}");
     }
     Ok(())
 }
 
-/// Resolves the directory whose tree should be uploaded as the session
-/// workspace, walking up from `dir` to the nearest `minimal.toml` and using
-/// its repo root. Falls back to `dir` itself when no mfile is found, so a
-/// project without one still activates — the daemon fabricates a default
-/// config inside the session workspace. Any other mfile error (malformed
-/// TOML, I/O) is propagated: a broken config in an ancestor should fail
-/// loudly rather than silently uploading a subdir with no config.
+/// Resolves the directory to upload as the session workspace: the repo root of the nearest
+/// `minimal.toml` found walking up from `dir`, or `dir` itself when there is none. A project
+/// without one still activates, because the daemon writes a default `minimal.toml` into the
+/// session workspace.
 ///
-/// It prints the file's legacy-table hints and unknown-field warnings on
+/// Any other mfile error is returned, so a broken config in an ancestor fails instead of uploading
+/// a subdirectory without it. Prints the file's legacy-table hints and unknown-field warnings on
 /// stderr. `min dash` calls [`resolve_upload_root_quiet`] instead.
 pub(crate) fn resolve_upload_root(
     dir: &camino::Utf8Path,
@@ -145,12 +124,9 @@ fn resolve_upload_root_and_diagnostics(
 /// at `root`. Zero when there is no mfile there, no `[session]` block, or
 /// the block declares none.
 ///
-/// The project's hooks reach the daemon only inside the workspace tree
-/// upload — the daemon composes them from the uploaded `minimal.toml` — so
-/// this count is exactly what a skipped upload would silently discard. A
-/// malformed mfile is already rejected by [`resolve_upload_root`] before
-/// this runs, so any load error here can only mean "no readable hooks to
-/// lose" and maps to zero rather than a second failure surface.
+/// The hooks reach the daemon only inside the uploaded `minimal.toml`, so this is what a skipped
+/// upload would drop. A malformed file was already rejected by [`resolve_upload_root`], so a load
+/// error here maps to zero.
 pub(crate) fn project_lifecycle_hook_count(root: &camino::Utf8Path) -> usize {
     // Quiet: `min dash` calls this too, and the load before it printed or
     // returned any hint.
@@ -160,10 +136,8 @@ pub(crate) fn project_lifecycle_hook_count(root: &camino::Utf8Path) -> usize {
     }
 }
 
-/// What [`decide_workspace_upload`] decided to do about the workspace upload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadDecision {
-    /// Upload from the resolved root.
     Upload,
     /// Empty dir or `$HOME`: skip silently.
     SkipEmptyOrHome,
@@ -171,30 +145,23 @@ pub enum UploadDecision {
     SkipUndeclared,
     /// Non-VCS, no `minimal.toml`, interactive: confirm before uploading.
     Confirm,
-    /// The user answered that confirm with no: nothing is uploaded and the
-    /// session starts on an empty workspace. Kept apart from
-    /// [`Self::SkipUndeclared`], the *headless* skip, which is nobody's
-    /// choice: a deliberate decline is never refused, and never reads as one.
+    /// The user answered the confirm with no, and the session starts on an empty workspace.
+    /// Unlike [`Self::SkipUndeclared`], this is never refused.
     Declined,
 }
 
-/// The upload decision, resolved from inputs that need no TTY. [`resolve_upload_root`]
-/// already ran, so this folds the empty/`$HOME` carve-out and
-/// [`file_upload::upload_gate`] into one value the callers can act on: the
-/// interactive `Confirm` case is resolved by the caller (the CLI prompts, the
-/// dashboard asks its own UI), and nothing here touches the daemon.
+/// Folds the empty/`$HOME` carve-out and [`file_upload::upload_gate`] into one value. Needs no
+/// TTY: the caller resolves `Confirm`.
 ///
-/// `home` is the reader for `$HOME`, passed in rather than read here so the
-/// carve-out is testable off this machine's own home directory.
+/// `home` is passed in so the carve-out is testable.
 pub(crate) fn decide_workspace_upload(
     root: &camino::Utf8Path,
     headless: bool,
     home: Option<&std::path::Path>,
 ) -> UploadDecision {
-    // An empty box has nothing to sync, and `$HOME` — even when non-empty or
-    // itself a VCS root — is far too much to bulk-upload on a stray keystroke.
-    // A `$HOME` that is itself a declared project loses its hooks here; the callers refuse over that count rather than let the
-    // session come up without them.
+    // An empty box has nothing to sync, and `$HOME` is too much to bulk-upload on a stray
+    // keystroke, even when it is a VCS root. A `$HOME` that is itself a declared project loses
+    // its hooks here, so the callers refuse over that count.
     if file_upload::is_empty_or_home(root.as_std_path(), home) {
         return UploadDecision::SkipEmptyOrHome;
     }
@@ -209,46 +176,30 @@ pub(crate) fn decide_workspace_upload(
     }
 }
 
-/// Which upload transport the caller wants: the CLI's spinner bar while the
-/// tree streams, or the bar-free path a screen-owning caller (the `min dash`
-/// TUI) needs. The bar reports wire bytes, not a fraction — there is no
-/// percentage to render — so this is the only presentation the mechanism
-/// still owns; the notices are the caller's to render.
+/// `Quiet` is for a caller that owns the screen, such as the `min dash` TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UploadProgress {
     Bar,
     Quiet,
 }
 
-/// What [`run_workspace_upload`] did, for the caller to report in its own way:
-/// the CLI renders it on stderr, the `min dash` TUI on its own screen. The
-/// shared step prints nothing itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceUpload {
-    /// The workspace tree was streamed to the daemon.
     Uploaded,
-    /// An empty directory or `$HOME`: nothing to sync. `dropped_hooks` counts
-    /// the lifecycle hooks declared at the root, because a `$HOME` that is
-    /// itself a declared project has its `minimal.toml` skipped with the tree
-    /// — and that file is the only thing that carries them to the daemon. The
-    /// refusing callers will not create a session without them.
-    SkippedEmptyOrHome { dropped_hooks: usize },
-    /// An undeclared non-VCS root was not uploaded. It has no `minimal.toml`
-    /// (a root that carries one uploads), so it declares no hooks and this
-    /// skip cannot drop any: it warns, and never refuses.
+    /// `dropped_hooks` counts the lifecycle hooks declared at the root. A `$HOME` that is itself a
+    /// declared project skips its `minimal.toml`, the only carrier of those hooks to the daemon.
+    SkippedEmptyOrHome {
+        dropped_hooks: usize,
+    },
+    /// The root has no `minimal.toml`, so it declares no hooks and this skip never refuses.
     SkippedUndeclared,
-    /// The interactive confirm was declined.
     Declined,
 }
 
-/// Runs [`UploadDecision`] against the daemon: resolves the interactive
-/// `Confirm` through `ask`, then streams the workspace or reports the skip.
-/// Pure mechanism — it prints nothing; `progress` picks the transport and the
-/// caller renders the returned [`WorkspaceUpload`].
+/// Runs [`UploadDecision`] against the daemon, resolving `Confirm` through `ask`. Prints nothing.
 ///
-/// The upload's failure is returned to the caller, which owns the teardown
-/// (`withdraw_box_row` for the CLI, `AbortSession` for the dashboard) — the
-/// session exists on the daemon by the time this runs.
+/// An upload failure is returned for the caller to tear down the session, which already exists on
+/// the daemon.
 pub(crate) async fn run_workspace_upload(
     client: &mut client::Client,
     id: boxes::SessionId,
@@ -269,15 +220,12 @@ pub(crate) async fn run_workspace_upload(
                 Ok(WorkspaceUpload::Declined)
             }
         }
-        // The confirm was answered before this ran, by a caller that owns
-        // the prompt (the `min dash` TUI); the answer needs no daemon.
+        // A caller that owns the prompt (the `min dash` TUI) already answered the confirm.
         UploadDecision::Declined => Ok(WorkspaceUpload::Declined),
         UploadDecision::Upload => upload_workspace(client, id, root, progress).await,
     }
 }
 
-/// Streams the workspace tree, mapped onto [`WorkspaceUpload`] with the shared
-/// failure context.
 async fn upload_workspace(
     client: &mut client::Client,
     id: boxes::SessionId,
@@ -331,9 +279,8 @@ fn printable(s: &str) -> String {
         .collect()
 }
 
-/// The notice that the upload root resolved above the invocation directory —
-/// `min activate ./subdir` uploads the whole project — shared by the CLI
-/// callers so the wording cannot drift. `None` when the two are the same.
+/// The notice that the upload root resolved above the invocation directory. `None` when the two
+/// are the same.
 pub(crate) fn resolved_upload_root_notice(
     invoked_from: &camino::Utf8Path,
     root: &camino::Utf8Path,
@@ -342,13 +289,9 @@ pub(crate) fn resolved_upload_root_notice(
         .then(|| format!("Uploading from project root {root} (resolved from {invoked_from})"))
 }
 
-/// The rule of [`report_upload_outcome`]'s refusal, split out for a caller
-/// that words the refusal itself. Every other outcome passes — a
-/// [`WorkspaceUpload::Declined`] is the user's own answer, never an accident
-/// to refuse. `remedy` is the one part of the refusal each caller words for
-/// itself; see [`CLI_DROPPED_HOOKS_REMEDY`]. A caller that has resolved its
-/// decision but not yet created anything refuses through
-/// [`refuse_dropped_hooks_before_create`] instead.
+/// Refuses a [`WorkspaceUpload::SkippedEmptyOrHome`] that dropped lifecycle hooks and passes every
+/// other outcome. `remedy` is the caller's wording, see [`CLI_DROPPED_HOOKS_REMEDY`]. A caller that
+/// has not created anything yet uses [`refuse_dropped_hooks_before_create`].
 pub(crate) fn refuse_dropped_hooks(
     outcome: &WorkspaceUpload,
     root: &camino::Utf8Path,
@@ -367,10 +310,8 @@ pub(crate) fn refuse_dropped_hooks(
     }
 }
 
-/// The refusal [`refuse_dropped_hooks`] applies, decided from the upload
-/// decision alone and so available before the daemon holds anything. A caller
-/// that resolves its decision in its plan step refuses the create there
-/// instead of creating a session and tearing it down.
+/// [`refuse_dropped_hooks`], decided from the upload decision alone, so it can run before the
+/// daemon holds a session.
 pub(crate) fn refuse_dropped_hooks_before_create(
     decision: UploadDecision,
     root: &camino::Utf8Path,
@@ -386,21 +327,12 @@ pub(crate) fn refuse_dropped_hooks_before_create(
     Err(dropped_hooks_error(root, dropped_hooks, remedy))
 }
 
-/// What a refusing CLI caller tells the user of a `$HOME` create: the flag
-/// that starts the box without the hooks on purpose.
 pub(crate) const CLI_DROPPED_HOOKS_REMEDY: &str =
     "Pass `--no-hooks` to start without them deliberately";
 
-/// What `min dash`, which has no `--no-hooks`, tells the user of the same
-/// create: the command that does.
 pub(crate) const DASH_DROPPED_HOOKS_REMEDY: &str =
     "Create the box from a terminal with `min session start --no-hooks` instead";
 
-/// The refusal for the skip that would drop the project's lifecycle hooks,
-/// for the callers that refuse rather than start a box without them. `min
-/// task run` has no upload flag to offer, so it prints the same facts as a
-/// warning instead. `remedy` is the caller's own, because what can be done
-/// about it differs by caller.
 pub(crate) fn dropped_hooks_error(
     root: &camino::Utf8Path,
     dropped_hooks: usize,
@@ -415,24 +347,16 @@ pub(crate) fn dropped_hooks_error(
     )
 }
 
-/// What a caller wants done when a skipped upload would drop the project's
-/// lifecycle hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DroppedHooksPolicy {
-    /// Refuse the activation with the CLI's upload remedy.
     Refuse,
-    /// Warn with the count and continue.
     Warn,
-    /// Say nothing about hooks: the caller already disabled them.
+    /// The caller already disabled the hooks.
     Ignore,
 }
 
-/// Renders a [`WorkspaceUpload`] outcome on `err`, the sink its caller owns:
-/// the CLI's stderr, or a buffer in a test. `policy` selects the caller's
-/// treatment of the `$HOME` skip that would drop lifecycle hooks: activate
-/// refuses unless `--no-hooks` disabled them; task run, which has no upload
-/// flag to offer, warns with the count. `Ok(())` when the session may
-/// proceed.
+/// Renders a [`WorkspaceUpload`] outcome on `err`. `policy` is the caller's treatment of a
+/// `$HOME` skip that would drop lifecycle hooks.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "a closed stderr has no reader left to tell; the outcome's own \
@@ -453,9 +377,7 @@ pub(crate) fn report_upload_outcome(
         WorkspaceUpload::SkippedEmptyOrHome { dropped_hooks } => {
             let _ = writeln!(err, "Starting with an empty box (nothing here to sync)");
             if dropped_hooks > 0 && policy == DroppedHooksPolicy::Warn {
-                // Name the hooks so the warning does not read as a healthy
-                // start. `Refuse` returned above, and `Ignore` belongs to a
-                // caller that already disabled them.
+                // Name the hooks so the warning does not read as a healthy start.
                 let _ = writeln!(
                     err,
                     "{dropped_hooks} lifecycle hook(s) declared in {} will not run: \
@@ -483,11 +405,8 @@ pub(crate) fn report_upload_outcome(
     }
 }
 
-/// The CLI's whole workspace-upload step: the resolved-root notice, the
-/// interactive confirm, the spinner-bar transport, and the outcome's stderr
-/// lines. `decision` comes from the caller's plan step and `policy` is its
-/// treatment of an empty-or-`$HOME` skip that would drop the project's
-/// hooks. The failure is returned for the caller to tear the session down.
+/// The CLI's workspace-upload step: notice, confirm, spinner bar and stderr lines. The failure is
+/// returned for the caller to tear the session down.
 pub(crate) async fn cli_workspace_upload(
     client: &mut client::Client,
     id: boxes::SessionId,
@@ -496,8 +415,6 @@ pub(crate) async fn cli_workspace_upload(
     decision: UploadDecision,
     policy: DroppedHooksPolicy,
 ) -> Result<(), anyhow::Error> {
-    // The resolved-root notice is CLI presentation, and precedes the upload
-    // bar it explains.
     if decision != UploadDecision::SkipEmptyOrHome
         && let Some(notice) = resolved_upload_root_notice(invoked_from, root)
     {
@@ -523,7 +440,6 @@ pub(crate) async fn cli_workspace_upload(
     report_upload_outcome(outcome, root, policy, &mut std::io::stderr())
 }
 
-/// Build an `mctx::Config` from the shared global args.
 pub fn build_config(global: &GlobalArgs) -> Result<mctx::Config, mctx::Error> {
     let mut builder = mctx::ConfigBuilder::new();
     if let Some(dir) = &global.minimal_dir {
@@ -535,22 +451,15 @@ pub fn build_config(global: &GlobalArgs) -> Result<mctx::Config, mctx::Error> {
     Ok(builder.build()?)
 }
 
-/// What [`run_init_flow`] did. Returned rather than printed because the two
-/// callers publish it on different streams: `min init` puts the line on
-/// stdout — it is that command's whole scriptable result — while
-/// `min activate`'s scaffold offer keeps it on stderr, where stdout carries
-/// only the session id (see [`activate_box`]).
+/// Returned rather than printed: `min init` prints the line on stdout, but `min activate`'s
+/// scaffold offer prints it on stderr, where stdout carries only the session id.
 pub(crate) enum InitOutcome {
-    /// The operator declined the confirmation; nothing was written.
     Declined,
-    /// A `minimal.toml` was created at this path.
     Created(std::path::PathBuf),
-    /// An existing `minimal.toml` at this path was overwritten.
     Updated(std::path::PathBuf),
 }
 
 impl InitOutcome {
-    /// The one-line result to report, or `None` when nothing was written.
     fn result_line(&self) -> Option<String> {
         match self {
             Self::Declined => None,
@@ -563,7 +472,6 @@ impl InitOutcome {
         }
     }
 
-    /// The file written, or `None` when nothing was.
     fn path(&self) -> Option<&std::path::Path> {
         match self {
             Self::Declined => None,
@@ -607,15 +515,8 @@ pub(crate) fn init_written_lines(
     )
 }
 
-/// Run the init flow for a given config: detect the project's stack,
-/// generate a `minimal.toml`, show the plan, prompt for confirmation,
-/// and write the file. Shared by `cmd_init` and the `cmd_activate`
-/// missing-mfile prompt.
-///
-/// The file is always written in the entry shape:
-/// [`to_entry_shape`] moves the initializer's session packages into the
-/// `[sessions.default]` session entry, and writes no `[defaults.<type>]`
-/// table.
+/// Detects the project's stack, generates a `minimal.toml`, shows the plan, asks for
+/// confirmation and writes the file in the entry shape ([`to_entry_shape`]).
 pub(crate) fn run_init_flow(
     config: mctx::Config,
     skip_confirm: bool,
@@ -624,10 +525,8 @@ pub(crate) fn run_init_flow(
 ) -> Result<InitOutcome, anyhow::Error> {
     use op::ProjectOp as _;
     let mut env = mctx::ProjectSetup::for_init(config).map_err(|e| anyhow::anyhow!("{e}"))?;
-    // The refusal comes before the plan, which can clone the packages
-    // repository and load its graph: a run that cannot be answered pays
-    // for neither (#4006). The check after the plan covers a file whose
-    // path the plan reads differently.
+    // The refusal comes before the plan, which can clone the packages repository and load its
+    // graph. The check after the plan covers a file whose path the plan reads differently.
     refuse_init_question_off_terminal(&init_toml_path(&env), skip_confirm, force, can_ask)?;
     let plan = op::InitProject
         .run(&mut env)
@@ -645,11 +544,9 @@ pub(crate) fn init_toml_path(env: &impl op::ProjectEnv) -> std::path::PathBuf {
         .unwrap_or_else(|| env.repo_dir().join(mfile::MFILE_NAME))
 }
 
-/// Rule 6 of the output guide: `min init` asks before it writes, and
-/// without a terminal, or with `--no-input`, nothing can answer. Then the
-/// question is an immediate error that names `--yes`, with exit 2, and the
-/// command does not wait (#4006). A file that exists without `--force` is
-/// left to its own refusal, which `--yes` would not answer.
+/// `min init` asks before it writes. Without a terminal, or with `--no-input`, nothing can
+/// answer, so the question is an immediate usage error (exit 2) that names `--yes`. A file that
+/// exists without `--force` is left to its own refusal, which `--yes` would not answer.
 pub(crate) fn refuse_init_question_off_terminal(
     path: &std::path::Path,
     skip_confirm: bool,
@@ -666,10 +563,8 @@ pub(crate) fn refuse_init_question_off_terminal(
     )))
 }
 
-/// The write half of [`run_init_flow`]: convert the initializer's plan to
-/// the entry shape, show it, prompt for confirmation, and write the file.
-/// Split out so a test can drive it without the packages checkout that
-/// [`op::InitProject`] needs.
+/// The write half of [`run_init_flow`], split out so a test can run it without the packages
+/// checkout that [`op::InitProject`] needs.
 pub(crate) fn write_init_plan(
     mut plan: op::InitPlan,
     skip_confirm: bool,
@@ -677,10 +572,8 @@ pub(crate) fn write_init_plan(
 ) -> Result<InitOutcome, anyhow::Error> {
     plan.content = to_entry_shape(&plan.content)?;
 
-    // Overwriting an existing minimal.toml is destructive — no backup is
-    // written — so require an explicit --force rather than let confirm() read
-    // a non-TTY EOF as a silent "yes". Mirrors `min session destroy --all`,
-    // which likewise refuses non-interactively and names the flag to proceed.
+    // Overwriting an existing minimal.toml is destructive and leaves no backup, so require
+    // --force rather than let confirm() read a non-TTY EOF as a silent "yes".
     let exists = plan.toml_path.exists();
     if exists && !force {
         return Err(InitFileExists {
@@ -702,17 +595,14 @@ pub(crate) fn write_init_plan(
         }
     }
 
-    // Whether the file existed under the lock, which decides Created vs
-    // Updated, and whether the edit refused, so the refusal is not wrapped
-    // in the "writing" context meant for I/O errors.
+    // `existed` is read under the lock and decides Created vs Updated. `refused` keeps the
+    // refusal out of the "writing" context meant for I/O errors.
     let mut existed = exists;
     let mut refused = false;
     let written = mfile::File::edit_exclusively::<anyhow::Error>(&plan.toml_path, |content| {
-        // The `exists` check above ran before the lock was taken, so a
-        // concurrent writer (another `min add`/`min update` scaffolding
-        // this file) may have created it since. Re-check under the lock:
-        // clobbering it without --force is the same destructive overwrite
-        // that check exists to prevent.
+        // The `exists` check above ran before the lock was taken, so a concurrent writer may
+        // have created the file since. Clobbering it without --force is the same destructive
+        // overwrite.
         existed = content.is_some();
         if existed && !force {
             refused = true;
@@ -735,18 +625,14 @@ pub(crate) fn write_init_plan(
     })
 }
 
-/// `min init` with no entry found a `minimal.toml` already, and no
-/// `--force`. Its `Display` is the text the refusal always had; a person
-/// reads [`InitFileExists::problem`], which names the two ways on (#4006).
+/// `min init` found a `minimal.toml` already, and no `--force`. A person reads
+/// [`InitFileExists::problem`], which names the two ways on.
 #[derive(Debug)]
 pub struct InitFileExists {
-    /// The file that exists.
     pub path: std::path::PathBuf,
 }
 
 impl InitFileExists {
-    /// The person's text: what exists, then adding an entry to it or
-    /// replacing it.
     #[must_use]
     pub fn problem(&self) -> crate::human_output::Problem {
         let dir = self.path.parent().unwrap_or(&self.path);
@@ -773,7 +659,7 @@ impl std::fmt::Display for InitFileExists {
 impl std::error::Error for InitFileExists {}
 
 /// The message `min init` prints when it gets more than one way to name the
-/// entry's type. The task fixes this text.
+/// entry's type.
 pub const INIT_ONE_TYPE_FLAG: &str = "Pass one of --session, --task or --type.";
 
 /// A refusal from `min init`: the text for the user and the exit code the
@@ -809,12 +695,9 @@ impl std::fmt::Display for InitRefusal {
 
 impl std::error::Error for InitRefusal {}
 
-/// What one `min init` run does.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InitRequest {
-    /// Write a new `minimal.toml` in the entry shape.
     Scaffold,
-    /// Append the entry `entry` of type `box_type`.
     Append { entry: String, box_type: String },
 }
 
@@ -880,15 +763,12 @@ fn check_entry_name(entry: &str) -> Result<(), InitRefusal> {
     Ok(())
 }
 
-/// Rewrite the scaffold that the project initializer generates into the
-/// entry shape: the file declares one session entry,
-/// `[sessions.default]`, so the first `min session start` names its box
-/// after the project. The scaffold writes no `[defaults.<type>]` table.
-/// The keys of the generated `[defaults.session]`, and of a legacy
-/// `[session]`, move into `[sessions.default]` with their values and
-/// order. `[defaults.task]` is removed. `[defaults] state_key`, the
-/// project-wide state key, is kept, as is any other key of `[defaults]`.
-/// `[defaults]` is removed when nothing is left in it.
+/// Rewrites the scaffold of the project initializer into the entry shape: one session entry,
+/// `[sessions.default]`, so the first `min session start` names its box after the project.
+///
+/// The keys of `[defaults.session]` and of a top-level `[session]` move into the entry with their
+/// values and order. `[defaults.task]` is removed. Other `[defaults]` keys, including the
+/// project-wide `state_key`, stay, and `[defaults]` is removed when nothing is left in it.
 pub(crate) fn to_entry_shape(legacy: &str) -> Result<String, anyhow::Error> {
     use toml_edit::{DocumentMut, Item, Table};
     let mut doc: DocumentMut = legacy
@@ -958,8 +838,7 @@ fn resolve_builtin_root(
                 seen.push(current);
                 current = parent;
             }
-            // A declared type with no `extends` is invalid minimal.toml:
-            // exit 3, as for any other validation error.
+            // A declared type with no `extends` is invalid configuration.
             None if declared.is_some() => {
                 return Err(InitRefusal {
                     code: 3,
@@ -1007,12 +886,10 @@ pub(crate) fn append_entry_text(
         ),
     })?;
 
-    // BOX-063: an entry whose type, or whose type's built-in root, is not
-    // session or task is refused with exit 3.
+    // A type whose built-in root is not session or task is refused with exit 3.
     let root = resolve_builtin_root(&doc, entry, box_type)?;
     if root == "build" {
-        // A build box is never written by hand: `min` makes one for each
-        // package build, so no epic tracks the entry.
+        // `min` makes a build box for each package build, so an entry for one is never written.
         return Err(InitRefusal {
             code: 3,
             message: format!(
@@ -1022,7 +899,7 @@ pub(crate) fn append_entry_text(
             ),
         });
     }
-    // BOX-063: the same decision as every entry expansion.
+    // The same test as every entry expansion.
     if !mfile::expand::is_expandable_root(&root) {
         let what = if root == box_type {
             format!("type {box_type} is not supported yet")
@@ -1066,8 +943,8 @@ pub(crate) fn append_entry_text(
         })?;
     let mut table = Table::new();
     table.insert("type", value(box_type));
-    // A task needs a command. The entry gets one that says what to do, so
-    // it runs as written and the person knows to replace it (#4006).
+    // A task needs a command. The placeholder runs as written and tells the person to replace
+    // it.
     if root == boxes::TASK_BOX_TYPE {
         table.insert(TASK_PLACEHOLDER_KEY, value(task_placeholder(entry)));
     }
@@ -1128,8 +1005,7 @@ fn find_init_mfile(
         }
         .into()),
         Err(e @ mfile::Error::IO(..)) => Err(anyhow::Error::new(e).context("reading minimal.toml")),
-        // A file that does not parse or validate is invalid configuration:
-        // exit 3, as the architecture's exit-code table fixes it.
+        // A file that does not parse or validate is invalid configuration, exit 3.
         Err(e) => {
             let file = located_init_mfile(dir, search_ancestors)
                 .map_or_else(|| "minimal.toml".to_string(), |p| p.display().to_string());
@@ -1146,15 +1022,15 @@ fn find_init_mfile(
     }
 }
 
-/// The `minimal.toml` path that [`find_init_mfile`] read, found by the
-/// same search as `mfile::File::from_dir` and `from_dir_recursive`, so a
-/// refusal can name a file whose parse error does not carry its path.
 /// The `minimal.toml` a command in `dir` reads: in `dir` or a folder above
 /// it, as `mfile::File::from_dir_recursive` finds it.
 pub(crate) fn located_mfile(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     located_init_mfile(dir, true)
 }
 
+/// The `minimal.toml` that [`find_init_mfile`] read, found by the same search as
+/// `mfile::File::from_dir` and `from_dir_recursive`, so a refusal can name a file whose parse
+/// error does not carry its path.
 fn located_init_mfile(dir: &std::path::Path, search_ancestors: bool) -> Option<std::path::PathBuf> {
     let home = std::env::home_dir();
     let mut dir = dir;
@@ -1175,10 +1051,8 @@ fn located_init_mfile(dir: &std::path::Path, search_ancestors: bool) -> Option<s
     }
 }
 
-/// Append the entry to the project's `minimal.toml`, found from `dir` by
-/// [`find_init_mfile`], under the file's edit lock, and return the path
-/// written. A refusal comes back as an [`InitRefusal`] inside the error,
-/// and leaves the file unchanged.
+/// Appends the entry to the project's `minimal.toml` under its edit lock and returns the path. A
+/// refusal comes back as an [`InitRefusal`] inside the error and leaves the file unchanged.
 #[cfg(test)]
 pub(crate) fn append_entry_in(
     dir: &std::path::Path,
@@ -1189,18 +1063,12 @@ pub(crate) fn append_entry_in(
     append_entry_with_root(dir, search_ancestors, entry, box_type).map(|(path, _)| path)
 }
 
-/// The action key of the command `min init` writes for a task entry.
 pub(crate) const TASK_PLACEHOLDER_KEY: &str = "echo";
 
-/// The placeholder command `min init` writes for the task `entry`: an
-/// `echo` that says what to replace.
 pub(crate) fn task_placeholder(entry: &str) -> String {
     format!("Replace this with the command of the task {entry} in minimal.toml")
 }
 
-/// The lines `min init` prints on stderr after it appended `entry`, whose
-/// type has the built-in root `root`: the placeholder note for a task, then
-/// the next step.
 pub(crate) fn appended_entry_lines(entry: &str, root: &str) -> Vec<String> {
     let mut lines = Vec::new();
     if root == boxes::TASK_BOX_TYPE {
@@ -1243,8 +1111,6 @@ pub(crate) fn append_entry_with_root(
     Ok((path, appended_root))
 }
 
-/// `min init`: scaffold a `minimal.toml` in the entry shape, or append one
-/// entry to it.
 pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::Error> {
     let request = match init_request(&args) {
         Ok(request) => request,
@@ -1277,7 +1143,6 @@ pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::E
                     "{}",
                     crate::human_output::Style::for_stdout().success(&line)
                 );
-                // What it wrote, then the next step (#4006).
                 eprint!(
                     "{}",
                     init_written_lines(crate::human_output::Style::for_stderr(), outcome.path())
@@ -1326,10 +1191,9 @@ pub async fn cmd_init(global: &GlobalArgs, args: InitArgs) -> Result<(), mctx::E
 /// Whether `min update` / `min add` should warm the host artifact cache after
 /// moving a pin.
 ///
-/// Only a native daemon reads the host cache. A VM-backed host caches on
-/// its own guest data volume and never reads the host cache, so warming it
-/// there spends bandwidth and disk on artifacts no session start reads — the
-/// daemon re-fetches the whole closure on the next activate regardless.
+/// Only a native daemon reads the host cache. A VM-backed host caches on its own guest data
+/// volume, so warming the host cache there spends bandwidth and disk on artifacts no session start
+/// reads.
 pub(crate) fn should_warm_host_cache(use_minvmd: bool) -> bool {
     client::client_host_kind(use_minvmd) != paths::HostKind::Minvmd
 }
@@ -1345,8 +1209,7 @@ pub(crate) fn typed_add_session_flag(typed: &[String], packages: &[String]) -> b
     typed.iter().filter(is_session).count() > packages.iter().filter(is_session).count()
 }
 
-/// The line `min add --session` prints on stderr before it does what
-/// `min add --box` does. 0.8 keeps `--session` as a hidden alias.
+/// The line `min add --session` prints on stderr before it does what `min add --box` does.
 pub(crate) fn add_session_renamed_hint(packages: &[String]) -> String {
     format!(
         "min add --session is now --box. min add --box {} does the same. \
@@ -1377,7 +1240,6 @@ pub(crate) fn add_box_result(style: crate::human_output::Style, added: &mctx::Ad
     ))
 }
 
-/// Add packages as dependencies to the project's `minimal.toml`.
 pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Error> {
     let typed = std::env::args_os()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -1388,9 +1250,8 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
     let config = build_config(global)?;
     let mut ctx = match mctx::Context::new(config) {
         Ok(ctx) => ctx,
-        // A project with no `minimal.toml` cannot take a dependency, so offer
-        // the same scaffold `min session start` does before failing with
-        // the `min init` hint `min update` already gives.
+        // A project with no `minimal.toml` cannot take a dependency, so offer the scaffold before
+        // failing with the `min init` hint.
         Err(mctx::Error::MFile(mfile::Error::NotFound)) => {
             let project_path = match &global.repo_dir {
                 Some(dir) => camino::Utf8PathBuf::from_path_buf(dir.clone()).map_err(|_| {
@@ -1450,10 +1311,6 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
                 graph.top_levels.clone(),
                 mctx::AddDepMode::SessionPackages,
             )?;
-            // The host-side add updates `minimal.toml`; unlike the
-            // in-box helper it does not install into a running box.
-            // The result says where the packages go, and the line under it
-            // that running boxes keep what they have.
             if added.line.is_some() {
                 println!(
                     "{}",
@@ -1485,8 +1342,6 @@ pub async fn cmd_update(global: &GlobalArgs, _args: UpdateArgs) -> Result<(), mc
     let config = build_config(global)?;
     let mut ctx = match mctx::Context::new(config) {
         Ok(ctx) => ctx,
-        // Point a user with no `minimal.toml` at `min init`, matching the hint
-        // `min session start` gives in the same situation.
         Err(e @ mctx::Error::MFile(mfile::Error::NotFound)) => {
             let dir = global
                 .repo_dir
@@ -1523,8 +1378,6 @@ pub async fn cmd_update(global: &GlobalArgs, _args: UpdateArgs) -> Result<(), mc
     }
     crate::human_output::to_stderr(&text.notes);
 
-    // Re-initialize the context to pick up the updated minimal.toml, then
-    // download any newly-reachable packages.
     ctx = ctx.cloned_reinit()?;
     let graph = ctx.graph_from_all_packages()?;
     let ensure_pkgs = ctx.scaffolding_packages()?;
@@ -1537,7 +1390,6 @@ pub async fn cmd_update(global: &GlobalArgs, _args: UpdateArgs) -> Result<(), mc
     Ok(())
 }
 
-/// A commit as a line names it: its first seven characters.
 fn short_commit(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
@@ -1553,7 +1405,6 @@ struct UpdateText {
     notes: String,
 }
 
-/// What `min update` prints, the result in `out` and the notes in `err`.
 fn update_result(
     report: &op::UpdateReport,
     warms: bool,
@@ -1630,8 +1481,6 @@ mod update_tests {
         }
     }
 
-    // Mike's 0.8.0-rc2 report (#4006): one result line with short commits,
-    // when the packages download, and that min itself is not updated.
     #[test]
     fn update_result_is_one_line_with_short_commits() {
         let report = op::UpdateReport {
@@ -1646,8 +1495,6 @@ mod update_tests {
             (name == "NO_COLOR").then(|| "1".into())
         });
         let text = update_result(&report, false, tty, tty);
-        // The result is stdout's (Karl, 2026-12-09); what happens next is
-        // stderr's.
         assert_eq!(
             text.result,
             "✓ Updated the package registry pin in minimal.toml (1ab13ae → b018b20). \
@@ -1658,8 +1505,6 @@ mod update_tests {
             "  New packages download the next time a box starts, which can take a few \
              minutes.\n  This doesn't update min itself; run the installer for that.\n"
         );
-        // Piped: the same words, without the mark. With the warm cache the
-        // packages download now, so no line says when.
         let plain = crate::human_output::Style::plain();
         let piped = update_result(&report, true, plain, plain);
         assert!(
@@ -1690,10 +1535,6 @@ mod update_tests {
 mod notice_tests {
     use super::*;
 
-    /// A `.git` pointer is a cloned repository's text: an escape sequence in
-    /// it is printed as its escape, and a plain path as it is. The notice
-    /// says the same for a worktree's absolute pointer and a submodule's
-    /// relative one, since the upload leaves both out by the one test.
     #[test]
     fn the_notice_prints_a_pointer_as_text_and_names_the_file_for_both_shapes() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1736,8 +1577,7 @@ mod notice_tests {
 mod init_tests {
     use super::*;
 
-    /// The scaffold the project initializer writes today
-    /// (`op::project::init::generate_mfile`).
+    /// The scaffold written by `op::project::init::generate_mfile`.
     const INIT_SCAFFOLD: &str = "# Generated by `min init`\n\n\
         [upstream] # Source of software & tooling\n\
         repo = \"https://github.com/gominimal/pkgs\"\n\
@@ -1790,7 +1630,6 @@ mod init_tests {
             doc.get("session").is_none(),
             "no legacy [session]:\n{shaped}"
         );
-        // `[defaults]` keeps the project-wide state key and nothing else.
         assert_eq!(
             doc["defaults"]
                 .as_table()
@@ -1811,8 +1650,6 @@ mod init_tests {
         );
         assert!(!shaped.contains("# min session attach"), "{shaped}");
 
-        // A legacy [session] moves into the entry too, [defaults.task] is
-        // removed, and the state key and any other [defaults] key are kept.
         let legacy = "[defaults]\nstate_key = \"dev\"\n\n[defaults.build]\nx = 1\n\n\
                       [defaults.task]\nstate_key = \"t\"\n\n\
                       [session]\npackages = [\"base\"]\n";
@@ -1836,10 +1673,8 @@ mod init_tests {
         );
         assert_eq!(doc["upstream"]["locked_commit"].as_str(), Some("abc123"));
         assert!(shaped.starts_with("# Generated by `min init`"), "{shaped}");
-        // The project loader still reads the scaffold.
         let dir = project(&shaped);
         let loaded = mfile::File::from_dir(dir.path()).expect("the scaffold loads");
-        // The file `min init` writes loads with no hint.
         assert!(
             loaded.diagnostics().is_empty(),
             "{:?} for:\n{shaped}",
@@ -1867,18 +1702,15 @@ mod init_tests {
             "{after_text}"
         );
 
-        // A project type rooted at session is accepted too.
         let dir = project("[box_types.web]\nextends = \"session\"\n");
         run(&dir, &["init", "site", "--type", "web"]).expect("the entry is appended");
         let after: toml::Table = read(&dir).parse().unwrap();
         assert_eq!(after["boxes"]["site"]["type"].as_str(), Some("web"));
 
-        // A name that is already an entry is refused.
         let refusal = run(&dir, &["init", "site", "--type", "task"]).unwrap_err();
         assert_eq!(refusal.code, 3);
     }
 
-    // BCLI-018: a [box_types] entry with no extends is invalid minimal.toml.
     #[test]
     fn init_box_type_without_extends_exit3_appends_nothing() {
         let original = "[box_types.web]\nimage = \"x\"\n\n[sessions.default]\n";
@@ -1893,7 +1725,6 @@ mod init_tests {
         assert!(refusal.message.contains("extends"), "{}", refusal.message);
         assert_eq!(read(&dir), original, "the file is unchanged");
 
-        // A type with no [box_types] entry at all stays a usage error.
         let refusal = run(&dir, &["init", "x", "--type", "api"]).unwrap_err();
         assert_eq!(refusal.code, 2, "{}", refusal.message);
         assert!(
@@ -1928,7 +1759,6 @@ mod init_tests {
             );
             assert_eq!(read(&dir), original, "{ty}: the file is unchanged");
         }
-        // `--agent` and `--service` are not flags of `min init`.
         for flag in ["--agent", "--service"] {
             assert!(
                 crate::Cli::try_parse_from(["min", "init", flag, "bot"]).is_err(),
@@ -1954,7 +1784,6 @@ mod init_tests {
         }
     }
 
-    // BCLI-018, BOX-007, BOX-046: the name check runs before any file read.
     #[test]
     fn init_entry_name_invalid_exit3_appends_nothing() {
         let long = "a".repeat(64);
@@ -1974,7 +1803,6 @@ mod init_tests {
                     refusal.message
                 );
                 assert_eq!(read(&dir), INIT_SCAFFOLD, "{argv:?}: the file is unchanged");
-                // No minimal.toml: the name is refused before the file is looked for.
                 assert_eq!(run(&empty, &argv).unwrap_err().code, 3, "{argv:?}");
             }
         }
@@ -2021,7 +1849,6 @@ mod init_tests {
             .map_err(|e| e.downcast::<InitRefusal>().expect("a refusal"))
     }
 
-    // BCLI-018: the append finds minimal.toml the way the other commands do.
     #[test]
     fn init_entry_type_appends_from_subdirectory() {
         let root = project(INIT_SCAFFOLD);
@@ -2042,8 +1869,6 @@ mod init_tests {
         assert!(!root.path().join("src").join(mfile::MFILE_NAME).exists());
     }
 
-    // BCLI-018: a minimal.toml that does not parse is invalid configuration,
-    // exit 3, and the refusal names the file.
     #[test]
     fn init_invalid_mfile_exit3_appends_nothing() {
         const BROKEN: &str = "[sessions.default\npackages = [\"base\"]\n";
@@ -2075,7 +1900,6 @@ mod init_tests {
         }
     }
 
-    // BCLI-018: both layouts in one directory are refused, as mfile refuses them.
     #[test]
     fn init_conflicting_layouts_exit3_appends_nothing() {
         let root = project(INIT_SCAFFOLD);
@@ -2119,8 +1943,6 @@ mod add_tests {
         }
     }
 
-    /// `min add --box` is the flag. 0.8 keeps `--session` as a hidden alias
-    /// that does the same, and `cmd_add` prints the rename hint for it.
     #[test]
     fn add_box_parses_and_session_still_works_hidden() {
         let args = add_args(&["add", "--box", "ripgrep"]).expect("--box parses");
@@ -2193,8 +2015,6 @@ mod add_tests {
         );
     }
 
-    /// The hint prints for a typed `--session`, not for `--box`, and not
-    /// for a literal `--session` in the package list.
     #[test]
     fn add_session_hint_follows_the_typed_flag() {
         let argv = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();

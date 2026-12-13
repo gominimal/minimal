@@ -1,31 +1,19 @@
-//! Shared test harness for minimal integration tests.
-//!
-//! Spins up a real minimald `TestServer` listening on a UDS at the path
-//! `minimal::client::resolve_socket_path` expects, so the CLI command
-//! functions can connect to it as if it were a production daemon.
+//! A real minimald `TestServer` listening on a UDS at the path
+//! `minimal::client::resolve_socket_path` expects.
 
 use minimal::GlobalArgs;
 
-/// A running minimald test server plus the tempdir backing it.
-///
-/// The UDS socket is placed at `<tempdir>/providers/local-minimald0/ssh.sock`
-/// so that `resolve_socket_path(Some(tempdir), false)` finds it (the native
-/// minimald host dir the CLI resolves without `--provider local-minvmd`).
+/// The socket is at `<tempdir>/providers/local-minimald0/ssh.sock`, where
+/// `resolve_socket_path(Some(tempdir), false)` looks without `--provider local-minvmd`.
 pub struct TestDaemon {
-    /// The underlying minimald test server. Exposed so tests can create
-    /// sessions directly via `server.state` or connect a `TestClient`.
-    ///
-    // Each integration-test binary compiles this module separately and uses a
-    // different subset of it: `cli.rs` reads this field, `bug.rs` only needs
-    // the daemon listening at the socket path. `expect` would go unfulfilled in
-    // the `cli` binary, so the allow is the accurate annotation.
+    // Each integration-test binary compiles this module separately and uses a different subset
+    // of it. `expect` would go unfulfilled in the binaries that never read this field.
     #[allow(dead_code)]
     pub server: minimald::test_harness::TestServer,
     temp: tempfile::TempDir,
 }
 
 impl TestDaemon {
-    /// Spin up a fresh daemon backed by an empty tempdir.
     pub async fn new() -> Self {
         let server = minimald::test_harness::TestServer::new().await;
         let temp = tempfile::TempDir::new().unwrap();
@@ -38,7 +26,6 @@ impl TestDaemon {
         Self { server, temp }
     }
 
-    /// Build `GlobalArgs` pointing at this daemon's tempdir.
     pub fn global_args(&self) -> GlobalArgs {
         GlobalArgs {
             repo_dir: None,
@@ -52,7 +39,6 @@ impl TestDaemon {
     }
 }
 
-/// Convenience: spin up a daemon and return (daemon, global_args).
 pub async fn setup() -> (TestDaemon, GlobalArgs) {
     let daemon = TestDaemon::new().await;
     let args = daemon.global_args();

@@ -1,13 +1,6 @@
-//! Fetching the daemon's own diagnostic bundle for `min bug`.
-//!
-//! The daemon (native minimald or the in-VM one behind the minvmd bridge)
-//! streams a nested tar+zstd archive which is stored **raw** at
-//! `providers/<name>/guest/daemon-diag.tar.zst` — never re-packed, so "what
-//! the daemon said" stays exactly distinguishable from "what the host saw".
-//!
-//! When the daemon cannot be reached at all — the case where its logs matter
-//! most — the host falls back to the data volume image, which is plain ext4
-//! and safe to read read-only while the VM runs.
+//! Fetches the daemon's own diagnostic bundle for `min bug` and stores it raw, so what the daemon
+//! said stays distinct from what the host saw. When the daemon cannot be reached, reads the data
+//! volume image instead.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,26 +13,15 @@ use tokio_stream::StreamExt as _;
 use crate::client::Client;
 use diagnostics::{BundleWriter, LOG_TAIL_CAP, Redaction};
 
-/// Hard cap on the accepted guest bundle. A wedged vsock or a runaway log
-/// cannot make `min bug` itself balloon.
 pub const GUEST_BUNDLE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-/// Deadline for the `debugfs` harvest of the volume image. It is scanning a
-/// possibly-large image on a possibly-sick disk; the fallback is best-effort.
 const DEBUGFS_TIMEOUT: Duration = Duration::from_secs(10);
-/// Host disk the volume harvest may spend staging `/logs` before the per-file
-/// caps apply. `rdump` writes the whole tree out first, so without this the
-/// only bound on a long-lived guest's logs is the host's free space.
+/// `rdump` writes the whole `/logs` tree before any per-file cap applies, so this bounds the host
+/// disk it stages.
 const VOLUME_HARVEST_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Where e2fsprogs puts `debugfs` when a plain `PATH` lookup will not find it.
-///
-/// Resolving by bare name alone left R7.5 inert on the primary dev platform:
-/// Homebrew keeps e2fsprogs keg-only, so `debugfs 1.47.4` sits installed and
-/// unreachable while the manifest reports "debugfs unavailable (No such file
-/// or directory)" — ENOENT on *exec*, not on the image, which reads as "the
-/// tool is missing" when it is not. Linux has the same shape: `/sbin` is not
-/// on a non-root user's `PATH`, and `min bug` is run by a user.
+/// Homebrew keeps e2fsprogs keg-only, and `/sbin` is not on a non-root user's `PATH`. A bare
+/// `debugfs` lookup then fails with ENOENT on exec, which reads as a missing tool.
 const DEBUGFS_FALLBACK_PATHS: [&str; 4] = [
     "/opt/homebrew/opt/e2fsprogs/sbin/debugfs",
     "/usr/local/opt/e2fsprogs/sbin/debugfs",
@@ -47,11 +29,8 @@ const DEBUGFS_FALLBACK_PATHS: [&str; 4] = [
     "/sbin/debugfs",
 ];
 
-/// Picks the `debugfs` to run: whatever `PATH` offers first — an operator who
-/// put one there meant it — then the known install locations.
-///
-/// Falls back to the bare name when nothing is found, so an "unavailable"
-/// diagnosis still comes from a real exec attempt rather than from this probe.
+/// Falls back to the bare name when nothing is found, so an "unavailable" diagnosis still comes
+/// from a real exec attempt.
 async fn debugfs_program() -> PathBuf {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let candidates = std::env::split_paths(&path_var)
@@ -68,103 +47,42 @@ async fn debugfs_program() -> PathBuf {
     PathBuf::from("debugfs")
 }
 
-// ── R7.3: bounded verification of the nested bundle ──────────────────────────
-//
-// A malicious or corrupt daemon must not be able to make `min bug` decode an
-// unbounded amount from the blob it hands us. The blob is stored raw either
-// way (R7.3); verification only decides whether the manifest records it as
-// trustworthy. The decode is *streaming into a sink* — the decompressed bytes
-// are counted and dropped, never materialized — and stops the instant a cap
-// trips, so even a pathological input costs only bounded, transient work.
-//
-// Three independent caps, matching R7.3:
-//   * absolute decompressed ceiling — the real memory/CPU guard;
-//   * entry count — the header-dimension bomb (millions of empty members),
-//     which the byte budget deliberately does not charge for;
-//   * `manifest.json` present — a well-formed daemon bundle always ends with
-//     one, so its absence means the stream is not what it claims to be.
-//
-// DEVIATION FROM SPEC — the expansion *ratio*. R7.3 writes "4× the compressed
-// size". Measured against a representative bundle, real diagnostic content
-// (proc tables, JSON, logs — all highly compressible text) expands ~15×, so a
-// literal 4× budget rejects every legitimate nested bundle. The ratio still
-// earns its keep for genuinely large blobs, but below `NESTED_MIN_BUDGET` it is
-// meaningless (decoding up to that much into a sink is cheap and bounded), so
-// the budget is `clamp(4×compressed, MIN_BUDGET, MAX_DECOMPRESSED)`. The two
-// hard caps the bomb guard actually rests on — the 1 GiB ceiling and the
-// 10k-entry cap — are exactly as specified.
-//
-// Known limit: at ~15× expansion a bundle outgrows the 256 MiB floor at about
-// 17 MiB compressed, and a 4× ratio never catches up with 15× growth, so any
-// legitimate bundle past that size fails the size check and is stored
-// unverified. Lifting the limit means revisiting the ratio against R7.3, not
-// just the floor.
-
-/// Entry-count ceiling for the nested bundle (R7.3). Bounds the header
-/// dimension of a bomb, which the byte budget does not charge for.
+/// Bounds the header dimension of a bomb, which the byte budget does not charge for.
 const NESTED_MAX_ENTRIES: usize = 10_000;
-/// Decompressed content is allowed this multiple of the compressed size.
 const NESTED_EXPANSION_RATIO: u64 = 4;
-/// Floor under the ratio budget: below this, the ratio is not a meaningful
-/// bomb signal and decoding this much to find out is free. See the deviation
-/// note above. Sized above a healthy guest bundle's expansion: real
-/// diagnostic content is highly compressible, so a ~12 MiB compressed bundle
-/// decompresses well past 64 MiB.
+/// Below this the ratio is not a meaningful bomb signal. Real diagnostic content expands about 15x,
+/// so a 4x budget alone rejects healthy bundles. A bundle past about 17 MiB compressed outgrows
+/// this floor, fails the size check and is stored unverified.
 const NESTED_MIN_BUDGET: u64 = 256 * 1024 * 1024;
-/// Absolute ceiling on decompressed content, whatever the ratio allows (R7.3).
 const NESTED_MAX_DECOMPRESSED: u64 = 1024 * 1024 * 1024;
-/// Headroom over the content budget for the stream-level cap, covering the tar
-/// structure the content budget does not charge for: a 512-byte header plus up
-/// to 512 bytes of padding per entry, bounded by [`NESTED_MAX_ENTRIES`].
-///
-/// Without it the stream cap bites *before* the per-entry accounting can, and a
-/// genuine oversize bundle gets reported as an unreadable stream instead of by
-/// the check that actually caught it — the caps still hold, but the manifest
-/// stops naming the real cause.
+/// Headroom over the content budget for the tar headers and padding it does not charge for. Without
+/// it the stream cap trips before the per-entry accounting and an oversize bundle is reported as an
+/// unreadable stream.
 const NESTED_STREAM_SLACK: u64 = (NESTED_MAX_ENTRIES as u64 + 1) * 1024;
 
-/// What the guest step left in the bundle for one host.
-///
-/// Read by [`crate::diag::collect::explain_absent_log_prefixes`], which uses
-/// it to decide what may be said about `logs/minimald.log*` missing from the
-/// host state dir. The distinction between the two nested variants is the
-/// whole point: pointing a reader at a carrier that turns out not to hold the
-/// logs is the same failure mode — a manifest claim the archive does not
-/// back — as claiming plain absence over a bundle that does hold them.
+/// Only `BundleWithDaemonLogs` may be named as the carrier of `logs/minimald.log*`. Naming a
+/// carrier that lacks them is a manifest claim the archive does not back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestOutcome {
-    /// A nested bundle that verified *and* was observed to carry
-    /// `logs/minimald.log*`. Only this warrants naming it as the carrier.
     BundleWithDaemonLogs,
-    /// A nested bundle whose daemon logs this run could not confirm: the
-    /// download was truncated, verification failed, or the stream verified
-    /// with no `logs/minimald.log*` entry in it.
+    /// The download was truncated, verification failed, or the stream had no `logs/minimald.log*`
+    /// entry.
     BundleUnconfirmed,
-    /// Nothing from the daemon: skipped, unreachable, or the fetch failed.
     NoBundle,
 }
 
-/// Whether a verified nested bundle was seen to carry the daemon's own logs.
-///
-/// Only meaningful for a verification that ran to completion: the checks
-/// return the instant a cap trips, so a failed verdict has seen only a prefix
-/// of the stream and knows nothing about what the rest holds.
+/// Only meaningful for a verification that ran to completion. The checks return the instant a cap
+/// trips, so a failed verdict has seen only a prefix of the stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonLogs {
     Present,
     Absent,
 }
 
-/// The prefix a daemon bundle's own log entries carry, mirroring the
-/// `logs/<file>` layout `minimald::diag` writes. The daemon streams rootless,
-/// so nested entries are bare paths with no bundle-name directory above them.
+/// The daemon streams rootless, so nested entries are bare paths with no bundle-name directory
+/// above them.
 const NESTED_DAEMON_LOG_PREFIX: &str = "logs/minimald.log";
 
-/// Downloads the daemon bundle over `client` and stores it under
-/// `providers/<host>/guest/`. On failure writes `error.txt` there,
-/// records a collector error, and falls back to reading the data volume image
-/// from the host ([`volume_fallback`]) — `min bug` always produces a bundle,
-/// and a dead transport is exactly when the guest's logs matter.
 pub async fn collect(
     w: &mut BundleWriter,
     host: &str,
@@ -184,11 +102,9 @@ pub async fn collect(
     let dest = format!("providers/{host}/guest/daemon-diag.tar.zst");
     let failure = match result {
         Ok(Ok((bytes, truncated))) => {
-            // Verify before recording, but record either way (R7.3): a bundle
-            // that fails its checks is still the only word from the daemon.
+            // Record the bundle even when it fails verification, since it is still the only word
+            // from the daemon.
             let verdict = verify_nested_bundle(&bytes).await;
-            // A truncated stream is still collected — the manifest entry's
-            // redaction records that only the leading bytes survived.
             let redaction = if truncated {
                 Redaction::Truncated
             } else {
@@ -196,9 +112,8 @@ pub async fn collect(
             };
             w.add_bytes(&dest, &bytes, redaction).await?;
             return Ok(match verdict {
-                // A truncated download is never a confirmed carrier even if
-                // the prefix that arrived happened to verify: what the tail
-                // held is exactly what was lost.
+                // A truncated download is never a confirmed carrier, because the lost tail may
+                // hold the logs.
                 Ok(DaemonLogs::Present) if !truncated => GuestOutcome::BundleWithDaemonLogs,
                 Ok(_) => GuestOutcome::BundleUnconfirmed,
                 Err(failed) => {
@@ -227,19 +142,8 @@ pub async fn collect(
         .map(|()| GuestOutcome::NoBundle)
 }
 
-/// Verifies a nested guest bundle by **bounded streaming decode**: the
-/// decompressed stream is drained into a sink, never materialized, and the
-/// decode stops the moment a cap is breached (R7.3).
-///
-/// The `Err` names the check that failed, so the manifest says *why* the
-/// nested bundle is untrusted rather than only that it is. The `Ok` reports
-/// whether the walk saw the daemon's own logs, which is what lets the log
-/// collector name this bundle as their carrier without guessing.
-///
-/// Byte accounting covers entry *content* only; tar headers and padding are
-/// bounded by [`NESTED_MAX_ENTRIES`] instead (10k × 512 B), which keeps a
-/// header-only bomb bounded without letting incompressible padding distort the
-/// content ratio.
+/// Byte accounting covers entry content only. Tar headers and padding are bounded by
+/// [`NESTED_MAX_ENTRIES`] instead.
 async fn verify_nested_bundle(bytes: &[u8]) -> Result<DaemonLogs, String> {
     // `clamp` cannot panic here: the floor is a compile-time constant below the
     // ceiling (256 MiB < 1 GiB).
@@ -248,19 +152,11 @@ async fn verify_nested_bundle(bytes: &[u8]) -> Result<DaemonLogs, String> {
         .clamp(NESTED_MIN_BUDGET, NESTED_MAX_DECOMPRESSED);
 
     let decoder = async_compression::tokio::bufread::ZstdDecoder::new(bytes);
-    // The per-entry accounting below cannot see everything. `async_tar` reads
-    // GNU longname/longlink and PAX extension bodies to completion inside
-    // `entries()` (`poll_read_all`, archive.rs) before yielding the entry they
-    // belong to, so those bytes bypass both the byte budget and the entry
-    // count — a tiny archive declaring one enormous, highly compressible
-    // extension member would be decoded straight into memory. Capping the
-    // decompressed stream at its source is the only bound that covers reads
-    // this loop never performs.
-    //
-    // Set above the content budget by the tar structure's worth of headroom:
-    // headers come out of this same allowance, so a cap of exactly the budget
-    // would starve the last legitimate body read and report an oversize bundle
-    // as a corrupt one.
+    // `async_tar` reads GNU longname and PAX extension bodies to completion inside `entries()`
+    // before yielding their entry, so those bytes bypass the byte budget and the entry count.
+    // Capping the decompressed stream at its source is the only bound that covers them. The cap
+    // sits above the budget by the tar structure's headroom, because headers come out of the same
+    // allowance.
     let limited =
         tokio::io::AsyncReadExt::take(decoder, budget.saturating_add(NESTED_STREAM_SLACK));
     let mut entries = async_tar::Archive::new(limited)
@@ -313,8 +209,6 @@ async fn verify_nested_bundle(bytes: &[u8]) -> Result<DaemonLogs, String> {
     })
 }
 
-// ── R7.5: volume fallback ────────────────────────────────────────────────────
-
 #[derive(Serialize)]
 struct VolumeMeta {
     path: String,
@@ -324,21 +218,15 @@ struct VolumeMeta {
     mtime_unix: Option<u64>,
 }
 
-/// Host-side fallback when the daemon's own bundle couldn't be fetched: the
-/// data volume is plain ext4 and safe to read read-only while the VM runs.
-/// Records the image's vital signs (its mtime alone dates a stall) and
-/// best-effort harvests `/logs` from it via `debugfs -c` when e2fsprogs is
-/// installed; otherwise leaves the exact offline command in the manifest.
+/// Used when the daemon's own bundle could not be fetched. The data volume is plain ext4 and safe
+/// to read read-only while the VM runs.
 pub async fn volume_fallback(
     w: &mut BundleWriter,
     host: &str,
     host_dir: &Path,
 ) -> Result<(), anyhow::Error> {
     let image = host_dir.join("data-vol.raw");
-    // "Absent" and "unreadable" are different diagnoses and must not collapse
-    // into the same `exists: false`. This runs when the daemon is already
-    // suspect, so "the image is not there" versus "the image is there and I
-    // could not read it" is often the answer itself.
+    // Absent and unreadable are different diagnoses and must not both show as `exists: false`.
     let meta = match tokio::fs::metadata(&image).await {
         Ok(m) => Some(m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -376,20 +264,15 @@ pub async fn volume_fallback(
     }
 
     let dest_dir = format!("providers/{host}/guest/volume-logs");
-    // Resolved once and quoted into the hint: when the harvest is declined or
-    // fails, the reader gets the command that will actually run on this host,
-    // not one that depends on their `PATH` looking like ours.
+    // The hint quotes the resolved path, not one that depends on the reader's `PATH`.
     let debugfs = debugfs_program().await;
     let hint = format!(
         "harvest offline with: {} -c -R 'rdump /logs .' {}",
         debugfs.display(),
         image.display()
     );
-    // `rdump` writes the whole tree to disk before anything caps it, and the
-    // deadline below bounds only how long that runs — not how much it writes.
-    // A guest that has been logging for weeks would spend the host's free
-    // space during `min bug`, which is a poor trade for a best-effort
-    // fallback. Size the harvest first and decline one that does not fit.
+    // The deadline bounds only how long `rdump` runs, not how much it writes, so size `/logs` first
+    // and decline a harvest that does not fit.
     match logs_tree_bytes(&debugfs, &image).await {
         Ok(total) if total > VOLUME_HARVEST_MAX_BYTES => {
             w.skip(
@@ -461,13 +344,9 @@ pub async fn volume_fallback(
     Ok(())
 }
 
-/// Total size of the regular files `debugfs` reports directly under `/logs`.
-///
-/// `ls -l` prints one row per entry; the mode is column 2 and the size is
-/// column 6. Only `100***` (regular file) rows count — directories and the
-/// `.`/`..` entries carry sizes that are not payload. Rows that do not parse
-/// are ignored rather than failing the check: this is a pre-flight estimate,
-/// and the deadline remains the backstop.
+/// `ls -l` prints the mode in column 2 and the size in column 6. Only `100***` rows (regular
+/// files) count, because directories and `.`/`..` carry sizes that are not payload. Rows that do
+/// not parse are ignored, since this is a pre-flight estimate.
 async fn logs_tree_bytes(debugfs: &Path, image: &Path) -> Result<u64, String> {
     let out = tokio::time::timeout(
         DEBUGFS_TIMEOUT,
@@ -494,8 +373,6 @@ async fn logs_tree_bytes(debugfs: &Path, image: &Path) -> Result<u64, String> {
         .sum())
 }
 
-/// Adds every regular file directly under `src` to the bundle under
-/// `dest_dir`, tail-capped. Returns how many made it.
 async fn harvest_dir(w: &mut BundleWriter, dest_dir: &str, src: &Path) -> usize {
     let Ok(mut entries) = tokio::fs::read_dir(src).await else {
         return 0;
@@ -514,7 +391,6 @@ async fn harvest_dir(w: &mut BundleWriter, dest_dir: &str, src: &Path) -> usize 
     added
 }
 
-/// Records why guest collection didn't run (no daemon, `--no-guest`).
 pub async fn record_skipped(
     w: &mut BundleWriter,
     host: &str,
@@ -533,7 +409,6 @@ pub(crate) mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt as _;
 
-    /// Packs `entries` into a tar+zstd blob the way a daemon would stream it.
     pub(crate) async fn pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let encoder = async_compression::tokio::write::ZstdEncoder::new(Vec::new());
         let mut builder = async_tar::Builder::new(encoder);
@@ -559,10 +434,6 @@ pub(crate) mod tests {
         verify_nested_bundle(&bytes).await.unwrap();
     }
 
-    /// A healthy guest bundle decompresses well past 64 MiB: real diagnostic
-    /// content is highly compressible, so a ~12 MiB compressed bundle expands
-    /// far beyond that. The floor must sit above a normal bundle's expansion,
-    /// or every healthy bundle is stored unverified.
     #[tokio::test]
     async fn a_bundle_expanding_past_64_mib_verifies() {
         let body = vec![0u8; 80 * 1024 * 1024];
@@ -577,15 +448,8 @@ pub(crate) mod tests {
         assert!(err.starts_with("manifest check:"), "got: {err}");
     }
 
-    /// A classic decompression bomb: an enormous run of zeros that zstd
-    /// squeezes to a few hundred bytes. The decode must stop at the budget
-    /// (the [`NESTED_MIN_BUDGET`] floor here, since 4× the tiny compressed
-    /// size is far below it), orders of magnitude short of the real size.
     #[tokio::test]
     async fn a_decompression_bomb_fails_the_size_check() {
-        // Comfortably past the floor so the size cap — not the entry cap —
-        // is what trips; zeros decode fast enough that draining to the floor
-        // costs the test nothing meaningful.
         let bomb = vec![0u8; (NESTED_MIN_BUDGET + 8 * 1024 * 1024) as usize];
         let bytes = pack(&[("manifest.json", b"{}"), ("bomb.bin", &bomb)]).await;
         assert!(
@@ -597,9 +461,6 @@ pub(crate) mod tests {
         assert!(err.starts_with("size check:"), "got: {err}");
     }
 
-    /// The other bomb shape: no content at all, just more members than any
-    /// real bundle has. Header bytes are not charged against the byte budget,
-    /// so only the entry cap can stop this one.
     #[tokio::test]
     async fn too_many_entries_fails_the_entry_check() {
         let names: Vec<String> = (0..=NESTED_MAX_ENTRIES).map(|i| format!("f{i}")).collect();
@@ -609,24 +470,8 @@ pub(crate) mod tests {
         assert!(err.starts_with("entry-count check:"), "got: {err}");
     }
 
-    /// The bypass that made the caps ornamental, and the one hole in R7.3's
-    /// coverage. `async_tar` reads a PAX extension body to completion *inside*
-    /// `entries()` (`poll_read_all`, archive.rs:386) before yielding the entry
-    /// it describes, so those bytes reach neither the byte budget nor the
-    /// entry counter in the verify loop: a tiny zstd blob declaring one
-    /// enormous, highly compressible extension member could be decoded
-    /// straight into the CLI's memory. The bound now sits *under* the parser —
-    /// the decompressed stream is capped before `Archive::new` — so the read
-    /// this loop cannot see is capped anyway and the parser hits EOF instead
-    /// of a body.
-    ///
-    /// What this proves: the extension path is rejected, and by the stream cap
-    /// rather than by anything in the loop. What it does not prove: peak
-    /// allocation, which stays a structural argument.
     #[tokio::test]
     async fn a_pax_extension_bomb_is_stopped_by_the_stream_cap() {
-        // Past the stream cap (budget + slack), not merely past the content
-        // budget — the content budget is exactly what this entry shape evades.
         let body = vec![0u8; (NESTED_MIN_BUDGET + NESTED_STREAM_SLACK + 8 * 1024 * 1024) as usize];
         let encoder = async_compression::tokio::write::ZstdEncoder::new(Vec::new());
         let mut builder = async_tar::Builder::new(encoder);
@@ -650,8 +495,6 @@ pub(crate) mod tests {
         assert!(err.starts_with("decode check:"), "got: {err}");
     }
 
-    /// The manifest may name a nested bundle as the daemon logs' carrier only
-    /// when the verify walk actually saw them go past.
     #[tokio::test]
     async fn verification_reports_whether_the_daemon_logs_are_present() {
         let with = pack(&[
@@ -664,8 +507,6 @@ pub(crate) mod tests {
             DaemonLogs::Present
         );
 
-        // A bundle that verifies but carries only the *other* daemon's logs
-        // is not a carrier for this prefix.
         let without = pack(&[
             ("manifest.json", b"{}"),
             ("logs/minvmd.log.2026-07-16", b"host daemon log\n"),
@@ -686,8 +527,6 @@ pub(crate) mod tests {
         assert!(err.starts_with("decode check:"), "got: {err}");
     }
 
-    /// The volume fallback must always leave the stall-dating signal, even
-    /// when there is no image at all to read.
     #[tokio::test]
     async fn volume_fallback_records_meta_for_a_missing_image() {
         let tmp = tempfile::TempDir::new().unwrap();

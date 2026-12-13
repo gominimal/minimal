@@ -1,17 +1,8 @@
-//! Project scope for the `min bug` bundle: which project this bundle is
-//! *about*.
+//! Project scope for the `min bug` bundle: `project/project.json` and the same identity in
+//! `manifest.json`.
 //!
-//! Every other collector describes a machine. A machine hosts many projects,
-//! so a bundle that describes only the machine cannot be filed against the
-//! project that produced the complaint, and gets attributed to whichever one
-//! the reader guesses. `project/project.json`, plus the same identity
-//! in `manifest.json`, closes that gap: a reader learns the project from the
-//! first file they open.
-//!
-//! Only the project's identity is recorded — its root, its config file's
-//! relative path, and the directory the command ran from. No configuration
-//! *values* leave the machine here; the redacted config itself is collected
-//! separately, under the policy in [`crate::diag::redact`].
+//! Only the project's root, its config file's relative path and the directory the command ran
+//! from are recorded. No configuration values are read here.
 
 use std::path::{Path, PathBuf};
 
@@ -20,31 +11,22 @@ use serde::Serialize;
 
 use diagnostics::{BundleWriter, ProjectIdentity, ProjectScope, Redaction};
 
-/// Bundle path of the project identity.
 const PROJECT_DEST: &str = "project/project.json";
 
 /// `project/project.json` and the manifest's project scope.
 ///
-/// Never fails on account of there being no project: `min bug` is run from
-/// wherever the user happens to be standing, and "not inside a project" is a
-/// finding the manifest records rather than a collector error.
+/// Not being inside a project is recorded in the manifest, not returned as an error.
 pub async fn project(
     w: &mut BundleWriter,
     cwd: &Path,
     repo_dir: Option<&Path>,
 ) -> Result<(), anyhow::Error> {
-    // `resolve` is a synchronous walk of the filesystem — a `std::fs::read`
-    // per ancestor — so it goes on a blocking thread, the same discipline the
-    // rest of the diagnostics collectors keep (`diagnostics::listing`,
-    // `diagnostics::kmsg`). A wedged filesystem must strand a blocking thread,
-    // never the worker whose `collect_step!` timeout is the failsafe: this
-    // collector runs before its own first `await`, so a blocked resolver on
-    // the runtime would outlast the deadline meant to catch it.
+    // `resolve` walks the filesystem synchronously. A wedged filesystem must strand a blocking
+    // thread, not the worker: this collector reaches no `await` before `resolve`, so a blocked
+    // resolver on the runtime would outlast the `collect_step!` timeout.
     let (cwd_owned, repo_owned) = (cwd.to_path_buf(), repo_dir.map(Path::to_path_buf));
     let (resolved, invoked_from) = tokio::task::spawn_blocking(move || {
-        // The cwd is resolved on this thread too, for the same reason:
-        // `canonicalize` is one more filesystem call, and the point of the
-        // thread is that none of them run on the worker.
+        // `canonicalize` is a filesystem call too.
         let invoked_from = absolute(&cwd_owned);
         (resolve(&cwd_owned, repo_owned.as_deref()), invoked_from)
     })
@@ -73,10 +55,7 @@ pub async fn project(
         name: &project.name,
         root: &root,
         config: &project.config,
-        // Which directory the command was run from, which is not the project
-        // root whenever `min bug` was run in a subdirectory. Worth stating
-        // outright: it is the difference between "minimal read no config" and
-        // "minimal read the config one level up".
+        // Differs from the project root when `min bug` ran in a subdirectory.
         invoked_from: &invoked_from,
     };
     let json = serde_json_lenient::to_vec_pretty(&report)?;
@@ -102,33 +81,16 @@ struct ProjectReport<'a> {
     invoked_from: &'a str,
 }
 
-/// The path resolved against the filesystem, or left exactly as given when it
-/// cannot be.
-///
-/// Falling back rather than failing keeps the diagnostic honest: a
-/// `--repo-dir` that does not exist is the "no project here" finding below,
-/// reported against the path the user actually typed, not a collector error
-/// about `canonicalize`.
+/// The canonical path, or the path as given when it cannot be canonicalized. A `--repo-dir` that
+/// does not exist then reports as "no project here" against the path the user typed.
 fn absolute(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Resolves the project, or the reason there is none to resolve.
-///
-/// Uses the same resolver the rest of the CLI loads config with, and honors
-/// `--repo-dir` the same way: a bundle must name the project the command
-/// would have acted on, not a different one.
+/// Resolves the project the way the rest of the CLI loads config, or returns the reason there
+/// is none.
 fn resolve(cwd: &Path, repo_dir: Option<&Path>) -> Result<Project, String> {
-    // `--repo-dir` names the root outright; without it, `min` walks up from
-    // the cwd to the nearest config, so the bundle must too.
-    //
-    // Either input can be relative — `--repo-dir ../other-checkout` verbatim,
-    // and `cwd` when `current_dir()` failed and the caller fell back to `"."`
-    // — so both are made absolute first. `ProjectIdentity::root` is
-    // documented as an absolute path on the producing host, and a relative
-    // one means nothing to a reader on a different machine. The established
-    // step for a `--repo-dir` about to be treated as a root: `attach.rs`,
-    // `cmd_activate`, and `cmd_task_run` all canonicalize the same way.
+    // Either input can be relative, and `ProjectIdentity::root` must be absolute.
     let (found, searched) = match repo_dir {
         Some(dir) => {
             let dir = absolute(dir);
@@ -148,13 +110,9 @@ fn resolve(cwd: &Path, repo_dir: Option<&Path>) -> Result<Project, String> {
             mfile::Error::NotFound => {
                 format!("no {name} {searched} — the bundle was not collected inside a project")
             }
-            // A TOML parse error quotes the line it choked on, which is a
-            // line of the user's config. The fact that the file is malformed
-            // is the diagnostic; the offending text is not this collector's
-            // to publish.
+            // A TOML parse error quotes a line of the user's config, which must not be published.
             mfile::Error::Format(_) => format!("the {name} {searched} is not valid TOML"),
-            // A bad link table names the file and quotes the user's table
-            // header, so it gets the same reduction.
+            // This error quotes the user's table header too.
             mfile::Error::LinkConfig { .. } => {
                 format!("the {name} {searched} has an invalid [upstream] or sideload table")
             }
@@ -162,10 +120,7 @@ fn resolve(cwd: &Path, repo_dir: Option<&Path>) -> Result<Project, String> {
         }
     })?;
 
-    // `repo_path` and `file_path` are `Some` for any mfile that came off
-    // disk; a `None` here means the file was parsed from memory, which this
-    // path never does. Report it rather than unwrapping into a panic inside
-    // a diagnostic collector.
+    // A path is `None` only for an mfile parsed from memory, which this path never does.
     let (Some(root), Some(config)) = (file.repo_path(), file.file_path()) else {
         return Err(format!(
             "the {name} found {searched} has no path on disk",
