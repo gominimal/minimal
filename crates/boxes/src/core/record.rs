@@ -1,18 +1,10 @@
-//! The five states a box record is held in and the decision
-//! which records a daemon restart reaps.
+//! The five states a box record is held in, and which records a daemon restart reaps.
 //!
-//! A record is in exactly one [`RecordState`]. The ending of a `stopped`
-//! or `exited` record is a typed value, so the `reason`, `exit_code` and
-//! `signal` the BOX-011 table gives for each way a box ends are the only
-//! combinations the type can hold.
-//!
-//! The stored [`crate::Record`] holds the state as its [`BoxState`] and the
-//! ending as its `reason`, `exit_code` and `signal` fields.
-//! [`RecordState::from_stored`] reads the four back, and
-//! [`RecordState::to_stored`] writes them, so a record the daemon writes
-//! through [`crate::Record::set_state`] always reads back as the state it
-//! was given. A stored ending that is not a row of the table, such as a
-//! `reason` this build does not know, reads as an [`UnreadableEnding`].
+//! The ending of a `stopped` or `exited` record is a typed value, so only valid combinations of
+//! `reason`, `exit_code` and `signal` can be held. [`RecordState::from_stored`] and
+//! [`RecordState::to_stored`] convert to and from the stored fields, and a state always reads
+//! back as the one written. A stored ending that is not valid, such as a `reason` this build does
+//! not know, reads as an [`UnreadableEnding`].
 
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +46,7 @@ impl EndReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StoredReason {
-    /// A reason of the BOX-011 table.
+    /// A reason this build knows.
     Known(EndReason),
     /// A reason this build does not know, as the record spells it.
     Unknown(String),
@@ -80,9 +72,8 @@ impl StoredReason {
     }
 }
 
-/// A stored `stopped` or `exited` record whose `reason`, `exit_code` and
-/// `signal` are not a row of the BOX-011 table: a reason this build does
-/// not know, or a combination no write produces.
+/// A stored `stopped` or `exited` record whose `reason`, `exit_code` and `signal` are not a valid
+/// ending: a reason this build does not know, or a combination no write produces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadableEnding {
     /// The stored state: `stopped` or `exited`.
@@ -172,7 +163,7 @@ pub enum RecordState {
 }
 
 impl RecordState {
-    /// The state's name as BOX-011 spells it.
+    /// The state's name.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
@@ -196,7 +187,7 @@ impl RecordState {
         }
     }
 
-    /// The `exit_code` the BOX-011 table gives the record, else `None`.
+    /// The `exit_code` the record carries, else `None`.
     #[must_use]
     pub const fn exit_code(&self) -> Option<i32> {
         match self {
@@ -237,8 +228,7 @@ impl RecordState {
     ///
     /// # Errors
     ///
-    /// [`UnreadableEnding`] when a `stopped` or `exited` record's ending is
-    /// not a row of the table.
+    /// [`UnreadableEnding`] when a `stopped` or `exited` record's ending is not valid.
     pub fn from_stored(
         status: BoxState,
         reason: Option<&StoredReason>,
@@ -419,7 +409,6 @@ mod tests {
         states
     }
 
-    // BOX-011: each row of the table, and each pre-ending state.
     #[test]
     fn record_state_is_one_of_five_with_exit_reason() {
         let rows = [
@@ -507,11 +496,6 @@ mod tests {
         );
     }
 
-    // BOX-011: the property the `state_is_exactly_one` Kani harness proves
-    // for every stored record, checked here over every shape: each shape
-    // writes to stored fields that read back as the same shape, and every
-    // stored combination reads as one state with its ending or as an
-    // unreadable ending.
     #[test]
     fn state_is_exactly_one() {
         for state in every_shape() {
@@ -563,7 +547,6 @@ mod tests {
         records.iter().map(|(name, _)| *name).collect()
     }
 
-    // BOX-012: restart reaps the unfinished records and keeps the rest.
     #[test]
     fn restart_reaps_only_pending_and_materializing() {
         let store = [
@@ -586,9 +569,6 @@ mod tests {
         }
     }
 
-    // BOX-012: the property the Kani harness of the same name proves,
-    // checked here over every store of at most 4 records drawn from one
-    // value of each state.
     #[test]
     fn restart_reaps_only_pending_or_materializing() {
         let shapes = [

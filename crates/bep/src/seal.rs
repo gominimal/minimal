@@ -1,44 +1,19 @@
-//! The sealed envelope.
+//! The sealed envelope: a compact JWE (RFC 7516) with `typ` `gatehouse-sealed-secret+jwe`, using
+//! ECDH-ES on P-256 (RFC 7518 §4.6) in direct mode, so the encrypted-key segment is empty, and
+//! A256GCM.
 //!
-//! A sealed value is a compact JWE (RFC 7516) with `typ`
-//! `gatehouse-sealed-secret+jwe`, after Gatehouse §6.10 (Sealed secret). The
-//! key agreement is ECDH-ES on P-256 with the host's proxy key (RFC 7518
-//! §4.6), in direct mode, so the encrypted-key segment is empty. The content
-//! encryption is A256GCM.
+//! The bound context is in the protected header, which A256GCM authenticates as associated data,
+//! so a change to any byte of it makes the value fail to open. [`open`] compares the box, host and
+//! module and checks the expiry. It does not compare the mode or the host-set version.
 //!
-//! The bound context is in the JWE protected header, with the member names of
-//! Gatehouse §6.10: `sub` (the box id), `node_id` (the host), `upstream`
-//! (`{"module", "host_set_version"}`), `mode`, `iat`, `exp` and `kid`, the
-//! proxy key's fingerprint. A256GCM authenticates the protected header as its
-//! associated data, so a change to any byte of the context makes the value
-//! fail to open. The plaintext is the member list, as JSON:
-//! `{"members": [{"kind": "signin", "breadth": "full", "jws": ..., "exp"?: ...}],
-//! "default_owner"?: ...}`. A member's `kind` is `signin` for a sign-in
-//! reference or `store` for a store handle. A v1 value carries exactly one
-//! member, and [`open`] refuses a member of unknown `kind`.
+//! The envelope gives confidentiality and binding, not origin. [`seal`] needs only the public key,
+//! so any holder of it, a box included, can seal a value that [`open`] accepts. An opened member
+//! carries no authority of its own: the caller must verify the member's signed handle, its expiry
+//! and its upstream set before it uses the credential.
 //!
-//! [`open`] refuses a value sealed to another key, a value that does not
-//! decrypt, a value bound to another box, host or module, and a value past
-//! its expiry at the clock time the caller gives. It returns the carried
-//! context with the member. It does not compare the mode or the host-set
-//! version. The mode is for the audit record. The caller admits an authority
-//! only when it is in both the carried host-set version's set and the
-//! current set.
-//!
-//! The envelope gives confidentiality and binding, not origin. [`seal`]
-//! needs only the public key, so any holder of that key, a box included, can
-//! seal a value that [`open`] accepts. So an opened member carries no
-//! authority of its own. In v1 its credential is a sign-in reference, a
-//! handle signed under the client's local key. The caller must
-//! verify that signature, the handle's expiry and its upstream set before it
-//! uses the credential. A forged envelope then carries nothing
-//! that the caller admits.
-//!
-//! The printed form has five dot-separated segments, and the second is
-//! empty. No GitHub token form matches it: not the `ghp_`, `gho_`, `ghu_`,
-//! `ghs_`, `ghr_` or `github_pat_` prefixes, not 40 hex digits, and not a
-//! three-segment JWT. So `api.github.com` rejects it when a box presents it
-//! directly.
+//! The printed form has five dot-separated segments and the second is empty. No GitHub token form
+//! matches it (the `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_` prefixes, 40 hex
+//! digits, a three-segment JWT), so `api.github.com` rejects it when a box presents it directly.
 
 use std::fmt;
 
@@ -56,24 +31,19 @@ use crate::keys::{HeldKey, KeyError};
 /// The JWE `typ` of every sealed value.
 pub const TYP: &str = "gatehouse-sealed-secret+jwe";
 
-/// The JWE key-management algorithm: direct ECDH-ES key agreement.
 const ALG: &str = "ECDH-ES";
 
-/// The JWE content-encryption algorithm.
 const ENC: &str = "A256GCM";
 
 /// The length of a P-256 scalar or coordinate, and of an A256GCM key.
 const FIELD_LEN: usize = 32;
 
-/// The length of an A256GCM nonce.
 const IV_LEN: usize = 12;
 
-/// The length of an A256GCM tag.
 const TAG_LEN: usize = 16;
 
-/// The longest sealed value [`open`] reads. A box sends the value, so
-/// [`open`] refuses a longer one before it decodes anything. One member with
-/// a signed handle is far below this.
+/// The longest sealed value [`open`] reads. A box sends the value, so a longer one is refused
+/// before it is decoded.
 pub const MAX_SEALED_LEN: usize = 16 * 1024;
 
 /// The mode a member acts in. The proxy records it for the audit and does
@@ -105,14 +75,9 @@ pub enum Breadth {
     Full,
 }
 
-/// The context a sealed value carries in its protected header.
-///
-/// Every field is authenticated: a change to one makes the value fail to
-/// open. [`open`] compares `box_id`, `host` and `module` with the request,
-/// and refuses the value when [`Context::is_expired`] at the request's
-/// clock time. The caller records `mode` for the audit, and admits an
-/// authority only when it is in both the `host_set_version` set and the
-/// current set.
+/// The context a sealed value carries in its protected header. Every field is authenticated: a
+/// change to one makes the value fail to open. The caller admits an authority only when it is in
+/// both the `host_set_version` set and the current set.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Context {
     /// The id of the box the value was minted for.
@@ -160,7 +125,7 @@ pub struct Binding {
 /// [`Binding`]. Its `Display` names the field and never carries a value, so
 /// a log line can say which field differed.
 ///
-/// Only the box id, host and module are compared (Gatehouse §6.10). The
+/// Only the box id, host and module are compared. The
 /// expiry is a clock check, reported as [`OpenError::Expired`]. The mode,
 /// host-set version, issue time and key id are carried in the authenticated
 /// header: a change to one of them breaks the tag, and [`open`] reports it
@@ -374,7 +339,6 @@ pub fn seal(
     seal_plaintext(recipient, context, &members.to_json()?)
 }
 
-/// Seals `plaintext` to `recipient` with `context` in the protected header.
 fn seal_plaintext(
     recipient: &ProxyPublicKey,
     context: &Context,
@@ -450,8 +414,6 @@ pub fn open_held(
     })
 }
 
-/// The shared path of [`open`] and [`open_held`]. `agree` gives the raw
-/// ECDH shared secret with the value's ephemeral key.
 fn open_with(
     recipient: &ProxyPublicKey,
     sealed: &str,
@@ -481,7 +443,6 @@ fn open_with(
     if header.typ != TYP || header.alg != ALG || header.enc != ENC {
         return Err(OpenError::Unsupported);
     }
-    // A value sealed to another key is refused before any decryption.
     if header.kid != recipient.kid() {
         return Err(OpenError::NotOpenable);
     }
@@ -509,9 +470,8 @@ fn open_with(
             .map_err(|_| OpenError::NotOpenable)?,
     );
 
-    // Gatehouse §6.10: the box, host and module bind, and the expiry is a
-    // check against the clock. The mode is for the audit, and the host-set
-    // version selects the bound set.
+    // The box, host and module bind, and the expiry is a check against the clock. The mode is for
+    // the audit, and the host-set version selects the bound set.
     let context = header.into_context();
     for (field, carried, wanted) in [
         (BoundField::BoxId, &context.box_id, &expected.box_id),
@@ -625,7 +585,7 @@ impl Jwk {
     }
 }
 
-/// The JWE protected header, with the member names of Gatehouse §6.10.
+/// The JWE protected header.
 #[derive(Debug, Serialize, Deserialize)]
 struct Header {
     typ: String,
@@ -684,7 +644,6 @@ impl Header {
     }
 }
 
-/// The member list as JSON.
 #[derive(Serialize, Deserialize)]
 struct WireList {
     members: Vec<WireMember>,
@@ -845,8 +804,6 @@ mod tests {
             )
     }
 
-    /// A member of the protected header that the authenticated context
-    /// carries.
     #[derive(Debug, Clone, Copy)]
     enum HeaderField {
         BoxId,
@@ -858,8 +815,6 @@ mod tests {
         Expiry,
     }
 
-    /// Rewrites one field of the sealed value's protected header and keeps
-    /// every other byte.
     fn rewrite_header(sealed: &str, field: HeaderField) -> String {
         let (header_b64, rest) = sealed.split_once('.').unwrap();
         let mut header: serde_json::Value =
@@ -896,9 +851,6 @@ mod tests {
         HeaderField::Expiry,
     ];
 
-    // BEP-006: the box id, host, module, host-set version, mode and expiry
-    // are bound in the authenticated context, and the breadth rides the
-    // authenticated plaintext.
     proptest! {
         #[test]
         fn sealed_context_binds_box_host_module_version_expiry(
@@ -915,23 +867,16 @@ mod tests {
             let key = ProxyKey::from_bytes(&key_bytes).unwrap();
             let sealed = seal(&key.public(), &context, &members(&jws)).unwrap();
 
-            // It opens for its own box, host and module before its expiry,
-            // whatever the carried mode and host-set version, and returns the
-            // carried context and the member with its breadth.
             let opened = open(&key, &sealed, &binding(&context)).unwrap();
             prop_assert_eq!(&opened.context, &context);
             prop_assert_eq!(&opened.member, &member(&jws));
             prop_assert_eq!(opened.default_owner, None);
 
-            // At or after its expiry it is refused, and the error names the
-            // expiry and carries no value.
             let late = Binding { now: context.expiry, ..binding(&context) };
             let err = open(&key, &sealed, &late).unwrap_err();
             prop_assert_eq!(&err, &OpenError::Expired);
             prop_assert_eq!(err.to_string(), "the sealed value is past its expiry");
 
-            // A request from another box, host or module is refused, and the
-            // error names the field and carries no value.
             let field = COMPARED[compared];
             let mut other = binding(&context);
             match field {
@@ -946,15 +891,12 @@ mod tests {
                 format!("the sealed value is bound to a different {field}")
             );
 
-            // A rewrite of any carried field breaks the tag, and is never
-            // reported as a mismatch of a named field.
             let forged = rewrite_header(&sealed, CARRIED[carried]);
             prop_assert_eq!(
                 open(&key, &forged, &binding(&context)).unwrap_err(),
                 OpenError::NotOpenable
             );
 
-            // Another host's proxy key does not open it.
             let other_key = ProxyKey::generate().unwrap();
             prop_assert_eq!(
                 open(&other_key, &sealed, &binding(&context)).unwrap_err(),
@@ -1001,8 +943,6 @@ mod tests {
             seal(&other.public(), &context, &members("h.p.s")).unwrap_err(),
             SealError::KidMismatch
         );
-        // Sealed to `other`, relabelled with this key's kid: the agreement
-        // and the tag both fail.
         let to_other = Context {
             kid: other.public().kid(),
             ..context.clone()
@@ -1081,9 +1021,6 @@ mod tests {
         );
     }
 
-    // Gatehouse §6.10: the un-enrolled member is `{kind, breadth, jws}`, and
-    // its `exp` is optional. A member with no `exp` opens until the value's
-    // expiry.
     #[test]
     fn a_member_with_no_exp_opens_until_the_value_expiry() {
         let key = ProxyKey::generate().unwrap();
@@ -1175,8 +1112,6 @@ mod tests {
         assert!(!shown.contains("s3cr3t"));
     }
 
-    // BEP-027: GitHub rejects a sealed value presented as a credential. Needs
-    // the network, so it runs under `--run-ignored`.
     #[test]
     #[ignore = "calls api.github.com over the network"]
     fn sealed_value_rejected_by_github() {

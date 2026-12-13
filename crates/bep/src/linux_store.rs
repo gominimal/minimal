@@ -1,16 +1,11 @@
-//! The proxy's key store on Linux: the TPM and Secret
-//! Service together. On a host with no Secret Service, Minimal's encrypted
-//! file store ([`host_items`](crate::host_items)) stands where this module
-//! says Secret Service, and each key names the store that holds it.
+//! The proxy's key store on Linux: the TPM and Secret Service together. On a host with no Secret
+//! Service, Minimal's encrypted file store ([`host_items`](crate::host_items)) stands in for it,
+//! and each key names the store that holds it.
 //!
-//! The store looks up each role in every store, because a role can be in
-//! either one. It generates a missing key in the TPM where the TPM creates
-//! and loads it, and otherwise in Secret Service. The store is chosen at
-//! generation only. A later start loads each key from the store that holds
-//! it, and never generates a key that another store holds. A store that
-//! does not answer is reported through [`KeyStore::reach`], so a start that
-//! misses a key does not name a replacement for a key that can still be
-//! there.
+//! A missing key is generated in the TPM when the TPM creates and loads it, and otherwise in Secret
+//! Service. A held key is never generated again in another store. A store that does not answer is
+//! reported through [`KeyStore::reach`], so a start does not name a replacement for a key that can
+//! still be there.
 
 use std::sync::Mutex;
 
@@ -23,17 +18,13 @@ use crate::secret_items::Place;
 use crate::secret_service::{SecretService, SecretServiceKey};
 use crate::tpm::{TpmKey, TpmStore};
 
-/// The log name of the TPM store.
 const TPM: &str = "tpm";
-/// The log name of the Secret Service store.
 const SECRET_SERVICE: &str = "secret-service";
 
 /// A key that the TPM or Secret Service holds.
 #[derive(Debug)]
 pub enum LinuxKey<T = TpmKey, S = SecretServiceKey> {
-    /// A key in the TPM.
     Tpm(T),
-    /// A software key in Secret Service.
     SecretService(S),
 }
 
@@ -126,7 +117,6 @@ impl LinuxStore {
 }
 
 impl<T: KeyStore, S: KeyStore> LinuxStore<T, S> {
-    /// The store over `tpm` and `secret_service`.
     pub fn new(tpm: T, secret_service: S) -> Self {
         Self {
             tpm,
@@ -234,15 +224,15 @@ impl<T: KeyStore, S: KeyStore> KeyStore for LinuxStore<T, S> {
     }
 
     fn generate_in(&self, role: Role, slot: Slot) -> Result<Self::Key, KeyError> {
-        // BEP-089: a key another store holds is never made again elsewhere.
+        // A key another store holds is never made again elsewhere.
         if self.tpm.holds_in(role, slot)? || self.secret_service_holds(role, slot)? {
             return Err(KeyError::Store {
                 role,
                 detail: "a key store already holds this key".into(),
             });
         }
-        // BEP-088: the TPM is usable when it creates the key and loads it.
-        // The TPM store loads each key it makes before it returns it.
+        // The TPM is usable when it creates the key and loads it. The TPM store loads each key it
+        // makes before it returns it.
         let tpm = match self.tpm.generate_in(role, slot) {
             Ok(key) => {
                 tracing::info!(role = %role, store = TPM, "chose the key store for a new proxy key");
@@ -435,22 +425,17 @@ mod tests {
         assert_eq!(stores(&keys), [SECRET_SERVICE; 3]);
         assert_eq!(no_tpm.secret_service.inner.generated(), 3);
 
-        // The store is chosen for each key it generates.
         let partial = store();
         partial.tpm.fail_generation_of(Role::Root);
         let keys = load(&partial, &[]).expect("a first start");
         assert_eq!(stores(&keys), [TPM, SECRET_SERVICE, TPM]);
 
-        // A host with no Secret Service in this session still starts on
-        // its TPM.
         let headless = store();
         headless.secret_service.set(UNREACHABLE);
         let keys = load(&headless, &[]).expect("a first start");
         assert_eq!(stores(&keys), [TPM; 3]);
     }
 
-    // BEP-090: the trait names the store each key is in, so the published
-    // identity can carry it. A key outside a host store names none.
     #[test]
     fn each_held_key_names_its_store() {
         let partial = store();
@@ -479,8 +464,6 @@ mod tests {
         assert!(!err.to_string().contains("only on macOS"));
         assert_eq!(store.tpm.generated(), 0);
 
-        // A locked keyring can hold the keys, so the start makes none and
-        // says which store it cannot read.
         let locked = self::store();
         locked.tpm.fail_generation();
         locked.secret_service.set(LOCKED);
@@ -496,8 +479,6 @@ mod tests {
         assert!(!err.to_string().contains("--replace-key"));
         assert_eq!(locked.tpm.generated(), 0);
 
-        // A keyring that answered with a failure can hold the keys too, so
-        // the start stops and the TPM makes none.
         let failed = self::store();
         failed.secret_service.set(FAILED);
         load(&failed, &[]).expect_err("a keyring that failed a lookup");
@@ -540,10 +521,6 @@ mod tests {
         )
     }
 
-    // BEP-089: a session bus that nothing answers on does not prove that
-    // no keyring holds the keys. A published key that the file store does
-    // not hold can be in a keyring out of reach, so the start stops, names
-    // no replacement and makes no key.
     #[test]
     fn a_published_key_in_no_store_in_reach_is_kept_for_the_keyring_out_of_reach() {
         let dir = tempfile::tempdir().unwrap();
@@ -565,8 +542,6 @@ mod tests {
         assert!(!dir.path().join("secrets").exists(), "a key was made");
     }
 
-    // BEP-088: a file store that cannot take the key stops the start, and
-    // the refusal carries what the file store said.
     #[test]
     fn a_file_store_that_does_not_take_a_key_refuses_start() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -587,9 +562,6 @@ mod tests {
         );
     }
 
-    // BEP-088: a host with no usable TPM and no Secret Service keeps the
-    // proxy's keys in the encrypted file store, and a later start loads
-    // them from there.
     #[test]
     fn a_host_with_no_tpm_and_no_secret_service_uses_the_encrypted_file_store() {
         use crate::file_items::FileItems;
@@ -624,14 +596,12 @@ mod tests {
     #[test]
     fn a_held_key_is_never_moved_to_another_store() {
         let all: &'static [Role] = &Role::ALL;
-        // Keys made in Secret Service while the TPM was not usable.
         let mut store = store();
         store.tpm.fail_generation();
         let first = load(&store, &[]).expect("a first start");
         let kids = Role::ALL.map(|role| first.get(role).public().kid());
         drop(first);
 
-        // A TPM that works now does not take over the keys.
         store.tpm.clear_generation_failure();
         store = restart(store);
         let again = load_with(&store, published(all)).expect("a later start");
@@ -640,8 +610,6 @@ mod tests {
         assert_eq!(store.tpm.generated(), 0);
         drop(again);
 
-        // A Secret Service that stops answering is no reason to use the
-        // TPM in its place.
         for state in [LOCKED, UNREACHABLE] {
             store.secret_service.set(state);
             let next = restart(store);
@@ -660,7 +628,6 @@ mod tests {
         assert!(matches!(err, StartError::Kept { .. }), "{err:?}");
         assert!(!err.to_string().contains("--replace-key"));
         assert_eq!(next.tpm.generated(), 0);
-        // A change to the stores does not read a locked keyring as empty.
         let err = next
             .generate_in(Role::Sealing, Slot::New)
             .expect_err("locked");
@@ -676,7 +643,6 @@ mod tests {
                 .unwrap()
         );
 
-        // Keys made in the TPM stay there when the TPM stops making keys.
         let tpm = self::store();
         let first = load(&tpm, &[]).expect("a first start");
         let kids = Role::ALL.map(|role| first.get(role).public().kid());
@@ -688,14 +654,12 @@ mod tests {
         assert_eq!(Role::ALL.map(|role| again.get(role).public().kid()), kids);
         assert_eq!(tpm.secret_service.inner.generated(), 0);
 
-        // The store never generates a role that a store holds.
         let err = tpm
             .generate_in(Role::Sealing, Slot::Held)
             .expect_err("held");
         assert!(matches!(err, KeyError::Store { .. }), "{err:?}");
         assert_eq!(tpm.secret_service.inner.generated(), 0);
 
-        // A locked keyring stops a removal before the TPM key goes.
         tpm.secret_service.set(LOCKED);
         assert!(tpm.remove_in(Role::Sealing, Slot::Held).is_err());
         assert!(tpm.tpm.holds_in(Role::Sealing, Slot::Held).unwrap());
@@ -713,7 +677,6 @@ mod tests {
             err.to_string(),
             "No key store on this host holds the proxy's root key. Run `bep --replace-key root` to make a new one. Boxes created before then must be re-created."
         );
-        // The start made no key in either store.
         assert_eq!(store.tpm.generated(), 3);
         assert_eq!(store.secret_service.inner.generated(), 0);
     }
@@ -725,8 +688,6 @@ mod tests {
             (UNREACHABLE, "Secret Service cannot be reached"),
         ];
         for (state, why) in cases {
-            // The sealing key is in the TPM, and the root key in Secret
-            // Service.
             let store = store();
             store.tpm.fail_generation_of(Role::Root);
             load(&store, &[]).expect("a first start");
@@ -741,8 +702,6 @@ mod tests {
                 )
             );
             assert!(!err.to_string().contains("--replace-key"));
-            // The root key is still in Secret Service, and the TPM made
-            // no second one.
             store.secret_service.set(ANSWERS);
             assert!(
                 store
@@ -753,8 +712,6 @@ mod tests {
             );
             assert_eq!(store.tpm.generated(), 2);
         }
-        // A key the TPM refuses is reported beside the key that is kept,
-        // with its own next step.
         let store = store();
         store.tpm.fail_generation_of(Role::Root);
         load(&store, &[]).expect("a first start");

@@ -1,25 +1,9 @@
-//! The proxy's keys and the store that holds them.
+//! The proxy's three P-256 keys, one for each [`Role`], and the [`KeyStore`] that holds them.
 //!
-//! The proxy holds three P-256 keys, one for each [`Role`]: the sealing key,
-//! which opens sealed values, the root CA key and the signing CA key. A
-//! [`KeyStore`] generates each key non-exportable and holds it. The proxy
-//! never sees a private key's bytes, so it can write none of them to a file.
-//! It uses a key only through [`HeldKey`]: its public half, a key agreement
-//! and a probe.
-//!
-//! [`load`] runs at each start. It finds each key, and generates a key only
-//! for a role that the store does not hold. It never replaces a key that the
-//! store holds, also when the store refuses it. A refused key stops the start
-//! (see [`StartError`]). [`replace`] is the operator's command, and the only
-//! path that replaces a key.
-//!
-//! On macOS the store is [`Keychain`]. A release build generates each key
-//! in the Secure Enclave and holds it in the data-protection keychain, under
-//! the access group that the signed `bep.app` bundle's provisioning profile
-//! grants. A debug build cannot hold that entitlement, so it keeps its keys
-//! in the login keychain, which admits a key only to the program that
-//! generated it: a rebuilt proxy is refused its keys and recovers through
-//! [`replace`].
+//! A store generates each key non-exportable, so the proxy never sees a private key's bytes.
+//! [`load`] generates a key only for a role that the store does not hold. It never replaces a key
+//! that the store holds, also when the store refuses it. [`replace`] is the only path that
+//! replaces a key.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -113,44 +97,23 @@ impl FromStr for Role {
 pub enum KeyError {
     /// The store holds the key and refused this program its use.
     #[error("the key store refused the {role} key: {detail}")]
-    Refused {
-        /// The role of the refused key.
-        role: Role,
-        /// What the store said.
-        detail: String,
-    },
+    Refused { role: Role, detail: String },
     /// The store did not generate or remove the key.
     #[error("the key store failed for the {role} key: {detail}")]
-    Store {
-        /// The role of the key.
-        role: Role,
-        /// What the store said.
-        detail: String,
-    },
+    Store { role: Role, detail: String },
     /// Secret Service holds the key in a keyring that is locked. The key
     /// still exists.
     #[error("the login keyring is locked, and it holds the proxy's {role} key: {detail}")]
-    Locked {
-        /// The role of the key.
-        role: Role,
-        /// What the store said.
-        detail: String,
-    },
+    Locked { role: Role, detail: String },
     /// Secret Service, which holds the key, cannot be reached from this
     /// session. The key still exists.
     #[error(
         "Secret Service cannot be reached from this session, and it holds the proxy's {role} key: {detail}"
     )]
-    Unreachable {
-        /// The role of the key.
-        role: Role,
-        /// What the store said.
-        detail: String,
-    },
+    Unreachable { role: Role, detail: String },
     /// The TPM did not load the key now, and the key still exists.
     #[error("the TPM did not load the proxy's {role} key, which is kept: {case}")]
     TpmKept {
-        /// The role of the key.
         role: Role,
         /// Why the TPM did not load it.
         case: TpmKept,
@@ -158,7 +121,6 @@ pub enum KeyError {
     /// No TPM can load the key any more.
     #[error("the TPM cannot load the proxy's {role} key any more: {case}")]
     TpmLost {
-        /// The role of the key.
         role: Role,
         /// Why the key is lost.
         case: TpmLost,
@@ -169,7 +131,6 @@ pub enum KeyError {
         "the keychain made the new {role} key exportable. This build does not use an exportable key"
     )]
     Exportable {
-        /// The role of the key.
         role: Role,
         /// Whether the store removed the refused key. A store that never
         /// kept the key answers `true`.
@@ -180,7 +141,6 @@ pub enum KeyError {
         "neither the TPM nor Secret Service made the proxy's {role} key: the TPM: {tpm}; Secret Service: {secret_service}"
     )]
     NoStore {
-        /// The role of the key.
         role: Role,
         /// Why the TPM did not generate it.
         tpm: String,
@@ -190,12 +150,7 @@ pub enum KeyError {
     /// On Linux, the host has no Secret Service, and Minimal's encrypted
     /// file store did not read or write the proxy's key.
     #[error("the encrypted file store failed for the proxy's {role} key: {detail}")]
-    FileStore {
-        /// The role of the key.
-        role: Role,
-        /// What the file store said.
-        detail: String,
-    },
+    FileStore { role: Role, detail: String },
 }
 
 /// A key store that the proxy cannot read, so a key the proxy looks for can
@@ -211,10 +166,9 @@ pub enum UnreadStore {
 }
 
 impl UnreadStore {
-    /// Whether the store can hold a proxy key that the proxy did not see. A
-    /// locked keyring and a TPM store that did not answer can. A Secret
-    /// Service that this session cannot reach is the headless host that
-    /// BEP-088 starts on its TPM, so a first start does not wait for it.
+    /// Whether the store can hold a proxy key that the proxy did not see. A locked keyring and a
+    /// TPM store that did not answer can. A Secret Service that this session cannot reach means a
+    /// headless host, which keeps its keys in the TPM, so a first start does not wait for it.
     #[must_use]
     pub fn can_hide_a_key(self) -> bool {
         !matches!(self, Self::SecretServiceUnreachable)
@@ -254,26 +208,21 @@ pub trait HeldKey {
     /// proxy holds no exportable key (see [`custody`]).
     fn exportable(&self) -> bool;
 
-    /// The build whose custody rule the proxy holds this key under. A store
-    /// answers the build it runs in. A test key can answer
-    /// [`Build::Release`] in a debug build, so a test on every host pins the
-    /// rule of both builds. A key cannot answer its way out of the release
-    /// rule: [`custody_build`] ignores [`Build::Debug`] in a release build.
+    /// The build whose custody rule applies to this key. A store answers the build it runs in. A
+    /// test key can answer [`Build::Release`] in a debug build. A key cannot answer its way out of
+    /// the release rule: [`custody_build`] ignores [`Build::Debug`] in a release build.
     fn build(&self) -> Build {
         Build::CURRENT
     }
 
-    /// The name of the store that holds the key: `keychain`, `tpm` or
-    /// `secret-service`. `None` for a key that no host store holds, as a
-    /// test key. The published identity carries it, so `min auth status`
-    /// can name a software key.
+    /// The name of the store that holds the key: `keychain`, `tpm` or `secret-service`. `None` for
+    /// a key that no host store holds, as a test key. The published identity carries it, so
+    /// `min auth status` can name a software key.
     fn store(&self) -> Option<&'static str> {
         None
     }
 
     /// The raw ECDH shared secret (the x-coordinate) with `peer`.
-    /// [`seal::open_held`](crate::seal::open_held) opens a sealed value
-    /// through it, so the private half stays in the store.
     ///
     /// # Errors
     ///
@@ -333,9 +282,7 @@ pub enum Custody {
     Refused,
 }
 
-/// The custody rule for `key` in `build`. The keychain's
-/// generation, [`load`] for a stored sealing key, and the CA's key check all
-/// take this one decision.
+/// The custody rule for `key` in `build`.
 ///
 /// A release build refuses an exportable key. A debug build keeps it: the
 /// macOS login keychain lets the program that made a key export it although
@@ -456,11 +403,8 @@ pub trait KeyStore {
 /// The proxy's three keys.
 #[derive(Debug)]
 pub struct ProxyKeys<K> {
-    /// The key that opens sealed values.
     pub sealing: K,
-    /// The root CA key.
     pub root: K,
-    /// The signing CA key.
     pub signing: K,
 }
 
@@ -487,25 +431,12 @@ pub enum TpmKept {
         response: String,
     },
     /// The proxy's user cannot read a file of the key.
-    Unreadable {
-        /// The file.
-        path: PathBuf,
-    },
+    Unreadable { path: PathBuf },
     /// Other users can read or write the key's authorization file, which
     /// only the proxy's user may read.
-    NotPrivate {
-        /// The authorization file.
-        path: PathBuf,
-        /// Its permission bits.
-        mode: u32,
-    },
+    NotPrivate { path: PathBuf, mode: u32 },
     /// The key's authorization file belongs to another user.
-    OtherOwner {
-        /// The authorization file.
-        path: PathBuf,
-        /// The user id that owns it.
-        owner: u32,
-    },
+    OtherOwner { path: PathBuf, owner: u32 },
 }
 
 impl TpmKept {
@@ -542,21 +473,12 @@ impl fmt::Display for TpmKept {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TpmLost {
     /// The key file is missing.
-    MissingKeyFile {
-        /// Where the key file was.
-        path: PathBuf,
-    },
+    MissingKeyFile { path: PathBuf },
     /// The authorization file is missing.
-    MissingAuthFile {
-        /// Where the authorization file was.
-        path: PathBuf,
-    },
+    MissingAuthFile { path: PathBuf },
     /// The TPM refused the key file as not its own, with an integrity or a
     /// hierarchy error.
-    NotThisTpm {
-        /// The TPM's response.
-        response: String,
-    },
+    NotThisTpm { response: String },
 }
 
 impl TpmLost {
@@ -612,14 +534,12 @@ pub enum StartError {
     Unreachable(Role),
     /// The TPM did not load the role's key now, and the key still exists.
     TpmKept {
-        /// The role of the key.
         role: Role,
         /// Why the TPM did not load it.
         case: TpmKept,
     },
     /// No TPM can load the role's key any more.
     TpmLost {
-        /// The role of the key.
         role: Role,
         /// Why the key is lost.
         case: TpmLost,
@@ -628,12 +548,7 @@ pub enum StartError {
     NoStore(Role),
     /// On Linux, the host has no Secret Service, and Minimal's encrypted
     /// file store did not read or write a key.
-    FileStore {
-        /// The role of the key.
-        role: Role,
-        /// What the file store said.
-        detail: String,
-    },
+    FileStore { role: Role, detail: String },
     /// No key store the proxy can read holds these keys, and a store that
     /// can hold them did not answer. The keys can be there.
     Kept {
@@ -715,7 +630,6 @@ impl fmt::Display for StartError {
         match self {
             Self::Unusable { refused, missing } => {
                 let mut lines = Vec::new();
-                // BEP-060: the wording is fixed by the task's diagnostics line.
                 for role in refused {
                     lines.push(format!(
                         "The keychain refused the proxy its {role} key. Run `bep --replace-key {role}` to make a new one; boxes created before then must be re-created."
@@ -733,7 +647,6 @@ impl fmt::Display for StartError {
                 "The proxy did not start: the keychain holds the proxy's {role} key as exportable, and a release build does not use an exportable key. Run `bep --replace-key {role}` to make a new one. Boxes created before then must be re-created."
             ),
             Self::Store(err) => write!(f, "The proxy did not start: {err}."),
-            // BEP-089: the wording is fixed by the task's diagnostics line.
             Self::Locked(role) => write!(
                 f,
                 "The proxy did not start: the login keyring is locked, and it holds the proxy's {role} key. Unlock the login keyring, then start the proxy again."
@@ -742,7 +655,6 @@ impl fmt::Display for StartError {
                 f,
                 "The proxy did not start: Secret Service cannot be reached from this session, and it holds the proxy's {role} key. Start the proxy from the desktop session that holds the login keyring."
             ),
-            // BEP-089: the wording is fixed by the task's diagnostics line.
             Self::TpmKept {
                 role,
                 case: TpmKept::Unavailable { response },
@@ -758,7 +670,6 @@ impl fmt::Display for StartError {
                 "The proxy did not start: this user cannot read {}, which holds the proxy's {role} key. The key is kept.",
                 path.display()
             ),
-            // BEP-088: the authorization file is for the proxy's user alone.
             Self::TpmKept {
                 role,
                 case: TpmKept::NotPrivate { path, mode },
@@ -797,8 +708,6 @@ impl fmt::Display for StartError {
                     " Run `bep --replace-key {role}` to make a new one. Boxes created before then must be re-created."
                 )
             }
-            // BEP-088, BEP-089: the wording is fixed by the task's
-            // diagnostics line.
             Self::NoStore(_) => f.write_str(
                 "The proxy did not start: this host has no usable TPM and no unlocked Secret Service keyring, so the proxy has nowhere to keep its keys.",
             ),
@@ -886,8 +795,8 @@ pub fn load_with<S: KeyStore>(
         .filter(|role| published(*role) != PublishedKid::Absent)
         .collect();
     for role in Role::ALL {
-        // BEP-060: a replacement that stopped after the old key moved aside
-        // leaves the label empty. The old key is still the one in use.
+        // A replacement that stopped after the old key moved aside leaves the label empty. The old
+        // key is still the one in use.
         let held = match store.find(role) {
             Ok(None) => match recover_interrupted(store, role, &published(role)) {
                 Ok(true) => store.find(role),
@@ -902,9 +811,8 @@ pub fn load_with<S: KeyStore>(
         };
         match held {
             Ok(Some(key)) => match key.probe() {
-                // BEP-059: the CA refuses an exportable root or signing key.
-                // The sealing key has no such site, so a release build
-                // refuses it here when a debug build left it exportable.
+                // The CA refuses an exportable root or signing key. The sealing key has no such
+                // check, so a release build refuses it here when a debug build left it exportable.
                 Ok(()) if role == Role::Sealing => {
                     if custody(&key, custody_build(&key)) == Custody::Refused {
                         return Err(StartError::Exportable(role));
@@ -954,10 +862,9 @@ pub fn load_with<S: KeyStore>(
             }
         }
     }
-    // BEP-060: a first start finds no key at all. When the store holds a key
-    // for another role, a key it does not hold was made before and lost,
-    // whatever the published identity says. The identity file can be
-    // absent, at another path, or written again without the role.
+    // A first start finds no key at all. When the store holds a key for another role, a key it
+    // does not hold was made before and lost, whatever the published identity says. The identity
+    // file can be absent, at another path, or written again without the role.
     let holds_any = !refused.is_empty() || found.iter().any(|(_, key)| key.is_some());
     if holds_any {
         for (role, key) in &found {
@@ -968,9 +875,8 @@ pub fn load_with<S: KeyStore>(
         }
         missing.sort();
     }
-    // BEP-089: a missing key can be in a store that did not answer, so the
-    // refusal keeps it and names no replacement. With every store read, no
-    // store holds it, and the replacement is the way forward.
+    // A missing key can be in a store that did not answer, so the refusal keeps it and names no
+    // replacement. With every store read, no store holds it, and the replacement is the way forward.
     if !missing.is_empty() {
         match store.reach() {
             StoreReach::Unread(unread) => {
@@ -988,8 +894,8 @@ pub fn load_with<S: KeyStore>(
     if !refused.is_empty() || !missing.is_empty() {
         return Err(StartError::Unusable { refused, missing });
     }
-    // BEP-089: a store that did not answer can hold the keys that look
-    // missing. A key made now in another store would hide each of them.
+    // A store that did not answer can hold the keys that look missing. A key made now in another
+    // store would hide each of them.
     let to_make: Vec<Role> = found
         .iter()
         .filter(|(_, key)| key.is_none())
@@ -1028,9 +934,8 @@ pub fn load_with<S: KeyStore>(
         keys.push(key);
     }
     for key in &keys {
-        // BEP-014, BEP-059: once for each role at each start of a debug
-        // build. A release build refuses an exportable key where the keychain
-        // generates it, at load for a stored sealing key, and at the CA for
+        // Once for each role at each start of a debug build. A release build refuses an exportable
+        // key where the keychain generates it, at load for a stored sealing key, and at the CA for
         // the root and signing keys.
         if custody(key, custody_build(key)) == Custody::KeptExportable {
             let role = key.role();
@@ -1074,7 +979,6 @@ pub enum ReplaceError {
     /// on entry. That key is then still in use.
     #[error("{refused}. {}", held_text(*.held))]
     Exportable {
-        /// The refusal.
         refused: KeyError,
         /// Whether the role's label held a key on entry.
         held: bool,
@@ -1193,29 +1097,18 @@ pub fn replace<S: KeyStore>(store: &S, role: Role) -> Result<S::Key, ReplaceErro
 
 /// Replaces the key held for `role`: the operator's command.
 ///
-/// The store holds one key under a role's label. So the new key is
-/// generated in [`Slot::New`], beside the old key. The old key then moves
-/// to [`Slot::Old`], the new key moves to the role's label, and the old key
-/// is removed. After `Ok`, the proxy loads only the new key, so it opens no
-/// value sealed to an old sealing key. If the store does not remove the old
-/// key, [`Replaced::old_kept`] says why. The old key then stays under the
-/// [`Slot::Old`] label, where the proxy never loads it, and the next
-/// replacement removes it.
+/// The new key is generated in [`Slot::New`] beside the old key. The old key then moves to
+/// [`Slot::Old`], the new key moves to the role's label, and the old key is removed. After `Ok`,
+/// the proxy loads only the new key, so it opens no value sealed to an old sealing key. If the
+/// store does not remove the old key, [`Replaced::old_kept`] says why.
 ///
-/// Until the new key holds the role's label, every failure leaves the old
-/// key under it, still in use: a failed generation, and a failed move,
-/// which also removes the new key. A replacement that stopped after the
-/// old key moved aside leaves it in [`Slot::Old`] with the role's label
-/// empty. The next replacement first moves it back, so a failed generation
-/// then keeps it in use. A failed move whose old key also does not move
-/// back leaves that same state, so the new key stays in [`Slot::New`].
-/// A failed move whose new key is also lost leaves the old key alone in
-/// [`Slot::Old`]. `published` gives the `kid` that the identity file names,
-/// so the next replacement puts that key back too. A key alone in
-/// [`Slot::Old`] whose `kid` differs from the one the identity file names
-/// is a replaced key, and the replacement removes it. When no identity
-/// file names a key for the role, a start keeps that key aside and
-/// refuses, and an explicit replacement removes it and makes a new key.
+/// Until the new key holds the role's label, every failure leaves the old key under it, still in
+/// use. A replacement that stopped after the old key moved aside leaves it in [`Slot::Old`] with
+/// the role's label empty, and the next replacement first moves it back. A key alone in
+/// [`Slot::Old`] is put back only when its `kid` is the one `published` names. Any other such key
+/// is a replaced key, and the replacement removes it. When no identity file names a key for the
+/// role, a start keeps that key aside and refuses, and an explicit replacement removes it and
+/// makes a new key.
 ///
 /// # Errors
 ///
@@ -1240,21 +1133,16 @@ pub fn replace_outcome<S: KeyStore>(
     role: Role,
     published: &PublishedKid,
 ) -> Result<Replaced<S::Key>, ReplaceError> {
-    // A replacement that stopped after the old key moved aside leaves the
-    // role's label empty, the old key in `Slot::Old` and the new key in
-    // `Slot::New`. Move the old key back before the cleanup below removes
-    // it. A refused or unreadable key is still under the label, so only an
-    // empty label takes the old key back. A key in `Slot::Old` with no key
-    // in `Slot::New` is a replaced key that a finished replacement did not
-    // remove. Values sealed to it are dead, so it never comes back.
-    // A key in `Slot::Old` alone whose `kid` the identity file names is the
-    // key in use: a failed move lost the new key, and the old key did not
-    // move back. It comes back too.
-    // A store that does not say whether `Slot::New` holds a key stops the
-    // replacement, so the cleanup never removes an old key it can recover.
-    // BEP-089: a key whose key file is gone leaves the label as empty as
-    // `Ok(None)` does, so it takes the same path. Any other lost key is
-    // still under the label, but no key is in use.
+    // A replacement that stopped after the old key moved aside leaves the role's label empty, the
+    // old key in `Slot::Old` and the new key in `Slot::New`. Move the old key back before the
+    // cleanup below removes it. A refused or unreadable key is still under the label, so only an
+    // empty label takes the old key back. A key in `Slot::Old` with no key in `Slot::New` is a
+    // replaced key that a finished replacement did not remove, and values sealed to it are dead,
+    // unless `published` names its `kid`: then a failed move lost the new key, and the old key is
+    // the key in use. A store that does not say whether `Slot::New` holds a key stops the
+    // replacement, so the cleanup never removes an old key it can recover. A key whose key file
+    // is gone leaves the label as empty as `Ok(None)` does, so it takes the same path. Any other
+    // lost key is still under the label, but no key is in use.
     let found = store.find(role);
     let mut held = !matches!(found, Err(KeyError::TpmLost { .. }));
     if matches!(
@@ -1449,8 +1337,9 @@ pub fn replacement_report(role: Role) -> &'static str {
 #[cfg(target_os = "macos")]
 pub use keychain::Keychain;
 
-/// The macOS keychain as a [`KeyStore`]: the Secure Enclave in a release
-/// build, the login keychain in a debug build.
+/// The macOS keychain as a [`KeyStore`]: the Secure Enclave in a release build, the login keychain
+/// in a debug build. The login keychain admits a key only to the program that generated it, so a
+/// rebuilt debug proxy is refused its keys and recovers through [`replace`].
 #[cfg(target_os = "macos")]
 mod keychain {
     use core_foundation::base::TCFType;
@@ -1726,9 +1615,8 @@ mod keychain {
             ];
             let mut placement = Vec::new();
             if SECURE_ENCLAVE {
-                // BEP-014, BEP-059: the Secure Enclave never lets the private
-                // half out. The key is usable once the Mac has been unlocked
-                // after a restart, so boxes keep working while the screen is
+                // The Secure Enclave never lets the private half out. The key is usable once the
+                // Mac has been unlocked after a restart, so boxes keep working while the screen is
                 // locked, and it never moves to another Mac.
                 let access = SecAccessControl::create_with_protection(
                     Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly),
@@ -1751,8 +1639,7 @@ mod keychain {
                 placement.push((token, enclave.into_CFType()));
                 placement.push((data_protection, CFBoolean::true_value().into_CFType()));
             } else {
-                // BEP-014, BEP-059: the private half never leaves the
-                // keychain.
+                // The private half never leaves the keychain.
                 private.push((
                     attr(unsafe { kSecAttrIsExtractable }),
                     CFBoolean::false_value().into_CFType(),
@@ -1988,7 +1875,6 @@ pub(crate) mod memory {
             self.0.lock().unwrap().lose_new = true;
         }
 
-        /// Makes the store keep the keys that later generations make.
         pub(crate) fn keep_new_keys(&self) {
             self.0.lock().unwrap().lose_new = false;
         }
@@ -2005,7 +1891,6 @@ pub(crate) mod memory {
             self.0.lock().unwrap().no_move_back = true;
         }
 
-        /// Makes later moves from [`Slot::Old`] work again.
         pub(crate) fn clear_move_back_failure(&self) {
             self.0.lock().unwrap().no_move_back = false;
         }
@@ -2016,13 +1901,10 @@ pub(crate) mod memory {
             self.0.lock().unwrap().no_check = true;
         }
 
-        /// Makes later checks of a slot work again.
         pub(crate) fn clear_check_failure(&self) {
             self.0.lock().unwrap().no_check = false;
         }
 
-        /// The secret bytes of the key in `slot`, or `None` when the slot
-        /// is empty.
         pub(crate) fn held_in(&self, role: Role, slot: Slot) -> Option<Vec<u8>> {
             self.0
                 .lock()
@@ -2032,7 +1914,6 @@ pub(crate) mod memory {
                 .map(|secret| secret.to_bytes().to_vec())
         }
 
-        /// Lets every role generate again.
         pub(crate) fn clear_generation_failure(&self) {
             self.0.lock().unwrap().no_generation_of = None;
         }
@@ -2043,7 +1924,6 @@ pub(crate) mod memory {
             self.0.lock().unwrap().locked_use = true;
         }
 
-        /// Stops refusing every key.
         pub(crate) fn clear_refusals(&self) {
             self.0.lock().unwrap().refused.clear();
         }
@@ -2069,7 +1949,6 @@ pub(crate) mod memory {
     }
 
     impl MemoryKey {
-        /// Opens a sealed value under this key.
         pub(crate) fn open(&self, sealed: &str, expected: &Binding) -> Result<Opened, OpenError> {
             seal::open_held(self, sealed, expected)
         }
@@ -2257,7 +2136,6 @@ mod tests {
         }
         assert_eq!(store.generated(), 3, "a restart generated a key");
 
-        // A refused key is not replaced on restart either.
         store.refuse(Role::Sealing);
         assert!(load(&store, &Role::ALL).is_err());
         assert_eq!(store.generated(), 3, "a refused key was regenerated");
@@ -2284,8 +2162,6 @@ mod tests {
              The keychain refused the proxy its signing key. Run `bep --replace-key signing` to make a new one; boxes created before then must be re-created."
         );
 
-        // A replacement that makes no new key keeps the refused key, so the
-        // start still names the command.
         store.fail_generation_of(Role::Sealing);
         assert!(matches!(
             replace(&store, Role::Sealing),
@@ -2294,13 +2170,11 @@ mod tests {
         assert_eq!(load(&store, &Role::ALL).unwrap_err(), err);
         store.clear_generation_failure();
 
-        // The named command is the way out.
         replace(&store, "sealing".parse().unwrap()).unwrap();
         replace(&store, "signing".parse().unwrap()).unwrap();
         assert!(load(&store, &Role::ALL).is_ok());
     }
 
-    // BEP-060: a later start never makes a published key again.
     #[test]
     fn a_published_key_the_store_lost_refuses_the_start() {
         let store = MemoryStore::default();
@@ -2336,13 +2210,10 @@ mod tests {
         );
         assert_eq!(store.generated(), 3, "a lost key was made again");
 
-        // With no identity file at all, the start refuses the same way.
         assert_eq!(load(&store, &[]).unwrap_err(), err);
         assert_eq!(store.generated(), 3, "a lost key was made again");
     }
 
-    // BEP-060: a failed replacement and a deleted identity file do not make
-    // the lost key again.
     #[test]
     fn a_lost_key_with_no_identity_file_refuses_the_start() {
         let store = MemoryStore::default();
@@ -2365,8 +2236,6 @@ mod tests {
         assert_eq!(store.generated(), 3);
     }
 
-    // BEP-060: a new key that is gone before it takes the role's label is
-    // a failed move, not a replacement, and the old key stays in use.
     #[test]
     fn a_missing_new_key_keeps_the_old_key() {
         let store = MemoryStore::default();
@@ -2382,8 +2251,6 @@ mod tests {
         assert_eq!(keys.get(Role::Sealing).public().kid(), kid);
     }
 
-    // BEP-060: a new key that does not take the role's label is removed,
-    // and the old key stays in use.
     #[test]
     fn a_failed_move_keeps_the_old_key() {
         let store = MemoryStore::default();
@@ -2404,9 +2271,6 @@ mod tests {
         assert_eq!(keys.get(Role::Sealing).public().kid(), kid);
     }
 
-    // BEP-060: a replacement that stopped after the old key moved aside
-    // leaves the label empty. The next replacement takes the old key back,
-    // so a failed generation keeps it in use.
     #[test]
     fn an_interrupted_replacement_keeps_the_old_key() {
         let store = MemoryStore::default();
@@ -2425,9 +2289,6 @@ mod tests {
         assert_eq!(keys.get(Role::Sealing).public().kid(), kid);
     }
 
-    // BEP-060: a start after a replacement that stopped between its two
-    // moves uses the old key, and does not refuse the role as lost. A later
-    // replacement keeps the old key in use until its own move.
     #[test]
     fn a_start_after_an_interrupted_replacement_uses_the_old_key() {
         let store = MemoryStore::default();
@@ -2451,8 +2312,6 @@ mod tests {
         assert_eq!(keys.get(Role::Sealing).public().kid(), kid);
     }
 
-    // BEP-060: only the move of the old key aside accepts an empty slot. A
-    // move back out of an empty `Slot::Old` is a failure.
     #[test]
     fn a_move_back_of_no_key_fails() {
         let store = MemoryStore::default();
@@ -2463,10 +2322,6 @@ mod tests {
         assert!(store.relabel(Role::Sealing, Slot::New, Slot::Held).is_err());
     }
 
-    // BEP-060, Gatehouse §6.10: a replaced key that a finished replacement
-    // did not remove stays in `Slot::Old` with no new key beside it. Values
-    // sealed to it are dead, so a later replacement whose identity file
-    // names another key removes it and never puts it back under the label.
     #[test]
     fn a_replaced_key_left_aside_is_not_put_back() {
         let store = MemoryStore::default();
@@ -2482,9 +2337,6 @@ mod tests {
         assert_eq!(store.held_in(Role::Sealing, Slot::Old), None);
     }
 
-    // BEP-060: a new key that does not take the label, beside an old key
-    // that does not move back, stays in `Slot::New`. The next replacement
-    // then puts the old key back, so no key of the role is lost.
     #[test]
     fn a_failed_move_back_keeps_both_keys_for_the_next_replacement() {
         let store = MemoryStore::default();
@@ -2509,8 +2361,6 @@ mod tests {
         assert_eq!(keys.get(Role::Sealing).public().kid(), kid);
     }
 
-    // BEP-060: a store that does not say whether an earlier replacement
-    // left keys aside is reported as that, and nothing is removed.
     #[test]
     fn an_unanswered_check_for_keys_left_aside_is_reported() {
         let store = MemoryStore::default();
@@ -2526,8 +2376,6 @@ mod tests {
         assert!(store.held_in(Role::Sealing, Slot::New).is_some());
     }
 
-    // BEP-060: an old key that an earlier replacement moved aside and that
-    // does not move back is reported as no key in use, not as a kept key.
     #[test]
     fn an_interrupted_replacement_not_put_back_is_reported() {
         let store = MemoryStore::default();
@@ -2564,9 +2412,6 @@ mod tests {
         (store, kid)
     }
 
-    // BEP-060: an old key left alone aside whose `kid` the identity file
-    // names is the key in use. The next replacement puts it back before
-    // its cleanup, so a failed move keeps it in use.
     #[test]
     fn an_old_key_the_identity_names_comes_back_at_the_next_replacement() {
         let (store, kid) = old_key_left_alone();
@@ -2585,8 +2430,6 @@ mod tests {
         assert_eq!(keys.get(Role::Sealing).public().kid(), kid);
     }
 
-    // BEP-060: a start finds the old key left alone aside under the label
-    // when the identity file names its `kid`.
     #[test]
     fn an_old_key_the_identity_names_comes_back_at_the_next_start() {
         let (store, kid) = old_key_left_alone();
@@ -2595,9 +2438,6 @@ mod tests {
         assert_eq!(store.held_in(Role::Sealing, Slot::Old), None);
     }
 
-    // BEP-060: an old key left alone aside is compared with the identity
-    // file. A key it does not name is a replaced key, and is removed. A key
-    // that is not compared stays, and nothing is removed.
     #[test]
     fn an_old_key_left_alone_is_removed_only_when_the_identity_names_another() {
         let (store, _kid) = old_key_left_alone();
@@ -2619,9 +2459,6 @@ mod tests {
         assert_eq!(store.held_in(Role::Sealing, Slot::Old), None);
     }
 
-    // BEP-060: an old key left alone aside, with no identity file that names
-    // a key for the role, stays aside at a start, and the start refuses. An
-    // explicit replacement removes it and makes a new key.
     #[test]
     fn an_old_key_left_alone_with_no_identity_is_kept_until_a_replacement() {
         let (store, _kid) = old_key_left_alone();
@@ -2646,8 +2483,6 @@ mod tests {
         assert_eq!(store.held_in(Role::Sealing, Slot::New), None);
     }
 
-    // BEP-060: a failed cleanup for a role whose label held no key says that
-    // the store holds no key, not that an old key is in use.
     #[test]
     fn a_failed_cleanup_with_no_key_held_reports_no_key() {
         let (store, _kid) = old_key_left_alone();
@@ -2659,8 +2494,6 @@ mod tests {
         assert_eq!(store.held_in(Role::Sealing, Slot::Held), None);
     }
 
-    // BEP-060: a failed move for a role whose label held no key moves no
-    // old key back, removes the new key, and says the store holds no key.
     #[test]
     fn a_failed_move_with_no_key_held_reports_no_key() {
         let store = MemoryStore::default();
@@ -2673,8 +2506,6 @@ mod tests {
         assert_eq!(store.held_in(Role::Sealing, Slot::Old), None);
     }
 
-    // BEP-060: an old key that the store does not remove is reported, not
-    // hidden behind a plain success.
     #[test]
     fn an_old_key_not_removed_is_reported() {
         let store = MemoryStore::default();
@@ -2690,8 +2521,6 @@ mod tests {
         assert_ne!(new, old);
     }
 
-    // BEP-060: a replacement holds one key under the role's label, and a new
-    // one.
     #[test]
     fn a_replacement_leaves_only_the_new_key() {
         let store = MemoryStore::default();
@@ -2716,8 +2545,6 @@ mod tests {
         assert_eq!(store.generated(), 3);
     }
 
-    // BEP-060: a key that fails its probe because the store is locked is
-    // not a refused key, so the start gives no replacement advice.
     #[test]
     fn a_locked_store_at_probe_is_not_a_refused_key() {
         let store = MemoryStore::default();
@@ -2730,8 +2557,6 @@ mod tests {
         assert_eq!(store.generated(), 3);
     }
 
-    // BEP-060: a first start that generates one key and fails on the next
-    // leaves no key, so the next start is a first start and not a lost key.
     #[test]
     fn keys_never_regenerated_on_restart_after_a_failed_first_start() {
         let store = MemoryStore::default();
@@ -2749,8 +2574,6 @@ mod tests {
         }
     }
 
-    // BEP-060: a replacement that makes no new key keeps the old key in
-    // use, and says so.
     #[test]
     fn a_failed_generation_keeps_the_old_key() {
         let store = MemoryStore::default();
@@ -2771,8 +2594,6 @@ mod tests {
         assert_eq!(keys.get(Role::Sealing).public().kid(), kid);
     }
 
-    // #2440, BEP-013: the store-held root key signs the root certificate,
-    // and the signing CA key signs below it. A refused root key issues none.
     #[test]
     fn keychain_root_key_signs_the_root_certificate() {
         use std::time::{Duration, SystemTime};
@@ -2808,7 +2629,6 @@ mod tests {
         ee.verify_is_valid_for_subject_name(&ServerName::try_from("api.github.com").unwrap())
             .unwrap();
 
-        // A root key the store refuses issues no root, and says so by role.
         store.refuse(Role::Root);
         let refused = store.find(Role::Root).unwrap().unwrap();
         let err = issue_root(&refused, union, now).unwrap_err();

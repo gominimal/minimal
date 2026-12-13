@@ -1,36 +1,21 @@
 //! The `bep` binary against a real TPM.
 //!
-//! * `bep_keeps_its_tpm_keys_across_restarts` starts `bep` twice against
-//!   the TPM that `BEP_TPM_TCTI` names, with no Secret Service. It checks
-//!   that the first start makes each key in the TPM and that the second
-//!   start publishes the same fingerprints. Then it removes the TPM, and
-//!   checks that the next start refuses, keeps every key file, and leaves
-//!   the published identity as it was.
-//! * `bep_without_a_tpm_or_keyring_keeps_its_keys_in_the_file_store`
-//!   starts `bep` with `tpm2-tools` installed but no TPM behind them, and
-//!   no Secret Service. It checks that the start publishes software keys
-//!   that the encrypted file store holds.
+//! `bep` always reaches the TPM through `device:/dev/tpmrm0`, so each test puts a wrapper for each
+//! `tpm2-tools` command first on `PATH`. The wrapper runs the real command with the TCTI that the
+//! test chose. Without a resource manager, such as `swtpm` in CI, it then flushes what the command
+//! left in the TPM, as the kernel's resource manager does. A test removes the TPM by pointing the
+//! wrappers at a TCTI with no TPM.
 //!
-//! `bep` always reaches the TPM through `device:/dev/tpmrm0`. So each test
-//! puts a wrapper for each `tpm2-tools` command first on `PATH`. The wrapper
-//! runs the real command with the TCTI that the test chose. Without a
-//! resource manager, such as `swtpm` in CI, it then flushes what the
-//! command left in the TPM, as the kernel's resource manager does. A test
-//! removes the TPM when it points the wrappers at a TCTI with no TPM.
+//! That flush removes every object and session in the TPM, and the store in
+//! `key_store_tpm_integration` flushes the same way. nextest runs each test binary in its own
+//! process, so the two can remove each other's loaded keys. So when `BEP_TPM_TCTI` names a TPM
+//! with no resource manager, and `swtpm` is on `PATH`, the restart test starts an `swtpm` of its
+//! own and runs against that.
 //!
-//! That flush removes every object and session in the TPM, and the store
-//! in `key_store_tpm_integration` flushes the same way. nextest runs each
-//! test binary in its own process, so the two can remove each other's
-//! loaded keys. So when `BEP_TPM_TCTI` names a TPM with no resource
-//! manager, and `swtpm` is on `PATH`, the restart test starts an `swtpm`
-//! of its own and runs against that.
-//!
-//! The tests need `tpm2-tools`, and the first one needs a TPM. They are
-//! ignored by default, and return early when `BEP_TPM_TCTI` is not set.
-//! With `BEP_TPM_TCTI` set they never return early: a test that cannot
-//! reach the TPM fails. Each test prints the TPM it runs against.
-//! Run them with `BEP_TPM_TCTI=<tcti> cargo nextest run -p bep
-//! --run-ignored ignored-only <test>`.
+//! The tests need `tpm2-tools`, and `bep_keeps_its_tpm_keys_across_restarts` needs a TPM. They
+//! are ignored by default, and return early when `BEP_TPM_TCTI` is not set. With `BEP_TPM_TCTI`
+//! set they never return early: a test that cannot reach the TPM fails. Run them with
+//! `BEP_TPM_TCTI=<tcti> cargo nextest run -p bep --run-ignored ignored-only <test>`.
 
 #![cfg(target_os = "linux")]
 
@@ -343,7 +328,6 @@ fn bep_keeps_its_tpm_keys_across_restarts() {
     eprintln!("bep_keeps_its_tpm_keys_across_restarts runs against TPM {tcti}");
     let host = Host::new(&tools, &tcti);
 
-    // The first start makes each key in the TPM.
     let first = host.start();
     assert!(
         first.status.success(),
@@ -362,7 +346,6 @@ fn bep_keeps_its_tpm_keys_across_restarts() {
     let files = host.key_files();
     assert_eq!(files.len(), 2 * Role::ALL.len(), "{files:?}");
 
-    // The second start loads the same keys, and makes none.
     let second = host.start();
     assert!(
         second.status.success(),
@@ -384,7 +367,6 @@ fn bep_keeps_its_tpm_keys_across_restarts() {
         store_lines(&second)
     );
 
-    // With the TPM gone, the start refuses and keeps every key.
     let identity = fs::read(host.identity()).expect("read identity");
     host.set_tcti(NO_TPM);
     let gone = host.start();

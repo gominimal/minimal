@@ -1,27 +1,13 @@
-//! Injection of a store value into a request, in the form its rule
-//! registers.
+//! Injection of a store value into a request, in the form its rule registers.
 //!
-//! A store reference arrives as a sealed value in one header of the
-//! request. [`inject`] removes that header, and puts the value in the
-//! registered form:
+//! [`inject`] removes the header that holds the sealed value and writes the registered header in
+//! its place, removing any other header of that name. A value or prefix that holds a CR, LF or NUL
+//! byte, a `:` in the `user` field, or a form that names no valid header or field is refused as
+//! [`INJECTION_INVALID`] and leaves the request unchanged.
 //!
-//! - [`Inject::Header`]: one header of the registered name, whose value is
-//!   exactly the registered prefix followed by the stored value. Any other
-//!   header of that name is removed, so the upstream sees one value only.
-//! - [`Inject::BasicAuth`]: one `Authorization: Basic` header, with the
-//!   stored value in the registered field. The other field is the one the
-//!   box sent beside its sealed value, or empty. Any other `Authorization`
-//!   header is removed.
-//!
-//! A value or prefix that holds a CR, LF or NUL byte is refused as
-//! [`INJECTION_INVALID`], and the request is unchanged. So is a value with a
-//! `:` in the `user` field, which the upstream reads as the end of the user,
-//! and a form that names no valid header or field.
-//!
-//! No function here logs, copies to a file, or keeps the value. Each copy it
-//! makes is zeroized when dropped, except the header [`inject`] writes. That
-//! header moves into the request, and the caller zeroizes it once the
-//! request is written.
+//! No function here logs, writes to a file, or keeps the value. Every copy of the value made here
+//! is zeroized when dropped, except the header [`inject`] writes. That header moves into the
+//! request, and the caller zeroizes it once the request is written.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -30,8 +16,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::handle::Inject;
 use crate::http::{Header, Request};
 
-/// The audit marker of a refused injection: the value or the prefix holds a
-/// line break, or the form cannot carry the value.
+/// The audit marker of a refused injection.
 pub const INJECTION_INVALID: &str = "injection_invalid";
 
 /// The `basic_auth` field that carries the value as the user.
@@ -70,10 +55,8 @@ fn token(name: &str) -> bool {
         })
 }
 
-/// Whether `name` is a header that frames the message or is hop-by-hop
-/// (RFC 9110 section 7.6.1, RFC 9112). The parser checks these before
-/// injection, so an injected value in one of them reaches the upstream
-/// unchecked.
+/// Whether `name` frames the message or is hop-by-hop (RFC 9110 section 7.6.1, RFC 9112). The
+/// parser checks these before injection, so an injected value would reach the upstream unchecked.
 fn framing(name: &str) -> bool {
     const NAMES: [&str; 10] = [
         "connection",
@@ -90,16 +73,15 @@ fn framing(name: &str) -> bool {
     NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
-/// The header that `form` writes for `value`: its lowercase name and its
-/// value. `other` is the `basic_auth` field the box sent beside its sealed
-/// value, or empty.
+/// Returns the lowercase name and the value of the header that `form` writes for `value`.
+///
+/// `other` is the `basic_auth` field the box sent beside its sealed value, or empty.
 ///
 /// # Errors
 ///
-/// [`INJECTION_INVALID`] when the value, the prefix or `other` holds a CR,
-/// LF or NUL byte, when a `user` value holds a `:`, or when the form names
-/// no valid header name or field. A framing or hop-by-hop header name, such
-/// as `content-length` or `connection`, is not a valid header name here.
+/// [`INJECTION_INVALID`] when the value, the prefix or `other` holds a CR, LF or NUL byte, when a
+/// `user` value holds a `:`, or when the form names no valid header name or field. A framing or
+/// hop-by-hop header name is not a valid header name here.
 pub fn header_for(
     form: &Inject,
     value: &[u8],
@@ -136,8 +118,8 @@ pub fn header_for(
             pair.extend_from_slice(user);
             pair.push(b':');
             pair.extend_from_slice(pass);
-            // Encode into the zeroizing buffer itself. It is sized once, so
-            // no unzeroized copy of the encoded value is left behind.
+            // Encode into the zeroizing buffer itself, sized once, so no unzeroized copy of the
+            // encoded value is left behind.
             const SCHEME: &[u8] = b"Basic ";
             let encoded = base64::encoded_len(pair.len(), true).ok_or(INJECTION_INVALID)?;
             let mut out = Zeroizing::new(vec![0u8; SCHEME.len() + encoded]);
@@ -151,14 +133,13 @@ pub fn header_for(
     }
 }
 
-/// Removes the header at `sealed` from `request`, and puts `value` in its
-/// place in `form`. `other` is the `basic_auth` field the box sent beside its
-/// sealed value, or empty.
+/// Replaces the header at `sealed` in `request` with `value` in the form `form`.
+///
+/// `other` is the `basic_auth` field the box sent beside its sealed value, or empty.
 ///
 /// # Errors
 ///
-/// [`INJECTION_INVALID`], as [`header_for`] gives it. The request is then
-/// unchanged.
+/// [`INJECTION_INVALID`], as [`header_for`] gives it. The request is then unchanged.
 pub fn inject(
     request: &mut Request,
     sealed: usize,
@@ -179,7 +160,6 @@ pub fn inject(
             continue;
         }
         if header.name.eq_ignore_ascii_case(&name) {
-            // One value of the registered header reaches the upstream.
             header.value.zeroize();
             continue;
         }
@@ -226,8 +206,6 @@ mod tests {
             .collect()
     }
 
-    // BEP-065: the header's value is exactly the prefix and the value, with
-    // nothing added, trimmed or encoded. With no prefix it is the value.
     #[test]
     fn injected_value_is_exactly_prefix_plus_value() {
         let bearer = Inject::Header {
@@ -249,7 +227,6 @@ mod tests {
             "the header keeps its place"
         );
 
-        // No prefix: the value alone, in a header of its own name.
         let api_key = Inject::Header {
             name: "X-Api-Key".into(),
             prefix: None,
@@ -261,7 +238,6 @@ mod tests {
             vec![b"  key with spaces ".as_slice()]
         );
 
-        // A prefix with no space is not given one.
         let token = Inject::Header {
             name: "x-token".into(),
             prefix: Some("tok=".into()),
@@ -270,14 +246,11 @@ mod tests {
         assert_eq!(name, "x-token");
         assert_eq!(value.as_slice(), b"tok=abc");
 
-        // The sealed value sent in another header goes, and the registered
-        // header is the only one of its name.
         let mut r = request(&[("x-api-key", "box-own"), ("authorization", "Bearer SEALED")]);
         inject(&mut r, 1, &api_key, b"stored", b"").unwrap();
         assert_eq!(values(&r, "x-api-key"), vec![b"stored".as_slice()]);
         assert!(values(&r, "authorization").is_empty());
 
-        // basic_auth fills one field, and keeps the box's other field.
         let user = Inject::BasicAuth {
             field: FIELD_USER.into(),
         };
@@ -297,8 +270,6 @@ mod tests {
         );
     }
 
-    // BEP-066: a CR or LF in the value or the prefix refuses the injection,
-    // and the request is unchanged.
     #[test]
     fn crlf_in_value_or_prefix_refuses_injection() {
         let bearer = Inject::Header {
@@ -334,8 +305,6 @@ mod tests {
             header_for(&basic, b"pass", b"m\re").unwrap_err(),
             INJECTION_INVALID
         );
-        // A colon in the user field, a field that is not one, and a header
-        // name that is not a token are refused the same way.
         let user = Inject::BasicAuth {
             field: FIELD_USER.into(),
         };
@@ -355,8 +324,6 @@ mod tests {
             prefix: None,
         };
         assert_eq!(header_for(&name, b"k", b"").unwrap_err(), INJECTION_INVALID);
-        // A header that frames the message or is hop-by-hop is refused, so
-        // an injected value cannot change what the parser checked.
         for framed in [
             "Content-Length",
             "transfer-encoding",

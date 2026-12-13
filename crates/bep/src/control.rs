@@ -1,195 +1,22 @@
-//! The proxy's control socket: client key registrations (BEP-063), and the
-//! boxes the proxy serves (BEP-020, BEP-022).
+//! The proxy's control socket: client key and box registrations, revocations, audit reads, signing
+//! CA rotation and root re-certification.
 //!
-//! The control socket is a unix socket of its own, separate from the
-//! listener that takes box connections ([`crate::listener`]). It is mode
-//! `0600` in a `0700` directory, and the proxy also checks that the peer runs
-//! as this process's user. The operator's own processes are the trust
-//! boundary on an un-enrolled host (Gatehouse §6.2). The listener stays
-//! closed to them (BEP-026).
+//! The protocol is one JSON object per line each way, in the request and reply types below. The
+//! socket is mode `0600` in a `0700` directory, and the proxy refuses a peer that is not this
+//! process's user.
 //!
-//! The protocol is one JSON object per line each way. A client registers its
-//! handle-signing key before it delivers a handle signed under that key:
+//! Client keys and box registrations are written to files beside the socket
+//! ([`client_keys_path`], [`box_registrations_path`]) before the proxy replies, and the next bind
+//! restores them. A restored box is held, and decides no request, until a `live_boxes` list names
+//! it. A list drops only the restored boxes of its own owner, and a list or a box with no owner is
+//! any owner's.
 //!
-//! ```text
-//! > {"op":"register_client_key","key":"<SEC1 P-256 point, base64url, no padding>"}
-//! < {"ok":true,"kid":"<RFC 7638 thumbprint>"}
-//! ```
+//! The registry assumes one client for each socket owner, so a `replace_client_key` from a second
+//! client of the same user revokes the first client's key. A replaced key that a running box uses
+//! is retired, not revoked, and verifies until the last such box is forgotten.
 //!
-//! The box's creator registers each box with its declared egress and its
-//! address stance when it creates the box, and forgets the box when it
-//! destroys it:
-//!
-//! ```text
-//! > {"op":"register_box","box_id":"<id>","egress":["github.com","api.github.com:443"],"stance":"own_ip"}
-//! < {"ok":true}
-//! > {"op":"forget_box","box_id":"<id>"}
-//! < {"ok":true}
-//! ```
-//!
-//! The client records each member or store handle it mints for a box. The
-//! box's creator revokes a live box at its destroy, before it forgets the
-//! box (BEP-043, BEP-067):
-//!
-//! ```text
-//! > {"op":"record_mint","box_id":"<id>","identifier":"github:<instance>"}
-//! < {"ok":true}
-//! > {"op":"revoke_box","box_id":"<id>"}
-//! < {"ok":true}
-//! ```
-//!
-//! Each of the two appends one record, of kind `mint` or `revocation`, to
-//! the proxy's audit log, the log the proxy's decisions go to. The proxy is
-//! the log's only writer. A revocation also goes into the revocations in
-//! force ([`crate::revoke`]), which the redeemer reads at each request. A
-//! second revocation of the same box appends no record.
-//!
-//! A box id is 32 hex digits, or a UUID with its hyphens. The proxy stores it
-//! as 32 lowercase hex digits, the form the listener names the box by, and
-//! refuses any other text.
-//!
-//! An egress authority is `host` or `host:port`, and a `host` with no port
-//! is port 443. The registration goes into the [`crate::boxes::Boxes`] registry that the
-//! redeemer reads at each request.
-//!
-//! A box registration also goes into a file beside the socket,
-//! [`box_registrations_path`], before the proxy replies, and a `forget_box`
-//! takes it out. The file holds one JSON object for each box, a line each,
-//! in the form of the `register_box` request. It has the client key
-//! file's mode, ownership check and write by rename. The next bind restores
-//! every registration in it as held: a held registration decides no
-//! request. The `live_boxes` list below registers each held box it names
-//! and drops the rest of its owner's, since a box it leaves out ended while
-//! the proxy was down. A box created before a restart so keeps its declared
-//! egress after it, with no new `register_box` (#4077).
-//!
-//! Each VM host starts a proxy on this one socket, so the file can hold the
-//! boxes of several hosts. The client names, in each `register_box`, the
-//! listener of the proxy that the box's VM host starts, and that host names
-//! the same listener as the owner of its list. A list leaves another
-//! owner's restored boxes held, and their client keys in use, for that
-//! owner's list. A registration or a list with no owner is any owner's.
-//!
-//! The operator's `bep --rotate-signing` asks the serving proxy for a new
-//! signing CA under the unchanged root and key identifier (BEP-061). The
-//! reply names the fingerprint of the signing CA it replaced and of the one
-//! now in use:
-//!
-//! ```text
-//! > {"op":"rotate_signing"}
-//! < {"ok":true,"old_fingerprint":"<hex>","new_fingerprint":"<hex>"}
-//! ```
-//!
-//! `min secret set` asks the serving proxy to re-certify its root after it
-//! writes a store rule. The proxy re-issues the root for the current rules
-//! and publishes it to the identity file before it replies, so the next box
-//! trusts the new upstream (BEP-013):
-//!
-//! ```text
-//! > {"op":"recertify_root"}
-//! < {"ok":true}
-//! ```
-//!
-//! The box's creator asks for the box ids the revocations in force name
-//! before it gives a new box its id, so a minted id that a revocation holds
-//! is refused (BEP-070). The list holds the revocations the proxy restored
-//! from its audit log at start and each one recorded since:
-//!
-//! ```text
-//! > {"op":"revoked_box_ids"}
-//! < {"ok":true,"box_ids":["<id>"]}
-//! ```
-//!
-//! The client reads the audit log through the socket, so an un-enrolled
-//! host's `min box audit` opens none of the log's files (BEP-042). The
-//! proxy reads every retained segment through [`LogReader`] and writes one
-//! line for each record whose subject is a box the request names, in log
-//! order, with the record's line as the log holds it. A `caught_up` line
-//! ends each read. It counts the lines of that read that are not records,
-//! and says when the log has no directory yet:
-//!
-//! ```text
-//! > {"op":"read_audit","subjects":["<id>"]}
-//! < {"ok":true,"record":"<record line>"}
-//! < {"ok":true,"caught_up":true,"skipped":0}
-//! ```
-//!
-//! With `"follow":true`, the proxy then reads the log again every
-//! [`AUDIT_FOLLOW_INTERVAL`] and writes what is new, a rotation's new
-//! segment included, until the client closes the connection or sends
-//! another line. A socket with no audit directory refuses the read.
-//!
-//! A request the proxy cannot do gets `{"ok":false,"error":"<why>"}`, and the
-//! connection stays open for the next line. The registered key goes into the
-//! [`ClientKeys`] registry that the proxy verifies store handles under.
-//!
-//! A registered key also goes into a file beside the socket,
-//! [`client_keys_path`], before the proxy replies. The next bind restores
-//! every key in it, so a box created before a restart keeps redeeming its
-//! store references after it (BEP-063). The file holds public keys only, one
-//! line each, with the time the key was last registered. It is mode `0600`,
-//! and the bind refuses a file that another user owns or that other users
-//! can write. Each change writes a new file and renames it into place.
-//!
-//! The client keeps one key in its host keychain and registers it at each
-//! box creation. A key that the registry already holds is not added again,
-//! so the file holds one line for each client key, not one for each box.
-//!
-//! The socket's owner can revoke a key by its `kid`. A client whose keychain
-//! refuses its key registers the replacement and revokes every other key in
-//! one request, because the old key is out of its reach. This assumes one
-//! client for each socket owner: the client keeps its key in one keychain
-//! item with a fixed service and account, so one user has one client key.
-//! A second client of the same user that replaces its key revokes the key
-//! of the first, and the proxy does not tell the first. A revoked key leaves
-//! the registry and the file before the proxy replies, so no store handle
-//! signed under it verifies again, after a restart included:
-//!
-//! ```text
-//! > {"op":"revoke_client_key","kid":"<kid>"}
-//! < {"ok":true,"kid":"<kid>"}
-//! > {"op":"replace_client_key","key":"<SEC1 P-256 point, base64url, no padding>"}
-//! < {"ok":true,"kid":"<new kid>","revoked":["<kid>"]}
-//! ```
-//!
-//! A registration can name the box that the client signs handles for under
-//! the key. The proxy keeps each key's running boxes in the file, and a
-//! `forget_box` ends the box's use of every key. A replacement does not
-//! revoke a key that a running box uses. It retires the key: the key keeps
-//! verifying until the last box that uses it is forgotten, and then the
-//! proxy revokes it (the ruling on gominimal/arch#144):
-//!
-//! ```text
-//! > {"op":"register_client_key","key":"<key>","box_id":"<id>"}
-//! < {"ok":true,"kid":"<kid>"}
-//! ```
-//!
-//! A box can end with no `forget_box`: a creation stopped before `minvmd`
-//! recorded the box, a stopped `minvmd`, or a failed file write at the
-//! forget. The file then keeps the box as a user of its key across
-//! restarts. The box's creator sends every box id it still holds when it
-//! starts the proxy. Each box that the file held at this start and that the
-//! list leaves out ended, so it no longer uses its key, and a retired key
-//! whose boxes all ended is revoked. An info log line names each `kid` that
-//! no box uses after that. Until the list arrives, the proxy frees no key,
-//! so a box created before a restart keeps redeeming:
-//!
-//! ```text
-//! > {"op":"live_boxes","box_ids":["<id>"],"owner":"<listener>"}
-//! < {"ok":true}
-//! ```
-//!
-//! The list is one line, which may run to [`MAX_LIVE_BOXES_LINE_LEN`]
-//! bytes. Every other request line stops at [`MAX_LINE_LEN`].
-//!
-//! The registry is bounded ([`KeyBound`]): it holds at most a set count of
-//! keys, and drops the key registered least recently that no running box
-//! uses to stay inside it. When running boxes use every key, it refuses a
-//! new key with [`KEYS_IN_USE`]. With an idle period set, it also drops a
-//! key that no running box uses and nobody registered for that long.
-//! `bep serve --max-client-keys <N>` sets the count, 16 by default
-//! ([`KeyBound::DEFAULT_MAX_KEYS`]), and leaves the idle period unset. An
-//! embedder sets another bound with [`Control::bind_with_key_bound`].
+//! The registry is bounded ([`KeyBound`]). It never drops a key that a running box uses, and
+//! refuses a new key with [`KEYS_IN_USE`] when running boxes use every key.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read as _, Write as _};
@@ -217,19 +44,17 @@ use crate::redeemer::Revocations;
 /// `live_boxes` line.
 pub const MAX_LINE_LEN: usize = 16 * 1024;
 
-/// The longest `live_boxes` line the control socket reads: room for about
-/// 29,000 box ids at 35 bytes each. A VM host keeps a stopped box until its
-/// destroy, so the list has no bound of its own, and [`MAX_LINE_LEN`] holds
-/// only about 460 ids. The list is one line, since a list in parts would
-/// drop the boxes that only a later part names.
+/// The longest `live_boxes` line the control socket reads: about 29,000 box ids at 35 bytes each,
+/// where [`MAX_LINE_LEN`] holds about 460. The list is one line, because a list in parts would drop
+/// the boxes that only a later part names, and a VM host keeps every stopped box until its destroy,
+/// so the list has no bound of its own.
 pub const MAX_LIVE_BOXES_LINE_LEN: usize = 1024 * 1024;
 
 /// How long a `read_audit` with `follow` waits between two reads of the
 /// log.
 pub const AUDIT_FOLLOW_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The client key registry the proxy verifies handles under, shared between
-/// the control socket and the proxy.
+/// The client key registry the proxy verifies handles under.
 pub type Registry = Arc<RwLock<ClientKeys>>;
 
 /// One request line.
@@ -240,34 +65,26 @@ pub enum Request {
     RegisterClientKey {
         /// The SEC1 encoding of the P-256 public key, unpadded base64url.
         key: String,
-        /// The box whose store handles or sign-in references the client
-        /// signs under the key. The proxy keeps a key that a running box
-        /// uses until the box is forgotten.
+        /// The box whose handles the client signs under the key. A running box keeps its key from
+        /// being dropped until the box is forgotten.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         box_id: Option<String>,
     },
     /// Register a box with its declared egress and its address stance. A
     /// second registration of the same box replaces the first.
     RegisterBox {
-        /// The box id.
         box_id: String,
         /// The authorities the box's declared egress admits, each `host` or
         /// `host:port`.
         egress: Vec<String>,
-        /// The box's address stance.
         stance: Stance,
-        /// The VM host the box runs on: the proxy listener that host
-        /// starts, the owner its `live_boxes` list names. Only that host's
-        /// list drops the box's kept registration after a restart.
-        /// With none, any list does.
+        /// The VM host's proxy listener, the owner its `live_boxes` list names. Only that host's
+        /// list drops the box's kept registration after a restart. With none, any list does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<String>,
     },
     /// Forget a box, at its destroy.
-    ForgetBox {
-        /// The box id.
-        box_id: String,
-    },
+    ForgetBox { box_id: String },
     /// Revoke a registered client key, so no handle signed under it
     /// verifies again.
     RevokeClientKey {
@@ -284,44 +101,31 @@ pub enum Request {
     },
     /// Record that the client minted a member or a store handle for a box.
     RecordMint {
-        /// The box id.
         box_id: String,
         /// The member or store identifier, `<store>:<id>`.
         identifier: String,
     },
     /// Revoke every sealed value that names a box, at the destroy of the
     /// live box.
-    RevokeBox {
-        /// The box id.
-        box_id: String,
-    },
+    RevokeBox { box_id: String },
 }
 
-/// The request that names every box the box's creator still holds. It is a
-/// type of its own, beside [`Request`], so a client that matches every
-/// [`Request`] keeps its match.
+/// The request that names every box the box's creator still holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LiveBoxesRequest {
-    /// Name every box that the box's creator still holds. Each box that the
-    /// registrations file held at this start and that the list leaves out
-    /// ended with no `forget_box`, so it no longer uses its key.
+    /// Name every box that the box's creator still holds. A restored box that the list leaves out
+    /// ended with no `forget_box`.
     LiveBoxes {
-        /// The box ids.
         box_ids: Vec<String>,
-        /// The box creator that sends the list: the VM host whose proxy
-        /// listener this is. The list drops only the restored boxes that
-        /// name this owner (`register_box`'s `owner`). With none, it
-        /// drops every restored box it does not name.
+        /// The VM host whose proxy listener this is. The list drops only the restored boxes that
+        /// name this owner. With none, it drops every restored box it does not name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<String>,
     },
 }
 
-/// Whether a `live_boxes` list from `list` that leaves out a box kept from
-/// before the start ends that box, whose registration names `kept` as its
-/// owner. A list ends only its own owner's boxes. A list or a box with no
-/// owner is any owner's.
+/// A list ends only its own owner's boxes. A list or a box with no owner is any owner's.
 fn ends(list: Option<&str>, kept: Option<&str>) -> bool {
     match (list, kept) {
         (Some(list), Some(kept)) => list == kept,
@@ -329,13 +133,6 @@ fn ends(list: Option<&str>, kept: Option<&str>) -> bool {
     }
 }
 
-/// Frees the keys of the boxes that ended with no `forget_box`: each box
-/// that `keys` held at its restore, that `box_ids` leaves out, and that
-/// `owner` owns ([`ends`]).
-///
-/// It also registers each box restored from [`box_registrations_path`] that
-/// `box_ids` names, and drops every other restored box that `owner` owns
-/// ([`BoxFile::confirm`]).
 fn live_boxes(
     box_ids: &[String],
     owner: Option<&str>,
@@ -352,7 +149,6 @@ fn live_boxes(
         return Reply::refused("a box id is not 32 hex digits");
     };
     box_file.confirm(&live, owner, boxes);
-    // The keys follow the boxes' rule: a list ends only its owner's boxes.
     let owners = box_file.owners();
     let ended = |box_id: &str| ends(owner, owners.get(box_id).map(String::as_str));
     match keys.reconcile(&live, &ended, registry) {
@@ -361,19 +157,13 @@ fn live_boxes(
     }
 }
 
-/// What the control socket writes into: the client keys, the boxes, the
-/// revocations in force, and the audit log. The proxy's redeemer reads the
-/// same registries, and its decisions go to the same log.
+/// What the control socket writes into. The proxy's redeemer reads the same registries.
 #[derive(Clone, Default)]
 pub struct Records {
-    /// The registered client keys.
     pub registry: Registry,
-    /// The registered boxes.
     pub boxes: BoxRegistry,
-    /// The box ids the revocations in force name.
     pub revocations: Revocations,
-    /// The audit log the mint and revocation records go to. `None` keeps
-    /// no record.
+    /// The audit log for mint and revocation records. `None` keeps no record.
     pub audit: Option<Arc<dyn AuditWriter>>,
 }
 
@@ -389,7 +179,6 @@ impl std::fmt::Debug for Records {
 /// One reply line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
-    /// Whether the proxy did the request.
     pub ok: bool,
     /// The registered key's `kid`, on a registration, or the revoked key's
     /// `kid`, on a revocation.
@@ -398,7 +187,6 @@ pub struct Reply {
     /// The `kid` of each key a replacement revoked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked: Vec<String>,
-    /// Why the proxy did not do the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -430,8 +218,7 @@ impl Reply {
     }
 }
 
-/// The operator's request to rotate the signing CA. It is a type of its own,
-/// beside [`Request`], because only the serving proxy can do it:
+/// The operator's request to rotate the signing CA. It is not a [`Request`] because
 /// [`handle_line`] has no CA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -443,7 +230,6 @@ pub enum RotationRequest {
 /// The reply line to a [`RotationRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RotationReply {
-    /// Whether the signing CA rotated.
     pub ok: bool,
     /// The fingerprint of the signing CA that the rotation replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,7 +237,6 @@ pub struct RotationReply {
     /// The fingerprint of the signing CA now in use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_fingerprint: Option<String>,
-    /// Why the signing CA did not rotate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -467,9 +252,7 @@ impl RotationReply {
     }
 }
 
-/// The creator's request for the box ids the revocations in force name. It
-/// is a type of its own, beside [`Request`], so a client that matches every
-/// [`Request`] keeps its match, and [`Reply`] keeps its fields.
+/// The creator's request for the box ids the revocations in force name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RevocationsRequest {
@@ -480,18 +263,14 @@ pub enum RevocationsRequest {
 /// The reply line to a [`RevocationsRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokedBoxIdsReply {
-    /// Whether the proxy listed the revocations.
     pub ok: bool,
-    /// The box ids the revocations in force name, each 32 lowercase hex
-    /// digits: the ones restored from the audit log at start and the ones
-    /// recorded since.
+    /// The box ids the revocations in force name, each 32 lowercase hex digits.
     #[serde(default)]
     pub box_ids: Vec<String>,
 }
 
 impl Records {
-    /// The box ids the revocations in force name, as the reply to
-    /// [`RevocationsRequest::RevokedBoxIds`].
+    /// The box ids the revocations in force name.
     #[must_use]
     pub fn revoked_box_ids(&self) -> RevokedBoxIdsReply {
         let box_ids = self
@@ -503,9 +282,7 @@ impl Records {
     }
 }
 
-/// The client's request for the audit records of some boxes. It is a type
-/// of its own, beside [`Request`], so a client that matches every
-/// [`Request`] keeps its match, and [`Reply`] keeps its fields.
+/// The client's request for the audit records of some boxes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AuditRequest {
@@ -524,7 +301,6 @@ pub enum AuditRequest {
 /// the refusal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditReply {
-    /// Whether the proxy read the log.
     pub ok: bool,
     /// One record's line, as the log holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -540,7 +316,6 @@ pub struct AuditReply {
     /// written a record yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_log: bool,
-    /// Why the proxy did not read the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -583,16 +358,13 @@ impl AuditReply {
 /// The fingerprints of one signing CA rotation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rotated {
-    /// The fingerprint of the signing CA that the rotation replaced.
     pub old_fingerprint: String,
-    /// The fingerprint of the signing CA now in use.
     pub new_fingerprint: String,
 }
 
 /// The serving proxy's CA, as the control socket rotates it.
 pub trait RotateSigning: Send + Sync {
-    /// Issues a new signing CA from `now` under the unchanged root and key
-    /// identifier. The error is the reason, in words for the operator.
+    /// Issues a new signing CA from `now` under the unchanged root and key identifier.
     ///
     /// # Errors
     ///
@@ -604,8 +376,7 @@ impl<K: CaKey + Sync> RotateSigning for Mutex<Ca<'_, K>> {
     fn rotate_signing(&self, now: SystemTime) -> Result<Rotated, String> {
         let mut ca = self.lock().unwrap_or_else(PoisonError::into_inner);
         let old_fingerprint = crate::publish::certificate_fingerprint(ca.signing());
-        // `Ca::renew_signing` writes the info line that names both
-        // fingerprints, for this rotation and for a scheduled one.
+        // `Ca::renew_signing` logs both fingerprints.
         ca.renew_signing(now).map_err(|err| match err {
             CaError::RootExpired(at) => format!(
                 "the root certificate expired at {at}. \
@@ -625,9 +396,8 @@ impl<K: CaKey + Sync> RotateSigning for Mutex<Ca<'_, K>> {
 /// under it.
 pub type Rotation = Arc<dyn RotateSigning>;
 
-/// Rotates the signing CA of `ca` for one [`RotationRequest`]. The rotation
-/// signs through the keychain, which can block or wait for a prompt, so it
-/// runs on a blocking thread and never stalls a runtime thread.
+/// Rotates the signing CA of `ca` for one [`RotationRequest`]. It runs on a blocking thread
+/// because signing goes through the keychain, which can block or wait for a prompt.
 async fn rotate(ca: Option<Rotation>) -> RotationReply {
     let Some(ca) = ca else {
         return RotationReply::refused("this proxy does not rotate its signing certificate");
@@ -654,12 +424,9 @@ async fn rotate(ca: Option<Rotation>) -> RotationReply {
     }
 }
 
-/// The client's request to re-certify the root at once, after it changed a
-/// store registration: a rule of the client's `[secret-store-rules]`. It
-/// is a type of its own, beside [`Request`], because only the serving
-/// proxy can do it: [`handle_line`] has no CA. The reply is a [`Reply`],
-/// and it comes after the re-issue and the publish, so a box created after
-/// an `ok` reply reads a root that permits the changed rules.
+/// The client's request to re-certify the root after a change to its `[secret-store-rules]`. The
+/// reply comes after the re-issue and the publish, so a box created after an `ok` reply reads a
+/// root that permits the changed rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RecertifyRequest {
@@ -683,9 +450,8 @@ pub trait RecertifyRoot: Send + Sync {
 /// The root a control socket re-certifies.
 pub type Recertification = Arc<dyn RecertifyRoot>;
 
-/// Re-certifies the root of `source` for one [`RecertifyRequest`]. The
-/// re-issue signs through the keychain, which can block or wait for a
-/// prompt, so it runs on a blocking thread.
+/// Re-certifies the root of `source` for one [`RecertifyRequest`]. It runs on a blocking thread
+/// because signing goes through the keychain, which can block or wait for a prompt.
 async fn recertify(source: Option<Recertification>) -> Reply {
     let Some(source) = source else {
         return Reply::refused("this proxy does not re-issue its root certificate on request");
@@ -700,10 +466,8 @@ async fn recertify(source: Option<Recertification>) -> Reply {
     }
 }
 
-/// Parses one declared egress authority, `host` or `host:port`. The
-/// trailing dot of a fully qualified host comes off the host part, so
-/// `github.com.:8443` registers as `github.com:8443`. `None` when the text
-/// does not parse or the host is only dots.
+/// Parses `host` or `host:port`. The trailing dot of a fully qualified host comes off, so
+/// `github.com.:8443` registers as `github.com:8443`.
 fn parse_egress(text: &str) -> Option<Authority<String>> {
     let mut authority = parse_authority(text.trim())?;
     let host = authority.host.trim_end_matches('.');
@@ -714,9 +478,8 @@ fn parse_egress(text: &str) -> Option<Authority<String>> {
     Some(authority)
 }
 
-/// The box id in the form the listener names a box by: 32 lowercase hex
-/// digits, [`crate::listener::box_id_text`]. Uppercase digits are lowered and
-/// a hyphenated UUID loses its hyphens. `None` for any other text.
+/// The box id as 32 lowercase hex digits, the form [`crate::listener::box_id_text`] names a box by.
+/// A hyphenated UUID loses its hyphens.
 fn normalise_box_id(text: &str) -> Option<String> {
     let text = text.trim();
     let bytes = text.as_bytes();
@@ -761,10 +524,7 @@ pub struct KeyBound {
 }
 
 impl KeyBound {
-    /// The count [`KeyBound::default`] holds. The client keeps one key for
-    /// each user, and a replacement revokes every other key, so the registry
-    /// usually holds one. The count bounds the keys that other registrations
-    /// on the socket can add.
+    /// The count [`KeyBound::default`] holds.
     pub const DEFAULT_MAX_KEYS: usize = 16;
 }
 
@@ -777,18 +537,14 @@ impl Default for KeyBound {
     }
 }
 
-/// The time now, in seconds since the epoch. A clock before the epoch
-/// reads zero.
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
 }
 
-/// One kept client key.
 #[derive(Debug, Clone)]
 struct Entry {
-    /// The key as the request carried it: SEC1, unpadded base64url.
     key: String,
     kid: String,
     sec1: Vec<u8>,
@@ -803,7 +559,6 @@ struct Entry {
 }
 
 impl Entry {
-    /// The entry for `key`, or `None` when it is not a P-256 key.
     fn parse(key: &str, seen: u64) -> Option<Self> {
         let sec1 = URL_SAFE_NO_PAD.decode(key).ok()?;
         let verifying = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).ok()?;
@@ -817,7 +572,6 @@ impl Entry {
         })
     }
 
-    /// Whether a running box uses the key.
     fn in_use(&self) -> bool {
         !self.boxes.is_empty()
     }
@@ -835,10 +589,9 @@ pub fn keys_in_use_bound(error: &str) -> Option<usize> {
     error.strip_prefix(KEYS_IN_USE)?.trim().parse().ok()
 }
 
-/// Drops from `entries` each key that `bound` does not admit at `now`, and
-/// returns the dropped `kid`s. The key `keep` and every key that a running
-/// box uses are never dropped, so the entries can stay above the bound. A
-/// warn line names each dropped key.
+/// Drops from `entries` each key that `bound` does not admit at `now`, and returns the dropped
+/// `kid`s. The key `keep` and every key that a running box uses are never dropped, so the entries
+/// can stay above the bound.
 fn enforce(entries: &mut Vec<Entry>, bound: KeyBound, now: u64, keep: Option<&str>) -> Vec<String> {
     let mut dropped = Vec::new();
     if let Some(idle) = bound.idle {
@@ -858,8 +611,7 @@ fn enforce(entries: &mut Vec<Entry>, bound: KeyBound, now: u64, keep: Option<&st
     }
     let max = bound.max_keys.max(1);
     while entries.len() > max {
-        // The least recently registered key that no running box uses goes
-        // first. A tie goes to the key that is earlier in the file.
+        // A tie goes to the key that is earlier in the file.
         let Some((index, _)) = entries
             .iter()
             .enumerate()
@@ -879,8 +631,7 @@ fn enforce(entries: &mut Vec<Entry>, bound: KeyBound, now: u64, keep: Option<&st
     dropped
 }
 
-/// Whether [`enforce`] drops none of `entries` at `now`. As there, the key
-/// `keep` and every key that a running box uses are never dropped.
+/// Whether [`enforce`] drops none of `entries` at `now`.
 fn within(entries: &[Entry], bound: KeyBound, now: u64, keep: Option<&str>) -> bool {
     let droppable = |entry: &&Entry| Some(entry.kid.as_str()) != keep && !entry.in_use();
     (entries.len() <= bound.max_keys.max(1) || !entries.iter().any(|e| droppable(&e)))
@@ -892,8 +643,6 @@ fn within(entries: &[Entry], bound: KeyBound, now: u64, keep: Option<&str>) -> b
         })
 }
 
-/// Removes from `entries` each retired key that no running box uses, with
-/// an info line that names it.
 fn retire_unused(entries: &mut Vec<Entry>) {
     entries.retain(|entry| {
         if entry.retired && !entry.in_use() {
@@ -907,7 +656,6 @@ fn retire_unused(entries: &mut Vec<Entry>) {
     });
 }
 
-/// Makes `registry` hold exactly the keys of `entries`.
 fn install(entries: &[Entry], registry: &RwLock<ClientKeys>) {
     let mut fresh = ClientKeys::new();
     for entry in entries {
@@ -926,8 +674,7 @@ fn install(entries: &[Entry], registry: &RwLock<ClientKeys>) {
 struct KeyFile {
     path: PathBuf,
     bound: KeyBound,
-    /// The kept keys, in the file's order. The lock also orders the file
-    /// writes.
+    /// The kept keys, in the file's order. The lock also orders the file writes.
     entries: Mutex<Vec<Entry>>,
     /// The time that `register` last wrote the file, or [`NEVER_WRITTEN`].
     written: AtomicU64,
@@ -937,7 +684,6 @@ struct KeyFile {
     from_start: Mutex<BTreeSet<String>>,
 }
 
-/// The value of [`KeyFile::written`] before `register` writes the file.
 const NEVER_WRITTEN: u64 = u64::MAX;
 
 impl KeyFile {
@@ -964,9 +710,6 @@ impl KeyFile {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Registers every key in the file into `registry`, inside the bound at
-    /// `now`, and returns how many keys it registered. A missing file holds
-    /// no keys. A line that is not a key is skipped with a warning.
     fn restore(&self, registry: &RwLock<ClientKeys>, now: u64) -> io::Result<usize> {
         let mut entries = self.lock();
         entries.clear();
@@ -1004,7 +747,6 @@ impl KeyFile {
                 }
             }
         }
-        // A retired key whose boxes all ended is revoked.
         let before = entries.len();
         retire_unused(&mut entries);
         let retired = entries.len() != before;
@@ -1022,10 +764,6 @@ impl KeyFile {
         Ok(entries.len())
     }
 
-    /// Frees the keys of the boxes that ended with no `forget_box`:
-    /// each box that the file held at the restore and that `live` does not
-    /// hold. A retired key whose boxes all ended is revoked. Returns how
-    /// many boxes it freed.
     fn reconcile(
         &self,
         live: &BTreeSet<String>,
@@ -1077,7 +815,6 @@ impl KeyFile {
         Ok(freed)
     }
 
-    /// Applies the bound at `now` to the kept keys and to `registry`.
     fn sweep(&self, registry: &RwLock<ClientKeys>, now: u64) {
         let mut entries = self.lock();
         if enforce(&mut entries, self.bound, now, None).is_empty() {
@@ -1089,7 +826,6 @@ impl KeyFile {
         }
     }
 
-    /// [`KeyFile::register_for`], for no box.
     #[cfg(test)]
     fn register(
         &self,
@@ -1101,15 +837,10 @@ impl KeyFile {
         self.register_for(entry, registry, now, replace, None)
     }
 
-    /// Keeps `entry` and registers it in `registry`, at `now`, as a key that
-    /// the box `user` uses. With `replace`, every other key is revoked: the
-    /// registry serves one client for each socket owner (see the module
-    /// docs). A key that a running box uses is retired, not revoked: it
-    /// stays until the last such box is forgotten ([`KeyFile::release`]).
-    /// Returns the revoked `kid`s.
-    ///
-    /// A new key that passes the bound when running boxes use every other
-    /// key is refused with [`KEYS_IN_USE`].
+    /// With `replace`, every other key is revoked, because the registry serves one client for each
+    /// socket owner. A key that a running box uses is retired, not revoked, and stays until the
+    /// last such box is forgotten ([`KeyFile::release`]). A new key that passes the bound when
+    /// running boxes use every other key is refused with [`KEYS_IN_USE`].
     fn register_for(
         &self,
         entry: Entry,
@@ -1121,12 +852,10 @@ impl KeyFile {
         let mut entries = self.lock();
         let kept = entries.iter().find(|e| e.kid == entry.kid);
         let known = kept.is_some();
-        // A new user or a retired key changes what the file keeps.
         let unchanged = kept
             .is_some_and(|kept| !kept.retired && user.is_none_or(|user| kept.boxes.contains(user)));
-        // A known key inside the bound changes only its time. The file
-        // takes that time at the next write, and the write waits until the
-        // last one is older than the refresh interval.
+        // A known key inside the bound changes only its time, and the write waits until the last
+        // one is older than the refresh interval.
         let recent = Some(self.written.load(Ordering::Relaxed))
             .filter(|&last| last != NEVER_WRITTEN)
             .and_then(|last| now.checked_sub(last))
@@ -1147,8 +876,7 @@ impl KeyFile {
                     return true;
                 }
                 if e.in_use() {
-                    // The ruling on gominimal/arch#144: a replaced key keeps
-                    // verifying until the boxes created under it end.
+                    // A replaced key keeps verifying until the boxes created under it end.
                     if !e.retired {
                         retiring.push((e.kid.clone(), e.boxes.len()));
                     }
@@ -1229,7 +957,6 @@ impl KeyFile {
         Ok(revoked)
     }
 
-    /// Revokes the key `kid`. Returns whether it was kept.
     fn revoke(&self, kid: &str, registry: &RwLock<ClientKeys>) -> Result<bool, String> {
         let mut entries = self.lock();
         let before = entries.len();
@@ -1248,8 +975,6 @@ impl KeyFile {
         Ok(true)
     }
 
-    /// Records that the box `box_id` ended: no key is in use by it any more.
-    /// A retired key that no running box uses then is revoked.
     fn release(&self, box_id: &str, registry: &RwLock<ClientKeys>) {
         let mut entries = self.lock();
         let mut changed = false;
@@ -1278,13 +1003,10 @@ impl KeyFile {
         }
     }
 
-    /// Opens the file for reading ([`open_kept`]). A missing file is
-    /// `None`.
     fn open(&self) -> io::Result<Option<std::fs::File>> {
         open_kept(&self.path)
     }
 
-    /// Writes `entries` over the file ([`write_kept`]).
     fn write(&self, entries: &[Entry]) -> io::Result<()> {
         let mut text = String::new();
         for entry in entries {
@@ -1361,24 +1083,20 @@ fn write_kept(path: &Path, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// One line of the box registrations file: a box's registration, in the
-/// form of the `register_box` request, and the box creator that owns it.
+/// One line of the box registrations file, in the form of the `register_box` request.
 #[derive(Debug, Serialize, Deserialize)]
 struct KeptBox {
     box_id: String,
     egress: Vec<String>,
     stance: Stance,
-    /// The owner of the `live_boxes` list that decides the box after a
-    /// restart, as `register_box` named it. A line with none, as a file
-    /// written before the field has, is decided by any list.
+    /// The owner of the `live_boxes` list that decides the box after a restart. With none, any list
+    /// does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
 }
 
-/// The box registrations file, [`box_registrations_path`]. Its lock orders
-/// each change to the box registry with its file write, so the last write
-/// holds the newest registrations. It guards the owner of each kept
-/// registration.
+/// The box registrations file. Its lock orders each change to the box registry with its file
+/// write, so the last write holds the newest registrations.
 #[derive(Debug)]
 struct BoxFile {
     path: PathBuf,
@@ -1397,14 +1115,10 @@ impl BoxFile {
         self.owners.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The owner of each kept registration that names one.
     fn owners(&self) -> HashMap<String, String> {
         self.lock().clone()
     }
 
-    /// Holds every registration in the file in `boxes` ([`Boxes::restore`])
-    /// and returns how many. A missing file holds none. A line that is not
-    /// a registration is skipped with a warning.
     fn restore(&self, boxes: &Boxes) -> io::Result<usize> {
         let mut owners = self.lock();
         let Some(mut file) = open_kept(&self.path)? else {
@@ -1443,9 +1157,7 @@ impl BoxFile {
         Ok(restored)
     }
 
-    /// Keeps the registration of `box_id`, then registers it in `boxes`. A
-    /// registration the file did not take is not registered, and its owner
-    /// is not kept.
+    /// A registration the file did not take is not registered, and its owner is not kept.
     fn register(
         &self,
         boxes: &Boxes,
@@ -1475,9 +1187,8 @@ impl BoxFile {
         Ok(())
     }
 
-    /// Forgets `box_id` in `boxes`, then writes the file. The forget takes
-    /// effect in memory first, so a failed write leaves the box only in the
-    /// file, until the `live_boxes` list of the next start drops it.
+    /// The forget takes effect in memory first, so a failed write leaves the box only in the file,
+    /// until the `live_boxes` list of the next start drops it.
     fn forget(&self, boxes: &Boxes, box_id: &str) {
         let mut owners = self.lock();
         if !boxes.forget(box_id) {
@@ -1489,13 +1200,8 @@ impl BoxFile {
         }
     }
 
-    /// Registers each restored box that `live` names ([`Boxes::confirm`]),
-    /// and gives each box the list names the list's `owner`. Drops each
-    /// other restored box that the list's owner owns, and writes the file.
-    /// A list or a registration with no owner is any owner's, so a list
-    /// with no owner drops every restored box it does not name. A restored
-    /// box of another owner stays held for its own owner's list: one VM
-    /// host's list does not end another's boxes.
+    /// A list or a registration with no owner is any owner's. A restored box of another owner stays
+    /// held for its own owner's list.
     fn confirm(&self, live: &BTreeSet<String>, owner: Option<&str>, boxes: &Boxes) {
         let mut owners = self.lock();
         let (registered, dropped) = boxes.confirm(live, |box_id| {
@@ -1530,8 +1236,6 @@ impl BoxFile {
         }
     }
 
-    /// Writes `kept` over the file ([`write_kept`]), each box with its owner
-    /// in `owners`.
     fn write(
         &self,
         kept: &[(String, BoxEgress)],
@@ -1556,13 +1260,10 @@ impl BoxFile {
     }
 }
 
-/// Does one request line against the client key `registry` and the box
-/// registry `boxes`. It keeps no revocation and writes no record, so it
-/// refuses `record_mint` and `revoke_box` rather than reply that it did
-/// them. A key registered here is held in memory only, and a client key
-/// revocation is refused: [`Control`] keeps the keys across restarts and
-/// can revoke them. The control socket does its lines through
-/// [`Control`], which does both.
+/// Does one request line against the client key `registry` and the box registry `boxes`. It keeps
+/// no revocation and writes no record, so it refuses `record_mint` and `revoke_box`. A key
+/// registered here is held in memory only, and a client key revocation is refused, because only
+/// [`Control`] keeps the keys across restarts.
 #[must_use]
 pub fn handle_line(line: &str, registry: &RwLock<ClientKeys>, boxes: &Boxes) -> Reply {
     if let Ok(Request::RecordMint { .. } | Request::RevokeBox { .. }) =
@@ -1588,9 +1289,6 @@ impl Records {
         self.handle_keeping(line, None, None)
     }
 
-    /// Does one request line against these records, and keeps each new
-    /// client key in `keys` and each box registration in `box_file` before
-    /// it is registered.
     fn handle_keeping(
         &self,
         line: &str,
@@ -1609,10 +1307,7 @@ impl Records {
     }
 }
 
-/// Appends one record of `kind` for `box_id` to `audit`. A mint carries its
-/// identifier and `admit`, and a revocation carries no identifier and
-/// `refuse`. A record names no upstream, since neither is a request. A
-/// failed write is the caller's to log.
+/// Appends one record of `kind` for `box_id` to `audit`. A failed write is the caller's to log.
 fn append(
     audit: Option<&dyn AuditWriter>,
     kind: Kind,
@@ -1639,7 +1334,6 @@ fn append(
     })
 }
 
-/// The entry for a key as a request carried it, or the refusal.
 fn parse_key(key: &str) -> Result<Entry, Reply> {
     let key = key.trim();
     if URL_SAFE_NO_PAD.decode(key).is_err() {
@@ -1648,8 +1342,6 @@ fn parse_key(key: &str) -> Result<Entry, Reply> {
     Entry::parse(key, unix_now()).ok_or_else(|| Reply::refused("the key is not a P-256 public key"))
 }
 
-/// Does one request line, and keeps each new client key in `keys` and each
-/// box registration in `box_file` before it is registered.
 fn handle_request(
     line: &str,
     registry: &RwLock<ClientKeys>,
@@ -1806,12 +1498,9 @@ fn handle_request(
             let Some(box_id) = normalise_box_id(&box_id) else {
                 return Reply::refused("the box id is not 32 hex digits");
             };
-            // BEP-071: the revocation names the box id alone. It is in force
-            // before the record is written, so no request after this reply
-            // redeems a value that names the box. A failed append leaves
-            // the revocation in force until the proxy stops, and the reply
-            // stays `ok` because it is in force. The error names the lost
-            // record, since a restart cannot restore it from the log.
+            // The revocation is in force before the record is written, so no request after this
+            // reply redeems a value that names the box. A failed append leaves the revocation in
+            // force until the proxy stops, and the reply stays `ok` because it is in force.
             if crate::revoke::record(revocations, &box_id) {
                 match append(audit, Kind::Revocation, &box_id, None) {
                     Ok(()) => tracing::info!(
@@ -1871,8 +1560,7 @@ impl Control {
 
     /// [`Control::bind`], with the client key registry bounded by `bound`
     /// in place of [`KeyBound::default`]. The restore applies `bound`, so a
-    /// larger bound keeps each key the file holds inside it. `bep serve`
-    /// calls it with the value of `--max-client-keys`.
+    /// larger bound keeps each key the file holds inside it.
     ///
     /// # Errors
     ///
@@ -1917,7 +1605,7 @@ impl Control {
     }
 
     /// This control socket, with `revocations` as the revocations in force
-    /// that `revoke_box` adds to. The redeemer reads the same set.
+    /// that `revoke_box` adds to.
     #[must_use]
     pub fn with_revocations(mut self, revocations: Revocations) -> Self {
         self.records.revocations = revocations;
@@ -1925,7 +1613,7 @@ impl Control {
     }
 
     /// This control socket, with `audit` as the log that `record_mint` and
-    /// `revoke_box` append to. The proxy's decisions go to the same log.
+    /// `revoke_box` append to.
     #[must_use]
     pub fn with_audit(mut self, audit: Arc<dyn AuditWriter>) -> Self {
         self.records.audit = Some(audit);
@@ -2000,7 +1688,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Serves one control connection, line by line.
 async fn serve(
     stream: UnixStream,
     records: Records,
@@ -2235,23 +1922,17 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    /// Serves a control socket at `path` on a task of its own, with a new
-    /// key registry, as one start of the proxy does.
     fn start(path: &Path) -> (Registry, tokio::task::JoinHandle<io::Result<()>>) {
         let registry = Registry::default();
         let control = Control::bind(path, Arc::clone(&registry), BoxRegistry::default()).unwrap();
         (registry, tokio::spawn(control.run()))
     }
 
-    /// Stops the proxy started by [`start`]: the listener is dropped and the
-    /// socket refuses connections, as after the process ends.
     async fn stop(task: tokio::task::JoinHandle<io::Result<()>>) {
         task.abort();
         let _ = task.await;
     }
 
-    /// Registers `key` over the control socket at `path`, and returns the
-    /// reply.
     async fn register(path: &Path, key: &p256::ecdsa::SigningKey) -> Reply {
         let line = serde_json::to_string(&Request::RegisterClientKey {
             key: URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_bytes()),
@@ -2268,7 +1949,6 @@ mod tests {
         serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
     }
 
-    /// A store handle for box `sub`, signed under `key`.
     fn handle_under(key: &p256::ecdsa::SigningKey, sub: &str) -> String {
         handle::sign(
             key,
@@ -2289,8 +1969,6 @@ mod tests {
         )
     }
 
-    // BEP-063: a store handle minted before a restart verifies after it,
-    // under the key registered before the restart.
     #[tokio::test]
     async fn client_key_registrations_survive_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -2301,7 +1979,6 @@ mod tests {
         let (registry, first) = start(&path);
         let reply = register(&path, &key).await;
         assert!(reply.ok, "{reply:?}");
-        // A second registration of the same key does not grow the file.
         assert!(register(&path, &key).await.ok);
         assert!(handle::verify(&jws, &registry.read().unwrap()).is_ok());
         stop(first).await;
@@ -2314,14 +1991,12 @@ mod tests {
         assert_eq!(kept.lines().count(), 1, "{kept}");
         stop(second).await;
 
-        // A line that is not a key is skipped, and the keys around it stay.
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(client_keys_path(&path))
             .unwrap();
         file.write_all(b"not a key\n").unwrap();
-        // An interrupted write leaves a last line with no newline. The next
-        // key starts a line of its own, and the next start restores it.
+        // An interrupted write leaves a last line with no newline.
         file.write_all(b"torn").unwrap();
         drop(file);
         let (restored, third) = start(&path);
@@ -2335,7 +2010,6 @@ mod tests {
         assert!(handle::verify(&jws, &restored.read().unwrap()).is_ok());
         stop(fourth).await;
 
-        // A registrations file behind a symlink is refused at the bind.
         let other = tempfile::tempdir().unwrap();
         let linked = other.path().join("bep/control.sock");
         std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
@@ -2344,10 +2018,6 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
     }
 
-    // BEP-063: a second key registered with `register_client_key` goes in
-    // beside the first, so handles under both verify, also after a restart.
-    // A client that replaces its key revokes the old one with
-    // `replace_client_key` (see `a_key_removal_survives_a_restart`).
     #[tokio::test]
     async fn a_client_key_this_program_is_refused_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -2378,9 +2048,6 @@ mod tests {
         stop(third).await;
     }
 
-    // BEP-063: the control socket and its registrations file belong to this
-    // user at mode 0600, and the box listener is a socket of its own that
-    // takes no control request.
     #[tokio::test]
     async fn control_socket_is_owner_only_and_separate_from_listener() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -2407,7 +2074,6 @@ mod tests {
         let parent = std::fs::metadata(path.parent().unwrap()).unwrap();
         assert_eq!(parent.permissions().mode() & 0o777, 0o700);
 
-        // The listener cannot take the control socket's path.
         let err = crate::listener::Listener::bind(
             &path,
             [0; crate::listener::TOKEN_LEN],
@@ -2416,8 +2082,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
 
-        // A registration sent to the listener gets no reply and registers
-        // nothing.
         let listener = crate::listener::Listener::bind(
             &listener_path,
             [1; crate::listener::TOKEN_LEN],
@@ -2448,8 +2112,6 @@ mod tests {
         served.abort();
         stop(control).await;
     }
-    /// Sends `request` over the control socket at `path`, and returns the
-    /// reply.
     async fn ask(path: &Path, request: &Request) -> Reply {
         let line = serde_json::to_string(request).unwrap();
         let stream = UnixStream::connect(path).await.unwrap();
@@ -2462,8 +2124,6 @@ mod tests {
         serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
     }
 
-    // BEP-063: the socket's owner revokes a key by its kid, and a handle
-    // signed under it no longer verifies. The other keys stay.
     #[tokio::test]
     async fn a_revoked_client_key_no_longer_verifies_a_store_handle() {
         let dir = tempfile::tempdir().unwrap();
@@ -2486,12 +2146,10 @@ mod tests {
         ));
         assert!(handle::verify(&under_kept, &registry.read().unwrap()).is_ok());
 
-        // A second revocation names the key it did not find.
         let again = ask(&path, &Request::RevokeClientKey { kid: kid.clone() }).await;
         assert!(!again.ok);
         assert!(again.error.unwrap().contains(&kid));
 
-        // A socket with no key list refuses to revoke.
         let reply = handle_line(
             &serde_json::to_string(&Request::RevokeClientKey { kid }).unwrap(),
             &RwLock::new(ClientKeys::new()),
@@ -2501,8 +2159,6 @@ mod tests {
         stop(task).await;
     }
 
-    // BEP-063: a revoked key and a key a replacement revoked stay out of the
-    // registry after a restart.
     #[tokio::test]
     async fn a_key_removal_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -2548,8 +2204,6 @@ mod tests {
         stop(third).await;
     }
 
-    // BEP-063: the bound that the embedder sets reaches the restore, so a
-    // count larger than the default keeps every key the file holds.
     #[tokio::test]
     async fn a_larger_key_bound_keeps_every_key_the_file_holds() {
         use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -2601,8 +2255,6 @@ mod tests {
         drop(control);
     }
 
-    // BEP-063: a known key that registers again soon after the last write
-    // does not rewrite the registrations file. The next write keeps its time.
     #[test]
     fn a_key_removal_survives_a_restart_without_a_write_for_each_registration() {
         let dir = tempfile::tempdir().unwrap();
@@ -2626,14 +2278,11 @@ mod tests {
         let kept = std::fs::read_to_string(&keys.path).unwrap();
         assert!(kept.contains(&format!("{} 110\n", a.key)), "{kept}");
 
-        // Past the refresh interval, a known key writes its time again.
         keys.register(a.clone(), &registry, 200, false).unwrap();
         let kept = std::fs::read_to_string(&keys.path).unwrap();
         assert!(kept.contains(&format!("{} 200\n", a.key)), "{kept}");
     }
 
-    // BEP-063: the registry never holds more keys than its count, and drops
-    // a key nobody registered within the idle period, after a restart too.
     #[test]
     fn the_registry_never_holds_more_keys_than_its_bound() {
         let dir = tempfile::tempdir().unwrap();
@@ -2656,7 +2305,6 @@ mod tests {
         let (a, b, c) = (entry(1), entry(2), entry(3));
         keys.register(a.clone(), &registry, 10, false).unwrap();
         keys.register(b.clone(), &registry, 20, false).unwrap();
-        // `a` registers again, so `b` is the least recently registered.
         keys.register(a.clone(), &registry, 30, false).unwrap();
         keys.register(c.clone(), &registry, 40, false).unwrap();
         let held = |registry: &RwLock<ClientKeys>| {
@@ -2665,7 +2313,6 @@ mod tests {
         };
         assert_eq!(held(&registry), [true, false, true]);
 
-        // Past the idle period of `a` only.
         keys.sweep(&registry, 135);
         assert_eq!(held(&registry), [false, false, true]);
 
@@ -2680,9 +2327,6 @@ mod tests {
         assert_eq!(held(&restored), [false, false, false]);
     }
 
-    // BEP-063: the bound drops the least recently registered key that no
-    // running box uses, and refuses a new key when running boxes use every
-    // key. A forgotten box frees its key, and a restart keeps the use.
     #[test]
     fn the_registry_bound_never_drops_a_key_a_running_box_uses() {
         const BOX_X: &str = "0192f0c17a2b7c3d8e4fa0b1c2d3e4f5";
@@ -2710,8 +2354,6 @@ mod tests {
             [&a, &b, &c, &d].map(|e| registry.contains(&e.kid))
         };
 
-        // `a` is the least recently registered key, but box X uses it, so
-        // the bound drops `b`.
         keys.register_for(a.clone(), &registry, 10, false, Some(BOX_X))
             .unwrap();
         keys.register(b.clone(), &registry, 20, false).unwrap();
@@ -2719,13 +2361,10 @@ mod tests {
             .unwrap();
         assert_eq!(held(&registry), [true, false, true, false]);
 
-        // Running boxes use both keys, so a new key is refused and no key
-        // is dropped.
         let error = keys.register(d.clone(), &registry, 40, false).unwrap_err();
         assert_eq!(keys_in_use_bound(&error), Some(2), "{error}");
         assert_eq!(held(&registry), [true, false, true, false]);
 
-        // The use survives a restart.
         let restarted = KeyFile {
             bound: keys.bound,
             ..KeyFile::new(keys.path.clone())
@@ -2737,14 +2376,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(keys_in_use_bound(&error), Some(2), "{error}");
 
-        // Box X ends, so `a` is free, and the bound drops it for `d`.
         restarted.release(BOX_X, &restored);
         restarted.register(d.clone(), &restored, 60, false).unwrap();
         assert_eq!(held(&restored), [false, false, true, true]);
     }
 
-    // BEP-063: a key that a running box uses is never dropped, so it does
-    // not take the bound out of the fast path of a known key.
     #[test]
     fn the_bound_check_skips_keys_in_use() {
         const BOX_X: &str = "0192f0c17a2b7c3d8e4fa0b1c2d3e4f5";
@@ -2762,10 +2398,8 @@ mod tests {
         };
         let (mut a, b) = (entry(1, 0), entry(2, 500));
         a.boxes.insert(BOX_X.to_owned());
-        // `a` is idle and above the count, but box X uses it.
         let entries = vec![a.clone(), b.clone()];
         assert!(within(&entries, bound, 550, Some(&b.kid)));
-        // Without the use, `enforce` drops `a`.
         a.boxes.clear();
         let mut entries = vec![a, b.clone()];
         assert!(!within(&entries, bound, 550, Some(&b.kid)));
@@ -2773,8 +2407,6 @@ mod tests {
         assert!(within(&entries, bound, 550, Some(&b.kid)));
     }
 
-    // BEP-063: a replacement retires a key that a running box uses, and the
-    // proxy revokes it when the last such box is forgotten.
     #[test]
     fn a_replaced_key_stays_until_its_last_box_is_forgotten() {
         const BOX_X: &str = "0192f0c17a2b7c3d8e4fa0b1c2d3e4f5";
@@ -2803,7 +2435,6 @@ mod tests {
         };
         assert_eq!(held(&registry), [true, false, true]);
 
-        // A forget of another box changes nothing.
         keys.release("0192f0c17a2b7c3d8e4fa0b1c2d3e4f6", &registry);
         assert_eq!(held(&registry), [true, false, true]);
         keys.release(BOX_X, &registry);
@@ -2816,11 +2447,6 @@ mod tests {
         assert_eq!(held(&restored), [false, false, true]);
     }
 
-    // BEP-063: a box that ended with no `forget_box` stays in the
-    // registrations file, and a restart keeps its key in use. The
-    // `live_boxes` list then frees it: a box the list leaves out ended, and
-    // a retired key whose boxes all ended is revoked. The bound then counts
-    // only the keys that running boxes use.
     #[test]
     fn a_stranded_box_frees_its_key_at_start() {
         const STRANDED: &str = "0192f0c17a2b7c3d8e4fa0b1c2d3e4f5";
@@ -2847,12 +2473,10 @@ mod tests {
         let (retired, stranded, running, new) = (entry(1), entry(2), entry(3), entry(4));
         keys.register_for(retired.clone(), &registry, 10, false, Some(RETIRED_BOX))
             .unwrap();
-        // The replacement retires `retired`: box RETIRED_BOX still uses it.
         keys.register_for(stranded.clone(), &registry, 20, true, Some(STRANDED))
             .unwrap();
         keys.register_for(running.clone(), &registry, 30, false, Some(RUNNING))
             .unwrap();
-        // Running boxes use every key, so the bound refuses a new one.
         let error = keys
             .register(new.clone(), &registry, 40, false)
             .unwrap_err();
@@ -2863,9 +2487,6 @@ mod tests {
         };
         assert_eq!(held(&registry), [true, true, true, false]);
 
-        // The proxy restarts. Boxes STRANDED and RETIRED_BOX ended with no
-        // `forget_box`, and the file still names them, so every key stays
-        // in use until the list arrives.
         let restarted = KeyFile {
             bound,
             ..KeyFile::new(keys.path.clone())
@@ -2882,7 +2503,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(keys_in_use_bound(&error), Some(3), "{error}");
 
-        // The box's creator names box RUNNING alone.
         let line = format!(
             r#"{{"op":"live_boxes","box_ids":["{}"]}}"#,
             RUNNING.to_uppercase()
@@ -2890,20 +2510,16 @@ mod tests {
         let LiveBoxesRequest::LiveBoxes { box_ids, .. } = serde_json::from_str(&line).unwrap();
         let reply = live_boxes(&box_ids, None, &restored, &restarted, &boxes, &box_file);
         assert!(reply.ok, "{reply:?}");
-        // The retired key is revoked, and the stranded box frees its key.
         assert_eq!(held(&restored), [false, true, true, false]);
         let file = std::fs::read_to_string(&keys.path).unwrap();
         assert!(!file.contains(STRANDED), "{file}");
         assert!(!file.contains(RETIRED_BOX), "{file}");
         assert!(file.contains(&format!("boxes={RUNNING}")), "{file}");
 
-        // The bound counts only the key that box RUNNING uses, so a new key
-        // passes it.
         restarted
             .register(new.clone(), &restored, 60, false)
             .unwrap();
         assert_eq!(held(&restored), [false, true, true, true]);
-        // At the bound, the freed key is dropped and the used key stays.
         let fourth = entry(5);
         restarted
             .register(fourth.clone(), &restored, 70, false)
@@ -2911,7 +2527,6 @@ mod tests {
         assert_eq!(held(&restored), [false, false, true, true]);
         assert!(restored.read().unwrap().contains(&fourth.kid));
 
-        // A box registered since the start is not one the list can strand.
         restarted
             .register_for(entry(6), &restored, 80, false, Some(STRANDED))
             .unwrap();
@@ -2921,7 +2536,6 @@ mod tests {
         assert!(file.contains(&format!("boxes={STRANDED}")), "{file}");
         assert!(file.contains(&format!("boxes={RUNNING}")), "{file}");
 
-        // A list with an id that is not a box id is refused.
         let reply = live_boxes(
             &["not-a-box".to_owned()],
             None,
@@ -2933,12 +2547,6 @@ mod tests {
         assert!(!reply.ok, "{reply:?}");
     }
 
-    // VM hosts share the one home control socket, so the file can
-    // hold the boxes of two hosts, whichever host started the proxy. Each
-    // registration keeps the owner its sender named. A list drops only the
-    // restored boxes of its owner, and holds the others for their own
-    // host's list. A line with no owner, as an older file has, is decided by
-    // any list.
     #[test]
     fn a_live_box_list_drops_only_the_boxes_of_its_owner() {
         const A_KEPT: &str = "0190f0e0a1b2c3d4e5f60718293a4b01";
@@ -2960,8 +2568,6 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
 
-        // The proxy registers two boxes of host A, and a file written
-        // before the owner field holds a third.
         let (boxes, file) = start();
         for id in [A_KEPT, A_ENDED] {
             file.register(&boxes, id, github(), Stance::OwnIp, Some("a.sock".into()))
@@ -2974,30 +2580,24 @@ mod tests {
         text.push('\n');
         std::fs::write(&path, text).unwrap();
 
-        // The same proxy registers two boxes of host B.
         for id in [B_KEPT, B_ENDED] {
             file.register(&boxes, id, github(), Stance::OwnIp, Some("b.sock".into()))
                 .unwrap();
         }
         drop((boxes, file));
 
-        // The proxy restarts, and B names its kept box alone.
         let (boxes, file) = start();
         file.confirm(&live(&[B_KEPT]), Some("b.sock"), &boxes);
         assert!(boxes.get(B_KEPT).is_some());
         for id in [A_KEPT, A_ENDED, B_ENDED, LEGACY] {
             assert!(boxes.get(id).is_none(), "{id} was registered");
         }
-        // A's boxes stay held for A's list, and the box with no owner and
-        // the box B ended are dropped.
         let kept = std::fs::read_to_string(&path).unwrap();
         assert_eq!(kept.lines().count(), 3, "{kept}");
         assert!(!kept.contains(B_ENDED) && !kept.contains(LEGACY), "{kept}");
         assert!(kept.contains(&format!(r#""box_id":"{A_KEPT}","egress":["github.com:443"],"stance":"own_ip","owner":"a.sock""#)), "{kept}");
         assert!(kept.contains(&format!(r#""box_id":"{B_KEPT}","egress":["github.com:443"],"stance":"own_ip","owner":"b.sock""#)), "{kept}");
 
-        // A list from host A, sent to the same proxy, decides A's boxes and
-        // leaves B's registered box as it is.
         file.confirm(&live(&[A_KEPT]), Some("a.sock"), &boxes);
         assert!(boxes.get(A_KEPT).is_some());
         assert!(boxes.get(B_KEPT).is_some());
@@ -3007,8 +2607,6 @@ mod tests {
         assert!(!kept.contains(A_ENDED), "{kept}");
     }
 
-    // A registration the file does not take changes nothing: the
-    // box keeps its earlier registration and its earlier owner.
     #[test]
     fn a_registration_the_file_refuses_keeps_the_earlier_owner() {
         const BOX: &str = "0190f0e0a1b2c3d4e5f60718293a4b21";
@@ -3035,9 +2633,6 @@ mod tests {
         assert_eq!(boxes.egress(BOX), github);
     }
 
-    // A list frees the client keys of only its owner's boxes, as it
-    // drops only its owner's registrations. A retired key whose last user is
-    // another host's running box stays registered until that host's list.
     #[test]
     fn a_live_box_list_frees_only_the_keys_of_its_owner() {
         const A_BOX: &str = "0190f0e0a1b2c3d4e5f60718293a4b11";
@@ -3059,8 +2654,6 @@ mod tests {
             BoxFile::new(dir.path().join("control.sock.boxes")),
         );
         let github = || vec![parse_egress("github.com").unwrap()];
-        // Host B's box signs under a key that a replacement then retires,
-        // and host A's box signs under the new one.
         box_file
             .register(
                 &boxes,
@@ -3084,7 +2677,6 @@ mod tests {
         keys.register_for(current.clone(), &registry, 20, true, Some(A_BOX))
             .unwrap();
 
-        // The proxy restarts.
         let keys = KeyFile::new(keys.path.clone());
         let registry = RwLock::new(ClientKeys::new());
         let (boxes, box_file) = (Boxes::new(), BoxFile::new(box_file.path.clone()));
@@ -3096,27 +2688,20 @@ mod tests {
         };
         assert_eq!(held(&registry), [true, true]);
 
-        // Host A's list leaves B's box out, and B's retired key stays.
         let a = [A_BOX.to_owned()];
         let reply = live_boxes(&a, Some("a.sock"), &registry, &keys, &boxes, &box_file);
         assert!(reply.ok, "{reply:?}");
         assert_eq!(held(&registry), [true, true]);
-        // Host B's list, once B's box has ended, frees and revokes it.
         let reply = live_boxes(&[], Some("b.sock"), &registry, &keys, &boxes, &box_file);
         assert!(reply.ok, "{reply:?}");
         assert_eq!(held(&registry), [false, true]);
     }
 
-    // A VM host keeps every stopped box until its destroy, so its
-    // live box list can pass the 16 KiB bound of other requests. The socket
-    // reads the list whole, in one line, and still refuses any other request
-    // past that bound.
     #[tokio::test]
     async fn a_live_box_list_longer_than_a_request_line_is_taken_whole() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bep/control.sock");
         let ids: Vec<String> = (0..600_u32).map(|n| format!("{n:032x}")).collect();
-        // Every box was registered before the restart.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let text: String = ids
             .iter()
@@ -3150,7 +2735,6 @@ mod tests {
         assert!(reply.ok, "{reply:?}");
         assert!(ids.iter().all(|id| boxes.get(id).is_some()));
 
-        // Another request of the same length is refused.
         let long = serde_json::to_string(&Request::RegisterBox {
             box_id: ids[0].clone(),
             egress: vec!["a".repeat(MAX_LINE_LEN)],
@@ -3169,7 +2753,6 @@ mod tests {
         task.abort();
     }
 
-    /// A decision for `box_id` against `authority`, for the audit tests.
     fn audit_decision(box_id: &str, authority: &str) -> Decision {
         Decision {
             kind: Kind::Decision,
@@ -3183,7 +2766,6 @@ mod tests {
         }
     }
 
-    /// A control socket at `path` that answers `read_audit` from `audit`.
     fn start_with_audit(path: &Path, audit: &Path) -> tokio::task::JoinHandle<io::Result<()>> {
         let control = Control::bind(path, Registry::default(), BoxRegistry::default())
             .unwrap()
@@ -3191,7 +2773,6 @@ mod tests {
         tokio::spawn(control.run())
     }
 
-    /// Sends `request` on `write`.
     async fn send_audit(write: &mut tokio::net::unix::OwnedWriteHalf, request: &AuditRequest) {
         let line = serde_json::to_string(request).unwrap();
         write
@@ -3200,7 +2781,6 @@ mod tests {
             .unwrap();
     }
 
-    /// The record lines up to the next `caught_up` line, and that line.
     async fn read_until_caught_up(
         lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     ) -> (Vec<String>, AuditReply) {
@@ -3226,8 +2806,6 @@ mod tests {
     const AUDIT_A: &str = "0192000000007000800000000000000a";
     const AUDIT_B: &str = "0193000000007000800000000000000b";
 
-    // BEP-042: the client reads one box's records over the control socket,
-    // a removed box included, and opens no log file itself.
     #[tokio::test]
     async fn control_socket_streams_audit_records_for_one_subject() {
         let dir = tempfile::tempdir().unwrap();
@@ -3248,7 +2826,6 @@ mod tests {
         let stream = UnixStream::connect(&path).await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
-        // The hyphenated, upper-case form names the same box.
         send_audit(
             &mut write,
             &AuditRequest::ReadAudit {
@@ -3262,8 +2839,6 @@ mod tests {
         assert_eq!(end.skipped, 0);
         assert!(!end.no_log);
 
-        // The connection takes the next request. A subject that is not a
-        // box id is refused.
         send_audit(
             &mut write,
             &AuditRequest::ReadAudit {
@@ -3277,7 +2852,6 @@ mod tests {
         assert!(!refused.ok, "{refused:?}");
         stop(task).await;
 
-        // A socket with no audit directory refuses the read.
         let bare = dir.path().join("bare/control.sock");
         let (_registry, task) = start(&bare);
         let stream = UnixStream::connect(&bare).await.unwrap();
@@ -3296,7 +2870,6 @@ mod tests {
         assert!(!refused.ok, "{refused:?}");
         stop(task).await;
 
-        // A log with no directory yet is an empty read that says so.
         let empty = dir.path().join("empty/control.sock");
         let task = start_with_audit(&empty, &dir.path().join("no-audit"));
         let stream = UnixStream::connect(&empty).await.unwrap();
@@ -3316,8 +2889,6 @@ mod tests {
         stop(task).await;
     }
 
-    // BEP-042, BEP-068: a follow replays the box's records, then writes
-    // each new one, across a rotation into new segments.
     #[tokio::test]
     async fn control_socket_follows_audit_records_across_a_rotation() {
         let dir = tempfile::tempdir().unwrap();
@@ -3360,7 +2931,6 @@ mod tests {
         let (records, _) = read_until_caught_up(&mut lines).await;
         assert_eq!(records, vec![tailed.to_line()]);
 
-        // The client's close ends the follow.
         drop(write);
         drop(lines);
         stop(task).await;

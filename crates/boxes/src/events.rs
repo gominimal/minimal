@@ -1,11 +1,8 @@
-//! A box's lifecycle events: what happened to the box and when,
-//! one record per transition, in the order the daemon wrote them.
+//! A box's lifecycle events, and their encoding as newline-delimited JSON in [`EVENTS_FILE`].
 //!
-//! The daemon alone writes a box's events. They live in
-//! [`EVENTS_FILE`] beside the box's `record.json`, in the box's state
-//! directory, which no path mounted into the box reaches. The file is
-//! newline-delimited JSON, one [`BoxEvent`] per line, appended and never
-//! rewritten, so the order of the lines is the order of the writes.
+//! Only the daemon writes the file, in the box's state directory, which no path mounted into the
+//! box reaches. The file is appended and never rewritten, so the order of the lines is the order
+//! of the writes.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,23 +15,16 @@ pub const EVENTS_FILE: &str = "events.jsonl";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BoxEventType {
-    /// The box's record was created.
     Created,
     /// The box's entrypoint started and the record entered `running`.
     Started,
-    /// An exec started in the box.
     ExecStarted,
-    /// An exec in the box exited.
     ExecExited,
-    /// The kernel killed a process in the box for memory.
     OomKilled,
     /// The record entered `stopped` or `exited`.
     Exited,
-    /// The box was renamed.
     Renamed,
-    /// The box was resumed.
     Resumed,
-    /// A client detached from the box.
     Detached,
     /// A command that waited for the box reported one declared export.
     FileExported,
@@ -59,23 +49,18 @@ impl BoxEventType {
     }
 }
 
-/// The keys of the `data` object of an `exec_started` and an `exec_exited`
-/// event. Both events carry the exec's id, its mode, its PTY
-/// flag, the principal that ran it and its argv. An `exec_exited` event
-/// adds the exit code and the reason the exec ended.
+/// The keys of the `data` object of an `exec_started` and an `exec_exited` event.
 pub mod exec_data {
     /// The exec's id, a `UUIDv7` in its hyphenated spelling.
     pub const EXEC_ID: &str = "exec_id";
     /// The exec's mode: `attached`, `tty` or `detached`.
     pub const MODE: &str = "mode";
-    /// Whether the exec runs on a PTY.
     pub const PTY: &str = "pty";
     /// The user the exec request came from.
     pub const PRINCIPAL: &str = "principal";
     /// The exec's argv, as the client sent it.
     pub const ARGV: &str = "argv";
-    /// The exec's exit code, `null` when a signal ended it. Only on
-    /// `exec_exited`.
+    /// The exec's exit code, `null` when a signal ended it. Only on `exec_exited`.
     pub const EXIT_CODE: &str = "exit_code";
     /// Why the exec ended. Only on `exec_exited`.
     pub const REASON: &str = "reason";
@@ -84,22 +69,16 @@ pub mod exec_data {
 /// One lifecycle event of one box.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxEvent {
-    /// The box the event is about: its record's id.
     #[serde(rename = "box")]
     pub box_id: BoxId,
-    /// The box's parent, as its record names it. `None` for a box created
-    /// outside any box.
+    /// The box's parent, as its record names it. `None` for a box created outside any box.
     pub parent: Option<BoxId>,
-    /// When the daemon wrote the event, in milliseconds since the Unix
-    /// epoch (UTC).
+    /// When the daemon wrote the event, in milliseconds since the Unix epoch.
     pub ts: u64,
-    /// What happened.
     #[serde(rename = "type")]
     pub kind: BoxEventType,
-    /// What the event type records beyond the box, its parent and the
-    /// time: for example, the reason and the exit code or signal of an
-    /// `exited` event, or the old and new names of a `renamed` event.
-    /// Empty for `created`. A line written without it reads as empty.
+    /// What the event type records beyond the box, its parent and the time. A line written
+    /// without it reads as empty.
     #[serde(default)]
     pub data: EventData,
 }
@@ -108,8 +87,7 @@ pub struct BoxEvent {
 pub type EventData = serde_json_lenient::Map<String, serde_json_lenient::Value>;
 
 impl BoxEvent {
-    /// An event of `kind` about the box `record` describes, stamped now,
-    /// with an empty `data` object.
+    /// An event of `kind` about the box `record` describes, stamped now, with empty `data`.
     #[must_use]
     pub fn for_record(record: &Record, kind: BoxEventType) -> Self {
         Self {
@@ -213,8 +191,6 @@ mod tests {
         assert_eq!(decoded.consumed, bad_at + 9);
     }
 
-    /// A line written before events carried `data` reads with an empty
-    /// `data` object.
     #[test]
     fn a_line_without_data_reads_as_empty_data() {
         let id = BoxId::mint();

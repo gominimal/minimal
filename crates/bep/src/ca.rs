@@ -1,24 +1,10 @@
-//! The proxy's interception CA (BEP-013): three layers of certificates.
+//! The proxy's interception CA: a root with name constraints, a signing CA per host and leaf
+//! certificates.
 //!
-//! - The root is a self-signed CA certificate under the root CA key. It is
-//!   the anchor that a box's trust store holds. Its permitted-names
-//!   constraint is the registered [`Union`]: the hosts of the configured
-//!   modules and the hosts that the operator's store rules register, less
-//!   the fixed [`DENY_SET`]. The deny set is also its excluded-names
-//!   constraint.
-//! - The signing CA is one CA certificate per host, under the signing CA
-//!   key, which the root issues. It carries no constraint of its own.
-//! - A leaf is a certificate for one hostname, which the signing CA issues.
-//!   The proxy issues a leaf for a name in the union only. A permitted
-//!   subtree also admits the subdomains of a name (RFC 5280 §4.2.1.10), so
-//!   the exact admission is the issuance check, not the constraint.
-//!
-//! The root and signing CA keys stay in the key store. The CA uses them only
-//! through [`CaKey::sign`]. When the union changes, [`Ca::reissue_root`]
-//! issues the root again under the same key and subject with the changed
-//! constraints. The certificates below the root carry an authority key
-//! identifier with the key identifier only, so they chain to each issue of
-//! the root. A box keeps the root it got at its creation.
+//! The root and signing CA keys stay in the key store and are used only through [`CaKey::sign`].
+//! A permitted subtree also admits the subdomains of a name (RFC 5280 §4.2.1.10), so the exact
+//! admission is the issuance check, not the constraint. The certificates below the root carry a
+//! key-identifier-only authority key identifier, so they chain to each issue of the root.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -37,58 +23,31 @@ use zeroize::Zeroizing;
 use crate::keys::{self, Custody, HeldKey, KeyError, Role};
 use crate::module::Module;
 
-/// The infrastructure deny set: the names that the root never permits, also
-/// when a module or a store rule registers them. A name in this set, or a
-/// subdomain of one, is outside the union. The root also carries the set as
-/// its excluded-names constraint.
+/// The names that the root never permits, also when a module or a store rule registers them. A
+/// name in this set, or a subdomain of one, is outside the union. The root also carries the set
+/// as its excluded-names constraint.
 ///
-/// This is the one definition of the set. The store-rule check of BEP-034
-/// reads it too: the client passes it as the `infrastructure` part of
+/// The store-rule check reads it too, as the `infrastructure` part of
 /// `boxes::core::bep::StoreDenySet`.
 ///
-/// The task text gives the categories of the set: `min.internal`,
-/// `minimal.dev`, the tenant issuer, the BEP, EGW and relay endpoints, the
-/// registry and build cache, and the node-plane baseline set. It also keeps
-/// `localhost`, `.local`, `home.arpa` and `.internal` allowed. The mapping
-/// of each category to a domain, and the `minimal.farm` entry, are this
-/// change's reading of those categories. That reading waits for a
-/// confirmation on <https://github.com/gominimal/minimal/issues/2441>, the
-/// tracking issue. Each entry covers the endpoints in its comment.
+/// The built-in baseline of an un-enrolled host is addresses, not names, and the root excludes
+/// every IP address. A configured cache, registry or baseline endpoint outside these domains is
+/// not covered.
 ///
-/// The built-in baseline of an un-enrolled host
-/// (`NodePlaneBaseline::built_in` in `crates/minvmd/src/net/baseline.rs`)
-/// is addresses, not names. The root excludes every IP address, so no
-/// entry here is needed for those addresses. This set does not cover a
-/// configured cache (`MINIMAL_REMOTE_CACHE_URL`), registry or baseline
-/// endpoint outside its domains, a gap that waits on
-/// <https://github.com/gominimal/minimal/issues/2441>.
+/// Only `min.internal` under `.internal` is denied. The module host sets stay in the union: the
+/// store-rule check refuses a rule that names them, but the root permits them.
 ///
-/// The `minimal.dev` entry covers the hosted tenant issuers only. A
-/// self-hosted Gatehouse issuer (Gatehouse §2.1 F14) is under no entry.
-/// That gap is residual on <https://github.com/gominimal/minimal/issues/2441>.
-///
-/// Only `min.internal` under `.internal` is denied. The module host sets
-/// stay in the union: the store-rule check refuses a rule that names them,
-/// but the root permits them.
-///
-/// Keep one quoted name on each line: the `boxes` tests read this list from
-/// the source text.
+/// Keep one quoted name on each line: the `boxes` tests read this list from the source text.
 pub const DENY_SET: &[&str] = &[
-    // The box-internal names: `host.min.internal`, `minimald.min.internal`,
-    // the services under them, and the proxy's in-box address.
+    // The box-internal names and the proxy's in-box address.
     "min.internal",
-    // Minimal's own infrastructure: the hosted tenant issuers, the
-    // registry, the build cache (`cache.minimal.dev`) and the installer.
-    // A self-hosted issuer is not under this entry.
+    // The hosted tenant issuers, registry, build cache and installer. A self-hosted issuer is not
+    // covered.
     "minimal.dev",
-    // The build cache by the name the design gives it (architecture.md
-    // line 844). Gatehouse §6.10 refuses an upstream that names it. Only
-    // this host is denied, not the rest of `gominimal.dev`.
+    // Only this host is denied, not the rest of `gominimal.dev`.
     "cache.gominimal.dev",
-    // Minimal's hosted endpoints: the BEP, EGW and relay endpoints, the
-    // hosted build cache (`cache.minimal.farm`) and the agent runtime.
-    // This entry is this change's reading. No design line names this
-    // domain, so the entry waits for the confirmation on #2441.
+    // The hosted BEP, EGW and relay endpoints, build cache (`cache.minimal.farm`) and agent
+    // runtime.
     "minimal.farm",
 ];
 
@@ -103,15 +62,11 @@ const ORGANIZATION: &str = "Minimal";
 /// How far before `now` each certificate starts, for clock skew.
 const BACKDATE: Duration = Duration::from_secs(60 * 60);
 const DAY: u64 = 24 * 60 * 60;
-// BEP-005, OQ3: one constant gives the root's validity and each member's
-// expiry.
 const ROOT_VALIDITY: Duration = Duration::from_secs(crate::publish::ROOT_VALIDITY_SECS);
 const SIGNING_VALIDITY: Duration = Duration::from_secs(365 * DAY);
 const LEAF_VALIDITY: Duration = Duration::from_secs(7 * DAY);
 
-/// A held key that can sign a certificate. The keychain key and the
-/// in-memory test key of [`crate::keys`] implement it, so the root and
-/// signing CA keys sign in the store that holds them.
+/// A held key that can sign a certificate.
 pub trait CaKey: HeldKey {
     /// An ECDSA P-256 SHA-256 signature over `msg`, DER-encoded as X9.62
     /// specifies. The private half stays in the store.
@@ -346,8 +301,7 @@ impl<K: CaKey> SigningKey for Signer<'_, K> {
     }
 }
 
-/// A root certificate that [`issue_root`] issued, with the union it
-/// permits. [`Ca::with_root`] keeps it as the CA's anchor.
+/// A root certificate that [`issue_root`] issued, with the union it permits.
 #[derive(Debug, Clone)]
 pub struct RootCertificate {
     der: CertificateDer<'static>,
@@ -369,9 +323,7 @@ impl RootCertificate {
     }
 }
 
-/// Issues the self-signed root certificate under the held `root_key`,
-/// constrained to `union`. The proxy issues it at each start, so
-/// a changed union gets a root under the same key and subject.
+/// Issues the self-signed root certificate under the held `root_key`, constrained to `union`.
 ///
 /// # Errors
 ///
@@ -387,10 +339,9 @@ pub fn issue_root<K: CaKey>(
     issue_root_until(root_key, union, now, None)
 }
 
-/// Issues the root certificate as [`issue_root`] does, and ends it no later
-/// than `ends` when that is known. A start passes the root key's published
-/// validity end, so each issue under one root key keeps the end counted
-/// from the key's creation (BEP-005).
+/// Issues the root certificate as [`issue_root`] does, and ends it no later than `ends` when that
+/// is known. A start passes the root key's published validity end, so each issue under one root
+/// key ends at the same time.
 ///
 /// # Errors
 ///
@@ -594,13 +545,9 @@ impl<'k, K: CaKey> Ca<'k, K> {
         self.signing_params.not_after.into()
     }
 
-    /// Issues the signing CA again under the same key, from `now`, issued by
-    /// the current root. The root certificate does not change, and the new
-    /// signing CA names the root by the same key identifier, so a box that
-    /// trusts the root trusts the leaves of either signing CA. A long-running caller runs it before
-    /// [`Ca::signing_expiry`]. Leaves that the earlier signing CA issued stay
-    /// valid until their own expiry, because the key and subject are the same.
-    /// The new signing CA never outlives the current root.
+    /// Issues the signing CA again under the same key, from `now`, issued by the current root. The
+    /// root certificate does not change, and leaves that the earlier signing CA issued stay valid
+    /// until their own expiry. The new signing CA never outlives the current root.
     ///
     /// # Errors
     ///
@@ -620,8 +567,6 @@ impl<'k, K: CaKey> Ca<'k, K> {
             now,
             self.root_expiry,
         )?;
-        // BEP-061: one line per rotation, naming the certificate it replaced
-        // and the one now in use.
         tracing::info!(
             old_fingerprint = %crate::publish::certificate_fingerprint(&self.signing),
             new_fingerprint = %crate::publish::certificate_fingerprint(&signing),
@@ -633,10 +578,8 @@ impl<'k, K: CaKey> Ca<'k, K> {
         Ok(())
     }
 
-    /// Issues the root again under the same key and subject, constrained to
-    /// `union`. It returns `false` and issues nothing when the union did not
-    /// change. The signing CA and the leaves stay valid under each issue of
-    /// the root.
+    /// Issues the root again under the same key and subject, constrained to `union`. It returns
+    /// `false` and issues nothing when the union did not change.
     ///
     /// # Errors
     ///
@@ -719,7 +662,7 @@ fn check_key<K: HeldKey>(key: &K, expected: Role) -> Result<(), CaError> {
     if got != expected {
         return Err(CaError::WrongRole { expected, got });
     }
-    // BEP-014, BEP-059: the same custody rule as the keychain's generation.
+    // The same custody rule as the keychain's key generation.
     match keys::custody(key, keys::custody_build(key)) {
         Custody::Refused => Err(CaError::Exportable(got)),
         Custody::Held | Custody::KeptExportable => Ok(()),
@@ -1010,20 +953,16 @@ mod tests {
                 DENY_SET.iter().map(|d| (*d).to_owned()).collect::<BTreeSet<_>>()
             );
 
-            // A leaf for each name in the union validates against the root alone.
             for name in &expected {
                 let leaf = ca.issue_leaf(name, now()).unwrap();
                 prop_assert!(validates(ca.root(), &leaf, name), "{} did not validate", name);
             }
 
-            // A leaf for a name outside the permitted subtrees fails, even
-            // when the signing CA signs it.
             let outside = format!("{outside}.outside.test");
             prop_assert!(ca.issue_leaf(&outside, now()).is_err());
             let forged = ca.sign_leaf(&outside, now()).unwrap();
             prop_assert!(!validates(ca.root(), &forged, &outside));
 
-            // A denied name is outside the union and outside the root.
             for name in &denied {
                 prop_assert!(
                     matches!(ca.issue_leaf(name, now()), Err(CaError::OutsideUnion { .. })),
@@ -1033,8 +972,6 @@ mod tests {
                 prop_assert!(!validates(ca.root(), &forged, name));
             }
 
-            // The proxy issues no leaf for a subdomain of a name in the union,
-            // though the constraint admits one.
             for name in &expected {
                 let sub = format!("sub.{name}");
                 if !expected.contains(&sub) {
@@ -1050,9 +987,6 @@ mod tests {
             .any(|d| host == *d || host.ends_with(&format!(".{d}")))
     }
 
-    // BEP-013 (#2441): the root excludes every name of the decided deny set,
-    // also when a store rule registers it or a name under it, and the names
-    // the ruling leaves allowed stay registrable.
     #[test]
     fn root_excludes_every_deny_set_name() {
         assert_eq!(
@@ -1130,15 +1064,12 @@ mod tests {
         assert!(!validates(ca.root(), &forged, "example.com"));
     }
 
-    // BEP-013, BEP-072: the root comes from the held root key, carries the
-    // union as its constraints, and anchors the CA that `bep serve` runs.
     #[test]
     fn root_certificate_is_issued_from_the_held_root_key() {
         let (root_key, signing_key) = keys();
         let union = Union::new(&[GITHUB], [""; 0]);
         let root = issue_root(&root_key, union.clone(), now()).unwrap();
 
-        // Self-signed under the root key, with the root's subject.
         let (_, spki) = subject_and_key(root.der());
         assert!(spki.ends_with(&root_key.public().to_sec1_bytes()));
         let (permitted, excluded) = name_constraints(root.der());
@@ -1148,15 +1079,12 @@ mod tests {
             DENY_SET.iter().map(|name| (*name).to_owned()).collect()
         );
 
-        // The CA keeps that root as its anchor, and its leaves validate
-        // against it alone.
         let ca = Ca::with_root(&root_key, &signing_key, root.clone(), now()).unwrap();
         assert_eq!(ca.root(), root.der());
         assert_eq!(ca.union(), &union);
         let leaf = ca.issue_leaf("api.github.com", now()).unwrap();
         assert!(validates(root.der(), &leaf, "api.github.com"));
 
-        // A changed union gets a root under the same key and subject.
         let changed = Union::new(&[GITHUB], ["api.anthropic.com:443"]);
         let again = issue_root(&root_key, changed.clone(), now()).unwrap();
         assert_eq!(subject_and_key(again.der()), subject_and_key(root.der()));
@@ -1166,7 +1094,6 @@ mod tests {
         );
         assert!(validates(again.der(), &leaf, "api.github.com"));
 
-        // Only the root key issues the root.
         assert!(matches!(
             issue_root(&signing_key, union.clone(), now()),
             Err(CaError::WrongRole {
@@ -1178,7 +1105,6 @@ mod tests {
             issue_root(&root_key, Union::default(), now()),
             Err(CaError::EmptyUnion)
         ));
-        // A root past its expiry anchors no CA.
         let late = now() + ROOT_VALIDITY + Duration::from_secs(1);
         assert!(matches!(
             Ca::with_root(&root_key, &signing_key, root, late),
@@ -1192,7 +1118,6 @@ mod tests {
         let (root_key, signing_key) = keys();
         let sealing_key = TestKey::new(Role::Sealing);
 
-        // One key for both roles, the roles swapped, and the sealing key.
         for (root, signing, expected, got) in [
             (&root_key, &root_key, Role::Signing, Role::Root),
             (&signing_key, &root_key, Role::Root, Role::Signing),
@@ -1205,8 +1130,6 @@ mod tests {
             );
         }
 
-        // BEP-014, BEP-059: a release build refuses an exportable root or
-        // signing key, and a debug build keeps it and starts its CA.
         let exportable = |role, build| TestKey {
             exportable: true,
             build,
@@ -1258,8 +1181,6 @@ mod tests {
         tlv(after).1.to_vec()
     }
 
-    // BEP-005: a start issues the root under the key's validity end, which
-    // counts from the key's creation. A later start keeps the same end.
     #[test]
     fn root_certificate_ends_at_the_root_key_validity_end() {
         let (root_key, signing_key) = keys();
@@ -1272,14 +1193,12 @@ mod tests {
         let rolling = issue_root(&root_key, union.clone(), later).unwrap();
         assert_ne!(not_after(first.der()), not_after(rolling.der()));
 
-        // The signing CA and a re-issued root keep the end.
         let mut ca = Ca::with_root(&root_key, &signing_key, first.clone(), now()).unwrap();
         assert_eq!(not_after(ca.signing()), not_after(first.der()));
         let changed = Union::new(&[GITHUB], ["api.anthropic.com:443"]);
         assert!(ca.reissue_root(changed, later).unwrap());
         assert_eq!(not_after(ca.root()), not_after(first.der()));
 
-        // A root key past its end issues no certificate.
         assert!(matches!(
             issue_root_until(&root_key, union, ends, Some(ends)),
             Err(CaError::RootExpired(_))
@@ -1442,9 +1361,6 @@ mod tests {
         tlv(rest).1.to_vec()
     }
 
-    // BEP-061: a box holds the root alone. The rotation leaves the root as
-    // it was, so leaves from the old and the new signing CA both validate
-    // against the trust store the box got at creation.
     #[test]
     fn signing_ca_rotation_invisible_to_boxes() {
         let (root_key, signing_key) = keys();
@@ -1551,14 +1467,10 @@ mod tests {
         assert!(!old_permitted.contains("api.anthropic.com"));
         assert_eq!(new_permitted, union.names().map(str::to_owned).collect());
 
-        // The added authority validates against the new root, and not against
-        // the root a running box still holds.
         let added = ca.issue_leaf("api.anthropic.com", now()).unwrap();
         assert!(validates(&second, &added, "api.anthropic.com"));
         assert!(!validates(&first, &added, "api.anthropic.com"));
 
-        // A box with the first root keeps validating the names it permitted,
-        // for leaves issued before and after the re-issue.
         let after = ca.issue_leaf("api.github.com", now()).unwrap();
         assert!(validates(&first, &before, "api.github.com"));
         assert!(validates(&first, &after, "api.github.com"));

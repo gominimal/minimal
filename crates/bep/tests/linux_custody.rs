@@ -1,18 +1,4 @@
 //! The `bep` binary on a Linux host with no TPM and no Secret Service.
-//!
-//! `bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_store`
-//! starts `bep` twice with no TPM tools on `PATH` and a session bus address
-//! that nothing listens on, as on a headless host without a TPM. Both
-//! starts must publish the same keys, each named as a key of the encrypted
-//! file store with its key in a file.
-//!
-//! `bep_with_a_published_key_that_no_store_in_reach_holds_keeps_it` starts
-//! `bep` on the same host after a start that published keys which the file
-//! store does not hold, as when a desktop keyring out of reach holds them.
-//! The start must refuse, name no replacement and make no key.
-//!
-//! `bep_with_no_bus_address_uses_the_bus_in_the_runtime_dir` starts `bep`
-//! with no bus address in its environment, and checks where it looks.
 
 #![cfg(target_os = "linux")]
 
@@ -43,10 +29,8 @@ impl Host {
         host
     }
 
-    /// Starts `bep`. No `tpm2-tools` are on `PATH`, and no TPM device is
-    /// at `/dev/tpmrm0` where these tests run, so no TPM makes or seals a
-    /// key. Nothing listens on the session bus address, so no Secret
-    /// Service answers.
+    /// Starts `bep` with no `tpm2-tools` on `PATH` and nothing listening on the session bus
+    /// address.
     fn start(&self) -> (Output, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_bep"))
             .env_clear()
@@ -58,7 +42,6 @@ impl Host {
             .output()
             .expect("run bep");
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        // The `bep` output, for whoever reads a failure.
         eprintln!("bep exit: {:?}\nbep stderr:\n{stderr}", out.status.code());
         (out, stderr)
     }
@@ -104,7 +87,6 @@ fn bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_st
         !stderr.contains("only on macOS"),
         "the start names the wrong host:\n{stderr}"
     );
-    // Each process that uses the key from the file says so in the log.
     assert!(
         stderr.contains("the encrypted file store used its key from a file"),
         "no warning in:\n{stderr}"
@@ -128,7 +110,6 @@ fn bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_st
     assert_eq!(mode(&key), 0o600);
     assert!(!host.data().join("secrets-key.tpm").exists());
 
-    // A second start reads the same keys back.
     let (kept, _) = start();
     for (kept, made) in kept.iter().zip(&made) {
         assert!(
@@ -139,13 +120,11 @@ fn bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_st
     }
 }
 
-// BEP-089: a session bus that nothing answers on does not prove that no
-// keyring holds the keys. The same user can have a desktop session whose
-// keyring holds them, and reach the host over SSH.
+// A session bus that nothing answers on does not prove that no keyring holds the keys: the same
+// user can have a desktop session whose keyring holds them, and reach the host over SSH.
 #[test]
 fn bep_with_a_published_key_that_no_store_in_reach_holds_keeps_it() {
-    // The first start makes the keys in the file store, and the TPM of a
-    // host that has one would seal its key. The TPM proofs run apart.
+    // On a host with a TPM the first start would seal the file store's key instead.
     if Path::new("/dev/tpmrm0").exists() {
         eprintln!("skipped: this host has a TPM device, which the file store would use");
         return;
@@ -154,7 +133,6 @@ fn bep_with_a_published_key_that_no_store_in_reach_holds_keeps_it() {
     let (out, stderr) = host.start();
     assert!(out.status.success(), "bep did not start:\n{stderr}");
     let published = fs::read(host.identity()).expect("the published identity");
-    // The published keys are now in no store that this session reaches.
     fs::remove_dir_all(host.data()).expect("remove the file store");
 
     let (out, stderr) = host.start();
@@ -177,9 +155,8 @@ fn bep_with_a_published_key_that_no_store_in_reach_holds_keeps_it() {
     );
 }
 
-// A proxy that inherits no `DBUS_SESSION_BUS_ADDRESS`, as one that a daemon
-// started outside a desktop session does, still looks for Secret Service:
-// on the user's bus, at `$XDG_RUNTIME_DIR/bus`.
+// A proxy with no `DBUS_SESSION_BUS_ADDRESS`, as under a daemon started outside a desktop
+// session, still looks for Secret Service on the user's bus at `$XDG_RUNTIME_DIR/bus`.
 #[test]
 fn bep_with_no_bus_address_uses_the_bus_in_the_runtime_dir() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -1,35 +1,17 @@
-//! Secrets that `min secret` stores in the host's native store, by
-//! identifier.
+//! Secrets that `min secret` stores in the host's native store, by identifier.
 //!
-//! The native store is the macOS Keychain. Each secret is one generic
-//! password item under [`SERVICE`], with the identifier as its account. The
-//! item's access control names one trusted application: the proxy binary.
-//! So the proxy reads the item without a prompt, and every other application,
-//! `security` included, prompts.
+//! On macOS each secret is a generic password item in the Keychain under [`SERVICE`], with the
+//! identifier as its account. The item's access control names the proxy binary as its one trusted
+//! application. On Linux each secret is a Secret Service item with the attributes `service` and
+//! `id`, and every program of the user reads an unlocked item. Other hosts refuse every operation.
 //!
-//! The proxy program creates each item itself, through `bep store-add`. A
-//! login-keychain item also carries a partition, which comes from the program
-//! that created it, and a reader must pass the partition as well as the
-//! application list. An item that `/usr/bin/security` creates is in the
-//! `apple-tool:` partition, so the proxy gets `errSecAuthFailed` although the
-//! list names it.
+//! The proxy program creates each Keychain item itself, through `bep store-add`. A login-keychain
+//! item carries a partition that comes from the program that created it, and a reader must pass the
+//! partition as well as the application list. An item that `/usr/bin/security` creates is in the
+//! `apple-tool:` partition, so the proxy gets `errSecAuthFailed` although the list names it.
 //!
-//! On Linux the native store is Secret Service, the store that already
-//! holds the GitHub sign-in there. Each secret is one item with two
-//! attributes: `service`, which is [`SERVICE`], and `id`, which is the
-//! identifier. Its value is bytes of any kind. Secret Service has no access control per program, so every
-//! program of the user reads an unlocked item, the proxy included. A store
-//! reference still names the store [`NATIVE_STORE`], so one project file names
-//! the same store on both hosts.
-//!
-//! Other hosts have no native store. [`HostStore`] there refuses every
-//! operation, and says so.
-//!
-//! The proxy reads a value through [`ValueReader`], once for each request
-//! that injects it, and keeps no copy. So a replaced value goes in
-//! the next request, and a deleted or disabled item refuses it.
-//!
-//! No function here writes a value to a file or to a log.
+//! The proxy reads a value through [`ValueReader`] for each request that injects it, and keeps no
+//! copy. No function here writes a value to a file or to a log.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,15 +47,12 @@ pub const STAGING_SERVICE: &str = "dev.minimal.secret.staging";
 /// empty, else `bep` beside `minvmd`. `None` when the variable is unset or
 /// empty and `minvmd` gives no path.
 ///
-/// This is the one definition of the rule. `minvmd` starts the proxy from
-/// it (`resolve_bep_binary` in `crates/minvmd/src/cmd/run.rs`), with
-/// `minvmd` as its own `current_exe()`. `min secret` names the same program
-/// in an item's access control, through [`proxy_binary_on_path`], with
-/// `minvmd` as the first `minvmd` on `PATH`, which is the program that the
-/// CLI's autospawn starts.
+/// This is the one definition of the rule. `minvmd` starts the proxy by it (`resolve_bep_binary`
+/// in `crates/minvmd/src/cmd/run.rs`), and `min secret` names the same program in an item's
+/// access control through [`proxy_binary_on_path`], so the access control trusts the proxy that
+/// runs.
 ///
-/// `minvmd` runs only when the variable does not give the path. Each
-/// resolution logs one debug line that names the path.
+/// `minvmd` runs only when the variable does not give the path.
 #[must_use]
 pub fn proxy_binary_path(
     env: Option<&std::ffi::OsStr>,
@@ -96,17 +75,14 @@ pub enum ProxyLookupError {
     NoMinvmd,
 }
 
-/// The proxy that a `minvmd` started from `path` starts, by
-/// [`proxy_binary_path`]. `min secret` names this path in an item's access
-/// control. `minvmd` is the first executable `minvmd` in an absolute entry
-/// of `path`, which is the program that `Command::new("minvmd")` starts.
+/// The proxy that a `minvmd` started from `path` starts, by [`proxy_binary_path`]. `minvmd` is
+/// the first executable `minvmd` in an absolute entry of `path`, which is the program that
+/// `Command::new("minvmd")` starts.
 ///
-/// The access control trusts this path, so it is absolute. A relative
-/// variable is refused, and an empty or relative `PATH` entry is skipped,
-/// so a program in the current directory never becomes the trusted one.
-/// The `minvmd` that is found takes the path that its `current_exe()`
-/// gives: links resolved on Linux, as is on macOS. A proxy path that
-/// exists comes back canonical, and one that does not comes back as is.
+/// The item's access control trusts this path, so it is absolute. A relative variable is refused,
+/// and an empty or relative `PATH` entry is skipped, so a program in the current directory never
+/// becomes the trusted one. A proxy path that exists comes back canonical, and one that does not
+/// comes back as is.
 ///
 /// # Errors
 ///
@@ -217,9 +193,8 @@ fn check_proxy_binary_as(path: &Path, uid: u32) -> Result<(), StoreError> {
     let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
         return Err(unsafe_because("it has no parent directory".into()));
     };
-    // Review finding 4369498404: someone who can change any directory above
-    // the program can rename that directory and put another in its place.
-    // So every directory up to the root passes the owner and mode rules.
+    // Someone who can change any directory above the program can rename that directory and put
+    // another in its place, so every directory up to the root passes the owner and mode rules.
     for dir in parent.ancestors().filter(|d| !d.as_os_str().is_empty()) {
         let dir_meta = std::fs::metadata(dir).map_err(|e| StoreError::Refused {
             store: NATIVE_STORE,
@@ -240,14 +215,12 @@ fn check_proxy_binary_as(path: &Path, uid: u32) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Why the directory `dir`, owned by `owner` with mode `mode`, lets someone
-/// other than `uid` or root replace what is below it. `None` when it does
-/// not.
+/// Why the directory `dir`, owned by `owner` with mode `mode`, lets someone other than `uid` or
+/// root replace what is below it. `None` when it does not.
 ///
-/// The directory is owned by `uid` or by root, and group and others cannot
-/// write to it. A directory above the parent can be writable when its
-/// sticky bit is set, as on `/tmp`: there, only the owner of an entry can
-/// rename or remove it, and the entry below passes the owner rule too.
+/// A directory above the parent can be writable when its sticky bit is set, as on `/tmp`: there,
+/// only the owner of an entry can rename or remove it, and the entry below passes the owner rule
+/// too.
 #[cfg(unix)]
 fn directory_unsafe_because(
     dir: &Path,
@@ -297,7 +270,6 @@ pub fn valid_id(id: &str) -> bool {
 /// One stored secret, as a listing shows it. It holds no value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemInfo {
-    /// The identifier.
     pub id: String,
     /// Whether the item's access control carries the entry that `set`
     /// created for the proxy binary.
@@ -310,11 +282,8 @@ pub enum StoreError {
     /// The store refused an operation.
     #[error("the {store} store refused to {action}: {detail}")]
     Refused {
-        /// The store.
         store: &'static str,
-        /// What was refused.
         action: &'static str,
-        /// What the store said.
         detail: String,
     },
     /// This host has no native store.
@@ -377,12 +346,7 @@ pub enum StoreError {
     #[error(
         "The Box Egress Proxy program {path} is not safe to trust, because {reason}. Only that program can read the stored secret without a prompt. Reinstall Minimal with its installer, or set {PROXY_BIN_ENV} to a `bep` program that only you or root can change, and run the command again."
     )]
-    ProxyUnsafe {
-        /// The proxy program.
-        path: PathBuf,
-        /// The check that failed.
-        reason: String,
-    },
+    ProxyUnsafe { path: PathBuf, reason: String },
     /// The identifier is not one that [`valid_id`] admits.
     #[error(
         "`{0}` is not a name a secret can have. Use 1 to {MAX_ID_LEN} letters, digits, `.`, `_` and `-`, not starting with `-`."
@@ -393,12 +357,7 @@ pub enum StoreError {
     #[error(
         "min secret set stored {id}, but a copy of the value remains in the keychain under {STAGING_SERVICE}: {cause}. Remove the copy with `security delete-generic-password -s {STAGING_SERVICE} -a {id}`."
     )]
-    StagingLeft {
-        /// The identifier.
-        id: String,
-        /// Why the delete failed.
-        cause: Box<StoreError>,
-    },
+    StagingLeft { id: String, cause: Box<StoreError> },
 }
 
 /// A store of secrets by identifier.
@@ -610,9 +569,7 @@ pub trait ValueReader: Send + Sync {
 /// not trust `app` is disabled for it. For tests.
 #[derive(Debug, Clone)]
 pub struct MemoryReader {
-    /// The store.
     pub store: Arc<MemorySecretStore>,
-    /// The program that reads.
     pub app: PathBuf,
 }
 
@@ -643,30 +600,20 @@ impl ValueReader for MemoryReader {
 pub enum CertificateError {
     /// No certificate is stored under the name.
     #[error("{place} holds no certificate named {name:?}")]
-    NotFound {
-        /// The store, as a message names it.
-        place: String,
-        /// The name looked up.
-        name: String,
-    },
+    NotFound { place: String, name: String },
     /// More than one different certificate is stored under the name.
     #[error(
         "{place} holds {count} different certificates named {name:?}, so the name does not pick one"
     )]
     Ambiguous {
-        /// The store, as a message names it.
         place: String,
-        /// The name looked up.
         name: String,
-        /// How many different certificates it holds under the name.
         count: usize,
     },
     /// The store failed or refused the lookup.
     #[error("{place} cannot be read: {source}")]
     Store {
-        /// The store, as a message names it.
         place: String,
-        /// Why.
         #[source]
         source: StoreError,
     },
@@ -706,8 +653,6 @@ pub fn find_certificate(
             place: store.place(),
             source,
         })?;
-    // Copies compare by the certificate they hold, so one certificate
-    // stored as PEM with other line endings or text around it counts once.
     let mut distinct: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for certificate in found {
         let identity = certificate_identity(&certificate);
@@ -896,11 +841,9 @@ fn parse_dump_service(
     partition: Option<&str>,
 ) -> Vec<ItemInfo> {
     let proxy = proxy.to_string_lossy();
-    // `dump-keychain -a` lists every keychain in the search list, so one
-    // identifier can appear more than once. Review finding 4369647108: the
-    // copies merge. Review thread 4369745203: the identifier has proxy access
-    // only when every copy grants it, because a copy without the proxy's
-    // entry prompts the proxy.
+    // `dump-keychain -a` lists every keychain in the search list, so one identifier can appear more
+    // than once. The identifier has proxy access only when every copy grants it, because a copy
+    // without the proxy's entry prompts the proxy.
     let mut items: BTreeMap<String, bool> = BTreeMap::new();
     for record in dump.split("\nkeychain: ") {
         let attr = |key: &str| {
@@ -1184,13 +1127,12 @@ fn add_checked(
             "the keychain holds no item for it that the proxy can read".to_owned()
         }
         Ok(_) => warnings,
-        // Review finding 4369498405: the add succeeded, so an item can hold
-        // the value although the read-back failed. It goes as well.
+        // The add succeeded, so an item can hold the value although the read-back failed. It goes
+        // as well.
         Err(e) => format!("the item was added, but reading it back failed: {e}"),
     };
-    // Review finding 4369438788: an item whose access control the read-back
-    // did not confirm holds the value, so it goes. A staged item that stays
-    // is the caller's to report.
+    // An item whose access control the read-back did not confirm holds the value, so it goes. A
+    // staged item that stays is the caller's to report.
     if kc.delete(service, id).is_err() && service != STAGING_SERVICE {
         detail.push_str(&format!(
             ". The value can remain in the keychain under {service}. \
@@ -1238,7 +1180,7 @@ impl SecretStore for HostStore {
         host::holds(id)
     }
 
-    /// On Linux, where a store reference still names the store `keychain`:
+    /// On Linux, where a store reference names the store `keychain`:
     /// Secret Service when it answers, and Minimal's encrypted file store
     /// on a host that has none. The keychain store elsewhere.
     fn place(&self) -> String {
@@ -1435,12 +1377,10 @@ mod host {
         ) -> i32;
     }
 
-    /// The message of a Security framework status.
     fn status_text(status: i32) -> String {
         security_framework::base::Error::from_code(status).to_string()
     }
 
-    /// The access-control entries of one item.
     fn acl_entries(item: &SecKeychainItem) -> Result<Vec<AclEntry>, String> {
         let mut access: SecAccessRef = std::ptr::null_mut();
         // SAFETY: `item` holds a live reference, and `access` is an out
@@ -1468,7 +1408,6 @@ mod host {
             .collect()
     }
 
-    /// One access-control entry.
     fn acl_entry(acl: CFTypeRef) -> Result<AclEntry, String> {
         // SAFETY: `acl` is an element of an array the caller holds.
         let tags = unsafe { SecACLCopyAuthorizations(acl) };
@@ -1585,7 +1524,6 @@ mod host {
         signature_partition(&String::from_utf8_lossy(&out.stderr))
     }
 
-    /// The output of `dump-keychain -a`.
     fn dump() -> Result<String, StoreError> {
         // `dump-keychain` without `-d` decrypts nothing, so it prints no
         // value and asks for no access.
@@ -1804,10 +1742,8 @@ mod host {
     use std::time::Duration;
     use zeroize::Zeroizing;
 
-    /// The name in a refusal of Secret Service.
     const STORE: &str = "Secret Service";
 
-    /// The name in a refusal of Minimal's encrypted file store.
     const FILE_STORE: &str = "encrypted file";
 
     /// The attribute that holds the identifier. The `service` attribute
@@ -1818,8 +1754,7 @@ mod host {
     /// a Secret Service that runs answers with no match.
     const PROBE: &str = "dev.minimal.secret.probe";
 
-    /// The longest that the proxy's read of a value waits for Secret
-    /// Service. A request waits on a stuck provider no longer than this.
+    /// The longest that the proxy's read of a value waits for Secret Service.
     pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// The items `min secret` keeps in Secret Service. Only `read` receives
@@ -1870,7 +1805,6 @@ mod host {
                 .collect())
         }
 
-        /// Remove the item under `id`. `false` when none was held.
         pub(super) fn remove(&self, id: &str) -> Result<bool, StoreError> {
             check_id(id)?;
             self.items
@@ -1886,7 +1820,6 @@ mod host {
             Ok(!self.ids("find the secret", Some(id))?.is_empty())
         }
 
-        /// The value under `id`, read now.
         pub(super) fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, ReadError> {
             check_id(id).map_err(ReadError::Store)?;
             let action = "read the secret";
@@ -1901,8 +1834,6 @@ mod host {
             }
         }
 
-        /// The store that holds the item under `id`, or `None` when no
-        /// item is held.
         pub(super) fn place(&self, id: &str) -> Result<Option<Place>, StoreError> {
             check_id(id)?;
             self.items
@@ -1910,12 +1841,10 @@ mod host {
                 .map_err(|cause| failure("find the secret", cause))
         }
 
-        /// The value of each item under [`CERTIFICATE_SERVICE`] whose `id`
-        /// is `name`: the certificates a `keychain` item of a box's
-        /// `trusted_cas` names, each as PEM. A locked match fails the
-        /// lookup, so a name is never taken as one certificate while a
-        /// second one is out of sight. Any text is a name here, spaces
-        /// included, since such an item is read and never written.
+        /// The value of each item under [`CERTIFICATE_SERVICE`] whose `id` is `name`, each as PEM.
+        /// A locked match fails the lookup, so a name is never taken as one certificate while a
+        /// second one is out of sight. Any text is a name here, spaces included, since such an
+        /// item is read and never written.
         pub(super) fn certificates(&self, name: &str) -> Result<Vec<Vec<u8>>, StoreError> {
             self.items
                 .lookup_all(&[("service", CERTIFICATE_SERVICE), (ID, name)])
@@ -1957,7 +1886,6 @@ mod host {
         }
     }
 
-    /// The error for a Secret Service call that failed with `cause`.
     fn failure(action: &'static str, cause: Cause) -> StoreError {
         match cause {
             Cause::Locked(detail) => StoreError::KeyringLocked { detail },
@@ -2058,11 +1986,9 @@ mod host {
 
     /// The file store that holds each of `ids`, through `items`.
     ///
-    /// The answer only adds a line that names the file store: after a
-    /// write, before a removal, and in a listing. A failed read leaves
-    /// that line out, the command goes on as it would for an item in
-    /// Secret Service, and the log says why. The ids after a failed read
-    /// are not asked about, because each ask waits for the same Secret
+    /// The answer only adds a line that names the file store, so a failed read leaves that line
+    /// out, the command goes on, and the log says why. The ids
+    /// after a failed read are not asked about, because each ask waits for the same Secret
     /// Service.
     pub(super) fn item_file_stores<P, K>(
         items: &HostItems<P, K>,
@@ -2251,13 +2177,10 @@ mod tests {
 
     const PROXY: &str = "/opt/minimal/bin/bep";
 
-    // Review finding 4369062269: a failed `set` never destroys a working
-    // secret.
     #[test]
     fn secret_set_failure_keeps_the_old_secret() {
         let proxy = Path::new(PROXY);
 
-        // The keychain refuses the new item: the old one stays.
         let kc = FakeKeychain {
             refuse_add: Some(1),
             ..FakeKeychain::holding("claude", b"old")
@@ -2267,8 +2190,6 @@ mod tests {
         assert_eq!(kc.value(SERVICE, "claude").as_deref(), Some(&b"old"[..]));
         assert!(kc.value(STAGING_SERVICE, "claude").is_none());
 
-        // The new item reads back without the proxy's access: the old one
-        // stays.
         let kc = FakeKeychain {
             lose_access_on: Some(1),
             ..FakeKeychain::holding("claude", b"old")
@@ -2278,8 +2199,6 @@ mod tests {
         assert_eq!(kc.value(SERVICE, "claude").as_deref(), Some(&b"old"[..]));
         assert!(kc.value(STAGING_SERVICE, "claude").is_none());
 
-        // A replace that succeeds leaves one item, with the new value, and
-        // no staged item.
         let kc = FakeKeychain::holding("claude", b"old");
         kc.items.borrow_mut().insert(
             (STAGING_SERVICE.into(), "claude".into()),
@@ -2290,8 +2209,6 @@ mod tests {
         assert!(kc.value(STAGING_SERVICE, "claude").is_none());
         assert_eq!(kc.items.borrow().len(), 1);
 
-        // The keychain takes the staged item and then refuses the final
-        // one: the error says that the old value is removed.
         let kc = FakeKeychain {
             refuse_add: Some(2),
             ..FakeKeychain::holding("claude", b"old")
@@ -2305,16 +2222,12 @@ mod tests {
         assert!(text.contains("min secret set claude"), "{text}");
         assert!(kc.items.borrow().is_empty());
 
-        // A first set stores the item directly.
         let kc = FakeKeychain::default();
         set_item(&kc, "claude", b"new", proxy).expect("stored");
         assert_eq!(kc.adds.get(), 1);
         assert_eq!(kc.value(SERVICE, "claude").as_deref(), Some(&b"new"[..]));
     }
 
-    // A set looks up only the item under its own service and identifier: an
-    // item under another identifier, or a staged copy of this one, is not
-    // the item it replaces, and stays as it was.
     #[test]
     fn set_item_looks_up_one_item_by_service_and_account() {
         let kc = FakeKeychain::holding("other", b"kept");
@@ -2327,7 +2240,6 @@ mod tests {
             None
         );
         set_item(&kc, "claude", b"new", Path::new(PROXY)).expect("stored");
-        // A first set: one add, with no staged copy made.
         assert_eq!(kc.adds.get(), 1);
         assert_eq!(kc.value(SERVICE, "claude").as_deref(), Some(&b"new"[..]));
         assert_eq!(kc.value(SERVICE, "other").as_deref(), Some(&b"kept"[..]));
@@ -2337,14 +2249,11 @@ mod tests {
         );
     }
 
-    // Review finding 4369348719: a staging copy that the keychain does not
-    // remove is reported, with the command that removes it.
     #[test]
     fn secret_set_reports_a_staging_copy_left_behind() {
         let proxy = Path::new(PROXY);
         let remedy = format!("security delete-generic-password -s {STAGING_SERVICE} -a claude");
 
-        // The replace succeeds, and the cleanup after it is refused.
         let kc = FakeKeychain {
             refuse_staging_delete: Some(2),
             ..FakeKeychain::holding("claude", b"old")
@@ -2361,8 +2270,6 @@ mod tests {
             Some(&b"new"[..])
         );
 
-        // The final add is refused, and so is the cleanup: the error names
-        // both.
         let kc = FakeKeychain {
             refuse_add: Some(2),
             refuse_staging_delete: Some(2),
@@ -2378,8 +2285,6 @@ mod tests {
         assert!(text.contains(&remedy), "{text}");
     }
 
-    // Review finding 4369438788: a first add that reads back without the
-    // proxy's access leaves no item that holds the value.
     #[test]
     fn secret_set_first_add_without_proxy_access_leaves_no_item() {
         let kc = FakeKeychain {
@@ -2393,8 +2298,6 @@ mod tests {
         assert!(kc.items.borrow().is_empty());
     }
 
-    // Review finding 4369498405: a read-back that fails after the add
-    // leaves no item behind, and the old secret stays.
     #[test]
     fn secret_set_read_back_failure_removes_the_new_item() {
         let kc = FakeKeychain {
@@ -2432,8 +2335,6 @@ mod tests {
         (tmp, bep)
     }
 
-    // Review finding 4369438785: the access control trusts only a proxy
-    // that nobody but the current user or root can change.
     #[cfg(unix)]
     #[test]
     fn secret_proxy_check_admits_a_private_program() {
@@ -2480,8 +2381,6 @@ mod tests {
         assert!(text.contains("owned by user id"), "{text}");
     }
 
-    // Review finding 4369498404: a directory that another user owns can
-    // have the program replaced, at any level above it.
     #[cfg(unix)]
     #[test]
     fn secret_proxy_check_refuses_a_parent_owned_by_another_user() {
@@ -2497,7 +2396,6 @@ mod tests {
         }
         assert!(directory_unsafe_because(dir, uid, 0o755, uid, true).is_none());
         assert!(directory_unsafe_because(dir, 0, 0o755, uid, true).is_none());
-        // A sticky directory above the parent, as `/tmp` is, is admitted.
         assert!(directory_unsafe_because(dir, 0, 0o1777, uid, false).is_none());
         assert!(directory_unsafe_because(dir, 0, 0o1777, uid, true).is_some());
 
@@ -2545,8 +2443,6 @@ mod tests {
         assert!(err.to_string().contains("not a regular file"), "{err}");
     }
 
-    // Review finding 4369348721: the arguments never carry an identifier that
-    // `valid_id` refuses, and the value is not among them.
     #[test]
     fn add_args_refuse_an_invalid_id() {
         for id in ["a\" -A \"b", "claude -A", "", "-A"] {
@@ -2564,10 +2460,8 @@ mod tests {
         );
     }
 
-    // An item from a build before `bep store-add` is in the partition of
-    // Apple's tools. Its application list names the proxy, and the proxy's
-    // read still fails with `errSecAuthFailed`, so a listing must not say the
-    // proxy reads it. An item the proxy created is in the proxy's partition.
+    // An item in the `apple-tool:` partition lists the proxy, and the proxy's read still fails
+    // with `errSecAuthFailed`, so a listing must not say the proxy reads it.
     #[test]
     fn a_listing_admits_only_the_proxys_own_partition() {
         let dump = |entry: &str| {
@@ -2616,7 +2510,6 @@ access: 3 entries
         assert!(!access("teamid:AAAAAAAAAA", team));
         assert!(!access("teamid:3G47C5HY64", hash));
         assert!(!access("teamid:3G47C5HY64", None));
-        // An item with no partition list does not name the proxy's partition.
         assert!(!parse_dump(&dump(""), Path::new(PROXY), team)[0].proxy_access);
     }
 
@@ -2659,7 +2552,6 @@ access: 3 entries
             ),
             Some(true)
         );
-        // Another partition, no partition, or no decrypt entry for the proxy.
         assert_eq!(
             item_access(std::slice::from_ref(&held), proxy, Some("teamid:OTHER")),
             Some(false)
@@ -2687,7 +2579,6 @@ access: 3 entries
             ),
             Some(false)
         );
-        // Every copy in the search list must admit the proxy.
         let no_partition = vec![decrypt.clone()];
         assert_eq!(
             item_access(
@@ -2768,11 +2659,8 @@ access: 3 entries
         assert_eq!(host::proxy_partition(Path::new("/no/such/bep")), None);
     }
 
-    // An installed proxy runs from a bundle, and the keychain records the
-    // bundle: `dump-keychain -a` then prints the bundle's path, with the
-    // requirement line under it, and never the inner binary. A listing must
-    // still admit the bundle's own proxy, and neither a directory on its
-    // path, another bundle, nor another program inside the bundle.
+    // The keychain records a bundled proxy as the bundle, so `dump-keychain -a` prints the
+    // bundle's path and never the inner binary.
     #[test]
     fn secret_item_acl_admits_a_bundled_proxy() {
         let proxy = Path::new("/Users/me/.local/bin/bep.app/Contents/MacOS/bep");
@@ -2855,10 +2743,9 @@ access: 1 entries
         }
     }
 
-    /// A proxy program that exits without reading the value, such as an older
-    /// `bep` with no `store-add`, closes the pipe. Its exit status and stderr
-    /// still reach the caller. The value is larger than a pipe's buffer, so
-    /// the write always meets the closed pipe.
+    /// A proxy program that exits without reading the value closes the pipe. Its exit status and
+    /// stderr still reach the caller. The value is larger than a pipe's buffer, so the write
+    /// always meets the closed pipe.
     #[cfg(target_os = "macos")]
     #[test]
     fn run_keeps_the_stderr_of_a_program_that_reads_no_input() {
@@ -2873,12 +2760,10 @@ access: 1 entries
         assert_eq!(out.stderr, b"no such subcommand\n");
     }
 
-    /// The BEP-051 leg on a real keychain: set, list, set again and remove
-    /// on [`HostStore`]. Run it on a Mac with
-    /// `cargo nextest run -p bep host_store_set_list_rm_round_trip --run-ignored only`.
-    /// It names a copy of the built `bep` in a temporary directory as the
-    /// proxy, so the access control is the one the proxy gets: an unsigned
-    /// program at a path, not an Apple-signed one.
+    /// Set, list, set again and remove on [`HostStore`], against a real keychain. Run it on a Mac
+    /// with `cargo nextest run -p bep host_store_set_list_rm_round_trip --run-ignored only`.
+    /// It names a copy of the built `bep` in a temporary directory as the proxy, so the access
+    /// control is the one an unsigned program at a path gets, not an Apple-signed one.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "writes to the login keychain of a real Mac"]
@@ -2979,9 +2864,6 @@ access: 1 entries
         assert!(!store.holds(&id).expect("lookup"), "no item after remove");
     }
 
-    // A creation asks whether an item is stored, by identifier, and a
-    // message names the store where it lives: Secret Service on Linux, and
-    // the keychain store on macOS and in a store held in memory.
     #[test]
     fn store_holds_by_identifier_and_names_its_place() {
         let store = MemorySecretStore::default();
@@ -2994,9 +2876,6 @@ access: 1 entries
             HostStore.holds("-x"),
             Err(StoreError::InvalidId(_))
         ));
-        // On Linux the host store names the store that answers: Secret
-        // Service, or Minimal's encrypted file store on a host that has
-        // none.
         let place = SecretStore::place(&HostStore);
         if cfg!(all(target_os = "linux", feature = "secret-service")) {
             assert!(
@@ -3008,9 +2887,6 @@ access: 1 entries
         }
     }
 
-    // On Linux, `min secret` and the proxy's read use Secret Service: set,
-    // list, read, replace and remove, by identifier, with no value in a
-    // listing.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
     fn linux_native_store_is_secret_service() {
@@ -3040,8 +2916,8 @@ access: 1 entries
         assert_eq!(store.read("claude").unwrap().as_slice(), b"sk-ant-one\n");
         assert!(store.holds("claude").unwrap());
         assert!(!store.holds("absent").unwrap());
-        // Each item carries the two attributes that an item written before
-        // carries, so a host's stored secrets read the same.
+        // Items already stored on a host carry these two attributes, so a change to them hides
+        // those secrets.
         assert_eq!(
             items
                 .lookup(&[("service", SERVICE), ("id", "linear")])
@@ -3051,7 +2927,6 @@ access: 1 entries
             b"lin-two"
         );
 
-        // A replaced value is the one the next read returns.
         store.set(SERVICE, "claude", b"sk-ant-new").unwrap();
         assert_eq!(store.read("claude").unwrap().as_slice(), b"sk-ant-new");
         assert_eq!(items.len(), 2);
@@ -3062,13 +2937,10 @@ access: 1 entries
         assert!(!store.holds("claude").unwrap(), "no item after remove");
         assert_eq!(store.list().unwrap().len(), 1);
 
-        // A value is bytes: one that is not text, and one of 64 KiB, are
-        // kept whole.
         let binary: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
         store.set(SERVICE, "linear", &binary).unwrap();
         assert_eq!(store.read("linear").unwrap().as_slice(), &binary[..]);
 
-        // An item under another service is not one of the store's.
         items
             .store("other", &[("service", "dev.other"), ("id", "theirs")], b"v")
             .unwrap();
@@ -3082,9 +2954,6 @@ access: 1 entries
         assert!(matches!(store.remove("-x"), Err(StoreError::InvalidId(_))));
     }
 
-    // `min secret set`, `min secret list` and `min secret rm`, in a session
-    // that cannot reach the keyring that held this user's secrets, are
-    // refused, and the encrypted file store takes nothing.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
     fn linux_secrets_are_refused_where_the_keyring_that_held_them_is_out_of_reach() {
@@ -3093,9 +2962,7 @@ access: 1 entries
         use crate::host_items::HostItems;
         use crate::secret_items::{Cause, MemoryItems};
 
-        // A session that cannot reach the keyring that held this user's
-        // secrets on this host: the marker is there and the service does
-        // not answer.
+        // The marker is there and the service does not answer.
         let dir = tempfile::tempdir().unwrap();
         let secrets = dir.path().join("secrets");
         let marker = dir.path().join("secret-service-used");
@@ -3136,9 +3003,6 @@ access: 1 entries
         assert!(!secrets.exists(), "the file store took nothing");
     }
 
-    // A listing names the file store for each item it holds, and stops
-    // asking once a lookup fails, so a Secret Service that does not answer
-    // costs one wait and not one for each item.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
     fn a_listing_asks_where_each_item_is_until_a_lookup_fails() {
@@ -3218,7 +3082,6 @@ access: 1 entries
         );
         assert_eq!(named[2], None);
 
-        // A Secret Service that fails is asked once.
         service
             .0
             .set_failure(Some(Cause::NoAnswer(std::time::Duration::from_secs(60))));
@@ -3230,9 +3093,6 @@ access: 1 entries
         assert_eq!(service.calls() - before, 1);
     }
 
-    // A Linux host without a usable Secret Service gets a refusal that
-    // names what to install or set up, and a locked keyring one that says
-    // so. Neither shows a prompt.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
     fn linux_native_store_refusals_name_what_to_install() {
@@ -3241,7 +3101,6 @@ access: 1 entries
         let items = MemoryItems::default();
         let store = host::SecretItems::new(items.clone());
 
-        // No bus and no provider are two situations with two next steps.
         items.set_failure(Some(Cause::Unreachable(
             "no session bus answered: no such file".into(),
         )));
@@ -3272,9 +3131,6 @@ access: 1 entries
         ));
         items.set_failure(None);
 
-        // A locked keyring lists its items and says which are held. It
-        // gives no value and takes no change, and a held item is never
-        // read as deleted.
         store.set(SERVICE, "claude", b"v").unwrap();
         items.set_locked(true);
         store.check_available().expect("a locked keyring answers");
@@ -3297,8 +3153,6 @@ access: 1 entries
         items.set_locked(false);
         assert_eq!(store.read("claude").unwrap().as_slice(), b"v");
 
-        // A Secret Service that does not answer in time is refused with
-        // the time it was given, and the proxy's read is refused with it.
         assert_eq!(host::READ_TIMEOUT, std::time::Duration::from_secs(10));
         items.set_failure(Some(Cause::NoAnswer(host::READ_TIMEOUT)));
         let err = store.check_available().expect_err("timed out");
@@ -3311,14 +3165,12 @@ access: 1 entries
             Err(ReadError::Store(StoreError::Unanswered { .. }))
         ));
 
-        // A change with no answer may still be made, and the error says so.
         items.set_failure(Some(Cause::NoAnswer(std::time::Duration::from_secs(60))));
         let err = store.set(SERVICE, "claude", b"new").expect_err("no answer");
         assert_eq!(
             err.to_string(),
             "Secret Service did not answer in 60 s. Secret Service can still make the change, or it made a part of it. Run the command again."
         );
-        // So does a removal that stopped part of the way.
         items.set_failure(Some(Cause::Unsettled(
             "Secret Service removed 1 of 2 matching items, and then: a matching item is locked. Secret Service can still make the change, or it made a part of it"
                 .into(),
@@ -3331,9 +3183,6 @@ access: 1 entries
         );
     }
 
-    // A `keychain` item of `trusted_cas` names one certificate: a name
-    // with none is not found, copies of one certificate count once, two
-    // different ones are refused, and a store that fails says so.
     #[test]
     fn find_certificate_wants_exactly_one_certificate() {
         let store = MemoryCertificates::default();
@@ -3370,9 +3219,6 @@ access: 1 entries
         assert!(err.to_string().contains("no keychain"), "{err}");
     }
 
-    // Copies of one certificate count once however they are stored: as
-    // DER, as PEM with LF or CRLF line endings, or with text around the
-    // block. A different certificate still makes the name ambiguous.
     #[test]
     fn find_certificate_counts_one_certificate_in_any_form_once() {
         let der = b"\x30\x03\x02\x01\x01";
@@ -3408,9 +3254,6 @@ access: 1 entries
         ));
     }
 
-    // On Linux a certificate is the PEM value of each unlocked Secret
-    // Service certificate item whose `id` is the name, spaces and all. A locked item
-    // reads as locked, never as absent.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
     fn linux_certificates_read_from_secret_service_by_id() {
@@ -3431,7 +3274,6 @@ access: 1 entries
             store.certificates("Corp Root").unwrap(),
             vec![b"-----BEGIN CERTIFICATE-----\n".to_vec()]
         );
-        // Another item under the same name, in another place.
         items
             .store(
                 "Corp Root",
@@ -3453,8 +3295,6 @@ access: 1 entries
         ));
     }
 
-    // A `keychain` item never names a `min secret` item: a secret under the
-    // name, even one whose value is a certificate, is not found.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
     fn linux_certificates_never_read_a_secret() {

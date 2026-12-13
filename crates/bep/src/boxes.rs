@@ -1,21 +1,12 @@
-//! The boxes this proxy serves: each box's declared egress and its address
-//! stance.
+//! The boxes this proxy serves: each box's declared egress and its address stance.
 //!
-//! The box's creator registers the box over the control socket
-//! ([`crate::control`]) when it creates the box, and forgets it when it
-//! destroys the box. The proxy reads the registry at each request, so a
-//! registration decides the next request. A box id that is not registered
-//! has no declared egress, so the proxy refuses every request from it
-//! `outside_declared_egress`, and attributes it to no live box.
+//! A box id that is not registered has no declared egress, so the proxy refuses every request from
+//! it `outside_declared_egress` and attributes it to no live box.
 //!
-//! The control socket keeps each registration in a file, so a restart does
-//! not take a running box's declared egress away. The registrations
-//! the file held at the start are restored as held, not registered: they
-//! decide no request until the box's creator names the box in its
-//! `live_boxes` list ([`Boxes::confirm`]). A box that ended while the proxy
-//! was down is not in its creator's list, so its registration is dropped and
-//! never admits a request. A box another creator owns stays held for that
-//! creator's list.
+//! Registrations restored from the control socket's file at start are held, not registered: they
+//! decide no request until the box's creator names the box in its `live_boxes` list
+//! ([`Boxes::confirm`]). A box that ended while the proxy was down is dropped, and a box another
+//! creator owns stays held for that creator's list.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -266,7 +257,6 @@ mod tests {
         assert_eq!(boxes.attribution(BOX), Attribution::OwnIp(BOX.into()));
         assert!(boxes.egress(OTHER).is_empty());
 
-        // A new registration decides the next read.
         let reply = control::handle_line(
             &line(&Request::RegisterBox {
                 box_id: BOX.into(),
@@ -285,7 +275,6 @@ mod tests {
         assert_eq!(boxes.attribution(BOX), Attribution::HostIpCohort);
         assert_eq!(boxes.cohort(), vec![BOX.to_owned()]);
 
-        // An authority that does not parse refuses the whole registration.
         let reply = control::handle_line(
             &line(&Request::RegisterBox {
                 box_id: BOX.into(),
@@ -302,7 +291,6 @@ mod tests {
             vec![authority("codeload.github.com", 443)]
         );
 
-        // An uppercase or hyphenated id is stored in the listener's form.
         let reply = control::handle_line(
             &line(&Request::RegisterBox {
                 box_id: "0190F0E0-A1B2-C3D4-E5F6-0718293A4B5D".into(),
@@ -316,7 +304,6 @@ mod tests {
         assert!(reply.ok, "{reply:?}");
         assert_eq!(boxes.egress(OTHER), vec![authority("github.com", 443)]);
 
-        // An id that is not 32 hex digits is refused, and registers nothing.
         for bad in [
             "",
             "b1",
@@ -338,10 +325,6 @@ mod tests {
         }
     }
 
-    // A registration restored at the start decides no request until
-    // the live box list names its box. The list registers the boxes it names
-    // and drops the rest, and a new registration or a forget of a held box
-    // takes effect at once.
     #[test]
     fn a_restored_box_is_registered_when_the_live_box_list_names_it() {
         const ENDED: &str = "0190f0e0a1b2c3d4e5f60718293a4b5e";
@@ -363,7 +346,6 @@ mod tests {
         assert_eq!(boxes.confirm(&live, |_| true), (1, 1));
         assert_eq!(boxes.egress(BOX), github);
         assert_eq!(boxes.cohort(), vec![BOX.to_owned()]);
-        // The registration since the start stays as it was registered.
         assert_eq!(boxes.egress(OTHER), vec![authority("api.github.com", 443)]);
         assert!(boxes.get(ENDED).is_none());
         assert!(boxes.get(FORGOTTEN).is_none());
@@ -376,7 +358,6 @@ mod tests {
         let keys = RwLock::new(ClientKeys::new());
         let boxes = Boxes::new();
         boxes.register(BOX, vec![authority("github.com", 443)], Stance::OwnIp);
-        // An id that is not 32 hex digits is refused, and forgets nothing.
         let reply = control::handle_line(
             &line(&Request::ForgetBox {
                 box_id: "b1".into(),
@@ -386,7 +367,6 @@ mod tests {
         );
         assert!(!reply.ok);
         assert_eq!(boxes.egress(BOX), vec![authority("github.com", 443)]);
-        // The uppercase form of the id forgets the box.
         let reply = control::handle_line(
             &line(&Request::ForgetBox {
                 box_id: BOX.to_ascii_uppercase(),
@@ -398,7 +378,6 @@ mod tests {
         assert_eq!(boxes.attribution(BOX), Attribution::NoLiveBox);
         assert!(boxes.egress(BOX).is_empty());
         assert!(boxes.cohort().is_empty());
-        // Forgetting a box that is not registered is not an error.
         let reply = control::handle_line(
             &line(&Request::ForgetBox { box_id: BOX.into() }),
             &keys,

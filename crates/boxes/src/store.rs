@@ -26,19 +26,13 @@ pub trait BoxObject: Sized + Send + Clone + 'static + std::fmt::Debug {
     fn workspace_path(&self) -> DaemonAbsPath;
     fn home_path(&self) -> DaemonAbsPath;
     fn cache_path(&self) -> DaemonAbsPath;
-    /// Directory the daemon stages the client-uploaded
-    /// composition patches into, ready for the launcher to
-    /// materialize into the sandbox home. Each entry is stored
-    /// under the patch's sandbox-home-relative destination path.
+    /// Directory the daemon stages the client-uploaded composition patches into.
     fn patches_path(&self) -> DaemonAbsPath;
-    /// Directory the daemon stages the client-uploaded external
-    /// lifecycle-hook scripts into. Each entry is stored under the
-    /// path [`staged_script_path`] derives from its hook's source, so
-    /// the daemon can find a script again from the composition alone.
+    /// Directory the daemon stages the client-uploaded lifecycle-hook scripts into, under the
+    /// path [`staged_script_path`] derives from each hook's source.
     ///
-    /// Deliberately not under [`patches_path`](Self::patches_path):
-    /// the whole patch tree is copied into the sandbox home when the
-    /// session finalizes, and hook scripts are not dotfiles.
+    /// Not under [`patches_path`](Self::patches_path): the whole patch tree is copied into the
+    /// sandbox home when the session finalizes, and hook scripts are not dotfiles.
     ///
     /// [`staged_script_path`]: crate::core::lifecyclehook::staged_script_path
     fn hooks_path(&self) -> DaemonAbsPath;
@@ -63,10 +57,9 @@ pub trait Loader {
     ///
     /// # Errors
     ///
-    /// - `NotFound` if `key` is stale — its short is gone from the index, or
-    ///   has been re-allocated to a different session (same semantics as
-    ///   [`Self::save`]). Prevents reading an unrelated session's record.
-    /// - Other I/O errors if the backing record cannot be read or deserialized.
+    /// - `NotFound` if `key` is stale: its short is gone from the index or was re-allocated to a
+    ///   different session, as in [`Self::save`].
+    /// - Other I/O errors if the record cannot be read or deserialized.
     fn get(&self, key: &Self::Key) -> Result<Self::Object, std::io::Error>;
 
     /// Returns a lookup key corresponding to the given session ID, if
@@ -98,39 +91,27 @@ pub trait Loader {
     /// cannot be written.
     fn create(&mut self, record: Record) -> Result<Self::Key, std::io::Error>;
 
-    /// Overwrites the session at `key` with the given record.
+    /// Overwrites the session at `key` with the given record, written verbatim.
     ///
-    /// The record's `id` must match `key.id()` — id is the primary
-    /// key, never changes after [`Self::create`]. Other fields
-    /// (`name`, `status`, `policy`, `attrs`, …) are written verbatim;
-    /// the store does not enforce state-machine transitions (e.g.
-    /// `Pending` → `Active`), that policy belongs in higher layers.
+    /// The record's `id` must match `key.id()`. The store does not enforce state transitions.
     ///
-    /// If `record.name` differs from the on-disk name, the index's alias
-    /// for the id is replaced. A name is shared by any number of records,
-    /// and held by at most one running one: a new name that a
-    /// *different* running session holds, or a record that starts running
-    /// again while another running session holds its name, surfaces as
-    /// `AlreadyExists`.
+    /// If `record.name` differs from the on-disk name, the index's alias for the id is replaced. A
+    /// name is shared by any number of records and held by at most one running one: a new name
+    /// that a *different* running session holds, or a record that starts running again while
+    /// another running session holds its name, surfaces as `AlreadyExists`.
     ///
     /// # Errors
     ///
     /// - `InvalidInput` if `record.id != key.id()`.
-    /// - `NotFound` if `key` is stale — its short is no longer in the
-    ///   index (e.g. the session was deleted after the caller obtained
-    ///   the key). Prevents silent resurrection of removed sessions.
-    /// - `AlreadyExists` if `record.name` is held by a different running
-    ///   session, as above.
-    /// - `InvalidInput` if `record.name` changes to `self` or to an
-    ///   invalid name.
+    /// - `NotFound` if `key` is stale: its short is no longer in the index.
+    /// - `AlreadyExists` if `record.name` is held by a different running session, as above.
+    /// - `InvalidInput` if `record.name` changes to `self` or to an invalid name.
     /// - Other I/O errors from writing the record or flushing the index.
     fn save(&mut self, key: &Self::Key, record: &Record) -> Result<(), std::io::Error>;
 
-    /// Renames the session with the given key: `get` → mutate
-    /// `name` → [`Self::save`], then a `renamed` event that carries the
-    /// old and new names. Only the alias changes: the id, the spec, the
-    /// filesystem and the earlier events stay as they were. See `save` for
-    /// the underlying write semantics.
+    /// Renames the session with the given key and records a `renamed` event with the old and new
+    /// names. Only the alias changes. A failure to write the event after the new name is saved is
+    /// logged, and the rename still returns `Ok`.
     ///
     /// # Errors
     ///
@@ -143,35 +124,25 @@ pub trait Loader {
     ///   the requested name, and `InvalidInput` for the reserved name
     ///   `self`. A stopped or exited session's name is free. Renaming to
     ///   the session's current name is a no-op and records no event.
-    ///
-    /// A failure to write the renamed event after the new name is saved is
-    /// logged, and the rename still returns `Ok`.
     fn rename(&mut self, key: &Self::Key, new_name: String) -> Result<(), std::io::Error>;
 
-    /// Deletes the session with the given key, dropping its index entries and
-    /// removing its on-disk directory tree (record, workspace, home, cache).
+    /// Deletes the session with the given key, dropping its index entries and removing its
+    /// on-disk directory tree (record, workspace, home, cache).
     ///
-    /// Crash-safe: if the daemon dies mid-call, the next loader open
-    /// (e.g. [`DiskLoader::new`]) reaps the half-deleted session dir,
-    /// so a missing index entry is the only persistent visible effect
-    /// of a successful or partial delete.
+    /// A crash mid-call is finished by the next loader open (e.g. [`DiskLoader::new`]), which
+    /// reaps the half-deleted session directory.
     ///
     /// # Errors
     ///
-    /// - `NotFound` if `key` is stale — its short is gone from the index, or
-    ///   has been re-allocated to a different session (same semantics as
-    ///   [`Self::save`]). Prevents destroying an unrelated session. A missing
-    ///   *directory tree* for a still-indexed key is not an error.
-    /// - Other I/O errors if the record cannot be read or the index cannot be
-    ///   flushed.
+    /// - `NotFound` if `key` is stale: its short is gone from the index or was re-allocated to a
+    ///   different session, as in [`Self::save`]. A missing *directory tree* for a still-indexed
+    ///   key is not an error.
+    /// - Other I/O errors if the record cannot be read or the index cannot be flushed.
     fn delete(&mut self, key: &Self::Key) -> Result<(), std::io::Error>;
 
-    /// Loads the persisted composition snapshot for the session at
-    /// `key`, if one exists. Returns `Ok(None)` when the sidecar is
-    /// absent (a session that predates the sidecar, or whose
-    /// composition was never assembled). A corrupt or unreadable
-    /// sidecar surfaces as an error so the caller can log it and
-    /// decide on a fallback.
+    /// Loads the persisted composition snapshot for the session at `key`. Returns `Ok(None)` when
+    /// the sidecar is absent. A corrupt or unreadable sidecar is an error, so the caller can log
+    /// it and choose a fallback.
     ///
     /// # Errors
     ///
@@ -183,10 +154,8 @@ pub trait Loader {
         key: &Self::Key,
     ) -> Result<Option<crate::core::compose::Composition>, std::io::Error>;
 
-    /// Atomically persists the composition snapshot for the session
-    /// at `key` (tmp + rename, same crash-safety as [`Self::save`]).
-    /// Called at composition-assembly time so a restart can re-apply
-    /// the exact composition that was approved at `min session activate` time.
+    /// Atomically persists the composition snapshot for the session at `key` (tmp + rename, as
+    /// [`Self::save`] does).
     ///
     /// # Errors
     ///
@@ -198,14 +167,10 @@ pub trait Loader {
         composition: &crate::core::compose::Composition,
     ) -> Result<(), std::io::Error>;
 
-    /// Loads the persisted workspace delta-baseline sidecar for the
-    /// session at `key`, if one exists. Returns `Ok(None)` when the
-    /// sidecar is absent (a session that predates it, or whose baseline
-    /// was never persisted).
+    /// Loads the persisted workspace delta-baseline sidecar for the session at `key`. Returns
+    /// `Ok(None)` when the sidecar is absent.
     ///
-    /// The payload is opaque bytes: the baseline's shape belongs to the
-    /// daemon's change-detection code, so this crate stores and returns
-    /// it verbatim rather than learning its schema.
+    /// The payload is opaque bytes, stored and returned verbatim.
     ///
     /// # Errors
     ///
@@ -213,11 +178,8 @@ pub trait Loader {
     /// - I/O errors if the sidecar exists but cannot be read.
     fn load_delta_baseline(&self, key: &Self::Key) -> Result<Option<Vec<u8>>, std::io::Error>;
 
-    /// Atomically persists the workspace delta-baseline sidecar for the
-    /// session at `key` (tmp + rename, same crash-safety as
-    /// [`Self::save`]). Written once at first arm so a daemon restart
-    /// can keep reporting changes against the activation-time baseline
-    /// instead of re-snapshotting an already-modified workspace.
+    /// Atomically persists the workspace delta-baseline sidecar for the session at `key` (tmp +
+    /// rename, as [`Self::save`] does).
     ///
     /// # Errors
     ///
@@ -264,9 +226,8 @@ impl DiskBox {
         sub_path!(self.root_path(), "spec.json")
     }
 
-    /// Writes the box's spec beside its record, atomically (tmp +
-    /// rename, the same crash safety as the record). The bytes are stored
-    /// as given: the spec's shape belongs to its builder, not to the store.
+    /// Writes the box's spec beside its record, atomically (tmp + rename). The bytes are stored as
+    /// given.
     ///
     /// # Errors
     ///
@@ -275,13 +236,11 @@ impl DiskBox {
         let dir = self.root_path();
         let dir = dir.as_utf8_path();
         create_owner_only_dir_all(dir)?;
-        // One source for the path: the file this writes is the one
-        // `spec_path` reports and the daemon logs.
         let dest = self.spec_path();
         let dest = dest.as_utf8_path();
         let tmp = dir.join("spec.json.tmp");
-        // BOX-232: the spec holds every env_vars value as written, so it is
-        // owner-only whatever the umask, as the record files are.
+        // The spec holds every env_vars value as written, so it is owner-only whatever the umask,
+        // as the record files are.
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -309,9 +268,7 @@ impl DiskBox {
         Ok(())
     }
 
-    /// Reads the box's spec from beside its record. `Ok(None)` for a box
-    /// with no spec file: one created before specs were stored, or by a
-    /// client that sent none.
+    /// Reads the box's spec from beside its record. `Ok(None)` for a box with no spec file.
     ///
     /// # Errors
     ///
@@ -325,31 +282,22 @@ impl DiskBox {
     }
 
     /// The path of the box's events file, [`EVENTS_FILE`](crate::events::EVENTS_FILE), beside its
-    /// record. No path mounted into the box reaches it: the box
-    /// sees only the `tree`, `home`, `cache`, `patches` and `hooks`
-    /// directories beside it. A test pins the literal to
+    /// record. No path mounted into the box reaches it. A test pins the literal to
     /// [`EVENTS_FILE`](crate::events::EVENTS_FILE).
     pub fn events_path(&self) -> DaemonAbsPath {
         sub_path!(self.root_path(), "events.jsonl")
     }
 
-    /// Appends `event` to the box's events file as one line. The
-    /// append holds an exclusive lock on the file from the read of its
-    /// length through the cut, the write and the sync. That lock is why two
-    /// writers never interleave and one never cuts the other's line, and
-    /// the file order is the write order. `O_APPEND` alone is not
-    /// enough, because a cut and a write are two steps.
-    /// The file is created owner-only.
+    /// Appends `event` to the box's events file as one line, under an exclusive lock held from the
+    /// read of the file's length through the cut, the write and the sync. `O_APPEND` alone is not
+    /// enough, because a cut and a write are two steps. The file is created owner-only.
     ///
-    /// A last line torn by a crash has no newline. Its write was never
-    /// acknowledged, so no event is lost when it goes: the file is cut back
-    /// to the end of its last complete line before this event is written.
-    /// The event then never joins the torn bytes, and no line that does not
-    /// parse stays in the file. A warning names the box and the bytes cut.
+    /// A last line torn by a crash has no newline. Its write was never acknowledged, so the file
+    /// is cut back to the end of its last complete line before this event is written, with a
+    /// warning that names the box and the bytes cut.
     ///
-    /// The box's directory is never created here. An event for a box whose
-    /// directory is gone, because the box was reaped, fails with
-    /// `NotFound` and leaves nothing on disk.
+    /// The box's directory is never created here: an event for a box whose directory is gone
+    /// fails with `NotFound` and leaves nothing on disk.
     ///
     /// # Errors
     ///
@@ -421,9 +369,7 @@ pub const LOG_FILE: &str = "output.log";
 /// workspace. Its parent is the box's directory.
 const TREE_DIR: &str = "tree";
 
-/// The directory that holds a box's record, as code outside the store sees
-/// it: the box's runtime, which knows only the paths mounted into the box,
-/// and a reader that knows only the box's id.
+/// The directory that holds a box's record, for code outside the store.
 ///
 /// The files this names, `record.json`, [`EVENTS_FILE`](crate::events::EVENTS_FILE)
 /// and [`LOG_FILE`], sit in this directory itself. The box sees only the
@@ -634,11 +580,6 @@ fn allocated(meta: &std::fs::Metadata) -> (u64, u64) {
 /// as an exec's transcript. A box that writes more keeps running. Its log
 /// then drops the oldest bytes and keeps the newest, so a box that writes
 /// without end does not fill the daemon's state directory.
-///
-/// So a box that writes more than 8 MiB loses the start of its log. This
-/// departs from docs/architecture.md line 473, which says the log is
-/// complete from the box's start. The design does not state this bound
-/// yet. <https://github.com/gominimal/arch/issues/159> decides it.
 pub const LOG_CAP: u64 = 8 * 1024 * 1024;
 
 /// The first line of a log that dropped its oldest bytes.
@@ -689,11 +630,6 @@ fn file_id(_meta: &std::fs::Metadata) -> (u64, u64) {
 
 /// A box's output log as the daemon writes it: never more than
 /// [`LOG_CAP`] bytes at rest.
-///
-/// Past 8 MiB, [`LOG_CAP`] drops the start of the box's output. This
-/// departs from docs/architecture.md line 473, which says the log is
-/// complete from the box's start.
-/// <https://github.com/gominimal/arch/issues/159> decides the bound.
 ///
 /// A write that takes the file past the cap is appended first. Then the
 /// file is replaced with [`LOG_DROPPED`] and the newest bytes of the old
@@ -801,19 +737,13 @@ pub struct LogChunk {
 /// A read of a box's output log that carries on across the times the
 /// [`LogWriter`] drops the oldest bytes.
 ///
-/// The reader keeps its file open. An offset is a byte of the file it
-/// has open. When the writer replaces the file, the reader first reads
-/// the old file to its end, then moves to the new file:
-///
-/// - When the new file starts with [`LOG_DROPPED`] and the bytes the old
-///   file ended with, the reader already sent those bytes. It goes on from
-///   the byte after them, so no byte is sent twice.
-/// - Otherwise the writer replaced the file more than once since the
-///   reader moved. The reader reads the new file from its first byte, so
-///   the [`LOG_DROPPED`] line marks the output it never saw.
-///
-/// The offset of a chunk read from the new file is smaller than the end of
-/// the old one, because the new file is half the cap.
+/// When the writer replaces the file, the reader first reads the old file to its end, then
+/// moves to the new one. If the new file starts with [`LOG_DROPPED`] and the bytes the old file
+/// ended with, the reader goes on after them and no byte is sent twice. Otherwise the writer
+/// replaced the file more than once since the reader moved, so the reader reads the new file
+/// from its first byte and the [`LOG_DROPPED`] line marks the output it never saw. The offset of
+/// a chunk read from the new file is smaller than the end of the old one, because the new file
+/// is half the cap.
 #[derive(Debug)]
 pub struct LogReader {
     path: DaemonAbsPath,
@@ -1109,16 +1039,12 @@ impl BoxObject for DiskBox {
 /// version above this one, because a newer build wrote it.
 const INDEX_FORMAT_VERSION: u32 = 1;
 
-/// The store's index. Every map in it is keyed on the box's short
-/// directory name or on its id, never on its name: a name is an
-/// alias that many retained records can share.
+/// The store's index. Every map in it is keyed on the box's short directory name or on its id,
+/// never on its name: a name is an alias that many retained records can share.
 ///
-/// On disk the index also carries `format_version` and a `name_to_id`
-/// map that is always empty. Builds before 0.8 require `name_to_id` and
-/// ignore unknown keys, so a store this build writes stays readable by
-/// them: their first open heals the map from the records. This build
-/// ignores `name_to_id` on read: the first open rebuilds `names` from the
-/// records.
+/// On disk the index also carries `format_version` and a `name_to_id` map that is always empty,
+/// because builds before 0.8 require it. This build ignores `name_to_id` on read: the first open
+/// rebuilds `names` from the records.
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 struct Index {
     short_to_id: BTreeMap<String, SessionId>,
@@ -1136,9 +1062,7 @@ impl Serialize for Index {
             names: &'a BTreeMap<SessionId, String>,
             name_to_id: BTreeMap<&'a str, SessionId>,
         }
-        // Builds before 0.8 require the field. Their open-time reconcile
-        // inserts each record's name, so the map stays empty here and no
-        // map on disk keys on a name.
+        // Builds before 0.8 require the field. It stays empty so no map on disk keys on a name.
         OnDisk {
             format_version: INDEX_FORMAT_VERSION,
             short_to_id: &self.short_to_id,
@@ -1304,7 +1228,6 @@ enum ReconcileFix {
 /// (not inside) the target session dir.
 const TOMBSTONE_PREFIX: &str = ".deleting-";
 
-/// Build the tombstone marker file name for a given short.
 fn tombstone_name(short: &str) -> String {
     format!("{TOMBSTONE_PREFIX}{short}")
 }
@@ -1362,10 +1285,8 @@ fn classify_record_for_reconcile(
     })
 }
 
-/// Logs a loaded record whose `reason` this build does not know.
-/// The record loads with the reason as written, and a save keeps it, so
-/// the log line is the one place the daemon says it cannot read the
-/// ending.
+/// Logs a loaded record whose `reason` this build does not know. The record loads with the
+/// reason as written, and a save keeps it.
 fn log_unknown_reason(record: &Record) {
     if let Some(reason @ crate::core::record::StoredReason::Unknown(_)) = &record.reason {
         tracing::warn!(
@@ -1429,9 +1350,8 @@ fn tighten_mode(path: &std::path::Path, mode: u32) -> Result<bool, std::io::Erro
     Ok(true)
 }
 
-/// Restricts the sessions directory, each box directory under it and each
-/// box's spec file to the daemon's user. An earlier release
-/// wrote them with the umask's mode. Returns how many paths it changed.
+/// Restricts the sessions directory, each box directory under it and each box's spec file to
+/// the daemon's user. Returns how many paths it changed.
 #[cfg(unix)]
 fn tighten_store_modes(sessions_dir: &camino::Utf8Path) -> Result<usize, std::io::Error> {
     let mut tightened = usize::from(tighten_mode(sessions_dir.as_std_path(), 0o700)?);
@@ -1442,9 +1362,8 @@ fn tighten_store_modes(sessions_dir: &camino::Utf8Path) -> Result<usize, std::io
     Ok(tightened)
 }
 
-/// Enumerate the immediate session subdirectories under `sessions_dir`.
-/// Missing dir is treated as empty (the parent `DiskLoader::new` has
-/// already ensured the dir exists, but a race during init is harmless).
+/// Enumerate the immediate session subdirectories under `sessions_dir`. A missing directory is
+/// empty.
 fn enumerate_session_dirs(
     sessions_dir: &camino::Utf8Path,
 ) -> Result<Vec<(String, std::path::PathBuf)>, std::io::Error> {
@@ -1471,8 +1390,6 @@ fn enumerate_session_dirs(
 /// ./<short-dir-name>/record.json is the session record.
 pub struct DiskLoader {
     minimal_dir: DaemonAbsPath,
-    /// Keeps track of a mapping from shortname to UUID, as well as name to UUID.
-    /// Always kept up to date.
     index: Index,
 }
 
@@ -1482,10 +1399,9 @@ impl DiskLoader {
     /// [`Loader::create`], [`Loader::rename`], and [`Loader::delete`]
     /// tolerate a daemon crash at any point.
     ///
-    /// Self-heal runs three passes: tombstone reap (finish deletes
-    /// interrupted mid-flight), index-vs-record reconciliation
-    /// (records are source of truth for name), and orphan re-index
-    /// (add sessions whose records parse but aren't indexed).
+    /// Self-heal reaps deletes interrupted mid-flight, reconciles the index against the records
+    /// (the records are the source of truth for the name), re-indexes sessions whose records
+    /// parse but are not indexed, and migrates records written before `box_type` and `parent`.
     ///
     /// # Errors
     ///
@@ -1505,8 +1421,7 @@ impl DiskLoader {
             std::fs::create_dir_all(parent)?;
         }
         create_owner_only_dir_all(&sessions_dir)?;
-        // BOX-232: restrict what an earlier release left readable before
-        // the store serves any request.
+        // Restrict paths left readable by other users before the store serves any request.
         #[cfg(unix)]
         {
             let tightened = tighten_store_modes(&sessions_dir)?;
@@ -1543,13 +1458,12 @@ impl DiskLoader {
         Ok(changed)
     }
 
-    /// Pass D: migrate each indexed record written before the
-    /// record carried `box_type` and `parent`. A record with no `box_type`
-    /// becomes a `session` box with no parent. A record with a `box_type`
-    /// keeps it, and an absent `parent` key is written as no parent. A
-    /// record gets a fresh id only when its stored id is nil. A migrated
-    /// record carries both keys, so a later start leaves it unchanged. A record that cannot be read or written
-    /// is logged and left for the next start.
+    /// Pass D: migrate each indexed record written before records carried `box_type` and `parent`.
+    /// A record with no `box_type` becomes a `session` box with no parent. A record with a
+    /// `box_type` keeps it, and an absent `parent` key is written as no parent. A record gets a
+    /// fresh id only when its stored id is nil. A migrated record carries both keys, so a later
+    /// start leaves it unchanged. A record that cannot be read or written is logged and left for
+    /// the next start.
     fn heal_migrate_untyped_records(
         &mut self,
         sessions_dir: &camino::Utf8Path,
@@ -1585,9 +1499,6 @@ impl DiskLoader {
                 }
             };
             let stored_id = record.id;
-            // Keep a type the record already has. A record with an absent or
-            // null `box_type` becomes a `session` box with no parent. An
-            // absent `parent` key reads as `None` and is written as `null`.
             if record.box_type.is_none() {
                 record.box_type = Some(SESSION_BOX_TYPE.to_string());
                 record.parent = None;
@@ -1699,9 +1610,7 @@ impl DiskLoader {
                     continue;
                 }
             }
-            // An index entry may linger if delete crashed before flushing
-            // the index. The record is gone, so look up the name from the
-            // current in-memory index.
+            // An index entry may linger if delete crashed before flushing the index.
             if self.index.short_to_id.contains_key(&short) {
                 self.index.remove(&short);
                 *changed = true;
@@ -1840,11 +1749,8 @@ impl DiskLoader {
         }
     }
 
-    /// Writes the in-memory index back to disk.
-    ///
-    /// The write is staged into a sibling temp file and then atomically
-    /// renamed into place, so a crash mid-write can never leave a partially
-    /// serialized `index.json` behind.
+    /// Writes the in-memory index back to disk, atomically (temp file + rename), so a crash
+    /// mid-write never leaves a partial `index.json`.
     fn flush_index(&self) -> Result<(), std::io::Error> {
         let sessions_dir = self.minimal_dir.as_utf8_path().join("sessions");
         let index_file = sessions_dir.join("index.json");
@@ -1863,11 +1769,8 @@ impl DiskLoader {
         Ok(())
     }
 
-    /// Writes the given session record to disk.
-    ///
-    /// The write is staged into a sibling temp file and then atomically
-    /// renamed into place, so a crash mid-write can never leave a partially
-    /// serialized `record.json` behind.
+    /// Writes the given session record to disk, atomically (temp file + rename), so a crash
+    /// mid-write never leaves a partial `record.json`.
     fn write_record(&mut self, short: &String, record: &Record) -> Result<(), std::io::Error> {
         let session_dir = self.minimal_dir.as_utf8_path().join("sessions").join(short);
         create_owner_only_dir_all(&session_dir)?;
@@ -1887,21 +1790,13 @@ impl DiskLoader {
         Ok(())
     }
 
-    /// Resolve `key` to its live short directory name, or `NotFound` if the
-    /// key is stale.
+    /// Resolves `key` to its live short directory name, or `NotFound` if the key is stale.
     ///
-    /// A [`DiskBoxKey`] can outlive the session it names — a caller may
-    /// hold a key (or a `BoxRecordHandle`) across a concurrent delete. A
-    /// stale key is refused two ways:
-    ///
-    /// - its short is no longer in the index (the session was deleted), or
-    /// - its short is present but now maps to a *different* id. The short is
-    ///   the UUID's last 5 hex chars (20 bits) and is re-allocatable after a
-    ///   delete, so a freed short can be handed to a new session.
-    ///
-    /// The id-strict second check is what stops a stale key from addressing
-    /// the unrelated session that inherited its short — without it, [`get`]
-    /// would read, and [`delete`] would destroy, the wrong session.
+    /// A key is stale when its short is no longer in the index, or is present but maps to a
+    /// *different* id. A short is the UUID's last 5 hex chars (20 bits) and is re-allocatable after
+    /// a delete. The id check stops a stale key from addressing the unrelated session that
+    /// inherited its short: without it, [`get`] would read and [`delete`] would destroy the wrong
+    /// session.
     ///
     /// [`get`]: Loader::get
     /// [`delete`]: Loader::delete
@@ -2033,10 +1928,8 @@ fn validate_session_name(name: &str) -> Result<(), std::io::Error> {
 }
 
 impl DiskLoader {
-    /// Files `record` under the id it already carries, which the caller
-    /// minted: [`Loader::create`] mints one, and the daemon's store mints
-    /// its own and refuses an id a retained record names before it calls
-    /// this. The name checks are the same as [`Loader::create`].
+    /// Files `record` under the id it already carries. The name checks are the same as
+    /// [`Loader::create`].
     ///
     /// # Errors
     ///
@@ -2058,8 +1951,8 @@ impl DiskLoader {
                 "a box record cannot be filed under the nil id",
             ));
         }
-        // BOX-001: an id names one box. A handed id that the index already
-        // holds fails closed here, before anything is written.
+        // An id names one box. A handed id that the index already holds fails closed here, before
+        // anything is written.
         if self.index.short_by_id(&record.id).is_some() {
             tracing::warn!(
                 box_id = %record.id,
@@ -2072,8 +1965,8 @@ impl DiskLoader {
         }
         if let Some(name) = &record.name {
             validate_session_name(name)?;
-            // BOX-007: a stopped or exited box keeps its name, so a new box
-            // cannot take a name that any retained record has.
+            // A stopped or exited box keeps its name, so a new box cannot take a name that any
+            // retained record has.
             let named = self.boxes_named(name)?;
             if let Some(holder) = crate::box_name::name_holder(&named, name, None) {
                 return Err(held_name_error(name, holder));
@@ -2180,7 +2073,7 @@ impl Loader for DiskLoader {
             session_id: *id,
         }))
     }
-    /// BOX-005: the running box of that name, else the most recently
+    /// The running box of that name, else the most recently
     /// created box of that name, else `None`. The answer is the box's key,
     /// so a caller holds the id, not the name.
     fn find_by_name<S: AsRef<str>>(&self, name: S) -> Result<Option<Self::Key>, std::io::Error> {
@@ -2240,12 +2133,10 @@ impl Loader for DiskLoader {
         if old_name != new_name
             && let Some(name) = &new_name
         {
-            // BOX-007, BOX-010: a new name is refused when it breaks a
-            // naming rule, checked first, or when another box on this host
-            // has it in any state, whatever state this box is in. Same-id
-            // same-name is a no-op, not a collision. The gate is on an
-            // actual change, so re-saving an unchanged record (a status
-            // promotion) never re-validates a name.
+            // A new name is refused when it breaks a naming rule, checked first, or when another
+            // box on this host has it in any state, whatever state this box is in. Same-id
+            // same-name is a no-op, not a collision. The gate is on an actual change, so re-saving
+            // an unchanged record (a status promotion) never re-validates a name.
             let named = self.boxes_named(name)?;
             crate::box_name::check_rename(&named, id, name).map_err(|refusal| {
                 tracing::info!(
@@ -2264,14 +2155,13 @@ impl Loader for DiskLoader {
                 .read_record(&short)
                 .is_ok_and(|old| crate::box_name::holds_name(old.status))
         {
-            // BOX-004, BOX-025: a box that starts running again takes its
-            // name back only when no other running box holds it.
+            // A box that starts running again takes its name back only when no other running box
+            // holds it.
             if let Some(holder) = self.running_holder(name, Some(id))? {
                 return Err(held_name_error(name, &holder));
             }
         }
 
-        // Atomic record write (temp + renameat2).
         self.write_record(&short, record)?;
 
         // Only mutate the in-memory index after the on-disk write succeeds.
@@ -2294,8 +2184,6 @@ impl Loader for DiskLoader {
         // A renamed box's name is one a person wrote.
         record.name_origin = crate::NameOrigin::Written;
         self.save(key, &record)?;
-        // BOX-010: the rename changed the alias and nothing else. The event
-        // carries both names, and is keyed on the box's id like every other.
         let mut event = BoxEvent::for_record(&record, crate::events::BoxEventType::Renamed);
         event.data = crate::box_name::renamed_event_data(old_name.as_deref(), &new_name);
         // The new name is already saved. A failed event write does not undo
@@ -2329,25 +2217,18 @@ impl Loader for DiskLoader {
         let session_dir = sessions_root.join(&short);
         let tombstone = sessions_root.join(tombstone_name(&short));
 
-        // Write a tombstone marker into the *parent* (sessions/) dir before
-        // doing anything else. Putting it outside the session dir means
-        // `remove_dir_all` below can't race the marker's existence — the
-        // marker survives until we explicitly remove it last. This lets
-        // `DiskLoader::new` distinguish a crashed-mid-delete dir (reap it,
-        // even if `remove_dir_all` partially completed) from a
-        // crashed-mid-create orphan record (re-index it).
+        // The tombstone goes in the *parent* (sessions/) dir, so `remove_dir_all` below cannot race
+        // it, and it survives until removed last. `DiskLoader::new` uses it to tell a
+        // crashed-mid-delete dir (reap it) from a crashed-mid-create orphan record (re-index it).
         //
-        // A NotFound here would mean `sessions_root` itself is gone, which
-        // is a loader-invariant violation; let it propagate.
+        // A NotFound here would mean `sessions_root` itself is gone, which is a loader-invariant
+        // violation, so it propagates.
         std::fs::write(&tombstone, b"")?;
 
-        // Drop the index entries and flush before touching the filesystem: the
-        // index is the source of truth for `keys()`, so removing it first means
-        // a crash mid-delete can only ever orphan a directory (invisible and
-        // harmless), never leave a key pointing at a removed tree.
-        // Index cleanup reads only the index, not the record, so a
-        // half-deleted session (dir gone, index entries left) can still be
-        // scrubbed.
+        // Drop the index entries and flush before touching the filesystem: the index is the source
+        // of truth for `keys()`, so a crash mid-delete can only orphan a directory, never leave a
+        // key pointing at a removed tree. Index cleanup reads only the index, so a half-deleted
+        // session can still be scrubbed.
         self.index.remove(&short);
         self.flush_index()?;
 
@@ -2484,11 +2365,8 @@ mod tests {
             name: Some("my-session".to_string()),
             username: Some("alice".to_string()),
             project_path: HostAbsPath::try_new("/home/alice/proj").unwrap(),
-            // An OwnIp session carrying a non-default policy, so the round-trip
-            // tests prove a configured policy — the live source for the
-            // GetSessionPolicy RPC — survives a disk round-trip, not just the
-            // all-`None` default. Every egress field is set, deny_subnets
-            // included, so a field dropped on write shows up as a diff.
+            // A non-default policy with every egress field set, deny_subnets included, so a field
+            // dropped on write shows up as a diff.
             network: crate::NetworkMode::OwnIp,
             policy: crate::BoxPolicy::new(
                 Some(crate::EgressPolicy {
@@ -2503,24 +2381,19 @@ mod tests {
             reason: None,
             exit_code: None,
             signal: None,
-            // Deliberately the non-default shapes: `hooks_enabled: false`
-            // and a present `box_addresses` are both serde defaults to
-            // `None`/`true`, so a fixture using those would round-trip
-            // green even if the field were dropped on write.
+            // Non-default values: a fixture with the serde defaults would round-trip green even if
+            // the field were dropped on write.
             hooks_enabled: false,
             task_addresses: Vec::new(),
             box_addresses: Some(crate::BoxAddresses {
                 switch_address: std::net::Ipv4Addr::new(100, 64, 0, 2),
                 loopback_address: std::net::Ipv4Addr::new(127, 0, 64, 0),
             }),
-            // `None` is the honest value for this own-address record: only a
-            // host-address box's launch ever writes the field, so a
-            // `Some` here would model a record no daemon writes. The
-            // round-trip of a `Some` is proved at the daemon's own launch
-            // record, which a client reads back through `GetSessionRecord`.
+            // `None`: only a host-address box's launch writes the field, so a `Some` here would
+            // model a record no daemon writes.
             host_ip_enforcement: None,
-            // Non-default too, for the same reason: `false` is its serde default.
             box_id: None,
+            // Non-default too, for the same reason: `false` is its serde default.
             host_row_bound: true,
             bound_ports: std::collections::BTreeSet::new(),
             // Non-default for the same reason: `false` is its serde default, and
@@ -2544,8 +2417,8 @@ mod tests {
         }
     }
 
-    /// BOX-001: `create_with_id` refuses an id the index already holds,
-    /// with a kind that is not `AlreadyExists`, and writes nothing.
+    /// A held id is refused with a kind that is not `AlreadyExists`, which a caller reads as a
+    /// name collision.
     #[test]
     fn create_with_id_refuses_an_id_the_index_holds() {
         let tmp = TempDir::new().unwrap();
@@ -2571,10 +2444,6 @@ mod tests {
         record
     }
 
-    /// The derived-name step: a taken name walks on to the smallest free
-    /// `<name>-<n>`, a record in any state takes its name, the reply
-    /// names the name not taken with its holder, and a freed number is
-    /// taken again.
     #[test]
     fn derived_name_takes_smallest_free_number() {
         use crate::box_name::{DerivedName, DerivedNameTaken};
@@ -2623,8 +2492,6 @@ mod tests {
         assert_eq!(got.not_taken, None);
     }
 
-    /// A reserved or box-id-form derived name is not taken: the create
-    /// walks on to `<name>-1` and says why.
     #[test]
     fn derived_name_takes_smallest_free_number_past_reserved_and_id_form() {
         use crate::box_name::{DerivedName, DerivedNameTaken};
@@ -2651,9 +2518,6 @@ mod tests {
         );
     }
 
-    /// BOX-068: a box's spec is stored beside its record, in the box's
-    /// own directory, and is read back as it was written. A box with no
-    /// spec file reads as none, and deleting the box removes the file.
     #[test]
     fn spec_file_is_stored_beside_the_record() {
         let tmp = TempDir::new().unwrap();
@@ -2716,7 +2580,7 @@ mod tests {
         out
     }
 
-    /// BOX-232: under a permissive umask the stored spec is owner-only.
+    /// Under a permissive umask the stored spec is owner-only.
     #[cfg(unix)]
     #[test]
     fn spec_json_is_written_owner_only() {
@@ -2738,8 +2602,8 @@ mod tests {
         assert_eq!(mode_of(spec_path.as_utf8_path().as_std_path()), 0o600);
     }
 
-    /// BOX-232: under a permissive umask the sessions directory and each
-    /// box directory are created owner-only.
+    /// Under a permissive umask the sessions directory and each box directory are created
+    /// owner-only.
     #[cfg(unix)]
     #[test]
     fn store_directories_are_created_owner_only() {
@@ -2755,8 +2619,8 @@ mod tests {
         assert_eq!(mode_of(box_dir.as_utf8_path().as_std_path()), 0o700);
     }
 
-    /// BOX-232: a spec file and directories that an earlier release wrote
-    /// with the umask's mode are owner-only after the store opens.
+    /// A spec file and directories written with the umask's mode are owner-only after the store
+    /// opens.
     #[cfg(unix)]
     #[test]
     fn store_open_tightens_an_existing_wide_spec_json() {
@@ -2792,9 +2656,6 @@ mod tests {
         assert_eq!(mode_of(spec_path.as_std_path()), 0o400);
     }
 
-    /// BOX-155, BOX-164: the box's output log sits beside its record, the
-    /// box directory a runtime finds from the workspace is the store's own,
-    /// and a reader finds it by id until the box is deleted.
     #[test]
     fn box_dir_names_the_log_beside_the_record() {
         use crate::events::BoxEventType;
@@ -2838,11 +2699,6 @@ mod tests {
         assert_eq!(BoxDir::find(&root, &key.session_id).unwrap(), None);
     }
 
-    /// BOX-021, BOX-159: a box directory's disk figure is the bytes its
-    /// files hold on disk, which a reap frees: a written file counts its
-    /// blocks, a sparse file counts what it holds and not its length, a
-    /// file with a link outside the directory counts nothing, and a file
-    /// linked twice inside counts once. A reaped box has no figure.
     #[cfg(unix)]
     #[test]
     fn box_dir_disk_counts_what_a_reap_frees() {
@@ -2994,7 +2850,6 @@ mod tests {
         std::fs::create_dir_all(&mount_point).unwrap();
         std::fs::write(tree.join("own.bin"), vec![7u8; 64 * 1024]).unwrap();
 
-        // A tmpfs outside the box is another device, with a file in it.
         let other = tmp.path().join("other");
         std::fs::create_dir(&other).unwrap();
         run(&[
@@ -3031,8 +2886,6 @@ mod tests {
         assert_eq!(dir.disk_bytes().unwrap(), without, "the figure is back");
     }
 
-    /// BOX-164: a read of a box's log does not follow a link planted where
-    /// the log goes, and refuses what is not a regular file.
     #[cfg(unix)]
     #[test]
     fn log_read_refuses_a_link_at_the_log() {
@@ -3056,7 +2909,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
     }
 
-    /// A writer and a reader over one box's log under a small cap.
     fn capped_log(cap: u64) -> (tempfile::TempDir, BoxDir, LogWriter) {
         let tmp = tempfile::tempdir().unwrap();
         let root = loader_dir(&tmp);
@@ -3073,7 +2925,6 @@ mod tests {
         (tmp, dir, writer)
     }
 
-    /// Every chunk the reader has now, joined.
     fn drain(reader: &mut LogReader) -> Vec<u8> {
         let mut out = Vec::new();
         loop {
@@ -3085,9 +2936,6 @@ mod tests {
         }
     }
 
-    /// BOX-155: past the cap the log keeps the drop mark and the newest
-    /// output, and is never larger than the cap. A reader that keeps up
-    /// reads every byte once, across each replacement.
     #[test]
     fn capped_log_keeps_the_newest_and_a_reader_sees_each_byte_once() {
         let cap = 256;
@@ -3123,8 +2971,6 @@ mod tests {
         );
     }
 
-    /// A reader that falls behind by more than one replacement gets the
-    /// drop mark where its output has a gap, and no byte twice.
     #[test]
     fn capped_log_reader_behind_two_drops_sees_the_mark_and_no_repeat() {
         let cap = 256;
@@ -3157,8 +3003,6 @@ mod tests {
         assert_eq!(lines, sorted, "no line twice, in order: {text}");
     }
 
-    /// BOX-149: an exec's transcript lives beside the record, outside every
-    /// directory the box sees, and the box's delete removes it.
     #[test]
     fn exec_transcripts_live_beside_the_record_until_the_box_is_reaped() {
         let tmp = TempDir::new().unwrap();
@@ -3183,10 +3027,6 @@ mod tests {
         assert!(!transcript.exists());
     }
 
-    /// BOX-040, BOX-162: events append beside the record, outside every
-    /// directory the box sees, and read back in the order they were
-    /// written, from the start or from an offset. Deleting the box removes
-    /// the file and ends its retention.
     #[test]
     fn events_file_appends_in_write_order() {
         use crate::events::{BoxEvent, BoxEventType, EVENTS_FILE};
@@ -3269,9 +3109,6 @@ mod tests {
         );
     }
 
-    /// BOX-162: an append after a torn last line, one a crash left without
-    /// its newline, cuts the torn bytes first. The event before them and the
-    /// new event read back, the torn bytes are gone, and no line is refused.
     #[test]
     fn append_after_a_torn_line_drops_the_fragment() {
         use crate::events::{BoxEvent, BoxEventType};
@@ -3300,7 +3137,6 @@ mod tests {
         assert!(!text.contains("torn"), "the torn bytes stay: {text}");
         assert_eq!(all.consumed, text.len() as u64);
 
-        // A file that holds only a torn line is cut to nothing.
         std::fs::write(path.as_utf8_path(), b"{\"box\"").unwrap();
         object.append_event(&after).unwrap();
         let all = object.read_events_from(0).unwrap();
@@ -3308,10 +3144,8 @@ mod tests {
         assert_eq!(all.refused.len(), 0);
     }
 
-    /// BOX-162: two threads append to a file with a torn tail at once. The
-    /// file lock makes each cut and write one step, so the second cut never
-    /// removes the first append's event. Every event reads back, and no line
-    /// is refused.
+    /// The file lock makes each cut and write one step, so the second cut never removes the
+    /// first append's event.
     #[test]
     fn concurrent_appends_after_a_torn_line_keep_every_event() {
         use crate::events::{BoxEvent, BoxEventType};
@@ -3350,8 +3184,6 @@ mod tests {
         assert!(!text.contains("torn"), "the torn bytes stay: {text}");
     }
 
-    /// An event for a box whose directory is gone fails with `NotFound`
-    /// and does not create the directory again.
     #[test]
     fn append_after_delete_leaves_no_directory() {
         use crate::events::{BoxEvent, BoxEventType};
@@ -3376,53 +3208,37 @@ mod tests {
         let key = loader.create(input.clone()).unwrap();
         let got = loader.get(&key).unwrap();
 
-        // The id is reassigned by the loader, but every other field
-        // is the caller's to control and must survive a round-trip.
         assert_eq!(got.record().name, input.name);
         assert_eq!(got.record().username, input.username);
         assert_eq!(got.record().project_path, input.project_path);
         assert_eq!(got.record().attrs, input.attrs);
-        // The configured network mode and policy must survive too: Record.policy
-        // is the authoritative source the GetSessionPolicy RPC reads back.
         assert_eq!(got.record().network, input.network);
         assert_eq!(got.record().policy, input.policy);
-        // Likewise `--no-hooks`: the attach, detach, and destroy
-        // transitions read this back off disk, long after the flag that
-        // set it is gone.
         assert_eq!(got.record().hooks_enabled, input.hooks_enabled);
         assert!(!got.record().hooks_enabled);
 
-        // Check find_by_id as well.
         assert_eq!(
             loader.find_by_id(&got.record.id).unwrap().as_ref(),
             Some(&key)
         );
-        // Check find_by_name as well.
         assert_eq!(
             loader.find_by_name(got.record.name.unwrap()).unwrap(),
             Some(key)
         );
     }
 
-    /// A record written before the session id and the box id merged into
-    /// one type carries the record's id in the hyphenated form and the
-    /// host-handed id as 32 hex digits. The store reads it from disk under
-    /// the same id, and writes both fields back in the spelling they were
-    /// read in, so the file a newer daemon saves reads the same to an
-    /// older one.
+    /// The hyphenated `id` and the 32-hex-digit `box_id` of an older record read as one id and are
+    /// written back in their own spelling, so an older daemon reads the saved file.
     #[test]
     fn record_json_written_before_the_merge_round_trips() {
         const OLD_ID: &str = "0190b3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b";
         const OLD_BOX_ID: &str = "0190b3c45d6e7f809a1b2c3d4e5f6a7b";
 
-        // The pre-merge record: every other field as a record writes it,
-        // and the two ids spelled the way each type wrote them then.
         let mut old = serde_json_lenient::to_value(sample_record()).unwrap();
         old["id"] = serde_json_lenient::Value::String(OLD_ID.to_string());
         old["box_id"] = serde_json_lenient::Value::String(OLD_BOX_ID.to_string());
         let old_bytes = serde_json_lenient::to_vec(&old).unwrap();
 
-        // Read straight from the bytes: both spellings name the one id.
         let read: Record = serde_json_lenient::from_slice(&old_bytes).unwrap();
         let expected = SessionId::parse_str(OLD_ID).unwrap();
         assert_eq!(read.id, expected);
@@ -3439,7 +3255,6 @@ mod tests {
             "a read and a write leave every field as it was"
         );
 
-        // Read through the store, from a record planted on disk.
         let tmp = TempDir::new().unwrap();
         let root = loader_dir(&tmp);
         let dir = root.as_utf8_path().join("sessions").join("a6a7b");
@@ -3459,7 +3274,6 @@ mod tests {
         let got = loader.get(&key).unwrap().record().clone();
         assert_eq!(got, read);
 
-        // Save it back and read the file: the same spellings, the same values.
         loader.save(&key, &got).unwrap();
         let saved: serde_json_lenient::Value = serde_json_lenient::from_slice(
             &std::fs::read(dir.join("record.json").as_std_path()).unwrap(),
@@ -3524,8 +3338,6 @@ mod tests {
         record.name = Some("My-Session".to_string());
         let key = loader.create(record).unwrap();
 
-        // The exact name resolves, and so does any casing of it: names are
-        // unique under ASCII case folding, so the fallback is unambiguous.
         assert_eq!(
             loader.find_by_name("My-Session").unwrap(),
             Some(key.clone())
@@ -3537,9 +3349,6 @@ mod tests {
         assert_eq!(loader.find_by_name("MY-SESSION").unwrap(), Some(key));
     }
 
-    /// Sessions written before names were unique under case folding can sit
-    /// side by side in the index. An exact name still resolves to its own
-    /// session, and a casing that folds to both resolves to neither.
     #[test]
     fn find_by_name_prefers_exact_and_refuses_an_ambiguous_fold() {
         let tmp = TempDir::new().unwrap();
@@ -3551,8 +3360,6 @@ mod tests {
         let mut lower = sample_record();
         lower.name = Some("Case-X".to_string());
         let lower_key = loader.create(lower).unwrap();
-        // Plant the legacy case-only duplicate the create path now refuses,
-        // in the record and in the index.
         let mut planted = loader.get(&lower_key).unwrap().record;
         planted.name = Some("case-r".to_string());
         loader
@@ -3592,8 +3399,7 @@ mod tests {
         }
     }
 
-    /// BCLI-058: the refusal of a name says box, not session, and keeps
-    /// the reason. `min box rename` reads this lead to exit 2.
+    /// `min box rename` reads the lead of this refusal to exit 2.
     #[test]
     fn invalid_box_name_refusal_says_box() {
         for bad in ["My_Box", "", "dot.ted"] {
@@ -3635,12 +3441,8 @@ mod tests {
         }
     }
 
-    /// Every node-row label the zone defines is reserved: a registry that
-    /// keys a new row under the apex must not let a session take its
-    /// label, so the reserved list has to carry the label too. This pins
-    /// the list to the zone's labels: a label added to
-    /// [`crate::core::zone_answer::NODE_ROW_LABELS`] without a matching
-    /// reserved entry fails here rather than in production.
+    /// Every node-row label the zone defines is reserved, so a session cannot take the label of a
+    /// row keyed under the apex.
     #[test]
     fn reserved_session_names_carry_every_node_row_label() {
         for label in crate::core::zone_answer::NODE_ROW_LABELS {
@@ -3695,14 +3497,9 @@ mod tests {
             loader.create(record).err().map(|e| e.kind()),
             Some(ErrorKind::InvalidInput)
         );
-        // No session directory was created for the rejected name.
         assert!(loader.keys().next().is_none());
     }
 
-    /// BOX-007: `self` addresses the calling box, so no box is created with
-    /// that name, in any case. Each case runs in its own store, so the
-    /// refusal cannot come from a name collision, and the same store then
-    /// files a box with an ordinary name: the refusal is of the name.
     #[test]
     fn create_refuses_the_name_self_and_files_nothing() {
         for name in ["self", "SELF", "Self"] {
@@ -3724,9 +3521,7 @@ mod tests {
         }
     }
 
-    /// A box that already carries the name `self` (filed before creation
-    /// refused it) keeps working: a save that does not change the name is
-    /// not a rename, so the reserved list is not read.
+    /// A save that leaves the name unchanged is not a rename, so the reserved list is not read.
     #[test]
     fn save_of_a_record_already_named_self_succeeds() {
         let tmp = TempDir::new().unwrap();
@@ -3763,7 +3558,6 @@ mod tests {
                 .map(|e| e.kind()),
             Some(ErrorKind::InvalidInput)
         );
-        // The failed rename left the original name intact.
         assert_eq!(loader.find_by_name("my-session").unwrap(), Some(key));
     }
 
@@ -3772,8 +3566,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = loader_dir(&tmp);
 
-        // Plant a record already named `host` directly on disk (create
-        // refuses it now), then reopen so self-heal indexes it.
         let orphan_short = "zzzzz";
         let orphan_dir = root.as_utf8_path().join("sessions").join(orphan_short);
         std::fs::create_dir_all(orphan_dir.as_std_path()).unwrap();
@@ -3789,8 +3581,6 @@ mod tests {
         let mut loader = DiskLoader::new(root).unwrap();
         let key = loader.find_by_name("host").unwrap().expect("re-indexed");
 
-        // Re-saving the unchanged record (e.g. a status promotion) must not
-        // re-validate the reserved name.
         let mut promoted = loader.get(&key).unwrap().record().clone();
         promoted.status = BoxState::Active;
         loader.save(&key, &promoted).unwrap();
@@ -3833,8 +3623,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
 
-        // The production rename path flows through `save`, so this exercises
-        // the same gate the daemon's rename does.
         let key = loader.create(sample_record()).unwrap();
         assert_eq!(
             loader
@@ -3875,8 +3663,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = loader_dir(&tmp);
 
-        // Plant a record with a pre-existing invalid name directly on disk
-        // (create refuses it now), then reopen so self-heal indexes it.
         let orphan_short = "zzzzz";
         let orphan_dir = root.as_utf8_path().join("sessions").join(orphan_short);
         std::fs::create_dir_all(orphan_dir.as_std_path()).unwrap();
@@ -3925,18 +3711,12 @@ mod tests {
             .unwrap()
             .expect("re-indexed");
 
-        // Re-saving the record with its legacy name unchanged (e.g. a status
-        // promotion) must not re-validate the name.
         let mut promoted = loader.get(&key).unwrap().record().clone();
         promoted.status = BoxState::Active;
         loader.save(&key, &promoted).unwrap();
         assert_eq!(loader.get(&key).unwrap().record().status, BoxState::Active,);
     }
 
-    /// BOX-001: a record written before `box_type`, `parent` and
-    /// `project_root` existed still loads, with all three absent and every
-    /// other field as it was written. A record written now carries all
-    /// three keys, `parent` as `null` when the box has none.
     #[test]
     fn records_without_the_new_fields_still_load() {
         let tmp = TempDir::new().unwrap();
@@ -3964,7 +3744,6 @@ mod tests {
             .unwrap()
             .expect("the old record is indexed");
         let read_back = loader.get(&key).unwrap().record().clone();
-        // BOX-003: the start migrated the record to a session box.
         assert_eq!(read_back.box_type.as_deref(), Some(crate::SESSION_BOX_TYPE));
         assert_eq!(read_back.parent, None);
         assert_eq!(read_back.project_root, None);
@@ -4004,8 +3783,6 @@ mod tests {
         assert_eq!(written["project_root"], "/home/alice/proj");
     }
 
-    /// Writes `raw` as the record of a session dir the index does not
-    /// hold yet, the way a record from an older daemon sits on disk.
     fn write_raw_record(root: &DaemonAbsPath, short: &str, raw: &serde_json_lenient::Value) {
         let dir = root.as_utf8_path().join("sessions").join(short);
         std::fs::create_dir_all(dir.as_std_path()).unwrap();
@@ -4016,7 +3793,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Every file under the sessions dir, with its bytes.
     fn sessions_tree(root: &DaemonAbsPath) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         let mut dirs = vec![root.as_utf8_path().join("sessions").into_std_path_buf()];
@@ -4033,15 +3809,11 @@ mod tests {
         files
     }
 
-    // BOX-003: a record without box_type or parent becomes a session box
-    // with no parent, a nil id is replaced, and a later start changes
-    // nothing.
     #[test]
     fn restart_migrates_records_missing_type_or_parent_once() {
         let tmp = TempDir::new().unwrap();
         let root = loader_dir(&tmp);
 
-        // An old session with an id, and neither key.
         let mut old = sample_record();
         old.id = SessionId::from(uuid::Uuid::from_u128(0x0123_4567));
         old.name = Some("old".to_string());
@@ -4051,7 +3823,6 @@ mod tests {
         }
         write_raw_record(&root, "0ld00", &raw_old);
 
-        // An older one still: no id, and no box_type.
         let mut idless = sample_record();
         idless.name = Some("idless".to_string());
         let mut raw_idless = serde_json_lenient::to_value(&idless).unwrap();
@@ -4060,7 +3831,6 @@ mod tests {
         }
         write_raw_record(&root, "1d1e5", &raw_idless);
 
-        // A task box that carries both keys is left as it is.
         let mut task = sample_record();
         task.id = SessionId::mint();
         task.name = Some("task".to_string());
@@ -4118,8 +3888,6 @@ mod tests {
         assert_eq!(again.find_by_name("idless").unwrap(), Some(key));
     }
 
-    // BOX-003: a record that has a `box_type` but no `parent` key keeps its
-    // type. The migration only adds `parent: null`.
     #[test]
     fn heal_migrate_keeps_box_type_of_record_without_parent_key() {
         let tmp = TempDir::new().unwrap();
@@ -4200,7 +3968,6 @@ mod tests {
         let key = loader.create(sample_record()).unwrap();
         loader.rename(&key, "renamed".to_string()).unwrap();
 
-        // The record read back from disk reflects the new name.
         assert_eq!(
             loader.get(&key).unwrap().record().name.as_deref(),
             Some("renamed")
@@ -4215,9 +3982,7 @@ mod tests {
         let key = loader.create(sample_record()).unwrap();
         loader.rename(&key, "renamed".to_string()).unwrap();
 
-        // The new name resolves to the session...
         assert_eq!(loader.find_by_name("renamed").unwrap(), Some(key));
-        // ...and the old name no longer resolves to anything.
         assert_eq!(loader.find_by_name("my-session").unwrap(), None);
     }
 
@@ -4230,7 +3995,6 @@ mod tests {
         let id = *key.id();
         loader.rename(&key, "renamed".to_string()).unwrap();
 
-        // Renaming touches only the name; the id and short key are stable.
         assert_eq!(loader.find_by_id(&id).unwrap().as_ref(), Some(&key));
         assert_eq!(&loader.get(&key).unwrap().record().id, &id);
     }
@@ -4244,7 +4008,6 @@ mod tests {
         loader.rename(&key, "renamed".to_string()).unwrap();
         drop(loader);
 
-        // Both the record write and the index flush must survive a reload.
         let reloaded = DiskLoader::new(loader_dir(&tmp)).unwrap();
         assert_eq!(
             reloaded.get(&key).unwrap().record().name.as_deref(),
@@ -4268,7 +4031,6 @@ mod tests {
             })
             .unwrap();
 
-        // "other" is already taken, so renaming the first session onto it fails.
         assert_eq!(
             loader
                 .rename(&first, "other".to_string())
@@ -4276,7 +4038,6 @@ mod tests {
                 .map(|e| e.kind()),
             Some(ErrorKind::AlreadyExists)
         );
-        // The failed rename left the original name intact.
         assert_eq!(loader.find_by_name("my-session").unwrap(), Some(first));
     }
 
@@ -4294,7 +4055,6 @@ mod tests {
             })
             .unwrap();
 
-        // "OTHER" folds to "other", so renaming the first session onto it fails.
         assert_eq!(
             loader
                 .rename(&first, "OTHER".to_string())
@@ -4302,7 +4062,6 @@ mod tests {
                 .map(|e| e.kind()),
             Some(ErrorKind::AlreadyExists)
         );
-        // The failed rename left the original name intact.
         assert_eq!(loader.find_by_name("my-session").unwrap(), Some(first));
     }
 
@@ -4332,7 +4091,6 @@ mod tests {
 
         loader.delete(&key).unwrap();
 
-        // The on-disk tree is gone, and neither lookup resolves any more.
         assert!(!dir.exists(), "session dir should be removed after delete");
         assert_eq!(loader.find_by_id(key.id()).unwrap(), None);
         assert_eq!(loader.find_by_name("my-session").unwrap(), None);
@@ -4349,9 +4107,6 @@ mod tests {
 
         let key = loader.create(sample_record()).unwrap();
 
-        // Simulate a half-deleted session: the directory tree is gone but the
-        // index entries remain. delete() must still succeed (a missing tree is
-        // not an error) and scrub the stale index entries.
         let dir = tmp.path().join("sessions").join(&key.dir_key);
         std::fs::remove_dir_all(&dir).unwrap();
 
@@ -4373,7 +4128,6 @@ mod tests {
         let key = loader.create(sample_record()).unwrap();
         loader.delete(&key).unwrap();
 
-        // The name index entry was dropped, so the same name can be taken again.
         loader.create(sample_record()).unwrap();
     }
 
@@ -4386,7 +4140,6 @@ mod tests {
         loader.delete(&key).unwrap();
         drop(loader);
 
-        // The index flush survived the reload: the session stays gone.
         let reloaded = DiskLoader::new(loader_dir(&tmp)).unwrap();
         assert_eq!(reloaded.find_by_id(key.id()).unwrap(), None);
         assert!(reloaded.keys().next().is_none());
@@ -4412,10 +4165,6 @@ mod tests {
         );
         assert_eq!(loader.find_by_name("now-named").unwrap(), Some(key));
     }
-
-    // =================================================================
-    // Loader::save
-    // =================================================================
 
     #[test]
     fn save_overwrites_existing_record() {
@@ -4456,8 +4205,6 @@ mod tests {
         assert_eq!(loader.get(&key).unwrap().record().status, BoxState::Active,);
     }
 
-    // BOX-011: a record saved stopped or exited loads in the same state,
-    // with the reason, exit code and signal of how the box ended.
     #[test]
     fn record_stores_stopped_and_exited_with_their_ending() {
         use crate::core::record::{ExitEnding, RecordState, StopEnding};
@@ -4483,7 +4230,6 @@ mod tests {
             keys.push(key);
         }
 
-        // A fresh loader reads the records from disk, not from memory.
         let loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
         for (key, ending) in keys.iter().zip(endings) {
             let record = loader.get(key).unwrap().record().clone();
@@ -4527,7 +4273,6 @@ mod tests {
             );
         }
 
-        // Back to running clears the ending from the record.
         let mut loader = loader;
         let mut running = loader.get(&keys[0]).unwrap().record().clone();
         running.set_state(RecordState::Running);
@@ -4540,8 +4285,6 @@ mod tests {
         );
     }
 
-    // BOX-011: a reason this build does not know loads, reads as an
-    // unreadable ending rather than as a guess, and saves as written.
     #[test]
     fn unknown_reason_loads_as_written() {
         let tmp = TempDir::new().unwrap();
@@ -4609,9 +4352,7 @@ mod tests {
         let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
 
         let key = loader.create(sample_record()).unwrap();
-        // Snapshot the whole stored record so a future refactor that
-        // accidentally moves a side effect above the id check would
-        // be caught — not just the id field.
+        // The whole record is compared, so a side effect moved above the id check fails here.
         let before = loader.get(&key).unwrap().record().clone();
 
         let mut tampered = before.clone();
@@ -4639,21 +4380,15 @@ mod tests {
             })
             .unwrap();
 
-        // Try to save `first` claiming "other" — already taken by `second`.
         let mut conflict = loader.get(&first).unwrap().record().clone();
         conflict.name = Some("other".into());
         let err = loader.save(&first, &conflict).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
 
-        // Index untouched.
         assert_eq!(loader.find_by_name("my-session").unwrap(), Some(first));
         assert_eq!(loader.find_by_name("other").unwrap(), Some(second));
     }
 
-    /// Saving a record whose name equals the current on-disk name is a
-    /// no-op for the index — not a self-collision. This is the same
-    /// reason `find_by_name(current).is_some()` isn't a valid
-    /// collision check.
     #[test]
     fn save_with_same_name_is_not_a_collision() {
         let tmp = TempDir::new().unwrap();
@@ -4666,9 +4401,6 @@ mod tests {
         assert_eq!(loader.find_by_name("my-session").unwrap(), Some(key));
     }
 
-    /// Saving against a stale key — for a session that's been
-    /// deleted — must refuse, not resurrect the session by
-    /// re-creating its on-disk dir + record.json.
     #[test]
     fn save_against_stale_key_after_delete_errors_with_not_found() {
         let tmp = TempDir::new().unwrap();
@@ -4680,14 +4412,9 @@ mod tests {
 
         let err = loader.save(&key, &record).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
-        // No resurrection: id still unknown to the loader.
         assert_eq!(loader.find_by_id(key.id()).unwrap(), None);
     }
 
-    /// Saving against a stale key whose short has been *reused* by a
-    /// different session must refuse — otherwise the stale caller
-    /// would overwrite the new session's record.json. The check is
-    /// id-strict, not just short-presence-strict.
     #[test]
     fn save_against_stale_key_with_reused_short_errors_with_not_found() {
         let tmp = TempDir::new().unwrap();
@@ -4700,12 +4427,7 @@ mod tests {
         loader.delete(&stale_key).unwrap();
         drop(loader);
 
-        // Simulate UUIDv7-suffix collision: another session "reuses"
-        // the same short, but with a different id. We can't make
-        // `create` reliably collide, so we craft the on-disk state
-        // directly: a new session dir at the freed short with a
-        // freshly-minted record id, then surface it to the loader by
-        // re-opening (self-heal picks it up as an orphan).
+        // `create` cannot be made to collide reliably, so the on-disk state is written directly.
         let new_id = SessionId::from(uuid::Uuid::from_u128(0xFACE_FEED));
         assert_ne!(new_id, stale_id, "test setup: ids must differ");
         let sessions_dir = loader_dir(&tmp).as_utf8_path().join("sessions");
@@ -4721,16 +4443,13 @@ mod tests {
         .unwrap();
 
         let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
-        // The new session is in the index under the reused short.
         assert_eq!(
             loader.index.short_to_id.get(&stale_short).copied(),
             Some(new_id),
         );
 
-        // Stale-key save must refuse: id mismatch, not just short presence.
         let err = loader.save(&stale_key, &stale_record).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
-        // The squatting session's record on disk is untouched.
         let reread: Record = serde_json_lenient::from_reader(
             std::fs::File::open(dir.join("record.json").as_std_path()).unwrap(),
         )
@@ -4739,8 +4458,6 @@ mod tests {
         assert_eq!(reread.name.as_deref(), Some("squatter"));
     }
 
-    /// Saving a record with `name = None` removes the name mapping
-    /// without disturbing the short index.
     #[test]
     fn save_can_clear_name() {
         let tmp = TempDir::new().unwrap();
@@ -4752,16 +4469,9 @@ mod tests {
         loader.save(&key, &anonymized).unwrap();
 
         assert_eq!(loader.find_by_name("my-session").unwrap(), None);
-        // Session still reachable by id.
         assert_eq!(loader.find_by_id(key.id()).unwrap(), Some(key));
     }
 
-    // =================================================================
-    // Stale-key rejection on get / delete (id-strict, mirrors save)
-    // =================================================================
-
-    /// `get` against a stale key — for a session that's been deleted — must
-    /// refuse with `NotFound` rather than trying to read a now-absent record.
     #[test]
     fn get_against_stale_key_after_delete_errors_with_not_found() {
         let tmp = TempDir::new().unwrap();
@@ -4774,11 +4484,8 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
-    /// Plant the "reused short" scenario: create a session, delete it (freeing
-    /// its short), then write a *different* session (distinct id, name
-    /// "squatter") straight onto disk at the freed short and re-open the loader
-    /// so self-heal indexes it as an orphan. Returns the reopened loader, the
-    /// now-stale key of the deleted session, and the new session's id + short.
+    /// Deletes a session, then plants a different one ("squatter") at its freed short. Returns the
+    /// reopened loader, the stale key, and the new session's id and short.
     fn reused_short_scenario(tmp: &TempDir) -> (DiskLoader, DiskBoxKey, SessionId, String) {
         let mut loader = DiskLoader::new(loader_dir(tmp)).unwrap();
         let stale_key = loader.create(sample_record()).unwrap();
@@ -4786,8 +4493,7 @@ mod tests {
         loader.delete(&stale_key).unwrap();
         drop(loader);
 
-        // We can't make `create` reliably collide on the 20-bit short, so we
-        // craft the on-disk state directly at the freed short.
+        // `create` cannot be made to collide reliably on the 20-bit short.
         let new_id = SessionId::from(uuid::Uuid::from_u128(0xFACE_FEED));
         assert_ne!(new_id, *stale_key.id(), "test setup: ids must differ");
         let dir = loader_dir(tmp)
@@ -4813,9 +4519,6 @@ mod tests {
         (loader, stale_key, new_id, stale_short)
     }
 
-    /// `get` against a stale key whose short has been *reused* by a different
-    /// session must refuse — otherwise a stale caller reads the unrelated
-    /// session's record. The check is id-strict, not just short-presence.
     #[test]
     fn get_against_stale_key_with_reused_short_errors_with_not_found() {
         let tmp = TempDir::new().unwrap();
@@ -4825,10 +4528,6 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
-    /// `delete` against a stale key whose short was reused must refuse and
-    /// leave the session that inherited the short fully intact — its index
-    /// entry, its `record.json`, and its dir. Without the id-strict guard the
-    /// stale delete would deindex and `remove_dir_all` the wrong session.
     #[test]
     fn delete_against_stale_key_with_reused_short_leaves_new_session_intact() {
         let tmp = TempDir::new().unwrap();
@@ -4837,8 +4536,6 @@ mod tests {
         let err = loader.delete(&stale_key).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
 
-        // The squatting session is untouched: still indexed, record readable,
-        // dir on disk.
         let new_key = loader
             .find_by_id(&new_id)
             .unwrap()
@@ -4852,15 +4549,6 @@ mod tests {
             "the reused-short session's dir must not be removed",
         );
     }
-
-    // =================================================================
-    // self-heal on DiskLoader::new
-    // =================================================================
-    //
-    // Each crash scenario is simulated by direct filesystem
-    // manipulation — we never go through the Loader API to corrupt
-    // state, because the API guarantees consistency. We're testing
-    // the on-disk recovery.
 
     fn short_of(key: &DiskBoxKey) -> String {
         key.dir_key.to_string()
@@ -4899,7 +4587,6 @@ mod tests {
         drop(loader);
 
         let before = read_index_bytes(&root);
-        // Re-opening over a consistent state must not touch index.json.
         let _ = DiskLoader::new(root.clone()).unwrap();
         let after = read_index_bytes(&root);
         assert_eq!(before, after, "index.json was rewritten on a clean state");
@@ -4916,9 +4603,6 @@ mod tests {
         let id = *key.id();
         drop(loader);
 
-        // Simulate a crash mid-delete: tombstone present (in the
-        // *parent* sessions dir, not inside the session dir),
-        // index entry still there, dir still there.
         let dir = session_dir_path(&root, &short);
         let marker = tombstone_path(&root, &short);
         std::fs::write(&marker, b"").unwrap();
@@ -4943,9 +4627,6 @@ mod tests {
         let id = *key.id();
         drop(loader);
 
-        // Simulate a half-deleted session WITHOUT a tombstone: the
-        // session dir was removed but the index entry remained
-        // (e.g. someone hand-deleted the dir).
         std::fs::remove_dir_all(session_dir_path(&root, &short)).unwrap();
 
         let loader = DiskLoader::new(root).unwrap();
@@ -4964,15 +4645,11 @@ mod tests {
         let id = *key.id();
         drop(loader);
 
-        // Simulate a crash mid-create: record.json on disk, but the
-        // index doesn't know about it. We rewrite the index to a
-        // default empty Index.
         let sessions_dir = root.as_utf8_path().join("sessions");
         let empty = serde_json_lenient::to_vec(&Index::default()).unwrap();
         std::fs::write(sessions_dir.join("index.json").as_std_path(), empty).unwrap();
 
         let loader = DiskLoader::new(root).unwrap();
-        // The orphan was re-indexed: it's reachable by id and name.
         let key2 = loader.find_by_id(&id).unwrap().expect("re-indexed");
         assert_eq!(short_of(&key2), short);
         assert_eq!(loader.find_by_name("my-session").unwrap(), Some(key2),);
@@ -4983,18 +4660,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = loader_dir(&tmp);
 
-        // First session: created normally, claims "my-session".
         let mut loader = DiskLoader::new(root.clone()).unwrap();
         let a_key = loader.create(sample_record()).unwrap();
         let a_id = *a_key.id();
         drop(loader);
 
-        // Manually plant an orphan session in a sibling dir that ALSO
-        // claims name = "my-session", with a distinct id so the ids
-        // don't collide. The short is intentionally NOT in the format
-        // `create()` produces (5 lowercase hex chars), so the test
-        // can never collide with the real session's dir even on an
-        // unlucky UUIDv7 suffix.
+        // The short is not in the format `create()` produces, so it cannot collide with the real
+        // session's dir.
         let orphan_short = "zzzzz";
         let orphan_dir = root.as_utf8_path().join("sessions").join(orphan_short);
         std::fs::create_dir_all(orphan_dir.as_std_path()).unwrap();
@@ -5005,11 +4677,8 @@ mod tests {
         std::fs::write(record_file.as_std_path(), buf).unwrap();
 
         let loader = DiskLoader::new(root.clone()).unwrap();
-        // The original (indexed) session still resolves; the orphan is
-        // not in the index.
         assert_eq!(loader.find_by_id(&a_id).unwrap(), Some(a_key));
         assert_eq!(loader.find_by_id(&orphan_record.id).unwrap(), None);
-        // The orphan dir is left on disk for manual triage.
         assert!(
             session_dir_path(&root, orphan_short).exists(),
             "orphan dir should be preserved for triage",
@@ -5021,15 +4690,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = loader_dir(&tmp);
 
-        // First session: created normally, claims "my-session".
         let mut loader = DiskLoader::new(root.clone()).unwrap();
         let a_key = loader.create(sample_record()).unwrap();
         let a_id = *a_key.id();
         drop(loader);
 
-        // Plant an orphan whose name differs from the live one only in
-        // ASCII case. The short is outside `create()`'s format so it can
-        // never collide with the real session's dir.
+        // The short is outside `create()`'s format, so it cannot collide with the real session's
+        // dir.
         let orphan_short = "zzzzz";
         let orphan_dir = root.as_utf8_path().join("sessions").join(orphan_short);
         std::fs::create_dir_all(orphan_dir.as_std_path()).unwrap();
@@ -5041,13 +4708,9 @@ mod tests {
         std::fs::write(record_file.as_std_path(), buf).unwrap();
 
         let loader = DiskLoader::new(root.clone()).unwrap();
-        // The live session still resolves; the case-colliding orphan is not
-        // indexed. Its name resolves to the live session under the
-        // case-insensitive lookup, not to the orphan.
         assert_eq!(loader.find_by_id(&a_id).unwrap(), Some(a_key.clone()));
         assert_eq!(loader.find_by_id(&orphan_record.id).unwrap(), None);
         assert_eq!(loader.find_by_name("MY-SESSION").unwrap(), Some(a_key));
-        // The orphan dir is left on disk for manual triage.
         assert!(
             session_dir_path(&root, orphan_short).exists(),
             "orphan dir should be preserved for triage",
@@ -5064,8 +4727,6 @@ mod tests {
         let short = short_of(&key);
         drop(loader);
 
-        // Simulate a crash mid-rename: record.json has the NEW name,
-        // index.json still has the OLD name.
         let dir = session_dir_path(&root, &short);
         let record_file = dir.join("record.json");
         let buf = std::fs::read(&record_file).unwrap();
@@ -5074,8 +4735,6 @@ mod tests {
         std::fs::write(&record_file, serde_json_lenient::to_vec(&record).unwrap()).unwrap();
 
         let loader = DiskLoader::new(root).unwrap();
-        // The index is reconciled: the new name resolves, the old one
-        // does not.
         let resolved = loader.find_by_name("after-rename").unwrap();
         assert!(resolved.is_some(), "new name should resolve");
         assert_eq!(loader.find_by_name("my-session").unwrap(), None);
@@ -5092,26 +4751,17 @@ mod tests {
         let id = *key.id();
         drop(loader);
 
-        // Crash mid-delete BEFORE the index flush: tombstone on disk
-        // (in the parent sessions dir), index entry still present,
-        // dir intact.
         let dir = session_dir_path(&root, &short);
         std::fs::write(tombstone_path(&root, &short), b"").unwrap();
 
         let loader = DiskLoader::new(root.clone()).unwrap();
-        // Pass A reaps the dir AND clears the index entry; pass B has
-        // nothing to do for this short.
         assert!(!dir.exists(), "dir should be reaped");
         assert_eq!(loader.find_by_id(&id).unwrap(), None);
         assert_eq!(loader.find_by_name("my-session").unwrap(), None);
     }
 
-    /// Simulates `remove_dir_all` having partially completed before a
-    /// crash: with the *external* tombstone design, the marker is in
-    /// the parent dir and `remove_dir_all` never touches it. Even if
-    /// `record.json` (the file that would otherwise let pass C
-    /// re-index the dir as an orphan) is still on disk, the marker
-    /// drives a deterministic reap.
+    /// The tombstone sits in the parent dir, so `remove_dir_all` never touches it. It drives the
+    /// reap even when `record.json` remains.
     #[test]
     fn self_heal_reaps_even_when_record_still_present_during_partial_remove() {
         let tmp = TempDir::new().unwrap();
@@ -5123,10 +4773,6 @@ mod tests {
         let id = *key.id();
         drop(loader);
 
-        // Drop the index entry to simulate "delete had flushed the
-        // index" — but DO leave the dir + record.json on disk to
-        // simulate "remove_dir_all crashed mid-walk". The external
-        // tombstone is also present.
         let sessions_dir = root.as_utf8_path().join("sessions");
         let empty = serde_json_lenient::to_vec(&Index::default()).unwrap();
         std::fs::write(sessions_dir.join("index.json").as_std_path(), empty).unwrap();
@@ -5138,17 +4784,13 @@ mod tests {
         );
 
         let loader = DiskLoader::new(root).unwrap();
-        // Pass A reaps the dir even though record.json was still there.
-        // Pass C is consequently not tempted to "undelete" the orphan.
         assert!(!dir.exists(), "dir should be reaped");
         assert_eq!(loader.find_by_id(&id).unwrap(), None);
         assert_eq!(loader.find_by_name("my-session").unwrap(), None);
     }
 
-    /// Regression guard for the marker location: `delete()` must put
-    /// the tombstone in the *parent* sessions/ dir (so it survives
-    /// `remove_dir_all`). After a successful delete, the marker must
-    /// be cleaned up too.
+    /// `delete()` puts the tombstone in the parent sessions dir so it survives `remove_dir_all`,
+    /// and removes it after a successful delete.
     #[test]
     fn delete_writes_external_tombstone_and_cleans_it_up() {
         let tmp = TempDir::new().unwrap();
@@ -5162,9 +4804,6 @@ mod tests {
 
         loader.delete(&key).unwrap();
 
-        // After a successful delete, neither location should have a
-        // marker — the external one was removed at the end of delete,
-        // and the internal one was never written.
         assert!(!marker.exists(), "external tombstone should be cleaned up");
         assert!(
             !inside.exists(),
@@ -5172,18 +4811,12 @@ mod tests {
         );
     }
 
-    /// Pass A's `NotFound` branch: a tombstone for a short whose session
-    /// dir is already gone (e.g. someone hand-deleted it after the
-    /// marker was written but before self-heal ran).
     #[test]
     fn self_heal_reaps_orphan_tombstone_without_session_dir() {
         let tmp = TempDir::new().unwrap();
         let root = loader_dir(&tmp);
 
-        // Manually plant a tombstone marker pointing at a short that
-        // doesn't exist as a dir. The short matches the
-        // create()-produced format (5 lowercase hex) so `is_valid_short`
-        // accepts it.
+        // The short has the format `create()` produces, so `is_valid_short` accepts it.
         let _ = DiskLoader::new(root.clone()).unwrap();
         let orphan_short = "abcde";
         let marker = tombstone_path(&root, orphan_short);
@@ -5200,8 +4833,6 @@ mod tests {
         );
     }
 
-    /// Self-heal must reap every tombstone in one pass, not just the
-    /// first one it encounters.
     #[test]
     fn self_heal_reaps_multiple_tombstones_in_one_pass() {
         let tmp = TempDir::new().unwrap();
@@ -5239,9 +4870,7 @@ mod tests {
         assert_eq!(loader.find_by_id(key_b.id()).unwrap(), None);
     }
 
-    /// The delta-baseline sidecar is absent until stored, then round-trips
-    /// its payload verbatim — the bytes are opaque to the store, so what
-    /// went in must come out untouched.
+    /// The store treats the sidecar payload as opaque bytes.
     #[test]
     fn delta_baseline_sidecar_round_trips_and_is_absent_until_stored() {
         let tmp = TempDir::new().unwrap();
@@ -5257,7 +4886,6 @@ mod tests {
             Some(payload.as_slice())
         );
 
-        // A rewrite replaces the payload; the sidecar holds one baseline.
         let payload2 = br#"{"version":1,"baseline":[]}"#;
         loader.store_delta_baseline(&key, payload2).unwrap();
         assert_eq!(
@@ -5266,9 +4894,6 @@ mod tests {
         );
     }
 
-    /// A stale key — one whose session has been deleted — is `NotFound` on
-    /// both sidecar operations, matching `save`'s semantics: neither call
-    /// may touch a directory the index no longer owns.
     #[test]
     fn delta_baseline_sidecar_rejects_a_stale_key() {
         let tmp = TempDir::new().unwrap();
@@ -5286,13 +4911,9 @@ mod tests {
         );
     }
 
-    // ---- Box names: one name, many records
-    // ----
-
     use crate::core::record::{ExitEnding, RecordState, StopEnding};
     use proptest::prelude::*;
 
-    /// A running record named `name`.
     fn named(name: &str) -> Record {
         let mut record = sample_record();
         record.name = Some(name.to_string());
@@ -5300,7 +4921,6 @@ mod tests {
         record
     }
 
-    /// Puts the box at `key` in `state` through the store.
     fn set_state(loader: &mut DiskLoader, key: &DiskBoxKey, state: RecordState) {
         let mut record = loader.get(key).unwrap().record;
         record.set_state(state);
@@ -5315,7 +4935,6 @@ mod tests {
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     }
 
-    /// Every retained record of the store, read through it.
     fn all_records(loader: &DiskLoader) -> Vec<(DiskBoxKey, Record)> {
         loader
             .keys()
@@ -5326,12 +4945,10 @@ mod tests {
             .collect()
     }
 
-    /// The events of the box at `key`, in file order.
     fn events_of(loader: &DiskLoader, key: &DiskBoxKey) -> Vec<BoxEvent> {
         loader.get(key).unwrap().read_events_from(0).unwrap().events
     }
 
-    /// BOX-004: no two running records share a name under ASCII case.
     fn assert_running_names_unique(loader: &DiskLoader) {
         let running: Vec<String> = all_records(loader)
             .into_iter()
@@ -5342,8 +4959,7 @@ mod tests {
         assert_eq!(unique.len(), running.len(), "running names: {running:?}");
     }
 
-    /// One operation on one host's boxes. A box is picked by its position
-    /// among the retained records, modulo their count.
+    /// A box is picked by its position among the retained records, modulo their count.
     #[derive(Debug, Clone)]
     enum NameOp {
         Create { name: usize, fresh: bool },
@@ -5369,8 +4985,6 @@ mod tests {
         ]
     }
 
-    /// Any record other than `except`, in any state, whose name folds to
-    /// `name`: the records that refuse a written name.
     fn model_any_holder(loader: &DiskLoader, name: &str, except: Option<SessionId>) -> bool {
         all_records(loader).into_iter().any(|(key, r)| {
             Some(*key.id()) != except
@@ -5380,8 +4994,8 @@ mod tests {
         })
     }
 
-    /// Gives the record at `key` the name `name` past every name check,
-    /// as a store written before BOX-007 can hold two boxes of one name.
+    /// Gives the record at `key` the name `name` past every name check, so one name can sit on two
+    /// boxes.
     fn force_name(loader: &mut DiskLoader, key: &DiskBoxKey, name: &str) {
         let mut record = loader.get(key).unwrap().record;
         record.name = Some(name.to_string());
@@ -5391,7 +5005,6 @@ mod tests {
         loader.flush_index().unwrap();
     }
 
-    /// The running record other than `except` whose name folds to `name`.
     fn model_holder(
         loader: &DiskLoader,
         name: &str,
@@ -5409,8 +5022,6 @@ mod tests {
             .map(|(key, _)| *key.id())
     }
 
-    /// Applies `op`, and checks its outcome against what BOX-004, BOX-010
-    /// and BOX-163 allow.
     fn apply_name_op(loader: &mut DiskLoader, op: &NameOp) {
         let retained = all_records(loader);
         let pick = |i: usize| retained.get(i % retained.len().max(1)).cloned();
@@ -5418,7 +5029,6 @@ mod tests {
             NameOp::Create { name, fresh } => {
                 let base = NAME_POOL[name];
                 let name = if fresh {
-                    // BOX-163: the smallest `n` no retained record uses.
                     let n = (1..=retained.len() + 1)
                         .find(|n| {
                             !retained.iter().any(|(_, r)| {
@@ -5432,7 +5042,6 @@ mod tests {
                 } else {
                     base.to_string()
                 };
-                // BOX-007: any retained record of the name refuses it.
                 let held = model_any_holder(loader, &name, None);
                 let got = loader.create(named(&name));
                 if held {
@@ -5494,9 +5103,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
-        /// BOX-004, BOX-007: over every sequence of create, stop, exit,
-        /// resume, rename and reap on one host, no two running boxes share
-        /// a name, and a written name that any retained box has is refused.
         #[test]
         fn name_unique_among_running_on_host_reusable_after_stop(
             ops in prop::collection::vec(name_op(), 1..24),
@@ -5507,16 +5113,12 @@ mod tests {
                 apply_name_op(&mut loader, op);
                 assert_running_names_unique(&loader);
             }
-            // The invariant holds for the index a later start reads.
             drop(loader);
             let loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
             assert_running_names_unique(&loader);
         }
     }
 
-    /// BOX-004, BOX-007 by example: a stopped or exited box keeps its
-    /// name, and a new box cannot take it. Once the box is reaped, the
-    /// name is free.
     #[test]
     fn name_unique_among_running_on_host_reusable_after_stop_by_example() {
         let tmp = TempDir::new().unwrap();
@@ -5541,9 +5143,6 @@ mod tests {
         );
     }
 
-    /// A store written before BOX-007 can keep a stopped box and a running
-    /// box of one name. Resuming the stopped one while the other runs is
-    /// refused.
     #[test]
     fn resume_of_a_legacy_shared_name_is_refused_while_another_runs() {
         let tmp = TempDir::new().unwrap();
@@ -5559,35 +5158,26 @@ mod tests {
         assert_eq!(loader.get(&first).unwrap().record.status, BoxState::Stopped);
     }
 
-    /// BOX-005, the task's proof: two boxes named `dev` are retained, and
-    /// the running one answers. With none running, the latest answers.
     #[test]
     fn unqualified_name_resolves_running_else_latest() {
         let tmp = TempDir::new().unwrap();
         let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
         assert_eq!(loader.find_by_name("dev").unwrap(), None);
 
-        // BOX-007 keeps a store from filing two boxes of one name, but a
-        // store written before it can hold them.
         let older = loader.create(named("dev")).unwrap();
         set_state(&mut loader, &older, stopped());
         let newer = loader.create(named("newer")).unwrap();
         force_name(&mut loader, &newer, "dev");
-        // The newer box runs: it answers.
         assert_eq!(loader.find_by_name("dev").unwrap(), Some(newer.clone()));
 
-        // Only the older box runs: it answers, though it is not the latest.
         set_state(&mut loader, &newer, exited());
         set_state(&mut loader, &older, RecordState::Running);
         assert_eq!(loader.find_by_name("dev").unwrap(), Some(older.clone()));
         assert_eq!(loader.find_by_name("DEV").unwrap(), Some(older.clone()));
 
-        // None runs: the most recently created answers.
         set_state(&mut loader, &older, stopped());
         assert_eq!(loader.find_by_name("dev").unwrap(), Some(newer.clone()));
 
-        // A stopped `Dev` does not hide a running `dev`: case folds
-        // first, and the running box answers for either case.
         let upper = loader.create(named("upper")).unwrap();
         force_name(&mut loader, &upper, "Dev");
         set_state(&mut loader, &upper, stopped());
@@ -5595,20 +5185,15 @@ mod tests {
         assert_eq!(loader.find_by_name("Dev").unwrap(), Some(older.clone()));
         assert_eq!(loader.find_by_name("dev").unwrap(), Some(older.clone()));
 
-        // None runs: the exact case breaks the tie, then the latest wins.
         set_state(&mut loader, &older, stopped());
         assert_eq!(loader.find_by_name("Dev").unwrap(), Some(upper));
         assert_eq!(loader.find_by_name("dev").unwrap(), Some(newer.clone()));
 
-        // The answer survives a restart, which rebuilds the index.
         drop(loader);
         let loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
         assert_eq!(loader.find_by_name("dev").unwrap(), Some(newer));
     }
 
-    /// An index written before names were shared keyed its names on the
-    /// name. A start reads it, drops that map, and rebuilds the names from
-    /// the records.
     #[test]
     fn unqualified_name_resolves_running_else_latest_after_a_legacy_index() {
         let tmp = TempDir::new().unwrap();
@@ -5673,12 +5258,10 @@ mod tests {
         let value: serde_json_lenient::Value = serde_json_lenient::from_str(&text).unwrap();
         assert_eq!(value["format_version"], INDEX_FORMAT_VERSION, "{text}");
 
-        // This build still opens what it wrote.
         let loader = DiskLoader::new(root).unwrap();
         assert_eq!(loader.find_by_name("dev").unwrap(), Some(named_key));
     }
 
-    /// Every path under `root` with its mode and, for a file, its bytes.
     #[cfg(unix)]
     fn snapshot_tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, u32, Option<Vec<u8>>)> {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5698,9 +5281,6 @@ mod tests {
         out
     }
 
-    /// A store whose index a newer build wrote is refused on both open
-    /// paths, before any write: the tree keeps its bytes, its entries and
-    /// its modes, a loose mode the open would tighten included.
     #[cfg(unix)]
     #[test]
     fn store_refuses_a_newer_format_and_changes_nothing() {
@@ -5739,8 +5319,6 @@ mod tests {
         assert_eq!(snapshot_tree(root.as_utf8_path().as_std_path()), before);
     }
 
-    /// The text a person reads for a newer state format: it names the
-    /// state dir and both versions, and the next step.
     #[test]
     fn newer_state_format_refusal_text_is_pinned() {
         let refusal = NewerStateFormat {
@@ -5754,7 +5332,6 @@ mod tests {
              nothing. Install the newer min, then run your command again."
         );
         assert!(refusal.to_string().starts_with(NEWER_STATE_FORMAT_LEAD));
-        // An open with no index passes the check.
         let tmp = TempDir::new().unwrap();
         check_state_format(camino::Utf8Path::from_path(tmp.path()).unwrap()).unwrap();
     }
@@ -5762,9 +5339,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
-        /// BOX-010: a successful rename leaves the id, the spec and the
-        /// filesystem path as they were, keeps every earlier event, and
-        /// appends exactly one `renamed` event with the old and new names.
         #[test]
         fn rename_changes_only_alias_and_records_event(
             names in prop::collection::vec(0..3usize, 1..8),
@@ -5805,7 +5379,6 @@ mod tests {
                 prop_assert_eq!(&events_after[..events_before.len()], &events_before[..]);
                 let added = &events_after[events_before.len()..];
                 if before.record().name.as_deref() == Some(new_name) {
-                    // A rename to the current name changes nothing.
                     prop_assert!(added.is_empty());
                 } else {
                     prop_assert_eq!(added.len(), 1);
@@ -5823,10 +5396,6 @@ mod tests {
         }
     }
 
-    /// BOX-007, BOX-010: a rename to a name another box on the host has,
-    /// in any state, is refused with exit 2, naming the holder. A rename
-    /// to `self` is refused with exit 2. The box, its name and its events
-    /// stay as they were.
     #[test]
     fn rename_to_running_held_name_or_self_refused_exit2_names_holder() {
         let tmp = TempDir::new().unwrap();
@@ -5838,8 +5407,6 @@ mod tests {
         let records_before = all_records(&loader);
         let events_before = events_of(&loader, &renamed);
 
-        // Held by a running box, under any case, and whatever state the
-        // renamed box is in.
         for (state, new_name) in [(RecordState::Running, "dev"), (stopped(), "DEV")] {
             set_state(&mut loader, &renamed, state);
             let err = loader.rename(&renamed, new_name.to_string()).unwrap_err();
@@ -5864,7 +5431,6 @@ mod tests {
         }
         set_state(&mut loader, &renamed, RecordState::Running);
 
-        // `self`, in any case.
         for reserved in ["self", "SELF"] {
             let err = loader.rename(&renamed, reserved.to_string()).unwrap_err();
             let refusal = err
@@ -5880,11 +5446,9 @@ mod tests {
             assert!(err.to_string().contains("`self`"), "{err}");
         }
 
-        // Nothing changed: every record and the renamed box's events.
         assert_eq!(all_records(&loader), records_before);
         assert_eq!(events_of(&loader, &renamed), events_before);
 
-        // A name only a stopped box keeps is not free either.
         let err = loader.rename(&renamed, "API".to_string()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert_eq!(
@@ -5900,8 +5464,6 @@ mod tests {
         assert_eq!(all_records(&loader), records_before);
     }
 
-    /// BOX-007: a create refuses a written name that a stopped or exited
-    /// box keeps, under any case, and files nothing.
     #[test]
     fn create_refuses_a_written_name_a_stopped_box_has() {
         let tmp = TempDir::new().unwrap();
@@ -5926,7 +5488,6 @@ mod tests {
         );
     }
 
-    /// One operation on box ids for `nothing_keys_on_box_name`.
     #[derive(Debug, Clone)]
     enum KeyOp {
         Create(usize),
@@ -5937,9 +5498,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
-        /// BOX-143: every record, event and index entry is keyed on the box
-        /// id. An id-addressed read gives the same box before and after any
-        /// rename, and a name lookup finds a box only by its current alias.
         #[test]
         fn nothing_keys_on_box_name(
             ops in prop::collection::vec(
@@ -5955,7 +5513,6 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             let root = loader_dir(&tmp);
             let mut loader = DiskLoader::new(root.clone()).unwrap();
-            // Every box ever created, by id, with its directory.
             let mut boxes: Vec<(DiskBoxKey, DaemonAbsPath)> = Vec::new();
             for op in ops {
                 match op {
@@ -5981,7 +5538,6 @@ mod tests {
                     KeyOp::Rename(..) | KeyOp::Stop(_) => {}
                 }
                 for (key, workspace) in &boxes {
-                    // Id-addressed reads give this box, whatever its name.
                     prop_assert_eq!(loader.find_by_id(key.id()).unwrap(), Some(key.clone()));
                     let object = loader.get(key).unwrap();
                     prop_assert_eq!(&object.record().id, key.id());
@@ -5989,7 +5545,6 @@ mod tests {
                     for event in events_of(&loader, key) {
                         prop_assert_eq!(&event.box_id, key.id());
                     }
-                    // A name lookup finds a box only under its current alias.
                     let current = object.record().name.clone().unwrap();
                     for name in pool {
                         if let Some(found) = loader.find_by_name(name).unwrap() {

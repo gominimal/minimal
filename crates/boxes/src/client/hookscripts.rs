@@ -1,38 +1,18 @@
-//! Resolving and validating external lifecycle-hook scripts on the
-//! client, before they are uploaded to the daemon.
+//! Resolves and validates external lifecycle-hook scripts on the client before upload.
 //!
-//! An external script is declared as a relative path. What it is
-//! relative *to* depends on who declared it, and that can't be settled
-//! when the file is parsed — the same [`LifecycleHook`] type is
-//! deserialized from a loadout and from a project's `minimal.toml`. So
-//! the anchor is resolved here, from the hook's recorded
-//! [`Source`], at the point the script is staged:
-//!
-//! | Source | Anchor |
-//! |---|---|
-//! | [`Source::UserLoadout`] | `<config>/minimal/loadouts/<name>/` |
-//! | [`Source::Project`] | the project root |
-//!
-//! Validation runs on the client so a mistyped path fails locally and
-//! immediately, naming the file, rather than surfacing partway through
-//! an activation that has already created a session on the daemon.
-//!
-//! [`LifecycleHook`]: crate::core::lifecyclehook::LifecycleHook
-//! [`Source::UserLoadout`]: crate::core::source::Source::UserLoadout
-//! [`Source::Project`]: crate::core::source::Source::Project
+//! A script's relative path is anchored by the hook's [`Source`]:
+//! `<config>/minimal/loadouts/<name>/` for a loadout, the project root for a project. Validation
+//! runs here so a bad path fails locally, before a session exists on the daemon.
 
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::core::lifecyclehook::{HookScript, HookScriptBody, staged_script_path};
 use crate::core::source::{Provenanced, ProvenancedHook, Source};
 
-/// Why an external hook script couldn't be staged.
+/// Why an external hook script could not be staged.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StageError {
-    /// The declaring source has no anchor on this machine — a loadout
-    /// whose script directory is missing, or a project path that isn't
-    /// present.
     #[error("hook script `{script}` from {declared_by}: no such directory `{anchor}`")]
     MissingAnchor {
         script: Utf8PathBuf,
@@ -40,8 +20,7 @@ pub enum StageError {
         anchor: Utf8PathBuf,
     },
 
-    /// A component of the path is a symlink. Rejected rather than
-    /// followed: a symlink is the one way a path that passes every
+    /// A component of the path is a symlink. A symlink is the one way a path that passes every
     /// other check can still resolve outside its anchor.
     #[error(
         "hook script `{script}` from {declared_by}: `{component}` is a symlink, which is not allowed"
@@ -52,7 +31,6 @@ pub enum StageError {
         component: Utf8PathBuf,
     },
 
-    /// The path doesn't exist under its anchor.
     #[error("hook script `{script}` from {declared_by}: no such file `{resolved}`")]
     NotFound {
         script: Utf8PathBuf,
@@ -60,7 +38,6 @@ pub enum StageError {
         resolved: Utf8PathBuf,
     },
 
-    /// The path exists but isn't a regular file.
     #[error("hook script `{script}` from {declared_by}: `{resolved}` is not a regular file")]
     NotAFile {
         script: Utf8PathBuf,
@@ -68,7 +45,6 @@ pub enum StageError {
         resolved: Utf8PathBuf,
     },
 
-    /// Stat failed for a reason other than absence.
     #[error("hook script `{script}` from {declared_by}: reading `{resolved}`: {source_err}")]
     Io {
         script: Utf8PathBuf,
@@ -81,33 +57,25 @@ pub enum StageError {
 
 /// Where each kind of contributor's external scripts are anchored.
 ///
-/// Both anchors are [`HostAbsPath`](paths::HostAbsPath): a script is
-/// read from the user's own filesystem, and it is resolved by walking
-/// down from the anchor, so an anchor that isn't a known-absolute host
-/// path would silently resolve against the process's working
-/// directory.
+/// Both anchors are [`HostAbsPath`](paths::HostAbsPath), because a relative anchor would silently
+/// resolve against the process's working directory.
 #[derive(Debug, Clone)]
 pub struct ScriptAnchors {
-    /// The user's loadouts directory. A loadout named `dev` anchors its
-    /// scripts at `<loadouts_dir>/dev/`.
+    /// A loadout named `dev` anchors its scripts at `<loadouts_dir>/dev/`.
     pub loadouts_dir: paths::HostAbsPath,
-    /// The project root, for hooks declared in `minimal.toml`.
     pub project_root: paths::HostAbsPath,
 }
 
 impl ScriptAnchors {
-    /// The directory `source`'s scripts resolve against, or `None` for
-    /// a source that cannot declare scripts.
+    /// The directory `source`'s scripts resolve against, or `None` for a source that cannot
+    /// declare scripts.
     #[must_use]
     pub fn for_source(&self, source: &Source) -> Option<paths::HostAbsPath> {
         match source {
-            // `Source::loadout_dir` applies the same guard
-            // `staged_script_path` does, for the same reason: the name is
-            // joined into a path that is then read from, so it has to be a
-            // component that stays put. A name it rejects has no anchor, so
-            // its scripts never stage — and the daemon would refuse to read
-            // them anyway. It is also what `$LOADOUT_ROOT` resolves to, so a
-            // loadout's scripts and its patch sources share one directory.
+            // `Source::loadout_dir` rejects a loadout name that is not a single path component,
+            // as `staged_script_path` does. Such a name has no anchor, so its scripts never stage.
+            // `$LOADOUT_ROOT` resolves to the same directory, so a loadout's scripts and patch
+            // sources share it.
             Source::UserLoadout { .. } => source.loadout_dir(&self.loadouts_dir),
             Source::Project { .. } => Some(self.project_root.clone()),
             Source::Package { .. } => None,
@@ -118,26 +86,19 @@ impl ScriptAnchors {
 /// One external script resolved on the host and ready to upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedScript {
-    /// Absolute host path to read the script from.
     pub host_path: Utf8PathBuf,
-    /// Path within the session's staged-hooks directory, from
-    /// [`staged_script_path`]. The daemon reconstructs this same value
-    /// from the hook's source, so the two sides agree without a
-    /// manifest.
+    /// Path within the session's staged-hooks directory, from [`staged_script_path`]. The daemon
+    /// recomputes the same value from the hook's source.
     pub staged: Utf8PathBuf,
 }
 
 /// Resolve and validate every external script the given hooks declare.
 ///
-/// Inline scripts are skipped — their bodies travel inside the
-/// composition and need no file. Duplicates are collapsed: two hooks
-/// naming the same script from the same source upload once.
+/// Inline scripts are skipped. Two hooks naming the same script from the same source stage it once.
 ///
 /// # Errors
 ///
-/// Returns the first [`StageError`]. Failing on the first is
-/// deliberate: a broken script path is a typo to fix, and reporting
-/// them one at a time keeps the message pointed at a single file.
+/// Returns the first [`StageError`].
 pub fn stage_external_scripts(
     hooks: &[ProvenancedHook],
     anchors: &ScriptAnchors,
@@ -146,8 +107,7 @@ pub fn stage_external_scripts(
     for ph in hooks {
         let source = ph.source();
         let Some(anchor) = anchors.for_source(source) else {
-            // A package can't declare hooks and the gate denies any
-            // that appear, so there is nothing to resolve.
+            // The gate denies any package-sourced hook.
             continue;
         };
         let hook = ph.hook();
@@ -176,8 +136,7 @@ pub fn stage_external_scripts(
     Ok(out)
 }
 
-/// The staged path for `script`, or `None` when it is inline (or from a
-/// source that can't stage).
+/// The staged path for `script`, or `None` when it is inline or its source cannot stage.
 fn external_staged_path(source: &Source, script: &HookScript) -> Option<Utf8PathBuf> {
     match script.body() {
         HookScriptBody::Inline(_) => None,
@@ -187,13 +146,9 @@ fn external_staged_path(source: &Source, script: &HookScript) -> Option<Utf8Path
 
 /// Resolve `rel` under `anchor`, rejecting a symlink at any component.
 ///
-/// Each component is stat'd with `symlink_metadata` as the path is
-/// walked. Canonicalizing instead would *follow* symlinks — it can tell
-/// you where a path ends up, but not that it took a link to get there,
-/// which is exactly the thing being refused. `..` and absolute paths
-/// are already impossible here: `rel` comes from a
-/// [`ConfigRelPath`](paths::ConfigRelPath), which rejects both at
-/// construction.
+/// Each component is stat'd with `symlink_metadata` as the path is walked. Canonicalizing instead
+/// would follow symlinks and hide that a link was taken. `rel` comes from a
+/// [`ConfigRelPath`](paths::ConfigRelPath), which rejects `..` and absolute paths.
 fn resolve_under_anchor(
     anchor: &paths::HostAbsPath,
     rel: &Utf8Path,
@@ -203,10 +158,6 @@ fn resolve_under_anchor(
     let script = rel.to_owned();
     let anchor = anchor.as_utf8_path();
 
-    // Absence and unreadability are different problems, told apart here the
-    // same way the per-component walk below tells them apart: "no such
-    // directory" sends you to create it, an I/O error sends you to look at
-    // permissions or the filesystem.
     match std::fs::symlink_metadata(anchor.as_std_path()) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => {
@@ -256,9 +207,7 @@ fn resolve_under_anchor(
                 });
             }
         };
-        // Checked on every component, including the last: a symlinked
-        // leaf is just as capable of pointing outside the anchor as a
-        // symlinked directory partway down.
+        // Checked on the last component too: a symlinked leaf can point outside the anchor.
         if meta.file_type().is_symlink() {
             return Err(StageError::SymlinkComponent {
                 script,
@@ -283,8 +232,6 @@ mod tests {
     use crate::core::lifecyclehook::LifecycleHook;
 
     fn anchors(root: &Utf8Path) -> ScriptAnchors {
-        // `root` is a tempdir, so both joins are absolute by
-        // construction.
         ScriptAnchors {
             loadouts_dir: paths::HostAbsPath::try_new(root.join("loadouts")).unwrap(),
             project_root: paths::HostAbsPath::try_new(root.join("proj")).unwrap(),
@@ -309,7 +256,6 @@ mod tests {
         ProvenancedHook::new(h, source)
     }
 
-    /// Create `<root>/loadouts/dev/` and return it.
     fn make_loadout_dir(root: &Utf8Path) -> Utf8PathBuf {
         let d = root.join("loadouts").join("dev");
         std::fs::create_dir_all(d.as_std_path()).unwrap();
@@ -369,9 +315,6 @@ mod tests {
         );
     }
 
-    /// A symlinked leaf is refused even though it resolves to a real
-    /// file inside the anchor — following it is what's disallowed, not
-    /// where it happens to land.
     #[test]
     fn symlinked_script_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
@@ -395,8 +338,6 @@ mod tests {
         );
     }
 
-    /// A symlinked *directory* partway down is refused too — this is
-    /// the escape a leaf-only check would miss.
     #[test]
     fn symlinked_intermediate_directory_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
@@ -446,9 +387,6 @@ mod tests {
         assert!(matches!(err, StageError::NotAFile { .. }), "got: {err:?}");
     }
 
-    /// A loadout that declares an external script but has no script
-    /// directory gets a message naming the directory it should create,
-    /// not a bare "file not found".
     #[test]
     fn missing_loadout_script_directory_is_named() {
         let tmp = tempfile::tempdir().unwrap();
@@ -465,7 +403,6 @@ mod tests {
         assert!(err.to_string().contains("loadouts/dev"), "got: {err}");
     }
 
-    /// Two hooks naming the same script upload it once.
     #[test]
     fn duplicate_scripts_collapse() {
         let tmp = tempfile::tempdir().unwrap();
@@ -485,7 +422,6 @@ mod tests {
         );
     }
 
-    /// Every transition's script is staged, not just `on_activate`.
     #[test]
     fn all_four_transitions_are_staged() {
         let tmp = tempfile::tempdir().unwrap();
@@ -510,9 +446,6 @@ mod tests {
         );
     }
 
-    /// A package-sourced hook stages nothing rather than erroring —
-    /// the policy gate already denies it, so this path just has nothing
-    /// to do.
     #[test]
     fn package_sourced_hooks_stage_nothing() {
         let tmp = tempfile::tempdir().unwrap();

@@ -1,20 +1,8 @@
-//! The TPM key store against a real TPM.
+//! The TPM key store against a real TPM, named by `BEP_TPM_TCTI` (`swtpm` in CI, as
+//! `swtpm:host=localhost,port=2321`).
 //!
-//! * `a_tpm_key_is_fixed_exempt_from_lockout_and_needs_its_authorization`
-//!   generates the proxy's three keys in the TPM that `BEP_TPM_TCTI` names,
-//!   as `swtpm` in CI (`swtpm:host=localhost,port=2321`). It checks that the
-//!   TPM reports `fixedTPM`, `fixedParent` and `noDA` on each key. The
-//!   `fixedTPM` and `fixedParent` bits that the TPM reports are what stop
-//!   the TPM from duplicating the key. It signs and agrees through the TPM,
-//!   and checks each result in software. It loads each key again in a new
-//!   store from its key file and its authorization file alone. Last, it
-//!   checks that the TPM refuses the root key with another authorization
-//!   value, with the response code a noDA object gets, and that the root key
-//!   works again with its own authorization file.
-//!
-//! The test needs `tpm2-tools` and a TPM. It is ignored by default, and
-//! returns early when `BEP_TPM_TCTI` is not set, as the `_root_integration`
-//! proofs do on a host that cannot run them. Run it with
+//! The test needs `tpm2-tools` and a TPM. It is ignored by default and returns early when
+//! `BEP_TPM_TCTI` is not set. Run it with
 //! `BEP_TPM_TCTI=<tcti> cargo nextest run -p bep --run-ignored ignored-only
 //! a_tpm_key_is_fixed_exempt_from_lockout_and_needs_its_authorization`.
 
@@ -45,7 +33,6 @@ fn a_tpm_key_is_fixed_exempt_from_lockout_and_needs_its_authorization() {
         let key = store.generate(role).expect("generate in the TPM");
         assert!(!key.exportable());
 
-        // The public area the TPM wrote carries every custody attribute.
         let bytes = fs::read(store.key_path(role, Slot::Held)).expect("key file");
         let (public, _) = tpm::parse_public(&bytes).expect("public area");
         for bit in [
@@ -58,8 +45,6 @@ fn a_tpm_key_is_fixed_exempt_from_lockout_and_needs_its_authorization() {
         }
         assert_eq!(public.key, key.public());
 
-        // The authorization value is at least 128 bits, and only its user
-        // reads it.
         let auth_path = store.auth_path(role, Slot::Held);
         assert!(fs::read(&auth_path).expect("auth file").len() * 8 >= 128);
         let mode = fs::metadata(&auth_path).expect("meta").permissions().mode();
@@ -69,8 +54,6 @@ fn a_tpm_key_is_fixed_exempt_from_lockout_and_needs_its_authorization() {
         publics.push((role, key.public()));
     }
 
-    // A new store loads each key from its key file and authorization file
-    // alone.
     let names: Vec<String> = fs::read_dir(&store_dir)
         .expect("read dir")
         .map(|entry| {
@@ -97,13 +80,11 @@ fn a_tpm_key_is_fixed_exempt_from_lockout_and_needs_its_authorization() {
         use_key(*role, &key);
     }
 
-    // A wrong authorization value is refused, and does not lock the TPM out.
-    // The TPM answers TPM_RC_BAD_AUTH in session 1 (`0x000009a2`) only for
-    // an object with noDA. An object without it gets TPM_RC_AUTH_FAIL.
+    // The TPM answers TPM_RC_BAD_AUTH in session 1 (`0x000009a2`) only for an object with noDA.
+    // An object without it gets TPM_RC_AUTH_FAIL.
     let root_auth_path = store.auth_path(Role::Root, Slot::Held);
     let root_auth = fs::read(&root_auth_path).expect("root auth file");
-    // Every byte differs from the real value, so the wrong value can never
-    // equal it, whatever bytes the real value holds.
+    // Every byte differs from the real value, whatever bytes it holds.
     let wrong: Vec<u8> = root_auth.iter().map(|b| b ^ 0xa5).collect();
     fs::write(&root_auth_path, &wrong).expect("write");
     for _ in 0..5 {
@@ -117,8 +98,7 @@ fn a_tpm_key_is_fixed_exempt_from_lockout_and_needs_its_authorization() {
         }
     }
 
-    // The root key still works with its own authorization. Without noDA on
-    // the root key, the failures above count toward lockout.
+    // Without noDA on the root key, the failures above would count toward lockout.
     fs::write(&root_auth_path, &root_auth).expect("restore root auth file");
     let root = again.find(Role::Root).expect("load").expect("held");
     root.probe().expect("no lockout after wrong authorizations");

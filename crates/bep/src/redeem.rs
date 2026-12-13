@@ -1,65 +1,10 @@
-//! The redemption decision.
+//! The redemption decision: [`decide`] admits a sealed value or names the first [`Check`] that
+//! refused it.
 //!
-//! The proxy decides whether to redeem a sealed value in one pure function,
-//! [`decide`], over owned values. The TLS and socket shell does the I/O. It
-//! opens the value with [`crate::seal::open`], resolves the connection's
-//! source address to a box, and looks up the box the value names. It then
-//! gives the facts to [`decide`] as a [`Redemption`]. [`decide`] reads no
-//! clock, no socket and no key, so a property test and a Kani harness can
-//! cover every input.
-//!
-//! The box ids and the authority hosts are type parameters. The shell uses
-//! the box id strings and interns each host name. A Kani harness uses `u8`
-//! ids, so it can exhaust them.
-//!
-//! The checks run in a fixed order, and a refusal names the first check that
-//! failed, as a [`Check`]. [`Check::marker`] is the word the audit record
-//! carries for it:
-//!
-//! 1. The value decrypts under this host's proxy key.
-//! 2. The member carries a `mode` and a recognised `breadth`.
-//! 3. The connection's source is the box the value names. A source
-//!    in the `host_ip` cohort passes only when the named box is a live
-//!    `host_ip` box of this host. The admission then says
-//!    [`Attributed::Cohort`], and the audit records it `cohort_attributed`.
-//!    A value that [`crate::seal::open`] refuses as bound to another box id
-//!    is [`Unsealed::OtherBox`], and this check refuses it too.
-//! 4. The sending box's declared egress admits the connection authority.
-//! 5. The clock is before the value's expiry. A value that
-//!    [`crate::seal::open`] refuses as past its expiry is
-//!    [`Unsealed::Expired`], and this check refuses it too.
-//! 6. No revocation in force covers the value's box id.
-//! 7. The member's handle passes [`crate::handle::Handle::check`]: its
-//!    signature verifies under a registered client key, its `sub` and
-//!    `node_id` equal the value's box id and Box Host, the clock is before
-//!    its expiry, its `upstream` is within the current rule and its `inject`
-//!    equals the rule's. A sign-in reference's rule is the module.
-//!    The shell reads the handle from the opened member with
-//!    [`crate::handle::read_opened`], so the handle is sealed with the value.
-//!    The member gives the handle's kind: a `store` member is a store
-//!    handle, verified under a registered client key and resolved to the
-//!    store and identifier it names. A `signin` member is a sign-in
-//!    reference.
-//!    For a store handle, the shell gives the handle's `upstream` as the
-//!    bound set and the rule's authorities as the current set, so checks 8
-//!    to 10 read them where they read a module's host sets.
-//!    Check 9 also reads the handle's `upstream` itself, so a bound set
-//!    wider than the handle never widens where the value goes.
-//! 8. The connection's port is a declared port of the module's current host
-//!    set for that hostname. A hostname outside the current set is
-//!    not credentialed, so check 10 refuses it.
-//! 9. The connection authority is in the value's bound host set and in the
-//!    handle's `upstream`.
-//! 10. The connection authority is in the module's current host set
-//!     (BEP-021).
-//! 11. The request's `Host` header, and the authority of an absolute-form
-//!     request target, equal the connection authority (BEP-023).
-//!
-//! [`decide`] admits only when every check passes. The shell then
-//! substitutes the member's credential and forwards the request to the
-//! connection authority. A request that carries no sealed value goes to
-//! [`decide_plain`], which makes checks 4 and 11 alone. So the egress and
-//! request-authority checks hold whether or not a request carries a value.
+//! [`decide`] is a pure function over owned values. It reads no clock, socket or key, so a property
+//! test and a Kani harness can cover every input. The box ids and the authority hosts are type
+//! parameters, and a Kani harness uses `u8` ids so it can exhaust them. A request that carries no
+//! sealed value goes to [`decide_plain`], which makes only the egress and request-authority checks.
 
 use std::fmt;
 
@@ -103,39 +48,16 @@ pub enum Unsealed<B> {
 impl Unsealed<String> {
     /// Maps the result of [`crate::seal::open`] to the decryption fact.
     ///
-    /// A value that opens gives [`Unsealed::Opened`]. A value sealed to
-    /// another key, or one that does not decrypt, gives
-    /// [`Unsealed::Undecryptable`]. Only [`OpenError::NotOpenable`] says
-    /// that. [`OpenError::Unsupported`] says the header's type, algorithm or
-    /// key is not one this proxy reads, so it comes back unchanged. A member with a missing or unknown
-    /// breadth gives [`Unsealed::Unbounded`], so [`decide`] refuses it as
-    /// [`Check::UnboundedMember`]. A value bound to another box id gives
-    /// [`Unsealed::OtherBox`], so [`decide`] refuses it as
-    /// [`Check::CrossBox`], or as [`Check::NoLiveBox`] when the source
-    /// resolves to no live box. A value past its expiry gives
-    /// [`Unsealed::Expired`], so [`decide`] refuses it as [`Check::Expired`]
-    /// once the attribution and the declared egress pass.
-    ///
-    /// The shell binds the open to the box id that the source resolves to.
-    /// For an [`Attribution::OwnIp`] source, that is the sending box, so a
-    /// value from another `own_ip` box comes back as
+    /// The shell binds the open to the box id that the source resolves to. A cohort source resolves
+    /// to no single box, and [`crate::seal`] cannot read the value's box id before the open, so the
+    /// shell binds the open to each live cohort box in turn and keeps the first result that is not
     /// [`Unsealed::OtherBox`].
-    ///
-    /// An [`Attribution::HostIpCohort`] source resolves to no single box.
-    /// [`crate::seal`] has no call that reads the value's box id before the
-    /// open. So the shell binds the open to each live box of the cohort in
-    /// turn, and keeps the first result that is not [`Unsealed::OtherBox`].
-    /// That box is in the cohort, so the shell sets
-    /// [`Redemption::named_box_in_cohort`]. When every live box of the
-    /// cohort gives [`Unsealed::OtherBox`], the shell gives that, and
-    /// [`decide`] refuses it as [`Check::CrossBox`].
     ///
     /// # Errors
     ///
-    /// Every other [`OpenError`] comes back unchanged. Those refusals belong
-    /// to checks this module does not make, and the shell refuses on them.
-    /// A header with no `mode` does not parse, so it is
-    /// [`OpenError::Malformed`] before any decryption.
+    /// Every [`OpenError`] that is not mapped to a fact comes back unchanged, and the shell refuses
+    /// on it. [`OpenError::Unsupported`] is one of these and not [`Unsealed::Undecryptable`],
+    /// because it says the header's type, algorithm or key is one this proxy does not read.
     pub fn from_open(result: Result<Opened, OpenError>) -> Result<Self, OpenError> {
         match result {
             Ok(opened) => Ok(Self::Opened {
@@ -175,10 +97,9 @@ pub enum Attribution<B> {
     NoLiveBox,
     /// The source is the own address of this live `own_ip` box.
     OwnIp(B),
-    /// The source is the shared address of this host's live `host_ip`
-    /// boxes. It does not say which one. On an un-enrolled node, until
-    /// NET-132 and NET-133 are built, every VM-hosted box and the host shell
-    /// send from this address (see [`Redemption::named_box_in_cohort`]).
+    /// The source is the shared address of this host's live `host_ip` boxes. It does not say which
+    /// one. On an un-enrolled node every VM-hosted box and the host shell send from this address
+    /// (see [`Redemption::named_box_in_cohort`]).
     HostIpCohort,
 }
 
@@ -195,29 +116,22 @@ pub struct Authority<H> {
 
 /// One redemption, as the shell sees it.
 ///
-/// `I` is the injection form of a store handle. The shell uses [`Inject`].
-/// A Kani harness uses `u8` ids.
+/// `I` is the injection form of a store handle, and the shell uses [`Inject`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Redemption<B, H, I = Inject> {
     /// The decryption fact, with the named box and the member's bounds.
     pub unsealed: Unsealed<B>,
     /// The box the connection's source resolves to.
     pub attribution: Attribution<B>,
-    /// Whether the box the value names is a live box of this host behind
-    /// the cohort's shared address.
+    /// Whether the box the value names is a live box of this host behind the cohort's shared
+    /// address.
     ///
-    /// On an enrolled node, the shell sets this field only when the named
-    /// box is a live `host_ip` box of this host. Cross-box redemption
-    /// between `own_ip` boxes is then always refused.
-    ///
-    /// An un-enrolled node has an interim, until the per-box attachment
-    /// facts are built. Every VM-hosted box, `own_ip`
-    /// included, and the host shell send from one shared attachment. The
-    /// shell gives such a source as [`Attribution::HostIpCohort`]. It sets
-    /// this field when the named box is any live VM-hosted box of this
-    /// host. The admission is then audited `cohort_attributed`. The
-    /// cross-box and host-shell refusals do not hold in that interim. The
-    /// spec records this as a residual risk (T28, Gatehouse §6.10).
+    /// On an enrolled node, the shell sets this field only when the named box is a live `host_ip`
+    /// box, so cross-box redemption between `own_ip` boxes is always refused. On an un-enrolled
+    /// node every VM-hosted box, `own_ip` included, and the host shell send from one shared
+    /// attachment. The shell gives such a source as [`Attribution::HostIpCohort`] and sets this
+    /// field when the named box is any live VM-hosted box of this host. The cross-box and
+    /// host-shell refusals do not hold there, and the admission is audited `cohort_attributed`.
     pub named_box_in_cohort: bool,
     /// The clock reading for this request, in seconds since the Unix epoch.
     pub now: u64,
@@ -382,10 +296,8 @@ impl Decision {
         }
     }
 
-    /// Whether this decision admits a `host_ip` sender for another live
-    /// `host_ip` box of this host. This is the cohort flag for the
-    /// connection span: the forwarder records it as `cohort_attributed` on
-    /// the `box_connection` span.
+    /// Whether this decision admits a `host_ip` sender for another live `host_ip` box of this host.
+    /// The forwarder records it as `cohort_attributed` on the `box_connection` span.
     #[must_use]
     pub fn cohort_attributed(self) -> bool {
         matches!(
@@ -403,22 +315,19 @@ impl Decision {
 pub fn decide<B: PartialEq, H: PartialEq, I: PartialEq>(
     redemption: &Redemption<B, H, I>,
 ) -> Decision {
-    // BEP-019: only a value this host's key opens is redeemed.
     let (box_id, bounds, expiry) = match &redemption.unsealed {
         Unsealed::Undecryptable => return Decision::Refuse(Check::Undecryptable),
         Unsealed::Unbounded => return Decision::Refuse(Check::UnboundedMember),
-        // BEP-020: open refused the value as bound to another box id. The
-        // bounds are unknown, so the attribution check is the first that
-        // can fail.
+        // Open refused the value as bound to another box id. The bounds are unknown, so the
+        // attribution check is the first that can fail.
         Unsealed::OtherBox => {
             return Decision::Refuse(match redemption.attribution {
                 Attribution::NoLiveBox => Check::NoLiveBox,
                 Attribution::OwnIp(_) | Attribution::HostIpCohort => Check::CrossBox,
             });
         }
-        // BEP-024: open refused the value as past its expiry. The open was
-        // bound to the box the source resolves to, so only the source or the
-        // declared egress can fail first.
+        // Open refused the value as past its expiry. The open was bound to the box the source
+        // resolves to, so only the source or the declared egress can fail first.
         Unsealed::Expired => {
             return Decision::Refuse(match redemption.attribution {
                 Attribution::NoLiveBox => Check::NoLiveBox,
@@ -437,11 +346,9 @@ pub fn decide<B: PartialEq, H: PartialEq, I: PartialEq>(
             expiry,
         } => (box_id, bounds, *expiry),
     };
-    // BEP-058: a member with no mode or no recognised breadth is refused.
     let (Some(mode), Some(breadth)) = (bounds.mode, bounds.breadth) else {
         return Decision::Refuse(Check::UnboundedMember);
     };
-    // BEP-020: the source must be the named box, or the cohort it is in.
     let attributed = match &redemption.attribution {
         Attribution::NoLiveBox => return Decision::Refuse(Check::NoLiveBox),
         Attribution::OwnIp(sender) if sender == box_id => Attributed::OwnBox,
@@ -450,30 +357,26 @@ pub fn decide<B: PartialEq, H: PartialEq, I: PartialEq>(
             return Decision::Refuse(Check::CrossBox);
         }
     };
-    // BEP-022: the box reaches only what its declared egress admits.
     let authority = &redemption.authority;
     if !redemption.egress.contains(authority) {
         return Decision::Refuse(Check::OutsideDeclaredEgress);
     }
-    // BEP-024: only a value before its expiry, and not revoked, is redeemed.
     if redemption.now >= expiry {
         return Decision::Refuse(Check::Expired);
     }
     if redemption.revoked.contains(box_id) {
         return Decision::Refuse(Check::Revoked);
     }
-    // BEP-064: the handle verifies and agrees with its current rule.
     if redemption.handle.check(redemption.now).is_err() {
         return Decision::Refuse(Check::StoreHandleInvalid);
     }
-    // BEP-031: a credentialed hostname is reached only on a declared port.
+    // A credentialed hostname is reached only on a declared port.
     let current = &redemption.current_set;
     if current.iter().any(|a| a.host == authority.host) && !current.contains(authority) {
         return Decision::Refuse(Check::OffPort);
     }
-    // BEP-021: the authority is in the bound set and in the current set.
-    // BEP-064: the handle's own authorities bound the bound set too, so a
-    // bound set wider than the checked handle sends the value nowhere new.
+    // The handle's own authorities bound the bound set too, so a bound set wider than the checked
+    // handle sends the value nowhere new.
     if !redemption.bound_set.contains(authority)
         || !redemption.handle.authorities.contains(authority)
     {
@@ -482,11 +385,9 @@ pub fn decide<B: PartialEq, H: PartialEq, I: PartialEq>(
     if !current.contains(authority) {
         return Decision::Refuse(Check::OutsideCurrentSet);
     }
-    // BEP-023: the request names only the authority it arrived on.
     if !redemption.request.pins(authority) {
         return Decision::Refuse(Check::HostMismatch);
     }
-    // BEP-025: every check passed.
     Decision::Admit {
         attributed,
         mode,
@@ -512,11 +413,9 @@ fn request_check<H: PartialEq>(
     request: &RequestAuthority<H>,
     egress: &[Authority<H>],
 ) -> Option<Check> {
-    // BEP-022: the box reaches only what its declared egress admits.
     if !egress.contains(authority) {
         return Some(Check::OutsideDeclaredEgress);
     }
-    // BEP-023: the request names only the authority it arrived on.
     if !request.pins(authority) {
         return Some(Check::HostMismatch);
     }
@@ -537,7 +436,6 @@ mod tests {
         breadth: Some(Breadth::Full),
     };
 
-    /// The authority every test connects to unless it says otherwise.
     const API: Authority<u8> = Authority { host: 1, port: 443 };
 
     /// The facts after attribution, set so that every later check passes.
@@ -557,7 +455,7 @@ mod tests {
         }
     }
 
-    /// A handle that passes BEP-064 at every clock reading.
+    /// A handle that passes the handle check at every clock reading.
     fn valid_handle() -> Handle<u8, u8> {
         Handle {
             verified: true,
@@ -572,9 +470,6 @@ mod tests {
         }
     }
 
-    /// BEP-021, BEP-064: a valid handle beside a wider bound set does not
-    /// widen where the value goes. An authority in the bound set and the
-    /// current set, but outside the handle's `upstream`, is refused.
     #[test]
     fn bound_set_wider_than_handle_upstream_is_refused() {
         let other = Authority { host: 2, port: 443 };
@@ -591,8 +486,6 @@ mod tests {
         assert_eq!(decide(&reached_unchanged(API, wide)), ADMITTED);
     }
 
-    /// `redemption`, sent to `authority` with a pinned request and a
-    /// declared egress, with its handle as it is.
     fn reached_unchanged(
         authority: Authority<u8>,
         redemption: Redemption<u8, u8, u8>,
@@ -605,14 +498,11 @@ mod tests {
         }
     }
 
-    /// An origin-form request whose `Host` header is the connection's.
     const PINNED: RequestAuthority<u8> = RequestAuthority {
         host: Some(API),
         target: None,
     };
 
-    /// An opened value for `named`, sent from `named`, that passes the
-    /// source and bounds checks.
     fn own(named: u8) -> Redemption<u8, u8, u8> {
         Redemption {
             unsealed: Unsealed::Opened {
@@ -625,7 +515,6 @@ mod tests {
         }
     }
 
-    /// An origin-form request to `authority`.
     fn pinned(authority: Authority<u8>) -> RequestAuthority<u8> {
         RequestAuthority {
             host: Some(authority),
@@ -633,9 +522,8 @@ mod tests {
         }
     }
 
-    /// `redemption`, sent to `authority` with a pinned request, from a box
-    /// whose declared egress admits `authority`. The handle's `upstream`, and
-    /// its rule's, take `authority` too, so the handle's verdict holds.
+    /// `redemption` sent to `authority` with a pinned request and a declared egress. The handle's
+    /// `upstream`, and its rule's, take `authority` too, so the handle's verdict holds.
     fn reached(
         authority: Authority<u8>,
         redemption: Redemption<u8, u8, u8>,
@@ -736,8 +624,6 @@ mod tests {
             )
     }
 
-    /// A handle: every key set's verdict, every expiry, every upstream set,
-    /// every injection form and every current rule, or none.
     fn any_handle() -> impl Strategy<Value = Handle<u8, u8>> {
         (
             (any::<bool>(), any::<bool>()),
@@ -764,8 +650,7 @@ mod tests {
             )
     }
 
-    /// The checks of BEP-019 to BEP-024, BEP-031 and BEP-058, written out
-    /// one by one in their order, apart from [`decide`]. Each entry is a
+    /// The checks written out one by one in their order, apart from [`decide`]. Each entry is a
     /// check and whether it fails.
     fn failures(r: &Redemption<u8, u8, u8>) -> Vec<(Check, bool)> {
         let a = r.authority;
@@ -826,7 +711,7 @@ mod tests {
         ]
     }
 
-    /// BEP-064, written out apart from [`Handle::check`].
+    /// The handle check, written out apart from [`Handle::check`].
     fn handle_valid(h: &Handle<u8, u8>, now: u64) -> bool {
         h.verified
             && h.bound
@@ -882,8 +767,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
-        /// BEP-019: a value redeems only under the key it was sealed to. A
-        /// value sealed to any other host's key is refused as undecryptable.
         #[test]
         fn prop_off_host_sealed_value_is_refused(
             sealer in any::<[u8; 32]>(),
@@ -916,7 +799,6 @@ mod tests {
                 prop_assert_eq!(decision, Decision::Refuse(Check::Undecryptable));
             }
 
-            // The key it was sealed to always admits it.
             let own = Unsealed::from_open(open(&sealer, &sealed, &binding))
                 .expect("a decryption fact");
             prop_assert_eq!(
@@ -934,8 +816,6 @@ mod tests {
             );
         }
 
-        /// BEP-020: a value redeems only from the box it names, or from the
-        /// `host_ip` cohort when the named box is in it.
         #[test]
         fn prop_cross_box_sealed_value_is_refused(
             named in any::<u8>(),
@@ -970,8 +850,6 @@ mod tests {
             }
         }
 
-        /// BEP-058: a member redeems only with a mode and a recognised
-        /// breadth, whatever its attribution.
         #[test]
         fn prop_member_without_bounds_is_refused(
             mode in prop::option::of(any::<bool>().prop_map(mode_of)),
@@ -995,8 +873,6 @@ mod tests {
             }
         }
 
-        /// BEP-021: a value redeems only when the connection authority is in
-        /// the value's bound host set and in the module's current host set.
         #[test]
         fn prop_authority_outside_bound_or_current_set_is_refused(
             bound in prop::collection::vec(any_authority(), 0..=4),
@@ -1026,8 +902,6 @@ mod tests {
             prop_assert_eq!(matches!(decision, Decision::Admit { .. }), in_bound && in_current);
         }
 
-        /// BEP-024: a value redeems only before its expiry, and only when no
-        /// revocation in force names its box.
         #[test]
         fn prop_expired_or_revoked_value_is_refused(
             now in 0u64..4_000,
@@ -1050,8 +924,6 @@ mod tests {
             };
             prop_assert_eq!(decision, expected);
 
-            // A value that open refuses as expired is refused as expired
-            // from its own box, whatever the revocations.
             prop_assert_eq!(
                 decide(&Redemption {
                     unsealed: Unsealed::Expired,
@@ -1062,8 +934,6 @@ mod tests {
             );
         }
 
-        /// BEP-031: a connection to a credentialed hostname is admitted only
-        /// on a port that the module's current host set declares for it.
         #[test]
         fn prop_off_port_connection_is_refused(
             current in prop::collection::vec(any_authority(), 1..=4),
@@ -1086,9 +956,6 @@ mod tests {
             }
         }
 
-        /// BEP-022: a request is admitted only when the sending box's
-        /// declared egress admits its authority, whether or not it carries
-        /// a sealed value.
         #[test]
         fn prop_undeclared_egress_authority_is_refused(
             egress in prop::collection::vec(any_authority(), 0..=4),
@@ -1098,7 +965,6 @@ mod tests {
         ) {
             let declared = egress.contains(&authority);
 
-            // With a sealed value that passes every other check.
             let decision = decide(&Redemption {
                 bound_set: vec![authority],
                 current_set: vec![authority],
@@ -1111,7 +977,6 @@ mod tests {
                 prop_assert_eq!(decision, Decision::Refuse(Check::OutsideDeclaredEgress));
             }
 
-            // With no sealed value.
             let plain = decide_plain(&Plain {
                 authority,
                 request: pinned(authority),
@@ -1123,7 +988,6 @@ mod tests {
                 prop_assert_eq!(plain, Err(Check::OutsideDeclaredEgress));
             }
 
-            // With any other facts, an admission has a declared authority.
             let reach = other.authority;
             let any = decide(&Redemption { egress: egress.clone(), ..other });
             if matches!(any, Decision::Admit { .. }) {
@@ -1131,9 +995,6 @@ mod tests {
             }
         }
 
-        /// BEP-023: a request is admitted, and its value substituted, only
-        /// when its `Host` header and its request target name the
-        /// connection authority. An origin-form target names it.
         #[test]
         fn prop_host_header_mismatch_is_refused(
             authority in any_authority(),
@@ -1169,8 +1030,6 @@ mod tests {
             }
         }
 
-        /// BEP-025: the decision admits exactly when every check passes,
-        /// and otherwise refuses naming the first check that fails.
         #[test]
         fn prop_admit_iff_every_check_passes(r in any_redemption()) {
             admits_iff_every_check_passes(&r)?;
@@ -1195,21 +1054,13 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
-        /// BEP-064: for every handle, every registered key set's verdict,
-        /// every clock reading and every current rule, a value that passes
-        /// every other check is admitted only when the signature verifies,
-        /// `sub` and `node_id` match the value,
-        /// the clock is before `exp`, `upstream` is a subset of the rule's
-        /// authorities and `inject` equals the rule's form. Otherwise the
-        /// refusal is `store_handle_invalid`.
         #[test]
         fn prop_store_handle_verified_against_current_rule(
             handle in any_handle(),
             now in 0u64..4_000,
         ) {
-            // `reached` puts `API` in the handle's upstream, and in its
-            // rule's, so the handle's verdict is the same and only BEP-064
-            // decides.
+            // `reached` puts `API` in the handle's upstream, and in its rule's, so the handle's
+            // verdict is the same and only the handle check decides.
             let r = reached(API, Redemption {
                 now,
                 handle: handle.clone(),
@@ -1240,8 +1091,6 @@ mod tests {
         }
     }
 
-    /// The decision is `Admit` when no check in [`failures`] fails, and
-    /// otherwise `Refuse` naming the first check that fails.
     fn admits_iff_every_check_passes(r: &Redemption<u8, u8, u8>) -> Result<(), TestCaseError> {
         let first = failures(r).into_iter().find(|(_, failed)| *failed);
         let decision = decide(r);
@@ -1269,9 +1118,6 @@ mod tests {
         Ok(())
     }
 
-    /// BEP-024: `seal::open` refuses a value past its expiry as `Expired`.
-    /// The shell maps that to `Expired`, and the refusal names `expired`.
-    /// An open value carries the earlier of its own and its member's expiry.
     #[test]
     fn from_open_expired_is_refused_as_expired() {
         let Some(key) = key([5; 32]) else {
@@ -1302,10 +1148,6 @@ mod tests {
         assert_eq!(expiry, 2_000);
     }
 
-    /// BEP-058: `seal::open` refuses a member with a missing or unknown
-    /// breadth as `UnknownBreadth`, after it decrypts. The shell maps that to
-    /// `Unbounded`, and the refusal names `unbounded_member`, from every
-    /// source.
     #[test]
     fn from_open_unknown_breadth_is_refused_as_unbounded_member() {
         let unsealed =
@@ -1330,9 +1172,6 @@ mod tests {
         }
     }
 
-    /// BEP-020: `seal::open` refuses a value from another `own_ip` box as
-    /// `ContextMismatch(BoxId)`, after it decrypts. The shell maps that to
-    /// `OtherBox`, and the refusal names `cross_box`.
     #[test]
     fn from_open_other_box_is_refused_as_cross_box() {
         let Some(key) = key([7; 32]) else {
@@ -1364,10 +1203,6 @@ mod tests {
         assert_eq!(Check::CrossBox.marker(), "cross_box");
     }
 
-    /// BEP-020, BEP-028: a cohort source names no single box, so the shell
-    /// binds the open to each live cohort box in turn. The value opens for
-    /// the box it names, and the decision admits it as `Cohort`. Bound to
-    /// another cohort box, it is `OtherBox`, refused as `cross_box`.
     #[test]
     fn cohort_open_bound_to_named_box_is_admitted_as_cohort() {
         let Some(key) = key([9; 32]) else {
@@ -1412,12 +1247,6 @@ mod tests {
         );
     }
 
-    /// BEP-028: a `host_ip` sender that presents a value naming another
-    /// live `host_ip` box of this host is admitted once the remaining checks
-    /// pass. The admission is attributed to the cohort, and its audit marker
-    /// is `cohort_attributed`. The same value from the `own_ip` address of
-    /// another box, or with the named box outside the cohort, is refused as
-    /// `cross_box`.
     #[test]
     fn host_ip_redemption_is_cohort_attributed() {
         const NAMED: u8 = 7;
@@ -1438,12 +1267,10 @@ mod tests {
         assert_eq!(decision.marker(), Some("cohort_attributed"));
         assert!(decision.cohort_attributed());
 
-        // The named box's own address is no cohort redemption.
         let own_box = decide(&own(NAMED));
         assert_eq!(own_box.marker(), None);
         assert!(!own_box.cohort_attributed());
 
-        // The `own_ip` address of another box is not the named box.
         let other_box = decide(&Redemption {
             attribution: Attribution::OwnIp(NAMED + 1),
             ..own(NAMED)
@@ -1452,7 +1279,6 @@ mod tests {
         assert_eq!(other_box.marker(), Some("cross_box"));
         assert!(!other_box.cohort_attributed());
 
-        // The named box is not a live `host_ip` box of this host.
         let outside = decide(&Redemption {
             named_box_in_cohort: false,
             ..cohort.clone()
@@ -1461,7 +1287,6 @@ mod tests {
         assert_eq!(outside.marker(), Some("cross_box"));
         assert!(!outside.cohort_attributed());
 
-        // The remaining checks still bind a cohort sender.
         let expired = decide(&Redemption {
             now: 2_000,
             ..cohort.clone()
@@ -1525,8 +1350,6 @@ mod tests {
         );
     }
 
-    /// A store item's handle, signed under client key `seed`, for box `b1`
-    /// on Box Host `host`, sealed as a store member and opened for GitHub.
     fn sealed_store_member(seed: u8) -> Opened {
         use crate::handle::{Claims, sign};
         use p256::ecdsa::SigningKey;
@@ -1587,10 +1410,8 @@ mod tests {
         }
     }
 
-    /// The redemption the shell builds for `opened`, sent from box `b1` to
-    /// `api.anthropic.com:443`, with the handle read under `keys`. For a
-    /// store handle the bound set is the handle's `upstream` and the current
-    /// set is the rule's authorities.
+    /// For a store handle the bound set is the handle's `upstream` and the current set is the
+    /// rule's authorities.
     fn store_redemption(
         opened: &Opened,
         keys: &crate::handle::ClientKeys,
@@ -1633,10 +1454,6 @@ mod tests {
         (read, redemption)
     }
 
-    /// BEP-063: a store handle sealed as a `store` member comes out of the
-    /// envelope as the same kind and the same handle. Its handle verifies
-    /// under the registered client key, resolves to the store reference it
-    /// names, and the redemption is admitted.
     #[test]
     fn a_store_member_round_trips_sealed() {
         use crate::handle::ClientKeys;
@@ -1658,9 +1475,6 @@ mod tests {
         assert!(matches!(decide(&redemption), Decision::Admit { .. }));
     }
 
-    /// BEP-063: a store member whose handle is signed under a key the proxy
-    /// never registered is refused as `store_handle_invalid`. The refusal
-    /// still names the store reference for the audit.
     #[test]
     fn a_store_handle_with_an_unregistered_key_is_refused() {
         use crate::handle::ClientKeys;

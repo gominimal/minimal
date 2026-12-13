@@ -1,22 +1,8 @@
-//! The Box Egress Proxy's box spec settings and the checks a box spec must
-//! pass before a box with a credential grant is created.
+//! The `[network.bep]` settings, the `[secrets]` grants, and the checks a box spec with a credential
+//! grant must pass before the box is created.
 //!
-//! The settings are the `[network.bep]` table (`steering`, `proxy_env`,
-//! `no_proxy`) and the `[secrets]` grants. The UDP 443 stance, [`Quic443`],
-//! is a `[network]` setting, not a `[network.bep]` one. A project declares
-//! them under its `[session]` table as `[session.network.bep]` and
-//! `[session.secrets.<VAR>]`. They ride the box's policy inside
-//! [`crate::CredentialedUpstream`].
-//!
-//! [`check_activation`] is pure apart from one debug log line per refusal.
-//! It takes the module host set as an argument, so this crate does not
-//! depend on the `bep` crate that owns the set.
-//!
-//! A grant is a GitHub grant when its `source` is `broker` and one of its
-//! scopes starts with `github:` (for example `github:user-token`), as
-//! [`SecretGrant::is_github`] decides. The grant's key is the environment
-//! variable the sealed value lands in, and it is the name a message uses for
-//! the grant.
+//! [`check_activation`] is pure apart from one debug log line per refusal. It takes the module host
+//! set as an argument because this crate does not depend on the `bep` crate that owns the set.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,8 +10,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use client_config::store_rules::normalize_host;
-// The store rules live in `client-config` so `bep` reads them without
-// linking this crate. These paths stay for every caller.
+// The store rules live in `client-config` so `bep` can read them without linking this crate.
 pub use client_config::store_rules::{
     DENIED_HEADERS, StoreAction, StoreConsent, StoreDenySet, StoreRuleConfig, StoreRuleRefusal,
     StoreRuleRefused, StoreRules, check_store_rules, store_consent,
@@ -41,7 +26,7 @@ pub const REFUSAL_EXIT_CODE: u8 = 3;
 pub const GITHUB_SIGN_IN_REQUIRED: &str = "github_sign_in_required";
 
 /// The defined error of a box with a GitHub grant that is created where no
-/// node-local Box Egress Proxy serves boxes (Gatehouse §6.2).
+/// node-local Box Egress Proxy serves boxes.
 pub const GATEHOUSE_UNENROLLED_NODE: &str = "gatehouse_unenrolled_node";
 
 /// The exit code of a creation refused with [`GATEHOUSE_UNENROLLED_NODE`].
@@ -97,9 +82,7 @@ pub enum Quic443 {
 }
 
 impl Quic443 {
-    /// Whether the stance in effect blocks UDP to port 443. `block` always
-    /// blocks and `allow` never does. `auto` blocks exactly when the box
-    /// has a credentialed upstream and `steering` is `dns` or `both`.
+    /// Whether the stance in effect blocks UDP to port 443.
     #[must_use]
     pub fn blocks(self, credentialed_upstream: bool, steering: Steering) -> bool {
         match self {
@@ -210,9 +193,7 @@ enum SourceWord {
     Store,
 }
 
-/// A grant's fields as a file writes them. [`SecretGrant`] reads and
-/// writes through this form, so `store` and `id` exist only on a
-/// `source = "store"` grant.
+/// The file form of a grant: `store` and `id` exist only on a `source = "store"` grant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrantFields {
@@ -280,10 +261,8 @@ impl TryFrom<GrantFields> for SecretGrant {
                     );
                 }
                 if word == SourceWord::Broker {
-                    // The old store-reference spelling (a broker scope that
-                    // names a store item) still parses here, because a box
-                    // record saved before BEP-032 carries it. Box creation
-                    // refuses it in `refusals`.
+                    // A broker scope that is not `github:` still parses, because a saved box
+                    // record can carry one. `refusals` rejects it at creation.
                     GrantSource::Broker
                 } else {
                     GrantSource::ClientEnv
@@ -433,15 +412,11 @@ pub type SecretGrants = BTreeMap<String, SecretGrant>;
 pub struct HostFacts {
     /// Whether the host is enrolled with a Gatehouse.
     pub enrolled: bool,
-    /// Whether the box's lookups go through a switch whose DNS gate steers
-    /// the credential module's names to the proxy. The CLI sets it at
-    /// creation and at `min box spec`, from the host kind and the network
-    /// mode. It is true for an own-address box on the VM host, whose switch
-    /// asks the VM host whether the proxy's listener is live. It is false on
-    /// a native host, where a steered name always fails closed, and for a
-    /// box with no own address. While it is false, `dns` and `both` steering
-    /// with a credentialed upstream is refused. The steering does
-    /// not change this fact.
+    /// Whether the box's lookups go through a switch whose DNS gate steers the credential
+    /// module's names to the proxy. It is true for an own-address box on the VM host. It is false
+    /// on a native host, where a steered name always fails closed, and for a box with no own
+    /// address. While it is false, `dns` and `both` steering with a credentialed upstream is
+    /// refused.
     pub box_zone_resolver: bool,
     /// Whether the client configuration sets
     /// [`FULL_BREADTH_ACKNOWLEDGEMENT`]. It matters only un-enrolled.
@@ -450,9 +425,7 @@ pub struct HostFacts {
 
 impl HostFacts {
     /// An un-enrolled host with no box-zone resolver and no acknowledgement:
-    /// a native host. A caller on the VM host sets
-    /// [`Self::box_zone_resolver`] over it, from the host kind and the
-    /// box's network mode.
+    /// a native host.
     pub const LOCAL: Self = Self {
         enrolled: false,
         box_zone_resolver: false,
@@ -479,9 +452,7 @@ pub struct ActivationSpec<'a> {
 
 /// The minimal.toml tables that a refusal tells the person to edit: the
 /// table that set the box's grants, and the table that set its proxy
-/// settings. `min box start` reads both from `[defaults.session]`, and
-/// `min box spec <entry>` names the layer that set each. A box
-/// whose entry applies no `network.bep` has no proxy settings table.
+/// settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BepTables<'a> {
     /// The table that holds the grants, such as `[defaults.session.secrets]`.
@@ -517,7 +488,7 @@ pub fn egress_admits_every_name(network: NetworkMode, egress: Option<&EgressPoli
 
 impl ActivationSpec<'_> {
     /// Whether the spec declares a credentialed upstream: at least one
-    /// broker grant. A `client_env` grant makes none.
+    /// broker or store grant. A `client_env` grant makes none.
     #[must_use]
     pub fn has_credentialed_upstream(&self) -> bool {
         self.secrets.values().any(SecretGrant::is_credentialed)
@@ -610,7 +581,6 @@ impl fmt::Display for ProxyAbsence {
 
 /// Writes the proxy's last error, when there is one, and the step that
 /// starts the proxy again: `minvmd` starts `bep serve` when it starts.
-/// The mint's own refusal writes the same sentences.
 ///
 /// # Errors
 ///
@@ -632,26 +602,26 @@ pub fn write_restart_step(f: &mut fmt::Formatter<'_>, last_error: Option<&str>) 
 /// One reason the activation refuses a box spec.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BepRefusal {
-    /// BEP-008: the egress does not admit these hosts of the GitHub set.
+    /// The egress does not admit these hosts of the GitHub set.
     HostsOutsideEgress {
         /// The absent hosts, in the module's order.
         missing: Vec<String>,
     },
-    /// BEP-009: network mode `none` with a grant.
+    /// Network mode `none` with a grant.
     NoNetworkWithGrant {
         /// The grants, in name order.
         grants: Vec<String>,
         /// The minimal.toml table that holds the setting, as the text names it.
         table: String,
     },
-    /// BEP-010: `steering = "off"` with `proxy_env = true`.
+    /// `steering = "off"` with `proxy_env = true`.
     SteeringOffWithProxyEnv {
         /// The minimal.toml table that holds the setting, as the text names
         /// it. `None` when the box's entry applies no `network.bep`: the text
         /// then names no table and no remedy.
         table: Option<String>,
     },
-    /// BEP-017: `dns` or `both` steering with no box-zone resolver.
+    /// `dns` or `both` steering with no box-zone resolver.
     NoResolver {
         /// The resolved steering mode.
         steering: Steering,
@@ -660,14 +630,14 @@ pub enum BepRefusal {
         /// then names no remedy.
         table: Option<String>,
     },
-    /// BEP-056: an `installation` grant on an un-enrolled host.
+    /// An `installation` grant on an un-enrolled host.
     InstallationUnenrolled {
         /// The grant's name.
         grant: String,
         /// The minimal.toml table that holds the setting, as the text names it.
         table: String,
     },
-    /// BEP-057: a grant narrower than `full` on an un-enrolled host with no
+    /// A grant narrower than `full` on an un-enrolled host with no
     /// acknowledgement.
     NarrowScopesUnenrolled {
         /// The grant's name.
@@ -675,13 +645,13 @@ pub enum BepRefusal {
         /// The narrower scopes it declares.
         scopes: Vec<String>,
     },
-    /// BEP-003: a GitHub grant while no GitHub sign-in is held. Its defined
+    /// A GitHub grant while no GitHub sign-in is held. Its defined
     /// error is [`GITHUB_SIGN_IN_REQUIRED`].
     SignInRequired {
         /// The GitHub grants, in name order.
         grants: Vec<String>,
     },
-    /// Gatehouse §6.2: a GitHub grant where no node-local proxy serves
+    /// A GitHub grant where no node-local proxy serves
     /// boxes. Its defined error is [`GATEHOUSE_UNENROLLED_NODE`].
     UnenrolledNode {
         /// The grants the proxy serves, in name order.
@@ -696,14 +666,14 @@ pub enum BepRefusal {
         /// host daemon cannot. The text then names the box's entry.
         table: Option<String>,
     },
-    /// BEP-034: a store reference names the GitHub sign-in item.
+    /// A store reference names the GitHub sign-in item.
     StoreReferenceToSignIn {
         /// The grant's name.
         grant: String,
         /// The minimal.toml table that holds the setting, as the text names it.
         table: String,
     },
-    /// BEP-036: the egress does not admit these hosts that the store rule
+    /// The egress does not admit these hosts that the store rule
     /// for a reference registers.
     StoreHostsOutsideEgress {
         /// The grant's name.
@@ -711,8 +681,7 @@ pub enum BepRefusal {
         /// The absent hosts, in the rule's order.
         missing: Vec<String>,
     },
-    /// BEP-032: a broker grant with a scope that is not a `github:` scope,
-    /// the old store-reference spelling. It would skip the store rules.
+    /// A broker grant with a scope that is not a `github:` scope. It would skip the store rules.
     BrokerScopeNotGithub {
         /// The grant's name.
         grant: String,
@@ -863,7 +832,6 @@ fn write_no_resolver(
 impl fmt::Display for BepRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // The task fixes this wording.
             Self::HostsOutsideEgress { missing } => write!(
                 f,
                 "This box declares a GitHub grant, but its egress does not allow: {}. \
@@ -898,7 +866,6 @@ impl fmt::Display for BepRefusal {
                  config.toml. Run `min dirs` to find that file.",
                 scopes.join(", ")
             ),
-            // The task fixes this wording.
             Self::SignInRequired { .. } => write!(
                 f,
                 "This box declares a GitHub grant, and no GitHub sign-in is held on this \
@@ -995,18 +962,18 @@ impl std::error::Error for ActivationRefused {}
 /// A box spec the activation accepts but warns about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BepWarning {
-    /// BEP-010: `steering = "off"` with a GitHub grant.
+    /// `steering = "off"` with a GitHub grant.
     SteeringOffWithGrant {
         /// The GitHub grants, in name order.
         grants: Vec<String>,
     },
-    /// BEP-011: the box spec's environment sets a trust variable that the
+    /// The box spec's environment sets a trust variable that the
     /// box would get from its trust store, so the spec's value stays.
     TrustEnvSetBySpec {
         /// The variable the spec sets.
         variable: String,
     },
-    /// BEP-011: the box spec's environment sets a trust variable that a
+    /// The box spec's environment sets a trust variable that a
     /// box with its own `trusted_cas` gets from its trust store, so the
     /// spec's value stays and tools that read it do not trust those CAs.
     TrustEnvShadowsTrustedCas {
@@ -1099,9 +1066,8 @@ pub fn refusals(
     let steering = spec.bep.resolved_steering();
     let github: Vec<&str> = spec.github_grants().collect();
 
-    // BEP-032: the old store-reference spelling, a broker scope that names
-    // a store item, would skip the store rules. The grant parse accepts it
-    // so that saved box records still load, and creation refuses it here.
+    // A broker scope that is not `github:` would skip the store rules. The grant parse
+    // accepts it so that saved box records load, and creation refuses it here.
     for (name, grant) in spec.secrets {
         if grant.source != GrantSource::Broker {
             continue;
@@ -1115,7 +1081,6 @@ pub fn refusals(
         }
     }
 
-    // BEP-009: a grant in a box with no network reaches nothing.
     if spec.network == NetworkMode::NoNet && spec.has_credentialed_upstream() {
         out.push(BepRefusal::NoNetworkWithGrant {
             grants: spec
@@ -1128,8 +1093,6 @@ pub fn refusals(
         });
     }
 
-    // BEP-008: every host of the GitHub set must be reachable: an egress
-    // name, or a box whose egress admits every name.
     if !github.is_empty() && !egress_admits_every_name(spec.network, spec.egress) {
         let allowed: Vec<String> = spec
             .egress
@@ -1146,14 +1109,13 @@ pub fn refusals(
         }
     }
 
-    // BEP-010: `off` injects no CA, so a proxy environment cannot work.
+    // `off` injects no CA, so a proxy environment cannot work.
     if steering == Steering::Off && spec.bep.proxy_env {
         out.push(BepRefusal::SteeringOffWithProxyEnv {
             table: spec.tables.network_bep.map(str::to_owned),
         });
     }
 
-    // BEP-017: `dns` and `both` need the box-zone resolver.
     if !host.box_zone_resolver && steering.needs_resolver() && spec.has_credentialed_upstream() {
         out.push(BepRefusal::NoResolver {
             steering,
@@ -1161,7 +1123,7 @@ pub fn refusals(
         });
     }
 
-    // BEP-056: an un-enrolled host has no GitHub App key.
+    // An un-enrolled host has no GitHub App key.
     if !host.enrolled {
         for (name, grant) in spec.secrets {
             if grant.is_github() && grant.mode == Some(GrantMode::Installation) {
@@ -1173,8 +1135,8 @@ pub fn refusals(
         }
     }
 
-    // BEP-057: un-enrolled, a narrower grant is minted `full`, which the
-    // client configuration must accept.
+    // Un-enrolled, a narrower grant is minted `full`, which the client configuration
+    // must accept.
     if !host.enrolled && !host.full_breadth_acknowledged {
         for (name, grant) in spec.secrets {
             if grant.is_narrower_than_full() {
@@ -1298,7 +1260,7 @@ pub fn require_sign_in(secrets: &SecretGrants, signed_in: bool) -> Result<(), Ac
 }
 
 /// Refuses a box spec with a GitHub grant where no node-local proxy serves
-/// boxes (Gatehouse §6.2). `absence` is `None` when one does, and else
+/// boxes. `absence` is `None` when one does, and else
 /// says why none does. `table` is the minimal.toml table that set
 /// `secrets`, or `None` when the caller cannot know it. Logs one debug
 /// line when it refuses.
@@ -1357,10 +1319,6 @@ pub fn unenrolled_node(
         refusals: vec![refusal],
     }
 }
-
-// ---------------------------------------------------------------------------
-// Store rules: the client's `[secret-store-rules]`.
-// ---------------------------------------------------------------------------
 
 /// The client configuration table that holds the store rules. Only the
 /// user-level client configuration sets it. A project cannot.
@@ -1547,9 +1505,6 @@ mod tests {
         }
     }
 
-    // A proxy that does not answer: the text names its log, its last error
-    // line, and the restart step. With no error line, it still names the
-    // restart.
     #[test]
     fn not_answering_names_the_proxy_reason_and_restart() {
         let absence = |last_error: Option<&str>| ProxyAbsence::NotAnswering {
@@ -1613,10 +1568,6 @@ mod tests {
         BTreeMap::from([("GH_TOKEN".to_string(), grant)])
     }
 
-    // BCLI-021, BCLI-078: each refusal and hint that tells the person to edit
-    // the project names the table in minimal.toml that set the refused
-    // value: `[defaults.session.*]` for `min box start`, and the layer that
-    // set it for `min box spec <entry>`.
     #[test]
     fn bep_refusals_name_the_minimal_toml_table() {
         let grant = || "GH_TOKEN".to_owned();
@@ -1721,13 +1672,8 @@ mod tests {
         }
     }
 
-    // BCLI-021, BCLI-078: a refuser that cannot know the table, as the host
-    // daemon cannot, names the secrets of the box's entry and no table. A
-    // value from outside the file names its source as it is.
     #[test]
     fn bep_refusals_name_the_minimal_toml_table_or_the_source() {
-        // A refuser that cannot know the table, as the host daemon cannot,
-        // names the secrets of the box's entry and no table.
         let unnamed = unenrolled_node(
             vec!["GH_TOKEN".into()],
             false,
@@ -1751,7 +1697,6 @@ mod tests {
             )
         );
 
-        // A value set outside a minimal.toml table names its source as it is.
         let overridden = BepRefusal::NoResolver {
             steering: Steering::Dns,
             table: Some("the command line".into()),
@@ -1764,8 +1709,6 @@ mod tests {
         );
     }
 
-    // An entry that applies no `network.bep` gets no table, so the text
-    // names no step that sets the steering or proxy_env.
     #[test]
     fn bep_refusals_without_a_network_bep_table_name_no_remedy() {
         for (steering, word) in [(Steering::Dns, "dns"), (Steering::Both, "both")] {
@@ -1810,12 +1753,8 @@ mod tests {
         assert_eq!(refused.exit_code(), 3);
     }
 
-    // BCLI-021, BCLI-078: the checks fill the table from the spec's tables,
-    // and the checks that only `min box start` runs fill
-    // `[defaults.session.secrets]`.
     #[test]
     fn bep_refusals_name_the_minimal_toml_table_the_checks_fill() {
-        // The `-o json` hint of the un-enrolled refusal names its table.
         for secrets in ["[defaults.session.secrets]", "[tasks.ci.secrets]"] {
             let unenrolled = BepRefusal::UnenrolledNode {
                 grants: vec!["GH_TOKEN".into()],
@@ -1884,7 +1823,6 @@ mod tests {
         );
 
         assert!(PROJECT_ACKNOWLEDGEMENT_IGNORED.contains("in [defaults.session.secrets]."));
-        // No refusal names a legacy table.
         for text in [
             unenrolled.to_string(),
             PROJECT_ACKNOWLEDGEMENT_IGNORED.to_owned(),
@@ -1894,8 +1832,6 @@ mod tests {
         }
     }
 
-    // BEP-003: a GitHub grant with no sign-in held fails with the defined
-    // error and the fixed text, and exits as a refused box spec.
     #[test]
     fn creation_without_sign_in_fails_with_defined_error() {
         let secrets = grants(github_grant(None));
@@ -1914,13 +1850,11 @@ mod tests {
             "This box declares a GitHub grant, and no GitHub sign-in is held on this machine. \
              Run `min auth login`, then create the box again."
         );
-        // The `-o json` hint is the same next step.
         assert_eq!(
             refused.refusals[0].next_step().as_deref(),
             Some("run `min auth login`, then create the box again")
         );
 
-        // A held sign-in, or a box with no GitHub grant, is not refused.
         assert!(require_sign_in(&secrets, true).is_ok());
         let client_env = grants(SecretGrant {
             source: GrantSource::ClientEnv,
@@ -1929,7 +1863,6 @@ mod tests {
         });
         assert!(require_sign_in(&client_env, false).is_ok());
         assert!(require_sign_in(&SecretGrants::new(), false).is_ok());
-        // Another refusal has no defined error, and no `-o json` hint.
         let steering_off = BepRefusal::SteeringOffWithProxyEnv {
             table: BepTables::SESSION.network_bep.map(str::to_owned),
         };
@@ -1988,7 +1921,6 @@ mod tests {
         ]
     }
 
-    /// Grants that all copy a client variable: no credentialed upstream.
     fn client_env_grants() -> impl Strategy<Value = SecretGrants> {
         prop::collection::btree_map(
             "[A-Z]{1,6}",
@@ -2040,8 +1972,6 @@ mod tests {
         })
     }
 
-    /// A host list drawn from the GitHub set plus a stranger, with case and
-    /// trailing-dot variants.
     fn any_egress() -> impl Strategy<Value = Option<EgressPolicy>> {
         let host = prop_oneof![
             Just("github.com".to_string()),
@@ -2074,7 +2004,7 @@ mod tests {
     }
 
     proptest! {
-        /// BEP-008: the refusal fires iff a GitHub grant is declared and a
+        /// The refusal fires iff a GitHub grant is declared and a
         /// host of the set is absent from the egress names, it names
         /// exactly the absent hosts, and it ends the run with exit 3.
         #[test]
@@ -2116,7 +2046,7 @@ mod tests {
             }
         }
 
-        /// BEP-009: the refusal fires iff the network mode is `none` and at
+        /// The refusal fires iff the network mode is `none` and at
         /// least one broker or store grant is declared. It names those
         /// grants only.
         #[test]
@@ -2128,7 +2058,6 @@ mod tests {
             client in client_env_grants(),
             host in any_host(),
         ) {
-            // A `client_env` grant in a `none` box is legal.
             let client_spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &client, tables: BepTables::SESSION };
             let client_fired = refusals(&client_spec, host, GITHUB_HOSTS)
                 .iter()
@@ -2156,7 +2085,7 @@ mod tests {
             }
         }
 
-        /// BEP-017: with no box-zone resolver, the refusal fires iff a
+        /// With no box-zone resolver, the refusal fires iff a
         /// broker or store grant is declared and the resolved steering is `dns` or
         /// `both`. Grants that are all `client_env` never fire it.
         #[test]
@@ -2194,8 +2123,6 @@ mod tests {
                 prop_assert!(refused.to_string().contains("no box DNS resolver"));
             }
 
-            // With the resolver, BEP-017 never fires, and the steering mode
-            // adds no refusal of its own.
             let without = refusals(&spec, host, GITHUB_HOSTS);
             let host = HostFacts { box_zone_resolver: true, ..host };
             let found = refusals(&spec, host, GITHUB_HOSTS);
@@ -2208,7 +2135,7 @@ mod tests {
             prop_assert_eq!(found, rest);
         }
 
-        /// BEP-056: on an un-enrolled host the refusal fires iff a GitHub
+        /// On an un-enrolled host the refusal fires iff a GitHub
         /// grant sets `mode = "installation"`, once per such grant, naming
         /// it.
         #[test]
@@ -2243,7 +2170,7 @@ mod tests {
     }
 
     proptest! {
-        /// BEP-057: on an un-enrolled host the refusal fires iff a GitHub
+        /// On an un-enrolled host the refusal fires iff a GitHub
         /// grant declares a `github:repo:*` scope narrower than `full` and
         /// the client configuration does not acknowledge full breadth. It
         /// names the grant and the acknowledgement.
@@ -2301,8 +2228,6 @@ mod tests {
         assert!(grant.is_narrower_than_full());
     }
 
-    /// BEP-057: a project's `[session.secrets]` acknowledgement is dropped
-    /// with a warning, and the grants beside it still load.
     #[test]
     fn project_acknowledgement_is_ignored_with_warning() {
         let table = "acknowledge_full_breadth_unenrolled = true\n\
@@ -2314,8 +2239,6 @@ mod tests {
         assert!(PROJECT_ACKNOWLEDGEMENT_IGNORED.contains(FULL_BREADTH_ACKNOWLEDGEMENT));
         assert!(PROJECT_ACKNOWLEDGEMENT_IGNORED.contains("ignored"));
 
-        // The ignored acknowledgement does not reach the activation: the
-        // narrower grant is still refused on this host.
         let bep = proxy_env();
         let egress = egress_with(GITHUB_HOSTS);
         let spec = ActivationSpec {
@@ -2328,15 +2251,12 @@ mod tests {
         let refused = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect_err("refused");
         assert_eq!(refused.exit_code(), 3);
 
-        // A table without the key records nothing to warn about, and a
-        // grant that does not parse is still an error.
         let quiet: ProjectSecrets =
             toml::from_str("[GH_TOKEN]\nsource = \"broker\"\n").expect("parses");
         assert!(!quiet.acknowledgement_ignored);
         assert!(toml::from_str::<ProjectSecrets>("[GH_TOKEN]\nsource = \"vault\"\n").is_err());
     }
 
-    /// The resolved `quic443` stance.
     #[test]
     fn quic443_auto_blocks_only_on_credentialed_resolver_steering() {
         assert!(Quic443::Block.blocks(false, Steering::Off));
@@ -2357,7 +2277,7 @@ mod tests {
     }
 
     proptest! {
-        /// BEP-018: for every `quic443` value, grant set and steering
+        /// For every `quic443` value, grant set and steering
         /// mode, the resolved stance is blocked iff the value is `block`,
         /// or it is `auto` (declared or absent), the spec declares a
         /// credentialed upstream and the steering resolves to `dns` or
@@ -2388,7 +2308,6 @@ mod tests {
         }
     }
 
-    /// The diagnostic text the task fixes for BEP-008.
     #[test]
     fn missing_hosts_message_names_each_host() {
         let secrets = grants(github_grant(None));
@@ -2409,8 +2328,6 @@ mod tests {
         );
     }
 
-    /// BEP-010: `off` with a GitHub grant is accepted, injects no CA, and
-    /// warns naming the grant.
     #[test]
     fn steering_off_with_grant_warns_and_injects_no_ca() {
         let secrets = grants(github_grant(None));
@@ -2437,7 +2354,6 @@ mod tests {
         );
         assert!(plan.warnings[0].to_string().contains("GH_TOKEN"));
 
-        // The same box under `proxy_env` gets the CA and no warning.
         let bep = proxy_env();
         let spec = ActivationSpec { bep: &bep, ..spec };
         let plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
@@ -2449,9 +2365,6 @@ mod tests {
         );
     }
 
-    /// BEP-011: a box spec that sets a trust variable keeps its value, and
-    /// the activation warns naming the variable. A box without the root
-    /// gets no warning.
     #[test]
     fn spec_trust_env_shadows_platform_with_warning() {
         let secrets = grants(github_grant(None));
@@ -2495,8 +2408,6 @@ mod tests {
         plan.warn_spec_trust_env(["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"], false);
         assert_eq!(plan.warnings, before);
 
-        // A box with `trusted_cas` of its own gets them from its trust
-        // store, so the spec's value shadows them, with no proxy root too.
         let mut plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
         assert!(!plan.inject_ca);
         let before = plan.warnings.len();
@@ -2524,8 +2435,6 @@ mod tests {
         );
     }
 
-    /// BEP-010: `off` with `proxy_env = true` is refused with exit 3,
-    /// naming both fields.
     #[test]
     fn steering_off_with_proxy_env_is_refused() {
         let secrets = SecretGrants::new();
@@ -2554,9 +2463,6 @@ mod tests {
         assert!(text.contains("proxy_env = true"), "{text}");
     }
 
-    /// BEP-016: a spec with a grant and no `steering` resolves to `dns`,
-    /// from TOML and from the default alike, and an empty table reads as
-    /// empty.
     #[test]
     fn steering_defaults_to_dns() {
         assert_eq!(BepSettings::default().resolved_steering(), Steering::Dns);
@@ -2575,14 +2481,10 @@ mod tests {
             secrets: &secrets,
             tables: BepTables::SESSION,
         };
-        // Where the host resolves box names, the default `dns` is admitted.
         let plan = check_activation(&spec, RESOLVER_HOST, GITHUB_HOSTS).expect("admitted");
         assert_eq!(plan.steering, Steering::Dns);
     }
 
-    /// BEP-080: the proxy takes a `dns`-steered box's direct TLS, so `dns`
-    /// is admitted wherever the host has the box-zone resolver, and BEP-017
-    /// still refuses it where the host has none.
     #[test]
     fn dns_steering_is_admitted_with_the_resolver_and_no_interim_refusal() {
         let secrets = grants(github_grant(None));
@@ -2626,8 +2528,8 @@ mod tests {
         }
     }
 
-    /// A misspelt field is refused, never ignored: an ignored `mode` would
-    /// skip BEP-056.
+    /// A misspelt field is refused, never ignored: an ignored `mode` would let an installation
+    /// grant through on an un-enrolled host.
     #[test]
     fn unknown_grant_field_is_refused() {
         let err = toml::from_str::<SecretGrant>(
@@ -2636,8 +2538,6 @@ mod tests {
         assert!(err.is_err());
     }
 
-    /// The source is required and closed: a grant with no source, or an
-    /// unknown one, does not parse.
     #[test]
     fn grant_source_is_required_and_known() {
         assert!(toml::from_str::<SecretGrant>("scopes = [\"github:user-token\"]").is_err());
@@ -2650,8 +2550,6 @@ mod tests {
         assert!(grant.is_credentialed() && grant.is_github());
     }
 
-    /// BEP-032: padding around `store` or `id` is trimmed, so a padded
-    /// reference still matches its rule.
     #[test]
     fn a_store_grant_parses_store_and_id_trimmed() {
         let padded: SecretGrant =
@@ -2666,13 +2564,6 @@ mod tests {
         );
     }
 
-    /// BEP-032: a store reference is `source = "store"` with `store` and
-    /// `id`. The grant reads as one store reference, and a broker scope is
-    /// never one. A grant that lacks `store` or `id` is refused with text
-    /// that names the missing field.
-    /// A box record saved before BEP-032 can carry the old store spelling,
-    /// a broker grant with a `keychain:` scope. It still loads, so the box
-    /// stays listed and can be destroyed.
     #[test]
     fn a_store_grant_parses_store_and_id_in_a_saved_record() {
         let json = r#"{
@@ -2701,8 +2592,6 @@ mod tests {
         assert_eq!(secrets["NPM_TOKEN"].scopes, ["keychain:npm"]);
     }
 
-    /// The old spelling, a broker scope that names the item, still parses,
-    /// and box creation refuses it, so it cannot skip the store rules.
     #[test]
     fn a_store_grant_parses_store_and_id_not_a_broker_scope() {
         for scope in ["claude", "keychain:claude"] {
@@ -2773,7 +2662,6 @@ mod tests {
         );
         let reference = references[0];
         assert_eq!(reference.item(), "claude");
-        // A rule with no store is a rule for the native store.
         let mut native = rule(&["api.anthropic.com"]);
         native.store = None;
         let mut vault = native.clone();
@@ -2836,14 +2724,11 @@ mod tests {
         .to_string();
         assert!(err.contains("takes no scopes"), "{err}");
 
-        // The native store has the name `bep` gives it.
         assert!(include_str!("../../../bep/src/store.rs").contains(&format!(
             "pub const NATIVE_STORE: &str = \"{NATIVE_STORE}\";"
         )));
     }
 
-    /// BEP-008: a `host_ip` box with no `egress` section reaches the GitHub
-    /// set, and a declared section of any shape still has to list it.
     #[test]
     fn host_ip_grant_box_with_no_egress_section_reaches_the_github_hosts() {
         let bep = BepSettings::default();
@@ -2869,8 +2754,6 @@ mod tests {
         assert!(outside(NetworkMode::HostNet, Some(&deny_all)));
         assert!(outside(NetworkMode::OwnIp, None));
     }
-
-    // --- store rules ---------------------------------
 
     const SIGN_IN_ITEMS: &[&str] = &[
         "dev.minimal.github-sign-in",
@@ -2941,9 +2824,6 @@ mod tests {
         }
     }
 
-    /// BEP-034: a rule aimed at a GitHub host, Minimal's own
-    /// infrastructure or a denied header is refused by name, and the rest
-    /// pass.
     #[test]
     fn store_rule_in_deny_set_is_refused() {
         let rules = rules_from(indoc::indoc! {r#"
@@ -3010,7 +2890,6 @@ mod tests {
             );
         }
         assert_eq!(reasons["both"], &StoreRuleRefusal::Incomplete);
-        // The box-internal names are infrastructure too.
         let (_, internal) = check_store_rules(
             StoreRules::from([("internal".into(), rule(&["host.min.internal"]))]),
             "c",
@@ -3051,9 +2930,6 @@ mod tests {
         }
     }
 
-    /// BEP-034 (#2441): a store rule that names any entry of the decided
-    /// deny set, or a name under one, is refused, and the refusal names the
-    /// entry. The names the ruling leaves allowed pass.
     #[test]
     fn every_deny_set_name_is_refused_as_a_store_rule() {
         let set = infrastructure_deny_set();
@@ -3118,7 +2994,6 @@ mod tests {
         }
     }
 
-    /// BEP-034: a name under a module host is refused as the module host.
     #[test]
     fn store_rule_in_deny_set_is_refused_under_module_host() {
         for host in ["gist.github.com", "www.GitHub.com", "x.api.github.com:443"] {
@@ -3132,13 +3007,9 @@ mod tests {
         }
     }
 
-    /// BEP-034: a field the deny set cannot judge is refused: an upstream
-    /// that is not a plain host or host:port, a header that is not an HTTP
-    /// token, and a prefix with a control character.
     #[test]
     fn store_rule_in_deny_set_is_refused_when_malformed() {
-        // An upstream that is not a plain host or host:port cannot slip past
-        // the deny set (review finding on authority_host).
+        // An upstream that is not a plain host or host:port could slip past the deny set.
         for upstream in [
             "x@api.github.com",
             "*.github.com",
@@ -3193,8 +3064,7 @@ mod tests {
             "The secret-store rule crlf in c has the prefix \"Bearer \\r\\nHost: evil \", which is \
              not text without control characters. Change the rule."
         );
-        // A basic_auth field other than user or password fills nothing
-        // (review finding on store_rule_refusal).
+        // A basic_auth field other than user or password fills nothing.
         for field in ["anything", "User", ""] {
             let mut r = rule(&["example.com"]);
             r.header = None;
@@ -3228,8 +3098,6 @@ mod tests {
         }
     }
 
-    /// BEP-034: a rule or a store reference that names the GitHub sign-in
-    /// item is refused, and the message says GitHub grants own the item.
     #[test]
     fn store_rule_naming_sign_in_item_is_refused() {
         for id in SIGN_IN_ITEMS {
@@ -3273,7 +3141,6 @@ mod tests {
         );
     }
 
-    /// BEP-035: with no terminal an `ask` rule denies, and with one it asks.
     #[test]
     fn ask_rule_without_tty_denies() {
         let mut r = rule(&["api.anthropic.com"]);
@@ -3290,8 +3157,6 @@ mod tests {
         assert_eq!(store_consent(&parsed["a"], false), StoreConsent::Deny);
     }
 
-    /// BEP-037: a project's `[secret-store-rules]` table is found among the
-    /// project's unknown keys, and the warning says it is ignored.
     #[test]
     fn project_store_rules_are_ignored_with_warning() {
         assert!(warn_project_store_rules(["session", STORE_RULES_TABLE]));
@@ -3301,10 +3166,6 @@ mod tests {
         assert!(PROJECT_STORE_RULES_IGNORED.contains("config.toml"));
     }
 
-    /// BEP-036: with no egress section, a `host_ip` box admits every
-    /// registered upstream host, as the GitHub check does. A box
-    /// in any other mode admits none of them. The sign-in item is refused
-    /// in every mode.
     #[test]
     fn store_reference_with_rule_and_no_egress() {
         let rules = StoreRules::from([("claude".to_string(), rule(&["api.example.com"]))]);
@@ -3345,7 +3206,7 @@ mod tests {
     const STORE_HOSTS: &[&str] = &["api.anthropic.com", "mcp.linear.app", "mcp.sentry.dev"];
 
     proptest! {
-        /// BEP-036: expansion refuses with exit 3 exactly when a registered
+        /// Expansion refuses with exit 3 exactly when a registered
         /// upstream host is absent from the egress, naming exactly those.
         #[test]
         fn prop_store_upstream_outside_egress_is_exit_3(
@@ -3389,7 +3250,6 @@ mod tests {
                     );
                 }
             }
-            // A reference with no rule registers nothing to check.
             let other = SecretGrants::from([("X".to_string(), store_grant("keychain", "other"))]);
             prop_assert!(
                 check_store_references(&other, NetworkMode::OwnIp, None, &rules, deny()).is_ok()

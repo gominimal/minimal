@@ -1,38 +1,14 @@
 //! The strict HTTP/1.1 head parser and the canonical re-serializer.
 //!
-//! The proxy never forwards the head bytes a box wrote. It parses the head
-//! under strict rules, and it writes the canonical serialization of the
-//! parsed request upstream. A box that authors ambiguous framing can then
-//! not desync the proxy's parser from the upstream's parser.
+//! The proxy forwards the canonical serialization of a parsed request, never the head bytes the
+//! box wrote, so ambiguous framing from a box cannot desync the proxy from the upstream. The
+//! parser closes the connection with a [`CloseReason`] on the HTTP/2 prior-knowledge preface, on
+//! ambiguous framing and on a malformed or oversized head. An `Upgrade: h2c` request stays
+//! HTTP/1.1.
 //!
-//! The parser closes the connection, with a [`CloseReason`], when:
-//!
-//! - the flow opens with the HTTP/2 prior-knowledge preface,
-//! - the framing is ambiguous: `Content-Length` together with
-//!   `Transfer-Encoding`, more than one `Content-Length` value, an obsolete
-//!   line fold, or a transfer coding other than one final `chunked`,
-//! - the head is malformed or too large.
-//!
-//! A request that asks for `Upgrade: h2c` stays HTTP/1.1. The parser removes
-//! the `h2c` upgrade token, its `Connection` token and `HTTP2-Settings`.
-//! On the response side, [`parse_response`] reads a response head
-//! under the same strict framing rules, and [`Response::strip_alt_svc`]
-//! removes every `Alt-Svc` header. The response half of a live
-//! flow, `crate::forward::relay_responses`, uses both.
-//!
-//! [`relay_request_body`] relays the body under the framing that the parsed
-//! head declares. It copies exactly `Content-Length` bytes, or it parses the
-//! chunked framing from the box and writes canonical chunks upstream. Raw
-//! chunked bytes from the box never reach the upstream. [`forward_requests`]
-//! is the request half of one box connection: it forwards heads and bodies
-//! until the connection closes, and it logs the rule that closed it. It
-//! stops at a request that switches protocol (`Upgrade` or `CONNECT`), and
-//! it never parses the bytes after that request as HTTP.
-//!
-//! The canonical form is: `METHOD SP target SP HTTP/1.1 CRLF`, then one
-//! `name: value CRLF` line for each header, in the order received, with the
-//! name in lowercase and the value with no leading or trailing whitespace,
-//! then `CRLF`.
+//! The canonical form is: `METHOD SP target SP HTTP/1.1 CRLF`, then one `name: value CRLF` line
+//! for each header, in the order received, with the name in lowercase and the value with no
+//! leading or trailing whitespace, then `CRLF`.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -55,39 +31,30 @@ const H2_PREFACE_LINE: &[u8] = b"PRI * HTTP/2.0";
 /// One header field: the name in lowercase and the trimmed value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
-    /// The field name, in lowercase.
     pub name: String,
-    /// The field value, with no leading or trailing whitespace.
     pub value: Vec<u8>,
 }
 
 /// How the request body is framed, after the strict checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyFraming {
-    /// No body.
     None,
-    /// A body of exactly this many bytes.
     ContentLength(u64),
-    /// A chunked body.
     Chunked,
 }
 
 /// A parsed HTTP/1.1 request head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    /// The method token.
     pub method: String,
     /// The request target, as received.
     pub target: String,
-    /// The header fields, in the order received.
     pub headers: Vec<Header>,
-    /// The body framing that the headers declare.
     pub body: BodyFraming,
 }
 
 impl Request {
-    /// The canonical serialization of this request head. The proxy forwards
-    /// these bytes, and never the bytes the box wrote.
+    /// The canonical serialization of this request head.
     #[must_use]
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.headers.len() * 32);
@@ -117,16 +84,11 @@ impl Request {
 pub struct Response {
     /// The minor version: `1` for HTTP/1.1, `0` for HTTP/1.0.
     pub minor_version: u8,
-    /// The three-digit status code.
     pub status: u16,
-    /// The reason phrase, as received.
     pub reason: Vec<u8>,
-    /// The header fields, in the order received.
     pub headers: Vec<Header>,
-    /// The body framing that the headers declare. [`BodyFraming::None`]
-    /// here means that no header frames the body: the body then runs until
-    /// the upstream closes, unless the status or the request method says
-    /// that the response has no body.
+    /// [`BodyFraming::None`] here means that no header frames the body: the body then runs until
+    /// the upstream closes, unless the status or the request method says there is none.
     pub body: BodyFraming,
 }
 
@@ -153,7 +115,6 @@ impl Response {
 /// The framing rule that makes a request head ambiguous.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ambiguity {
-    /// `Content-Length` and `Transfer-Encoding` together.
     ContentLengthWithTransferEncoding,
     /// More than one `Content-Length` value, equal or not.
     DuplicateContentLength,
@@ -161,11 +122,9 @@ pub enum Ambiguity {
     InvalidContentLength,
     /// A header line continued on the next line (obs-fold).
     ObsoleteLineFold,
-    /// A transfer coding other than one final `chunked`.
     TransferCodingNotFinalChunked,
-    /// A `Connection` option that names `Content-Length` or
-    /// `Transfer-Encoding`. A later hop that honours it removes the framing
-    /// header and reads the body in a different way.
+    /// A `Connection` option that names `Content-Length` or `Transfer-Encoding`. A later hop
+    /// that honours it removes the framing header and reads the body differently.
     ConnectionNamesFramingHeader,
 }
 
@@ -187,13 +146,10 @@ impl Ambiguity {
 /// Why the proxy closed a connection while it read a head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseReason {
-    /// The flow opened with the HTTP/2 prior-knowledge preface.
     H2Preface,
-    /// The framing of the request is ambiguous.
     FramingAmbiguous(Ambiguity),
     /// The head breaks the HTTP/1.1 grammar. The text names the rule.
     Malformed(&'static str),
-    /// The head is longer than [`MAX_HEAD_LEN`].
     HeadTooLarge,
     /// The peer closed the connection before the head was complete.
     Eof,
@@ -201,17 +157,14 @@ pub enum CloseReason {
     BodyEof,
     /// The box closed the connection cleanly, between two requests.
     ClientClosed,
-    /// The read or the write failed.
     Io(io::ErrorKind),
-    /// The request asked to leave HTTP/1.1, with an `Upgrade` header or the
-    /// `CONNECT` method. The request half stops parsing, because the bytes
-    /// after the switch are not HTTP. `rest` holds the bytes already read
-    /// after the request. The caller relays `rest` and the rest of the box's
-    /// bytes unparsed only when the upstream accepts the switch: `101` to an
-    /// upgrade, or `2xx` to a `CONNECT`. Otherwise it closes the connection.
-    /// It never gives this upstream connection back to the pool.
+    /// The request asked to leave HTTP/1.1, with an `Upgrade` header or the `CONNECT` method. The
+    /// request half stops parsing, because the bytes after the switch are not HTTP. `rest` holds
+    /// the bytes already read after the request. The caller relays `rest` and the rest of the
+    /// box's bytes unparsed only when the upstream accepts the switch: `101` to an upgrade, or
+    /// `2xx` to a `CONNECT`. Otherwise it closes the connection. It never gives this upstream
+    /// connection back to the pool.
     ProtocolSwitch {
-        /// The bytes read from the box after the request.
         rest: Vec<u8>,
     },
 }
@@ -263,34 +216,25 @@ pub enum Parse<T> {
     /// The head is complete. `head_len` is the length of the head in the
     /// buffer, its final empty line included.
     Complete {
-        /// The parsed head.
         head: T,
-        /// The number of buffer bytes the head used.
         head_len: usize,
     },
-    /// The buffer does not hold a complete head yet.
     Partial,
 }
 
 /// An audit event that a refused head records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEvent {
-    /// The box that sent the head.
     pub box_id: String,
-    /// The audit marker, for example [`FRAMING_AMBIGUOUS`].
     pub marker: &'static str,
-    /// The rule that the head broke.
     pub rule: &'static str,
 }
 
 /// Where this module's relay functions record audit events.
 ///
-/// The live path does not write through this trait. There
-/// [`crate::forward::forward_requests`] writes each refused head to the
-/// audit log through `Flow::record`, as one `min/v1` record with the
-/// [`FRAMING_AMBIGUOUS`] marker. This trait serves this module's own tests.
+/// The live path records through `Flow::record` in [`crate::forward`] instead, so this trait
+/// serves this module's own tests.
 pub trait AuditSink {
-    /// Record one event.
     fn record(&mut self, event: AuditEvent);
 }
 
@@ -329,31 +273,28 @@ pub fn parse_request(buf: &[u8]) -> Result<Parse<Request>, CloseReason> {
     }
     let (method, target) = parse_request_line(first)?;
     let headers = parse_headers(lines)?;
-    // RFC 9112 §3.2: a request with more than one Host field is invalid. Two
-    // hosts leave the authority that the proxy checks open to doubt.
+    // RFC 9112 §3.2: two Host fields leave the authority that the proxy checks open to doubt.
     if headers.iter().filter(|h| h.name == "host").count() > 1 {
         return Err(CloseReason::Malformed("duplicate_host"));
     }
     let body = framing(&headers)?;
-    // RFC 9112 §3.2: an HTTP/1.1 request carries exactly one Host. An
-    // absolute-form target names the authority too, and the two must agree,
-    // so that the upstream and the policy see one authority.
     let Some(host) = values(&headers, "host").next() else {
         return Err(CloseReason::Malformed("missing_host"));
     };
-    // RFC 9112 §3.2: Host is `uri-host [ ":" port ]`. A value that is not a
-    // plain host and port can be read one way here and another upstream.
+    // RFC 9112 §3.2: a Host value that is not a plain host and port can be read one way here and
+    // another upstream.
     if !is_host_authority(host) {
         return Err(CloseReason::Malformed("invalid_host"));
     }
+    // An absolute-form target must agree with Host, so the upstream and the policy see one
+    // authority.
     if let Some((scheme, authority)) = absolute_form_authority(target.as_bytes())
         && !same_authority(scheme, authority, host)
     {
         return Err(CloseReason::Malformed("target_host_mismatch"));
     }
-    // RFC 9110 §9.3.6: a CONNECT target is authority-form, `host:port`. The
-    // tunnel goes to that authority, so it must agree with Host as an
-    // absolute-form target does. Port 443 equals no port in Host.
+    // RFC 9110 §9.3.6: the tunnel goes to the CONNECT authority, so it must agree with Host.
+    // Port 443 equals no port in Host.
     if method == "CONNECT"
         && !(is_connect_authority(target.as_bytes())
             && same_authority("https", target.as_bytes(), host))
@@ -378,15 +319,12 @@ pub fn parse_request(buf: &[u8]) -> Result<Parse<Request>, CloseReason> {
 
 /// Parse one response head from the start of `buf`.
 ///
-/// The response gets the same strict framing rules as a request, on
-/// purpose. A hostile upstream must not desync the box's connection, and
-/// the proxy reads no response framing that it cannot check. So a
-/// response that HTTP/1.1 permits but that these rules refuse closes the
-/// connection as framing ambiguous. Examples are `Transfer-Encoding:
-/// gzip, chunked`, a repeated equal `Content-Length`, or a `Connection`
-/// option that names a framing header. The head parser does not know the
-/// request method, so the caller decides the body of a reply to `HEAD` or
-/// of a `1xx`, `204` or `304`, and of a response that no header frames.
+/// The response gets the same strict framing rules as a request, so a hostile upstream cannot
+/// desync the box's connection. A response that HTTP/1.1 permits but these rules refuse closes
+/// the connection as framing ambiguous, for example `Transfer-Encoding: gzip, chunked` or a
+/// repeated equal `Content-Length`. The head parser does not know the request method, so the
+/// caller decides the body of a reply to `HEAD` or of a `1xx`, `204` or `304`, and of a response
+/// that no header frames.
 ///
 /// # Errors
 ///
@@ -400,8 +338,6 @@ pub fn parse_response(buf: &[u8]) -> Result<Parse<Response>, CloseReason> {
     let first = lines.next().unwrap_or(Ok(&[]))?;
     let (minor_version, status, reason) = parse_status_line(first)?;
     let headers = parse_headers(lines)?;
-    // The same framing rules as for a request, so that a hostile upstream
-    // cannot desync the box's connection.
     let body = framing(&headers)?;
     Ok(Parse::Complete {
         head: Response {
@@ -463,19 +399,16 @@ fn forward_head<R: Read, W: Write>(
     result
 }
 
-/// Relay the body of a forwarded request from `client` to `upstream`, under
-/// the framing that its parsed head declares.
+/// Relay the body of a forwarded request from `client` to `upstream`, under the framing that its
+/// parsed head declares.
 ///
-/// A `Content-Length` body is copied as exactly that many bytes, starting
-/// with [`Forwarded::rest`]. A chunked body is parsed chunk by chunk, and
-/// each chunk goes upstream in the canonical form `size-in-hex CRLF data
-/// CRLF`. Chunk extensions and trailer fields are dropped, and the body ends
-/// with `0 CRLF CRLF`.
+/// A chunked body is written upstream in canonical chunks. Chunk extensions and trailer fields
+/// are dropped.
 ///
 /// Returns the bytes read after the body: the start of the next request.
 ///
-/// On an error, part of the body can already be upstream. The caller then
-/// drops both connections, and never gives the upstream one back.
+/// On an error, part of the body can already be upstream. The caller then drops both
+/// connections, and never gives the upstream one back.
 ///
 /// # Errors
 ///
@@ -500,20 +433,17 @@ pub fn relay_request_body<R: Read, W: Write>(
 }
 
 /// Forward the requests of one box connection to `upstream`, head and body,
-/// until the connection closes. This is the request half of the
-/// connection. The responses go back to the box on the other half.
+/// until the connection closes. This is the request half of the connection.
 ///
 /// After a request that switches protocol, the loop stops and returns
-/// [`CloseReason::ProtocolSwitch`] with the bytes it read after the
-/// request. It never parses those bytes as HTTP.
+/// [`CloseReason::ProtocolSwitch`]. It never parses the bytes after that request as HTTP.
 ///
-/// The head goes upstream before the loop reads the body, and `Expect`
-/// goes with it unchanged. A box that sends `Expect: 100-continue` holds
-/// its body until it sees `100 Continue`, and only the upstream sends
-/// that interim response. So the caller must run the response half
-/// concurrently with this loop, and relay each interim `1xx` head to the
-/// box as it arrives. A caller that runs the two halves in turn stalls
-/// such a box until the box's own expect timeout.
+/// The head goes upstream before the loop reads the body, and `Expect` goes with it unchanged.
+/// A box that sends `Expect: 100-continue` holds its body until it sees `100 Continue`, and only
+/// the upstream sends that interim response. So the caller must run the response half
+/// concurrently with this loop, and relay each interim `1xx` head to the box as it arrives. A
+/// caller that runs the two halves in turn stalls such a box until the box's own expect
+/// timeout.
 ///
 /// Writes one debug log line for the close, with the box id and
 /// [`CloseReason::rule`], and returns the reason.
@@ -550,7 +480,6 @@ struct BodyInput<'r, R> {
 }
 
 impl<R: Read> BodyInput<'_, R> {
-    /// Read more bytes into the buffer.
     fn fill(&mut self) -> Result<(), CloseReason> {
         if self.pos > 0 {
             self.buf.drain(..self.pos);
@@ -570,7 +499,6 @@ impl<R: Read> BodyInput<'_, R> {
         }
     }
 
-    /// Copy exactly `n` bytes to `out`.
     fn copy<W: Write>(&mut self, mut n: u64, out: &mut W) -> Result<(), CloseReason> {
         while n > 0 {
             if self.pos == self.buf.len() {
@@ -630,7 +558,6 @@ fn relay_chunked<R: Read, W: Write>(
         }
         upstream.write_all(b"\r\n").map_err(io_err)?;
     }
-    // The trailer section is read to its end and dropped.
     let mut trailer_len = 0;
     loop {
         let line = input.line()?;
@@ -795,7 +722,7 @@ fn parse_headers<'a>(
     Ok(headers)
 }
 
-/// The body framing, under the strict rules of BEP-077.
+/// The body framing, under the strict rules.
 fn framing(headers: &[Header]) -> Result<BodyFraming, CloseReason> {
     let ambiguous = |a| Err(CloseReason::FramingAmbiguous(a));
     let lengths: Vec<&[u8]> = list_elements(values(headers, "content-length")).collect();
@@ -1031,8 +958,6 @@ mod tests {
         }
     }
 
-    // BEP-074: `Upgrade: h2c`, its `Connection` tokens and `HTTP2-Settings`
-    // go, and the request stays HTTP/1.1.
     #[test]
     fn h2c_upgrade_is_stripped() {
         let req = parse_ok(
@@ -1044,7 +969,6 @@ mod tests {
             b"GET / HTTP/1.1\r\nhost: github.com\r\n\r\n".to_vec()
         );
 
-        // Another upgrade and another connection option stay.
         let req = parse_ok(
             b"GET / HTTP/1.1\r\nHost: github.com\r\nConnection: keep-alive, Upgrade, HTTP2-Settings\r\n\
               Upgrade: H2C, websocket\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n",
@@ -1055,7 +979,6 @@ mod tests {
                 .to_vec()
         );
 
-        // A request with no h2c upgrade keeps its headers.
         let req = parse_ok(b"GET / HTTP/1.1\r\nHost: a\r\nHTTP2-Settings: x\r\n\r\n");
         assert_eq!(req.headers.len(), 2);
     }
@@ -1133,8 +1056,6 @@ mod tests {
         (reason, upstream, audit)
     }
 
-    // BEP-077: the loop stops at a protocol switch, and the bytes after the
-    // request are never parsed as HTTP.
     #[test]
     fn protocol_switch_stops_the_request_loop() {
         let frames: &[u8] = b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58";
@@ -1160,8 +1081,6 @@ mod tests {
         }
     }
 
-    // BEP-077: a CONNECT target names the tunnel's authority, so it must
-    // agree with Host, or the policy and the upstream see two authorities.
     #[test]
     fn connect_target_must_match_host() {
         for (head, ok) in [
@@ -1212,12 +1131,8 @@ mod tests {
         }
     }
 
-    // BEP-077: a Content-Length body goes upstream as exactly that many
-    // bytes, and the bytes after it are the next request.
     #[test]
     fn expect_continue_is_forwarded_before_the_body() {
-        // The upstream answers `Expect`, so the head carries it unchanged
-        // and reaches the upstream before the loop waits for the body.
         let raw = b"POST /x HTTP/1.1\r\nHost: github.com\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n";
         let mut client: &[u8] = raw;
         let mut upstream = Vec::new();
@@ -1232,8 +1147,6 @@ mod tests {
         assert!(audit.is_empty());
     }
 
-    // The head is flushed before the loop reads the body, so a buffered
-    // upstream writer cannot hold it while the box waits for `100 Continue`.
     #[test]
     fn expect_continue_head_is_flushed_before_the_body() {
         let raw = b"POST /x HTTP/1.1\r\nHost: github.com\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n";
@@ -1261,8 +1174,6 @@ mod tests {
         assert!(audit.is_empty());
     }
 
-    // BEP-077: a chunked body is parsed and written upstream as canonical
-    // chunks. The box's chunk bytes never go upstream as they are.
     #[test]
     fn chunked_body_is_reframed() {
         let (reason, upstream, _) = forward_all(
@@ -1295,8 +1206,6 @@ mod tests {
         assert_eq!(forward_all(long.as_bytes()).0.rule(), "chunk_line_too_long");
     }
 
-    // A chunk line that is already buffered with its CRLF is held to the
-    // same limit as one that arrives in pieces.
     #[test]
     fn buffered_chunk_line_over_limit_is_refused() {
         let line = |len: usize| {
@@ -1317,9 +1226,6 @@ mod tests {
         );
     }
 
-    // A box that closes mid-body closes the connection with its own rule.
-    // The caller drops the upstream connection, so the partial body ends
-    // nothing that a later request reuses.
     #[test]
     fn client_closing_mid_body_closes() {
         let (reason, upstream, _) =
@@ -1344,8 +1250,6 @@ mod tests {
         );
     }
 
-    // A Connection option that names a framing header is ambiguous framing,
-    // and one that names Host is refused too.
     #[test]
     fn connection_naming_framing_header_is_refused() {
         for raw in [
@@ -1366,8 +1270,6 @@ mod tests {
         );
     }
 
-    // One Host is required, and an absolute-form target must name the same
-    // authority.
     #[test]
     fn host_and_absolute_target_must_agree() {
         assert_eq!(
@@ -1396,7 +1298,6 @@ mod tests {
         }
     }
 
-    // Host must be a host with an optional port, and nothing else.
     #[test]
     fn host_must_be_a_host_and_port() {
         for host in [
@@ -1434,8 +1335,6 @@ mod tests {
         }
     }
 
-    // A response with ambiguous framing is refused at its head, so the live
-    // relay sends no byte of it to the box.
     #[test]
     fn ambiguous_response_framing_is_refused() {
         for (raw, rule) in [

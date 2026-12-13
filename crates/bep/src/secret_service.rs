@@ -1,22 +1,15 @@
 //! The Secret Service key store, for a Linux host with no usable TPM.
 //!
-//! [`SecretService`] generates each proxy key as a software P-256 key and
-//! holds its private half in the host's items
-//! ([`host_items`](crate::host_items)), as [`signin`](crate::signin) holds
-//! the sign-in: in Secret Service, or in Minimal's encrypted file store on
-//! a host that has no Secret Service. Each item has one attribute, `service`,
-//! whose value is the role's label in its slot (see [`Role::slot_label`]).
-//! Neither store holds a key non-exportable or has a control per program,
-//! so a program running as the proxy's user can read these keys. Each key
-//! names the store that holds it ([`HeldKey::store`]).
+//! [`SecretService`] generates each proxy key as a software P-256 key and holds its private half
+//! in the host's items ([`host_items`](crate::host_items)): in Secret Service, or in Minimal's
+//! encrypted file store on a host that has none. Each item has one attribute, `service`, whose
+//! value is the role's label in its slot (see [`Role::slot_label`]). Neither store holds a key
+//! non-exportable, so a program running as the proxy's user can read these keys.
 //!
-//! A locked keyring and a Secret Service that this session cannot reach are
-//! [`KeyError::Locked`] and [`KeyError::Unreachable`]. Neither removes or
-//! replaces a key: the keys still exist, and the start refuses until the
-//! operator unlocks the keyring or starts the proxy from the desktop
-//! session. No call shows an unlock prompt. A Secret Service that does not
-//! answer in time is [`KeyError::Store`]: a provider is there and can hold
-//! the keys, so the start stops and makes no key in another store.
+//! A locked keyring and an unreachable Secret Service are [`KeyError::Locked`] and
+//! [`KeyError::Unreachable`]. Neither removes or replaces a key, and no call shows an unlock
+//! prompt. A Secret Service that does not answer in time is [`KeyError::Store`]: a provider is
+//! there and can hold the keys, so the start stops and makes no key in another store.
 
 use base64::Engine as _;
 use p256::{PublicKey, SecretKey};
@@ -147,10 +140,8 @@ fn random_secret() -> Result<SecretKey, getrandom::Error> {
     }
 }
 
-/// A software key that Secret Service or Minimal's encrypted file store
-/// holds. The
-/// private half is in this process's memory while the proxy runs, and
-/// zeroed on drop.
+/// A software key held by Secret Service or Minimal's encrypted file store. The private half is
+/// in this process's memory while the proxy runs, and zeroed on drop.
 pub struct SecretServiceKey {
     role: Role,
     secret: SecretKey,
@@ -180,9 +171,8 @@ impl HeldKey for SecretServiceKey {
             .expect("a P-256 public key")
     }
 
-    /// `false`: the custody rule of [`custody`](crate::keys::custody) is
-    /// the keychain's export flag. A Secret Service key is a software key
-    /// by design, and the proxy reports it as such.
+    /// `false`, because the custody rule of [`custody`](crate::keys::custody) reads the keychain's
+    /// export flag. The proxy still reports the key as a software key.
     fn exportable(&self) -> bool {
         false
     }
@@ -326,9 +316,6 @@ mod tests {
         assert_eq!(kids(&store), first, "a restart loads the held keys");
     }
 
-    // An item is the key's 32 bytes in base64, as text, under the one
-    // attribute `service`. A host that wrote its keys before reads them
-    // after, with or without a line end.
     #[test]
     fn a_key_is_held_as_base64_text_under_its_label() {
         let (items, store) = fake();
@@ -404,9 +391,6 @@ mod tests {
         );
     }
 
-    // BEP-089: a Secret Service that does not answer in time is there and
-    // can hold the keys. The start stops with what happened, and reads
-    // neither as a locked keyring nor as a host with no Secret Service.
     #[test]
     fn a_secret_service_that_does_not_answer_refuses_start() {
         let stuck = KeyError::Store {
@@ -470,7 +454,6 @@ mod tests {
         }
     }
 
-    // BEP-089: a locked keyring writes and removes nothing.
     #[test]
     fn a_locked_keyring_takes_no_change() {
         let (items, store) = fake();
@@ -509,9 +492,7 @@ mod tests {
         }
     }
 
-    // BEP-088, BEP-089: Secret Service is the one store of software keys
-    // that a release build holds. BEP-014 and BEP-059 exempt it, so the
-    // custody rule never refuses its key and a release build can start.
+    // The custody rule never refuses a Secret Service key, so a release build can start.
     #[test]
     fn a_release_build_holds_a_secret_service_key() {
         use crate::keys::{Build, Custody, custody};

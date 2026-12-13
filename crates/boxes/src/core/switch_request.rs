@@ -1,70 +1,30 @@
 //! The publish-verb decision for the host-side egress gate.
 //!
-//! The frame half of the gate decides every frame a box sends *out*;
-//! [`super::egress`] is that decision. The other half is what the in-VM
-//! daemon asks the switch to do on the host's behalf — publish a port
-//! forwarder (`/services/forwarder/expose`), retract one
-//! (`/services/forwarder/unexpose`), publish zone names
-//! (`/services/dns/add`) — and this module is that half's decision: one pure
-//! function, [`applied`], over an owned request [`SwitchRequest`], an owned
-//! table [`SwitchTable`] (the host-side rows NET-138 fills), and the
-//! unregistered-source phase the build ships. Nothing here knows about
-//! sockets, HTTP, JSON, or clocks, which is what lets the Kani harness below
-//! exhaust it.
+//! [`applied`] is one pure function over an owned [`SwitchRequest`], an owned [`SwitchTable`] and
+//! the unregistered-source phase. It decides what the in-VM daemon asks the switch to do on the
+//! host's behalf: publish a port forwarder (`/services/forwarder/expose`), retract one
+//! (`/services/forwarder/unexpose`), or publish zone names (`/services/dns/add`). Nothing here
+//! knows about sockets, HTTP, JSON or clocks, so the Kani harness can exhaust it.
 //!
-//! What the decision encodes, per verb:
+//! - A publish is applied only where a row holds the address, and every record it carries must be
+//!   one that row admits: a port among its declared ports, a name among its declared names.
+//! - An address no row holds is the phase's to decide. Under [`EgressDefaultPhase::Announced`] a
+//!   publish at an address inside the plan's lease block is applied, and everything outside the
+//!   block is refused under either phase.
+//! - A retraction is decided by the row at its address, against the ports that row's runtime
+//!   published. A declared port is never in that set, because the host holds its forward for the
+//!   session's lifetime. A retraction at an address no row holds follows the phase, as a publish
+//!   does. The interim applies it because the teardowns of publications whose rows are still to
+//!   come must work, and retracting what does not exist is a no-op on the switch.
 //!
-//! * **A publish is applied only where a row holds the address** — the
-//!   switch address the request names (a forwarder's remote, a zone record's
-//!   address) must be a published namespace's own address, and every record
-//!   the request carries must be one that row admits: a port among the
-//!   ports its declarations name, a name among the names it declares. A
-//!   request asking to publish past a namespace's declaration is refused —
-//!   the host's ports are the host's own, and the guest's say over which of
-//!   them forward into the VM stops at what the host published.
-//! * **An address no row holds is the phase's to decide** — the same
-//!   cutover the frame half models with [`EgressDefaultPhase`]. Under the
-//!   announced interim a publish at an address inside the plan's lease
-//!   block is applied — the reach the box's own daemon had before the gate
-//!   existed, which the in-guest relay still bounds — and everything
-//!   outside the block is refused under either phase. With the per-box
-//!   default in force, as this build ships it (the creator-side
-//!   registration, supplies the rows), only row-held addresses
-//!   publish at all.
-//! * **A retract is decided by the row at its own address, against what the
-//!   row's runtime published** — the address a retraction's summary carries
-//!   is the publication's own: the gate attributes each retraction to the
-//!   address the publish it retracts was applied at, because the wire itself
-//!   carries only the listener. The row it lands on is read by a different
-//!   dimension than a publish's: a retraction is applied only when every
-//!   record it names is in the row's *runtime-published* set — the ports the
-//!   box's own listens published, which the guest may
-//!   withdraw again — and refused with [`Refusal::Unheld`] otherwise. A
-//!   declared port is never in that set: its forward is a bind the host
-//!   holds for the session's lifetime, unbound only by host-side ingress
-//!   revocation (design §7.1, NET-121), so no guest request withdraws it,
-//!   and the refusal is the same whether the row declares the port or not.
-//!   The runtime set is empty until listen-publishing lands. A retraction at
-//!   an address no row holds is the phase's: refused when the phase grants
-//!   no interim, applied under the announced interim inside the plan's lease
-//!   block — the publications whose rows are still to come are the ones
-//!   whose teardowns must work, and retracting what does not exist is a
-//!   no-op on the switch.
-//!
-//! The record a request carries is a **port number or a name index**: the
-//! port the forwarder listens on or dials, the name's index in the
-//! per-decision dictionary the gate builds from the rows' declared names and
-//! the request's own. Indices, not strings, are what the decision compares —
-//! the arithmetic stays integer-only so the harness can exhaust it; the
-//! gate owns the strings and renders them on the log lines.
+//! A record is a port number or a name index into a per-decision dictionary, so the decision
+//! compares only integers. The gate owns the strings.
 
 use crate::EgressDefaultPhase;
 
-/// How many records one request summary carries: the widest shape the
-/// daemon's own client sends is two — the expose's listener and dial ports,
-/// or the zone-add's two names — and four leaves headroom without making
-/// the summary unbounded. A request with more is refused by the gate's
-/// parse, not truncated here: a truncated request is a different request.
+/// How many records one request summary carries. The daemon's client sends at most two. A
+/// request with more is refused by the gate's
+/// parse, not truncated here, because a truncated request is a different request.
 pub const MAX_REQUEST_RECORDS: usize = 4;
 
 /// What the daemon asks the switch to do — the three verbs the control
@@ -118,9 +78,8 @@ pub struct SwitchRequest {
 }
 
 impl SwitchRequest {
-    /// Builds the summary of a request carrying `records`; `None` when the
-    /// request is wider than the summary holds, which the gate refuses
-    /// rather than truncates — a truncated request is a different request.
+    /// Builds the summary of a request carrying `records`, or `None` when the request is wider
+    /// than the summary holds.
     #[must_use]
     pub fn of(verb: SwitchVerb, switch_addr: [u8; 4], records: &[Record]) -> Option<Self> {
         if records.len() > MAX_REQUEST_RECORDS {
@@ -143,8 +102,8 @@ impl SwitchRequest {
         self.verb
     }
 
-    /// The switch address the request publishes at, unspecified for a
-    /// retraction.
+    /// The switch address the request publishes at, or for a retraction the address the gate
+    /// attributes it to.
     #[must_use]
     pub fn switch_addr(&self) -> [u8; 4] {
         self.switch_addr
@@ -156,32 +115,25 @@ impl SwitchRequest {
     }
 }
 
-/// One published namespace, as the decision reads it: the row NET-138's
-/// table holds for a switch address, with the publish dimension the
-/// registration path filled in — the ports the namespace's declarations
-/// name (the union of the listener and dial ports its ingress mappings
-/// carry), and the names it declares, as indices in the same dictionary the
-/// request's name records index.
+/// One published namespace, as the decision reads it: the row the table holds for a switch
+/// address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchRow {
     switch_addr: [u8; 4],
-    /// The ports the row admits publishing at its address. An empty list
-    /// admits nothing: the publish dimension is an enumeration of what the
-    /// namespace declared, not an allow-all default.
+    /// The ports the row admits publishing at its address. An empty list admits nothing, not
+    /// everything.
     ports: Vec<u16>,
     /// The names the row declares, as dictionary indices.
     names: Vec<u8>,
-    /// The ports the row's runtime published — the box's own listens
-    /// — and so the only records a retraction at the
-    /// row's address is applied for. Disjoint in meaning from `ports`: a
-    /// declared port's forward is held for the session's lifetime and no
-    /// guest request withdraws it. Empty until listen-publishing lands.
+    /// The ports the row's runtime published, the only records a retraction at the row's address
+    /// is applied for. A declared port is not in it, because no guest request withdraws a
+    /// declared forward.
     published: Vec<u16>,
 }
 
 impl SwitchRow {
-    /// A row published for `switch_addr`, admitting `ports` and declaring
-    /// `names`, whose runtime has published nothing yet.
+    /// A row for `switch_addr`, admitting `ports` and declaring `names`, whose runtime has
+    /// published nothing.
     #[must_use]
     pub fn of(switch_addr: [u8; 4], ports: Vec<u16>, names: Vec<u8>) -> Self {
         Self {
@@ -192,16 +144,13 @@ impl SwitchRow {
         }
     }
 
-    /// The row with `published` as the ports its runtime published: the
-    /// set a retraction at its address is decided against.
+    /// The row with `published` as the ports its runtime published.
     #[must_use]
     pub fn with_published(mut self, published: Vec<u16>) -> Self {
         self.published = published;
         self
     }
 
-    /// Whether the row admits `record`: the port among its declared ports,
-    /// or the name among its declared names.
     #[must_use]
     fn holds(&self, record: Record) -> bool {
         match record {
@@ -210,9 +159,7 @@ impl SwitchRow {
         }
     }
 
-    /// Whether the row's runtime published `record`: the port among its
-    /// listen-published ports. A name is never a runtime publication — no
-    /// verb retracts one — so no name is.
+    /// A name is never a runtime publication, because no verb retracts one.
     #[must_use]
     fn publishes(&self, record: Record) -> bool {
         match record {
@@ -222,10 +169,8 @@ impl SwitchRow {
     }
 }
 
-/// The table the decision decides against: the rows published on the host,
-/// and the plan's lease bounds — the one address range the announced
-/// interim admits an unregistered publish inside, mirroring the frame
-/// half's [`crate::core::egress`] lease block.
+/// The table the decision decides against: the rows published on the host, and the plan's lease
+/// bounds, the one address range in which the announced interim admits an unregistered publish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchTable {
     rows: Vec<SwitchRow>,
@@ -234,8 +179,7 @@ pub struct SwitchTable {
 }
 
 impl SwitchTable {
-    /// A table holding `rows`, whose plan leases from `first_ptask` through
-    /// `last_ptask`.
+    /// A table holding `rows`, whose plan leases from `first_ptask` through `last_ptask`.
     #[must_use]
     pub fn of(rows: Vec<SwitchRow>, first_ptask: [u8; 4], last_ptask: [u8; 4]) -> Self {
         Self {
@@ -245,79 +189,50 @@ impl SwitchTable {
         }
     }
 
-    /// The row published for `addr`, when one is.
     #[must_use]
     fn row_at(&self, addr: [u8; 4]) -> Option<&SwitchRow> {
         self.rows.iter().find(|row| row.switch_addr == addr)
     }
 
-    /// Whether the plan could ever hand `addr` to a box: inside the lease
-    /// run the rows are keyed by. The plan's own infrastructure — the
-    /// gateway, the host alias, the node's own tap — sits outside it, and
-    /// no interim reaches it.
+    /// Whether `addr` is inside the lease run the rows are keyed by. The plan's own
+    /// infrastructure (the gateway, the host alias, the node's own tap) sits outside it, and no
+    /// interim reaches it.
     #[must_use]
     fn in_plan(&self, addr: [u8; 4]) -> bool {
         self.first_ptask <= addr && addr <= self.last_ptask
     }
 }
 
-/// What the gate applied a request by — the row that holds the address (or,
-/// for a retraction, a record it declares), or the announced interim's
-/// default. The relay that applies this distinguishes the two for the one
-/// thing only the interim's application owes: a line that says it happened.
+/// What the gate applied a request by. The relay logs only the interim's application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Applied {
-    /// A published row admitted the request — its address holds it and
-    /// every record it carries is one the row admits.
     Row,
-    /// The announced interim applied the request: the address it publishes
-    /// at is one the plan could lease but no row holds, so no row's
-    /// declaration was consulted. The relay says so, rate-limited, naming
-    /// T66.
+    /// The announced interim applied the request: the address is one the plan could lease but no
+    /// row holds, so no row's declaration was consulted.
     Interim,
 }
 
-/// Why the gate refused a request: the one class per way a request can fail
-/// the table, each carrying what the refusal line names.
+/// Why the gate refused a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// The address the request publishes at is held by no row, and the
-    /// phase's interim does not admit it: outside the plan's lease block,
-    /// or the per-box default in force.
-    UnknownAddress {
-        /// The address no row holds.
-        addr: [u8; 4],
-    },
-    /// A row holds the address, but not every record the request carries;
-    /// `record` is the first one it does not admit. The request asks the
-    /// switch to publish past the namespace's declaration.
-    Undeclared {
-        /// The address whose row refused the record.
-        addr: [u8; 4],
-        /// The first record the row does not admit.
-        record: Record,
-    },
-    /// A retraction the table refuses. Two shapes share it: no published
-    /// row holds the address the retraction carries and the phase's interim
-    /// does not admit it, or the row holding that address did not publish
-    /// every record the retraction names at runtime — the retraction asks
-    /// to withdraw what the guest never published there, a declared port's
-    /// lifetime forward included. `record` is the first record the row's
-    /// runtime did not publish when one holds the address, and `None` when
-    /// no row held it (or the retraction carried no record at all — a shape
-    /// the wire parse never builds, refused closed).
+    /// The address the request publishes at is held by no row, and the phase's interim does not
+    /// admit it: it is outside the plan's lease block, or the per-box default is in force.
+    UnknownAddress { addr: [u8; 4] },
+    /// A row holds the address, but not every record the request carries. `record` is the first
+    /// one it does not admit.
+    Undeclared { addr: [u8; 4], record: Record },
+    /// A retraction the table refuses: no row holds the address and the phase's interim does not
+    /// admit it, or the row holding it did not publish every record the retraction names at
+    /// runtime. `record` is the first record the row did not publish, or `None` when no row holds
+    /// the address or the retraction carries no record.
     Unheld {
-        /// The address the retraction carries.
         addr: [u8; 4],
-        /// The first record the row holding `addr` did not publish at
-        /// runtime, when a row holds it.
         record: Option<Record>,
     },
 }
 
 impl std::fmt::Display for Refusal {
-    /// The reason one refusal line carries, after its address and its port
-    /// or name.
+    /// The reason one refusal line carries, after its address and its port or name.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             Self::UnknownAddress { .. } => {
@@ -336,31 +251,18 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// The gate's apply-or-refuse decision for one control request against the
-/// host-side table (NET-081's publish half): pure — a function of the
-/// request, the table, and the phase, nothing else — and deliberately
-/// separate from the relay loop that applies it, the same discipline the
-/// frame verdict keeps.
+/// Decides one control request against the host-side table. Pure: a function of the request, the
+/// table and the phase.
 ///
-/// The address is the whole of the routing for every verb: the row that
-/// holds it supplies the records the request is decided by, and an address
-/// no row holds is the phase's to decide ([`EgressDefaultPhase`] carries
-/// what that means and why). A retraction's summary carries the address the
-/// gate attributes it to — the publication's own — and is routed to the row
-/// there like a publish, but decided by that row's runtime-published set,
-/// not its declaration: applied when the row's runtime published every
-/// record it names, refused otherwise. A declared port is never in the
-/// runtime set, so a guest request never withdraws a declared forward.
+/// The address routes every verb. A retraction is decided by the row's runtime-published set, not
+/// its declaration, so a guest request never withdraws a declared forward.
 ///
 /// # Errors
 ///
-/// Returns [`Refusal::UnknownAddress`] when a publish names an address no
-/// row of the table holds and the phase grants it no interim, and
-/// [`Refusal::Undeclared`] when the row that holds the address does not
-/// admit the port or name the request publishes. A retraction is refused
-/// with [`Refusal::Unheld`] when no published namespace holds the address it
-/// carries and the phase grants it no interim, or when the row holding that
-/// address did not publish every record it names at runtime.
+/// Returns [`Refusal::UnknownAddress`] when a publish names an address no row holds and the phase
+/// grants it no interim, and [`Refusal::Undeclared`] when the row holding the address does not
+/// admit a record. Returns [`Refusal::Unheld`] when a retraction names an address no row holds and
+/// the phase grants it no interim, or the row holding it did not publish every record at runtime.
 pub fn applied(
     request: &SwitchRequest,
     table: &SwitchTable,
@@ -370,12 +272,8 @@ pub fn applied(
         SwitchVerb::Publish | SwitchVerb::PublishName => {
             let addr = request.switch_addr();
             let Some(row) = table.row_at(addr) else {
-                // No row holds the address. Inside the plan's lease block
-                // the announced interim applied the publish, before the
-                // creator-side registration published each
-                // box's row. Outside that block, or with the default in
-                // force, the failure case: an address no namespace holds
-                // never gains a publication.
+                // No row holds the address. Outside the lease block, or with the default in
+                // force, an address no namespace holds never gains a publication.
                 if phase == EgressDefaultPhase::Announced && table.in_plan(addr) {
                     return Ok(Applied::Interim);
                 }
@@ -387,13 +285,10 @@ pub fn applied(
             Err(Refusal::Undeclared { addr, record })
         }
         SwitchVerb::Retract => {
-            // A retraction is routed to the row at the address its summary
-            // carries — the publication's own — as a publish is: the
-            // teardown it asks for is the owner's, never whoever else's row
-            // happens to declare the same listener. The unspecified address
-            // a retraction the gate could not attribute carries is read like
-            // any other: no row holds it, it is outside the plan's lease
-            // block, and nothing is applied by it.
+            // A retraction is routed to the row at the address its summary carries, as a publish
+            // is, so a teardown is the owner's and never another row's that declares the same
+            // listener. The unspecified address of an unattributed retraction is read like any
+            // other: no row holds it and it is outside the lease block.
             let addr = request.switch_addr();
             let Some(row) = table.row_at(addr) else {
                 if phase == EgressDefaultPhase::Announced && table.in_plan(addr) {
@@ -404,11 +299,8 @@ pub fn applied(
                     record: request.records().next(),
                 });
             };
-            // The row decides by what its runtime published, not by what it
-            // declares: a declared port's forward is held for the session's
-            // lifetime and withdrawn only by host-side ingress revocation
-            // (design §7.1, NET-121), so the guest's say stops at the ports
-            // its own listens published.
+            // A declared port's forward is withdrawn only by host-side ingress revocation, so the
+            // guest's say stops at the ports its own listens published.
             let Some(record) = request.records().find(|record| !row.publishes(*record)) else {
                 return Ok(Applied::Row);
             };
@@ -427,41 +319,24 @@ mod tests {
         SwitchRow, SwitchTable, SwitchVerb, applied,
     };
 
-    /// The plan every table below is built for: the lease run
-    /// `100.64.0.10`–`100.64.0.20`. The infrastructure addresses sit
-    /// outside it — the node's tap at `100.64.0.1`, the gateway at
-    /// `100.64.0.2` — which is what keeps them out of every interim's
-    /// reach.
+    /// The plan every table below is built for: the lease run `100.64.0.10` to `100.64.0.20`. The
+    /// infrastructure addresses sit outside it.
     const FIRST_PTASK: [u8; 4] = [100, 64, 0, 10];
     const LAST_PTASK: [u8; 4] = [100, 64, 0, 20];
-    /// The node namespace's own address, inside the plan's infrastructure
-    /// and outside the lease run.
     const NODE_ADDR: [u8; 4] = [100, 64, 0, 1];
-    /// A lease address the plan could hand to a box, held by no row below
-    /// unless one is built for it.
     const FREE_LEASE: [u8; 4] = [100, 64, 0, 12];
-    /// A lease address a published row holds.
     const ROW_LEASE: [u8; 4] = [100, 64, 0, 15];
 
-    /// The node's row: the ports the VM host assigned it (the proxy's, the
-    /// answerer's), no declared names — the shape [`crate`]'s node
-    /// registration builds.
     fn node_row() -> SwitchRow {
         SwitchRow::of(NODE_ADDR, vec![7654, 7656], Vec::new())
     }
 
-    /// A box's row at [`ROW_LEASE`]: one declared listener (`8080`), one
-    /// declared name, nothing published at runtime.
     fn box_row() -> SwitchRow {
         SwitchRow::of(ROW_LEASE, vec![8080], vec![0])
     }
 
-    /// The port a box's own listen published at runtime — the one record
-    /// the guest may withdraw again — never a declared one.
     const LISTEN_PORT: u16 = 3000;
 
-    /// [`box_row`] whose runtime published [`LISTEN_PORT`]: the shape
-    /// listen-publishing will fill in.
     fn listening_box_row() -> SwitchRow {
         box_row().with_published(vec![LISTEN_PORT])
     }
@@ -480,9 +355,6 @@ mod tests {
             .expect("two name records fit the summary")
     }
 
-    /// A retraction of `record`, carried at `addr` — the address the gate
-    /// attributes it to, which under the keyed decision is the publication's
-    /// own.
     fn retract(addr: [u8; 4], record: Record) -> SwitchRequest {
         SwitchRequest::of(SwitchVerb::Retract, addr, &[record])
             .expect("one port record fits the summary")
@@ -500,13 +372,10 @@ mod tests {
         a_wider_request_has_no_summary();
     }
 
-    /// The rollout phases every publish and retraction case is decided under.
     fn both_phases() -> [EgressDefaultPhase; 2] {
         [EgressDefaultPhase::Announced, EgressDefaultPhase::InForce]
     }
 
-    /// A publish where a row holds the address, of ports the row admits:
-    /// applied by the row, under either phase.
     fn a_held_address_publishes_what_its_row_admits() {
         let t = table(vec![node_row(), box_row()]);
         for phase in both_phases() {
@@ -540,8 +409,6 @@ mod tests {
         }
     }
 
-    /// A publish of a port the row does not admit: refused, naming the first
-    /// offending record — the host's ports stop at what the host published.
     fn a_held_address_refuses_what_its_row_omits() {
         let t = table(vec![node_row(), box_row()]);
         for phase in both_phases() {
@@ -577,9 +444,6 @@ mod tests {
                 }),
                 "a name the row never declared is refused under {phase:?}"
             );
-            // A publish cannot borrow the node's ports onto another
-            // namespace's address either: the row that holds the address is
-            // the only one consulted.
             assert_eq!(
                 applied(
                     &publish(ROW_LEASE, &[Record::Port(7654), Record::Port(7654)]),
@@ -595,10 +459,6 @@ mod tests {
         }
     }
 
-    /// A publish at an address no row holds: the phase decides. Inside the
-    /// lease run the announced interim applies it; the per-box default
-    /// refuses it. Outside the run — the node's own address unregistered,
-    /// the gateway, anything past the plan — both phases refuse.
     fn an_unheld_address_publishes_as_its_phase_decides() {
         let t = table(vec![node_row()]);
         assert_eq!(
@@ -654,10 +514,6 @@ mod tests {
         }
     }
 
-    /// A retraction is routed to the row at the address it carries — the
-    /// publication's own — and applied by what that row's runtime
-    /// published: a port the box's own listen published is the guest's to
-    /// withdraw, under either phase.
     fn a_retraction_is_applied_by_what_the_row_at_its_address_published() {
         let t = table(vec![node_row(), listening_box_row()]);
         for phase in both_phases() {
@@ -669,14 +525,6 @@ mod tests {
         }
     }
 
-    /// A declared port is never the guest's to withdraw: its forward is a
-    /// bind the host holds for the session's lifetime, unbound only by
-    /// host-side ingress revocation (design §7.1, NET-121). A retraction of
-    /// it at the row's own address — the shape a guest's unexpose of a
-    /// declared forward takes once the gate attributes it — is refused under
-    /// either phase, with the refusal an unpublished record carries, whether
-    /// the row's runtime published other ports or none; and the node's own
-    /// assigned ports are declared ones too.
     fn retract_of_declared_port_refused() {
         for rows in [
             vec![node_row(), box_row()],
@@ -704,11 +552,6 @@ mod tests {
         }
     }
 
-    /// A retraction at an address whose row never published the record it
-    /// names is refused, under either phase — even when some *other* row
-    /// published or declares the record: a retraction is the owner's
-    /// teardown, not a withdrawal justified by a namespace the publication
-    /// does not belong to.
     fn a_retraction_of_a_record_its_row_never_published_is_refused() {
         let t = table(vec![node_row(), listening_box_row()]);
         for phase in both_phases() {
@@ -728,8 +571,6 @@ mod tests {
                 }),
                 "a retraction justified only by the box's row is refused under {phase:?}"
             );
-            // The scan is over the retraction's own records: the first one
-            // its row did not publish is the one the refusal names.
             let two = SwitchRequest::of(
                 SwitchVerb::Retract,
                 ROW_LEASE,
@@ -747,15 +588,6 @@ mod tests {
         }
     }
 
-    /// A retraction at an address no row holds: the phase decides, as for a
-    /// publish. Inside the lease run the announced interim applies it — the
-    /// teardowns of publications whose rows are still to come, and of
-    /// publications whose rows a withdrawal has just retired, must work —
-    /// and the per-box default refuses it. Outside the run — the gateway,
-    /// anything past the plan, and the unspecified address a retraction the
-    /// gate could not attribute carries — both phases refuse: a retraction
-    /// at the unspecified address is applied by nothing, however many rows
-    /// hold what it names.
     fn an_unheld_address_retracts_as_its_phase_decides() {
         let t = table(vec![node_row()]);
         assert_eq!(
@@ -798,9 +630,6 @@ mod tests {
         }
     }
 
-    /// The summary holds at most [`MAX_REQUEST_RECORDS`] records; a wider
-    /// request has no summary — the gate refuses it rather than truncating
-    /// it into a different request.
     fn a_wider_request_has_no_summary() {
         let wide: Vec<Record> = (0..=MAX_REQUEST_RECORDS)
             .map(|i| Record::Port(u16::try_from(i).expect("the summary is u16-wide at most")))
