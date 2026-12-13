@@ -104,11 +104,12 @@
 //! ([`crate::Container::run_program_under_init`]). No process of Minimal's
 //! runs in a box's PID namespace under the launcher, so a named program is
 //! its box's first process, and the kernel drops a signal that process has
-//! no handler for. The daemon's stop makes up for that from outside the box
-//! (`boxplan::stop`): where its signal would have ended the program under
-//! the init, it sends a SIGKILL in the signal's place, and the program's
-//! end is recorded as the signal's. What the init does and a stop from
-//! outside does not:
+//! no handler for. For a session box's named entrypoint, the one program
+//! the hakoniwa path runs under the init, the daemon's stop makes up for
+//! that from outside the box (`boxplan::stop`): where its signal would have
+//! ended the program under the init, it sends a SIGKILL in the signal's
+//! place, and the program's end is recorded as the signal's. What the init
+//! does and a stop from outside does not:
 //!
 //! * **A signal from inside the box.** The init passes a signal sent to the
 //!   box's first process from inside the box on to the program, which takes
@@ -116,12 +117,30 @@
 //!   signal goes to the program itself, and the kernel drops it: neither
 //!   `kill -TERM 1` in the box nor the program's own `kill -TERM $$` ends a
 //!   program with no handler.
+//! * **A signal from the terminal.** On a terminal, the interrupt, quit and
+//!   suspend characters signal the program as the terminal's foreground
+//!   process. Under the init they end or stop a program with no handler;
+//!   under the launcher the kernel drops them.
+//! * **A signal from outside that is not the stop's.** A signal another
+//!   process of the host sends the program is dropped where the program
+//!   has no handler for it. Under the init it takes its default.
+//! * **An abort.** A program that calls `abort(3)` with nothing set for
+//!   SIGABRT ends by the signal of the fault `abort` falls back on (SIGSEGV
+//!   on x86-64), not by SIGABRT.
 //! * **Orphans.** The init reaps the box's orphaned processes. Under the
 //!   launcher they are the program's to reap.
 //! * **A blocked signal.** A stop's signal that the program blocks is held
 //!   by the kernel. Under the init it ends the program once the program
 //!   lets it through; under the launcher the kernel drops it then, and the
-//!   stop's SIGKILL ends the program at the end of the grace period.
+//!   stop's SIGKILL ends the program at the end of the grace period. The
+//!   same holds for a program whose every thread blocks the signal or waits
+//!   in `sigwaitinfo`, where the wait is for another signal: the stop
+//!   cannot read which signals a thread waits for, and sends the signal.
+//! * **The moment of the stop.** The stop reads what the program has set
+//!   for the signal, then sends. A program that sets or drops a handler
+//!   between the two is sent what its earlier state called for. A SIGKILL
+//!   from elsewhere that ends the program just after the stop noted its own
+//!   is recorded as the stop's signal.
 //!
 //! Sources are opened here, once, by descriptor, with `O_PATH`: the
 //! rootfs's directories, `/run` and `/build` without following a final link

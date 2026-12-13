@@ -16440,6 +16440,43 @@ async fn a_stop_leaves_a_named_first_process_that_ignores_sigterm_to_its_grace()
     assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGKILL, None));
 }
 
+/// A stop reads a signal wait of a named first process from the system call
+/// its threads wait in. The daemon can read that of a launcher box's first
+/// process.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_system_call_a_named_first_process_waits_in_can_be_read() {
+    const TEST: &str = "the_system_call_a_named_first_process_waits_in_can_be_read";
+    let Some((launching, output)) = held_launcher_box(TEST, "echo ready; exec sleep 600") else {
+        return;
+    };
+    let first = launching.first_pid().unwrap();
+    let supervisor = launching.pid().cast_unsigned();
+    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
+    let path = format!("/proc/{first}/task/{first}/syscall");
+    let waits_in = |text: &str| {
+        text.split_ascii_whitespace()
+            .next()
+            .and_then(|number| number.parse::<libc::c_long>().ok())
+            .filter(|number| *number >= 0)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let read = loop {
+        let read = std::fs::read_to_string(&path);
+        if read.as_deref().is_ok_and(|text| waits_in(text).is_some())
+            || std::time::Instant::now() > deadline
+        {
+            break read;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    crate::box_runtime::BoxProcesses::of_box(first.cast_unsigned(), supervisor)
+        .signal(libc::SIGKILL);
+    let _ = entrypoint.await;
+    let text = read.expect("the first process's system call is read");
+    assert!(waits_in(&text).is_some(), "{text}");
+}
+
 /// Where the box launcher's box differs from one whose program runs under
 /// the hakoniwa path's init: no process of Minimal's runs in the box's PID
 /// namespace, so a named program is the box's first process, and the kernel

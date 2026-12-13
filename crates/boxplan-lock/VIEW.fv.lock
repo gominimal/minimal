@@ -1,4 +1,4 @@
-==== functions of the crate in the account (304: 130 spec, 37 proof, 127 exec, 10 const)
+==== functions of the crate in the account (302: 128 spec, 37 proof, 127 exec, 10 const)
 # path, kind, marks, requirements, guarantees, digest of the statement
   creds::after  exec  -  0 1  325dfd189f440e50
   creds::apply  exec  -  0 1  615f73cb2b819450
@@ -301,9 +301,7 @@
   stop::impl 9::clone  exec  -  0 1  3a85ad5effc68596
   stop::recorded  spec  -  0 0  1b08b638cd6c2d48
   stop::recorded_signal  exec  -  0 3  ffc242ccd81d8a9b
-  stop::runs_a_handler  spec  -  0 0  cd51736a388a7861
-  stop::runs_the_firsts_handler  spec  -  0 0  04b292329b57d581
-  stop::send_the_first  exec  -  0 2  d0591f16d14f83b4
+  stop::send_the_first  exec  -  0 2  a8a065660e1fde03
 
 ==== seen by the verifier and not checked (167)
   creds::impl 13::eq

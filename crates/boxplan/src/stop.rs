@@ -13,9 +13,12 @@
 //!
 //! What is not stated: a signal the first process sends itself, or is sent
 //! from inside its namespace, which the kernel drops too where the action is
-//! the default; and a signal that was blocked when the stop sent it, which
+//! the default; a signal that was blocked when the stop sent it, which
 //! the kernel holds and, for a first process with no handler, drops once it
-//! is let through.
+//! is let through; and that a [`Standing`] still holds when what was sent
+//! arrives, or that a kill noted as standing for a signal is the kill that
+//! ended the process. A caller reads the standing, and another `SIGKILL`
+//! can reach the process, a moment before or after.
 
 // Checked by Verus against this file as compiled; see `src/ids.rs`.
 #[cfg(verus_keep_ghost)]
@@ -30,21 +33,10 @@ pub open spec fn ends_another(ends_by_default: bool, standing: Standing) -> bool
     ends_by_default && standing.disposition == Disposition::Default && !standing.blocked
 }
 
-/// Whether a signal runs a process's handler: the same for a first process
-/// and for any other (A53).
-pub open spec fn runs_a_handler(standing: Standing) -> bool {
-    standing.disposition == Disposition::Handled && !standing.blocked
-}
-
 /// Whether what a stop sent ends a first process that has no handler for
 /// the signal: the kill does (A11), and the signal itself does not (A53).
 pub open spec fn ends_the_first(sent: Sent) -> bool {
     sent == Sent::AKillInItsPlace
-}
-
-/// Whether what a stop sent runs the first process's handler.
-pub open spec fn runs_the_firsts_handler(sent: Sent, standing: Standing) -> bool {
-    sent == Sent::TheSignal && runs_a_handler(standing)
 }
 
 /// [`recorded_signal`], as a specification.
@@ -101,15 +93,16 @@ pub enum Sent {
 /// only for a signal whose default ends a process, left at the default and
 /// not blocked.
 ///
-/// THEOREM T2: a handler that would have run, runs: the signal itself is
-/// sent wherever the process handles it.
+/// THEOREM T2: a process that handles the signal is sent the signal itself,
+/// which reaches the handler of a first process as it does any other's
+/// (A53). T1 says as much; T2 states it by itself.
 #[must_use]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
         // T1.
         ends_the_first(result) == ends_another(ends_by_default, standing),
         // T2.
-        runs_the_firsts_handler(result, standing) == runs_a_handler(standing),
+        standing.disposition == Disposition::Handled ==> result == Sent::TheSignal,
 ))]
 pub fn send_the_first(ends_by_default: bool, standing: Standing) -> Sent {
     match standing.disposition {

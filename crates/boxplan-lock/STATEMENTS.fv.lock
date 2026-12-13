@@ -4,7 +4,7 @@ plan 56bda6bcfa12583e6a9d77094200eecfcd46b8311a573cfd73750783e86237fa
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
 whole 6dce1c16f3228cea05cd93898c64ad8b1561151fb65971046df1722b9dc345dd README.md
-whole 4f0cc4239eb8c5a0efc83d8131221d38e6852b9eea4827df21084bd87822abe8 axioms/AXIOMS.md
+whole cdb28671277a8bfe2ac71e53f11a9e201e74b66375f6496282c1073f5adc33ed axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -7317,14 +7317,8 @@ source src/stop.rs
 =   pub open spec fn ends_another(ends_by_default:bool,standing:Standing)->bool{
       | ends_by_default&&standing.disposition==Disposition::Default&&!standing.blocked
       | }
-=   pub open spec fn runs_a_handler(standing:Standing)->bool{
-      | standing.disposition==Disposition::Handled&&!standing.blocked
-      | }
 =   pub open spec fn ends_the_first(sent:Sent)->bool{
       | sent==Sent::AKillInItsPlace
-      | }
-=   pub open spec fn runs_the_firsts_handler(sent:Sent,standing:Standing)->bool{
-      | sent==Sent::TheSignal&&runs_a_handler(standing)
       | }
 =   pub open spec fn recorded(ended_by:i32,in_place_of:Option<i32>)->i32{
       | match in_place_of{
@@ -7362,7 +7356,7 @@ source src/stop.rs
     | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
     | ensures
     | ends_the_first(result)==ends_another(ends_by_default,standing),
-    | runs_the_firsts_handler(result,standing)==runs_a_handler(standing),
+    | standing.disposition==Disposition::Handled==>result==Sent::TheSignal,
     | ))]
 = pub fn recorded_signal(ended_by:i32,in_place_of:Option<i32>)->i32{  @ #[must_use]
     | match in_place_of{
@@ -7474,7 +7468,7 @@ source src/stop.rs
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-25"]
+  runs = ["run-26"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -10216,7 +10210,23 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["stop::recorded_signal"]
     state = "live"
     edit = [{file = "stop.rs", text = "                signal\n            } else {", replacement = "                ended_by\n            } else {", within = "recorded_signal"}]
-whole a0ece40208c20aa3c084bc47138762b516dd7daec101de63c9c8232b9cb0a310 ../boxplan-lock/results/run-25.tsv
+  [[control]]
+    id = "stop:8"
+    module = "stop"
+    clause = "T1"
+    what = "T1: the kill is sent where the signal would not have ended the process"
+    fail_in = ["stop::send_the_first"]
+    state = "live"
+    edit = [{file = "stop.rs", text = "            } else {\n                Sent::TheSignal\n            }", replacement = "            } else {\n                Sent::AKillInItsPlace\n            }", within = "send_the_first"}]
+  [[control]]
+    id = "stop:9"
+    module = "stop"
+    clause = "T3"
+    what = "T3: an end with no kill standing for a signal is recorded as a kill"
+    fail_in = ["stop::recorded_signal"]
+    state = "live"
+    edit = [{file = "stop.rs", text = "            }\n        }\n        None => ended_by,", replacement = "            }\n        }\n        None => KILL,", within = "recorded_signal"}]
+whole cbdb950934d48b1e0071372dae7202f27d63adb0775a48b61740c5e3edd4f9ec ../boxplan-lock/results/run-26.tsv
 whole cd2dfc526a3747e775e894b8b09f3e06de3dc1d0ae505a54e62403a6ad0a8b58 ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
@@ -10237,7 +10247,7 @@ whole f113449f6d1995c7c4ba66d975b5e24fa6cd1e6b41d3f29cc0658551b525c402 ../boxpla
 whole aa20eeae96f499b2f3194fad34f6736d8d3fc310f40f710e86e1fbe8873c4f37 ../boxplan-probe/src/groups.rs
 whole 7cba7ff664e5df05430da7fc86bd334201a1b7285896f70f888bae163a00d4e1 ../boxplan-probe/src/groups_sys.rs
 whole e259a9c1637b1bb5c6e72ce42e5d3ca6541ded50b8b891264c3b96b5ffb13808 ../boxplan-probe/src/handover.rs
-whole d5e9c6ac0ef8505a0d7d80f79563954b6fc04ca1587cc547ed9d27692d0c1c8c ../boxplan-probe/src/lifetime.rs
+whole e6284b6cced19b6fa77320b26bdd578ea8d0574f7cdbc0b3002535583663ce97 ../boxplan-probe/src/lifetime.rs
 whole 46bf6cc820a65a07fdde3fdabe380a101506ce49afa2c3196551a88091219f43 ../boxplan-probe/src/main.rs
 whole bc1b54ede84a704c6c98c967dd3664875f5fc7458b0bce59d4cc27cbdff14b00 ../boxplan-probe/src/mounts.rs
 whole 8801e2e6149d3fcebe2ba8350aa26fbf62a48595997ddc712207f953af203fa9 ../boxplan-probe/src/mounts_sys.rs
@@ -10245,7 +10255,7 @@ whole 89cf70c5d07022ccb626d4b81d9bb965f0b7bec2dc49a2ae4a0c4e94b951f6b4 ../boxpla
 whole 53ee2fde1b29c04f9b8811d074002bed58581fa7da6a0025bf68d58451bc96c8 ../boxplan-probe/src/network_sys.rs
 whole f930c7d07fee91621d037c99a837957de8ce6e2aa94f99b381b0387a8883925b ../boxplan-probe/src/orphan.rs
 whole bbd56ef1b295b5d73fef974ae852927bbea8e615b4e35a11bceea14a7bd82f97 ../boxplan-probe/src/shared.rs
-whole adc5c53864d73a2d0cf7a455cea89e815fef5f020ce2de6713a644e95be61c86 ../boxplan-probe/src/sys.rs
+whole eef49638d788ab81498bd2b8a30c4d3f776c6d41a33b59b925183756adf37f84 ../boxplan-probe/src/sys.rs
 whole 6b043d1242767a3d544fb61c597dec015034011145fe31d08700cf5cf3f49a0e ../boxplan-probe/Cargo.toml
 whole b782388a8aaa351cfd4848142d07691dc6cf7ba0ff7e6ec5052440ce8bce5667 ../fv-boxplan/Cargo.toml
 whole a1f6b32bc62151ce1975cef2e68b5cbb4fe188af1d078bf118ba5f792040b55e ../fv-model/Cargo.toml

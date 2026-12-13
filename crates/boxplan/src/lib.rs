@@ -138,8 +138,8 @@
 //! * [`stop`] — **T1** a stop ends a box's first process exactly when its
 //!   signal would have ended the process had it not been first: a kill goes
 //!   in the signal's place only for a signal whose default ends a process,
-//!   left at the default and not blocked. **T2** a handler that would have
-//!   run, runs. **T3** an end by the kill that stood for a signal is
+//!   left at the default and not blocked. **T2** a process that handles the
+//!   signal is sent the signal itself. **T3** an end by the kill that stood for a signal is
 //!   recorded as that signal's, and every other end as the kernel says it.
 //!
 //! How each is checked. `ids`, `creds`, `duty`, `fds` (D2 to D7), `net` (N2, N3, N4), `status`, `stop`, the

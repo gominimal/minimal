@@ -400,6 +400,208 @@ fn a_first_process_sent_sigterm_from_outside(action: Action) -> sys::Answer<i32>
     Ok(sys::exit_code(sys::wait(outside)))
 }
 
+/// How a process that blocks `SIGTERM` takes one, in a leg of A53.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blocking {
+    /// It lets the signal through a while after it was sent.
+    LetsItThrough,
+    /// It waits for the signal with sigwaitinfo(2).
+    WaitsForIt,
+}
+
+/// One leg of A53: what a process that blocks `SIGTERM`, and has left it
+/// at the default, does when a process outside sends it one, as one of the
+/// codes above. `first` makes it the first process of a new pid namespace.
+/// With it comes what the sender read of a waiting process before it sent:
+/// whether the process's `SigBlk` still held the signal, and the number of
+/// the system call it waited in.
+fn a_process_blocking_sigterm(first: bool, how: Blocking) -> sys::Answer<(i32, String)> {
+    let (seen_read, seen_write) = sys::pipe()?;
+    let outside = sys::fork()?;
+    if outside == 0 {
+        sys::close(seen_read);
+        if first && !children_get_a_new_pid_namespace() {
+            sys::exit_now(NO_NAMESPACE);
+        }
+        // Closes when the process is gone.
+        let (Ok((life_read, life_write)), Ok((ready_read, ready_write))) =
+            (sys::pipe(), sys::pipe())
+        else {
+            sys::exit_now(NOT_SET_UP);
+        };
+        let Ok(child) = sys::fork() else {
+            sys::exit_now(NOT_SET_UP);
+        };
+        if child == 0 {
+            sys::close(life_read);
+            sys::close(ready_read);
+            sys::close(seen_write);
+            sys::default_action(libc::SIGTERM);
+            sys::block(libc::SIGTERM);
+            let placed = !first || (sys::pid() == 1 && sys::parent() == 0);
+            sys::write(ready_write, if placed { b"1" } else { b"0" });
+            match how {
+                Blocking::LetsItThrough => {
+                    sys::sleep(Duration::from_millis(600));
+                    sys::unblock(libc::SIGTERM);
+                    sys::sleep(Duration::from_secs(20));
+                    sys::exit_now(0);
+                }
+                Blocking::WaitsForIt => {
+                    sys::exit_now(if sys::wait_for(libc::SIGTERM) {
+                        sys::HANDLED
+                    } else {
+                        0
+                    });
+                }
+            }
+        }
+        sys::close(life_write);
+        sys::close(ready_write);
+        if sys::read(ready_read, 1) != b"1" {
+            sys::kill(child, libc::SIGKILL);
+            sys::exit_now(NOT_SET_UP);
+        }
+        if how == Blocking::WaitsForIt {
+            // Time to reach the wait.
+            sys::sleep(Duration::from_millis(300));
+            let status =
+                std::fs::read_to_string(format!("/proc/{child}/status")).unwrap_or_default();
+            let blocked = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigBlk:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .map_or("unread", |mask| {
+                    if mask & (1 << (libc::SIGTERM - 1)) == 0 {
+                        "no"
+                    } else {
+                        "yes"
+                    }
+                });
+            let syscall = std::fs::read_to_string(format!("/proc/{child}/syscall"))
+                .ok()
+                .and_then(|text| text.split_ascii_whitespace().next().map(str::to_owned))
+                .unwrap_or_else(|| "unread".to_owned());
+            sys::write(
+                seen_write,
+                format!("SigBlk holds it={blocked}, system call {syscall}").as_bytes(),
+            );
+        }
+        sys::close(seen_write);
+        sys::kill(child, libc::SIGTERM);
+        if sys::closed_within(life_read, Duration::from_secs(2)) {
+            let status = sys::wait(child);
+            sys::exit_now(if libc::WIFSIGNALED(status) {
+                ENDED_BY_A_SIGNAL
+            } else if sys::exit_code(status) == sys::HANDLED {
+                HANDLER_RAN
+            } else {
+                EXITED
+            });
+        }
+        sys::kill(child, libc::SIGKILL);
+        let killed = sys::closed_within(life_read, Duration::from_secs(3));
+        sys::exit_now(if killed { RAN_ON } else { OUTLIVED_THE_KILL });
+    }
+    sys::close(seen_write);
+    let code = sys::exit_code(sys::wait(outside));
+    let seen = String::from_utf8_lossy(&sys::read(seen_read, 200)).into_owned();
+    sys::close(seen_read);
+    Ok((code, seen))
+}
+
+/// What a process at the default action for `SIGINT` does when the
+/// interrupt character is written to its controlling terminal, as one of
+/// the codes above. `first` makes it the first process of a new pid
+/// namespace. Not part of A53: the launcher's documentation names it.
+fn a_process_interrupted_at_its_terminal(first: bool) -> sys::Answer<i32> {
+    let outside = sys::fork()?;
+    if outside == 0 {
+        if first && !children_get_a_new_pid_namespace() {
+            sys::exit_now(NO_NAMESPACE);
+        }
+        let (Ok((life_read, life_write)), Ok((ready_read, ready_write)), Ok((master, path))) =
+            (sys::pipe(), sys::pipe(), sys::terminal())
+        else {
+            sys::exit_now(NOT_SET_UP);
+        };
+        let Ok(child) = sys::fork() else {
+            sys::exit_now(NOT_SET_UP);
+        };
+        if child == 0 {
+            sys::close(life_read);
+            sys::close(ready_read);
+            sys::default_action(libc::SIGINT);
+            let taken = sys::open(&path, libc::O_RDWR | libc::O_NOCTTY)
+                .and_then(sys::take_terminal)
+                .is_ok();
+            let placed = !first || (sys::pid() == 1 && sys::parent() == 0);
+            sys::write(ready_write, if taken && placed { b"1" } else { b"0" });
+            sys::sleep(Duration::from_secs(20));
+            sys::exit_now(0);
+        }
+        sys::close(life_write);
+        sys::close(ready_write);
+        if sys::read(ready_read, 1) != b"1" {
+            sys::kill(child, libc::SIGKILL);
+            sys::exit_now(NOT_SET_UP);
+        }
+        // The terminal's interrupt character, as a new terminal has it.
+        sys::write(master, &[3]);
+        if sys::closed_within(life_read, Duration::from_secs(1)) {
+            let status = sys::wait(child);
+            sys::exit_now(if libc::WIFSIGNALED(status) {
+                ENDED_BY_A_SIGNAL
+            } else {
+                EXITED
+            });
+        }
+        sys::kill(child, libc::SIGKILL);
+        let killed = sys::closed_within(life_read, Duration::from_secs(3));
+        sys::exit_now(if killed { RAN_ON } else { OUTLIVED_THE_KILL });
+    }
+    Ok(sys::exit_code(sys::wait(outside)))
+}
+
+/// The signal that ends a process that calls abort(3) with nothing set for
+/// `SIGABRT`, or 0 where none did. `first` makes it the first process of a
+/// new pid namespace. Not part of A53: the launcher's documentation names
+/// it.
+fn the_signal_that_ends_an_abort(first: bool) -> sys::Answer<i32> {
+    let (seen_read, seen_write) = sys::pipe()?;
+    let outside = sys::fork()?;
+    if outside == 0 {
+        sys::close(seen_read);
+        if first && !children_get_a_new_pid_namespace() {
+            sys::exit_now(NO_NAMESPACE);
+        }
+        let Ok(child) = sys::fork() else {
+            sys::exit_now(NOT_SET_UP);
+        };
+        if child == 0 {
+            sys::close(seen_write);
+            sys::default_action(libc::SIGABRT);
+            sys::abort();
+        }
+        let status = sys::wait(child);
+        let signal = if libc::WIFSIGNALED(status) {
+            libc::WTERMSIG(status)
+        } else {
+            0
+        };
+        sys::write(seen_write, signal.to_string().as_bytes());
+        sys::exit_now(0);
+    }
+    sys::close(seen_write);
+    let code = sys::exit_code(sys::wait(outside));
+    let seen = String::from_utf8_lossy(&sys::read(seen_read, 16)).into_owned();
+    sys::close(seen_read);
+    if code != 0 {
+        return Ok(-code);
+    }
+    Ok(seen.trim().parse().unwrap_or(-1))
+}
+
 /// A53: a signal from outside a pid namespace reaches its first process
 /// only where the process handles it; `SIGKILL` ends it all the same.
 pub fn a53_a_signal_from_outside_reaches_a_first_process_only_through_a_handler() -> Verdict {
@@ -422,24 +624,48 @@ pub fn a53_a_signal_from_outside_reaches_a_first_process_only_through_a_handler(
     }
     let ignored = a_first_process_sent_sigterm_from_outside(Action::Ignored)?;
     let handled = a_first_process_sent_sigterm_from_outside(Action::Handled)?;
+    let (another_blocking, _) = a_process_blocking_sigterm(false, Blocking::LetsItThrough)?;
+    let (blocking, _) = a_process_blocking_sigterm(true, Blocking::LetsItThrough)?;
+    let (waiting, seen) = a_process_blocking_sigterm(true, Blocking::WaitsForIt)?;
+    // Read for the launcher's documentation; the axiom does not state them.
+    let another_interrupted = a_process_interrupted_at_its_terminal(false)?;
+    let interrupted = a_process_interrupted_at_its_terminal(true)?;
+    let another_abort = the_signal_that_ends_an_abort(false)?;
+    let abort = the_signal_that_ends_an_abort(true)?;
     let word = |code: i32| match code {
         ENDED_BY_A_SIGNAL => "was ended by it",
-        HANDLER_RAN => "ran its handler",
+        HANDLER_RAN => "took it",
         EXITED => "exited",
         RAN_ON => "ran on until SIGKILL ended it",
         OUTLIVED_THE_KILL => "OUTLIVED SIGKILL",
         _ => "could not be set up",
     };
-    let ok = another_ended && default == RAN_ON && ignored == RAN_ON && handled == HANDLER_RAN;
+    let ok = another_ended
+        && default == RAN_ON
+        && ignored == RAN_ON
+        && handled == HANDLER_RAN
+        && another_blocking == ENDED_BY_A_SIGNAL
+        && blocking == RAN_ON
+        && waiting == HANDLER_RAN;
     Ok((
         Status::of(ok),
         format!(
             "SIGTERM from outside: a process that is not first, at the default, ended by it={}; \
-             a first process at the default {}, ignoring it {}, handling it {}",
+             a first process at the default {}, ignoring it {}, handling it {}; at the default \
+             and blocked, then let through: a process that is not first {}, a first process {}; \
+             a first process waiting for it in sigwaitinfo {} ({seen}). Not in the axiom: the \
+             interrupt character at its terminal: a process that is not first {}, a first \
+             process {}; abort(3) ends a process that is not first by signal {another_abort}, a \
+             first process by signal {abort}",
             truth(another_ended),
             word(default),
             word(ignored),
-            word(handled)
+            word(handled),
+            word(another_blocking),
+            word(blocking),
+            word(waiting),
+            word(another_interrupted),
+            word(interrupted)
         ),
     ))
 }

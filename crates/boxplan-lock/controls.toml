@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-25"]
+runs = ["run-26"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -2741,3 +2741,19 @@ what = "T3: an end by the kill that stood for a signal is recorded as the kill"
 fail_in = ["stop::recorded_signal"]
 state = "live"
 edit = [{file = "stop.rs", text = "                signal\n            } else {", replacement = "                ended_by\n            } else {", within = "recorded_signal"}]
+[[control]]
+id = "stop:8"
+module = "stop"
+clause = "T1"
+what = "T1: the kill is sent where the signal would not have ended the process"
+fail_in = ["stop::send_the_first"]
+state = "live"
+edit = [{file = "stop.rs", text = "            } else {\n                Sent::TheSignal\n            }", replacement = "            } else {\n                Sent::AKillInItsPlace\n            }", within = "send_the_first"}]
+[[control]]
+id = "stop:9"
+module = "stop"
+clause = "T3"
+what = "T3: an end with no kill standing for a signal is recorded as a kill"
+fail_in = ["stop::recorded_signal"]
+state = "live"
+edit = [{file = "stop.rs", text = "            }\n        }\n        None => ended_by,", replacement = "            }\n        }\n        None => KILL,", within = "recorded_signal"}]

@@ -879,3 +879,74 @@ pub fn fsmount(context: RawFd, flags: u32, attributes: u32) -> Answer<RawFd> {
         )
     })
 }
+
+/// A set of signals that holds `signal` alone.
+fn only(signal: libc::c_int) -> libc::sigset_t {
+    // SAFETY: a signal set is plain data, and `sigemptyset` and `sigaddset`
+    // write nothing but the set given.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, signal);
+        set
+    }
+}
+
+/// Blocks a signal for this thread from here on.
+pub fn block(signal: libc::c_int) {
+    let set = only(signal);
+    // SAFETY: the set is read, and no old set is asked for.
+    unsafe {
+        libc::sigprocmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+    }
+}
+
+/// Lets a signal this thread blocked through again.
+pub fn unblock(signal: libc::c_int) {
+    let set = only(signal);
+    // SAFETY: the set is read, and no old set is asked for.
+    unsafe {
+        libc::sigprocmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+    }
+}
+
+/// Waits for a signal with sigwaitinfo(2); whether it came.
+pub fn wait_for(signal: libc::c_int) -> bool {
+    let set = only(signal);
+    // SAFETY: the set is read, and nothing about the signal is asked for.
+    unsafe { libc::sigwaitinfo(&raw const set, std::ptr::null_mut()) == signal }
+}
+
+/// abort(3).
+pub fn abort() -> ! {
+    // SAFETY: abort takes nothing and does not return.
+    unsafe { libc::abort() }
+}
+
+/// A new pseudo-terminal: its master, and the path of its other end.
+pub fn terminal() -> Answer<(RawFd, String)> {
+    let master = open("/dev/ptmx", libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)?;
+    let mut locked: libc::c_int = 0;
+    // SAFETY: TIOCSPTLCK reads one int through the pointer given.
+    checked(libc::c_long::from(unsafe {
+        libc::ioctl(master, libc::TIOCSPTLCK, &raw mut locked)
+    }))?;
+    let mut number: libc::c_uint = 0;
+    // SAFETY: TIOCGPTN writes one unsigned int through the pointer given.
+    checked(libc::c_long::from(unsafe {
+        libc::ioctl(master, libc::TIOCGPTN, &raw mut number)
+    }))?;
+    Ok((master, format!("/dev/pts/{number}")))
+}
+
+/// Makes this process the leader of a new session, with the terminal `fd`
+/// as the session's controlling terminal.
+pub fn take_terminal(fd: RawFd) -> Answer<()> {
+    // SAFETY: setsid takes nothing.
+    checked(libc::c_long::from(unsafe { libc::setsid() }))?;
+    // SAFETY: TIOCSCTTY with 0 takes no pointer.
+    checked(libc::c_long::from(unsafe {
+        libc::ioctl(fd, libc::TIOCSCTTY, 0)
+    }))?;
+    Ok(())
+}
