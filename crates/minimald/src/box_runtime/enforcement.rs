@@ -1032,9 +1032,43 @@ pub(crate) struct BoxProcesses {
     root: u32,
     /// Where the box's processes are.
     scope: ProcessScope,
+    /// The box's PID namespace, held open, where the box has one.
+    held: Option<HeldNamespace>,
     /// Set for a box whose first process is a program its spec names
     /// ([`Self::standing_in`]).
     stood_for: Option<StoodFor>,
+}
+
+/// A PID namespace, held open. The kernel gives the inode number of a
+/// namespace that is gone to the next one made, and gives it to none while
+/// the namespace is held: the `(device, inode)` read from this file names
+/// this namespace alone for as long as the file is open.
+#[derive(Debug, Clone)]
+struct HeldNamespace {
+    _file: std::sync::Arc<std::fs::File>,
+}
+
+impl PartialEq for HeldNamespace {
+    /// The `(device, inode)` beside it names the namespace.
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HeldNamespace {}
+
+/// Opens the namespace `link` points at: its `(device, inode)`, read from
+/// the open file, and the file that holds it.
+fn hold_namespace(link: &std::path::Path) -> Option<((u64, u64), HeldNamespace)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = std::fs::File::open(link).ok()?;
+    let metadata = file.metadata().ok()?;
+    Some((
+        (metadata.dev(), metadata.ino()),
+        HeldNamespace {
+            _file: std::sync::Arc::new(file),
+        },
+    ))
 }
 
 /// The signal a stop sent a kill in the place of (`boxplan::stop`), for a
@@ -1103,47 +1137,11 @@ fn disposition_in(status: &str, signal: i32) -> Option<boxplan::stop::Dispositio
     })
 }
 
-/// Whether the thread whose `/proc/<pid>/task/<tid>` directory is `task`
-/// waits for a signal in `sigwaitinfo(2)` or `sigtimedwait(2)`. For the
-/// wait the kernel takes the awaited signals out of the thread's `SigBlk`,
-/// and it hands one of them to the waiter whatever the process has set for
-/// it. A thread that cannot be read is taken as not waiting.
-fn waits_for_a_signal(task: &std::path::Path) -> bool {
-    std::fs::read_to_string(task.join("syscall"))
-        .ok()
-        .and_then(|syscall| {
-            syscall
-                .split_ascii_whitespace()
-                .next()?
-                .parse::<libc::c_long>()
-                .ok()
-        })
-        == Some(libc::SYS_rt_sigtimedwait)
-}
-
-/// Whether a process with this `/proc/<pid>/status` text is one a stop
-/// sends its signal as it is: a tracer holds it, and decides what a signal
-/// does to it, or a SIGKILL is already ending it.
-fn takes_the_signal_itself(status: &str) -> bool {
-    let traced = status
-        .lines()
-        .find_map(|line| line.strip_prefix("TracerPid:"))
-        .is_some_and(|tracer| tracer.trim() != "0");
-    let killed = ["SigPnd", "ShdPnd"].iter().any(|field| {
-        signal_mask(status, field).is_some_and(|pending| mask_holds(pending, libc::SIGKILL))
-    });
-    traced || killed
-}
-
 /// How the process `pid` stands for `signal`: what it has set for it, and
-/// whether every one of its threads blocks it or waits for a signal
-/// ([`waits_for_a_signal`]). `None` for a process that cannot be read, and
-/// for one a stop sends its signal as it is ([`takes_the_signal_itself`]).
+/// whether every one of its threads blocks it. `None` for a process that
+/// cannot be read.
 fn standing_of(pid: i32, signal: i32) -> Option<boxplan::stop::Standing> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    if takes_the_signal_itself(&status) {
-        return None;
-    }
     let disposition = disposition_in(&status, signal)?;
     let mut threads = 0_usize;
     let mut blocking = 0_usize;
@@ -1155,8 +1153,7 @@ fn standing_of(pid: i32, signal: i32) -> Option<boxplan::stop::Standing> {
             continue;
         };
         threads += 1;
-        if mask_holds(signal_mask(&status, "SigBlk")?, signal) || waits_for_a_signal(&task.path())
-        {
+        if mask_holds(signal_mask(&status, "SigBlk")?, signal) {
             blocking += 1;
         }
     }
@@ -1205,16 +1202,19 @@ impl BoxProcesses {
             return Self {
                 root,
                 scope: ProcessScope::Gone,
+                held: None,
                 stood_for: None,
             };
         }
         let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
-        let boxed = namespace_id(std::path::Path::new(&format!(
+        let boxed = hold_namespace(std::path::Path::new(&format!(
             "/proc/{root}/ns/pid_for_children"
         )));
-        let scope = match (boxed, own) {
-            (Some(boxed), Some(own)) if boxed != own => ProcessScope::Namespace(boxed),
-            (Some(_), Some(_)) => ProcessScope::Tree,
+        let (scope, held) = match (boxed, own) {
+            (Some((boxed, held)), Some(own)) if boxed != own => {
+                (ProcessScope::Namespace(boxed), Some(held))
+            }
+            (Some(_), Some(_)) => (ProcessScope::Tree, None),
             _ => {
                 // A pid whose namespace is not confirmed is never signalled:
                 // the kernel can reuse a reaped supervisor's pid.
@@ -1222,12 +1222,13 @@ impl BoxProcesses {
                     container_pid = root,
                     "stop: the container supervisor was already reaped; no process to signal"
                 );
-                ProcessScope::Gone
+                (ProcessScope::Gone, None)
             }
         };
         Self {
             root,
             scope,
+            held,
             stood_for: None,
         }
     }
@@ -1268,13 +1269,15 @@ impl BoxProcesses {
     /// miss the rest of the box.
     pub(crate) fn of_box(first: u32, supervisor: u32) -> Self {
         let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
-        let boxed = (parent_of(first) == Some(supervisor))
-            .then(|| namespace_id(std::path::Path::new(&format!("/proc/{first}/ns/pid"))))
-            .flatten();
+        // Held first, then read as the supervisor's child: a process that
+        // took a reaped first process's pid is not the supervisor's child.
+        let boxed = hold_namespace(std::path::Path::new(&format!("/proc/{first}/ns/pid")))
+            .filter(|_| parent_of(first) == Some(supervisor));
         match (boxed, own) {
-            (Some(boxed), Some(own)) if boxed != own => Self {
+            (Some((boxed, held)), Some(own)) if boxed != own => Self {
                 root: first,
                 scope: ProcessScope::Namespace(boxed),
+                held: Some(held),
                 stood_for: None,
             },
             _ => {
@@ -1371,9 +1374,8 @@ impl BoxProcesses {
     }
 
     /// Sends the box's first process `first` what a stop sends it for
-    /// `signal`. The process is pinned, and read again as the box's and as
-    /// still running, before it is read and signalled. Whether it was
-    /// reached.
+    /// `signal`. The process is pinned, and read again as the box's, before
+    /// it is read and signalled. Whether it was reached.
     fn send_the_first(&self, first: i32, signal: i32, stood_for: &StoodFor) -> bool {
         use boxplan::stop::Sent;
         let Ok(pinned) = u32::try_from(first)
@@ -1385,12 +1387,9 @@ impl BoxProcesses {
         if self.first() != Some(first) {
             return false;
         }
-        let sent = Some(first)
-            .filter(|first| is_live(*first))
-            .and_then(|first| standing_of(first, signal))
-            .map_or(Sent::TheSignal, |standing| {
-                boxplan::stop::send_the_first(ends_by_default(signal), standing)
-            });
+        let sent = standing_of(first, signal).map_or(Sent::TheSignal, |standing| {
+            boxplan::stop::send_the_first(ends_by_default(signal), standing)
+        });
         match sent {
             Sent::TheSignal => pidfd_send_signal(&pinned, signal),
             Sent::AKillInItsPlace => {
@@ -1401,11 +1400,7 @@ impl BoxProcesses {
                      ends it in the signal's place"
                 );
                 stood_for.note(signal);
-                let reached = pidfd_send_signal(&pinned, libc::SIGKILL);
-                if !reached {
-                    stood_for.note(0);
-                }
-                reached
+                pidfd_send_signal(&pinned, libc::SIGKILL)
             }
         }
     }
@@ -2251,37 +2246,6 @@ mod namespace_tests {
         assert!(!mask_holds(u64::MAX, 0));
         assert!(!mask_holds(u64::MAX, 65));
         assert!(mask_holds(1 << 63, 64));
-    }
-
-    #[test]
-    fn a_traced_process_and_one_a_kill_is_ending_take_the_signal_itself() {
-        let quiet = "Name:\tsh\nTracerPid:\t0\nSigPnd:\t0000000000000000\n\
-                     ShdPnd:\t0000000000004000\n";
-        assert!(!takes_the_signal_itself(quiet));
-        assert!(takes_the_signal_itself(&quiet.replace("TracerPid:\t0", "TracerPid:\t41")));
-        // SIGKILL pending for the thread, then for the process.
-        assert!(takes_the_signal_itself(&quiet.replace(
-            "SigPnd:\t0000000000000000",
-            "SigPnd:\t0000000000000100"
-        )));
-        assert!(takes_the_signal_itself(&quiet.replace(
-            "ShdPnd:\t0000000000004000",
-            "ShdPnd:\t0000000000004100"
-        )));
-    }
-
-    #[test]
-    fn a_thread_in_a_signal_wait_is_read_from_its_system_call() {
-        let task = tempfile::tempdir().unwrap();
-        assert!(!waits_for_a_signal(task.path()));
-        let wait = libc::SYS_rt_sigtimedwait;
-        std::fs::write(task.path().join("syscall"), format!("{wait} 0x7ffc 0x0 0x0 0x8\n")).unwrap();
-        assert!(waits_for_a_signal(task.path()));
-        let other = libc::SYS_nanosleep;
-        std::fs::write(task.path().join("syscall"), format!("{other} 0x7ffc 0x0\n")).unwrap();
-        assert!(!waits_for_a_signal(task.path()));
-        std::fs::write(task.path().join("syscall"), "running\n").unwrap();
-        assert!(!waits_for_a_signal(task.path()));
     }
 
     #[test]

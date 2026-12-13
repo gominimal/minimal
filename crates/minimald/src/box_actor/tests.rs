@@ -16440,41 +16440,45 @@ async fn a_stop_leaves_a_named_first_process_that_ignores_sigterm_to_its_grace()
     assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGKILL, None));
 }
 
-/// A stop reads a signal wait of a named first process from the system call
-/// its threads wait in. The daemon can read that of a launcher box's first
-/// process.
+/// The processes of a box that has ended are none, whatever boxes start
+/// after it: the kernel gives an ended PID namespace's inode number to a
+/// later one, and the box's processes are read by that number.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_system_call_a_named_first_process_waits_in_can_be_read() {
-    const TEST: &str = "the_system_call_a_named_first_process_waits_in_can_be_read";
-    let Some((launching, output)) = held_launcher_box(TEST, "echo ready; exec sleep 600") else {
+async fn an_ended_boxs_processes_are_not_a_later_boxs() {
+    const TEST: &str = "an_ended_boxs_processes_are_not_a_later_boxs";
+    const SCRIPT: &str = "echo ready; sleep 600";
+    let Some((launching, _output)) = held_launcher_box(TEST, SCRIPT) else {
         return;
     };
-    let first = launching.first_pid().unwrap();
-    let supervisor = launching.pid().cast_unsigned();
-    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
-    let path = format!("/proc/{first}/task/{first}/syscall");
-    let waits_in = |text: &str| {
-        text.split_ascii_whitespace()
-            .next()
-            .and_then(|number| number.parse::<libc::c_long>().ok())
-            .filter(|number| *number >= 0)
-    };
+    let processes = crate::box_runtime::BoxProcesses::of_box(
+        launching.first_pid().unwrap().cast_unsigned(),
+        launching.pid().cast_unsigned(),
+    );
+    assert!(!processes.pids().is_empty(), "the held box has its process");
+    drop(launching);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let read = loop {
-        let read = std::fs::read_to_string(&path);
-        if read.as_deref().is_ok_and(|text| waits_in(text).is_some())
-            || std::time::Instant::now() > deadline
-        {
-            break read;
+    while !processes.pids().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(processes.pids().is_empty(), "the dropped box ended");
+    // Boxes come and go, so that an inode number the ended box's namespaces
+    // gave back is taken by a later box's PID namespace.
+    let mut later = std::collections::VecDeque::new();
+    for round in 0..300 {
+        let Some(another) = held_launcher_box(TEST, SCRIPT) else {
+            return;
+        };
+        later.push_back(another);
+        assert_eq!(
+            processes.pids(),
+            Vec::<i32>::new(),
+            "a later box's processes are read as the ended box's (round {round})"
+        );
+        if later.len() > 2 {
+            later.pop_front();
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    crate::box_runtime::BoxProcesses::of_box(first.cast_unsigned(), supervisor)
-        .signal(libc::SIGKILL);
-    let _ = entrypoint.await;
-    let text = read.expect("the first process's system call is read");
-    assert!(waits_in(&text).is_some(), "{text}");
+    }
 }
 
 /// Where the box launcher's box differs from one whose program runs under
