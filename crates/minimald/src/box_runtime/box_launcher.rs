@@ -275,14 +275,36 @@ pub(crate) fn boxlaunch_exit(
     }
 }
 
-/// How a box's first process ended, as its end is recorded: an end by the
-/// kill a stop sent in the place of a signal is that signal's
-/// (`boxplan::stop`, theorem T3), and every other end is as the supervisor
-/// said it.
+/// How a box's program ended, read with the signal its init reported: the
+/// init exits with `128 + n` for a program signal `n` ended, which reads as
+/// an exit the program made, and its report says it was the signal. Any
+/// other report leaves the end as the supervisor said it.
+fn as_its_init_reported(
+    first: Option<boxlaunch::FirstExit>,
+    signal: Option<i32>,
+) -> Option<boxlaunch::FirstExit> {
+    match (first, signal) {
+        (Some(boxlaunch::FirstExit::Code(code)), Some(signal)) if code == 128 + signal => {
+            Some(boxlaunch::FirstExit::Signal(signal))
+        }
+        (first, _) => first,
+    }
+}
+
+/// How a box's first process ended, as its end is recorded: read with the
+/// report of its init at `init_end`, where it has one
+/// ([`as_its_init_reported`]); an end by the kill a stop sent in the place
+/// of a signal is that signal's (`boxplan::stop`, theorem T3); and every
+/// other end is as the supervisor said it.
 pub(crate) fn as_recorded(
     first: Option<boxlaunch::FirstExit>,
+    init_end: Option<&std::path::Path>,
     stood_for: Option<&StoodFor>,
 ) -> Option<boxlaunch::FirstExit> {
+    let first = as_its_init_reported(
+        first,
+        init_end.and_then(super::backend::read_init_end_signal),
+    );
     match first {
         Some(boxlaunch::FirstExit::Signal(ended_by)) => Some(boxlaunch::FirstExit::Signal(
             boxplan::stop::recorded_signal(ended_by, stood_for.and_then(StoodFor::signal)),
@@ -311,6 +333,10 @@ pub(crate) struct BoxlaunchBackend {
     /// Where a stop notes the signal it sent a kill in the place of, for a
     /// program the box's spec names ([`BoxProgram::named`]).
     stood_for: Option<StoodFor>,
+    /// Where the init a named program runs under reports the signal that
+    /// ended the program, on the daemon's side. `None` for a box whose
+    /// first process is its program.
+    init_end: Option<std::path::PathBuf>,
     /// The end, once reaped.
     exit: Option<ExitReason>,
     /// The plan's sources and staging directory, held for the box's life.
@@ -384,7 +410,11 @@ impl BoxlaunchBackend {
             self.exit = Some(boxlaunch_exit(
                 status,
                 self.reading,
-                as_recorded(self.launching.first_exit(), self.stood_for.as_ref()),
+                as_recorded(
+                    self.launching.first_exit(),
+                    self.init_end.as_deref(),
+                    self.stood_for.as_ref(),
+                ),
                 &self.program,
             ));
         }
@@ -484,9 +514,9 @@ pub(super) struct BoxProgram {
     /// Set on top of the env's own.
     pub(super) vars: Vec<(String, String)>,
     pub(super) cwd: Option<String>,
-    /// Whether the box's spec names the program: it is then the box's first
-    /// process where the hakoniwa path runs it under an init, and a stop
-    /// ends it as `boxplan::stop` says.
+    /// Whether the box's spec names the program: it then runs under an init,
+    /// as on the hakoniwa path, and a stop sends the box's first process
+    /// what `boxplan::stop` says.
     pub(super) named: bool,
 }
 
@@ -600,6 +630,16 @@ pub(super) async fn launch(
     } else {
         planned_box
     };
+    // A program the spec names runs under an init, as on the hakoniwa path
+    // (#4174), which reports a signal's end here.
+    let (planned_box, init_end) = if named {
+        (
+            planned_box.with_program_under_init()?,
+            Some(env.init_end_report_path()),
+        )
+    } else {
+        (planned_box, None)
+    };
 
     let Started {
         planned_box,
@@ -646,6 +686,7 @@ pub(super) async fn launch(
             telemetry,
             program: program_name,
             stood_for: named.then(StoodFor::default),
+            init_end,
             exit: None,
             _planned: planned_box,
             // From here the backend owns the leaf, and removes it once the
@@ -986,29 +1027,49 @@ mod tests {
         assert_eq!((term.code, term.exit_code), (143, None));
     }
 
+    /// An init's exit of `128 + n` with signal `n` reported is the signal's
+    /// end; with no report, or another signal's, it is the program's exit.
+    #[test]
+    fn an_inits_exit_is_the_signals_end_only_where_its_report_says_so() {
+        let exit = Some(FirstExit::Code(143));
+        assert_eq!(
+            as_its_init_reported(exit, Some(libc::SIGTERM)),
+            Some(FirstExit::Signal(libc::SIGTERM))
+        );
+        assert_eq!(as_its_init_reported(exit, None), exit);
+        assert_eq!(as_its_init_reported(exit, Some(libc::SIGKILL)), exit);
+        let killed = Some(FirstExit::Signal(libc::SIGKILL));
+        assert_eq!(as_its_init_reported(killed, Some(libc::SIGTERM)), killed);
+        assert_eq!(as_its_init_reported(None, Some(libc::SIGTERM)), None);
+    }
+
     #[test]
     fn a_kill_that_stood_for_a_signal_is_recorded_as_the_signal() {
         let stood_for = StoodFor::default();
         let killed = Some(FirstExit::Signal(libc::SIGKILL));
-        assert_eq!(as_recorded(killed, Some(&stood_for)), killed);
-        assert_eq!(as_recorded(killed, None), killed);
+        assert_eq!(as_recorded(killed, None, Some(&stood_for)), killed);
+        assert_eq!(as_recorded(killed, None, None), killed);
         BoxProcesses::note_stood_for(&stood_for, libc::SIGTERM);
         assert_eq!(
-            as_recorded(killed, Some(&stood_for)),
+            as_recorded(killed, None, Some(&stood_for)),
             Some(FirstExit::Signal(libc::SIGTERM))
         );
         assert_eq!(
-            as_recorded(Some(FirstExit::Code(3)), Some(&stood_for)),
+            as_recorded(Some(FirstExit::Code(3)), None, Some(&stood_for)),
             Some(FirstExit::Code(3))
         );
         assert_eq!(
-            as_recorded(Some(FirstExit::Signal(libc::SIGSEGV)), Some(&stood_for)),
+            as_recorded(
+                Some(FirstExit::Signal(libc::SIGSEGV)),
+                None,
+                Some(&stood_for)
+            ),
             Some(FirstExit::Signal(libc::SIGSEGV))
         );
         let reason = boxlaunch_exit(
             exited(137),
             Launch::Started,
-            as_recorded(killed, Some(&stood_for)),
+            as_recorded(killed, None, Some(&stood_for)),
             "/bin/sleep",
         );
         assert_eq!((reason.code, reason.exit_code), (143, None));

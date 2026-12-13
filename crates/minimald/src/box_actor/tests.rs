@@ -16054,6 +16054,18 @@ async fn a_stopping_box_records_no_new_task_container() {
 /// onto itself, or no user namespaces for this user).
 #[cfg(target_os = "linux")]
 fn held_launcher_box(test: &str, script: &str) -> Option<(boxlaunch::Launching, std::fs::File)> {
+    held_launcher_box_under(test, script, None)
+}
+
+/// [`held_launcher_box`], with the script run under an init that reports
+/// at `init_end` where there is one, as the daemon runs a program a box's
+/// spec names.
+#[cfg(target_os = "linux")]
+fn held_launcher_box_under(
+    test: &str,
+    script: &str,
+    init_end: Option<&std::path::Path>,
+) -> Option<(boxlaunch::Launching, std::fs::File)> {
     use std::ffi::OsStr;
     let skip = |why: &dyn std::fmt::Display| {
         println!("SKIP: {test}: this host starts no box launcher box: {why}");
@@ -16080,6 +16092,10 @@ fn held_launcher_box(test: &str, script: &str) -> Option<(boxlaunch::Launching, 
     )
     .unwrap()
     .with_held_gate();
+    let spec = match init_end {
+        Some(report) => spec.with_init(Some(report.as_os_str())).unwrap(),
+        None => spec,
+    };
     let (streams, ends) = boxlaunch::Streams::pipes().unwrap();
     let mut launching = match boxlaunch::spawn(&spec, streams) {
         Ok(launching) => launching,
@@ -16106,17 +16122,19 @@ fn run_launcher_box(
     tokio::task::JoinHandle<Result<crate::box_runtime::HostExit, std::io::Error>>,
     KillOnDrop,
 ) {
-    run_launcher_box_recording(launching, output, None)
+    run_launcher_box_recording(launching, output, None, None)
 }
 
 /// [`run_launcher_box`] for a box whose first process is a program its spec
-/// names: its end is recorded with what a stop noted in `stood_for`, as
-/// the daemon's backend records it ([`crate::box_runtime::as_recorded`]).
+/// names: its end is recorded with what a stop noted in `stood_for` and
+/// what its init reported at `init_end`, as the daemon's backend records
+/// it ([`crate::box_runtime::as_recorded`]).
 #[cfg(target_os = "linux")]
 fn run_launcher_box_recording(
     mut launching: boxlaunch::Launching,
     output: std::fs::File,
     stood_for: Option<crate::box_runtime::StoodFor>,
+    init_end: Option<std::path::PathBuf>,
 ) -> (
     tokio::task::JoinHandle<Result<crate::box_runtime::HostExit, std::io::Error>>,
     KillOnDrop,
@@ -16139,7 +16157,11 @@ fn run_launcher_box_recording(
     assert_eq!(line.trim(), "ready", "the box's program set its trap");
     let entrypoint = crate::traced::spawn_blocking(move || {
         let status = launching.wait()?;
-        let first = crate::box_runtime::as_recorded(launching.first_exit(), stood_for.as_ref());
+        let first = crate::box_runtime::as_recorded(
+            launching.first_exit(),
+            init_end.as_deref(),
+            stood_for.as_ref(),
+        );
         let reason = crate::box_runtime::boxlaunch_exit(status, reading, first, "sh");
         Ok(crate::box_runtime::HostExit {
             code: reason.code,
@@ -16297,8 +16319,8 @@ async fn stop_forces_a_recorded_launcher_task_box() {
     );
 }
 
-/// Stops the box of the box launcher that runs `script` as a program its
-/// spec names, with `grace`: the stop's outcome, the signal the stop noted
+/// Stops the box of the box launcher that runs `script` as its first
+/// process, with `grace`: the stop's outcome, the signal the stop noted
 /// a kill in the place of, the box's exit as its host loop reported it, and
 /// how long the stop took. `None` where the host starts no such box.
 #[cfg(target_os = "linux")]
@@ -16312,12 +16334,34 @@ async fn stop_a_named_launcher_program(
     crate::box_runtime::HostExit,
     Duration,
 )> {
-    let (launching, output) = held_launcher_box(test, script)?;
+    stop_a_named_launcher_program_under(test, script, grace, None).await
+}
+
+/// [`stop_a_named_launcher_program`], with the script run under an init
+/// that reports at `init_end` where there is one, as the daemon runs a
+/// program a box's spec names.
+#[cfg(target_os = "linux")]
+async fn stop_a_named_launcher_program_under(
+    test: &str,
+    script: &str,
+    grace: Duration,
+    init_end: Option<&std::path::Path>,
+) -> Option<(
+    super::StopOutcome,
+    Option<i32>,
+    crate::box_runtime::HostExit,
+    Duration,
+)> {
+    let (launching, output) = held_launcher_box_under(test, script, init_end)?;
     let first = launching.first_pid().unwrap().cast_unsigned();
     let supervisor = launching.pid().cast_unsigned();
     let stood_for = crate::box_runtime::StoodFor::default();
-    let (reaping, _cleanup) =
-        run_launcher_box_recording(launching, output, Some(stood_for.clone()));
+    let (reaping, _cleanup) = run_launcher_box_recording(
+        launching,
+        output,
+        Some(stood_for.clone()),
+        init_end.map(std::path::Path::to_path_buf),
+    );
     let processes = crate::box_runtime::BoxProcesses::of_box(first, supervisor)
         .standing_in(Some(stood_for.clone()));
     assert!(!processes.pids().is_empty(), "the box's program runs");
@@ -16395,6 +16439,74 @@ async fn a_stop_ends_a_named_first_process_with_no_handler_as_by_sigterm() {
     let reason = exit.reason.expect("the exit has its reason");
     assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGTERM, None));
     assert_eq!(reason.reason, "process(sh) received signal SIGTERM");
+}
+
+/// BOX-013 under the box launcher, as the daemon runs a named program: under
+/// an init. The stop finds a first process that handles SIGTERM, the init,
+/// and sends no kill in the signal's place; the SIGTERM it sends every
+/// process of the box ends the program, which has set nothing for it, at
+/// once, and the init's report makes the box's end the signal's.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_a_named_program_under_its_init_by_the_sigterm_itself() {
+    use boxes::core::record::StopEnding;
+    const TEST: &str = "a_stop_ends_a_named_program_under_its_init_by_the_sigterm_itself";
+    let reports = tempfile::tempdir().unwrap();
+    let report = reports.path().join("init-end");
+    let Some((outcome, stood_for, exit, took)) = stop_a_named_launcher_program_under(
+        TEST,
+        "echo ready; exec sleep 600",
+        Duration::from_secs(30),
+        Some(&report),
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(
+        took < Duration::from_secs(10),
+        "the stop does not wait out its grace period: {took:?}"
+    );
+    assert_eq!(outcome.sent, vec![libc::SIGTERM]);
+    assert_eq!(
+        outcome.ending,
+        StopEnding::Signalled {
+            signal: libc::SIGTERM
+        }
+    );
+    assert_eq!(stood_for, None, "no kill went in the signal's place");
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "signal 15\n");
+    let reason = exit.reason.expect("the exit has its reason");
+    assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGTERM, None));
+    assert_eq!(reason.reason, "process(sh) received signal SIGTERM");
+}
+
+/// A program under its init that handles SIGTERM runs its handler once,
+/// and its own exit is the box's: the init does not pass the stop's signal
+/// on a second time.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_sends_a_named_program_under_its_init_one_sigterm() {
+    const TEST: &str = "a_stop_sends_a_named_program_under_its_init_one_sigterm";
+    let reports = tempfile::tempdir().unwrap();
+    let report = reports.path().join("init-end");
+    let Some((outcome, stood_for, exit, took)) = stop_a_named_launcher_program_under(
+        TEST,
+        "n=0; trap 'n=$((n + 1))' TERM; echo ready; \
+         while [ $n -eq 0 ]; do sleep 0.05; done; sleep 0.3; exit $((6 + n))",
+        Duration::from_secs(30),
+        Some(&report),
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(outcome.sent, vec![libc::SIGTERM]);
+    assert_eq!(stood_for, None, "no kill went in the signal's place");
+    assert_eq!(exit.code, 7, "the handler ran once: {:?}", exit.reason);
+    assert_eq!(exit.reason.expect("the reason").exit_code, Some(7));
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "");
 }
 
 /// A named first process that handles SIGTERM is sent the SIGTERM: its
@@ -16528,11 +16640,9 @@ async fn the_system_call_a_named_first_process_waits_in_can_be_read() {
     assert!(waits_in(&text).is_some(), "{text}");
 }
 
-/// Where the box launcher's box differs from one whose program runs under
-/// the hakoniwa path's init: no process of Minimal's runs in the box's PID
-/// namespace, so a named program is the box's first process, and the kernel
-/// drops a signal from inside the box that it has no handler for. The
-/// program's own SIGTERM does not end it; under the init it would.
+/// Why a named program runs under an init: as its box's first process, the
+/// kernel drops a signal from inside the box that it has no handler for, and
+/// the program's own SIGTERM does not end it. Under the init it does.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_first_process_is_not_ended_by_its_own_sigterm() {
@@ -16549,6 +16659,18 @@ async fn a_named_first_process_is_not_ended_by_its_own_sigterm() {
         exit.reason
     );
     assert_eq!(exit.reason.unwrap().exit_code, Some(5));
+
+    let reports = tempfile::tempdir().unwrap();
+    let report = reports.path().join("init-end");
+    let Some((launching, output)) =
+        held_launcher_box_under(TEST, "echo ready; kill -TERM $$; exit 5", Some(&report))
+    else {
+        return;
+    };
+    let (entrypoint, _cleanup) = run_launcher_box_recording(launching, output, None, Some(report));
+    let exit = entrypoint.await.unwrap().unwrap();
+    let reason = exit.reason.expect("the exit has its reason");
+    assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGTERM, None));
 }
 
 /// BOX-013 under the box launcher switch: a box held at its gate while a

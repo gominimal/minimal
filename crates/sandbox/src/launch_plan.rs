@@ -100,47 +100,21 @@
 //! wiring, is not read by `new_container` either: it is the caller's, after
 //! the spawn.
 //!
-//! Not carried: the init the hakoniwa path puts in front of a named program
-//! ([`crate::Container::run_program_under_init`]). No process of Minimal's
-//! runs in a box's PID namespace under the launcher, so a named program is
-//! its box's first process, and the kernel drops a signal that process has
-//! no handler for. For a session box's named entrypoint, the one program
-//! the hakoniwa path runs under the init, the daemon's stop makes up for
-//! that from outside the box (`boxplan::stop`): where its signal would have
-//! ended the program under the init, it sends a SIGKILL in the signal's
-//! place, and the program's end is recorded as the signal's. What the init
-//! does and a stop from outside does not:
+//! The init the hakoniwa path puts in front of a named program
+//! ([`crate::Container::run_program_under_init`]) is carried by
+//! [`PlannedBox::with_program_under_init`]: the launch forks at the end of
+//! its drop and stays the box's first process, the program is its child,
+//! and the init reports a signal's end in the box's `/run`
+//! ([`Sandbox::init_end_report_path`]), as on the hakoniwa path. The init
+//! is a copy of the launch after its whole drop: it has the box's ids, no
+//! capability and the box's filter, and holds no descriptor but that
+//! report. A stop then finds a first process that handles its signal, and
+//! sends it the signal (`boxplan::stop`); the program takes the signal the
+//! stop sends every other process of the box.
 //!
-//! * **A signal from inside the box.** The init passes a signal sent to the
-//!   box's first process from inside the box on to the program, which takes
-//!   the signal's default where it has set nothing. Under the launcher that
-//!   signal goes to the program itself, and the kernel drops it: neither
-//!   `kill -TERM 1` in the box nor the program's own `kill -TERM $$` ends a
-//!   program with no handler.
-//! * **A signal from the terminal.** On a terminal, the interrupt, quit and
-//!   suspend characters signal the program as the terminal's foreground
-//!   process. Under the init they end or stop a program with no handler;
-//!   under the launcher the kernel drops them.
-//! * **A signal from outside that is not the stop's.** A signal another
-//!   process of the host sends the program is dropped where the program
-//!   has no handler for it. Under the init it takes its default.
-//! * **An abort.** A program that calls `abort(3)` with nothing set for
-//!   SIGABRT ends by the signal of the fault `abort` falls back on (SIGSEGV
-//!   on x86-64), not by SIGABRT.
-//! * **Orphans.** The init reaps the box's orphaned processes. Under the
-//!   launcher they are the program's to reap.
-//! * **A blocked signal.** A stop's signal that the program blocks is held
-//!   by the kernel. Under the init it ends the program once the program
-//!   lets it through; under the launcher the kernel drops it then, and the
-//!   stop's SIGKILL ends the program at the end of the grace period. The
-//!   same holds for a program whose every thread blocks the signal or waits
-//!   in `sigwaitinfo`, where the wait is for another signal: the stop
-//!   cannot read which signals a thread waits for, and sends the signal.
-//! * **The moment of the stop.** The stop reads what the program has set
-//!   for the signal, then sends. A program that sets or drops a handler
-//!   between the two is sent what its earlier state called for. A SIGKILL
-//!   from elsewhere that ends the program just after the stop noted its own
-//!   is recorded as the stop's signal.
+//! A program with no init is its box's first process, and the kernel drops
+//! a signal that process has no handler for, whoever sent it: a stop,
+//! a process of the box, its terminal, its own `abort(3)`.
 //!
 //! Sources are opened here, once, by descriptor, with `O_PATH`: the
 //! rootfs's directories, `/run` and `/build` without following a final link
@@ -644,6 +618,20 @@ impl PlannedBox {
     pub fn with_held_gate(mut self) -> Self {
         self.spec = self.spec.with_held_gate();
         self
+    }
+
+    /// The same box, with its program run under an init
+    /// (`LaunchSpec::with_init`), as the hakoniwa path's
+    /// [`crate::Container::run_program_under_init`] runs it. The init
+    /// reports a signal's end where [`Sandbox::init_end_report_path`] says.
+    ///
+    /// # Errors
+    ///
+    /// That of `LaunchSpec::with_init`.
+    pub fn with_program_under_init(mut self) -> io::Result<Self> {
+        let report = Path::new("/run").join(crate::INIT_END_NAME);
+        self.spec = self.spec.with_init(Some(report.as_os_str()))?;
+        Ok(self)
     }
 
     /// Whether the box's tap is moved in by the caller's provider after the
@@ -3465,6 +3453,7 @@ int main(int argc, char **argv) {
   printf("stdin %s\n", b);
   fflush(stdout);
   fprintf(stderr, "to-stderr\n");
+  for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "abort")) { fflush(stdout); abort(); }
   return 3;
 }
 "#;
@@ -3721,6 +3710,70 @@ int main(int argc, char **argv) {
             fs::read_to_string(project.join("made-by-the-box")).unwrap(),
             format!("{}\n", project.display())
         );
+    }
+
+    /// A planned box whose program runs under an init. The program is not
+    /// the box's first process, its `abort` ends it by SIGABRT, and the init
+    /// reports that signal in the box's `/run`, where the sandbox says the
+    /// daemon reads it. The same program with no init is the box's first
+    /// process, and its `abort` ends it by another signal.
+    #[tokio::test]
+    async fn a_planned_box_under_an_init_reports_the_signal_that_ended_its_program() {
+        let name = "a_planned_box_under_an_init_reports_the_signal_that_ended_its_program";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let config = launchable("plan-init")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false);
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let sandbox = config
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        for under_init in [false, true] {
+            let planned = sandbox
+                .boxlaunch_spec(
+                    &NetPlan::none(),
+                    "probe",
+                    ["abort"],
+                    [("", ""); 0],
+                    None,
+                    BoxStreams::Pipes,
+                )
+                .expect("the plan");
+            let mut planned = if under_init {
+                planned.with_program_under_init().expect("the init")
+            } else {
+                planned
+            };
+            let ends = planned.take_pipe_ends().expect("the pipe ends");
+            let Some(mut launching) = launched(name, &mut planned) else {
+                return;
+            };
+            drop(ends.input);
+            let output = drain(fs::File::from(ends.output));
+            let error = drain(fs::File::from(ends.error));
+            let exit = launching.wait().expect("waiting for the box");
+            let said = report(&output.join().unwrap());
+            let _ = error.join().unwrap();
+            if under_init {
+                assert_eq!(exit.code(), Some(128 + libc::SIGABRT), "{exit:?}");
+                assert!(said.iter().any(|line| line == "pid 2 1"), "{said:?}");
+                assert_eq!(
+                    fs::read_to_string(sandbox.init_end_report_path()).unwrap(),
+                    format!("signal {}\n", libc::SIGABRT)
+                );
+            } else {
+                assert_ne!(exit.code(), Some(128 + libc::SIGABRT), "{exit:?}");
+                assert!(said.iter().any(|line| line == "pid 1 0"), "{said:?}");
+            }
+        }
     }
 
     /// A box on pipes its daemon made for it opens its error stream again by
