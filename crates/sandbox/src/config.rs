@@ -484,6 +484,13 @@ pub struct Config {
     /// kernel refuses that mount.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) force_cover_fallback: bool,
+
+    /// The daemon's slot for this box, for a box the box launcher gives a
+    /// range of ids of its own ([`Self::with_id_slot`]): the range is the
+    /// slot's (`boxplan::ids::range_of_slot`). Read only where the planner
+    /// refuses to map the box onto the daemon's own ids.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) id_slot: Option<u32>,
 }
 
 /// A command to be run in the sandbox.
@@ -708,6 +715,7 @@ impl Config {
             daemon_id: None,
             classifier_leaf: None,
             force_cover_fallback: false,
+            id_slot: None,
         }
     }
 
@@ -902,6 +910,17 @@ impl Config {
     #[cfg(test)]
     pub(crate) fn with_forced_cover_fallback(mut self) -> Self {
         self.force_cover_fallback = true;
+        self
+    }
+
+    /// Gives the box the daemon's slot `slot`, which no other live box of the
+    /// daemon may have. Under the box launcher, a daemon whose boxes cannot
+    /// be mapped onto its own ids gives each the range of ids of its slot,
+    /// so no two of its boxes share an id; a slot with no range leaves such
+    /// a box refused.
+    #[must_use]
+    pub fn with_id_slot(mut self, slot: u32) -> Self {
+        self.id_slot = Some(slot);
         self
     }
 

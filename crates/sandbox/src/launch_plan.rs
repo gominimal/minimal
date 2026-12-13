@@ -7,7 +7,10 @@
 //! descriptors the caller gives or on a terminal the caller gives, network
 //! `none`, `host_ip`, or `own_ip` with a tap built in the box, in a
 //! classifier leaf or not, mapped onto the daemon's own ids where the
-//! kernel's planner plans that ([`Refusal::Ids`]). A box with a
+//! kernel's planner plans that, and otherwise given the range of ids of its
+//! slot ([`Config::with_id_slot`](crate::config::Config::with_id_slot)),
+//! every bind idmapped ([`Refusal::Ids`] where neither is planned). A box
+//! with a
 //! network provider is planned by [`Sandbox::boxlaunch_spec_attaching`]. A
 //! gate the daemon holds is the caller's to ask for
 //! ([`PlannedBox::with_held_gate`]). Whatever it cannot do as `new_container`
@@ -60,7 +63,7 @@
 //! | a start gate (`Sandbox::hold_start`) | a FIFO in `/run` the closure waits on | the launcher's held gate, asked for with [`PlannedBox::with_held_gate`] and released by the daemon |
 //! | `set_session_leader_without_terminal` | `setsid` in the closure (without it the program stays in its parent's session) | the launcher always starts a session of its own |
 //! | `network` (a provider) | not read here; its post-spawn wiring is the caller's | the same through [`Sandbox::boxlaunch_spec_attaching`], given the provider's own [`PlannedLaunch`], which the caller attaches after the spawn; refused ([`Refusal::NetworkProvider`]) through [`Sandbox::boxlaunch_spec`] or with another provider's launch |
-//! | a daemon whose uid or gid is the kernel's id 0, or whose uid is 0 and which does not hold `CAP_SETFCAP` | launched | refused ([`Refusal::Ids`], with the planner's `IdError`): the box would map onto that id |
+//! | a daemon whose uid or gid is the kernel's id 0, or whose uid is 0 and which does not hold `CAP_SETFCAP` | launched | given the range of ids of its slot (`Config::with_id_slot`), every bind idmapped; with no slot, or a range the planner refuses, refused ([`Refusal::Ids`], with the planner's `IdError`) |
 //! | a daemon that could not read what it may write into a box's id maps | launched | refused ([`Refusal::Unread`], naming the file) |
 //!
 //! What differs, as the test that launches one box both ways finds it
@@ -121,7 +124,7 @@ use boxlaunch::{
     BoxRoot, Confinement, DaemonIds, Instruction, LaunchSpec, Launching, Network, PipeEnds, Stream,
     Streams, Unread,
 };
-use boxplan::ids::IdError;
+use boxplan::ids::{IdError, Identity};
 use boxplan::mounts::{LinkRequest, MountKind, MountRequest, SourceId};
 use boxplan::path::BoxPath;
 
@@ -161,14 +164,13 @@ pub enum Refusal {
          host's /proc and relaxes every bind"
     )]
     ConfidentialSpaceBuild,
-    /// The kernel's planner refuses to map the box onto the daemon's own
-    /// ids, by this rule of its own (`boxplan::ids::plan_ids`): the daemon's
-    /// uid or gid is the kernel's id 0, or its uid is 0 and it does not hold
-    /// `CAP_SETFCAP`. Such a daemon's boxes need a range of ids of their own.
-    #[error(
-        "the box launcher cannot launch this box yet: it would map onto the daemon's own \
-         ids, which the planner refuses ({0:?})"
-    )]
+    /// The kernel's planner plans no ids for the box, by this rule of its
+    /// own (`boxplan::ids::plan_ids`). It refuses to map the box onto the
+    /// daemon's own ids where the daemon's uid or gid is the kernel's id 0,
+    /// or its uid is 0 and it does not hold `CAP_SETFCAP`: the rule named is
+    /// that one for a box with no slot or a slot with no range, and
+    /// otherwise the one the range of the box's slot breaks.
+    #[error("the box launcher cannot launch this box: the planner refuses its ids ({0:?})")]
     Ids(IdError),
     /// The daemon could not read what the kernel lets it write into a box's
     /// id maps ([`boxlaunch::authority`]): it launches nothing.
@@ -541,6 +543,9 @@ struct Translation {
     cwd: String,
     hostname: Option<String>,
     filter: &'static SocketFamilyFilter,
+    /// The box's range of ids of its own, `base` then `len`; none for a box
+    /// mapped onto the daemon's own ids.
+    range: Option<(u32, u32)>,
 }
 
 /// A box planned for the box launcher: the launch, and everything it needs to
@@ -863,10 +868,12 @@ impl<C: Channel> Sandbox<C> {
                         Some(source) => source,
                         None => open_source(source, *file, origin.follows_links())?,
                     });
+                    // A box with a range of its own sees what the daemon
+                    // owns on disk as the box user's.
                     MountKind::Bind {
                         source: SourceId(index),
                         read_only: *read_only,
-                        idmapped: false,
+                        idmapped: translation.range.is_some(),
                     }
                 }
                 Mounted::Tmpfs { mode } => MountKind::Tmpfs { mode: *mode },
@@ -901,9 +908,15 @@ impl<C: Channel> Sandbox<C> {
                 )
             })?;
         let borrowed: Vec<BorrowedFd<'_>> = sources.iter().map(|fd| fd.as_fd()).collect();
-        let root = BoxRoot::new(staging.path(), requests, &borrowed)
-            .and_then(|root| root.with_links(links))
-            .map_err(planning)?;
+        // The launch of a box with a range of its own is sent its binds, each
+        // cloned by the daemon, which is who may map a mount's ids.
+        let root = if translation.range.is_some() {
+            BoxRoot::with_sent_binds(staging.path(), requests, &borrowed)
+        } else {
+            BoxRoot::new(staging.path(), requests, &borrowed)
+        }
+        .and_then(|root| root.with_links(links))
+        .map_err(planning)?;
 
         let forbidden: Vec<u32> = config::BOX_FORBIDDEN_CAPABILITIES
             .iter()
@@ -960,6 +973,9 @@ impl<C: Channel> Sandbox<C> {
         .map_err(planning)?;
         if let Some(name) = &translation.hostname {
             spec = spec.with_hostname(OsStr::new(name)).map_err(planning)?;
+        }
+        if let Some((base, len)) = translation.range {
+            spec = spec.with_id_range(base, len);
         }
         // NET-079: every process of the box is born in its classifier leaf,
         // the supervisor first, so none of them is ever outside it.
@@ -1026,8 +1042,25 @@ impl<C: Channel> Sandbox<C> {
     ) -> Result<Translation, PlanError> {
         let config = &self.config;
         let ids = host.ids.map_err(|unread| Refusal::Unread(unread.clone()))?;
-        ids.plan(ids.self_mapped(config::BOX_UID, config::BOX_GID))
-            .map_err(|refused| Refusal::Ids(refused.0))?;
+        // The box is mapped onto the daemon's own ids where the planner plans
+        // that. Where it refuses, the box has the range of its slot, when
+        // the daemon gave it one and the planner plans the range.
+        let range = match ids.plan(ids.self_mapped(config::BOX_UID, config::BOX_GID)) {
+            Ok(_) => None,
+            Err(refused) => {
+                let Some((base, len)) = config.id_slot.and_then(boxplan::ids::range_of_slot) else {
+                    return Err(Refusal::Ids(refused.0).into());
+                };
+                ids.plan(Identity::Range {
+                    box_uid: config::BOX_UID,
+                    box_gid: config::BOX_GID,
+                    base,
+                    len,
+                })
+                .map_err(|refused| Refusal::Ids(refused.0))?;
+                Some((base, len))
+            }
+        };
         if config.classifier_leaf.is_some() && config.force_cover_fallback {
             return Err(Refusal::ForcedCoverFallback.into());
         }
@@ -1320,6 +1353,7 @@ impl<C: Channel> Sandbox<C> {
             cwd,
             hostname,
             filter,
+            range,
         })
     }
 }
@@ -2232,6 +2266,65 @@ mod tests {
             assert_eq!(at.len(), 1, "{target}: {at:?}");
             assert_eq!(at[0].what, what);
         }
+    }
+
+    /// A daemon whose boxes the planner will not map onto its own ids gives
+    /// a box the range of ids of its slot, where the planner plans that
+    /// range. A box with no slot, a slot with no range or a range the daemon
+    /// may not write is refused, and a daemon whose own ids are planned
+    /// gives no range.
+    #[test]
+    fn a_box_with_a_slot_has_the_range_of_ids_of_its_slot() {
+        const CAP_SETGID: u64 = 1 << 6;
+        const CAP_SETUID: u64 = 1 << 7;
+        static ROOT_WITH_NO_MAP: DaemonIds = daemon(0, 0, u64::MAX, 0);
+        let every_id = vec![boxplan::ids::Extent {
+            first: 0,
+            count: u32::MAX,
+        }];
+        let root: &'static DaemonIds = Box::leak(Box::new(DaemonIds {
+            uid_extents: every_id.clone(),
+            gid_extents: every_id,
+            ..daemon(0, 0, CAP_SETUID | CAP_SETGID, 0)
+        }));
+        let translate = |slot: Option<u32>, ids: &'static DaemonIds| {
+            let config = Config::new("plan-slot");
+            let config = match slot {
+                Some(slot) => config.with_id_slot(slot),
+                None => config,
+            };
+            let (_tmp, sandbox) = make_sandbox(config, |_| {});
+            let host = Host {
+                ids: Ok(ids),
+                ..HOST
+            };
+            sandbox.translate(
+                &NetPlan::none(),
+                Wiring::Unheld,
+                "probe",
+                vec![],
+                vec![],
+                None,
+                &host,
+            )
+        };
+        assert_eq!(
+            translate(Some(3), root).unwrap().range,
+            boxplan::ids::range_of_slot(3)
+        );
+        assert_eq!(translate(Some(3), &ORDINARY).unwrap().range, None);
+        assert_eq!(
+            refusal(translate(None, root)),
+            Refusal::Ids(IdError::SelfMappedUidIsRoot)
+        );
+        assert_eq!(
+            refusal(translate(Some(boxplan::ids::RANGE_SLOTS), root)),
+            Refusal::Ids(IdError::SelfMappedUidIsRoot)
+        );
+        assert_eq!(
+            refusal(translate(Some(3), &ROOT_WITH_NO_MAP)),
+            Refusal::Ids(IdError::RangeOutsideUidMap)
+        );
     }
 
     /// The planner decides which daemon's boxes map onto its own ids, from
@@ -3209,9 +3302,22 @@ int main(int argc, char **argv) {
     /// `None` (the idea of boxlaunch's `host_refuses`).
     fn host_refuses() -> Option<String> {
         if let Some(refused) = ids_refused() {
-            return Some(format!(
-                "the planner refuses a box mapped onto this process's ids ({refused:?})"
-            ));
+            let ranged = boxplan::ids::range_of_slot(0).is_some_and(|(base, len)| {
+                boxlaunch::daemon_ids()
+                    .unwrap()
+                    .plan(Identity::Range {
+                        box_uid: config::BOX_UID,
+                        box_gid: config::BOX_GID,
+                        base,
+                        len,
+                    })
+                    .is_ok()
+            });
+            if !ranged {
+                return Some(format!(
+                    "the planner refuses a box mapped onto this process's ids ({refused:?}),                      and one with a range of its own"
+                ));
+            }
         }
         let read = |path: &str| {
             fs::read_to_string(path)
@@ -3275,6 +3381,49 @@ int main(int argc, char **argv) {
         base_dir: PathBuf,
         build: tempfile::TempDir,
         rootfs: PathBuf,
+    }
+
+    /// What the launcher's box and hakoniwa's are known to differ in, as the
+    /// lines only the first says and the lines only the second says. The
+    /// launcher makes the program the leader of a session of its own; the
+    /// bare sandbox leaves it in its parent's (minimald asks for a session
+    /// for every box). A box with a range of ids of its own also has a root
+    /// that is not the box user: what the launch makes in the box (its root,
+    /// a tmpfs, the multiplexer of its terminals) is that root's, and a
+    /// device of the host's is nobody's. hakoniwa maps the box user onto
+    /// this process's own id, and each of those is the box user's there.
+    fn known_differences() -> (Vec<&'static str>, Vec<&'static str>) {
+        if ids_refused().is_none() {
+            return (vec!["sid 1"], vec!["sid 0"]);
+        }
+        (
+            vec![
+                "mode / 755 0:0",
+                "mode /dev/null 666 65534:65534",
+                "mode /dev/pts/ptmx 666 0:0",
+                "mode /tmp 1777 0:0",
+                "sid 1",
+            ],
+            vec![
+                "mode / 755 1000:1000",
+                "mode /dev/null 666 1000:1000",
+                "mode /dev/pts/ptmx 666 1000:1000",
+                "mode /tmp 1777 1000:1000",
+                "sid 0",
+            ],
+        )
+    }
+
+    /// The config `name` of a box this process can launch: with a slot of its
+    /// own where the planner refuses to map a box onto this process's ids,
+    /// so that the box has that slot's range.
+    fn launchable(name: impl Into<String>) -> Config {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let config = Config::new(name);
+        if ids_refused().is_none() {
+            return config;
+        }
+        config.with_id_slot(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The probe, or `None` after saying why this host cannot launch it.
@@ -3353,7 +3502,7 @@ int main(int argc, char **argv) {
         };
         let project = build.path().join("project");
         fs::create_dir_all(&project).unwrap();
-        let config = Config::new("plan-bound")
+        let config = launchable("plan-bound")
             .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
             .with_dns(false)
             .with_wd(project.clone(), false, Vec::new());
@@ -3403,7 +3552,7 @@ int main(int argc, char **argv) {
         fs::create_dir_all(&app).unwrap();
         let working = build.path().join("work");
         fs::create_dir_all(&working).unwrap();
-        let config = Config::new("plan-session")
+        let config = launchable("plan-session")
             .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
             .with_dns(false)
             .with_session_dirs_mapped(
@@ -3465,7 +3614,7 @@ int main(int argc, char **argv) {
         let secret = probe.build.path().join("secret");
         fs::create_dir_all(&secret).unwrap();
         fs::write(secret.join("key"), "not-the-boxs\n").unwrap();
-        let config = Config::new(name)
+        let config = launchable(name)
             .with_rootfs(std::iter::once(SandboxMapped::Dir(probe.rootfs.clone())))
             .with_dns(false)
             .with_session_dirs_mapped(
@@ -3586,6 +3735,17 @@ int main(int argc, char **argv) {
         let error = drain(fs::File::from(ends.error));
         let _ = launching.wait();
         let (said, _) = (output.join().unwrap(), error.join().unwrap());
+        if ids_refused().is_some() {
+            // A box with a range of ids of its own is sent each bind, cloned
+            // from the descriptor opened when the box was planned: no path
+            // is opened again, and the box has the directory planned.
+            assert_eq!(reading, boxplan::status::Launch::Started, "{events:?}");
+            assert!(
+                !said.contains("key"),
+                "the box was given the directory swapped in:\n{said}"
+            );
+            return;
+        }
         assert_eq!(
             reading,
             boxplan::status::Launch::Failed {
@@ -3614,7 +3774,7 @@ int main(int argc, char **argv) {
         fs::create_dir_all(&working).unwrap();
         let outside = probe.build.path().join("outside-file");
         fs::write(&outside, "not-the-boxs\n").unwrap();
-        let config = Config::new("plan-swap-point")
+        let config = launchable("plan-swap-point")
             .with_rootfs(std::iter::once(SandboxMapped::Dir(probe.rootfs.clone())))
             .with_dns(false)
             .with_session_dirs_mapped(
@@ -3748,7 +3908,7 @@ int main(int argc, char **argv) {
             patch(&home.join("two"), "/home/dup", true, false),
             patch(&outside, "/home/ext/new", true, false),
         ];
-        let config = Config::new("plan-patched")
+        let config = launchable("plan-patched")
             .with_rootfs(std::iter::once(SandboxMapped::Dir(probe.rootfs.clone())))
             .with_dns(false)
             .with_session_dirs_mapped(home.clone(), working, patches);
@@ -3876,9 +4036,10 @@ int main(int argc, char **argv) {
             .map(String::as_str)
             .collect();
         // The session, as for a box with no patch, and nothing else.
+        let (known_launcher, known_hakoniwa) = known_differences();
         assert_eq!(
             (only_launcher.as_slice(), only_hakoniwa.as_slice()),
-            (["sid 1"].as_slice(), ["sid 0"].as_slice()),
+            (known_launcher.as_slice(), known_hakoniwa.as_slice()),
             "the two boxes differ in what is not known: launcher {only_launcher:?} hakoniwa \
              {only_hakoniwa:?}"
         );
@@ -3912,7 +4073,7 @@ int main(int argc, char **argv) {
             };
             let working = probe.build.path().join(format!("work-{way}"));
             fs::create_dir_all(&working).unwrap();
-            let config = Config::new(format!("plan-leaves-{way}"))
+            let config = launchable(format!("plan-leaves-{way}"))
                 .with_rootfs(std::iter::once(SandboxMapped::Dir(probe.rootfs.clone())))
                 .with_dns(false)
                 .with_session_dirs_mapped(
@@ -3990,7 +4151,7 @@ int main(int argc, char **argv) {
         };
         std::os::unix::fs::symlink("usr/bin", rootfs.join("sbin")).unwrap();
 
-        let config = Config::new("plan-e2e")
+        let config = launchable("plan-e2e")
             .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
             .with_dns(false)
             .with_hostname("planbox")
@@ -4140,9 +4301,10 @@ int main(int argc, char **argv) {
         // The known difference, and no other: the launcher makes the program
         // the leader of a session of its own; the bare sandbox leaves it in
         // its parent's (minimald asks for a session for every box).
+        let (known_launcher, known_hakoniwa) = known_differences();
         assert_eq!(
             (only_launcher.as_slice(), only_hakoniwa.as_slice()),
-            (["sid 1"].as_slice(), ["sid 0"].as_slice()),
+            (known_launcher.as_slice(), known_hakoniwa.as_slice()),
             "the two boxes differ in what is not known: launcher {only_launcher:?} hakoniwa \
              {only_hakoniwa:?}"
         );
