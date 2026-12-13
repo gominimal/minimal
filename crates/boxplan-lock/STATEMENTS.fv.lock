@@ -1,5 +1,5 @@
 ==== the plan the crate is read by
-plan edf5e0943b86bc37f28fda524ea2080543c6755248c96d0e66dee995c87d4f2a
+plan 4af4c515108a9228085871b6e090f70eef49a6ec00844d561d2e35fc7856dd94
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
@@ -3721,9 +3721,44 @@ source src/status.rs
     | None=>true,
     | },
     | ))]
+= fn is_taken(taken:&[u32],slot:u32)->bool{
+    | let mut at=0;
+    | while at<taken.len(){
+    | if taken[at]==slot{
+    | return true;
+    | }
+    | at+=1;
+    | }
+    | false
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | result==taken@.contains(slot),
+    | ))]
+= pub fn free_slot(taken:&[u32])->Option<u32>{  @ #[must_use]
+    | let mut slot=0;
+    | while slot<RANGE_SLOTS{
+    | if!is_taken(taken,slot){
+    | return Some(slot);
+    | }
+    | slot+=1;
+    | }
+    | None
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | match result{
+    | Some(slot)=>{
+    | &&&slot<RANGE_SLOTS
+    | &&&!taken@.contains(slot)
+    | &&&forall|lower:u32|lower<slot==>#[trigger]taken@.contains(lower)
+    | },
+    | None=>forall|slot:u32|slot<RANGE_SLOTS==>#[trigger]taken@.contains(slot),
+    | },
+    | ))]
   mod tests{  @ #[cfg(test)]
     | use super::{
-    | Authority,Extent,IdError,Identity,MapLine,RANGE_LEN,RANGE_SLOTS,plan_ids,
+    | Authority,Extent,IdError,Identity,MapLine,RANGE_LEN,RANGE_SLOTS,free_slot,plan_ids,
     | range_of_slot,
     | };
     | const EVERY_ID:[Extent;1]=[Extent{
@@ -4079,10 +4114,19 @@ source src/status.rs
     | assert_eq!(plan_ids(range,ROOT).unwrap().box_kernel_uid,base+1000);
     | }
     | }
+    | #[test]
+    | fn the_lowest_free_slot_is_given(){
+    | assert_eq!(free_slot(&[]),Some(0));
+    | assert_eq!(free_slot(&[0,1,3]),Some(2));
+    | assert_eq!(free_slot(&[3,1,0,2]),Some(4));
+    | assert_eq!(free_slot(&[1,2]),Some(0));
+    | assert_eq!(free_slot(&[0,0,RANGE_SLOTS,u32::MAX]),Some(1));
+    | }
     | }
   mod kani_proofs{  @ #[cfg(kani)]
     | use super::{
-    | Authority,Extent,Identity,MapLine,RANGE_LEN,RANGE_SLOTS,plan_ids,range_of_slot,
+    | Authority,Extent,Identity,MapLine,RANGE_LEN,RANGE_SLOTS,free_slot,plan_ids,
+    | range_of_slot,
     | };
     | fn assert_well_formed(line:MapLine){
     | assert!(line.count>0);
@@ -4267,6 +4311,22 @@ source src/status.rs
     | a==RANGE_SLOTS-1&&range_of_slot(a).is_some(),
     | "the last slot has a range"
     | );
+    | }
+    | #[kani::proof]
+    | #[kani::unwind(5)]
+    | fn the_slot_given_is_no_live_boxs(){
+    | let taken:[u32;3]=kani::any();
+    | let Some(slot)=free_slot(&taken)else{
+    | panic!("three boxes hold every slot");
+    | };
+    | assert!(range_of_slot(slot).is_some());
+    | assert!(taken[0]!=slot&&taken[1]!=slot&&taken[2]!=slot);
+    | let mut lower=0;
+    | while lower<slot{
+    | assert!(taken[0]==lower||taken[1]==lower||taken[2]==lower);
+    | lower+=1;
+    | }
+    | kani::cover!(slot==3,"the slot past three live boxes is given");
     | }
     | }
 
@@ -7251,7 +7311,7 @@ source src/status.rs
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-23"]
+  runs = ["run-24"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -8798,6 +8858,42 @@ tables ../boxplan-lock/controls.toml
     state = "live"
     edit = [{file = "ids.rs", text = "        a != b,\n    ensures\n        slot_range_base(a) + 65536", replacement = "        true,\n    ensures\n        slot_range_base(a) + 65536", within = "lemma_the_ranges_of_two_slots_share_no_id"}]
   [[control]]
+    id = "ids:35"
+    module = "ids"
+    clause = "I8"
+    what = "I8: a slot a live box holds is given"
+    fail_in = ["ids::free_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "        if !is_taken(taken, slot) {", replacement = "        if is_taken(taken, slot) {", within = "free_slot"}]
+  [[control]]
+    id = "ids:36"
+    module = "ids"
+    clause = "I8"
+    what = "I8: a slot past the last is given"
+    fail_in = ["ids::free_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    while slot < RANGE_SLOTS {", replacement = "    while slot <= RANGE_SLOTS {", within = "free_slot"}]
+  [[control]]
+    id = "ids:37"
+    module = "ids"
+    clause = "I8"
+    what = "I8: the last of the held slots is not looked at"
+    fail_in = ["ids::is_taken"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    while at < taken.len() {", replacement = "    while at + 1 < taken.len() {", within = "is_taken"}]
+  [[control]]
+    id = "ids:38"
+    module = "ids"
+    clause = "I8"
+    what = "I8: the first slot is passed over while it is free"
+    fail_in = ["ids::free_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    let mut slot = 0;", replacement = "    let mut slot = 1;", within = "free_slot"}]
+  [[control]]
     id = "ids:4"
     module = "ids"
     clause = "I1"
@@ -9901,8 +9997,8 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["Stage::from_tag"]
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
-whole 4e02ee04756ae7d86b5f6f591013a77ec772b1c3029077cdee01e82b7cfa07d0 ../boxplan-lock/results/run-23.tsv
-whole 2bcbd109c96c936d3b808c0b1c449748f407c7638db75cfaf7cb8fc6a9553e5d ../boxplan-lock/refusals.toml
+whole 3591d6e3fe3c108558ed2734547dd731b83cf5f05d3b4453e1abd9e9b4cb4f58 ../boxplan-lock/results/run-24.tsv
+whole fd06d16a32cc1b4e2d1a25e08897a906cd17ddb61e9084315ddb67eebb6ad2a7 ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
@@ -10034,6 +10130,7 @@ row ../../scripts/kani-harnesses.txt: boxplan cover fds::kani_proofs::the_planne
 row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::a_range_plan_never_reaches_kernel_root
 row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::a_self_mapped_plan_never_reaches_kernel_root
 row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::the_ranges_of_two_slots_share_no_id
+row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::the_slot_given_is_no_live_boxs
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::every_planned_order_reaches_the_report
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_record_decodes_from_its_bytes
@@ -10065,4 +10162,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 73276b8e5de7bfae6f0e2b339bcc3dffaf8b4af08022800f274adcdec09f100b ../../scripts/verus.sh
+whole d4c519fc05fcc4a836214608093fdff03b96e21835658ea9d14884e0900d395a ../../scripts/verus.sh

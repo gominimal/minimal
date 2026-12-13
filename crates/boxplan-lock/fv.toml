@@ -290,7 +290,7 @@ header = "[[control]]"
 results = "../boxplan-lock/results"
 version = "0.2026.11.02.8bf68ee"
 rlimit = "50"
-verified = "197"
+verified = "201"
 cover = "every"
 source = "src"
 ends = [
@@ -341,6 +341,7 @@ harnesses = [
   {step = "kani", name = "ids::kani_proofs::a_range_plan_never_reaches_kernel_root"},
   {step = "kani", name = "ids::kani_proofs::a_self_mapped_plan_never_reaches_kernel_root"},
   {step = "kani", name = "ids::kani_proofs::the_ranges_of_two_slots_share_no_id"},
+  {step = "kani", name = "ids::kani_proofs::the_slot_given_is_no_live_boxs"},
   {step = "kani", name = "net::kani_proofs::every_planned_order_reaches_the_report"},
   {step = "kani", name = "net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned"},
   {step = "kani", name = "status::kani_proofs::a_record_decodes_from_its_bytes"},

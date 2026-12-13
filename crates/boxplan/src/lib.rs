@@ -32,7 +32,9 @@
 //!   holds `CAP_SETFCAP`, which the kernel asks of that line.
 //!   **I7** the ranges of two slots share no id, none holds id 0 and none
 //!   reaches 4294967295: a daemon that keeps each live box in a slot of
-//!   its own gives no two of them an id in common.
+//!   its own gives no two of them an id in common. **I8** the slot given a
+//!   new box is the lowest that no live box holds, and none is given only
+//!   when every slot is held.
 //! * [`path`] — **P1** an accepted path is absolute and every component is a
 //!   plain name, so joining it under a root names nothing outside that root.
 //!   A name is not a file: where a component is a symbolic link the kernel

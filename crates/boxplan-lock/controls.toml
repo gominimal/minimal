@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-23"]
+runs = ["run-24"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -2649,3 +2649,39 @@ fail_in = ["ids::lemma_the_ranges_of_two_slots_share_no_id"]
 also_in = []
 state = "live"
 edit = [{file = "ids.rs", text = "        a != b,\n    ensures\n        slot_range_base(a) + 65536", replacement = "        true,\n    ensures\n        slot_range_base(a) + 65536", within = "lemma_the_ranges_of_two_slots_share_no_id"}]
+[[control]]
+id = "ids:35"
+module = "ids"
+clause = "I8"
+what = "I8: a slot a live box holds is given"
+fail_in = ["ids::free_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        if !is_taken(taken, slot) {", replacement = "        if is_taken(taken, slot) {", within = "free_slot"}]
+[[control]]
+id = "ids:36"
+module = "ids"
+clause = "I8"
+what = "I8: a slot past the last is given"
+fail_in = ["ids::free_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    while slot < RANGE_SLOTS {", replacement = "    while slot <= RANGE_SLOTS {", within = "free_slot"}]
+[[control]]
+id = "ids:37"
+module = "ids"
+clause = "I8"
+what = "I8: the last of the held slots is not looked at"
+fail_in = ["ids::is_taken"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    while at < taken.len() {", replacement = "    while at + 1 < taken.len() {", within = "is_taken"}]
+[[control]]
+id = "ids:38"
+module = "ids"
+clause = "I8"
+what = "I8: the first slot is passed over while it is free"
+fail_in = ["ids::free_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    let mut slot = 0;", replacement = "    let mut slot = 1;", within = "free_slot"}]

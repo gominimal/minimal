@@ -1,4 +1,4 @@
-==== functions of the crate in the account (291: 125 spec, 37 proof, 120 exec, 9 const)
+==== functions of the crate in the account (293: 125 spec, 37 proof, 122 exec, 9 const)
 # path, kind, marks, requirements, guarantees, digest of the statement
   creds::after  exec  -  0 1  325dfd189f440e50
   creds::apply  exec  -  0 1  615f73cb2b819450
@@ -117,6 +117,7 @@
   ids::RANGE_LEN  const  -  0 0  aade527c6700815d
   ids::RANGE_SLOTS  const  -  0 0  a438e52996caf198
   ids::extent_holds  spec  -  0 0  265af8ed8e734a7b
+  ids::free_slot  exec  -  0 1  3c8790c0ab89cd12
   ids::holds_root  exec  -  0 1  528e7a87d840e6b5
   ids::identity_box_gid  spec  -  0 0  15d0152a298c492e
   ids::identity_box_uid  spec  -  0 0  35751915d5a531b9
@@ -131,6 +132,7 @@
   ids::impl 3::clone  exec  -  0 1  b1694ad1d8b3f45d
   ids::impl 8::kernel_id_of  exec  -  0 1  d9e79d699b75b7e4
   ids::impl 8::maps_onto  exec  -  0 1  b5f8d67b4ae641f7
+  ids::is_taken  exec  -  0 1  5bf86de32250ae78
   ids::lemma_the_ranges_of_two_slots_share_no_id  proof  -  1 1  b83b311d02470541
   ids::lies_in_one_extent  exec  -  0 1  a4b5b188a3036bad
   ids::line_kernel_id_of  spec  -  0 0  93219e4d1a59e4d0

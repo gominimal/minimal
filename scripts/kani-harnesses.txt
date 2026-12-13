@@ -55,6 +55,7 @@ boxplan cover fds::kani_proofs::the_planned_order_leaves_the_planned_table
 boxplan cover ids::kani_proofs::a_range_plan_never_reaches_kernel_root
 boxplan cover ids::kani_proofs::a_self_mapped_plan_never_reaches_kernel_root
 boxplan cover ids::kani_proofs::the_ranges_of_two_slots_share_no_id
+boxplan cover ids::kani_proofs::the_slot_given_is_no_live_boxs
 boxplan cover net::kani_proofs::every_planned_order_reaches_the_report
 boxplan cover net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned
 boxplan cover status::kani_proofs::a_record_decodes_from_its_bytes
