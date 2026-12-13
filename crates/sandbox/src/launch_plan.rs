@@ -3288,6 +3288,25 @@ static void creates(const char *key, const char *p) {
   int fd = open(p, O_WRONLY | O_CREAT, 0644); printf("%s %d\n", key, fd < 0 ? errno : 0);
   if (fd >= 0) close(fd);
 }
+static void walk(const char *dir, int depth) {
+  char *names[512]; int n = 0; DIR *d = opendir(dir); struct dirent *e;
+  if (!d) { printf("own %s ! %d\n", dir, errno); return; }
+  while ((e = readdir(d)) && n < 512)
+    if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) names[n++] = strdup(e->d_name);
+  closedir(d); qsort(names, n, sizeof *names, cmp);
+  for (int i = 0; i < n; i++) {
+    char p[4096]; struct stat s;
+    snprintf(p, sizeof p, "%s%s%s", dir, strcmp(dir, "/") ? "/" : "", names[i]);
+    if (lstat(p, &s)) { printf("own %s ! %d\n", p, errno); continue; }
+    printf("own %s %o %d:%d\n", p, (unsigned)s.st_mode, (int)s.st_uid, (int)s.st_gid);
+    if (S_ISDIR(s.st_mode) && depth < 6 && strcmp(p, "/proc") && strcmp(p, "/sys")) walk(p, depth + 1);
+  }
+}
+static void reopen(int fd, int how) {
+  char p[64]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+  int again = open(p, how); printf("reopen %d %d\n", fd, again < 0 ? errno : 0);
+  if (again >= 0) close(again);
+}
 int main(int argc, char **argv) {
   char b[4096];
   printf("argv0 %s\n", argv[0]);
@@ -3308,6 +3327,8 @@ int main(int argc, char **argv) {
   link_of("/bin"); link_of("/lib"); link_of("/lib64"); link_of("/sbin");
   mode_of("/"); mode_of("/tmp"); mode_of("/run"); mode_of("/state"); mode_of("/build");
   mode_of("/usr"); mode_of("/dev/null"); mode_of("/dev/pts/ptmx");
+  walk("/", 0);
+  reopen(0, O_RDONLY); reopen(1, O_WRONLY); reopen(2, O_WRONLY);
   flags_of("/"); flags_of("/usr"); flags_of("/tmp"); flags_of("/build"); flags_of("/state");
   flags_of("/run"); flags_of("/proc"); flags_of("/dev");
   list("certs", "/etc/ssl/certs"); link_of("/etc/ssl/certs/0a1b2c3d.0");
@@ -3420,17 +3441,42 @@ int main(int argc, char **argv) {
     /// lines only the first says and the lines only the second says. The
     /// launcher makes the program the leader of a session of its own; the
     /// bare sandbox leaves it in its parent's (minimald asks for a session
-    /// for every box). In a box with a range of ids of its own a device of
-    /// the host's is nobody's, as it is in any box of a daemon that is not
-    /// root: the device's owner is outside the box's ids. hakoniwa maps the
-    /// box user onto this process's own id, which is that owner here.
+    /// for every box). In a box with a range of ids of its own, what belongs
+    /// to the kernel's root is nobody's, as it is in any box of a daemon
+    /// that is not root: a device of the host's and the root of `/proc`,
+    /// whose owner is outside the box's ids. hakoniwa maps the box user onto
+    /// this process's own id, which is that owner here. And the root of the
+    /// box's terminals is its namespace's root's, where hakoniwa's box has
+    /// no such id and shows nobody.
     fn known_differences() -> (Vec<&'static str>, Vec<&'static str>) {
         if ids_refused().is_none() {
             return (vec!["sid 1"], vec!["sid 0"]);
         }
         (
-            vec!["mode /dev/null 666 65534:65534", "sid 1"],
-            vec!["mode /dev/null 666 1000:1000", "sid 0"],
+            vec![
+                "mode /dev/null 666 65534:65534",
+                "own /dev/full 20666 65534:65534",
+                "own /dev/null 20666 65534:65534",
+                "own /dev/pts 40755 0:0",
+                "own /dev/random 20666 65534:65534",
+                "own /dev/tty 20666 65534:65534",
+                "own /dev/urandom 20666 65534:65534",
+                "own /dev/zero 20666 65534:65534",
+                "own /proc 40555 65534:65534",
+                "sid 1",
+            ],
+            vec![
+                "mode /dev/null 666 1000:1000",
+                "own /dev/full 20666 1000:1000",
+                "own /dev/null 20666 1000:1000",
+                "own /dev/pts 40755 65534:65534",
+                "own /dev/random 20666 1000:1000",
+                "own /dev/tty 20666 1000:1000",
+                "own /dev/urandom 20666 1000:1000",
+                "own /dev/zero 20666 1000:1000",
+                "own /proc 40555 1000:1000",
+                "sid 0",
+            ],
         )
     }
 
@@ -3614,6 +3660,85 @@ int main(int argc, char **argv) {
                 .any(|line| line == "w /proc/self/fd/2 0"),
             "the box did not open its error stream again:\n{said}"
         );
+    }
+
+    /// A box on a terminal its daemon made opens that terminal again, by its
+    /// name in the box and by each of its three streams, whichever ids the
+    /// box has.
+    #[tokio::test]
+    async fn a_box_opens_the_terminal_made_for_it_again_by_name() {
+        use std::io::{Read as _, Write as _};
+
+        let name = "a_box_opens_the_terminal_made_for_it_again_by_name";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let config = launchable("plan-tty")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false);
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let sandbox = config
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: both out-pointers are valid; the name, termios and window
+        // pointers may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0, "{}", io::Error::last_os_error());
+        // SAFETY: openpty succeeded, so both are open descriptors this test
+        // owns and nothing else closes.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let mut planned = sandbox
+            .boxlaunch_spec(
+                &NetPlan::none(),
+                "probe",
+                ["w:/dev/console"],
+                [("", ""); 0],
+                None,
+                BoxStreams::GivenTerminal(slave),
+            )
+            .expect("the plan");
+        let Some(mut launching) = launched(name, &mut planned) else {
+            return;
+        };
+        let mut master = fs::File::from(master);
+        let mut feed = master.try_clone().unwrap();
+        // The master reads an error once the box's end has no holder left.
+        let said = std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let mut some = [0_u8; 4096];
+            while let Ok(read @ 1..) = master.read(&mut some) {
+                said.extend_from_slice(&some[..read]);
+            }
+            String::from_utf8_lossy(&said).replace('\r', "")
+        });
+        writeln!(feed).unwrap();
+        let exit = launching.wait().expect("waiting for the box");
+        drop(launching);
+        drop(feed);
+        let said = said.join().unwrap();
+        assert_eq!(exit.code(), Some(3), "{exit:?}\n{said}");
+        for expected in ["w /dev/console 0", "reopen 0 0", "reopen 1 0", "reopen 2 0"] {
+            assert!(
+                said.lines().any(|line| line == expected),
+                "the box did not say {expected:?}:\n{said}"
+            );
+        }
     }
 
     /// A session as minimald makes one, with a read-only patch whose source
@@ -3824,7 +3949,10 @@ int main(int argc, char **argv) {
             // is opened again, and the box has the directory planned.
             assert_eq!(reading, boxplan::status::Launch::Started, "{events:?}");
             assert!(
-                !said.contains("key"),
+                report(&said)
+                    .iter()
+                    .any(|line| line == "l:/home/notes mine")
+                    && !said.contains("/home/notes/key"),
                 "the box was given the directory swapped in:\n{said}"
             );
             return;
@@ -4107,7 +4235,12 @@ int main(int argc, char **argv) {
         );
 
         let launcher = without_the_known_flags(&launcher);
-        let hakoniwa = report(&hakoniwa_out);
+        // hakoniwa's box shows the directory its patches were staged in;
+        // the launcher binds each patch where it goes and stages none.
+        let hakoniwa: Vec<String> = report(&hakoniwa_out)
+            .into_iter()
+            .filter(|line| !line.starts_with("own /.minimal-patch "))
+            .collect();
         let only_launcher: Vec<&str> = launcher
             .iter()
             .filter(|l| !hakoniwa.contains(l))
