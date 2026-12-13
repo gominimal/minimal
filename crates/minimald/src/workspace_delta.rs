@@ -1,24 +1,14 @@
 //! Workspace-change detection for the shell-exit prompt.
 //!
-//! A [`DeltaSource`] pairs a baseline snapshot of the session's workspace,
-//! taken before the session process launches, with the workspace root, so the
-//! shell-exit prompt can lead with the files that changed during the session.
-//! Detection is best-effort throughout: both walks are bounded by
-//! [`WALK_TIMEOUT`], and a workspace that cannot be walked in time yields no
-//! [`DeltaSource`] (at activation) or no delta (at exit), so the prompt falls
-//! back to its plain form rather than blocking or failing teardown.
+//! A [`DeltaSource`] pairs a baseline snapshot of the session's workspace, taken before the
+//! session process launches, with the workspace root. Both walks are bounded by [`WALK_TIMEOUT`],
+//! and a walk that overruns yields no [`DeltaSource`] (at activation) or no delta (at exit).
 //!
-//! File comparison is exact for regular files up to [`DIGEST_CAP_BYTES`]:
-//! their signatures carry a content digest, so a same-length edit that
-//! preserves the modification time is still reported. Above the cap the
-//! comparison falls back to (length, mtime).
+//! Regular files up to [`DIGEST_CAP_BYTES`] are compared by content digest, so a same-length edit
+//! that preserves the mtime is still reported. Larger files compare by (length, mtime).
 //!
-//! The workspace root's `.git` directory is excluded from both walks: the
-//! delta reports working-tree files, and git-internal churn (index, refs,
-//! objects) no longer appears in it or in the save archive — without the
-//! exclusion, any in-session git operation floods the capped row list with
-//! `.git` noise. Only the root-level `.git` is skipped; a nested one (a
-//! vendored subrepo) is ordinary workspace content.
+//! The workspace root's `.git` directory is excluded from both walks, so git-internal churn does
+//! not flood the capped row list or the save archive. A nested `.git` is ordinary content.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,26 +17,16 @@ use std::time::{Duration, SystemTime};
 
 use walkdir::WalkDir;
 
-/// Upper bound on either workspace walk (the baseline at activation, the
-/// re-walk at exit). On expiry the walk's result is discarded: arming yields
-/// no [`DeltaSource`], and the exit prompt renders its plain form — neither
-/// activation nor teardown ever blocks on a wedged or oversized workspace.
-/// The abandoned walk keeps running on the blocking pool until it finishes;
-/// nothing awaits it.
+/// Upper bound on the baseline walk, the delta re-walk, each git call and each ref digest read.
+/// An abandoned walk keeps running on the blocking pool until it finishes.
 const WALK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Largest file that gets a content digest in its signature. Above the cap
-/// the digest is `None` and comparison falls back to (length, mtime):
-/// hashing scales with workspace bytes rather than entries, and an unbounded
-/// hash pass would blow [`WALK_TIMEOUT`] on large workspaces, while a
-/// same-length, mtime-preserved edit to a multi-megabyte file is outside
-/// this guard's realistic threat model.
+/// Largest file that gets a content digest. Hashing scales with workspace bytes, and an unbounded
+/// pass would overrun [`WALK_TIMEOUT`]. Above the cap the digest is `None`.
 const DIGEST_CAP_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Per-file signature used to detect changes: byte length, mtime, and — for
-/// regular files up to [`DIGEST_CAP_BYTES`] — a blake3 content digest, so a
-/// same-length mtime-preserved edit cannot masquerade as "no files changed".
-/// Symlinks are signed by their own (link) metadata and carry no digest.
+/// Per-file signature used to detect changes. Symlinks are signed by their own metadata and carry
+/// no digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Sig {
     len: u64,
@@ -54,44 +34,30 @@ struct Sig {
     digest: Option<blake3::Hash>,
 }
 
-/// Relative path -> signature for every regular file and symlink under the
-/// root. Directories are traversal structure, not entries: an empty added
-/// directory does not count as a change, matching what "files changed" means
-/// to the person reading the prompt.
+/// Relative path -> signature for every regular file and symlink under the root. Directories are
+/// not entries, so an empty added directory is not a change.
 type Snapshot = BTreeMap<PathBuf, Sig>;
 
-/// A workspace root plus the baseline snapshot taken before the session
-/// process launched. Shared with each attached binding so the shell-exit
-/// prompt can compute the delta at exit time.
+/// A workspace root plus the baseline snapshot taken before the session process launched.
 pub(crate) struct DeltaSource {
     root: PathBuf,
     baseline: Snapshot,
-    /// The commits the workspace's refs and HEAD named when the box started
-    /// (#4179), so a stopped box's report can name the commits made in the
-    /// box that no remote has, without counting work that was already
-    /// unpushed at the start (#3994). Empty when the workspace was not a git
-    /// repository then. `None` when git did not answer at the start, or the
-    /// baseline was saved before the tips were recorded.
+    /// The commits the workspace's refs and HEAD named when the box started. Empty when the
+    /// workspace was not a git repository then. `None` when git did not answer at the start, or
+    /// the baseline was saved without tips.
     start_tips: Option<Vec<String>>,
-    /// A digest of the repository's ref files when the box started
-    /// ([`ref_digest`]), read without git. When git cannot run at removal,
-    /// refs that moved since then mean the box may hold commits that no
-    /// remote has, so it is not read as clean. `None` when there was no
-    /// `.git` directory to read, or the baseline predates it.
+    /// A digest of the repository's ref files when the box started ([`ref_digest`]), read without
+    /// git. `None` when there was no `.git` directory to read, or the baseline has none.
     start_refs: Option<blake3::Hash>,
-    /// A digest of the ref files of the repository's submodules, under
-    /// `.git/modules`, when the box started ([`modules_digest`]). A commit
-    /// made in a submodule changes only these: the file walk leaves `.git`
-    /// out, and the commit count reads the top repository. `None` when there
-    /// was nothing to read, or the baseline predates it.
+    /// A digest of the ref files of the repository's submodules, under `.git/modules`, when the
+    /// box started ([`modules_digest`]). A commit made in a submodule changes only these. `None`
+    /// when there was nothing to read, or the baseline has none.
     start_modules: Option<blake3::Hash>,
 }
 
 impl DeltaSource {
-    /// Takes the baseline snapshot of `root` on the blocking pool, bounded by
-    /// [`WALK_TIMEOUT`]. Returns `None` when the workspace cannot be walked
-    /// in time — change detection is then disabled for the session's lifetime
-    /// rather than misreporting or stalling activation.
+    /// Takes the baseline snapshot of `root` on the blocking pool, bounded by [`WALK_TIMEOUT`].
+    /// Returns `None` when the workspace cannot be walked in time.
     pub(crate) async fn arm(root: PathBuf) -> Option<Arc<Self>> {
         let tips_root = root.clone();
         Self::arm_with_tips(root, async move { start_tips(&tips_root).await }).await
@@ -110,12 +76,9 @@ impl DeltaSource {
             .ok()?
             .ok()?
             .ok()?;
-        // The three reads run together, each bounded by the walk's bound, so
-        // the activation waits at most one bound for all of them. The tips
-        // need git, and a git that does not answer in time leaves them
-        // unrecorded. The two digests are read without git, so they are
-        // recorded even then: they are what tells, at removal, that a box
-        // whose git cannot answer has moved its refs.
+        // The tips need git and stay `None` when git does not answer in time. The two digests
+        // need no git, so they are recorded even then: they tell at removal that a box whose git
+        // cannot answer has moved its refs.
         let (start_tips, start_refs, start_modules) = tokio::join!(
             async {
                 tokio::time::timeout(WALK_TIMEOUT, tips)
@@ -135,11 +98,9 @@ impl DeltaSource {
         }))
     }
 
-    /// Re-walks the workspace and renders one row per changed file, sorted by
-    /// path: `A <path>` added, `M <path>` modified, `D <path>` deleted. An
-    /// empty vec means nothing changed; `None` means the delta could not be
-    /// computed — including a re-walk that overruns [`WALK_TIMEOUT`] — and
-    /// the caller should not claim anything about the workspace.
+    /// Re-walks the workspace and renders one row per changed file, sorted by path: `A <path>`
+    /// added, `M <path>` modified, `D <path>` deleted. An empty vec means nothing changed, and
+    /// `None` means the delta could not be computed.
     pub(crate) async fn changed_files(self: &Arc<Self>) -> Option<Vec<String>> {
         self.changed_rows().await.ok()
     }
@@ -158,10 +119,9 @@ impl DeltaSource {
         }
     }
 
-    /// Re-walks the workspace and returns the workspace-relative paths of the
-    /// added and modified files, sorted by path — the files a save archive
-    /// must carry (deleted files have no content to save). `None` means the
-    /// delta could not be computed.
+    /// Re-walks the workspace and returns the workspace-relative paths of the added and modified
+    /// files, sorted by path. Deleted files have no content to save. `None` means the delta could
+    /// not be computed.
     pub(crate) async fn changed_paths(self: &Arc<Self>) -> Option<Vec<PathBuf>> {
         let src = Arc::clone(self);
         crate::traced::spawn_blocking(move || {
@@ -173,11 +133,8 @@ impl DeltaSource {
         .flatten()
     }
 
-    /// Packs `files` (workspace-relative, as [`Self::changed_paths`] returns
-    /// them) into a zstd-compressed tar at `dest` on the blocking pool,
-    /// creating `dest`'s directory on demand. Entry paths inside the archive
-    /// stay workspace-relative, so the archive unpacks as the same tree shape
-    /// the workspace had.
+    /// Packs `files` (as [`Self::changed_paths`] returns them) into a zstd-compressed tar at `dest`
+    /// on the blocking pool. Entry paths stay workspace-relative.
     pub(crate) async fn archive_changed(
         self: &Arc<Self>,
         files: Vec<PathBuf>,
@@ -190,30 +147,18 @@ impl DeltaSource {
     }
 }
 
-/// Current [`WireBaseline`] format version. A reader that finds any other
-/// version treats the sidecar as unparseable and falls back to a fresh arm.
+/// Format version of [`WireBaseline`]. A reader that finds any other version rejects the sidecar.
 const WIRE_BASELINE_VERSION: u32 = 1;
 
-/// On-disk form of a session's arm result: the `delta-baseline.json`
-/// sidecar the session actor persists at first arm and reloads after a
-/// daemon restart, so the shell-exit prompt keeps diffing against the
-/// activation-time snapshot instead of re-walking an already-modified
-/// tree.
-///
-/// The workspace root is deliberately not part of the payload: the loader
-/// rebinds the snapshot to the session's current workspace path, so a
-/// relocated state dir cannot resurrect a stale absolute path.
+/// On-disk form of a session's arm result, the `delta-baseline.json` sidecar. The workspace root is
+/// not stored: the loader rebinds the snapshot to the session's current workspace path.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WireBaseline {
     version: u32,
-    /// One row per baseline entry, or `None` for an arm that yielded no
-    /// baseline (the walk timed out). Persisting that outcome keeps
-    /// change detection disabled across restarts — the alternative,
-    /// re-arming after a restart, would snapshot a tree the session has
-    /// already modified and misreport it as clean.
+    /// One row per baseline entry, or `None` for an arm that yielded no baseline. Persisting `None`
+    /// stops a restart from re-arming against an already-modified tree.
     baseline: Option<Vec<WireSigRow>>,
-    /// [`DeltaSource::start_tips`]. Absent from a baseline saved before the
-    /// tips were recorded, which reads as `None`.
+    /// [`DeltaSource::start_tips`]; absent reads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start_tips: Option<Vec<String>>,
     /// [`DeltaSource::start_refs`]; absent reads as `None`.
@@ -224,9 +169,8 @@ struct WireBaseline {
     start_modules: Option<blake3::Hash>,
 }
 
-/// One `(path, signature)` baseline row. A list of rows rather than a
-/// map, so the payload never rides on JSON object-key encoding of
-/// arbitrary paths.
+/// One `(path, signature)` baseline row. A list of rows rather than a map avoids JSON object-key
+/// encoding of arbitrary paths.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WireSigRow {
     path: PathBuf,
@@ -235,10 +179,8 @@ struct WireSigRow {
     digest: Option<blake3::Hash>,
 }
 
-/// Serializes an arm result for the sidecar; `None` records a failed arm
-/// verbatim. Errors only on a snapshot JSON cannot represent (a non-UTF-8
-/// path) — persistence is best-effort, and the caller logs and continues
-/// with the in-memory baseline.
+/// Serializes an arm result for the sidecar. `None` records a failed arm. Errors only on a
+/// snapshot JSON cannot represent (a non-UTF-8 path).
 pub(crate) fn to_sidecar_bytes(
     delta: Option<&Arc<DeltaSource>>,
 ) -> Result<Vec<u8>, std::io::Error> {
@@ -309,17 +251,13 @@ pub(crate) fn from_sidecar_bytes(
     }))
 }
 
-/// Assesses what a destroy of the workspace at `root` would permanently
-/// lose, for the `SessionDelta` RPC.
+/// Assesses what a destroy of the workspace at `root` would permanently lose, for the
+/// `SessionDelta` RPC.
 ///
-/// Precision ladder: when the workspace has a root `.git` and git answers,
-/// the report is VCS-exact — uncommitted files and unpushed commits, so a
-/// fully committed-and-pushed tree is proven clean even though it differs
-/// from the activation baseline. Otherwise it falls back to the
-/// activation-delta walk (which may include committed work), and when that
-/// too fails it answers `Unchecked` with the path and the failure. Every arm
-/// is bounded by [`WALK_TIMEOUT`], and failures degrade down the ladder,
-/// never error.
+/// When `root` has a `.git` and git answers, the report is exact: uncommitted files and unpushed
+/// commits, so a committed and pushed tree is clean even though it differs from the activation
+/// baseline. Otherwise it falls back to the activation-delta walk, and answers `Unchecked` with
+/// the path and the failure when that fails too. Failures never error.
 pub(crate) async fn assess(
     root: PathBuf,
     delta: Option<Arc<DeltaSource>>,
@@ -341,16 +279,12 @@ pub(crate) async fn assess(
     }
 }
 
-/// [`assess`] for a box that is not running (BCLI-004; owner ruling
-/// 2026-12-03, gominimal/minimal#3994): when the box has a first-launch
-/// baseline, the baseline alone decides whether it has changed files, so a
-/// project that was already dirty or unpushed when the box was created does
-/// not read as changed. Git state decides only when there is no baseline.
+/// [`assess`] for a box that is not running. With a first-launch baseline, the baseline alone
+/// decides whether files changed, so a project already dirty or unpushed when the box was created
+/// does not read as changed. Git state decides only when there is no baseline.
 ///
-/// The baseline leaves `.git` out, so it cannot see a commit. Beside it,
-/// the commits made in the box that no remote has are counted against the
-/// tips the box started with (#4179): a box whose files match its start
-/// but which holds such a commit still has work that a removal deletes.
+/// The baseline leaves `.git` out, so it cannot see a commit. The commits made in the box that no
+/// remote has are counted against the tips the box started with.
 pub(crate) async fn assess_baseline_first(
     root: PathBuf,
     delta: Option<Arc<DeltaSource>>,
@@ -360,10 +294,9 @@ pub(crate) async fn assess_baseline_first(
             Ok(rows) => rows,
             Err(unread) => return unread.into_response(),
         };
-        // A commit made in a submodule changes no file the walk reads and
-        // no ref the count reads. A box with submodules whose refs moved
-        // since the start, or that has no record of them, is not checked
-        // rather than clean (#4179).
+        // A commit made in a submodule changes no file the walk reads and no ref the count reads.
+        // A box with submodules whose refs moved since the start, or that has no record of them,
+        // is not checked rather than clean.
         if git_repository_at(&root).await.is_ok()
             && submodules_in_use(&root).await
             && (delta.start_modules.is_none()
@@ -395,9 +328,8 @@ pub(crate) async fn assess_baseline_first(
                     commits: commits.subjects,
                 }
             }
-            // A `.git` that git no longer reads as this box's repository,
-            // in a box that started with one: its commits cannot be
-            // counted, so the box is not read as clean (#4179).
+            // A `.git` that git no longer reads as this box's repository, in a box that started
+            // with one: its commits cannot be counted, so the box is not read as clean.
             Err(VcsDecline::NoRepository)
                 if root.join(".git").exists()
                     && (delta
@@ -428,8 +360,8 @@ pub(crate) async fn assess_baseline_first(
                 }
                 .into_response()
             }
-            // Git answers neither now nor at the start, and the refs are as
-            // the box started with them: the baseline decides, as before.
+            // Git answers neither now nor at the start, and the refs are as the box started with
+            // them: the baseline decides.
             Err(VcsDecline::GitFailed(_)) => {
                 minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows }
             }
@@ -481,7 +413,6 @@ impl Unread {
         }
     }
 
-    /// The `SessionDelta` answer for this failure.
     fn into_response(self) -> minimald_rpc::SessionDeltaResponse {
         minimald_rpc::SessionDeltaResponse::Unchecked {
             path: self.path.display().to_string(),
@@ -526,22 +457,18 @@ impl VcsDecline {
     }
 }
 
-/// VCS-mode assessment: `Some` only when `root` has a `.git` entry and both
-/// git commands succeed in time; any failure (no git binary, a `.git` that
-/// isn't a real repository, a timeout) yields `None` and the caller falls
-/// back to the activation delta.
+/// [`vcs_at_risk_or_why`] without the reason.
 #[cfg(test)]
 async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> {
     vcs_at_risk_or_why(root).await.ok()
 }
 
-/// [`vcs_at_risk`], with the reason when the VCS mode gives no answer.
+/// VCS-mode assessment: `Ok` only when `root` is a readable git repository and both git
+/// commands succeed in time, otherwise why not.
 async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaResponse, VcsDecline> {
     git_repository_at(root).await?;
-    // Submodules are not read below, so their own config cannot run a
-    // program either. That leaves their work unseen, so a repository with a
-    // submodule is not one this check can read: the box is not checked,
-    // rather than clean (#4179).
+    // Work in a submodule would go unseen, so a repository with a submodule is not one this check
+    // can read: the box is not checked rather than clean.
     if submodules_in_use(root).await {
         return Err(VcsDecline::GitFailed(
             "it has git submodules, which this check does not read".to_owned(),
@@ -552,10 +479,9 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
             "the repository's refs cannot be read safely".to_owned(),
         ));
     }
-    // `git status` hashes a changed file through its filter driver, a
-    // program the box's config names (#4179). Every driver the config
-    // defines is set to nothing for this command, and submodules, whose own
-    // config could name more, are not read.
+    // `git status` hashes a changed file through its filter driver, a program the box's config
+    // names. Every driver the config defines is set to nothing for this command. Submodules,
+    // whose own config could name more drivers, are not read.
     let overrides = filters_off(root).await.map_err(VcsDecline::GitFailed)?;
     let status = run_git_overriding(
         root,
@@ -727,7 +653,7 @@ async fn has_submodules(root: &Path) -> bool {
 /// Whether a submodule of the repository at `root` has a repository of its
 /// own to hold work: `.git/modules` exists, or a submodule's path holds a
 /// `.git`. A submodule listed in the index but never initialised has none,
-/// and the status reads the rest as before. When git cannot list them, one
+/// and the status reads the rest. When git cannot list them, one
 /// is assumed, which errs toward a refusal.
 async fn submodules_in_use(root: &Path) -> bool {
     if !has_submodules(root).await {
@@ -921,13 +847,11 @@ async fn start_tips(root: &Path) -> Option<Vec<String>> {
     Some(tips)
 }
 
-/// The commits on any branch or on HEAD of `root` that no remote has and
-/// that none of `start_tips` reaches: the commits made in the box that a
-/// removal deletes. With no recorded tips (a baseline saved before they
-/// were, or git did not answer at the start), every commit that no remote
-/// has counts, those the box started with included: #3994's rule needs the
-/// tips, and without them the box errs toward being refused, never toward
-/// being removed with commits in it.
+/// The commits on any branch or on HEAD of `root` that no remote has and that none of
+/// `start_tips` reaches: the commits made in the box that a removal deletes. With no recorded tips
+/// (a baseline saved without them, or git did not answer at the start), every commit that no
+/// remote has counts, those the box started with included. The box then errs toward being
+/// refused, never toward being removed with commits in it.
 async fn new_commits(root: &Path, start_tips: Option<&[String]>) -> Result<Commits, VcsDecline> {
     git_repository_at(root).await?;
     unpushed_commits(root, start_tips.unwrap_or_default()).await
@@ -1000,22 +924,19 @@ fn is_same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Runs one git command against `root`'s tree, mirroring the `checkouts`
-/// crate's shell-out precedent, on the blocking pool with the walk timeout.
-/// `Err` says in plain words why it gave no output: spawn failure (no git
-/// binary), non-zero exit, non-UTF-8 output, or timeout. The abandoned
-/// process keeps running detached until it finishes; nothing awaits it.
+/// Runs one git command against `root`'s tree on the blocking pool with the walk timeout. `Err`
+/// says in plain words why it gave no output: spawn failure (no git binary), non-zero exit,
+/// non-UTF-8 output, or timeout. The abandoned process keeps running detached until it finishes.
 async fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
     run_git_with_input(root, args, None).await
 }
 
 /// [`run_git`], with `input` written to git's standard input.
 ///
-/// The repository is the box's: the box wrote its config and its objects,
-/// so git runs with nothing in them able to start another program as the
-/// daemon (#4179). No fsmonitor, no signature check (`gpg.program`), no
-/// transport (an `ext::` remote), no lazy fetch of a partial clone's
-/// missing object, and no pager.
+/// The repository is the box's: the box wrote its config and its objects, so git runs with
+/// nothing in them able to start another program as the daemon. No fsmonitor, no signature check
+/// (`gpg.program`), no transport (an `ext::` remote), no lazy fetch of a partial clone's missing
+/// object, and no pager.
 async fn run_git_with_input(
     root: &Path,
     args: &[&str],
@@ -1152,14 +1073,11 @@ fn parse_porcelain(status: &str) -> Vec<String> {
     rows
 }
 
-/// Walks `root` without following symlinks (walkdir's default), recording
-/// every non-directory entry keyed by its root-relative path. A symlink is
-/// recorded via its own metadata — never traversed, even when it points at a
-/// directory — so links out of the root or link cycles cannot widen or wedge
-/// the walk. The root-level `.git` directory is skipped entirely (see the
-/// module docs for the tradeoff). Unreadable entries fail the whole
-/// snapshot: a partial baseline would misreport their contents as added
-/// later.
+/// Walks `root` without following symlinks, recording every non-directory entry keyed by its
+/// root-relative path. A symlink is recorded via its own metadata and never traversed, even when
+/// it points at a directory, so links out of the root or link cycles cannot widen or wedge the
+/// walk. The root-level `.git` directory is skipped. Unreadable entries fail the whole snapshot:
+/// a partial baseline would misreport their contents as added later.
 fn snapshot(root: &Path) -> Result<Snapshot, Unread> {
     let mut out = Snapshot::new();
     for entry in WalkDir::new(root)
@@ -1204,9 +1122,8 @@ fn hash_file(path: &Path) -> std::io::Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
-/// The added + modified half of [`diff`], as relative paths instead of
-/// rendered rows: what an archive of "the changes" should contain. Sorted by
-/// path via the snapshot's `BTreeMap` order.
+/// The added and modified half of [`diff`], as relative paths. Sorted by path via the snapshot's
+/// `BTreeMap` order.
 fn changed_rel_paths(before: &Snapshot, after: &Snapshot) -> Vec<PathBuf> {
     after
         .iter()
@@ -1215,10 +1132,9 @@ fn changed_rel_paths(before: &Snapshot, after: &Snapshot) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Writes a zstd-compressed tar of `files` (paths relative to `root`) at
-/// `dest`, creating the destination directory on demand. Fails eagerly on the
-/// first unreadable file rather than shipping a partial archive — the caller
-/// treats any error as "nothing was saved".
+/// Writes a zstd-compressed tar of `files` (paths relative to `root`) at `dest`, creating the
+/// destination directory on demand. Fails on the first unreadable file rather than shipping a
+/// partial archive.
 fn write_archive(root: &Path, files: &[PathBuf], dest: &Path) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1321,9 +1237,6 @@ mod tests {
         );
     }
 
-    /// The archive writer creates the destination directory on demand and
-    /// packs exactly the given files, keyed inside the tar by their
-    /// workspace-relative paths.
     #[test]
     fn write_archive_packs_exactly_the_changed_files() {
         use std::io::Read as _;
@@ -1363,9 +1276,6 @@ mod tests {
         );
     }
 
-    /// An unwritable destination surfaces as an error (here: the would-be
-    /// archives directory is blocked by a regular file), and a missing source
-    /// file does too — the caller must be able to tell nothing was saved.
     #[test]
     fn write_archive_surfaces_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -1395,8 +1305,6 @@ mod tests {
         );
     }
 
-    /// The CodeRabbit regression: an edit that keeps the byte length AND
-    /// restores the mtime must still be reported, via the content digest.
     #[test]
     fn same_length_mtime_preserved_edit_is_reported_as_modified() {
         let dir = tempfile::tempdir().unwrap();
@@ -1416,8 +1324,6 @@ mod tests {
         file.set_times(std::fs::FileTimes::new().set_modified(orig_mtime))
             .unwrap();
         drop(file);
-        // The metadata guard must be genuinely defeated for this test to
-        // prove anything: same length, same mtime as the baseline.
         let meta = std::fs::metadata(root.join("sneaky.txt")).unwrap();
         assert_eq!(meta.len(), 4);
         assert_eq!(meta.modified().unwrap(), orig_mtime);
@@ -1428,9 +1334,6 @@ mod tests {
         );
     }
 
-    /// The root `.git` directory is invisible to the walk: git-internal churn
-    /// must not appear in the delta, while a working-tree change — and a
-    /// nested (vendored) `.git` — still must.
     #[test]
     fn root_git_dir_is_excluded_from_the_delta() {
         let dir = tempfile::tempdir().unwrap();
@@ -1458,10 +1361,6 @@ mod tests {
         );
     }
 
-    /// Porcelain-v1 status codes map onto the delta's `A/M/D` marker style,
-    /// sorted by path: untracked and added are `A`, deletions in either
-    /// column are `D`, edits (staged or not) are `M`, and renames render
-    /// their new path.
     #[test]
     fn parse_porcelain_maps_status_codes_to_delta_markers() {
         let status = "?? new.txt\n M edited.txt\nM  staged.txt\nD  gone.txt\n\
@@ -1480,10 +1379,6 @@ mod tests {
         assert!(parse_porcelain("").is_empty());
     }
 
-    /// A box with no baseline whose tree is not a git repository: the check
-    /// of a box that is not running answers `Unchecked`, naming the tree and
-    /// both reasons. A baseline walk that timed out (`Armed(None)`) and a box
-    /// that an earlier daemon finalized with no sidecar reach this answer.
     #[tokio::test]
     async fn assess_baseline_first_without_baseline_or_repository_is_unchecked() {
         let dir = tempfile::tempdir().unwrap();
@@ -1500,11 +1395,6 @@ mod tests {
         );
     }
 
-    /// The VCS assessment ladder against a real repository: committed but
-    /// unpushed work is at risk via the commit count, pushing makes the
-    /// tree proven-clean, new work lists as uncommitted — and a `.git`
-    /// that is not a repository (the e2e seed's marker dir) declines VCS
-    /// mode so the caller falls back to the activation delta.
     #[tokio::test]
     async fn vcs_at_risk_distinguishes_clean_uncommitted_and_unpushed() {
         use minimald_rpc::SessionDeltaResponse as R;
@@ -1546,7 +1436,6 @@ mod tests {
         git(&["add", "-A"]);
         git(&["commit", "-m", "initial"]);
 
-        // Committed but nowhere pushed: the commit itself is at risk.
         assert_eq!(
             vcs_at_risk(root).await,
             Some(R::Vcs {
@@ -1556,7 +1445,6 @@ mod tests {
             }),
         );
 
-        // Push to a bare remote: proven clean.
         let bare = tempfile::tempdir().unwrap();
         let init = std::process::Command::new("git")
             .args(["init", "--bare", "-b", "main"])
@@ -1575,7 +1463,6 @@ mod tests {
             }),
         );
 
-        // New work since: an edit and an untracked file list as at risk.
         write(root, "tracked.txt", "v2");
         write(root, "wip.txt", "unsaved");
         assert_eq!(
@@ -1596,15 +1483,11 @@ mod tests {
         std::fs::create_dir(fake.join(".git")).unwrap();
         assert_eq!(vcs_at_risk(&fake).await, None);
 
-        // Nor does a directory that is merely *inside* a repository report
-        // that repository's state as its own.
         let plain = root.join("no-marker");
         std::fs::create_dir(&plain).unwrap();
         assert_eq!(vcs_at_risk(&plain).await, None);
     }
 
-    /// An io error reads in plain words after a colon: no `(os error N)`,
-    /// and a lower-case first letter.
     #[test]
     fn plain_io_error_drops_the_os_code_and_lowers_the_first_letter() {
         let e = std::io::Error::from_raw_os_error(13);
@@ -1613,8 +1496,6 @@ mod tests {
         assert_eq!(plain_io_error(&e), "disk on fire");
     }
 
-    /// A commit reachable only from a detached HEAD counts as unpushed, and
-    /// a repository with no commit yet still answers.
     #[tokio::test]
     async fn a_detached_head_commit_counts_as_unpushed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1664,9 +1545,6 @@ mod tests {
         );
     }
 
-    /// For a box that is not running, a first-launch
-    /// baseline decides. A tree whose git state was already dirty when the
-    /// box first launched, and that is unchanged since, has no changed files.
     #[tokio::test]
     async fn a_stopped_box_with_a_baseline_ignores_a_dirty_git_tree() {
         let dir = tempfile::tempdir().unwrap();
@@ -1692,7 +1570,6 @@ mod tests {
             minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
             "unchanged since the first launch"
         );
-        // A file the box adds after its launch is still a changed file.
         write(&root, "made-in-the-box.txt", "new");
         assert!(matches!(
             assess_baseline_first(root.clone(), Some(delta)).await,
@@ -1742,12 +1619,6 @@ mod tests {
         }
     }
 
-    /// A stopped box whose files match its start
-    /// but which holds a commit made in it that no remote has is not clean,
-    /// whether the commit is on a branch that is not checked out, on a
-    /// detached HEAD, on a branch ahead of its remote, or commits work that
-    /// was already there when the box started. Commits the box started with
-    /// still do not count.
     #[tokio::test]
     async fn a_stopped_box_names_the_commits_it_made_that_no_remote_has() {
         let Some(dir) = repo() else {
@@ -1755,7 +1626,6 @@ mod tests {
             return;
         };
         let root = dir.path().to_path_buf();
-        // Already unpushed and dirty before the box started.
         write(&root, "dirty.txt", "dirty before the box started");
         let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
         assert_eq!(
@@ -1764,8 +1634,6 @@ mod tests {
             "the commit and the dirty file the box started with do not count"
         );
 
-        // A commit on a branch that is not checked out: the files go back
-        // to what they were.
         assert!(git_in(&root, &["checkout", "-qb", "side"]));
         write(&root, "side.txt", "work");
         assert!(git_in(&root, &["add", "side.txt"]));
@@ -1776,8 +1644,6 @@ mod tests {
             commits_only(&["side work"])
         );
 
-        // A commit of the work that was dirty at the start: no file
-        // changes.
         assert!(git_in(&root, &["add", "dirty.txt"]));
         assert!(git_in(&root, &["commit", "-qm", "commit the dirty work"]));
         assert_eq!(
@@ -1785,7 +1651,6 @@ mod tests {
             commits_only(&["commit the dirty work", "side work"])
         );
 
-        // A commit on a detached HEAD.
         let Some(detached) = repo() else { return };
         let root = detached.path().to_path_buf();
         let delta = DeltaSource::arm(root.clone()).await.expect("a baseline");
@@ -1799,7 +1664,6 @@ mod tests {
             commits_only(&["detached work"])
         );
 
-        // A branch ahead of its remote, until it is pushed.
         let Some(pushed) = repo() else { return };
         let root = pushed.path().to_path_buf();
         let remote = tempfile::tempdir().unwrap();
@@ -1824,10 +1688,6 @@ mod tests {
         );
     }
 
-    /// The repository is the box's, so nothing in its config starts a
-    /// program as the daemon: not an fsmonitor hook when git reads the
-    /// status, and not `gpg.program` when `log.showSignature` is set and a
-    /// commit made in the box carries a signature.
     #[tokio::test]
     async fn git_runs_nothing_the_box_s_config_names() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1892,7 +1752,6 @@ mod tests {
             &root,
             &["update-ref", "refs/heads/signed", id.trim()]
         ));
-        // A new commit with another message, which no start tip reaches.
         let answer = assess_baseline_first(root.clone(), Some(delta)).await;
         assert!(
             matches!(&answer, minimald_rpc::SessionDeltaResponse::ChangedWithCommits { commits, .. }
@@ -1933,8 +1792,6 @@ mod tests {
         assert!(!fetched.exists(), "git ran the promisor remote's command");
     }
 
-    /// A repository with a submodule is not checked: the status leaves the
-    /// submodule out, so work in it is unseen, and the answer is not clean.
     #[tokio::test]
     async fn a_repository_with_a_submodule_is_not_read_as_clean() {
         let Some(dir) = repo() else {
@@ -1956,7 +1813,6 @@ mod tests {
             ]
         ));
         assert!(git_in(&root, &["commit", "-qm", "add sub"]));
-        // Work in the submodule only.
         write(&root.join("sub"), "tracked.txt", "changed in the submodule");
         assert_eq!(vcs_at_risk(&root).await, None, "the VCS check declines");
         assert!(matches!(
@@ -1965,9 +1821,6 @@ mod tests {
         ));
     }
 
-    /// A hook the box wrote never runs: a `git status` that refreshes the
-    /// index after a file's stat data changed would write it and run
-    /// `post-index-change`.
     #[tokio::test]
     async fn git_runs_no_hook_the_box_wrote() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1989,9 +1842,6 @@ mod tests {
         assert!(!ran.exists(), "git ran the box's post-index-change hook");
     }
 
-    /// No transport runs for a lazy fetch, whichever one the box's config
-    /// allows: a promisor remote on a local path with its own
-    /// `uploadpack`, and one over ssh with its own `core.sshCommand`.
     #[tokio::test]
     async fn no_transport_the_box_allows_runs() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2047,8 +1897,6 @@ mod tests {
         }
     }
 
-    /// A commit only `git stash` names counts: the files go back to the
-    /// start, and the stash is as lost as a branch when the box goes.
     #[tokio::test]
     async fn a_stash_counts_as_commits_no_remote_has() {
         let Some(dir) = repo() else {
@@ -2073,8 +1921,6 @@ mod tests {
         );
     }
 
-    /// A commit subject is the box's text: each is cut to
-    /// [`SUBJECT_CHARS`] characters.
     #[tokio::test]
     async fn a_long_subject_is_cut() {
         let Some(dir) = repo() else {
@@ -2102,10 +1948,6 @@ mod tests {
         assert!(commits[0].ends_with('…'));
     }
 
-    /// With a baseline, a commit made in a submodule changes no file the
-    /// walk reads and no ref the count reads, so the submodules' refs are
-    /// compared with the start: moved, the box is not checked rather than
-    /// clean, and untouched, it reads by its baseline as before.
     #[tokio::test]
     async fn a_commit_in_a_submodule_is_not_read_as_clean() {
         let Some(dir) = repo() else {
@@ -2155,9 +1997,6 @@ mod tests {
         assert_eq!(Path::new(&path), root.join(".git/modules"));
     }
 
-    /// A submodule listed in the index but never initialised holds no work:
-    /// with a baseline it reads by the baseline, and with none the VCS
-    /// check answers, as for a repository with no submodule.
     #[tokio::test]
     async fn an_uninitialised_submodule_is_read_as_before() {
         let Some(dir) = repo() else {
@@ -2235,9 +2074,6 @@ mod tests {
         );
     }
 
-    /// A submodule whose git folder sits in `.git` but outside
-    /// `.git/modules` is where neither the file walk nor the digest reads,
-    /// so the box is not checked rather than clean.
     #[tokio::test]
     async fn a_submodule_gitdir_outside_the_modules_folder_is_not_read_as_clean() {
         let Some(dir) = repo() else {
@@ -2277,9 +2113,6 @@ mod tests {
         ));
     }
 
-    /// A ref folder that is a link names refs the digest would not read, and
-    /// git may not read them either: the digest gives nothing, and the box
-    /// is not checked rather than clean.
     #[tokio::test]
     async fn a_linked_ref_folder_is_not_read_as_clean() {
         let Some(dir) = repo() else {
@@ -2302,9 +2135,6 @@ mod tests {
         assert_eq!(vcs_at_risk(&root).await, None, "the VCS check declines");
     }
 
-    /// The ref files are the box's: a `packed-refs` that is a link to an
-    /// endless device or a FIFO is not read, and gives no digest, so the
-    /// refs count as moved.
     #[test]
     fn a_planted_ref_file_is_not_read() {
         for plant in ["/dev/zero", "fifo"] {
@@ -2333,8 +2163,6 @@ mod tests {
         }
     }
 
-    /// A tracked file whose name is not UTF-8 does not stop the check: the
-    /// submodule test reads the index's modes alone.
     #[tokio::test]
     async fn a_file_name_that_is_not_utf8_does_not_stop_the_check() {
         use std::os::unix::ffi::OsStrExt as _;
@@ -2351,9 +2179,6 @@ mod tests {
         assert!(vcs_at_risk(root).await.is_some(), "the VCS check answers");
     }
 
-    /// A filter driver the box's config names, through `.gitattributes` and
-    /// through a config file the repository includes, never runs when git
-    /// reads the status of a changed file.
     #[tokio::test]
     async fn git_status_runs_no_filter_driver_the_box_names() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2411,8 +2236,6 @@ mod tests {
         assert_eq!(ran, Vec::<String>::new(), "a filter driver ran");
     }
 
-    /// A ref file that cannot be read gives no digest, so the refs count as
-    /// moved rather than as the same.
     #[test]
     fn an_unreadable_ref_gives_no_digest() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2438,9 +2261,6 @@ mod tests {
         assert_eq!(ref_digest(marker.path()), None);
     }
 
-    /// A box that breaks its `.git` inside an enclosing repository: git
-    /// answers for the enclosing one, and the box's commits cannot be
-    /// counted, so the box is not read as clean.
     #[tokio::test]
     async fn a_broken_git_folder_is_not_read_as_clean() {
         let Some(outer) = repo() else {
@@ -2468,8 +2288,6 @@ mod tests {
         };
         assert_eq!(Path::new(&path), root.join(".git"));
 
-        // A box that started with a repository with no commit yet, so no
-        // tips: once its `.git` breaks, it is not clean either.
         let empty = outer.path().join("empty");
         std::fs::create_dir(&empty).unwrap();
         assert!(git_in(&empty, &["init", "-q", "-b", "main"]));
@@ -2482,9 +2300,6 @@ mod tests {
         ));
     }
 
-    /// A baseline with no recorded tips (saved before they were recorded)
-    /// counts every commit no remote has, so a box is never read as clean
-    /// for want of them. A recorded tip whose commit is gone is skipped.
     #[tokio::test]
     async fn without_start_tips_every_unpushed_commit_counts() {
         let Some(dir) = repo() else {
@@ -2518,10 +2333,6 @@ mod tests {
         );
     }
 
-    /// A git that overruns the bound at the start loses only the tips: the
-    /// ref digest, read without git, is still recorded, so a box whose git
-    /// cannot answer at removal either and whose refs moved, by a commit
-    /// with no file change, is not read as clean.
     #[tokio::test(start_paused = true)]
     async fn a_git_that_overruns_at_the_start_keeps_the_ref_digest() {
         let dir = tempfile::tempdir().unwrap();
@@ -2544,7 +2355,6 @@ mod tests {
             "the ref digest is still recorded"
         );
 
-        // A commit: the ref moves, no file changes.
         write(
             &root,
             ".git/refs/heads/main",
@@ -2556,11 +2366,7 @@ mod tests {
         ));
     }
 
-    /// Where git cannot answer, the refs are read as files: a box whose refs
-    /// are as it started reads by its baseline, as before, and one whose
-    /// refs moved may hold commits no remote has, so it is reported as not
-    /// checked, naming `.git`. A `.git` with refs but no objects stands in
-    /// for a host where git does not answer: git does not read it.
+    /// A `.git` with refs but no objects stands in for a host where git does not answer.
     #[tokio::test]
     async fn without_git_moved_refs_are_not_read_as_clean() {
         let dir = tempfile::tempdir().unwrap();
@@ -2595,8 +2401,6 @@ mod tests {
         assert!(error.starts_with("git "), "{error}");
     }
 
-    /// A walk that cannot read a directory names
-    /// that directory and the failure, so the client can say what failed.
     #[tokio::test]
     async fn a_failed_re_walk_names_the_path_and_the_failure() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2626,9 +2430,6 @@ mod tests {
         );
     }
 
-    /// Symlinks are entries, never traversal: a link out of the root must not
-    /// pull outside files into the snapshot, and a link cycle must not wedge
-    /// the walk.
     #[test]
     fn symlinks_are_recorded_but_never_traversed() {
         let outside = tempfile::tempdir().unwrap();
@@ -2650,14 +2451,9 @@ mod tests {
                 PathBuf::from("real.txt"),
             ],
         );
-        // Nothing behind the links was walked.
         assert!(!snap.keys().any(|p| p.to_string_lossy().contains("secret")));
     }
 
-    /// The sidecar round-trip is behavior-preserving: a reloaded baseline
-    /// detects the same changes the original would have — including a
-    /// same-length, mtime-preserving edit, which only survives if the
-    /// content digests came back intact.
     #[test]
     fn sidecar_round_trip_preserves_change_detection() {
         let dir = tempfile::tempdir().unwrap();
@@ -2684,8 +2480,6 @@ mod tests {
             loaded.start_refs, source.start_refs,
             "the start refs reload"
         );
-        // A baseline saved before the tips were recorded reloads without
-        // them.
         let older = from_sidecar_bytes(br#"{"version":1,"baseline":[]}"#, root.to_path_buf())
             .unwrap()
             .expect("an older baseline reloads");
@@ -2711,9 +2505,6 @@ mod tests {
         );
     }
 
-    /// A persisted failed arm reloads as a failed arm, and unreadable
-    /// payloads — corrupt bytes or an unknown format version — error so
-    /// the caller can fall back to arming afresh.
     #[test]
     fn sidecar_reproduces_failed_arms_and_rejects_unreadable_payloads() {
         let bytes = to_sidecar_bytes(None).unwrap();

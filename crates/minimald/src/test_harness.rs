@@ -1,19 +1,5 @@
-//! Test scaffolding for exercising RPC handlers end-to-end.
-//!
-//! This module spins up a real [`ServerStateHandle`] backed by a tempdir
-//! and a real russh client connected over an in-memory `UnixStream` pair,
-//! then exposes a single typed entrypoint:
-//!
-//! ```ignore
-//! let server = TestServer::new().await;
-//! let mut client = server.connect().await;
-//! let resp = client.call::<GetVersion>(&()).await;
-//! ```
-//!
-//! Every layer the production server exercises — russh transport, the
-//! `ConnectionHandler` impl, `handle_ssh_rpc` dispatch, the concrete
-//! handler's JSON codec, and the sessions actor — runs unmodified. No
-//! mocking.
+//! Test scaffolding for RPC handlers: a real [`ServerStateHandle`] over a tempdir and a real russh
+//! client on an in-memory `UnixStream` pair. Nothing is mocked.
 
 #![cfg(any(test, feature = "test-support"))]
 
@@ -34,13 +20,12 @@ use minimald_rpc::OneshotSshRpc;
 use crate::connection::Connection;
 use crate::server::{Config, HostKey, ServerStateHandle};
 
-/// A `MakeWriter` accumulating everything written into a shared buffer, so a
-/// test can assert on the structured fields a `tracing` event emitted.
+/// A `MakeWriter` that accumulates writes in a shared buffer, so a test can assert on the fields
+/// of an emitted `tracing` event.
 #[derive(Clone, Default)]
 pub struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
 
 impl CaptureWriter {
-    /// Returns the captured bytes as a UTF-8 string.
     pub fn contents(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
@@ -65,12 +50,10 @@ impl<'a> MakeWriter<'a> for CaptureWriter {
 
 static CAPTURE: OnceLock<CaptureWriter> = OnceLock::new();
 
-/// The process-wide capture buffer. Installs the global `tracing`
-/// subscriber on first call (`set_global_default` accepts one subscriber
-/// per process, so a second install returns `Err`), and every later call
-/// returns the same buffer. Under nextest each test is its own process;
-/// under libtest (`just test-cross`) every test in the binary shares this
-/// one subscriber, so assertions on the buffer must use `contains`.
+/// The process-wide capture buffer, installing the global `tracing` subscriber on first call
+/// (`set_global_default` accepts one per process). Under nextest each test is its own process.
+/// Under libtest (`just test-cross`) every test in the binary shares this subscriber, so
+/// assertions on the buffer must use `contains`.
 pub fn captured_log() -> CaptureWriter {
     CAPTURE
         .get_or_init(|| {
@@ -87,35 +70,27 @@ pub fn captured_log() -> CaptureWriter {
         .clone()
 }
 
-/// One span a [`SpanLog`] saw.
 #[derive(Clone, Debug)]
 pub struct LoggedSpan {
     pub name: &'static str,
     /// Every field value, at creation or recorded later (`Span::record`):
     /// a `&str` as is, anything else in its `Debug` form.
     pub fields: std::collections::BTreeMap<String, String>,
-    /// The index (in [`SpanLog::spans`]) of the span's `tracing` parent.
     pub parent: Option<usize>,
     pub closed: bool,
 }
 
 impl LoggedSpan {
-    /// The value of `field`, if the span has one.
     pub fn field(&self, field: &str) -> Option<&str> {
         self.fields.get(field).map(String::as_str)
     }
 }
 
-/// A `tracing` layer that keeps every span: its name, its fields, its
-/// parent and whether it has closed, so a test can assert how the daemon's
-/// spans nest and which trace ids they carry (`trace_id`, `span_id`,
-/// `parent_span_id`, recorded by `exec::adopt_trace` whether or not export
-/// is on). Install it with `tracing::subscriber::set_default` on a
-/// current-thread runtime: the daemon's tasks then run on the test's thread
-/// and report to it, and no global subscriber is involved. In a test binary
-/// with no global subscriber, a thread-local one can miss callsites another
-/// libtest thread registered first; there, install it process-wide and pick
-/// a test's spans out by trace id (`crates/minimal/tests/otel_cli.rs`).
+/// A `tracing` layer that records every span's name, fields, parent and whether it closed.
+/// Install it with `tracing::subscriber::set_default` on a current-thread runtime, so the daemon's
+/// tasks run on the test's thread and report to it. A thread-local subscriber can miss callsites
+/// that another libtest thread registered first, so in a binary with no global subscriber install
+/// it process-wide and pick a test's spans out by trace id.
 #[derive(Clone, Default)]
 pub struct SpanLog(Arc<Mutex<SpanLogInner>>);
 
@@ -135,12 +110,10 @@ impl SpanLog {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Every span seen so far, in creation order.
     pub fn spans(&self) -> Vec<LoggedSpan> {
         self.inner().spans.clone()
     }
 
-    /// The spans named `name` whose `field` is `value`.
     pub fn find(&self, name: &str, field: &str, value: &str) -> Vec<LoggedSpan> {
         self.spans()
             .into_iter()
@@ -148,8 +121,6 @@ impl SpanLog {
             .collect()
     }
 
-    /// The one span named `name` whose `field` is `value`; panics, listing
-    /// every span, unless there is exactly one.
     #[expect(
         clippy::unwrap_used,
         reason = "test scaffolding: the assert above leaves exactly one"
@@ -165,14 +136,12 @@ impl SpanLog {
         found.into_iter().next().unwrap()
     }
 
-    /// The `tracing` parent of `span`, if it has one.
     pub fn parent_of(&self, span: &LoggedSpan) -> Option<LoggedSpan> {
         let spans = self.spans();
         span.parent.and_then(|i| spans.get(i).cloned())
     }
 }
 
-/// Collects field values for [`SpanLog`].
 struct FieldVisitor<'a>(&'a mut std::collections::BTreeMap<String, String>);
 
 impl tracing::field::Visit for FieldVisitor<'_> {
@@ -237,76 +206,57 @@ where
     }
 }
 
-/// A minimald instance running against a tempdir, ready to accept
-/// in-memory ssh connections.
 pub struct TestServer {
-    /// Public so tests can poke at server state directly (e.g. create
-    /// sessions via the manager handle) before issuing RPCs.
     pub state: ServerStateHandle,
     russh_config: Arc<russh::server::Config>,
     _temp: TempDir,
 }
 
 impl TestServer {
-    /// Makes this server refuse `rpcs` as a daemon of an older release
-    /// refuses an RPC added after it: with a channel failure on the
-    /// subsystem request, and nothing more on the channel.
+    /// Makes this server refuse `rpcs` as an older daemon refuses an RPC added after it: a channel
+    /// failure on the subsystem request and nothing more.
     pub async fn set_unserved_rpcs(&self, rpcs: Vec<&'static str>) {
         self.state.set_unserved_rpcs(rpcs).await;
     }
 
-    /// Makes this server answer an unforced `Shutdown` as a daemon with a
-    /// live shell does, refusing and stopping nothing, for a test that
-    /// cannot run a shell in this harness.
+    /// Makes an unforced `Shutdown` refuse and stop nothing, as a daemon with a live shell does,
+    /// for tests that cannot run a shell here.
     pub async fn set_boxes_busy(&self, busy: bool) {
         self.state.set_boxes_busy(busy).await;
     }
 
-    /// Records `port` as the port the hostname proxy serves on, as a daemon
-    /// that started its proxy does, so `ListSessions` reports it. A harness
-    /// server never starts the proxy itself.
+    /// Records `port` as the hostname proxy's port so `ListSessions` reports it. The harness never
+    /// starts the proxy.
     pub async fn set_hostname_proxy_port(&self, port: u16) {
         self.state.set_hostname_proxy_port(port).await;
     }
 
-    /// Spins up a fresh server backed by an empty tempdir. The tempdir
-    /// lives as long as the [`TestServer`].
     pub async fn new() -> Self {
         Self::new_in(TempDir::new().unwrap()).await
     }
 
-    /// Tears this server down (dropping its actor handles) and hands back
-    /// its state dir, so a follow-up [`TestServer::new_in`] can boot a
-    /// "restarted daemon" against the same on-disk state.
+    /// Tears this server down and returns its state dir, so [`TestServer::new_in`] can boot a
+    /// restarted daemon on the same on-disk state.
     pub fn into_state_dir(self) -> TempDir {
         self._temp
     }
 
-    /// Spins up a server backed by `temp`, which may already hold a
-    /// previous server's state — the daemon-restart path: a test hands
-    /// one server's [`Self::into_state_dir`] to a second server to prove
-    /// per-session state survives a restart.
+    /// A server backed by `temp`, which may hold a previous server's state: the daemon-restart
+    /// path.
     pub async fn new_in(temp: TempDir) -> Self {
         Self::over(config_in(&temp, false), temp).await
     }
 
-    /// [`Self::new_in`] on a daemon that opted out of the deny-all egress
-    /// default: the same server, but one whose boxes with no
-    /// `egress` section keep the earlier allow-all. Every other harness
-    /// server runs the default this build ships — in force, so its
-    /// own-address boxes with no `egress` section reach nothing outside
-    /// themselves.
+    /// [`Self::new_in`] on a daemon that opted out of the deny-all egress default, so boxes with no
+    /// `egress` section keep allow-all. Every other harness server runs the default.
     pub async fn new_opted_out_in(temp: TempDir) -> Self {
         Self::over(config_in(&temp, true), temp).await
     }
 
-    /// Boots a server on `config`, owning `temp` for its lifetime. The two
-    /// public constructors differ only in the config's `deny_all_opt_out`.
     async fn over(config: Config, temp: TempDir) -> Self {
         let state = ServerStateHandle::new(config, None).await.unwrap();
-        // `Server::run` installs the housekeeping actor; a harness server never
-        // runs it, so do the same here — otherwise the `CleanCache` RPC has
-        // nothing to ask. Its own timer won't fire inside a test's lifetime.
+        // `Server::run` installs the housekeeping actor and a harness server never runs it, so
+        // install it here. Otherwise the `CleanCache` RPC has nothing to ask.
         let maintenance =
             crate::maintenance::spawn(state.clone(), tokio_util::sync::CancellationToken::new());
         state.set_maintenance(maintenance).await;
@@ -326,22 +276,15 @@ impl TestServer {
         }
     }
 
-    /// Opens an authenticated ssh session against this server, using a
-    /// `UnixStream` pair to bridge the two halves in-process.
-    ///
-    /// The server-side task is detached; it stays alive as long as the
-    /// returned [`TestClient`] keeps its half of the pair open.
+    /// The server-side task is detached and lives as long as the returned [`TestClient`] keeps its
+    /// half of the pair open.
     pub async fn connect(&self) -> TestClient {
         let (server_side, client_side) = UnixStream::pair().unwrap();
 
-        // `russh::server::run_stream` (called inside `Connection::from_socket`)
-        // performs the initial SSH-id read before returning, so we have to
-        // drive it concurrently with `connect_stream` on the client side
-        // — otherwise the two halves deadlock against the empty pipe.
-        //
-        // `was_local_uds = true` mirrors how the real server marks
-        // local-domain-socket connections; it flips `auth_none` to
-        // accept without prompting for a credential.
+        // `russh::server::run_stream` (called inside `Connection::from_socket`) reads the initial
+        // SSH id before returning, so drive it concurrently with `connect_stream` or the two halves
+        // deadlock on the empty pipe. `was_local_uds = true` makes `auth_none` accept without a
+        // credential, as for the real server's local-socket connections.
         let russh_config = self.russh_config.clone();
         let state = self.state.clone();
         let server_setup = async move {
@@ -364,14 +307,11 @@ impl TestServer {
         TestClient { handle }
     }
 
-    /// Binds a `UnixListener` at `sock` and spawns an accept loop wired
-    /// through the same russh stack `connect()` uses, so external clients
-    /// (e.g. an OpenSSH process driven by `git push`) can dial the test
-    /// server over a real UDS rather than the in-memory pair.
+    /// Binds a `UnixListener` at `sock` and spawns an accept loop through the same russh stack as
+    /// `connect()`, so external clients such as an OpenSSH process can dial it.
     ///
-    /// Like the daemon's own accept loop, it ends, closing the listener, once
-    /// a `Shutdown` RPC is accepted, so a client that waits for the socket to
-    /// refuse (`min stop` against a native daemon) sees it do so.
+    /// Like the daemon's own accept loop, it ends and closes the listener once a `Shutdown` RPC is
+    /// accepted, so a client that waits for the socket to refuse sees it do so.
     pub async fn listen_on_uds(&self, sock: &Path) {
         let listener = UnixListener::bind(sock).unwrap();
         let russh_config = self.russh_config.clone();
@@ -401,9 +341,7 @@ impl TestServer {
         });
     }
 
-    /// Lists an exec of id `exec_id` as running in the box `box_id`, as the
-    /// daemon lists an exec it started, with no process behind
-    /// it. A read of the box returns it until [`ListedExec::end`].
+    /// Lists an exec as running in `box_id` with no process behind it, until [`ListedExec::end`].
     #[must_use]
     pub fn list_running_exec(
         &self,
@@ -430,9 +368,7 @@ impl TestServer {
         ListedExec(entry)
     }
 
-    /// Bring a session up (make it "live") by looking it up in the
-    /// sessions manager. A persisted session is not "live" until
-    /// `get_session` is called, which starts the session actor.
+    /// Starts the session actor, which a persisted session lacks until `get_session` is called.
     pub async fn bring_session_up(&self, session_id: boxes::SessionId) {
         let mngr = self.state.sessions_manager().await;
         mngr.get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
@@ -441,14 +377,9 @@ impl TestServer {
             .expect("session should be retrievable");
     }
 
-    /// Seed a project mfile into a session's daemon-side workspace,
-    /// standing in for the client's `WorkspaceFilesTarZst` upload.
-    ///
-    /// The composer reads a session's project config out of its workspace,
-    /// never from the record's `project_path` — that's a path on the
-    /// *client's* machine. So a test that wants `ConfigureLoadout` to see a
-    /// project seeds it here, between `CreateSession` and `ConfigureLoadout`,
-    /// exactly where a real client streams its files up.
+    /// Seeds a project mfile into a session's daemon-side workspace, standing in for the client's
+    /// `WorkspaceFilesTarZst` upload. The composer reads the project config from the workspace,
+    /// never from the record's `project_path`, which is a path on the client's machine.
     pub async fn seed_workspace_mfile(&self, session_id: boxes::SessionId, contents: &str) {
         tokio::fs::write(
             self.workspace_dir(session_id).await.join(mfile::MFILE_NAME),
@@ -458,8 +389,6 @@ impl TestServer {
         .expect("seeding the workspace mfile should succeed");
     }
 
-    /// The daemon-side tree of the box `session_id`: the files a removal
-    /// deletes.
     pub async fn workspace_dir(&self, session_id: boxes::SessionId) -> std::path::PathBuf {
         let mngr = self.state.sessions_manager().await;
         let paths = mngr
@@ -474,13 +403,8 @@ impl TestServer {
     }
 }
 
-/// The harness's `Config` for `temp`: every field where a test server
-/// follows a real daemon's start path — ephemeral host key, the tempdir's
-/// state and cache, a switch /24 derived from the instance id. The one
-/// field a test chooses is `deny_all_opt_out`: whether this
-/// server opts out of the deny-all egress default. `false` — what every
-/// harness server but an opted-out one runs — is what a daemon started
-/// without the flag gets.
+/// The harness's `Config` for `temp`, following a real daemon's start path. `deny_all_opt_out` is
+/// the one field a test chooses.
 fn config_in(temp: &TempDir, deny_all_opt_out: bool) -> Config {
     let path = Utf8PathBuf::from_path_buf(temp.path().to_path_buf())
         .expect("a tempdir path is utf-8 on every host the harness runs on");
@@ -494,45 +418,31 @@ fn config_in(temp: &TempDir, deny_all_opt_out: bool) -> Config {
         gvproxy_bin: None,
         in_microvm: false,
         state_volume_mounted: false,
-        // A harness server never starts the host-side proxies, so there
-        // is no port to pin: `None` (default-then-select) keeps the field
-        // absent from the RPC replies a test inspects unless a test
-        // drives the proxy startup itself.
+        // No proxy is started, so no port is pinned. `None` keeps the field absent from RPC replies
+        // unless a test drives the proxy startup.
         hostname_proxy_port: None,
         zone_answerer_port: None,
-        // `None` derives the switch /24 from the instance id, the same
-        // start path a real daemon takes.
+        // `None` derives the switch /24 from the instance id, as a real daemon does.
         switch_subnet_octet: None,
-        // No identity dir: the harness persists nothing and takes no
-        // runtime-dir lock, deriving the octet from the per-start id.
+        // No identity dir: nothing is persisted and no runtime-dir lock is taken.
         daemon_identity_dir: None,
         deny_all_opt_out,
-        // Off, not live: the harness runs unconfined on hosts that are
-        // themselves restricted (CI's Ubuntu runners, the lima guest) and
-        // never starts a sandbox, so a live probe would refuse every create
-        // here for a reason no test is about. A gate test fixes a verdict
-        // through `ServerStateHandle::set_user_namespace_gate`.
+        // Off, not live: the harness runs unconfined on hosts that are themselves restricted (CI's
+        // Ubuntu runners, the lima guest) and never starts a sandbox, so a live probe would refuse
+        // every create. A gate test fixes a verdict through
+        // `ServerStateHandle::set_user_namespace_gate`.
         user_namespace_gate: crate::server::UsernsGate::Off,
-        // The tempdir, not the host's home: a Box Egress Proxy published on
-        // the test host would otherwise decide which creates the harness
-        // daemon refuses.
+        // The tempdir, not the host's home: a Box Egress Proxy published on the test host would
+        // otherwise decide which creates the harness daemon refuses.
         home: Some(temp.path().to_path_buf()),
     }
 }
 
-/// Dials an already-listening minimald UDS and returns an authenticated
-/// [`TestClient`].
-///
-/// Unlike [`TestServer::connect`], which bridges an in-memory pair straight
-/// into `Connection::from_stream`, this drives a real `UnixStream` against a
-/// server's `UnixListener` — so it exercises the actual `Server::run` accept
-/// loop, which is what the shutdown-drain tests need.
 /// An exec that [`TestServer::list_running_exec`] lists as running.
 pub struct ListedExec(std::sync::Arc<crate::exec::ExecEntry>);
 
 impl ListedExec {
-    /// Ends the exec with exit code 0, so a read of its box no longer lists
-    /// it.
+    /// Ends the exec with exit code 0, so reads of its box stop listing it.
     pub fn end(&self) {
         self.0.finish(crate::exec::ExecExit {
             code: Some(0),
@@ -541,6 +451,7 @@ impl ListedExec {
     }
 }
 
+/// Dials a listening minimald UDS and returns an authenticated [`TestClient`].
 pub async fn connect_uds(sock: &Path) -> TestClient {
     let stream = UnixStream::connect(sock).await.unwrap();
     let client_config = Arc::new(russh::client::Config::default());
@@ -552,20 +463,12 @@ pub async fn connect_uds(sock: &Path) -> TestClient {
     TestClient { handle }
 }
 
-/// An authenticated client connection against a [`TestServer`].
 pub struct TestClient {
     handle: russh::client::Handle<TestClientHandler>,
 }
 
 impl TestClient {
-    /// Performs a single oneshot RPC end-to-end.
-    ///
-    /// Opens a session channel, requests the subsystem named by `R`,
-    /// writes the JSON-serialized request, half-closes the write side,
-    /// reads the response to EOF, and decodes it.
-    ///
-    /// Panics on any transport or codec failure — appropriate for unit
-    /// tests, which want loud failure rather than recovery.
+    /// Panics on any transport or codec failure.
     pub async fn call<R: OneshotSshRpc>(&mut self, req: &R::Request<'_>) -> R::Response {
         self.call_with_env::<R>(&[], req).await
     }
@@ -614,11 +517,8 @@ impl TestClient {
         serde_json_lenient::from_slice(&resp_buf).expect("response deserializes")
     }
 
-    /// Opens an SFTP session attached to the given minimald session.
-    ///
-    /// Sets `MINIMAL_SESSION_ID` on the channel (the env-var contract the
-    /// server uses to scope the SFTP subsystem to a session), then requests
-    /// the `sftp` subsystem and hands the channel stream to the SFTP client.
+    /// Sets `MINIMAL_SESSION_ID`, the env var the server uses to scope the SFTP subsystem to a
+    /// session.
     pub async fn open_sftp(&mut self, session_id: SessionId) -> russh_sftp::client::SftpSession {
         let channel = self.handle.channel_open_session().await.unwrap();
         channel
@@ -631,9 +531,6 @@ impl TestClient {
             .unwrap()
     }
 
-    /// Opens a session channel, applies `env`, and requests the named
-    /// subsystem, returning the live channel so the caller can stream
-    /// arbitrary bytes through it (e.g. a zstd-compressed tarball).
     pub async fn open_subsystem(
         &mut self,
         subsystem: &str,
@@ -647,10 +544,6 @@ impl TestClient {
         channel
     }
 
-    /// Opens an interactive shell channel attached to the given minimald
-    /// session, mirroring what a real client does: sets `MINIMAL_SESSION_ID`,
-    /// negotiates a PTY, then issues a `shell` request. Returns the live
-    /// channel so the caller can write stdin and drain stdout/teardown itself.
     pub async fn open_shell(
         &mut self,
         session_id: SessionId,
@@ -659,10 +552,8 @@ impl TestClient {
             .await
     }
 
-    /// [`Self::open_shell`], naming the terminal type the PTY request
-    /// carries. `TERM` is a per-connection fact the daemon applies on every
-    /// attach, so a test that cares which terminal is on the other end — or
-    /// that re-attaches from a different one — has to be able to say.
+    /// `TERM` is a per-connection fact the daemon applies on every attach, so a test that
+    /// re-attaches from another terminal must be able to set it.
     pub async fn open_shell_with_term(
         &mut self,
         session_id: SessionId,
@@ -672,11 +563,6 @@ impl TestClient {
             .await
     }
 
-    /// Like [`Self::open_shell`], but also sets session-key env vars on the
-    /// channel — mirroring a `min` client that negotiated a remapped leader
-    /// chord. Each `(name, value)` pair is sent via `set_env` before the PTY
-    /// and shell requests, so the daemon parses them from the channel's env
-    /// vars at attach.
     pub async fn open_shell_with_keys(
         &mut self,
         session_id: SessionId,
@@ -686,9 +572,6 @@ impl TestClient {
             .await
     }
 
-    /// [`Self::open_shell_with_term`] plus [`Self::open_shell_with_keys`]:
-    /// names both the terminal type the PTY request carries and the
-    /// session-key env vars set before it.
     pub async fn open_shell_with_term_and_keys(
         &mut self,
         session_id: SessionId,
@@ -711,14 +594,8 @@ impl TestClient {
         channel
     }
 
-    /// Opens a fresh session channel, applies `env` and optionally a PTY,
-    /// fires an `exec` request for `command`, writes `stdin`, then drains
-    /// the channel to completion.
-    ///
-    /// `Ok(ExecOutcome)` when the server accepted the exec request — the
-    /// process ran (with whatever exit code or signal). `Err(ExecRejected)`
-    /// when the server returned `SSH_MSG_CHANNEL_FAILURE`, i.e. the request
-    /// was refused before a process ever started.
+    /// `Err(ExecRejected)` when the server returned `SSH_MSG_CHANNEL_FAILURE`, so the request was
+    /// refused before a process started.
     pub async fn exec(
         &mut self,
         env: &[(&str, &str)],
@@ -784,9 +661,6 @@ impl TestClient {
     }
 }
 
-/// Result of a successful SSH `exec` request — the server accepted the
-/// request, the process ran (possibly aborted), and the channel closed
-/// cleanly.
 #[derive(Debug)]
 pub struct ExecOutcome {
     pub stdout: Vec<u8>,
@@ -813,12 +687,6 @@ impl russh::client::Handler for TestClientHandler {
     }
 }
 
-// ---------------------------------------------------------------------------
-// CreateSession test helpers
-// ---------------------------------------------------------------------------
-
-/// Build a `CreateSessionRequest` with sensible defaults for tests
-/// that only care about `name` and `project_path`.
 pub fn create_session_req(name: &str, project: &str) -> minimald_rpc::CreateSessionRequest {
     // No version assertion: the harness's client *is* this daemon's build,
     // and the version gate has its own tests.
@@ -830,8 +698,6 @@ pub fn create_session_req(name: &str, project: &str) -> minimald_rpc::CreateSess
     )
 }
 
-/// Unwrap the `Ready` arm of a [`minimald_rpc::ConfigureLoadoutResponse`],
-/// for a caller that expects its contribution to compose in one shot.
 pub fn unwrap_ready(resp: minimald_rpc::ConfigureLoadoutResponse) {
     match resp {
         minimald_rpc::ConfigureLoadoutResponse::Materialized => {}
@@ -841,17 +707,10 @@ pub fn unwrap_ready(resp: minimald_rpc::ConfigureLoadoutResponse) {
     }
 }
 
-/// Drive the client half of the whole create flow — `CreateSession`,
-/// `ConfigureLoadout`, and `FinalizeSession` — and return the
-/// session's id. The result is an `Active` session ready to attach.
-///
-/// The workspace is left empty (so the composition has no patches
-/// and no upload is needed) and the composition itself is empty
-/// (empty client contribution + empty project mfile), so
-/// `ConfigureLoadout` returns `Materialized` in one shot and
-/// `FinalizeSession` succeeds against an empty patches dir. A test
-/// that wants a project in the mix seeds the workspace in between
-/// and drives the RPCs itself.
+/// Drives `CreateSession`, `ConfigureLoadout` and `FinalizeSession`, returning the id of an
+/// `Active` session. The workspace and composition are empty, so `ConfigureLoadout` returns
+/// `Materialized` in one shot and `FinalizeSession` needs no upload. A test that wants a project
+/// seeds the workspace in between and drives the RPCs itself.
 pub async fn create_configured_session(
     client: &mut TestClient,
     name: &str,
@@ -862,10 +721,8 @@ pub async fn create_configured_session(
     id
 }
 
-/// [`create_configured_session`] up to, but not including, the finalize:
-/// the box is composed and its tree exists, as after the client's
-/// workspace upload. A test seeds the tree here, so the files are part of
-/// the box as created, then calls [`finalize_configured_session`].
+/// [`create_configured_session`] without the finalize: the box is composed and its tree exists,
+/// so a test can seed the tree before [`finalize_configured_session`].
 pub async fn create_unfinalized_session(
     client: &mut TestClient,
     name: &str,
@@ -889,12 +746,9 @@ pub async fn create_unfinalized_session(
     id
 }
 
-/// Finalizes the box `id` that [`create_unfinalized_session`] created.
 pub async fn finalize_configured_session(client: &mut TestClient, id: SessionId) {
     use minimald_rpc::{FinalizeSession, FinalizeSessionRequest};
-    // Empty composition → no patches. FinalizeSession short-
-    // circuits the marker check in that case (there's nothing to
-    // upload), so calling it directly is fine.
+    // An empty composition has no patches, so `FinalizeSession` skips the marker check.
     match client
         .call::<FinalizeSession>(&FinalizeSessionRequest {
             session_id: id,
@@ -911,9 +765,6 @@ pub async fn finalize_configured_session(client: &mut TestClient, id: SessionId)
 
 #[cfg(test)]
 mod tests {
-    /// The harness's create request is the shared constructor's, with the
-    /// default network and policy: a field the constructor gains reaches
-    /// every harness-driven create without an edit here.
     #[test]
     fn harness_create_request_uses_the_constructor() {
         assert_eq!(

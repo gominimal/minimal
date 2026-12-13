@@ -1,10 +1,7 @@
 //! The build boxes of a box: where its package builds run.
 //!
-//! A build for a box runs in a build box. When it needs the network it asks
-//! the host side by spec hash alone. The host side answers from the
-//! table `min` filed at the box's creation, and a hash the table does not hold
-//! follows the requesting box's own rules: a build box on one of the box's
-//! task addresses, or no network at all when those rules admit nothing.
+//! The host side's table for the box decides a build's network by spec hash. A hash the table does
+//! not hold follows the box's own rules.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -12,27 +9,19 @@ use std::sync::{Arc, LazyLock, OnceLock, PoisonError};
 
 use tokio::sync::Mutex;
 
-/// One running build in a box's listing: its package, its spec hash in hex
-/// and its build box's own number ([`op::BuildBox::listing`]). Two builds of
-/// one package, at one spec hash or two, are two entries, each with its own
-/// reach.
+/// Package, spec hash in hex and listing number: two builds of one package are separate entries.
 type RunningKey = (String, String, u64);
 
-/// One entry of a box's listing, and how many builds it stands for: more
-/// than one only for builds with no build box number, which share it until
-/// the last of them ends.
+/// The entry and how many builds share it: builds with no listing number share one entry.
 type RunningEntry = (minimald_rpc::RunningBuildBox, usize);
 
-/// The number the next build box takes in its box's listing. 0 is left for
-/// a build that has none.
+/// 0 is left for a build with no listing number.
 static NEXT_LISTING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// The build boxes running now, by requesting box id then build. A build
-/// box keeps no record, so this is all that lists it.
+/// A build box keeps no record, so this is all that lists it.
 static RUNNING: LazyLock<std::sync::Mutex<HashMap<String, BTreeMap<RunningKey, RunningEntry>>>> =
     LazyLock::new(Default::default);
 
-/// The build boxes running for the box `box_id`, by package.
 pub(crate) fn running_build_boxes(box_id: &str) -> Vec<minimald_rpc::RunningBuildBox> {
     RUNNING
         .lock()
@@ -47,13 +36,10 @@ pub(crate) fn running_build_boxes(box_id: &str) -> Vec<minimald_rpc::RunningBuil
         .unwrap_or_default()
 }
 
-/// The most processes of one build box on its network at a time: the task
-/// addresses its row holds.
 const BUILD_SLOTS: usize = minimald_rpc::TASK_SLOTS_PER_BOX as usize;
 
-/// The daemon's own program, which a build box's fetch process runs. In the
-/// VM a sandbox cannot exec the running binary's path, so it runs the staged
-/// copy `nsenter` runs.
+/// In the VM a sandbox cannot exec the running binary's path, so this is the staged copy `nsenter`
+/// runs.
 fn fetch_program() -> PathBuf {
     crate::nsenter::shim_exe()
         .map(std::path::Path::to_path_buf)
@@ -61,15 +47,13 @@ fn fetch_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
 }
 
-/// The file a host with no VM keeps a box's table in, under the daemon's own
-/// state, which no box can reach.
+/// Under the daemon's own state, which no box can reach.
 fn table_path(state_dir: &Path, id: boxes::SessionId) -> PathBuf {
     state_dir.join("build-tables").join(format!("{id}.json"))
 }
 
-/// Files a box's table on a host with no VM. The table is written to a
-/// file of its own beside it, readable by this user alone, and renamed into
-/// place, so a lookup reads the old table or the new one, whole.
+/// Written to a temp file and renamed into place, so a reader sees the old table or the new one
+/// whole.
 pub(crate) fn file_table(
     state_dir: &Path,
     id: boxes::SessionId,
@@ -88,9 +72,6 @@ pub(crate) fn file_table(
     Ok(())
 }
 
-/// Reads the table filed for the box `id` on a host with no VM: `None` when
-/// none was filed. A table that cannot be read or parsed is said as a warn
-/// line and reads as none, so the build follows the box's own rules.
 fn read_table(state_dir: &Path, id: boxes::SessionId) -> Option<minimald_rpc::BuildGrantTable> {
     let path = table_path(state_dir, id);
     let bytes = match std::fs::read(&path) {
@@ -120,7 +101,6 @@ fn read_table(state_dir: &Path, id: boxes::SessionId) -> Option<minimald_rpc::Bu
     }
 }
 
-/// Ends a box's table: the box is gone.
 pub(crate) async fn drop_table(
     state_dir: &Path,
     id: boxes::SessionId,
@@ -131,11 +111,9 @@ pub(crate) async fn drop_table(
     crate::net::listeners::drop_build_table(&control, id).await;
 }
 
-/// What the host side answered for one build.
 #[derive(Debug, Clone)]
 struct Granted {
-    /// The row to close. Empty on a host with no VM, where the network ends
-    /// with the process on it.
+    /// Empty on a host with no VM, where the network ends with the process.
     row: String,
     egress: boxes::EgressPolicy,
 }
@@ -146,17 +124,14 @@ struct Shared {
     switch: Arc<Mutex<crate::net::SwitchClient>>,
     deny_all_opt_out: bool,
     state_dir: PathBuf,
-    /// The network of the builds on the box's own rules, which share its
-    /// task addresses and so its room.
+    /// Builds on the box's own rules share its task addresses, so they share one network.
     requester: OnceLock<Option<op::BuildNetwork>>,
 }
 
-/// The build boxes of one box.
 #[derive(Debug)]
 pub(crate) struct BoxBuildBoxes(Arc<Shared>);
 
 impl BoxBuildBoxes {
-    /// The build boxes of the box `record`.
     pub(crate) fn new(
         record: boxes::Record,
         switch: Arc<Mutex<crate::net::SwitchClient>>,
@@ -178,7 +153,6 @@ impl Shared {
         record_name(&self.record)
     }
 
-    /// The box's effective egress, `None` when it allows everything.
     fn requester_egress(&self) -> Option<boxes::EgressPolicy> {
         crate::box_actor::effective_egress_section(
             &self.record.policy,
@@ -188,9 +162,8 @@ impl Shared {
         )
     }
 
-    /// The network of a build on the box's own rules. `None` when
-    /// those rules admit no destination: a `none` box, a deny-all box, and
-    /// so a build that needs the network is refused before any packet.
+    /// `None` when the box's rules admit no destination, so a build that needs the network is
+    /// refused before any packet.
     fn requester_network(&self) -> Option<op::BuildNetwork> {
         self.requester
             .get_or_init(|| {
@@ -229,8 +202,6 @@ impl Shared {
             .clone()
     }
 
-    /// Asks the host side about `spec_hash`: the VM host daemon, or
-    /// on a host with no VM the table this daemon holds.
     async fn ask_host(&self, spec_hash: &str) -> Option<(Granted, Vec<std::net::Ipv4Addr>)> {
         let control = crate::box_actor::switch_control_of(&self.switch).await;
         match crate::net::listeners::open_build_grant(&control, self.record.id, spec_hash).await {
@@ -262,9 +233,7 @@ impl Shared {
     }
 }
 
-/// The name a build box's network carries in its gate and its log lines,
-/// for the build of `of`. A box name is a DNS label, so this name, with its
-/// `:`, is never a box's and never matches one.
+/// A box name is a DNS label, so a name with `:` never matches a box's.
 fn gate_name(of: &str) -> String {
     format!("build:{of}")
 }
@@ -273,24 +242,17 @@ fn record_name(record: &boxes::Record) -> String {
     record.name.clone().unwrap_or_else(|| record.id.to_string())
 }
 
-/// The reach of one build box: a grant when the host side gives one, and
-/// otherwise the box's own rules.
 #[derive(Debug)]
 struct BoxReach {
     shared: Arc<Shared>,
     package: String,
-    /// The build's declared dependencies, for its Box Spec.
     packages: Vec<String>,
-    /// The spec hash the host side looks up, in hex: `None` looks up nothing.
     spec_hash: Option<String>,
-    /// The build's entry in the box's listing.
     listing: RunningKey,
     granted: OnceLock<Granted>,
 }
 
 impl BoxReach {
-    /// The network of a grant. Each process attaches at the row's addresses
-    /// under the rules the host side answered with, and the row bounds them.
     fn granted_network(
         &self,
         egress: boxes::EgressPolicy,
@@ -318,8 +280,6 @@ impl BoxReach {
 impl op::BuildReach for BoxReach {
     fn open(&self) -> op::ReachFuture<'_, Option<op::BuildNetwork>> {
         Box::pin(async move {
-            // A `none` box's builds get no network, grant or not, so its
-            // builds never ask the host side.
             let answer = match &self.spec_hash {
                 Some(spec_hash) if !self.has_no_network() => self.shared.ask_host(spec_hash).await,
                 _ => None,
@@ -363,8 +323,6 @@ impl op::BuildReach for BoxReach {
     }
 }
 
-/// The listing entry of the build of `package` at `spec_hash` in the build
-/// box numbered `listing`.
 fn running_key(package: &str, spec_hash: &common::SpecHash, listing: u64) -> RunningKey {
     (
         package.to_string(),
@@ -373,13 +331,11 @@ fn running_key(package: &str, spec_hash: &common::SpecHash, listing: u64) -> Run
     )
 }
 
-/// An egress that admits no destination.
 fn no_egress() -> boxes::EgressPolicy {
     minimald_rpc::build_box_egress(&std::collections::BTreeSet::new(), false)
 }
 
 impl BoxReach {
-    /// Logs the build box's Box Spec, with the reach the host side decided.
     fn log_spec(&self, granted: bool, egress: Option<boxes::EgressPolicy>) {
         let spec = boxes::BuildBoxSpec::derive(
             self.shared.record.id,
@@ -396,7 +352,6 @@ impl BoxReach {
     }
 }
 
-/// Shows the reach a running build box was granted.
 fn note_reach(box_id: &str, build: &RunningKey, granted: &Granted) {
     let mut all = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((running, _)) = all.get_mut(box_id).and_then(|boxes| boxes.get_mut(build)) {
@@ -405,8 +360,6 @@ fn note_reach(box_id: &str, build: &RunningKey, granted: &Granted) {
     }
 }
 
-/// Shows that a running build box has no network from here on: its
-/// steps run with no address.
 fn note_no_network(box_id: &str, build: &RunningKey) {
     let mut all = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((running, _)) = all.get_mut(box_id).and_then(|boxes| boxes.get_mut(build)) {
@@ -477,12 +430,6 @@ impl op::BuildBoxes for BoxBuildBoxes {
     }
 }
 
-/// The refusal of a network build in the host-address box `box_name` on a
-/// VM-backed host when the box has no build row: a box created
-/// before its builds had addresses of their own, or one whose build row was
-/// not registered at its start. `min box attach` asks the VM host daemon to
-/// register them for a box with a terminal, and the box can be running. The
-/// box then gets no table: its builds follow its own rules.
 fn no_build_row_refusal(box_name: &str) -> String {
     format!(
         "the build needs the network, and box {box_name} has no addresses for its builds. \
@@ -492,12 +439,8 @@ fn no_build_row_refusal(box_name: &str) -> String {
     )
 }
 
-/// Refuses a build of the host-address box `record` on its own rules when
-/// the VM host daemon cannot confirm its build row: its task
-/// addresses are that row's, which `min` registered for it, so the build
-/// never attaches at addresses no row of this box holds. A host that cannot
-/// be asked reads as no row. A box with no task addresses, or one with a
-/// row of its own, asks nothing here.
+/// A host that cannot be asked reads as no row, so a build never attaches at addresses no row of
+/// this box holds.
 async fn ensure_build_row_stands(
     record: &boxes::Record,
     switch: &Mutex<crate::net::SwitchClient>,
@@ -516,7 +459,6 @@ async fn ensure_build_row_stands(
     )))
 }
 
-/// The refusal of [`ensure_build_row_stands`] for the box `box_name`.
 fn build_row_unconfirmed_refusal(box_name: &str) -> String {
     format!(
         "the build needs the network, and the VM host daemon could not confirm the addresses \
@@ -526,19 +468,13 @@ fn build_row_unconfirmed_refusal(box_name: &str) -> String {
     )
 }
 
-/// What a build box's network needs on a host with no VM and is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MissingStack {
-    /// The host has no `/dev/net/tun`, so no network device can be made.
     Tun,
-    /// The daemon could not set up the build's network.
     Switch,
 }
 
-/// The refusal of a build box's network on a host with no VM: the
-/// build box's network is its own, and on this host the daemon makes it with
-/// `/dev/net/tun` and its own network switch. A build never falls back to the
-/// host's network, so what is missing is named here, with the next step.
+/// A build never falls back to the host's network, so the refusal names what is missing.
 fn own_stack_refusal(missing: MissingStack, error: &str) -> String {
     match missing {
         MissingStack::Tun => "the build needs a network of its own, and the daemon finds no \
@@ -553,8 +489,6 @@ fn own_stack_refusal(missing: MissingStack, error: &str) -> String {
     }
 }
 
-/// `inner`, refused with [`own_stack_refusal`] on a host with no VM when
-/// what it needs there is missing.
 fn on_own_stack(
     switch: &Arc<Mutex<crate::net::SwitchClient>>,
     inner: Arc<dyn sandbox::Network>,
@@ -606,9 +540,8 @@ impl sandbox::Network for OwnStackNetwork {
     }
 }
 
-/// The network of one build on the box's own rules. Before each plan it asks,
-/// as a task run does, whether the box's host-side row still stands, so the
-/// build never attaches under another box's row.
+/// Checks before each plan that the box's host-side row still stands, so a build never attaches
+/// under another box's row.
 struct RequesterBuildNetwork {
     record: boxes::Record,
     switch: Arc<Mutex<crate::net::SwitchClient>>,
@@ -655,14 +588,8 @@ impl sandbox::Network for RequesterBuildNetwork {
     }
 }
 
-/// The body of a build box's fetch process (`minimald __build-fetch <sha256>
-/// <file>`, its URL in [`op::build_box::BUILD_FETCH_URL_ENV`]): downloads one
-/// URL into one file, in the namespace the process runs in. The caller checks
-/// the hash again.
-///
-/// # Errors
-///
-/// The arguments are not two, the URL is not set, or the download failed.
+/// Body of a build box's fetch process, `minimald __build-fetch <sha256> <file>` with the URL in
+/// [`op::build_box::BUILD_FETCH_URL_ENV`]. The caller checks the hash again.
 pub fn fetch_main(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     let [sha256, out] = args.as_slice() else {
         return Err(format!(

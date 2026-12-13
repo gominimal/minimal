@@ -3,38 +3,22 @@
 
 use super::*;
 
-/// Actor messages to a [`Host`].
 pub(super) enum Message {
     Kill(bool),
-    /// A stop or a removal of the box is under way. The host
-    /// records it and answers on the sender. The stop or removal then
-    /// signals the box's processes, and the host's teardown tells the
-    /// attached binding that the box ended, not that its process exited.
+    /// A stop or a removal of the box is under way. The host records it and answers on the sender,
+    /// so the attached binding ends without a shell-exit prompt.
     BoxEnding(BoxEnd, oneshot::Sender<()>),
-    /// Rename the session: update the host's display name and republish the
-    /// new `MINIMAL_SESSION_NAME` through the per-attach environment channel,
-    /// so the already-running shell picks it up at its next prompt.
     Rename(String),
-    /// Bind a client channel to this host. The [`ConnectionEnv`] rides along
-    /// on every attach — not just the one that minted the host — because it
-    /// describes the terminal on the other end of *this* channel; the
-    /// [`SessionKeys`] give the new channel its own negotiation state.
+    /// The [`ConnectionEnv`] rides along on every attach because it describes the terminal on the
+    /// other end of this channel.
     Attach(Channel<Msg>, WinSize, ConnectionEnv, SessionKeys),
     GetAttrs(oneshot::Sender<HostAttrs>),
-    /// Open the gate the box's program waits at, once the box actor
-    /// has admitted its proxy lane, and answer on the sender. The host keeps
-    /// the gate until then, so a launch that fails first drops it only with
-    /// the host, after the box is reaped.
+    /// Open the gate the box's program waits at, once the box actor has admitted its proxy lane.
+    /// A launch that fails first drops the gate only with the host, after the box is reaped.
     ReleaseProgram(oneshot::Sender<()>),
-    /// Compute the workspace's at-risk report (VCS-exact when the tree is a
-    /// git repository, the changed-since-activation delta otherwise) and
-    /// reply with it; `Unchecked` with what failed when neither can be
-    /// computed.
     GetAtRisk(oneshot::Sender<minimald_rpc::SessionDeltaResponse>),
-    /// Build a command that runs `program` inside this session's sandbox, for
-    /// the caller to give stdio to and spawn. The host builds it because only
-    /// the host can: it holds the session process (whose namespaces are joined)
-    /// and the guard (which knows the session's current environment).
+    /// Build a command that runs `program` inside this session's sandbox. The host builds it
+    /// because only the host holds the session process and the guard.
     CommandInSession {
         program: std::ffi::OsString,
         args: Vec<std::ffi::OsString>,
@@ -45,19 +29,12 @@ pub(super) enum Message {
         reply: oneshot::Sender<Result<std::process::Command, crate::nsenter::NsenterError>>,
     },
 
-    /// Snapshot the terminal screen for a read-only preview (`min dash`).
-    /// Answered straight off the parser — no PTY resize, no I/O relay.
+    /// Answered straight off the parser, with no PTY resize and no I/O relay.
     GetScreen(oneshot::Sender<minimald_rpc::ScreenSnapshot>),
 
-    /// Hand a task run the streams of an entrypoint that runs on pipes,
-    /// or say why the run gets none.
     TakeEntrypointIo(oneshot::Sender<EntrypointIoTake>),
 
-    /// Ask the attached human whether the box may publish `port` at runtime:
-    /// the box's `dynamic_ingress` is `ask`, so the bound client
-    /// decides. Answered with the answer the human gave, or `None` when
-    /// nobody is attached — a box outlives its client, and an unanswered ask
-    /// is a refusal, never a publish.
+    /// `None` when nobody is attached: an unanswered ask is a refusal, never a publish.
     AskExpose {
         port: u16,
         reply: oneshot::Sender<Option<AskAnswer>>,
@@ -66,21 +43,13 @@ pub(super) enum Message {
     SetTitleCallback(String),
     VisualBellCallback,
     AudibleBellCallback,
-    /// Test-only: shorten this host's stall bound ([`OUTPUT_STALL_TIMEOUT`])
-    /// so a test can prove in milliseconds what the real bound would take the
-    /// full 30 s to decide. The bound lives on the host, not the binding, so
-    /// a test whose host was built inside a session reaches it through its
-    /// [`HostHandle`].
+    /// The bound lives on the host, not the binding, so a test whose host was built inside a
+    /// session reaches it through its [`HostHandle`].
     #[cfg(test)]
     SetOutputStallTimeout(std::time::Duration),
-    /// Test-only: feed bytes into the session's pty as though a client had
-    /// typed them, but without going through the ssh channel — which is the
-    /// point: an ask dialog holds the channel's reader, so a test that needs
-    /// the session to print *while a dialog is up* has no keystroke to do it
-    /// with. The bytes queue straight into the pty's write buffer (see
-    /// [`queue_stdin`]); queued writes, never awaited ones, so the actor's
-    /// loop stays free to keep serving — exactly what a test relying on the
-    /// stall bound needs it to keep doing.
+    /// Feed bytes into the session's pty as though a client had typed them, bypassing the ssh
+    /// channel, whose reader an ask dialog holds. The bytes queue into the pty's write buffer (see
+    /// [`queue_stdin`]) without being awaited, so the loop keeps serving.
     #[cfg(test)]
     FeedStdin(Vec<u8>),
 }
@@ -96,10 +65,8 @@ pub(super) fn wire_color(color: vt100::Color) -> Option<String> {
     }
 }
 
-/// Convert a vt100 screen into the [`minimald_rpc::ScreenSnapshot`] wire
-/// type. Wide-glyph continuation cells are dropped rather than emitted as
-/// spaces: consumers flatten cells into width-aware text, so a placeholder
-/// cell would add a phantom column per wide glyph and skew the row.
+/// Wide-glyph continuation cells are dropped, not emitted as spaces: consumers flatten cells into
+/// width-aware text, so a placeholder would add a phantom column per wide glyph.
 pub(super) fn screen_to_snapshot(screen: &vt100::Screen) -> minimald_rpc::ScreenSnapshot {
     use minimald_rpc::{ScreenCell, ScreenRow, ScreenSnapshot};
     let (rows, cols) = screen.size();
@@ -149,7 +116,6 @@ pub(super) fn screen_to_snapshot(screen: &vt100::Screen) -> minimald_rpc::Screen
     }
 }
 
-/// Handles callback events from the terminal parser, transmitting them to the host.
 pub(super) struct ParserEventHandler(pub(super) WeakHostHandle);
 impl vt100::Callbacks for ParserEventHandler {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
@@ -163,8 +129,6 @@ impl vt100::Callbacks for ParserEventHandler {
     }
 }
 
-/// A handle to the session host that does not prevent the host
-/// from being closed.
 #[derive(Debug, Clone)]
 pub(super) struct WeakHostHandle {
     sender: mpsc::WeakSender<Message>,
@@ -202,35 +166,23 @@ impl WeakHostHandle {
     }
 }
 
-/// How many messages the host's mailbox holds before senders block.
-///
-/// Small on purpose — the loop is expected to drain it promptly. It matters
-/// to callers only when the loop is *not* draining: a wedged host fills this
-/// in a handful of polls, after which a probe blocks in `send` rather than
-/// `recv`. Both need a deadline; see
+/// A wedged host fills this in a handful of polls, after which a probe blocks in `send` rather
+/// than `recv`, so both need a deadline. See
 /// [`HOST_PROBE_TIMEOUT`](crate::box_actor::HOST_PROBE_TIMEOUT).
 pub(crate) const HOST_MAILBOX_CAPACITY: usize = 8;
 
-/// How long an attached binding may take no session output at all before
-/// the host sheds it.
-///
-/// Until then a binding that falls behind gets backpressure: the host stops
-/// reading the pty while the binding's mailbox is full, so the shell waits on
-/// the terminal, and the loop keeps serving its own mailbox. The bound is far
-/// longer than [`HOST_PROBE_TIMEOUT`](crate::box_actor::HOST_PROBE_TIMEOUT)
-/// because it catches something else. The probe deadline asks whether the
-/// host is alive. This one asks whether the client has stopped reading
-/// altogether. A slow terminal drains a mailbox slot in milliseconds, so it
-/// never gets near this bound.
+/// How long an attached binding may take no session output before the host sheds it. A binding
+/// that falls behind meanwhile gets backpressure: the host stops reading the pty while its
+/// mailbox is full. The bound is far longer than
+/// [`HOST_PROBE_TIMEOUT`](crate::box_actor::HOST_PROBE_TIMEOUT) because the probe asks whether
+/// the host is alive and this asks whether the client has stopped reading altogether.
 pub(crate) const OUTPUT_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The handle to the session host - the running process.
 #[derive(Debug, Clone)]
 pub struct HostHandle {
     pub(super) sender: mpsc::Sender<Message>,
 }
 
-/// Why [`HostHandle::attach`] could not deliver the attach message.
 pub enum HostAttachError {
     /// The host's mailbox is full and did not drain before the deadline.
     /// The host is still alive; the caller should retry or report busy.
@@ -239,12 +191,8 @@ pub enum HostAttachError {
     Closed(Channel<Msg>, WinSize),
 }
 
-/// The mailbox of a [`HostHandle::wedged`] host, opaque so [`Message`] stays
-/// private to this module.
-///
-/// Holding one is the whole point: an undrained mailbox is what makes the
-/// host wedged. Dropping it turns the same handle into a *dead* host
-/// instead, which is a different case and answers immediately.
+/// The mailbox of a [`HostHandle::wedged`] host, opaque so [`Message`] stays private. Dropping it
+/// turns the handle into a dead host, which answers immediately.
 #[cfg(test)]
 pub(crate) struct WedgedMailbox(
     // Never read — held only so the channel stays open and undrained.
@@ -253,31 +201,21 @@ pub(crate) struct WedgedMailbox(
 
 #[cfg(test)]
 impl HostHandle {
-    /// A handle to a host that accepts messages and never answers one,
-    /// modelling a loop parked mid-attach or mid-teardown.
-    ///
-    /// Faithful where it counts — the mailbox is the production size, so a
-    /// test can queue past it and exercise the `send`-blocks case as well as
-    /// the `recv`-blocks one.
+    /// Accepts messages and never answers one, like a loop parked mid-attach or mid-teardown. The
+    /// mailbox is the production size, so a test can queue past it and block in `send`.
     pub(crate) fn wedged() -> (Self, WedgedMailbox) {
         let (sender, receiver) = mpsc::channel(HOST_MAILBOX_CAPACITY);
         (Self { sender }, WedgedMailbox(receiver))
     }
 
-    /// Resolves once the host's runtime loop has dropped its mailbox, so a
-    /// send from here on finds the channel closed.
-    ///
-    /// Awaiting an aborted loop task is not always enough for that: the
-    /// task a caller holds can be a watcher that stands in for the loop
-    /// (`box_actor`'s `watch_quic443_exit`), and aborting the watcher only
-    /// asks the loop to abort.
+    /// Resolves once the host's loop has dropped its mailbox. Awaiting an aborted loop task is not
+    /// always enough: the task a caller holds can be a watcher that stands in for the loop
+    /// (`box_actor`'s `watch_quic443_exit`), and aborting the watcher only asks the loop to abort.
     pub(crate) async fn closed(&self) {
         self.sender.closed().await;
     }
 
-    /// A handle to a host that answers every attrs probe at once (with
-    /// default attrs) and ignores everything else: a live host, as far as a
-    /// listing can tell.
+    /// Answers every attrs probe at once with default attrs and ignores everything else.
     pub(crate) fn answering_attrs() -> Self {
         let (sender, mut receiver) = mpsc::channel(HOST_MAILBOX_CAPACITY);
         crate::traced::spawn(async move {
@@ -324,14 +262,10 @@ impl HostHandle {
         }
     }
 
-    /// Tells the host that a stop or a removal of its box is under way, and
-    /// waits until the host has recorded it. Called before the
-    /// stop or removal signals the box's processes, so the host already
-    /// knows the cause when it sees the process end. The attached binding
-    /// then ends with no shell-exit prompt.
-    ///
-    /// Best-effort and bounded: a dead or wedged host answers nothing, and
-    /// the stop or removal goes on without it.
+    /// Tells the host that a stop or removal of its box is under way and waits until the host has
+    /// recorded it. Called before the processes are signalled, so the host knows the cause when it
+    /// sees a process end and the attached binding ends with no shell-exit prompt. Best-effort and
+    /// bounded: a dead or wedged host answers nothing.
     pub(crate) async fn announce_end(&self, end: BoxEnd) {
         let (reply, answered) = oneshot::channel();
         let sent = self
@@ -353,12 +287,9 @@ impl HostHandle {
         }
     }
 
-    /// Renames the session: the host updates its display name and republishes
-    /// the new `MINIMAL_SESSION_NAME` through the per-attach environment
-    /// channel, so the already-running shell picks it up at its next prompt.
-    ///
-    /// Best-effort: a dead or wedged host drops the message silently, and the
-    /// record-side rename has already succeeded by the time this is called.
+    /// Republishes `MINIMAL_SESSION_NAME` through the per-attach environment channel, so the
+    /// running shell picks it up at its next prompt. Best-effort: a dead or wedged host drops the
+    /// message.
     pub async fn rename(&self, new_name: String) {
         let _ = self
             .sender
@@ -369,15 +300,11 @@ impl HostHandle {
             .await;
     }
 
-    /// Binds `c` to this host, carrying the attaching terminal's facts.
-    ///
-    /// `connection` is merged into the host's stored facts on every attach, so
-    /// a client attaching from a different terminal than the one that minted
-    /// the shell updates `TERM` for everything the session spawns from here
-    /// on. A `TERM` the attach does not declare leaves the last known value
-    /// standing rather than clearing it: a client whose own `TERM` is unset
-    /// (OpenSSH then sends an empty pty-req term string) has nothing to say
-    /// about the terminal, which is not the same as saying there isn't one.
+    /// `connection` is merged into the host's stored facts on every attach, so a client attaching
+    /// from another terminal updates `TERM` for everything the session spawns from then on. A
+    /// `TERM` the attach does not declare leaves the last known value standing: OpenSSH sends an
+    /// empty pty-req term string when the client's own `TERM` is unset, which says nothing about
+    /// the terminal.
     pub async fn attach(
         &self,
         c: Channel<Msg>,
@@ -404,31 +331,16 @@ impl HostHandle {
         }
     }
 
-    /// Whether both handles address the same host.
     pub fn same_host(&self, other: &Self) -> bool {
         self.sender.same_channel(&other.sender)
     }
 
-    /// Whether the host's runtime loop is still running.
-    ///
-    /// A cheap, non-blocking check — the channel closes when the loop ends — so
-    /// a caller deciding whether to reuse a host or mint a new one does not
-    /// have to round-trip through it.
     pub fn is_alive(&self) -> bool {
         !self.sender.is_closed()
     }
 
-    /// Builds a command that runs `program` inside this session's sandbox,
-    /// joining the namespaces of the running session process.
-    ///
-    /// The returned command has no stdio configured: that belongs to whoever is
-    /// wiring it up (an SSH exec channel pipes all three, an interactive
-    /// attach would hand it a PTY). See [`Host::command_in_session`].
-    ///
-    /// # Errors
-    ///
-    /// The session process having exited, its namespaces being unreadable, or
-    /// the host having stopped between this call and its reply.
+    /// Builds a command that runs `program` inside this session's sandbox. The returned command
+    /// has no stdio configured. See [`Host::command_in_session`].
     pub async fn command_in_session<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
@@ -442,14 +354,9 @@ impl HostHandle {
             .await
     }
 
-    /// [`Self::command_in_session`], with `extra_env` layered over the
-    /// session's own variables.
-    ///
-    /// Separate rather than an extra parameter on the common form
-    /// because [`crate::nsenter::Injection::with_env`] *replaces* the
-    /// environment outright — merging has to happen host-side, where
-    /// the session's variables live, and every caller that doesn't need
-    /// it should keep saying so by not passing anything.
+    /// [`Self::command_in_session`], with `extra_env` layered over the session's own variables.
+    /// Merging is host-side because [`crate::nsenter::Injection::with_env`] replaces the
+    /// environment outright.
     pub async fn command_in_session_env<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
@@ -475,7 +382,6 @@ impl HostHandle {
         recv.await.map_err(|_| dead())?.map_err(io::Error::other)
     }
 
-    /// Opens the gate the box's program waits at, if it has one.
     /// `Err(())` when the host is gone, and with it the gate.
     #[allow(clippy::result_unit_err)]
     pub async fn release_program(&self) -> Result<(), ()> {
@@ -487,17 +393,11 @@ impl HostHandle {
         }
     }
 
-    /// Returns the terminal attributes. A host that goes away between the
-    /// send and the reply reads as `Err(())` rather than a panic: the loop
-    /// can drop a queued responder on its way out, and that is a teardown
-    /// race, not a bug in the caller.
-    // `Err(())` means one thing on every HostHandle method: the host's loop is
-    // gone or wedged (a teardown race), which callers discard or read as
-    // unavailable. A named error type would be better; until then, allowed.
+    /// A host that goes away between the send and the reply reads as `Err(())` rather than a
+    /// panic: the loop can drop a queued responder on its way out, a teardown race.
     #[allow(clippy::result_unit_err)]
     pub async fn get_attrs(&self) -> Result<HostAttrs, ()> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         match self.sender.send(Message::GetAttrs(send)).await {
             Ok(()) => recv.await.map_err(|_| ()),
             Err(SendError(Message::GetAttrs(_))) => Err(()),
@@ -505,15 +405,10 @@ impl HostHandle {
         }
     }
 
-    /// Returns a snapshot of the terminal screen. A dead host reads as
-    /// `Err(())` rather than a panic, matching [`Self::get_attrs`].
-    // `Err(())` means one thing on every HostHandle method: the host's loop is
-    // gone or wedged (a teardown race), which callers discard or read as
-    // unavailable. A named error type would be better; until then, allowed.
+    /// A dead host reads as `Err(())`, matching [`Self::get_attrs`].
     #[allow(clippy::result_unit_err)]
     pub async fn get_screen(&self) -> Result<minimald_rpc::ScreenSnapshot, ()> {
         let (send, recv) = oneshot::channel();
-        // Ignore send errors - the recv will also fail.
         match self.sender.send(Message::GetScreen(send)).await {
             Ok(()) => recv.await.map_err(|_| ()),
             Err(SendError(Message::GetScreen(_))) => Err(()),
@@ -521,10 +416,8 @@ impl HostHandle {
         }
     }
 
-    /// Takes the streams of the host's entrypoint, when it runs on pipes:
-    /// the write end of its stdin, and what it writes to stdout and
-    /// stderr from now on. An entrypoint that ended before the call keeps
-    /// what it wrote for the call, while the host holds its output.
+    /// An entrypoint that ended before the call keeps what it wrote for the call, while the host
+    /// holds its output.
     pub(crate) async fn take_entrypoint_io(&self) -> EntrypointIoTake {
         let (send, recv) = oneshot::channel();
         if self
@@ -538,12 +431,8 @@ impl HostHandle {
         recv.await.unwrap_or(EntrypointIoTake::HostGone)
     }
 
-    /// Returns what a destroy of the session's workspace would lose: the
-    /// VCS-exact at-risk report when the workspace is a git repository, the
-    /// changed-since-activation rows otherwise, and `Unavailable` when
-    /// neither can be computed or the host is gone (a dead host reads as
-    /// `Unavailable`, not a panic, because callers race teardown). The
-    /// computation runs off the host's runtime loop, bounded per
+    /// `Unavailable` when the report cannot be computed or the host is gone, which callers racing
+    /// teardown must tolerate. The computation runs off the host's runtime loop, bounded per
     /// [`crate::workspace_delta::assess`].
     pub async fn at_risk(&self) -> minimald_rpc::SessionDeltaResponse {
         let (send, recv) = oneshot::channel();
@@ -554,17 +443,11 @@ impl HostHandle {
             .unwrap_or(minimald_rpc::SessionDeltaResponse::Unavailable)
     }
 
-    /// Asks the attached human whether the box may publish `port` at runtime,
-    /// and answers with what they said: the bound client renders
-    /// the exit prompt's own dialog and picks. `None` when nobody is
-    /// attached — no binding, a binding that cannot take the ask, or a host
-    /// that went away before answering — which is the caller's fail-closed
-    /// case, not an error to report: the typed refusal the request ends with
-    /// says nobody is attached to answer.
-    ///
-    /// Unbounded by design: the human's answer is the only bound an ask has,
-    /// so callers that must not park on it await this off the actor the
-    /// request belongs to (see how [`crate::box_actor`] routes the ask).
+    /// `None` when nobody is attached (no binding, a binding that cannot take the ask, or a host
+    /// that went away before answering): the caller's fail-closed case, not an error. Unbounded,
+    /// because the human's answer is the only bound an ask has, so callers that must not park on it
+    /// await this off the actor the request belongs to (see how [`crate::box_actor`] routes the
+    /// ask).
     pub(crate) async fn ask_expose(&self, port: u16) -> Option<AskAnswer> {
         let (send, recv) = oneshot::channel();
         if self
@@ -580,9 +463,6 @@ impl HostHandle {
         recv.await.ok().flatten()
     }
 
-    /// Test-only: shorten this host's stall bound so a test can prove in
-    /// milliseconds what [`OUTPUT_STALL_TIMEOUT`] would otherwise take the
-    /// full 30 s to decide.
     #[cfg(test)]
     pub(crate) async fn set_output_stall_timeout(&self, timeout: std::time::Duration) {
         #[expect(
@@ -595,9 +475,6 @@ impl HostHandle {
             .await;
     }
 
-    /// Test-only: feed bytes into the session's pty as though a client had
-    /// typed them, without going through the ssh channel — so a test can have
-    /// the session print while an ask dialog holds the channel's reader.
     #[cfg(test)]
     pub(crate) async fn feed_stdin(&self, bytes: Vec<u8>) {
         #[expect(
@@ -608,32 +485,19 @@ impl HostHandle {
     }
 }
 
-/// Various attributes about the running terminal.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HostAttrs {
-    /// The title set by the terminal, if any.
     pub(crate) title: Option<(String, SystemTime)>,
-    /// The number of times the audible bell signal was send into the terminal,
-    /// and the last time it was received.
     pub(crate) audible_bell: (usize, Option<SystemTime>),
-    /// The number of times the visual bell signal was send into the terminal,
-    /// and the last time it was received.
     pub(crate) visual_bell: (usize, Option<SystemTime>),
 
-    /// When the last byte was sent by the process into the terminal.
     pub(crate) stdout_last: Option<SystemTime>,
-    /// When the last byte was sent to the process from a binding.
     pub(crate) stdin_last: Option<SystemTime>,
 
-    /// The launch's own placement outcome for this session's host-address
-    /// box (NET-079, design §7.2's "declared and enforced" attribute):
-    /// `PerBox` when the launch placed the box in a classifier leaf of its
-    /// own, `None` when the box ran with the host's address and no leaf —
-    /// the value the session records on the box's record, which the read
-    /// surfaces then show lowered by the host's current fact
-    /// ([`displayed_host_ip_enforcement`]), never the node fact re-read at
-    /// launch. Nothing for a none box or an own-IP box, whose verdicts are
-    /// decided on address leases rather than the host's cgroup tree.
+    /// The launch's placement outcome for this session's host-address box: `PerBox` when the box
+    /// was placed in a classifier leaf of its own, `None` when it ran with the host's address and
+    /// no leaf. Read surfaces show it lowered by the host's current fact
+    /// ([`displayed_host_ip_enforcement`]). Nothing for a none box or an own-IP box.
     pub(crate) host_ip_enforcement: Option<HostIpEnforcement>,
 
     /// The pid of the box's container supervisor, which a stop signals the

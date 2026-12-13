@@ -1,23 +1,7 @@
-//! In-VM (pid-1) guest support for the minvmd microVM.
-//!
-//! minimald ships as the initramfs `/init`, so the kernel runs it as pid-1:
-//! there is no `/init.krun` and no service manager underneath it. This module
-//! provides the extra responsibilities that role entails:
-//!
-//! * the boot contract — emit a one-shot `READY` marker so the host knows the
-//!   guest is up (R2.4);
-//! * pid-1 hygiene — mount `/dev` (devtmpfs; the kernel does NOT auto-mount it
-//!   for an initramfs root), `/proc`, and `/sys`;
-//! * entering the generic upstream rootfs — mount the ext4 root block device
-//!   and `chroot` into it so the userland (`/bin/sh`, libs) resolves;
-//! * the node port the VM host hands the boot line — read into the daemon's
-//!   listener config, so it binds it as handed; a token present
-//!   but unusable is a surfaced boot failure, not a fallback. The one port
-//!   is the hostname proxy's: the box zone is the VM host daemon's to answer,
-//!   so no answerer port is ever handed to a guest.
-//!
-//! pid 1 does not stay the daemon: it forks the daemon off and stays behind
-//! as an orphan reaper (see [`crate::reaper`]).
+//! In-VM (pid-1) guest support for the minvmd microVM: the boot markers, the pseudo-filesystem,
+//! rootfs and state-volume mounts, guest egress, the guest clock, and the boot-line tokens the VM
+//! host hands the daemon. pid 1 forks the daemon off and stays behind as an orphan reaper (see
+//! [`crate::reaper`]).
 
 use std::ffi::CString;
 use std::time::Duration;
@@ -30,54 +14,37 @@ use tokio_vsock::{VMADDR_CID_HOST, VsockAddr};
 /// booted. The host listens here for the one-shot `READY` marker.
 const BOOT_MARKER_PORT: u32 = 7350;
 
-/// The VM-wide PTY pool the guest init raises `kernel.pty.max` to. Each box's
-/// devpts is capped at [`sandbox::config::BOX_PTY_MAX`] by its own remount,
-/// but every instance still draws from the one kernel-wide counter, so the
-/// pool must be large enough for several boxes at their cap plus the session
-/// host's own shells. 65536 is a working value.
+/// The VM-wide PTY pool the guest init raises `kernel.pty.max` to. Each box's devpts is capped at
+/// [`sandbox::config::BOX_PTY_MAX`] by its own remount, but every instance draws from the one
+/// kernel-wide counter, so the pool must hold several boxes at their cap plus the session host's
+/// own shells.
 const GUEST_PTY_MAX: u32 = 65536;
 
-// ── The node port the boot line hands the daemon ────────────────────────
-
-/// Boot token the VM host puts on the kernel command line to hand the guest
-/// daemon its hostname-proxy port: the kernel starts `/init` with
-/// every unrecognized `KEY=VALUE` token set as an environment variable, so
-/// the daemon reads it back from its environment. Mirrors the token `minvmd`'s
-/// `vm.rs` writes — keep the two in step.
+/// Boot token the VM host puts on the kernel command line to hand the guest daemon its
+/// hostname-proxy port. The kernel starts `/init` with every unrecognized `KEY=VALUE` token set as
+/// an environment variable. Must match the token `minvmd`'s `vm.rs` writes.
 pub const HANDED_PROXY_PORT_TOKEN: &str = "MINIMALD_HOSTNAME_PROXY_PORT";
 
-/// The hostname-proxy port the VM host handed this daemon on the boot line,
-/// if it handed one. The daemon binds it as handed and never selects
-/// another: the host's box table already names exactly this port,
-/// so a daemon-chosen replacement would publish a listener the host's gate
-/// refuses to carry — and strand every client pointed at the
-/// handed one.
+/// The hostname-proxy port the VM host handed this daemon on the boot line, if it handed one. The
+/// daemon binds it as handed and never selects another, because the host's box table already names
+/// exactly this port.
 ///
-/// This is the only port the boot line hands: a VM-hosted daemon starts no
-/// zone answerer (NET-138 — the VM host daemon's host answerer serves the
-/// zone), so no answerer token exists for a host to put on the line.
-///
-/// `Ok(None)` when the boot carries no token — an older minvmd, a native
-/// run, or a host that handed `0` as its "pick one yourself" — leaving the
-/// daemon its pre-handoff default-then-select behaviour. An error when the
-/// token is present but carries no usable port: a surfaced boot failure
-/// ([`HandedPortError`]), never a fallback.
+/// `Ok(None)` when the boot carries no token or carries `0`, the host's "pick one yourself". An
+/// error when the token is present but carries no usable port ([`HandedPortError`]), never a
+/// fallback.
 pub fn handed_proxy_port() -> Result<Option<u16>, HandedPortError> {
     handed_port(HANDED_PROXY_PORT_TOKEN)
 }
 
-/// Boot token the VM host puts beside [`HANDED_PROXY_PORT_TOKEN`] to hand the
-/// guest daemon its boot's publish generation: a value the host draws
-/// fresh for every boot and the daemon echoes in every publish report, so
-/// the host tells this boot's report from a killed boot's even when both
-/// were handed the same port. Mirrors the token `minvmd`'s `vm.rs` writes —
-/// keep the two in step.
+/// Boot token the VM host puts beside [`HANDED_PROXY_PORT_TOKEN`] to hand the guest daemon its
+/// boot's publish generation, a value drawn fresh for every boot and echoed in every publish
+/// report, so the host tells this boot's report from a killed boot's. Must match the token
+/// `minvmd`'s `vm.rs` writes.
 pub const HANDED_PUBLISH_GENERATION_TOKEN: &str = "MINIMALD_PUBLISH_GENERATION";
 
-/// The publish generation the VM host handed this boot, if it handed one: an
-/// older minvmd hands none, and a value that does not parse is treated the
-/// same way — the report then goes out without one, which the host reads as
-/// an older guest's, never as another boot's.
+/// The publish generation the VM host handed this boot, if it handed one. A value that does not
+/// parse counts as none, and the report then goes out without one, which the host reads as an older
+/// guest's.
 pub fn handed_publish_generation() -> Option<u64> {
     parse_publish_generation(
         std::env::var(HANDED_PUBLISH_GENERATION_TOKEN)
@@ -86,24 +53,18 @@ pub fn handed_publish_generation() -> Option<u64> {
     )
 }
 
-/// Decodes a handed publish generation from its raw boot-token value.
 fn parse_publish_generation(raw: Option<&str>) -> Option<u64> {
     raw?.trim().parse::<u64>().ok()
 }
 
-/// Boot token the VM host puts beside [`HANDED_PROXY_PORT_TOKEN`] to hand the
-/// guest daemon its egress opt-out: whether the operator opted the
-/// guest out of the deny-all egress default. Mirrors the token `minvmd`'s
-/// `vm.rs` writes — keep the two in step.
+/// Boot token the VM host puts beside [`HANDED_PROXY_PORT_TOKEN`] to hand the guest daemon its
+/// egress opt-out: whether the operator opted the guest out of the deny-all egress default. Must
+/// match the token `minvmd`'s `vm.rs` writes.
 pub const HANDED_EGRESS_DENY_ALL_OPT_OUT_TOKEN: &str = "MINIMALD_EGRESS_DENY_ALL_OPT_OUT";
 
-/// Whether the VM host handed this boot an egress opt-out: the
-/// operator set the opt-out on the host, and the guest daemon runs the egress
-/// default its host was started with. Truthy like the host's reader
-/// (`1`/`true`/`yes`/`on`, case-insensitive) through the one parse both
-/// sides share ([`boxes::egress_deny_all_opt_out_from_raw`]); an absent
-/// token — an older minvmd, a native run — or any other value is `false`,
-/// the egress default.
+/// Whether the VM host handed this boot an egress opt-out. Truthy values (`1`/`true`/`yes`/`on`,
+/// case-insensitive) are parsed by [`boxes::egress_deny_all_opt_out_from_raw`], which the host's
+/// reader shares. An absent token or any other value is `false`.
 pub fn handed_egress_deny_all_opt_out() -> bool {
     boxes::egress_deny_all_opt_out_from_raw(
         std::env::var(HANDED_EGRESS_DENY_ALL_OPT_OUT_TOKEN)
@@ -112,16 +73,13 @@ pub fn handed_egress_deny_all_opt_out() -> bool {
     )
 }
 
-/// Boot token the VM host puts on the boot line to hand the guest daemon the
-/// RAM, in MiB, the VM booted with: the same value it handed libkrun. Mirrors
-/// the token `minvmd`'s `vm.rs` writes — keep the two in step.
+/// Boot token the VM host puts on the boot line to hand the guest daemon the RAM, in MiB, the VM
+/// booted with, the same value it handed libkrun. Must match the token `minvmd`'s `vm.rs` writes.
 pub const HANDED_VM_RAM_MIB_TOKEN: &str = "MINIMALD_VM_RAM_MIB";
 
-/// The RAM, in bytes, the VM host booted this microVM with, if it handed it.
-/// The guest kernel's `MemTotal` is that RAM less what the kernel reserves,
-/// so the resource pool reports this figure on a microVM. `None` on a
-/// native host, whose kernel's figure is the machine's own, and when the
-/// boot carries no usable token (an older minvmd).
+/// The RAM, in bytes, the VM host booted this microVM with. The guest kernel's `MemTotal` is that
+/// RAM less what the kernel reserves, so the resource pool reports this figure on a microVM. `None`
+/// on a native host, and when the boot carries no usable token.
 pub fn booted_ram_bytes() -> Option<u64> {
     if !is_microvm_daemon() {
         return None;
@@ -136,12 +94,9 @@ fn parse_vm_ram_mib(raw: Option<&str>) -> Option<u64> {
     mib.checked_mul(1024 * 1024)
 }
 
-/// A boot token the host put a port on that does not carry one:
-/// present on the command line but not a port number. Surfaced, not
-/// swallowed: a handoff that arrived broken is a host or transport fault
-/// the boot must name — falling back to the daemon's own selection would
-/// publish a listener the host's box table does not name, and
-/// strand every client pointed at the handed one.
+/// A boot token that is present on the command line but not a port number. The boot must name it,
+/// because falling back to the daemon's own selection would publish a listener the host's box table
+/// does not name.
 #[derive(Debug)]
 pub struct HandedPortError {
     /// The boot token the unusable value arrived on.
@@ -162,11 +117,8 @@ impl std::fmt::Display for HandedPortError {
 
 impl std::error::Error for HandedPortError {}
 
-/// Reads one handed port off the boot line's environment. `Ok(None)` — the
-/// token is absent, or carries `0`, the host's "pick one yourself" — leaves
-/// the daemon its default-then-select fallback; an error — the token is
-/// present but not a usable port — is a surfaced boot failure, never a
-/// fallback.
+/// Reads one handed port off the boot line's environment. `Ok(None)` when the token is absent or
+/// carries `0`. An error when the token is present but not a usable port.
 fn handed_port(token: &'static str) -> Result<Option<u16>, HandedPortError> {
     let Some(raw) = std::env::var(token).ok() else {
         return Ok(None);
@@ -178,18 +130,13 @@ fn handed_port(token: &'static str) -> Result<Option<u16>, HandedPortError> {
     }
 }
 
-/// Probes that the handed node port can actually be bound, in the microVM's
-/// bind base (`0.0.0.0`, what the daemon's own listeners use) — binding it
-/// over TCP and dropping the probe binding at once. Called on the pid-1 boot
-/// path before the daemon starts, so a handed port that cannot bind — held
-/// by something already in the guest, or reserved by the kernel — fails the
-/// boot here, with the error surfaced to the host, rather than after READY,
-/// when the host already believes the VM healthy and no log line would
-/// reach it.
+/// Probes that the handed node port can be bound in the microVM's bind base (`0.0.0.0`), by binding
+/// it over TCP and dropping the binding at once. It runs on the pid-1 boot path before the daemon
+/// starts, so a port that cannot bind fails the boot with the error surfaced to the host, rather
+/// than after READY, when no log line would reach it.
 ///
-/// No guest process exists before READY — this runs on the boot path — so
-/// the probe window is the daemon's own: nothing competes for the port
-/// between this probe and the listener's bind.
+/// No guest process exists before READY, so nothing competes for the port between this probe and
+/// the listener's bind.
 pub fn probe_handed_node_port(proxy_port: Option<u16>) -> std::io::Result<()> {
     let bind = |label: &str, transport: &str, port: u16| {
         format!("binding the handed {label} port {port} ({transport}) in the guest")
@@ -209,20 +156,14 @@ pub fn probe_handed_node_port(proxy_port: Option<u16>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether this daemon is the microVM's init: pid 1, run as `init` — the
-/// kernel runs the initramfs `/init` (this binary) as pid-1, and nothing else
-/// satisfies both halves.
+/// Whether this daemon is the microVM's init: pid 1, run as `init`.
 ///
-/// `main` gates on it too (`is_minimal_microvm` there, for `reboot(2)`):
-/// `argv[0]` is
-/// caller-controlled, so it cannot be trusted alone, and pid-1 alone is also
-/// no proof — a native daemon running as a container's init satisfies it. The
-/// classifier asks it one question only a guest answers "yes" to (design
-/// §7.1): a box this daemon cannot place is a box it refuses.
+/// `argv[0]` is caller-controlled and pid 1 alone proves nothing, because a native daemon running
+/// as a container's init is pid 1, so both halves are required. `main` gates on it too
+/// (`is_minimal_microvm` there, for `reboot(2)`).
 ///
-/// Also true in the daemon [`crate::reaper::split_init`] forks off the
-/// microVM's init, which is no longer pid 1 itself: only pid 1, having
-/// passed this same check, marks that child, so the mark stays unspoofable.
+/// Also true in the daemon [`crate::reaper::split_init`] forks off the microVM's init. Only pid 1,
+/// having passed this same check, marks that child, so the mark stays unspoofable.
 pub fn is_microvm_daemon() -> bool {
     crate::reaper::forked_from_microvm_init()
         || is_microvm_init(std::process::id(), std::env::args_os().next().as_deref())
@@ -238,11 +179,8 @@ pub fn is_microvm_init(pid: u32, argv0: Option<&std::ffi::OsStr>) -> bool {
             .unwrap_or(false)
 }
 
-/// Writes the two-line beacon payload (`READY\n<openssh-pubkey>\n`) to the
-/// given async writer.
-///
-/// Factored out of [`emit_ready_marker`] so tests can exercise the format
-/// with an in-memory writer instead of a live vsock connection.
+/// Writes the two-line beacon payload (`READY\n<openssh-pubkey>\n`) to the given async writer, so
+/// tests can use an in-memory writer instead of a live vsock connection.
 pub(crate) async fn write_ready_beacon<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     pubkey: &PublicKey,
@@ -256,29 +194,23 @@ pub(crate) async fn write_ready_beacon<W: tokio::io::AsyncWrite + Unpin>(
 
 /// Emits the one-shot boot marker to the host, including the SSH host public key.
 ///
-/// Connects out to the host (`VMADDR_CID_HOST`, [`BOOT_MARKER_PORT`]), writes
-/// `READY\n<openssh-pubkey>\n`, and closes. The vsock device can lag immediately
-/// after boot, so connection attempts are retried with a short backoff before
-/// giving up.
+/// The vsock device can lag immediately after boot, so connection attempts are retried with a short
+/// backoff.
 pub async fn emit_ready_marker(pubkey: &PublicKey) -> std::io::Result<()> {
     let mut payload = Vec::new();
     write_ready_beacon(&mut payload, pubkey).await?;
     emit_marker(&payload, "READY").await
 }
 
-/// Emits the one-shot boot marker to the host (simple form: no host key).
-///
-/// Used in the degraded fallback path where the rootfs could not be mounted
-/// and no SSH server is running. The host-side beacon reader handles a missing
-/// second line gracefully (R2.3).
+/// Emits the one-shot boot marker without a host key. Used when the rootfs could not be mounted and
+/// no SSH server is running. The host-side beacon reader handles the missing second line.
 pub async fn emit_simple_ready_marker() -> std::io::Result<()> {
     emit_marker(b"READY\n", "READY (simple)").await
 }
 
-/// Emits the loud mount-failure marker instead of READY (spec R2.5): the data
-/// volume is attached but could not be mounted, so the guest must not appear
-/// healthy. The host beacon reader surfaces the reason to the user and decides
-/// fatality (fatal when a prior volume image exists).
+/// Emits the loud mount-failure marker instead of READY: the data volume is attached but could not
+/// be mounted, so the guest must not appear healthy. The host beacon reader surfaces the reason and
+/// decides fatality (fatal when a prior volume image exists).
 pub async fn emit_mount_failed_marker(reason: &str) -> std::io::Result<()> {
     emit_marker(&mount_failed_beacon(reason), "MOUNT_FAILED").await
 }
@@ -416,14 +348,10 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
     // remote-cache staging (`tempfile`, default `/tmp`) and much else assume it.
     // Without this a session build fails with EROFS fetching its packages.
     raw_mount("tmpfs", &format!("{NEWROOT}/tmp"), "tmpfs", 0)?;
-    // devpts for PTYs. The session shell's server-side `Pty::open` does
-    // `posix_openpt` (opens /dev/ptmx) then opens the matching /dev/pts/N slave.
-    // The devtmpfs /dev/ptmx and a plain devpts mount can resolve to DIFFERENT
-    // devpts instances, so the master and slave never connect and the pty errors
-    // immediately (EIO) — bash then exits at once. This is the minvmd-only break
-    // (native DM2 works because the host sets devpts up). Mount devpts with an
-    // accessible ptmx and repoint /dev/ptmx at it so both ends share one
-    // instance. Best-effort — a pty failure must not turn boot into READY-only.
+    // devpts for PTYs. The devtmpfs /dev/ptmx and a plain devpts mount can resolve to different
+    // devpts instances, so the master and slave never connect and the pty fails with EIO. Mount
+    // devpts with an accessible ptmx and repoint /dev/ptmx at it so both ends share one instance.
+    // Best-effort: a pty failure must not turn boot into READY-only.
     let _ = std::fs::create_dir_all(format!("{NEWROOT}/dev/pts"));
     let pts_target = CString::new(format!("{NEWROOT}/dev/pts")).expect("no NUL in /dev/pts path");
     // SAFETY: mount(2) with valid C strings; `data` carries devpts options and
@@ -440,8 +368,6 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
     if rc != 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "mounting devpts; interactive PTY sessions may fail");
     } else {
-        // Repoint /dev/ptmx (a devtmpfs node) at this instance's ptmx so
-        // `posix_openpt` and `/dev/pts/N` land in the same devpts instance.
         let ptmx = format!("{NEWROOT}/dev/ptmx");
         let _ = std::fs::remove_file(&ptmx);
         if let Err(e) = std::os::unix::fs::symlink("pts/ptmx", &ptmx) {
@@ -449,13 +375,10 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
         }
     }
 
-    // Raise the VM-wide PTY pool so several boxes at their per-instance cap
-    // still fit. Each box's devpts is remounted with `max=<BOX_PTY_MAX>` in
-    // its pre-exec step, but the guest's own devpts (mounted above) and every
-    // box draw from the one kernel-wide counter bounded by `kernel.pty.max`
-    // minus `kernel.pty.reserve`; the kernel default (4096) leaves room for
-    // only a few boxes at their cap. Best-effort: a guest that cannot raise
-    // it still boots, just with the smaller shared pool.
+    // Raise the VM-wide PTY pool so several boxes at their per-instance cap still fit. The guest's
+    // own devpts and every box draw from the one kernel-wide counter bounded by `kernel.pty.max`
+    // minus `kernel.pty.reserve`, and the kernel default (4096) leaves room for only a few boxes at
+    // their cap. Best-effort: a guest that cannot raise it boots with the smaller shared pool.
     if let Err(e) = std::fs::write(
         format!("{NEWROOT}/proc/sys/kernel/pty/max"),
         format!("{GUEST_PTY_MAX}\n"),
@@ -463,20 +386,14 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
         tracing::warn!(error = %e, "raising kernel.pty.max; several boxes at their PTY cap may exhaust the shared pool");
     }
 
-    // NET-079: cgroup2, mounted with `nsdelegate` so the cgroup namespace a
-    // box unshares onto its own leaf is a delegation boundary — the property
-    // that keeps a box from writing its way out of the leaf its verdict is
-    // decided on. The daemon builds the tree itself once this mount is up (it
-    // enters its leaf at start, which creates it — pid 1 needs no privileged
-    // step); the same path is what the installer provisions natively.
+    // cgroup2, mounted with `nsdelegate` so the cgroup namespace a box unshares onto its own leaf
+    // is a delegation boundary, which keeps a box from writing its way out of the leaf its verdict
+    // is decided on. The daemon builds the tree itself once this mount is up.
     //
-    // Strict, not best-effort: a guest that cannot build this tree is a
-    // broken image, not a deployment state — there is no privileged step a
-    // person could run inside the VM to fix it, and a host-address box that
-    // ran unenforced here would speak with the VM's address and no verdict at
-    // all (design §7.1). Boot still continues — the daemon keeps serving the
-    // modes that need no classification — but the failure is logged at error
-    // level with the consequence named, and `box_runtime` refuses a
+    // Strict, not best-effort: a guest that cannot build this tree is a broken image no privileged
+    // step inside the VM can fix, and a host-address box run unenforced here would speak with the
+    // VM's address and no verdict. Boot continues so the daemon serves the modes that need no
+    // classification, the failure is logged at error level, and `box_runtime` refuses a
     // host-address session on it.
     let cgroup2 = format!("{NEWROOT}/sys/fs/cgroup");
     if let Err(e) = std::fs::create_dir_all(&cgroup2) {
@@ -498,11 +415,10 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
             c"nsdelegate".as_ptr().cast(),
         )
     };
-    // `EBUSY` (already mounted) is success for an idempotent mount — same
-    // tolerance as `raw_mount`, which cannot carry the `data` option. But an
-    // existing mount only counts if it carries `nsdelegate`: the delegation
-    // boundary is a property of the superblock, fixed at the first mount, so
-    // what this boot inherited is what the boxes would get.
+    // `EBUSY` (already mounted) is success for an idempotent mount, as in `raw_mount`, which cannot
+    // carry the `data` option. An existing mount only counts if it carries `nsdelegate`: the
+    // delegation boundary is a property of the superblock, fixed at the first mount, so boxes would
+    // get what this boot inherited.
     let failure = if mounted == 0 {
         None
     } else {
@@ -534,20 +450,16 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
         }
     }
 
-    // Transition into the new root the `switch_root(8)` way — mount-move it over
-    // `/` then `chroot(".")` — rather than a bare `chroot(NEWROOT)`.
+    // Transition into the new root the `switch_root(8)` way, mount-moving it over `/` then
+    // `chroot(".")`, rather than a bare `chroot(NEWROOT)`.
     //
-    // A bare chroot leaves pid-1's root directory pointing at `/newroot` while
-    // the mount-namespace root stays the initramfs. The kernel then refuses
-    // `unshare(CLONE_NEWUSER)` with EPERM for any process in such a "chroot
-    // environment" (user_namespaces(7): the caller's root must match the mount
-    // namespace root). Every sandbox build does exactly that unshare via
-    // hakoniwa, so it died with code 125 ("Operation not permitted") in-guest
-    // while working natively (DM2 minimald is not chrooted). `pivot_root(2)`
-    // can't be used here because the source root is the initramfs rootfs, which
-    // the kernel forbids moving; `MS_MOVE` of the new root onto `/` is the
-    // canonical initramfs hand-off and makes the new root the namespace root, so
-    // the chroot below no longer constitutes a "chroot environment".
+    // A bare chroot leaves pid-1's root directory pointing at `/newroot` while the mount-namespace
+    // root stays the initramfs. The kernel then refuses `unshare(CLONE_NEWUSER)` with EPERM for any
+    // process in such a "chroot environment" (user_namespaces(7): the caller's root must match the
+    // mount namespace root), and every sandbox build does that unshare via hakoniwa.
+    // `pivot_root(2)` cannot be used because the kernel forbids moving the initramfs rootfs.
+    // `MS_MOVE` of the new root onto `/` makes it the namespace root, so the chroot below no longer
+    // constitutes a "chroot environment".
     std::env::set_current_dir(NEWROOT)?;
     let c_newroot = CString::new(NEWROOT).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in newroot path")
@@ -573,11 +485,9 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
     }
     std::env::set_current_dir("/")?;
 
-    // pid-1 inherits no PATH from the kernel. Set the conventional guest PATH so
-    // minimald's own tool lookups against the rootfs userland resolve — notably
-    // `git`, which the session-context init shells out to for the upstream
-    // checkout (`checkouts::command_exists`); without it, interactive attach
-    // fails with "git command was not found in path".
+    // pid-1 inherits no PATH from the kernel. Set the conventional guest PATH so minimald's own
+    // tool lookups against the rootfs userland resolve, notably `git`, which the session-context
+    // init runs for the upstream checkout (`checkouts::command_exists`).
     // SAFETY: runs once on the guest boot path (pid-1, just after chroot) before
     // the SSH server accepts connections or spawns any session task, so no other
     // thread is reading the environment concurrently.
@@ -617,21 +527,16 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
 /// On the `/run` tmpfs: boot-ephemeral, and the rootfs is read-only.
 pub const STAGED_SELF_EXE: &str = "/run/minimald";
 
-/// Stages a runnable copy of this binary at [`STAGED_SELF_EXE`] and registers it
-/// as the namespace-joining shim.
+/// Stages a runnable copy of this binary at [`STAGED_SELF_EXE`] and registers it as the
+/// namespace-joining shim.
 ///
-/// pid-1 *is* the initramfs `/init`, which the switch above just made
-/// unreachable — the initramfs stays mounted, but nothing names it. Since
-/// `current_exe()` still reports `/init`, every re-exec of ourselves fails with
-/// ENOENT; `min session attach <name> -c '<cmd>'` re-execs us as the
-/// [`crate::nsenter::SUBCOMMAND`] shim, so it broke.
+/// pid-1 is the initramfs `/init`, which the switch above made unreachable, but `current_exe()`
+/// still reports `/init`, so every re-exec of ourselves as the [`crate::nsenter::SUBCOMMAND`] shim
+/// fails with ENOENT. The copy works post-switch because opening `/proc/self/exe` resolves to the
+/// inode, not the path. It costs one binary's worth of tmpfs (RAM) per boot.
 ///
-/// The copy works post-switch because *opening* `/proc/self/exe` resolves to the
-/// inode, not the path. Costs one binary's worth of tmpfs (RAM) per boot.
-///
-/// Best-effort: this failing costs in-session exec, which is not worth
-/// downgrading the boot over — but it is logged loudly enough to explain the
-/// exec failures that follow.
+/// Best-effort: a failure costs in-session exec, which is not worth downgrading the boot over, and
+/// it is logged to explain the exec failures that follow.
 fn stage_self_exe() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -661,10 +566,9 @@ fn stage_self_exe() {
 const EXT4_MAGIC_OFFSET: u64 = 1080;
 const EXT4_MAGIC_LE: [u8; 2] = [0x53, 0xEF];
 
-/// Whether `device` already carries an ext4 filesystem, probed by reading the
-/// superblock magic. This is the idempotency gate for [`mount_state_volume`]:
-/// `mkfs` runs only when the magic is absent, so a VM restart after a partial
-/// format re-formats cleanly and a formatted volume is reused untouched.
+/// Whether `device` already carries an ext4 filesystem, probed by reading the superblock magic.
+/// This gates [`mount_state_volume`]: `mkfs` runs only when the magic is absent, so a VM restart
+/// after a partial format re-formats cleanly and a formatted volume is reused untouched.
 fn has_ext4_superblock(device: &str) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(device)?;
@@ -681,15 +585,13 @@ fn has_ext4_superblock(device: &str) -> std::io::Result<bool> {
 /// The device block size ext4 is formatted with (4 KiB).
 const EXT4_BLOCK_BYTES: u64 = 4096;
 
-/// Safety margin left below the device size when formatting (spec R1.5).
+/// Safety margin left below the device size when formatting.
 ///
-/// libkrun reserves a small trailer on the raw backing file and shaves it off
-/// between boots (observed: 64 KiB), so the block device the guest sees can
-/// shrink slightly after the first boot. Formatting to the *exact* device size
-/// then fails on the next boot with `EXT4-fs: bad geometry: block count exceeds
-/// device`. Sizing the filesystem 1 MiB below the device (16× the observed shave)
-/// keeps the ext4 geometry valid across reboots; 1 MiB on a multi-GiB volume is
-/// negligible.
+/// libkrun reserves a small trailer on the raw backing file and shaves it off between boots
+/// (observed: 64 KiB), so the block device the guest sees can shrink slightly after the first boot.
+/// Formatting to the exact device size then fails on the next boot with `EXT4-fs: bad geometry:
+/// block count exceeds device`. Sizing the filesystem 1 MiB below the device keeps the ext4
+/// geometry valid across reboots.
 const MKFS_MARGIN_BYTES: u64 = 1024 * 1024;
 
 /// The size of `device` in bytes, read from `/sys/block/<name>/size` (which is
@@ -713,36 +615,24 @@ fn device_size_bytes(device: &str) -> std::io::Result<u64> {
     Ok(sectors * 512)
 }
 
-/// Smallest device we will format. Below this, the usable size after
-/// [`MKFS_MARGIN_BYTES`] leaves too little for a journalled ext4 (and a device
-/// ≤ the margin yields a zero block count), so `run_mkfs_ext4` rejects it rather
-/// than handing `mkfs.ext4` a nonsensical size. The real data volume is
-/// GiB-scale, so this only guards a misconfigured `MINVMD_VOLUME_BYTES` or a
-/// malformed device.
+/// Smallest device we will format. Below this, the usable size after [`MKFS_MARGIN_BYTES`] leaves
+/// too little for a journalled ext4, and a device at or below the margin yields a zero block count,
+/// so `run_mkfs_ext4` rejects it.
 const MKFS_MIN_DEVICE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Format `device` as ext4 via `mkfs.ext4 -F` (non-interactive). Resolves from
-/// `PATH` (`/usr/sbin`, set post-chroot in [`enter_rootfs`]); requires
-/// `e2fsprogs` in the rootfs closure (spec R1.7).
+/// Format `device` as ext4 via `mkfs.ext4 -F` (non-interactive). Resolves from `PATH` (set
+/// post-chroot in [`enter_rootfs`]) and requires `e2fsprogs` in the rootfs closure.
 ///
-/// ext4's defaults are a decade of hard-won tuning and are left alone, including
-/// the inode ratio: mke2fs already defaults to a ~65536 bytes/inode ratio at
-/// these volume sizes (measured — identical inode count with or without an
-/// explicit `-i`), so no `-i` override is passed. Two non-default choices remain:
+/// ext4's defaults are left alone, with two exceptions. No `-i` is passed, because mke2fs already
+/// defaults to about 65536 bytes per inode at these volume sizes.
 ///
-/// 1. **Eager inode + journal init** (`-E lazy_itable_init=0,lazy_journal_init=0`):
-///    zero the inode table + journal *now*, at mkfs, rather than in the
-///    background `ext4lazyinit` kernel thread after mount, so no background init
-///    competes with the guest bringing up its vsock bridge + SSH server on 2
-///    vCPUs. It's cheap because the volume is sparse — the zero-writes land in
-///    unallocated holes, so the init is ~instant regardless of size (measured
-///    sub-ms at 32–256 GiB). It runs once — first boot only; later boots detect
-///    the superblock and skip mkfs.
+/// 1. Eager inode and journal init (`-E lazy_itable_init=0,lazy_journal_init=0`) zeroes the inode
+///    table and journal at mkfs, so no background `ext4lazyinit` thread competes with the guest
+///    bringing up its vsock bridge and SSH server on 2 vCPUs. It is cheap because the volume is
+///    sparse, and it runs once, on first boot.
 ///
-/// 2. **Survive libkrun's backing-file trailer shave** across reboots: pass an
-///    explicit block count sized [`MKFS_MARGIN_BYTES`] below the device (found via
-///    a 3-boot persistence test — without the margin the volume fails to re-mount
-///    on the next boot). The count is in block-size units, so `-b`
+/// 2. An explicit block count sized [`MKFS_MARGIN_BYTES`] below the device survives libkrun's
+///    backing-file trailer shave across reboots. The count is in block-size units, so `-b`
 ///    [`EXT4_BLOCK_BYTES`] pins that unit to keep the arithmetic exact.
 fn run_mkfs_ext4(device: &str) -> std::io::Result<()> {
     let device_bytes = device_size_bytes(device)?;
@@ -772,8 +662,8 @@ fn run_mkfs_ext4(device: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Mountpoint of the per-VM writable data volume inside the guest (spec R1.5).
-/// The state and cache dirs relocate here once [`mount_state_volume`] succeeds.
+/// Mountpoint of the per-VM writable data volume inside the guest. The state and cache dirs
+/// relocate here once [`mount_state_volume`] succeeds.
 pub const STATE_VOLUME_MOUNTPOINT: &str = "/var/lib/minimal";
 
 /// Repair `device` with `e2fsck -p` (preen: fix what is safe without asking).
@@ -792,24 +682,21 @@ fn run_e2fsck(device: &str) -> std::io::Result<()> {
     }
 }
 
-/// Mount the per-VM writable data volume (spec R1.5, fail-closed per R2.4/R2.5).
+/// Mount the per-VM writable data volume, failing closed.
 ///
-/// Runs **after** [`enter_rootfs`] has chrooted into the rootfs, so `mkfs.ext4`
-/// resolves against the rootfs userland (the initramfs has no e2fsprogs) and the
-/// mount joins the live root mount namespace. Formats `device` on first boot
-/// (superblock-gated, idempotent) and mounts it read-write at `mountpoint` with
-/// `MS_NOATIME`.
+/// Runs after [`enter_rootfs`] has chrooted into the rootfs, so `mkfs.ext4` resolves against the
+/// rootfs userland (the initramfs has no e2fsprogs) and the mount joins the live root mount
+/// namespace. Formats `device` on first boot (superblock-gated, idempotent) and mounts it
+/// read-write at `mountpoint` with `MS_NOATIME`.
 ///
-/// Any failure — including an absent `device`, since minvmd attaches the volume
-/// on every boot (R1.4) — is an error; the caller emits `MOUNT_FAILED` instead
-/// of READY (R2.5). When a formatted volume fails to mount, one `e2fsck -p`
-/// repair + mount retry is attempted before failing closed; the volume is never
+/// Any failure, including an absent `device` since minvmd attaches the volume on every boot, is an
+/// error, and the caller emits `MOUNT_FAILED` instead of READY. When a formatted volume fails to
+/// mount, one `e2fsck -p` repair and mount retry runs before failing closed. The volume is never
 /// reformatted once a superblock exists.
 pub fn mount_state_volume(device: &str, mountpoint: &str) -> std::io::Result<()> {
-    // Every error here becomes the MOUNT_FAILED reason shown to the user on
-    // the host, so each failing operation names itself — a bare
-    // "Read-only file system (os error 30)" would send them to fsck a
-    // healthy image when the real fault is e.g. a pre-R1.7 rootfs.
+    // Every error here becomes the MOUNT_FAILED reason shown to the user on the host, so each
+    // failing operation names itself: a bare "Read-only file system (os error 30)" would send them
+    // to fsck a healthy image when the real fault is a rootfs without the mountpoint.
     let with_context =
         |op: String| move |e: std::io::Error| std::io::Error::new(e.kind(), format!("{op}: {e}"));
     // The data volume mount uses the strict `mount_syscall`, not the
@@ -832,9 +719,8 @@ pub fn mount_state_volume(device: &str, mountpoint: &str) -> std::io::Result<()>
             format!("data volume device {device} is not attached"),
         ));
     }
-    // Ensure the mountpoint exists before formatting: it must be present on the
-    // read-only rootfs (spec R1.7), so on a rootfs that predates R1.7 this fails
-    // with EROFS — better to surface that here than after a needless mkfs.
+    // The mountpoint must exist on the read-only rootfs, so on a rootfs without it this fails with
+    // EROFS. Better to surface that here than after a needless mkfs.
     std::fs::create_dir_all(mountpoint).map_err(with_context(format!(
         "creating mountpoint {mountpoint} (rootfs predating R1.7?)"
     )))?;
@@ -858,15 +744,12 @@ pub fn mount_state_volume(device: &str, mountpoint: &str) -> std::io::Result<()>
     Ok(())
 }
 
-/// Quiesce the state volume before VMM teardown (spec R2.1): `syncfs(2)` the
-/// mount to flush all pending writes and the ext4 journal to the block device,
-/// then close the journal by remounting read-only, then (only if the journal
-/// closed) best-effort trim the freed extents back to the host, then unmount —
-/// plainly if nothing holds it, else lazily. The journal-closing remount runs
-/// before the trim so a slow trim cannot push it past the quiesce timeout and
-/// leave the journal dirty. A syncfs error propagates; a remount, trim or
-/// unmount failure is logged and swallowed — the data is already synced, so
-/// the worst case is a journal replay on the next boot.
+/// Quiesce the state volume before VMM teardown: `syncfs(2)` the mount, close the journal by
+/// remounting read-only, best-effort trim the freed extents back to the host if the journal closed,
+/// then unmount, plainly if nothing holds it and lazily otherwise. The remount runs before the trim
+/// so a slow trim cannot push it past the quiesce timeout and leave the journal dirty. A syncfs
+/// error propagates. A remount, trim or unmount failure is logged and swallowed, because the data
+/// is already synced and the worst case is a journal replay on the next boot.
 pub fn quiesce_state_volume(mountpoint: &str) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
@@ -900,16 +783,11 @@ pub fn quiesce_state_volume(mountpoint: &str) -> std::io::Result<()> {
         )
     };
     if remount_ro == 0 {
-        // Best-effort trim once the journal is closed: a clean stop is the one
-        // moment the guest can return every freed extent to the host, so it
-        // runs on every stop that closed the journal — but only after the
-        // remount, so a slow trim cannot push the journal-closing step past the
-        // quiesce timeout. FITRIM is the online-discard ioctl and works on a
-        // read-only mount. Skipped when the remount failed: the journal is
-        // dirty either way, and a trim contending with a live writer would only
-        // delay the detach. The error is logged and swallowed — the data is
-        // already synced, so a failed trim only strands extents for the
-        // maintenance sweep to reclaim.
+        // Best-effort trim once the journal is closed, so a slow trim cannot push the
+        // journal-closing step past the quiesce timeout. FITRIM is the online-discard ioctl and
+        // works on a read-only mount. Skipped when the remount failed: the journal is dirty either
+        // way, and a trim contending with a live writer would only delay the detach. A failed trim
+        // only strands extents for the maintenance sweep to reclaim.
         match trim_state_volume(mountpoint) {
             Ok(trimmed_bytes) => tracing::info!(
                 mountpoint,
@@ -961,15 +839,12 @@ pub fn quiesce_state_volume(mountpoint: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `struct fstrim_range` as `FITRIM` takes it: the byte range to discard and
-/// the minimum extent worth discarding. The kernel writes back `len` with the
-/// number of bytes it actually discarded, which is the only report of what a
-/// trim reclaimed.
+/// `struct fstrim_range` as `FITRIM` takes it. The kernel writes back `len` with the number of
+/// bytes it discarded, which is the only report of what a trim reclaimed.
 ///
-/// `start` and `minlen` are read by the kernel through the pointer we hand it,
-/// which rustc cannot see — hence the `dead_code` waiver rather than a shape
-/// that omits them. The struct's layout *is* the contract; dropping a field
-/// would change the `FITRIM` request code below and the kernel's decode of it.
+/// `start` and `minlen` are read by the kernel through the pointer we hand it, which rustc cannot
+/// see, hence the `dead_code` waiver. The struct's layout is the contract: dropping a field would
+/// change the `FITRIM` request code below and the kernel's decode of it.
 #[repr(C)]
 #[allow(dead_code)]
 struct FstrimRange {
@@ -980,42 +855,30 @@ struct FstrimRange {
 
 /// `FITRIM`, encoded as `_IOWR('X', 121, struct fstrim_range)`.
 ///
-/// Computed rather than hardcoded so the derivation is auditable: the
-/// asm-generic `_IOC` layout is `dir << 30 | size << 16 | type << 8 | nr`,
-/// with `_IOWR`'s direction being read|write = 3. Every Linux target this
-/// daemon is built for (x86_64, aarch64) uses that layout; the four
-/// architectures that don't (mips, powerpc, sparc, alpha) are not targets.
+/// The asm-generic `_IOC` layout is `dir << 30 | size << 16 | type << 8 | nr`, with `_IOWR`'s
+/// direction being read|write = 3. x86_64 and aarch64 use that layout. mips, powerpc, sparc and
+/// alpha do not and are not targets.
 ///
-/// Typed `u32` and cast at the call site: glibc's `ioctl` takes the request as
-/// `c_ulong` and musl's as `c_int`, and this daemon is built against both (the
-/// guest initramfs is static musl).
+/// Typed `u32` and cast at the call site: glibc's `ioctl` takes the request as `c_ulong` and musl's
+/// as `c_int`, and this daemon is built against both (the guest initramfs is static musl).
 const FITRIM: u32 =
     (3 << 30) | ((size_of::<FstrimRange>() as u32) << 16) | ((b'X' as u32) << 8) | 121;
 
-/// Discard the free blocks of the filesystem mounted at `mountpoint`, returning
-/// the bytes the kernel reports having discarded.
+/// Discard the free blocks of the filesystem mounted at `mountpoint`, returning the bytes the
+/// kernel reports having discarded.
 ///
-/// This is the half of steady-state maintenance that reaches the *host*.
-/// Deleting files inside the guest frees ext4 blocks but writes nothing to the
-/// backing image, which is mounted without `discard`
-/// ([`mount_state_volume`]) and so is a high-water mark of every block ever
-/// written. `FITRIM` issues virtio UNMAP for the freed extents, which libkrun's
-/// virtio-blk turns into a hole-punch on the host image. Without it a sweep
-/// reclaims nothing the user can see.
+/// Deleting files inside the guest frees ext4 blocks but writes nothing to the backing image, which
+/// is mounted without `discard` ([`mount_state_volume`]). `FITRIM` issues virtio UNMAP for the
+/// freed extents, which libkrun's virtio-blk turns into a hole-punch on the host image.
 ///
-/// `syncfs(2)` runs first: freshly-deleted extents are not free until the
-/// journal commits, so trimming straight after a sweep otherwise reports far
-/// less than the sweep released.
+/// `syncfs(2)` runs first, because freshly deleted extents are not free until the journal commits.
 ///
-/// Safe to run on a live filesystem — `FITRIM` is the online-discard ioctl.
-/// It takes ext4's block-group locks as it walks, but ext4 skips every group
-/// it has already trimmed and freed nothing in since, so a trim with nothing
-/// new to discard is cheap even alongside a build. The daemon's caller is the
-/// `maintenance` actor, which runs it behind every cache clean and also alone
-/// every `TRIM_INTERVAL`, whatever the guest is doing.
+/// Safe to run on a live filesystem: ext4 skips every group it has already trimmed and freed
+/// nothing in since, so a trim with nothing new to discard is cheap even alongside a build. The
+/// `maintenance` actor runs it behind every cache clean and also alone every `TRIM_INTERVAL`.
 ///
-/// Blocking, and unbounded: the walk is proportional to the filesystem, not to
-/// what the clean freed. Callers on an async runtime owe it a blocking thread.
+/// Blocking and unbounded: the walk is proportional to the filesystem. Callers on an async runtime
+/// owe it a blocking thread.
 pub fn trim_state_volume(mountpoint: &str) -> std::io::Result<u64> {
     use std::os::fd::AsRawFd;
 
@@ -1046,36 +909,25 @@ pub fn trim_state_volume(mountpoint: &str) -> std::io::Result<u64> {
     Ok(range.len)
 }
 
-/// Take the microVM down, by resetting it. Does not return on success: the
-/// guest resets, and libkrun's VMM exits with it. On failure it returns the
+/// Take the microVM down by resetting it. Does not return on success. On failure it returns the
 /// `reboot(2)` error.
 ///
-/// ONLY call this as the microVM's pid-1 (guard with [`is_minimal_microvm`]):
-/// on an ordinary host it reboots the machine.
+/// Only call this as the microVM's pid-1 (guard with [`is_microvm_daemon`]): on an ordinary host
+/// it reboots the machine.
 ///
-/// This is how the guest ends. As pid-1 minimald has nothing to return to:
-/// letting `main` exit kills init, which panics the kernel ("Attempted to kill
-/// init!") — and with no `panic=` on the cmdline the kernel then spins in the
-/// panic handler forever. The VMM stays alive on a dead guest, the host keeps
-/// reporting the VM as `Running`, and every later CLI command blocks on a
-/// bridge socket nothing is behind (#730). Taking the VM down instead lets the
-/// supervisor reap the VMM child and mark it `Stopped`, so the next command
-/// boots a fresh one.
+/// As pid-1 minimald has nothing to return to: letting `main` exit kills init, which panics the
+/// kernel, and with no `panic=` on the cmdline the kernel then spins in the panic handler forever.
+/// The VMM stays alive on a dead guest, the host keeps reporting the VM as `Running`, and every
+/// later CLI command blocks on a bridge socket nothing is behind. Taking the VM down lets the
+/// supervisor reap the VMM child and mark it `Stopped`.
 ///
-/// Reset (`RB_AUTOBOOT`), not power-off: a guest-initiated reset is what makes
-/// a firecracker-family VMM exit, and it is the only mechanism that works on
-/// both arches. `RB_POWER_OFF` needs a `pm_power_off` handler, which the x86_64
-/// guest kernel does not have — there the kernel logs "Power off not available:
-/// System halted instead" and halts the vCPU with the VMM still alive, which is
-/// #730 all over again. (aarch64 does have one, via PSCI `SYSTEM_OFF`, which is
-/// what hid the gap until CI's x86_64 KVM lane.) Reset reaches
-/// `KVM_EXIT_SHUTDOWN` on both: PSCI `SYSTEM_RESET` on aarch64, i8042 reset /
-/// triple fault on x86_64. libkrun exits on it rather than restarting the
-/// guest, so this ends the VM despite the name.
+/// Reset (`RB_AUTOBOOT`), not power-off: `RB_POWER_OFF` needs a `pm_power_off` handler, which the
+/// x86_64 guest kernel does not have, so there it halts the vCPU with the VMM still alive. Reset
+/// reaches `KVM_EXIT_SHUTDOWN` on both arches (PSCI `SYSTEM_RESET` on aarch64, i8042 reset or
+/// triple fault on x86_64), and libkrun exits on it rather than restarting the guest.
 ///
-/// `sync(2)` first: `reboot(2)` does not flush filesystems, and this also runs
-/// on the paths that never reached the shutdown quiesce (a failed
-/// `Server::run`).
+/// `sync(2)` first: `reboot(2)` does not flush filesystems, and this also runs on the paths that
+/// never reached the shutdown quiesce.
 pub fn shut_down_vm() -> std::io::Error {
     // SAFETY: neither call takes pointers. `reboot(2)` needs CAP_SYS_BOOT,
     // which the microVM's pid-1 has, and does not return on success; on failure
@@ -1087,9 +939,8 @@ pub fn shut_down_vm() -> std::io::Error {
     std::io::Error::last_os_error()
 }
 
-/// Enumerate open fds (and cwds) under `mountpoint` across all processes, for
-/// the EBUSY diagnostics in [`quiesce_state_volume`] — an unmountable volume
-/// is invisible without knowing who holds it. Best-effort `/proc` scan.
+/// Enumerate open fds (and cwds) under `mountpoint` across all processes, for the EBUSY diagnostics
+/// in [`quiesce_state_volume`]. Best-effort `/proc` scan.
 fn fd_holders_under(mountpoint: &str) -> String {
     let prefix = format!("{mountpoint}/");
     let mut holders = Vec::new();
@@ -1130,12 +981,8 @@ fn fd_holders_under(mountpoint: &str) -> String {
     }
 }
 
-/// Mounts `/proc` and `/sys` if they are not already present.
-///
-/// The kernel auto-mounts devtmpfs on `/dev`, but not these pseudo
-/// filesystems; hakoniwa and other tooling need them. Missing or
-/// already-mounted points are handled gracefully (an `EBUSY` from a
-/// double mount is ignored).
+/// Mounts `/proc` and `/sys` if they are not already present. The kernel does not auto-mount them,
+/// and hakoniwa and other tooling need them. An `EBUSY` from a double mount is ignored.
 pub fn mount_pseudo_filesystems() {
     mount_if_absent("/proc", "proc", "proc");
     mount_if_absent("/sys", "sysfs", "sysfs");
@@ -1148,14 +995,13 @@ pub fn mount_dev() {
     mount_if_absent("/dev", "devtmpfs", "devtmpfs");
 }
 
-/// Soft and hard `RLIMIT_NOFILE` the microVM's init installs, and so every
-/// session, task, and build forked from it inherits.
+/// Soft and hard `RLIMIT_NOFILE` the microVM's init installs, inherited by every session, task and
+/// build forked from it.
 ///
-/// pid-1 starts at the kernel's 1024/4096 default with no service manager
-/// underneath to widen it. 64 Ki covers the fd-hungry cases (many SSH channels,
-/// a build fanning out to hundreds of processes) while staying well under the
-/// `fs.nr_open` ceiling, where the soft limit itself becomes a cost to code that
-/// closes fds by looping up to it.
+/// pid-1 starts at the kernel's 1024/4096 default with no service manager underneath to widen it.
+/// 64 Ki covers the fd-hungry cases (many SSH channels, a build fanning out to hundreds of
+/// processes) while staying well under the `fs.nr_open` ceiling, where the soft limit itself
+/// becomes a cost to code that closes fds by looping up to it.
 pub const DEFAULT_MICROVM_NOFILE_LIMIT: u64 = 65536;
 
 /// Raises `RLIMIT_NOFILE`, soft and hard, to `limit`; returns the soft limit in
@@ -1203,33 +1049,28 @@ fn set_nofile_limit(soft: libc::rlim_t, hard: libc::rlim_t) -> std::io::Result<(
         .ok_or_else(std::io::Error::last_os_error)
 }
 
-/// The VM-wide kernel settings the microVM's init writes at boot, as paths
-/// under `/proc/sys` and the values written to them.
+/// The VM-wide kernel settings the microVM's init writes at boot, as paths under `/proc/sys` and
+/// the values written to them.
 ///
-/// Every box maps onto the daemon's one kernel uid, so these are shared by all
-/// the sessions on the VM, and the kernel defaults are sized for one user:
+/// Every box maps onto the daemon's one kernel uid, so these are shared by all the sessions on the
+/// VM, and the kernel defaults are sized for one user:
 ///
-/// * inotify. Every watcher in every box (dev servers, `tsc --watch`, language
-///   servers) charges the same per-uid counters, which default to 128
-///   instances and a watch count scaled to 1% of guest RAM (~31k on a 4 GiB
-///   guest). One session's watchers would exhaust them for every other
-///   session. 8192 instances and 524288 watches are the common dev-machine
-///   values. They are ceilings, not reservations: a watch costs about 1 KiB of
-///   kernel memory on 64-bit only while it exists, charged to the memory cgroup
-///   of the box holding it, so the full 524288 (~512 MiB) is reached only by
-///   boxes that actually watch that many files.
-/// * the kernel log. With `dmesg_restrict` at 0 any box can read the VM's
-///   kernel log, which names other boxes' processes (OOM-kill records among
-///   them). At 1, reading it needs `CAP_SYSLOG`, which no box holds.
+/// * inotify. Every watcher in every box charges the same per-uid counters, which default to 128
+///   instances and a watch count scaled to 1% of guest RAM. One session's watchers would exhaust
+///   them for every other session. The new values are ceilings, not reservations: a watch costs
+///   about 1 KiB of kernel memory on 64-bit only while it exists, charged to the memory cgroup of
+///   the box holding it.
+/// * the kernel log. With `dmesg_restrict` at 0 any box can read the VM's kernel log, which names
+///   other boxes' processes (OOM-kill records among them). At 1, reading it needs `CAP_SYSLOG`,
+///   which no box holds.
 pub const MICROVM_SYSCTLS: &[(&str, &str)] = &[
     ("fs/inotify/max_user_instances", "8192"),
     ("fs/inotify/max_user_watches", "524288"),
     ("kernel/dmesg_restrict", "1"),
 ];
 
-/// Writes [`MICROVM_SYSCTLS`] through `/proc/sys`. Best effort: a setting the
-/// kernel refuses is logged and the rest are still applied, since the kernel
-/// default is the prior behaviour, not a reason to refuse to boot.
+/// Writes [`MICROVM_SYSCTLS`] through `/proc/sys`. Best effort: a setting the kernel refuses is
+/// logged and the rest are still applied.
 pub fn apply_microvm_sysctls() {
     for (path, error) in write_sysctls(std::path::Path::new("/proc/sys"), MICROVM_SYSCTLS) {
         tracing::warn!(sysctl = path, error = %error, "could not apply a VM-wide kernel setting");
@@ -1254,12 +1095,10 @@ fn write_sysctls(
 
 const NANOS_IN_SECOND: u64 = 1_000_000_000;
 
-/// How far the guest's `CLOCK_REALTIME` may sit from the host's before we step
-/// it, in nanoseconds.
+/// How far the guest's `CLOCK_REALTIME` may sit from the host's before we step it, in nanoseconds.
 ///
-/// The guest clock only ticks while the VM is scheduled, so it falls behind
-/// whenever the host suspends or the VM is descheduled for long — that gap is
-/// what these updates repair, and it is seconds to hours, not milliseconds.
+/// The guest clock only ticks while the VM is scheduled, so it falls behind whenever the host
+/// suspends or the VM is descheduled for long, by seconds to hours, not milliseconds.
 const CLOCK_STEP_THRESHOLD_NS: u64 = 80_000_000;
 
 /// The `CLOCK_REALTIME` value to set given a host update + the guest's time. None
@@ -1274,12 +1113,9 @@ fn clock_step_target(host_ns: u64, guest_ns: u64) -> Option<nix::sys::time::Time
     ))
 }
 
-/// Vsock port the guest listens on for host time updates (see
-/// [`run_timekeep_listener`]).
-///
-/// Sits next to [`BOOT_MARKER_PORT`] (7350) in the same private range. The host
-/// half in `minvmd` must register a bridge to this port, so the value is
-/// mirrored there — keep the two in step.
+/// Vsock port the guest listens on for host time updates (see [`run_timekeep_listener`]). It sits
+/// next to [`BOOT_MARKER_PORT`] (7350) in the same private range. The host half in `minvmd` must
+/// register a bridge to this port, so the value is mirrored there.
 pub const TIMEKEEP_PORT: u32 = 7351;
 
 /// How long a host timekeeper connection may stay silent before the guest
@@ -1293,18 +1129,14 @@ pub const TIMEKEEP_PORT: u32 = 7351;
 /// uncorrected for the life of the VM.
 const TIMEKEEP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Serves one host timekeeper connection: a stream of 8-byte little-endian
-/// nanosecond-since-epoch stamps, each applied to the guest clock as it
-/// arrives. Returns `Ok(())` on a clean end-of-stream (including a half-frame
-/// at EOF, which just means the host closed mid-write) and after `idle_timeout`
-/// of silence — both mean "done with this peer, go accept the next".
+/// Serves one host timekeeper connection: a stream of 8-byte little-endian nanosecond-since-epoch
+/// stamps, each applied to the guest clock as it arrives. Returns `Ok(())` on a clean end-of-stream
+/// (including a half-frame at EOF) and after `idle_timeout` of silence, both meaning "done with
+/// this peer, go accept the next".
 ///
-/// `idle_timeout` is a parameter rather than a read of
-/// [`TIMEKEEP_IDLE_TIMEOUT`] so a test can drive the timeout path in
-/// milliseconds; the listener always passes the constant.
-///
-/// `warned_settime` is threaded from the accept loop so the `CAP_SYS_TIME`
-/// warning stays one-shot across reconnects rather than per connection.
+/// `idle_timeout` is a parameter so a test can drive the timeout path in milliseconds.
+/// `warned_settime` is threaded from the accept loop so the `CAP_SYS_TIME` warning stays one-shot
+/// across reconnects.
 async fn serve_time_updates<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     idle_timeout: Duration,
@@ -1361,36 +1193,22 @@ async fn serve_time_updates<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// Listens forever for host time updates and steps the guest's `CLOCK_REALTIME`
-/// onto the host's whenever the two have drifted apart.
+/// Listens forever for host time updates and steps the guest's `CLOCK_REALTIME` onto the host's
+/// whenever the two have drifted apart.
 ///
-/// The guest clock only advances while the VM is scheduled, so it stops for the
-/// duration of a host suspend and every later timestamp is wrong: TLS
-/// handshakes fail on not-yet-valid certificates and build systems see sources
-/// "from the future". This listener is the repair.
+/// The guest clock only advances while the VM is scheduled, so after a host suspend every later
+/// timestamp is wrong: TLS handshakes fail on not-yet-valid certificates and build systems see
+/// sources "from the future".
 ///
-/// **Wire protocol.** The guest *listens* on a vsock **stream** at `port`
-/// (`VMADDR_CID_ANY`, so it needs no knowledge of its own CID) and the host
-/// dials in — the same direction as the SSH bridge, and the reason this is a
-/// stream socket: AF_VSOCK **datagrams** do not exist on a stock kernel's
-/// virtio-vsock transport. They are a libkrun/TSI extension carried by the
-/// patched kernel libkrun ships, which we do not boot — the original design
-/// took libkrun's timesync worker
-/// ([`timesync.rs`](https://github.com/containers/libkrun/blob/main/src/devices/src/virtio/vsock/timesync.rs))
-/// at its word and bound `SOCK_DGRAM` on port 123, which can never receive
-/// anything under our guest kernel. A stream listener works on any kernel with
-/// vsock + virtio, at the cost of owning the host half ourselves (in `minvmd`).
+/// The guest listens on a vsock stream at `port` (`VMADDR_CID_ANY`) and the host dials in. It is a
+/// stream because AF_VSOCK datagrams do not exist on a stock kernel's virtio-vsock transport: they
+/// are a libkrun/TSI extension carried by the patched kernel libkrun ships, which is not booted
+/// here. Each update is 8 bytes, the host's nanoseconds since the epoch, little endian. A
+/// connection carries any number of them. Connections are served one at a time, because there is a
+/// single host timekeeper and serializing keeps the updates ordered.
 ///
-/// Each update is 8 bytes: the host's nanoseconds since the epoch, little
-/// endian (libkrun's payload, kept). A connection carries any number of them
-/// back to back, so the host may hold one long-lived connection and write every
-/// 60 s, or dial per update; both work. Connections are served one at a time —
-/// there is a single host timekeeper, and serializing keeps the clock updates
-/// ordered.
-///
-/// Runs until the listening socket fails, hence the [`Infallible`] success
-/// type: every `Ok` path loops. Callers spawn it and log the error. A failure
-/// on an accepted connection ends only that connection.
+/// Runs until the listening socket fails, hence the [`Infallible`] success type. A failure on an
+/// accepted connection ends only that connection.
 ///
 /// [`Infallible`]: std::convert::Infallible
 pub async fn run_timekeep_listener(port: u32) -> std::io::Result<std::convert::Infallible> {
@@ -1420,19 +1238,14 @@ pub async fn run_timekeep_listener(port: u32) -> std::io::Result<std::convert::I
     }
 }
 
-/// Brings up egress for the guest **root** netns (where `minimald` itself runs)
-/// by attaching a primary `eth0` tap to the host gvproxy over the vsock shuttle.
+/// Brings up egress for the guest root netns, where `minimald` itself runs, by attaching a primary
+/// `eth0` tap to the host gvproxy over the vsock shuttle. The tap lives in the root namespace, so
+/// `minimald` gets a default route and DNS and can reach the network, for example to clone the
+/// upstream `pkgs` repo when scaffolding a session's `minimal.toml`.
 ///
-/// This is the daemon-side mirror of the per-PTask switch attachment: the same
-/// host gvproxy, the same `krun_add_vsock_port2(.., listen=false)` shuttle port,
-/// but the tap lives in the root namespace (no netns move) so `minimald` gets a
-/// default route + DNS and can reach the network — e.g. to clone the upstream
-/// `pkgs` repo when scaffolding a session's `minimal.toml`.
-///
-/// Returns the live [`SwitchRelay`]; the caller MUST keep it alive for as long
-/// as egress is needed (dropping it tears the relay down). Best-effort: if the
-/// host gvproxy is not up (the shuttle connect fails) this returns an error and
-/// the caller continues without egress.
+/// Returns the live [`SwitchRelay`]. The caller must keep it alive for as long as egress is needed,
+/// since dropping it tears the relay down. Best-effort: if the host gvproxy is not up the shuttle
+/// connect fails, this returns an error, and the caller continues without egress.
 pub async fn bring_up_root_egress() -> std::io::Result<crate::net::switch::SwitchRelay> {
     use crate::net::{DEFAULT_SUBNET, VSOCK_GVPROXY_SHUTTLE_PORT, VSOCK_HOST_CID, switch};
 
@@ -1441,7 +1254,6 @@ pub async fn bring_up_root_egress() -> std::io::Result<crate::net::switch::Switc
     let gateway = DEFAULT_SUBNET.gateway();
     let cidr = format!("{ip}/{}", DEFAULT_SUBNET.prefix());
 
-    // Open the tap in the current (root) netns; the OwnedFd keeps it alive.
     let tap_fd = switch::open_tap(TAP).map_err(|e| {
         std::io::Error::new(e.kind(), format!("open_tap({TAP}) [/dev/net/tun]: {e}"))
     })?;
@@ -1462,7 +1274,6 @@ pub async fn bring_up_root_egress() -> std::io::Result<crate::net::switch::Switc
     // Configure the interface directly via ioctls — the generic guest rootfs
     // ships no `ip`/iproute2 binary, so shelling out is not an option.
     configure_interface_v4(TAP, ip, DEFAULT_SUBNET.prefix(), Some(gateway))?;
-    // Bring loopback up too (no address/route needed).
     bring_up_loopback()?;
 
     // Point the resolver at the switch's DNS server (gvproxy, at the gateway).
@@ -1473,14 +1284,11 @@ pub async fn bring_up_root_egress() -> std::io::Result<crate::net::switch::Switc
         tracing::warn!(error = %e, "installing /etc/resolv.conf for guest egress (DNS may fail)");
     }
 
-    // Relay the tap to the host gvproxy over the vsock shuttle (CID 2). The
-    // daemon relay carries no gate, so it emits no deprecation notice; its
-    // lease is the daemon's own address (NET-084: a frame out of this tap
-    // whose source is anything else is rejected at the relay), and the
-    // subnet passed is the one the guest is configured on above. It carries
-    // the node's DNS layer: every host-address box shares this namespace, so
-    // its lookups to the gateway leave through here and reach upstream only
-    // through that layer.
+    // Relay the tap to the host gvproxy over the vsock shuttle (CID 2). The daemon relay carries no
+    // gate. Its lease is the daemon's own address, so a frame out of this tap with any other source
+    // is rejected at the relay. It carries the node's DNS layer: every host-address box shares this
+    // namespace, so its lookups to the gateway leave through here and reach upstream only through
+    // that layer.
     let relay = switch::attach_node_to_switch_vsock(
         tap_fd,
         VSOCK_HOST_CID,
@@ -1579,15 +1387,11 @@ fn install_writable_trust_store() -> std::io::Result<usize> {
     Ok(copied)
 }
 
-/// Brings the guest's `lo` up: the interface every loopback address the guest
-/// serves on lives on, and the one its kernel leaves down until something
-/// does this — the microVM's pid-1 has no service manager to bring it up for
-/// it, so until this runs a bind on `127.0.0.1` fails with `EADDRNOTAVAIL` on
-/// a guest whose local table does not carry the address while `lo` is down,
-/// and no connect to it has a route. No address and no route of its own: `lo`
-/// carries `127.0.0.1` the moment it comes up, and the flags ioctl this is
-/// made of is idempotent, so the egress step's own `lo` half and this one
-/// agree however often the boot runs them.
+/// Brings the guest's `lo` up. The kernel leaves it down and the microVM's pid-1 has no service
+/// manager to bring it up, so until this runs a bind on `127.0.0.1` can fail with `EADDRNOTAVAIL`
+/// and no connect to it has a route. `lo` carries `127.0.0.1` the moment it comes up, and the flags
+/// ioctl is idempotent, so the egress step's own `lo` half and this one agree however often the
+/// boot runs them.
 pub fn bring_up_loopback() -> std::io::Result<()> {
     configure_interface_v4("lo", std::net::Ipv4Addr::LOCALHOST, 8, None)
 }
@@ -1721,9 +1525,7 @@ fn configure_interface_v4(
         Ok(())
     };
 
-    // Address (skip for the all-loopback case where we only flip flags up; lo
-    // already carries 127.0.0.1, and re-setting it is harmless but we keep it
-    // for the eth0 path which always needs it).
+    // `lo` already carries 127.0.0.1, so only the eth0 path sets an address.
     if ifname != "lo" {
         ioctl_addr(libc::SIOCSIFADDR, sockaddr_in(ip))?;
         let mask = if prefix == 0 {
@@ -1737,7 +1539,6 @@ fn configure_interface_v4(
         )?;
     }
 
-    // Bring the interface up: read flags, OR in IFF_UP|IFF_RUNNING, write back.
     let mut flags = IfReqFlags {
         name: name_buf(ifname),
         flags: 0,
@@ -1766,7 +1567,6 @@ fn configure_interface_v4(
         return Err(std::io::Error::last_os_error());
     }
 
-    // Default route via the gateway (0.0.0.0/0 -> gw), if requested.
     if let Some(gw) = gateway {
         let as_sockaddr = |a: std::net::Ipv4Addr| -> libc::sockaddr {
             // SAFETY: sockaddr and sockaddr_in share the leading family field;
@@ -1844,7 +1644,6 @@ fn mount_if_absent(target: &str, source: &str, fstype: &str) {
     };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
-        // EBUSY: already mounted — benign.
         if err.raw_os_error() != Some(libc::EBUSY) {
             tracing::warn!(target, error = %err, "mount failed");
         }
@@ -1857,8 +1656,6 @@ fn mount_if_absent(target: &str, source: &str, fstype: &str) {
 mod tests {
     use super::*;
 
-    /// The publish generation the host handed is echoed as handed; none
-    /// handed, or one that does not parse, is a report without one.
     #[test]
     fn the_publish_generation_is_read_off_the_boot_line() {
         assert_eq!(parse_publish_generation(Some("42")), Some(42));
@@ -1866,8 +1663,6 @@ mod tests {
         assert_eq!(parse_publish_generation(Some("not-a-generation")), None);
     }
 
-    /// The RAM the host handed is read off the boot line in MiB; none handed,
-    /// zero, or one that does not parse leaves the kernel's figure.
     #[test]
     fn the_booted_ram_is_read_off_the_boot_line() {
         assert_eq!(parse_vm_ram_mib(Some("32768")), Some(32768 * 1024 * 1024));
@@ -1876,8 +1671,6 @@ mod tests {
         assert_eq!(parse_vm_ram_mib(Some("32GB")), None);
     }
 
-    /// The egress opt-out the host handed is read off the boot line:
-    /// a truthy token opts out, an absent or non-truthy one runs the default.
     // SAFETY: env mutation here races only other reads of the same variable,
     // and nextest runs every test in its own process.
     #[test]
@@ -1904,13 +1697,6 @@ mod tests {
         assert!(!handed_egress_deny_all_opt_out());
     }
 
-    /// The handed port is read off the environment the kernel passes
-    /// through from the boot token: a present token parses, an absent one
-    /// counts as not handed, `0` is the host's own "pick one yourself", and
-    /// a present-but-unusable one is a surfaced boot error naming the token
-    /// and the value it carried — a broken handoff is not papered over with
-    /// a fallback that would publish a listener the host's box table does
-    /// not name.
     // SAFETY: env mutation here races only other reads of the same variables,
     // and nextest runs every test in its own process.
     #[test]
@@ -1918,33 +1704,20 @@ mod tests {
         unsafe { std::env::set_var(HANDED_PROXY_PORT_TOKEN, "7654") };
         assert_eq!(handed_proxy_port().unwrap(), Some(7654));
 
-        // A present token that carries no port is the surfaced error, not a
-        // quiet absence: the boot names the token and the value it carried.
         unsafe { std::env::set_var(HANDED_PROXY_PORT_TOKEN, "no-port-here") };
         let error = handed_proxy_port().expect_err("an unusable token is an error");
         assert_eq!(error.token, HANDED_PROXY_PORT_TOKEN);
         assert_eq!(error.value, "no-port-here");
 
-        // The OS-picks `0` the host never hands is its "pick one yourself":
-        // not handed, and the daemon falls back to its own selection.
         unsafe { std::env::set_var(HANDED_PROXY_PORT_TOKEN, "0") };
         assert_eq!(handed_proxy_port().unwrap(), None);
 
-        // No token at all: the pre-handoff default-then-select behaviour.
         unsafe { std::env::remove_var(HANDED_PROXY_PORT_TOKEN) };
         assert_eq!(handed_proxy_port().unwrap(), None);
     }
 
-    /// The eager bind the pid-1 boot owes its handed port: it binds in the
-    /// microVM's bind base — the proxy over TCP — and nothing is left bound
-    /// when the probe returns. An absent port is probed by nothing, and a
-    /// held port fails with the port and its transport named: the
-    /// boot-fatal case `vm_hosted_daemon_binds_handed_port` drives end to
-    /// end.
     #[test]
     fn the_handed_node_port_binds_for_the_probe_and_frees_again() {
-        // A port nothing else holds: the proxy's TCP bind succeeds and is
-        // dropped.
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let held = listener.local_addr().unwrap().port();
         let free_tcp = loop {
@@ -1956,11 +1729,8 @@ mod tests {
         };
         probe_handed_node_port(Some(free_tcp))
             .expect("a free port binds for the probe and frees again");
-        // The probe's binding was dropped: the port binds again at once.
         assert!(std::net::TcpListener::bind(("127.0.0.1", free_tcp)).is_ok());
 
-        // A handed port something already holds fails the probe, with the
-        // port and its transport in the reason.
         let error =
             probe_handed_node_port(Some(held)).expect_err("a held port cannot bind for the probe");
         assert!(
@@ -1968,15 +1738,11 @@ mod tests {
             "the failure names the port it could not bind, got: {error}"
         );
 
-        // Nothing handed is nothing bound: the no-token boot probes nothing.
         probe_handed_node_port(None).expect("no handed port binds nothing");
     }
 
-    /// Only the microVM's init is the microVM daemon: both halves of
-    /// [`is_microvm_daemon`] are needed, because either one alone is spoofable
-    /// or satisfiable by something else. The classifier's guest refusal — a
-    /// host-address box a guest cannot place is refused, not run unenforced —
-    /// must fire for the guest alone.
+    /// Both halves of [`is_microvm_daemon`] are needed, because either one alone is spoofable or
+    /// satisfiable by something else.
     #[test]
     fn only_the_microvms_init_is_the_guest_daemon() {
         use std::ffi::OsStr;
@@ -2007,24 +1773,18 @@ mod tests {
         }
     }
 
-    /// The derivation in [`FITRIM`] must land on the number the kernel
-    /// actually decodes. `0xc018_5879` is the value every asm-generic Linux
-    /// arch has for `_IOWR('X', 121, struct fstrim_range)`; if the struct ever
-    /// changed shape the size field would move and the ioctl would be a
-    /// different, unrelated request.
+    /// The derivation in [`FITRIM`] must land on the number the kernel decodes. `0xc018_5879` is
+    /// the value every asm-generic Linux arch has for `_IOWR('X', 121, struct fstrim_range)`.
     #[test]
     fn the_fitrim_request_code_matches_the_kernels() {
         assert_eq!(size_of::<FstrimRange>(), 24, "three u64s, no padding");
         assert_eq!(FITRIM, 0xc018_5879);
     }
 
-    /// Small drift is left alone: the host sends every 60s, and stepping the
-    /// clock for sub-threshold noise would rewrite it on every update.
     #[test]
     fn a_clock_within_the_threshold_is_not_stepped() {
         let guest_ns = 1_700_000_000 * NANOS_IN_SECOND;
         assert_eq!(clock_step_target(guest_ns, guest_ns), None);
-        // Either side of the guest, right up to the threshold itself.
         assert_eq!(
             clock_step_target(guest_ns + CLOCK_STEP_THRESHOLD_NS, guest_ns),
             None
@@ -2035,32 +1795,25 @@ mod tests {
         );
     }
 
-    /// The suspend case the worker exists for, in both directions: a guest that
-    /// slept through host time, and (after a step) one that ran ahead of it.
     #[test]
     fn a_drifted_clock_is_stepped_onto_the_host_time() {
         let guest_ns = 1_700_000_000 * NANOS_IN_SECOND;
 
-        // Guest is an hour behind: adopt the host's time exactly.
         let host_ns = guest_ns + 3600 * NANOS_IN_SECOND;
         let step = clock_step_target(host_ns, guest_ns).expect("an hour of drift is a step");
         assert_eq!(step.tv_sec(), 1_700_003_600);
         assert_eq!(step.tv_nsec(), 0);
 
-        // Guest is ahead of the host: stepping backwards is still correct.
         let host_ns = guest_ns - 3600 * NANOS_IN_SECOND;
         let step = clock_step_target(host_ns, guest_ns).expect("an hour of drift is a step");
         assert_eq!(step.tv_sec(), 1_699_996_400);
         assert_eq!(step.tv_nsec(), 0);
 
-        // One nanosecond past the threshold is already a step.
         let host_ns = guest_ns + CLOCK_STEP_THRESHOLD_NS + 1;
         assert!(clock_step_target(host_ns, guest_ns).is_some());
     }
 
-    /// The host's nanoseconds split into whole seconds plus a sub-second
-    /// remainder — a `timespec` whose `tv_nsec` overflowed a second would be
-    /// EINVAL from `clock_settime`.
+    /// A `timespec` whose `tv_nsec` overflowed a second would be EINVAL from `clock_settime`.
     #[test]
     fn host_nanoseconds_split_into_seconds_and_a_sub_second_remainder() {
         let guest_ns = 0;
@@ -2070,9 +1823,6 @@ mod tests {
         assert_eq!(step.tv_nsec(), 999_999_999);
     }
 
-    /// The wire format of one update frame: 8 bytes, little endian,
-    /// nanoseconds since the epoch (libkrun's payload, kept when the transport
-    /// moved from a TSI datagram to a plain vsock stream).
     #[test]
     fn a_time_update_frame_decodes_little_endian() {
         let host_ns = 1_700_000_000 * NANOS_IN_SECOND + 123_456_789;
@@ -2083,13 +1833,8 @@ mod tests {
         );
     }
 
-    /// A connection carries back-to-back frames and ends cleanly at EOF —
-    /// including on a truncated final frame, which only means the host closed
-    /// mid-write.
-    ///
-    /// The stamps written are the guest's own current time, i.e. zero drift, so
-    /// the loop takes the no-step path: a test must never actually call
-    /// `clock_settime` (running as root, it would step the machine's clock).
+    /// The stamps written are the guest's own current time, so the loop takes the no-step path: a
+    /// test must never call `clock_settime`, because as root it would step the machine's clock.
     #[tokio::test]
     async fn a_stream_of_updates_is_read_frame_by_frame_to_eof() {
         use nix::time::{ClockId, clock_gettime};
@@ -2100,7 +1845,6 @@ mod tests {
         let mut stream = Vec::new();
         stream.extend_from_slice(&now_ns.to_le_bytes());
         stream.extend_from_slice(&now_ns.to_le_bytes());
-        // A half-written final frame: EOF mid-frame is a clean end, not an error.
         stream.extend_from_slice(&now_ns.to_le_bytes()[..3]);
 
         let mut warned = false;
@@ -2110,10 +1854,6 @@ mod tests {
         assert!(!warned, "an in-threshold update never touches the clock");
     }
 
-    /// A peer that goes silent without closing must not hold the listener:
-    /// connections are served one at a time, so the idle timeout is what lets
-    /// the host's reconnect be accepted. Driven with a millisecond window —
-    /// the timeout is a parameter precisely so this costs no wall-clock time.
     #[tokio::test]
     async fn a_silent_connection_is_dropped_after_the_idle_window() {
         // `_writer` stays alive for the whole test: the stream is open and
@@ -2132,7 +1872,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("guest-sb-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // A file with the ext4 magic at offset 1080 probes positive.
         let ext4 = dir.join("ext4.img");
         {
             let mut f = std::fs::File::create(&ext4).unwrap();
@@ -2142,7 +1881,6 @@ mod tests {
         }
         assert!(has_ext4_superblock(ext4.to_str().unwrap()).unwrap());
 
-        // A zeroed image (freshly provisioned, unformatted) probes negative.
         let blank = dir.join("blank.img");
         std::fs::File::create(&blank)
             .unwrap()
@@ -2150,7 +1888,6 @@ mod tests {
             .unwrap();
         assert!(!has_ext4_superblock(blank.to_str().unwrap()).unwrap());
 
-        // A device too small to hold a superblock probes negative, not error.
         let tiny = dir.join("tiny.img");
         std::fs::File::create(&tiny).unwrap().set_len(64).unwrap();
         assert!(!has_ext4_superblock(tiny.to_str().unwrap()).unwrap());
@@ -2185,15 +1922,12 @@ mod tests {
 
     #[test]
     fn mount_failed_beacon_is_two_lines_flattened_and_capped() {
-        // Multi-line reasons are flattened to one line.
         let payload = mount_failed_beacon("mount failed:\r\nEIO on /dev/vdb");
         assert_eq!(
             String::from_utf8(payload).unwrap(),
             "MOUNT_FAILED\nmount failed:  EIO on /dev/vdb\n"
         );
 
-        // Oversized reasons are capped on a char boundary; the payload stays
-        // two-line and well-formed.
         let long = "é".repeat(MOUNT_FAILED_REASON_MAX_BYTES); // 2 bytes per char
         let payload = String::from_utf8(mount_failed_beacon(&long)).unwrap();
         let reason = payload
@@ -2224,9 +1958,8 @@ mod tests {
         assert!(reason.chars().all(|c| c == 'é'));
     }
 
-    /// One test, not two: it mutates process-global state, so a sibling could
-    /// race it. Unprivileged, so it covers the no-op and the fallback; raising
-    /// the hard limit as pid-1 is proved by the VM boot itself.
+    /// One test, not two: it mutates process-global state, so a sibling could race it.
+    /// Unprivileged, so it covers the no-op and the fallback.
     #[test]
     fn the_open_file_limit_only_ever_goes_up() {
         let before = get_nofile_limit().unwrap();
@@ -2245,9 +1978,7 @@ mod tests {
         );
     }
 
-    /// The boot settings raise the shared inotify ceilings to the dev-machine
-    /// values and restrict the kernel log, all as paths relative to
-    /// `/proc/sys` (an absolute one would make `join` drop the root).
+    /// Paths are relative to `/proc/sys`: an absolute one would make `join` drop the root.
     #[test]
     fn the_boot_sysctls_widen_inotify_and_restrict_the_kernel_log() {
         let settings: std::collections::HashMap<_, _> = MICROVM_SYSCTLS.iter().copied().collect();
@@ -2267,8 +1998,6 @@ mod tests {
         );
     }
 
-    /// Each setting is written to its file under the root, and one the kernel
-    /// refuses (here, a missing file) is reported without stopping the rest.
     #[test]
     fn sysctls_are_written_under_the_root_past_a_failure() {
         let root = tempfile::tempdir().unwrap();

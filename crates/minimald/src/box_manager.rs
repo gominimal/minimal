@@ -32,12 +32,8 @@ pub use handle::{BoxControl, BoxManagerHandle, WeakBoxManagerHandle};
 pub struct BoxInfo {
     pub id: SessionId,
     pub name: Option<String>,
-    /// The absolute host path the session was built from. Surfaced through
-    /// `ListSessions` so a client can match sessions against the current
-    /// working directory without a per-session `GetSessionRecord` round-trip.
+    /// The absolute host path the session was built from.
     pub project_path: paths::HostAbsPath,
-    /// The session's lifecycle status, surfaced so a client picker can
-    /// render a state glyph.
     pub status: boxes::BoxState,
     pub attrs: Option<HostAttrs>,
 }
@@ -58,13 +54,11 @@ impl From<BoxKeyPredicate> for RecordPredicate {
     }
 }
 
-/// Transport / internal error when communicating with the sessions actor.
 type BoxManagerError = std::io::Error;
 
 /// A create refused because the VM host daemon gave the box no id.
-/// It rides inside a [`BoxManagerError`], so the `CreateSession`
-/// handler can tell it apart and answer the client with its text, in place
-/// of dropping the channel as it does for an internal failure.
+/// It rides inside a [`BoxManagerError`] so the `CreateSession` handler can answer the client
+/// with its text instead of dropping the channel, as it does for an internal failure.
 #[derive(Debug)]
 pub(crate) struct BoxIdNotMinted(String);
 
@@ -83,41 +77,28 @@ impl BoxIdNotMinted {
     }
 }
 
-/// NET-079's observability, for the create path's half of the refusal: how
-/// many creates this daemon has refused because a host-address box's
-/// declaration named rules the classifier cannot enforce while the host
-/// decided per box. Process-global like the fact it reads — the count is
-/// the daemon's, not a session's — and only counted here: a launch
-/// refused on the same ground is that launch's own refusal, logged beside
-/// the box it refused, never a create this counter saw.
+/// How many creates this daemon has refused because a host-address box's declaration named rules
+/// the classifier cannot enforce while the host decided per box. A launch refused on the same
+/// ground is logged beside its box and is not counted here.
 static REFUSED_UNENFORCEABLE_CREATES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Reads how many creates this daemon has refused over an unenforceable
-/// host-address declaration — the counter's surface, for a diagnostics
-/// pass or a test that wants the count itself rather than the log line
-/// each refusal also writes.
+/// Reads how many creates this daemon has refused over an unenforceable host-address declaration.
 pub(crate) fn refused_unenforceable_creates() -> u64 {
     REFUSED_UNENFORCEABLE_CREATES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The classifier tree and mount table a host-address create re-reads the
-/// host over, standing in for the real tree and the daemon's own mount table
-/// in a test that built a tree of its own. `None` in every production path.
+/// A test's classifier tree and mount table, read in place of the real ones. `None` in production.
 #[cfg(test)]
 pub(crate) static CREATE_CLASSIFIER_TREE_STANDIN: std::sync::Mutex<
     Option<(std::path::PathBuf, String)>,
 > = std::sync::Mutex::new(None);
 
-/// The cgroup a create reads the daemon in, standing in for
-/// `/proc/self/cgroup` in a test that moves the daemon. `None` in every
-/// production path.
+/// A test's cgroup for the daemon, read in place of `/proc/self/cgroup`. `None` in production.
 #[cfg(test)]
 pub(crate) static CREATE_OWN_CGROUP_STANDIN: std::sync::Mutex<Option<String>> =
     std::sync::Mutex::new(None);
 
-/// The daemon's cgroup as a create reads it: its
-/// own, read live, unless a test stood one in.
 fn create_own_cgroup() -> Option<String> {
     #[cfg(test)]
     if let Some(cgroup) = CREATE_OWN_CGROUP_STANDIN
@@ -130,9 +111,6 @@ fn create_own_cgroup() -> Option<String> {
     sandbox::classifier::own_cgroup_path()
 }
 
-/// The tree and mount table a create's re-read answers over: the constant
-/// tree every launch reads and the daemon's own mount table, read live
-/// (`None`), unless a test stood a tree in.
 fn create_classifier_tree() -> (std::path::PathBuf, Option<String>) {
     #[cfg(test)]
     if let Some((root, mountinfo)) = CREATE_CLASSIFIER_TREE_STANDIN
@@ -148,23 +126,15 @@ fn create_classifier_tree() -> (std::path::PathBuf, Option<String>) {
     )
 }
 
-/// The host's classifier fact a create answers over. Another
-/// mode's box reads the node fact as it stands. A host-address create reads
-/// it too, unless the stored fact says the probe could not read the table
-/// or the daemon was not in its leaf: those are the causes a later read can
-/// clear without anything on the host changing (the placement unit places a
-/// daemon whose start outran it), so the create re-reads the host rather
-/// than answer from a stale read.
-/// A re-read that does not run keeps the stored fact. A host-address create
-/// also re-reads when the daemon stands in another cgroup than the one the
-/// fact was read in (gominimal/inbox#1054: `min finalize-install` placed a
-/// running daemon after its start-up reading), so it never answers in the
-/// second before the daemon's own cgroup watch would notice the move; when
-/// that re-read fails, the create goes on to the probe-unreadable retry
-/// below rather than answer the stale fact as re-read.
-// The create lines carry the fact as `host_fact`, never as
-// `host_ip_enforcement`: that field marks the per-launch classifier record,
-// and readers of the log take every line with it as a launch decision.
+/// The host's classifier fact a create answers over. A box of another mode reads the node fact
+/// as it stands. A host-address create re-reads the host when the stored fact says the probe
+/// could not read the table or the daemon was not in its leaf, because a later read can clear
+/// those causes without anything on the host changing. It also re-reads when the daemon is in
+/// another cgroup than the one the fact was read in, so it never answers in the interval before
+/// the daemon's cgroup watch notices the move. A re-read that does not run keeps the stored fact.
+// The create lines carry the fact as `host_fact`, never as `host_ip_enforcement`: that field
+// marks the per-launch classifier record, and readers of the log take every line with it as a
+// launch decision.
 async fn create_host_ip_fact(
     network: boxes::NetworkMode,
     session_name: &str,
@@ -240,22 +210,10 @@ async fn create_host_ip_fact(
     }
 }
 
-/// Assemble a [`boxes::Record`] from the out-of-band session
-/// config and the SSH-supplied username, then validate its policy.
-/// Returns `Err(io::InvalidInput)` if the policy is incompatible
-/// with the network mode (R2.1) — so an invalid session is never
-/// written to the store. The `id` field is left as `nil`; the store
-/// mints the record's box id at `create` time.
-///
-/// The `CreateSession` handler always persists the record as
-/// `Pending`; the session actor's create flow promotes it to
-/// `Active` once composition finalizes.
-///
-/// The daemon stamps the box's type, parent and project root here:
-/// `box_type` is the creating verb's, `parent` is `parent`, which
-/// the caller derives from the creating connection and never from the
-/// request, and `project_root` is the project root the client resolved,
-/// or the project path when an older client sends no root.
+/// Assembles a [`boxes::Record`] and validates its policy, so a policy incompatible with the
+/// network mode fails with `InvalidInput` before anything reaches the store. The `id` is `nil`
+/// because the store mints the box id at `create` time. The caller derives `parent` from the
+/// creating connection, never from the request.
 fn build_record(
     config: minimald_rpc::BoxConfig,
     username: Option<String>,
@@ -263,9 +221,8 @@ fn build_record(
     box_type: &str,
     parent: Option<SessionId>,
 ) -> Result<boxes::Record, std::io::Error> {
-    // BEP-007: a delivery's variable is written into the box's environment
-    // and into the file its shell sources, so a name that is not a POSIX
-    // variable name is refused here and never reaches the store.
+    // A delivery's variable is written into the box's environment and into the file its shell
+    // sources, so a name that is not a POSIX variable name is refused before the store.
     if let Some(delivery) = config.sealed_deliveries.iter().find(|delivery| {
         boxes::core::primitives::StrictVarName::try_new(delivery.variable.as_str()).is_err()
     }) {
@@ -281,9 +238,7 @@ fn build_record(
         id: SessionId::nil(),
         name: config.name,
         username,
-        // The root the client resolved from the project's `minimal.toml`.
-        // A client that predates the field sends none: the working path is
-        // the best root the daemon has then.
+        // A client that sends no root falls back to the working path.
         project_root: Some(
             config
                 .project_root
@@ -292,34 +247,24 @@ fn build_record(
         project_path: config.project_path,
         network: config.network,
         policy: config.policy,
-        // The handed addresses ride the record: the attach path reads the
-        // switch address back out of it, so a re-attach — after a restart
-        // included — reuses the address the host table still holds instead
-        // of drawing a new one the row would not match.
+        // The attach path reads the switch address back from the record, so a re-attach after a
+        // restart reuses the address the host table still holds.
         box_addresses: config.box_addresses,
-        // Task runs attach at these, one run per address, so the in-VM
-        // daemon draws nothing for a task either.
         task_addresses: config.task_addresses,
         status,
         reason: None,
         exit_code: None,
         signal: None,
         hooks_enabled: config.hooks_enabled,
-        // Daemon-owned from its first line: a create holds no launch's
-        // outcome to record, and the key a client might assert in `attrs`
-        // is stripped above, so only a launch ever writes this field.
+        // Only a launch writes this field.
         host_ip_enforcement: None,
-        // The id the host's row of the box holds, beside its addresses.
         box_id: config.box_id,
-        // Daemon-owned as well: only a launch binds the box's host-side row.
+        // Only a launch binds the box's host-side row.
         host_row_bound: false,
         bound_ports: std::collections::BTreeSet::new(),
-        // Written by the create itself, never later: a box that ends with
-        // its run is marked from its first record, so no restart can land
-        // in a window where it reads as a plain session.
+        // Set at create so no restart can see a box that ends with its run as a plain session.
         ends_with_run: config.ends_with_run,
-        // BEP-007: the grants' sealed values ride the record, so every host
-        // launch of the box, after a daemon restart included, places them.
+        // Kept on the record so every host launch, after a daemon restart too, places them.
         sealed_deliveries: config.sealed_deliveries,
         host_trusted_cas: config.host_trusted_cas,
         infrastructure_cas: Vec::new(),
@@ -337,18 +282,15 @@ fn build_record(
     Ok(record)
 }
 
-/// Encapsulates the return channel for messages back from the actor.
 #[derive(Debug)]
 pub(crate) struct Responder<T>(oneshot::Sender<Result<T, BoxManagerError>>);
 
 impl<T> Responder<T> {
-    /// Constructs both ends of the return channel.
     pub(crate) fn channel() -> (Self, oneshot::Receiver<Result<T, BoxManagerError>>) {
         let (send, recv) = oneshot::channel();
         (Self(send), recv)
     }
 
-    /// Awaits the provided future, transmitting its result to the caller.
     pub(crate) async fn handle<F>(self, fut: F)
     where
         F: Future<Output = Result<T, BoxManagerError>>,
@@ -357,58 +299,46 @@ impl<T> Responder<T> {
     }
 }
 
-/// CreateSession payload — boxed so it doesn't dominate
-/// `ManagerMessage`'s size (the variant carries a full session
-/// config; other variants are just a few words).
+/// `CreateSession` payload. Boxed so the full config does not dominate the size of
+/// `ManagerMessage`.
 #[derive(Debug)]
 struct CreateSessionMsg {
     config: minimald_rpc::BoxConfig,
-    /// Authenticated SSH username, supplied by the RPC handler from
-    /// the SSH connection context (never the client).
+    /// Authenticated SSH username, taken from the SSH connection, never from the client.
     username: Option<String>,
-    /// The creating connection's liveness, see
-    /// [`BoxManagerHandle::create_session_by`].
+    /// The creating connection's liveness, see [`BoxManagerHandle::create_session_by`].
     creator: Option<std::sync::Weak<()>>,
     responder: Responder<SessionId>,
 }
 
-/// A create that carries the box's spec: the create itself and
-/// the spec the client sent on its request.
+/// A create that carries the spec the client sent on its request.
 #[derive(Debug)]
 struct CreateBoxMsg {
     create: CreateSessionMsg,
     spec: Option<serde_json_lenient::Value>,
-    /// Whether the create asks for a fresh instance: the box is
-    /// named `<name>-<n>` and never refused for a held name.
+    /// The box is named `<name>-<n>` and never refused for a held name.
     fresh: bool,
-    /// Where a created box's host-address fact goes: the one the create's
-    /// own gate read ([`create_host_ip_fact`]), so the reply states what
-    /// this create saw rather than whatever the global fact reads later.
+    /// Receives the fact the create's own gate read ([`create_host_ip_fact`]), so the reply states
+    /// what this create saw rather than what the global fact reads later.
     fact: Option<
         tokio::sync::oneshot::Sender<(crate::box_runtime::HostIpEnforcementFact, CreatedName)>,
     >,
 }
 
-/// The refusal of a create whose name another box has, in any state.
-/// It names the holder, as a rename's refusal does,
-/// and the rename command that frees the name. The reply
-/// names the holder only to a caller who may read it ([`Self::creator`]).
+/// The refusal of a create whose name another box has, in any state. The reply names the holder
+/// only to a caller who may read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldNameRefusal {
-    /// The name the create asked for.
     pub(crate) name: String,
-    /// The box that has it.
     pub(crate) holder: SessionId,
     /// The holder's name, with the case it was given.
     pub(crate) holder_name: String,
     /// The holder's state word (`running`, `stopped`, ...).
     pub(crate) state: &'static str,
-    /// The holder's creator, as read from its record.
     pub(crate) creator: HolderCreator,
 }
 
 impl HeldNameRefusal {
-    /// The exit code of the refusal.
     pub(crate) fn exit_code(&self) -> i32 {
         boxes::box_name::REFUSAL_EXIT_CODE
     }
@@ -437,33 +367,26 @@ impl std::error::Error for HeldNameRefusal {}
 /// The name a create gave its box, for the create's reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CreatedName {
-    /// The name the box took.
     pub(crate) name: Option<String>,
     /// The derived name the box did not get, when it was taken.
     pub(crate) not_taken: Option<NotTakenName>,
 }
 
-/// A derived name a create did not get, with the reason, and
-/// the creator of the box that has it. The reply names that box only to
-/// a caller who may read it.
+/// A derived name a create did not get. The reply names the holder only to a caller who may read
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotTakenName {
-    /// The name the create derived first.
     pub(crate) name: String,
-    /// Why the box did not get it.
     pub(crate) reason: boxes::box_name::DerivedNameTaken,
-    /// The creator of the box that has the name, as read from its record.
     pub(crate) holder_creator: HolderCreator,
 }
 
-/// The creator of the box that holds a derived name, as the create read
-/// it back. A record that was not read is kept apart from one that records
-/// no creator, so the reply never names a holder it could not check.
+/// The creator of the box that holds a derived name, as read back from its record. An unread
+/// record is kept apart from one with no creator, so the reply never names a holder it could not
+/// check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HolderCreator {
-    /// The record was read and names this SSH user as its creator.
     User(String),
-    /// The record was read and records no creator.
     NoCreator,
     /// The record is gone or could not be read, or the name has no holder.
     Unread,
@@ -472,7 +395,6 @@ pub(crate) enum HolderCreator {
 /// Where a new box's name came from, for the create's log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NameSource {
-    /// The request's name, as the client wrote it.
     Request,
     /// Derived from the project name and the entry.
     Derived,
@@ -488,7 +410,6 @@ impl NameSource {
 }
 
 impl NameSource {
-    /// The origin a record keeps for a name from this source.
     const fn origin(self) -> boxes::NameOrigin {
         match self {
             Self::Request => boxes::NameOrigin::Written,
@@ -497,9 +418,8 @@ impl NameSource {
     }
 }
 
-/// The name fields a create stamps on its record:
-/// the name's origin, the project name and the entry. The
-/// daemon reads them from the request and the stored spec at creation.
+/// The name fields a create stamps on its record: the name's origin, the project name and the
+/// entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RecordNaming {
     project_name: String,
@@ -508,9 +428,7 @@ struct RecordNaming {
 }
 
 impl RecordNaming {
-    /// The fields for a create of `config` with `spec`, named from
-    /// `source`. The project name is the one a derived name uses, also
-    /// when the request wrote the name.
+    /// The project name is the one a derived name uses, also when the request wrote the name.
     fn of(
         config: &minimald_rpc::BoxConfig,
         spec: Option<&serde_json_lenient::Value>,
@@ -527,7 +445,6 @@ impl RecordNaming {
         }
     }
 
-    /// Writes the fields onto `record`.
     fn stamp(self, record: &mut boxes::Record) {
         record.project_name = Some(self.project_name);
         record.entry = self.entry;
@@ -535,10 +452,7 @@ impl RecordNaming {
     }
 }
 
-/// What a derived box name comes from: the project
-/// name the request carries, else the project root directory's name, and
-/// the stored spec, whose `entry` names the entry. A sent project name is
-/// never overridden by a path, and the spec's `[box] name` is never read.
+/// A sent project name is never overridden by a path, and the spec's `[box] name` is never read.
 /// The client derives the same name through the same functions.
 fn derived_name_of(
     config: &minimald_rpc::BoxConfig,
@@ -547,17 +461,15 @@ fn derived_name_of(
     boxes::box_name::DerivedName::new(&request_project(config), spec)
 }
 
-/// The project name a create's derived name uses: the name the request
-/// carries, else the project root directory's name, else `box`.
+/// The project name a create's derived name uses: the name the request carries, else the project
+/// root directory's name, else `box`.
 fn request_project(config: &minimald_rpc::BoxConfig) -> String {
-    // A client that predates `project_root` sends none, and the record
-    // takes `project_path` as the root, so the name does too.
+    // The record falls back to `project_path` as the root, so the name does too.
     let root = config.project_root.as_ref().unwrap_or(&config.project_path);
     boxes::box_name::request_project_name(config.project_name.as_deref(), Some(root.as_str()))
 }
 
-/// The refusal of a create whose project name is not a DNS label.
-/// The name is never converted. Exits 3.
+/// The refusal of a create whose project name is not a DNS label. The name is never converted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectNameRefusal {
     /// The project name the request carried, as written.
@@ -565,11 +477,9 @@ pub(crate) struct ProjectNameRefusal {
 }
 
 impl ProjectNameRefusal {
-    /// The exit code of the refusal: 3, a configuration error.
+    /// A configuration error.
     pub(crate) const EXIT_CODE: i32 = 3;
 
-    /// The refusal of `config`'s project name, when it carries one that is
-    /// not a DNS label.
     fn of(config: &minimald_rpc::BoxConfig) -> Option<Self> {
         let value = config.project_name.as_deref()?;
         (!boxes::box_name::is_dns_label(value)).then(|| Self {
@@ -592,10 +502,8 @@ impl std::fmt::Display for ProjectNameRefusal {
 
 impl std::error::Error for ProjectNameRefusal {}
 
-/// The name a create gives its box: the request's name exactly
-/// as written, else the name derived from the project and the entry. A
-/// box's name is never read from its spec, and every creator gets the
-/// same rule.
+/// The request's name exactly as written, else the name derived from the project and the entry.
+/// A box's name is never read from its spec.
 fn creation_name(
     config: &minimald_rpc::BoxConfig,
     spec: Option<&serde_json_lenient::Value>,
@@ -609,9 +517,8 @@ fn creation_name(
     }
 }
 
-/// The name of a fresh instance of `base`: `<base>-<n>`, with
-/// the smallest positive `n` that no name in `retained` uses under ASCII
-/// case. Answers the name and its `n`.
+/// The name of a fresh instance of `base`: `<base>-<n>`, with the smallest positive `n` that no
+/// name in `retained` uses under ASCII case. Answers the name and its `n`.
 fn fresh_instance_name<'a>(
     base: &str,
     retained: impl IntoIterator<Item = &'a str>,
@@ -625,8 +532,7 @@ fn fresh_instance_name<'a>(
                 return None;
             }
             let tail = &name[prefix.len()..];
-            // `dev-01` is not `dev-1`: only the plain spelling of `n`
-            // counts as using it.
+            // `dev-01` is not `dev-1`: only the plain spelling of `n` counts as using it.
             if tail.starts_with('0') {
                 return None;
             }
@@ -640,10 +546,8 @@ fn fresh_instance_name<'a>(
 }
 
 impl BoxManagerHandle {
-    /// [`Self::create_session_by`] for a create request that carries the
-    /// box's spec. The manager checks the spec before it files
-    /// the record, and writes it beside the record before the box's actor
-    /// starts. A create whose spec is refused files nothing.
+    /// [`Self::create_session_by`] for a create request that carries the box's spec. A create
+    /// whose spec is refused files nothing.
     pub async fn create_box_with_spec(
         &self,
         config: minimald_rpc::BoxConfig,
@@ -655,10 +559,9 @@ impl BoxManagerHandle {
             .await
     }
 
-    /// [`Self::create_box_with_spec`] for a create that asks for a fresh
-    /// instance. The box is named `<name>-<n>`, with the smallest
-    /// `n` no retained record on this host uses, whether or not a running
-    /// box holds `<name>`. A request with `fresh_instance` set reaches this.
+    /// [`Self::create_box_with_spec`] for a create that asks for a fresh instance. The box is
+    /// named `<name>-<n>`, with the smallest `n` no retained record on this host uses, whether or
+    /// not a running box holds `<name>`.
     pub async fn create_fresh_box_with_spec(
         &self,
         config: minimald_rpc::BoxConfig,
@@ -670,11 +573,9 @@ impl BoxManagerHandle {
             .await
     }
 
-    /// [`Self::create_box_with_spec`], or the fresh-instance create when
-    /// `fresh` is set, that also returns the host-address fact the create's
-    /// own gate read. The create reply states this fact, never a later read
-    /// of the global one, which another create or launch may have refreshed
-    /// in between.
+    /// [`Self::create_box_with_spec`], or the fresh-instance create when `fresh` is set, that also
+    /// returns the host-address fact the create's own gate read. The reply states this fact, not
+    /// a later read of the global one, which another create or launch may have refreshed.
     pub(crate) async fn create_box_reporting_fact(
         &self,
         config: minimald_rpc::BoxConfig,
@@ -732,12 +633,8 @@ impl BoxManagerHandle {
 }
 
 impl BoxManagerHandle {
-    /// Every retained box record on this host, in any state, in box id
-    /// order. With `project_root`, only the records whose
-    /// project root, as the create recorded it, is that one. The daemon
-    /// start gives a record that predates the field the project path it
-    /// carries as its project root, so such a box is in its project's
-    /// scoped listing too.
+    /// Every retained box record on this host, in any state, in box id order. With
+    /// `project_root`, only the records whose recorded project root is that one.
     pub async fn list_boxes(
         &self,
         project_root: Option<&paths::HostAbsPath>,
@@ -779,12 +676,9 @@ impl BoxManagerHandle {
         .await
     }
 
-    /// The record id of each box in `listed`, in order. A listing reports
-    /// a record's `box_id` where it has one (a VM guest's differs from its
-    /// `id`), so each id resolves as a `box_id` first and as an `id` second,
-    /// as [`show_box`](Self::show_box) resolves it. An id no record names
-    /// stays as it is. The registry and the live attributes are keyed by the
-    /// record id.
+    /// The record id of each box in `listed`, in order. A listing reports a record's `box_id`
+    /// where it has one (a VM guest's differs from its `id`), so each id resolves as a `box_id`
+    /// first and as an `id` second. An id no record names stays as it is.
     pub async fn record_ids(
         &self,
         listed: &[SessionId],
@@ -807,11 +701,9 @@ impl BoxManagerHandle {
             .collect())
     }
 
-    /// One box record with its state, the identity the box runs under and
-    /// its live execs. `id` is the id a listing reports: it
-    /// resolves as a record's `box_id` first and as its `id` second, so
-    /// every id [`list_boxes`](Self::list_boxes) prints reads back here.
-    /// `None` for an id no retained record names. It starts no actor.
+    /// One box record with its state, identity and live execs. `id` resolves as a record's
+    /// `box_id` first and as its `id` second, so every id [`list_boxes`](Self::list_boxes) prints
+    /// reads back here. `None` for an id no retained record names. It starts no actor.
     pub async fn show_box(
         &self,
         id: SessionId,
@@ -830,8 +722,7 @@ impl BoxManagerHandle {
             let records = recv
                 .await
                 .expect("corresponding sessions manager is dead")?;
-            // The listing reports `box_id` where a record has one (a VM
-            // guest's differs from its `id`), so that key wins.
+            // The listing reports `box_id` where a record has one, so that key wins.
             let record = records
                 .iter()
                 .find(|(record, _)| record.box_id == Some(id))
@@ -841,7 +732,7 @@ impl BoxManagerHandle {
             let Some((record, traits)) = record else {
                 return Ok(None);
             };
-            // BOX-159: the disk a reap frees, for a box a reap can take.
+            // The disk a reap frees, for a box a reap can take.
             let disk_bytes = if is_ended(record) {
                 self.box_disk_bytes(record).await
             } else {
@@ -855,16 +746,13 @@ impl BoxManagerHandle {
                     traits.lifetime.clone(),
                     traits.type_root.clone(),
                 ),
-                // BOX-140: no host this daemon runs on is enrolled with a
-                // Gatehouse, so every box reports the identity none.
+                // No host this daemon runs on is enrolled with a Gatehouse, so every box reports
+                // the identity none.
                 identity: minimald_rpc::BoxIdentity::None,
-                // BOX-159: each exec running in the box, from the execs this
-                // daemon started under an id.
                 live_execs: crate::exec::live_execs(record.id),
                 disk_bytes,
-                // NET-169: a host-address box with no addresses for its
-                // builds, which `min` asks the VM host daemon to register at
-                // the box's next attach or restart.
+                // A host-address box with no addresses for its builds. `min` asks the VM host
+                // daemon to register them at the box's next attach or restart.
                 missing_build_row: record.network == boxes::NetworkMode::HostNet
                     && record.task_addresses.is_empty(),
                 // A box from before 0.8 has no stored spec.
@@ -875,11 +763,9 @@ impl BoxManagerHandle {
         .await
     }
 
-    /// The bytes on disk that a reap of the box `record` names frees,
-    /// measured off the manager loop, so a large box
-    /// does not hold up other requests. `None` when the box cannot be
-    /// measured: the daemon log names the box and the error, and no figure
-    /// stands in for it.
+    /// The bytes a reap of `record`'s box frees, measured off the manager loop so a large box does
+    /// not hold up other requests. `None` when the box cannot be measured, and the log names the
+    /// box and the error.
     async fn box_disk_bytes(&self, record: &boxes::Record) -> Option<u64> {
         let box_id = record.box_id.unwrap_or(record.id);
         let (send, recv) = Responder::channel();
@@ -921,10 +807,9 @@ impl BoxManagerHandle {
 }
 
 impl BoxManagerHandle {
-    /// The built-in root of `record`'s type, as a listing reports it
-    /// ([`listed_type_root`]), reading the box's stored spec for a project
-    /// type. A built-in type needs no read. A spec that cannot be read
-    /// gives `None`, and the detail goes to the log.
+    /// The built-in root of `record`'s type, as a listing reports it ([`listed_type_root`]). Only a
+    /// project type reads the stored spec. A spec that cannot be read gives `None`, and the detail
+    /// goes to the log.
     async fn stored_type_root(&self, record: &boxes::Record) -> Option<String> {
         if let Some(root) = listed_type_root(record, None) {
             return Some(root);
@@ -963,10 +848,9 @@ impl BoxManagerHandle {
         }
     }
 
-    /// The spec box `id` was created with: the stored copy beside its
-    /// record, for `GetBoxSpec`. `id` resolves as
-    /// [`Self::show_box`] resolves it. `None` for an id no retained record
-    /// names. `Some(None)` for a box with no stored spec.
+    /// The spec box `id` was created with, from the stored copy beside its record. `id` resolves
+    /// as [`Self::show_box`] resolves it. `None` for an id no retained record names. `Some(None)`
+    /// for a box with no stored spec.
     ///
     /// # Errors
     ///
@@ -1022,8 +906,7 @@ impl BoxManagerHandle {
         .await
     }
 
-    /// The retained record that `id` names, read as [`Self::show_box`]
-    /// reads it: as a record's `box_id` first and as its `id` second.
+    /// Resolves `id` as a record's `box_id` first and as its `id` second.
     async fn retained_record(
         &self,
         id: SessionId,
@@ -1041,13 +924,10 @@ impl BoxManagerHandle {
             .cloned())
     }
 
-    /// Reaps the box `id`: deletes its record, its events
-    /// and its filesystem, runs its `on_destroy` hooks and
-    /// releases the address and the name it holds. A `stopped` or `exited`
-    /// box is reaped. A `running` box is refused and left running, unless
-    /// `force` is set: then the box is stopped as a forced [`Self::stop_box`]
-    /// stops it, and reaped after. Nothing reaps a box but this call and
-    /// [`Self::prune_boxes`].
+    /// Reaps the box `id`: deletes its record, events and filesystem, runs its `on_destroy`
+    /// hooks and releases the address and the name it holds. A `running` box is refused and left
+    /// running, unless `force` is set: then it is stopped as a forced [`Self::stop_box`] stops it,
+    /// and reaped after.
     ///
     /// # Errors
     ///
@@ -1072,7 +952,6 @@ impl BoxManagerHandle {
         self.reap_record(record, force).await
     }
 
-    /// [`Self::reap_box`] for a record already read, in a span of its own.
     async fn reap_record(
         &self,
         record: boxes::Record,
@@ -1119,12 +998,9 @@ impl BoxManagerHandle {
         .await
     }
 
-    /// The reap itself. A forced reap stops a running box at once first.
-    /// A forced reap of a box whose resume is in flight waits for the
-    /// resume to end, for at most [`REAP_RESUME_WAIT`], and then reaps the
-    /// box in the state the resume left it: it stops a box the resume
-    /// started. It does not cancel the resume. A reap that is not forced
-    /// refuses such a box at once.
+    /// A forced reap of a box whose resume is in flight waits for the resume to end, for at most
+    /// [`REAP_RESUME_WAIT`], then stops a box the resume started and reaps it. It does not cancel
+    /// the resume. A reap that is not forced refuses such a box at once.
     async fn reap_record_now(
         &self,
         mut record: boxes::Record,
@@ -1147,8 +1023,7 @@ impl BoxManagerHandle {
                     Ok(ending) => {
                         tracing::info!(session_id = %key, ending = ?ending, "reap: the forced stop ended the box");
                     }
-                    // The box ended between the read and the stop. The reap
-                    // below reads the state it ended in.
+                    // The box ended between the read and the stop.
                     Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
                     Err(e) => return Err(e),
                 }
@@ -1199,14 +1074,11 @@ impl BoxManagerHandle {
         }
     }
 
-    /// Hands the name row that the reaped box `reaped` held to the next
-    /// retained box with the same name, and returns once
-    /// the manager did it. The manager first makes sure the reaped box no
-    /// longer holds the row, and then picks the successor and registers it
-    /// in the same step, so a reap or a resume that lands between the two
-    /// cannot leave the name with no row while a box with it is retained.
-    /// A failure here does not fail the reap: the daemon log names it.
-    /// Answers with the box that took the row, or `None` when no box did.
+    /// Hands the name row that the reaped box `reaped` held to the next retained box with the
+    /// same name. The manager picks the successor and registers it in one step, so a reap or a
+    /// resume in between cannot leave the name with no row while a box with it is retained. A
+    /// failure does not fail the reap, and the log names it. Answers with the box that took the
+    /// row, or `None`.
     #[cfg(target_os = "linux")]
     async fn hand_over_name(
         &self,
@@ -1230,18 +1102,12 @@ impl BoxManagerHandle {
         recv.await.ok().and_then(Result::ok).flatten()
     }
 
-    /// Reaps every `stopped` or `exited` box that matches all the given
-    /// selectors, and answers with each box it reaped and each
-    /// one it matched and did not reap. `older_than` matches a box that
-    /// entered `stopped` or `exited` at least that long ago, as the `ts` of
-    /// its last `exited` event says. A box with no `exited` event never
-    /// matches it. `parent` matches a box whose parent is that box. A box
-    /// in any other state never matches. Each reap is a
-    /// [`Self::reap_box`] that is not forced, so a box that resumes after
-    /// the match is refused, not reaped. Unless `force`, a box that holds
-    /// work a reap deletes, or whose work cannot be checked, is kept, as
-    /// `min box rm` keeps it, and named in the answer's `kept`
-    /// (gominimal/minimal#4276).
+    /// Reaps every `stopped` or `exited` box that matches all the given selectors, and answers
+    /// with each box it reaped and each it matched and did not reap. `older_than` matches a box
+    /// whose last `exited` event is at least that old, so a box with no `exited` event never
+    /// matches. Each reap is a [`Self::reap_box`] that is not forced, so a box that resumes after
+    /// the match is refused, not reaped. Unless `force`, a box that holds work a reap deletes, or
+    /// whose work cannot be checked, is kept and named in the answer's `kept`.
     ///
     /// # Errors
     ///
@@ -1257,16 +1123,10 @@ impl BoxManagerHandle {
             .await
     }
 
-    /// The box a prune keeps instead of reaping `record`, or `None` when
-    /// the reap may go ahead (gominimal/minimal#4276). The box's workspace
-    /// is checked as a `SessionDelta` for the box checks it, the check
-    /// `min box rm` makes: a box whose answer is not
-    /// [`minimald_rpc::SessionDeltaResponse::nothing_at_risk`] is kept, with
-    /// the answer. The check gets `rm`'s bound, [`PRUNE_CHECK_TIMEOUT`],
-    /// or what is left of `budget` when that is less, and the time it
-    /// takes comes off `budget`. A check that runs out reads as one that
-    /// could not be made, so the box is kept. Once `budget` is spent, the
-    /// box is kept unchecked and marked `out_of_time`.
+    /// The box a prune keeps instead of reaping `record`, or `None` when the reap may go ahead.
+    /// The check is the one `min box rm` makes, bounded by [`PRUNE_CHECK_TIMEOUT`] or what is left
+    /// of `budget`. A check that runs out reads as one that could not be made. Once `budget` is
+    /// spent, the box is kept unchecked and marked `out_of_time`.
     async fn prune_keeps(
         &self,
         record: &boxes::Record,
@@ -1311,10 +1171,8 @@ impl BoxManagerHandle {
         })
     }
 
-    /// Whether the box `record` names entered `stopped` or `exited` at
-    /// least `older_than` before `now`, for a prune's age selector.
-    /// A box with no `exited` event, or whose events cannot be
-    /// read, does not match, and the daemon log names it.
+    /// A box with no `exited` event, or whose events cannot be read, does not match, and the log
+    /// names it.
     async fn ended_long_enough(
         &self,
         record: &boxes::Record,
@@ -1351,8 +1209,7 @@ impl BoxManagerHandle {
         }
     }
 
-    /// [`Self::prune_boxes`] with `now` as the time that `older_than`
-    /// counts back from.
+    /// [`Self::prune_boxes`] with `now` as the time `older_than` counts back from.
     pub(crate) async fn prune_boxes_at(
         &self,
         older_than: Option<std::time::Duration>,
@@ -1416,11 +1273,8 @@ impl BoxManagerHandle {
         .await
     }
 
-    /// The records a prune with these selectors reaps, in box id order:
-    /// every `stopped` or `exited` box that matches all the
-    /// given selectors. [`Self::prune_boxes_at`] reaps them and
-    /// [`Self::preview_prune_at`] lists them, so the two match the same
-    /// boxes.
+    /// The records a prune with these selectors reaps, in box id order. [`Self::prune_boxes_at`]
+    /// and [`Self::preview_prune_at`] both use it, so they match the same boxes.
     async fn prune_candidates(
         &self,
         older_than: Option<std::time::Duration>,
@@ -1449,10 +1303,9 @@ impl BoxManagerHandle {
         Ok(matched)
     }
 
-    /// Lists every box that [`Self::prune_boxes`] with the same selectors
-    /// reaps, with the disk each one holds, and reaps none. A
-    /// box whose disk cannot be measured is listed with no figure. A box
-    /// the prune would keep is in `kept`, as [`Self::prune_boxes`] keeps it.
+    /// Lists every box that [`Self::prune_boxes`] with the same selectors reaps, with the disk
+    /// each holds, and reaps none. A box whose disk cannot be measured has no figure. A box the prune
+    /// would keep is in `kept`.
     ///
     /// # Errors
     ///
@@ -1467,8 +1320,7 @@ impl BoxManagerHandle {
             .await
     }
 
-    /// [`Self::preview_prune`] with `now` as the time that `older_than`
-    /// counts back from.
+    /// [`Self::preview_prune`] with `now` as the time `older_than` counts back from.
     pub(crate) async fn preview_prune_at(
         &self,
         older_than: Option<std::time::Duration>,
@@ -1525,8 +1377,7 @@ impl BoxManagerHandle {
     }
 }
 
-/// Whether `record` is `stopped` or `exited`: a box a reap that is not
-/// forced can take.
+/// Whether `record` is `stopped` or `exited`: a box a reap that is not forced can take.
 fn is_ended(record: &boxes::Record) -> bool {
     matches!(
         record.state(),
@@ -1535,9 +1386,8 @@ fn is_ended(record: &boxes::Record) -> bool {
     )
 }
 
-/// Whether `record` is a prune candidate: it is `stopped` or
-/// `exited`, and it matches the `parent` selector when one is given. The
-/// `older_than` selector needs the record's events, so
+/// Whether `record` is a prune candidate: `stopped` or `exited`, and matching `parent` when one is
+/// given. The `older_than` selector needs the record's events, so
 /// [`BoxManagerHandle::prune_boxes_at`] checks it after this one.
 fn prune_matches(record: &boxes::Record, parent: Option<SessionId>) -> bool {
     if !is_ended(record) {
@@ -1546,8 +1396,7 @@ fn prune_matches(record: &boxes::Record, parent: Option<SessionId>) -> bool {
     parent.is_none_or(|parent| record.parent == Some(parent))
 }
 
-/// When the box entered `stopped` or `exited`: the `ts` of the last
-/// `exited` event in `events`. `None` when no `exited` event is there.
+/// The `ts` of the last `exited` event in `events`, if any.
 fn ended_at(events: &[BoxEvent]) -> Option<std::time::SystemTime> {
     events
         .iter()
@@ -1556,8 +1405,6 @@ fn ended_at(events: &[BoxEvent]) -> Option<std::time::SystemTime> {
         .map(|event| std::time::UNIX_EPOCH + std::time::Duration::from_millis(event.ts))
 }
 
-/// The refusal of a stop of the box `id` while its create is still in
-/// flight: its record is `pending` or `materializing` (#4279).
 fn still_being_created_stop_refusal(id: SessionId) -> String {
     format!(
         "Box `{id}` {} Run `min box stop {id}` again once `min ls` shows it running.",
@@ -1577,13 +1424,10 @@ fn unknown_box(id: SessionId) -> BoxManagerError {
     )
 }
 
-/// A record as a listing reports it: its identity fields and its
-/// state as BOX-011 spells it. A `stopped` or `exited` record whose stored
-/// ending is not a row of the BOX-011 table reports its status with the
-/// stored `reason`, `exit_code` and `signal` as they are.
-/// `pty_enabled` is whether the box has a terminal ([`record_has_pty`]).
-/// `type_root` is the built-in type its type is built on
-/// ([`listed_type_root`]).
+/// A record as a listing reports it. A `stopped` or `exited` record whose stored ending is not a
+/// known state reports its status with the stored `reason`, `exit_code` and `signal` as they
+/// are. `pty_enabled` is whether the box has a terminal ([`record_has_pty`]). `type_root` is the
+/// built-in type its type is built on ([`listed_type_root`]).
 fn box_listing_entry(
     record: &boxes::Record,
     pty_enabled: bool,
@@ -1637,10 +1481,8 @@ fn box_listing_entry(
     }
 }
 
-/// Whether a box has a terminal: its stored spec sets
-/// `io.pty_enabled`, as the PTY check of a resume reads it. A box
-/// filed with no spec has only its Box Type to go by, and a session has a
-/// terminal, as the resume reads it too.
+/// Whether a box has a terminal, as a resume reads it: its stored spec sets `io.pty_enabled`. A
+/// box filed with no spec goes by its Box Type, and a session has a terminal.
 pub(crate) fn record_has_pty(record: &boxes::Record, stored_spec: Option<&[u8]>) -> bool {
     match stored_spec {
         Some(bytes) => crate::box_runtime::stored_spec_sets_pty(bytes),
@@ -1654,20 +1496,18 @@ pub(crate) fn record_has_pty(record: &boxes::Record, stored_spec: Option<&[u8]>)
 /// What a listing reads from a box's stored spec beside its record.
 #[derive(Debug, Clone)]
 pub(crate) struct ListedTraits {
-    /// Whether the box has a terminal ([`record_has_pty`]).
+    /// See [`record_has_pty`].
     pub pty: bool,
-    /// The `box.lifetime` its stored spec sets ([`stored_spec_lifetime`]).
+    /// See [`stored_spec_lifetime`].
     pub lifetime: Option<String>,
-    /// The built-in type the box's type is built on ([`listed_type_root`]).
+    /// See [`listed_type_root`].
     pub type_root: Option<String>,
 }
 
-/// The built-in type a box's type is built on, so a type noun
-/// lists the boxes of the types that extend it (BCLI-030; owner ruling
-/// 2026-12-03, gominimal/minimal#3997). A built-in type is its own root.
-/// A project type takes the root its stored spec names, as admission read
-/// it. `None` for a record with no type, and for a project type
-/// whose stored spec is missing or names no built-in root.
+/// The built-in type a box's type is built on, so a type noun lists the boxes of the types that
+/// extend it. A built-in type is its own root. A project type takes the root its stored spec
+/// names. `None` for a record with no type, and for a project type whose stored spec is missing
+/// or names no built-in root.
 pub(crate) fn listed_type_root(
     record: &boxes::Record,
     stored_spec: Option<&[u8]>,
@@ -1682,9 +1522,8 @@ pub(crate) fn listed_type_root(
         .map(|(_, root)| root.to_owned())
 }
 
-/// The `box.lifetime` a box's stored spec sets, such as `until_stopped`.
-/// `None` for a box filed with no spec, a spec that sets none,
-/// and bytes that are not a JSON object.
+/// The `box.lifetime` a box's stored spec sets, such as `until_stopped`. `None` for a box filed
+/// with no spec, a spec that sets none, and bytes that are not a JSON object.
 pub(crate) fn stored_spec_lifetime(stored_spec: Option<&[u8]>) -> Option<String> {
     let spec = serde_json_lenient::from_slice::<serde_json_lenient::Value>(stored_spec?).ok()?;
     spec.get("box")?
@@ -1693,14 +1532,12 @@ pub(crate) fn stored_spec_lifetime(stored_spec: Option<&[u8]>) -> Option<String>
         .map(str::to_owned)
 }
 
-/// The bytes the daemon stores for a box's spec: the spec the
-/// client sent, serialized with its keys in order. A spec must be a JSON
-/// object whose `v` is a whole number, the spec's version.
+/// The bytes the daemon stores for a box's spec: the spec the client sent, serialized with its
+/// keys in order. A spec must be a JSON object whose `v` is a whole number, the spec's version.
 ///
 /// # Errors
 ///
-/// `InvalidInput`, naming the problem, for a spec that is not such an
-/// object.
+/// `InvalidInput`, naming the problem, for a spec that is not such an object.
 fn spec_bytes(spec: &serde_json_lenient::Value) -> Result<Vec<u8>, BoxManagerError> {
     let has_version = spec
         .as_object()
@@ -1718,12 +1555,11 @@ fn spec_bytes(spec: &serde_json_lenient::Value) -> Result<Vec<u8>, BoxManagerErr
         .map_err(|e| BoxManagerError::other(format!("could not serialize the box spec: {e}")))
 }
 
-/// The refusal of a create whose spec carries a value that the constraints
-/// of its type's built-in root exclude. The daemon checks this
-/// at admission, whatever the client checked before it sent the spec.
+/// The refusal of a create whose spec carries a value that the constraints of its type's built-in
+/// root exclude. The daemon checks this whatever the client checked before it sent the spec.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RootConstraintRefusal {
-    /// The spec's Box Type, its `box.type`.
+    /// The spec's `box.type`.
     pub(crate) box_type: String,
     /// The built-in type that `box_type` is built on.
     pub(crate) root: String,
@@ -1736,16 +1572,15 @@ pub(crate) struct RootConstraintRefusal {
 }
 
 impl RootConstraintRefusal {
-    /// The exit code of the refusal: 3, a configuration error.
+    /// A configuration error.
     pub(crate) const EXIT_CODE: i32 = 3;
 
-    /// The exit code of the refusal.
     pub(crate) fn exit_code(&self) -> i32 {
         Self::EXIT_CODE
     }
 
-    /// The box the refusal speaks of, after its article: its type, and the
-    /// built-in type that type extends when the two differ.
+    /// The box the refusal speaks of, after its article: its type, and the built-in type that
+    /// type extends when the two differ.
     fn kind(&self) -> String {
         let Self { box_type, root, .. } = self;
         if box_type == root {
@@ -1780,29 +1615,24 @@ impl std::error::Error for RootConstraintRefusal {}
 /// `io` for `pty_enabled` or `box` for `loadout_mode`.
 const FLAT_KEY_SECTIONS: [&str; 6] = ["box", "execution", "install", "io", "nesting", "network"];
 
-/// The refusal of a create whose spec does not name its Box Type's
-/// built-in root. Either `box.type` is not a built-in type and
-/// `type.root` is absent, or `type.root` is not a built-in type, or
-/// `box.type` is a built-in type and `type.root` names a different one.
-/// A built-in type is its own root, so a different `type.root` would
-/// check the spec against the wrong constraints. In each case the daemon
-/// has no root it can trust, so it refuses the spec.
+/// The refusal of a create whose spec does not name its Box Type's built-in root. Either
+/// `box.type` is not a built-in type and `type.root` is absent, or `type.root` is not a built-in
+/// type, or `box.type` is a built-in type and `type.root` names a different one. A built-in type
+/// is its own root, so a different `type.root` would check the spec against the wrong
+/// constraints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnknownRootRefusal {
     /// The key that names the type, `box.type` or `type.root`.
     pub(crate) key: &'static str,
     /// The value the spec carries at `key`, as one line of text.
     pub(crate) value: String,
-    /// The built-in `box.type` that a different `type.root` contradicts,
-    /// when that is the reason for the refusal.
+    /// The built-in `box.type` that a different `type.root` contradicts.
     pub(crate) builtin_type: Option<&'static str>,
 }
 
 impl UnknownRootRefusal {
-    /// The exit code of the refusal: 3, a configuration error.
     pub(crate) const EXIT_CODE: i32 = RootConstraintRefusal::EXIT_CODE;
 
-    /// The exit code of the refusal.
     pub(crate) fn exit_code(&self) -> i32 {
         Self::EXIT_CODE
     }
@@ -1847,10 +1677,8 @@ impl std::fmt::Display for UnknownRootRefusal {
 
 impl std::error::Error for UnknownRootRefusal {}
 
-/// What a create's spec states that the creating verb does not admit.
-/// A start creates a box with a terminal, which runs its login
-/// shell or a command on that terminal; a run creates a box with no
-/// terminal that runs a command until it completes.
+/// What a create's spec states that the creating verb does not admit. A start creates a box with
+/// a terminal. A run creates a box with no terminal that runs a command until it completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VerbMismatch {
     /// The spec does not state `io.pty_enabled`.
@@ -1880,15 +1708,12 @@ impl From<mfile::spec::VerbMismatch> for VerbMismatch {
     }
 }
 
-/// The attributes of a create's spec that admission checks against the
-/// creating verb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VerbAttributes(mfile::spec::VerbAttributes);
 
 impl VerbAttributes {
-    /// Reads the attributes of `spec`, whose type's built-in root is `root`.
-    /// The box runs a command when `execution.exec` is set, and, for a spec
-    /// with no `[execution]`, when its root implies one.
+    /// The box runs a command when `execution.exec` is set, and, for a spec with no
+    /// `[execution]`, when its root `root` implies one.
     fn of_spec(spec: &serde_json_lenient::Value, root: &str) -> Self {
         let runs_command = match spec.get("execution") {
             Some(execution) => execution.get("exec").is_some_and(|exec| !exec.is_null()),
@@ -1913,8 +1738,7 @@ impl VerbAttributes {
         })
     }
 
-    /// The first attribute `verb` does not admit, `None` when it admits
-    /// them all. A spec must state `io.pty_enabled`.
+    /// The first attribute `verb` does not admit. A spec must state `io.pty_enabled`.
     fn mismatch(self, verb: minimald_rpc::CreatingVerb) -> Option<VerbMismatch> {
         if self.0.pty_enabled.is_none() {
             return Some(VerbMismatch::PtyUnstated);
@@ -1927,9 +1751,8 @@ impl VerbAttributes {
     }
 }
 
-/// The refusal of a create whose spec's attributes the creating verb does
-/// not admit. The check reads the spec's attributes, never its
-/// type, so it holds for every box.
+/// The refusal of a create whose spec's attributes the creating verb does not admit. The check
+/// reads the spec's attributes, never its type, so it holds for every box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerbAttributeRefusal {
     /// What the spec states that the verb does not admit.
@@ -1941,11 +1764,8 @@ pub(crate) struct VerbAttributeRefusal {
 }
 
 impl VerbAttributeRefusal {
-    /// The exit code of the refusal: 3, a configuration error, as for the
-    /// other refusals of a spec at admission.
     pub(crate) const EXIT_CODE: i32 = RootConstraintRefusal::EXIT_CODE;
 
-    /// The exit code of the refusal.
     pub(crate) fn exit_code(&self) -> i32 {
         Self::EXIT_CODE
     }
@@ -1994,9 +1814,8 @@ impl std::fmt::Display for VerbAttributeRefusal {
 
 impl std::error::Error for VerbAttributeRefusal {}
 
-/// The refusal of a create whose spec's attributes `verb` does not admit.
-/// `None` when it admits them, and when the spec names no
-/// built-in root, which [`root_constraint_refusal`] refuses.
+/// `None` when `verb` admits the spec's attributes, and when the spec names no built-in root,
+/// which [`root_constraint_refusal`] refuses.
 fn verb_attribute_refusal(
     spec: &serde_json_lenient::Value,
     verb: minimald_rpc::CreatingVerb,
@@ -2031,11 +1850,8 @@ pub(crate) struct UnsupportedRootRefusal {
 }
 
 impl UnsupportedRootRefusal {
-    /// The exit code of the refusal: 3, as for the other refusals of a
-    /// spec at admission.
     pub(crate) const EXIT_CODE: i32 = RootConstraintRefusal::EXIT_CODE;
 
-    /// The exit code of the refusal.
     pub(crate) fn exit_code(&self) -> i32 {
         Self::EXIT_CODE
     }
@@ -2059,9 +1875,7 @@ impl std::fmt::Display for UnsupportedRootRefusal {
 
 impl std::error::Error for UnsupportedRootRefusal {}
 
-/// The refusal of a create whose spec names a type built on a root this
-/// release does not create boxes of. `None` when the root is
-/// supported, and when the spec names no built-in root, which
+/// `None` when the root is supported, and when the spec names no built-in root, which
 /// [`root_constraint_refusal`] refuses.
 fn unsupported_root_refusal(
     spec: &serde_json_lenient::Value,
@@ -2071,7 +1885,7 @@ fn unsupported_root_refusal(
     (!mfile::expand::is_expandable_root(root)).then_some(UnsupportedRootRefusal { box_type, root })
 }
 
-/// Why the admission check of BOX-160 refuses a create.
+/// Why the admission check refuses a create.
 #[derive(Debug)]
 enum AdmissionRootRefusal {
     /// The spec names a type with no built-in root.
@@ -2080,15 +1894,12 @@ enum AdmissionRootRefusal {
     Constraint(RootConstraintRefusal),
 }
 
-/// The two projection digests of a create's spec: the one the
-/// client sent, and the one the daemon recomputed from the spec it
-/// received.
+/// The two projection digests of a create's spec: the one the client sent, and the one the
+/// daemon recomputed from the spec it received.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ProjectionDigests {
-    /// The client's digest, or why the create carries none.
     client: ClientDigest,
-    /// The daemon's digest, `None` when the create carries no spec or the
-    /// spec has no projection.
+    /// `None` when the create carries no spec or the spec has no projection.
     daemon: Option<String>,
     /// Why the daemon has no digest for a spec that the create carries.
     unprojected: Option<String>,
@@ -2096,9 +1907,8 @@ struct ProjectionDigests {
 
 /// The client's projection digest on a create.
 ///
-/// A malformed value stays distinct from an absent one, so that BOX-072
-/// can refuse it as a differing digest and not accept it as a client that
-/// predates the key. The malformed value itself is never kept.
+/// A malformed value stays distinct from an absent one, so it can be refused as a differing
+/// digest and not accepted as a client that predates the key. The malformed value is never kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum ClientDigest {
     /// The client sent no digest.
@@ -2111,8 +1921,7 @@ enum ClientDigest {
 }
 
 impl ProjectionDigests {
-    /// The client's digest as the span and the log name it: the digest,
-    /// `malformed`, or `none`. A malformed value is never named as sent.
+    /// The client's digest as the span and the log name it: the digest, `malformed`, or `none`.
     fn client_word(&self) -> &str {
         match &self.client {
             ClientDigest::Absent => "none",
@@ -2121,8 +1930,6 @@ impl ProjectionDigests {
         }
     }
 
-    /// Records both digests on the create's span and writes them to the
-    /// daemon log.
     fn record(&self, span: &tracing::Span, session_name: &str) {
         let client = self.client_word();
         let daemon = self.daemon.as_deref().unwrap_or("none");
@@ -2147,9 +1954,8 @@ impl ProjectionDigests {
     }
 }
 
-/// The projection digests of a create: the client's from
-/// `config`, and the daemon's recomputed from `spec`, the spec the create
-/// carries. A spec that names no type is of `verb_type`.
+/// The client's digest from `config`, and the daemon's recomputed from `spec`. A spec that names
+/// no type is of `verb_type`.
 fn projection_digests(
     config: &minimald_rpc::BoxConfig,
     spec: Option<&serde_json_lenient::Value>,
@@ -2178,8 +1984,8 @@ fn projection_digests(
     }
 }
 
-/// The refusal of a create whose client projection digest differs from
-/// the one the daemon recomputed from the spec it received.
+/// The refusal of a create whose client projection digest differs from the one the daemon
+/// recomputed from the spec it received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectionDigestRefusal;
 
@@ -2196,31 +2002,32 @@ impl std::fmt::Display for ProjectionDigestRefusal {
 
 impl std::error::Error for ProjectionDigestRefusal {}
 
-/// The refusal of a create whose spec carries CAs the daemon does not take
-/// from a client: an `infrastructure_cas` list, which only this daemon
-/// adds, or a `trusted_cas` item that is not one CA certificate in
-/// canonical PEM, within its validity. The refusal comes before the record
+/// The refusal of a create whose spec carries CAs the daemon does not take from a client: an
+/// `infrastructure_cas` list, which only this daemon adds, or a `trusted_cas` item that is not one
+/// CA certificate in canonical PEM, within its validity. The refusal comes before the record
 /// exists, so it leaves nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TrustedCaRefusal {
-    /// The spec carries `infrastructure_cas`.
     InfrastructureCas,
-    /// The spec's `trusted_cas` is not a list.
     NotAList,
-    /// The item at `index` (from 0) of the spec's `trusted_cas` is refused,
-    /// for the reason `why`.
-    Item { index: usize, why: String },
-    /// The item at `index` (from 0) of the create's `host_trusted_cas` is
-    /// refused, for the reason `why`.
-    HostItem { index: usize, why: String },
+    /// The item at `index` (from 0) of the spec's `trusted_cas` is refused for `why`.
+    Item {
+        index: usize,
+        why: String,
+    },
+    /// The item at `index` (from 0) of the create's `host_trusted_cas` is refused for `why`.
+    HostItem {
+        index: usize,
+        why: String,
+    },
 }
 
 impl TrustedCaRefusal {
-    /// The exit code of the refusal: 3, a configuration error.
+    /// A configuration error.
     pub(crate) const EXIT_CODE: i32 = 3;
 
-    /// The refusal of `spec`, a create's spec, at `now` (Unix seconds), or
-    /// `None` when the daemon takes its CAs.
+    /// The refusal of a create's `spec` at `now` (Unix seconds), or `None` when the daemon takes
+    /// its CAs.
     pub(crate) fn of(spec: &serde_json_lenient::Value, now: i64) -> Option<Self> {
         if spec.get("infrastructure_cas").is_some() {
             return Some(Self::InfrastructureCas);
@@ -2244,9 +2051,8 @@ impl TrustedCaRefusal {
         })
     }
 
-    /// The refusal of `cas`, a create's `host_trusted_cas`, at `now` (Unix
-    /// seconds), or `None` when each is one CA certificate in canonical
-    /// PEM, within its validity.
+    /// The refusal of `cas`, a create's `host_trusted_cas`, at `now` (Unix seconds), or `None`
+    /// when each is one CA certificate in canonical PEM, within its validity.
     pub(crate) fn of_host(cas: &[String], now: i64) -> Option<Self> {
         cas.iter().enumerate().find_map(|(index, pem)| {
             let why = mfile::trusted_ca::check_canonical(pem, now)
@@ -2286,19 +2092,15 @@ impl std::fmt::Display for TrustedCaRefusal {
 
 impl std::error::Error for TrustedCaRefusal {}
 
-/// The current time in Unix seconds, for the validity check of
-/// [`TrustedCaRefusal::of`].
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// The BEP interception anchor the box takes, in canonical PEM:
-/// the root certificate the create carries, when it passed the
-/// published-root check (`proxy_serves`), the box declares a credentialed
-/// upstream, and its steering is not `off`. `None` for every other box, so
-/// a box with no grant gets no anchor.
+/// The interception anchor the box takes, in canonical PEM: the root certificate the create
+/// carries, when it passed the published-root check (`proxy_serves`), the box declares a
+/// credentialed upstream, and its steering is not `off`. `None` for every other box.
 fn interception_anchor(config: &minimald_rpc::BoxConfig, proxy_serves: bool) -> Option<String> {
     use boxes::core::bep::Steering;
     if !proxy_serves {
@@ -2312,9 +2114,8 @@ fn interception_anchor(config: &minimald_rpc::BoxConfig, proxy_serves: bool) -> 
     Some(mfile::trusted_ca::canonical_pem(&der))
 }
 
-/// Adds `anchor` to the `infrastructure_cas` of `spec`, the spec the
-/// daemon stores, as its one `{ pem }` item. A spec that is not an object
-/// is left as it is: [`spec_bytes`] refuses it.
+/// Sets the `infrastructure_cas` of `spec` to the one item `{ pem }` of `anchor`. A spec that is
+/// not an object is left as it is, and [`spec_bytes`] refuses it.
 fn add_infrastructure_ca(spec: &mut serde_json_lenient::Value, anchor: String) {
     if let Some(object) = spec.as_object_mut() {
         object.insert(
@@ -2325,10 +2126,8 @@ fn add_infrastructure_ca(spec: &mut serde_json_lenient::Value, anchor: String) {
 }
 
 impl ProjectionDigests {
-    /// Whether the create must be refused: the client sent a
-    /// digest, or a value that is not one, and it differs from the
-    /// daemon's. A client that sends no digest predates the key, and a
-    /// create with no spec has nothing to compare, so neither is refused.
+    /// Whether the create must be refused: the client sent a digest, or a value that is not one,
+    /// and it differs from the daemon's. A create with no digest or no spec is not refused.
     fn mismatch(&self, has_spec: bool) -> bool {
         has_spec
             && match &self.client {
@@ -2339,15 +2138,12 @@ impl ProjectionDigests {
     }
 }
 
-/// The policy that a create evaluates against the projection.
-/// No host this daemon runs on is enrolled, so the create evaluates no
-/// policy, and the span and the log say `none`.
+/// No host this daemon runs on is enrolled, so a create evaluates no policy against the
+/// projection, and the span and the log say `none`.
 pub(crate) const PROJECTION_POLICY_NONE: &str = "none";
 
-/// Whether `digest` has the form of a projection digest: SHA-256 as
-/// base64url with no padding, 43 characters. A client value of any other
-/// form is not stored, logged or recorded on the span: the span and the
-/// log say `malformed` in its place.
+/// Whether `digest` has the form of a projection digest: SHA-256 as base64url with no padding, 43
+/// characters. A client value of any other form is never stored, logged or recorded on the span.
 fn is_projection_digest(digest: &str) -> bool {
     digest.len() == 43
         && digest
@@ -2355,18 +2151,15 @@ fn is_projection_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The spec's Box Type and the built-in type it is built on: the
-/// type is `box.type`. A built-in type is its own root (Gatehouse §6.3.2),
-/// so the root of a built-in `box.type` is the type itself, and the root
-/// of a project type is `type.root`. A spec with no `box.type` is of
-/// `verb_type`, the type the creating verb files the box under.
+/// The spec's `box.type` and the built-in type it is built on. A built-in type is its own root,
+/// and the root of a project type is `type.root`. A spec with no `box.type` is of `verb_type`,
+/// the type the creating verb files the box under.
 ///
 /// # Errors
 ///
-/// [`UnknownRootRefusal`] when the spec does not name a built-in root: a
-/// built-in `box.type` with a different `type.root`, a `type.root` that is
-/// not a built-in type, or a project type with no `type.root`. A spec that
-/// names a type with no root, or the wrong one, never passes unchecked.
+/// [`UnknownRootRefusal`] when the spec does not name a built-in root: a built-in `box.type` with
+/// a different `type.root`, a `type.root` that is not a built-in type, or a project type with no
+/// `type.root`.
 fn spec_type_root(
     spec: &serde_json_lenient::Value,
     verb_type: &str,
@@ -2402,16 +2195,14 @@ fn spec_type_root(
     }
 }
 
-/// The Box Type a create files its record under: the type the
-/// received `spec` names, else `verb_type`, the creating verb's type, for a
-/// create with no spec or a spec that names no type.
+/// The type the `spec` names, else `verb_type` for a create with no spec or a spec that names no
+/// type.
 fn record_box_type(spec: Option<&serde_json_lenient::Value>, verb_type: &str) -> String {
     spec.and_then(|spec| spec_type_root(spec, verb_type).ok())
         .map_or_else(|| verb_type.to_owned(), |(box_type, _)| box_type)
 }
 
-/// The values a constraint that is not a table admits: a list's items, or
-/// the value itself.
+/// The values a constraint that is not a table admits: a list's items, or the value itself.
 fn admitted(constraint: &serde_json_lenient::Value) -> &[serde_json_lenient::Value] {
     match constraint {
         serde_json_lenient::Value::Array(items) => items,
@@ -2432,10 +2223,9 @@ fn constraint_words(constraint: &serde_json_lenient::Value) -> String {
     }
 }
 
-/// The first place in `value`, at key path `path`, that `constraint`
-/// excludes: the path, the value and the constraint that excludes it. A
-/// table constrains only the keys it names. A list value is checked item
-/// by item.
+/// The first place in `value`, at key path `path`, that `constraint` excludes: the path, the
+/// value and the constraint that excludes it. A table constrains only the keys it names. A list
+/// value is checked item by item.
 fn first_excluded(
     path: &str,
     constraint: &serde_json_lenient::Value,
@@ -2458,22 +2248,16 @@ fn first_excluded(
     }
 }
 
-/// Checks a create's spec against the constraints of its type's built-in
-/// root, at admission. A flat setting is checked at its flat
-/// key and under each section that carries it. The check reads the spec
-/// and never changes it.
+/// Checks a create's spec against the constraints of its type's built-in root. A flat setting is
+/// checked at its flat key and under each section that carries it.
 ///
-/// A spec with no `box.type` is of `verb_type`: the type the creating
-/// verb stamps for a create, and the record's type for a start from a
-/// stored spec ([`stored_spec_root_refusal`]). A create checks the spec's
-/// attributes against the creating verb after this check
-/// ([`verb_attribute_refusal`]).
+/// A spec with no `box.type` is of `verb_type`: the type the creating verb stamps for a create,
+/// and the record's type for a start from a stored spec ([`stored_spec_root_refusal`]).
 ///
 /// # Errors
 ///
-/// [`AdmissionRootRefusal::UnknownRoot`] when the spec names a type with
-/// no built-in root, and [`AdmissionRootRefusal::Constraint`] for the
-/// first value a constraint excludes, naming the type, its root and the key.
+/// [`AdmissionRootRefusal::UnknownRoot`] when the spec names a type with no built-in root, and
+/// [`AdmissionRootRefusal::Constraint`] for the first value a constraint excludes.
 fn root_constraint_refusal(
     spec: &serde_json_lenient::Value,
     verb_type: &str,
@@ -2483,17 +2267,13 @@ fn root_constraint_refusal(
     builtin_root_refusal(spec, box_type, root)
 }
 
-/// The admission check of BOX-160 for a start from a box's stored spec:
-/// `spec`, the stored spec as its caller parsed it,
-/// goes through [`root_constraint_refusal`], the check a create of the
-/// same spec meets, with the record's type in the place of the creating
-/// verb's. A start is refused wherever a create of that spec would be.
+/// The admission check for a start from a box's stored spec. It runs
+/// [`root_constraint_refusal`] with the record's type in place of the creating verb's, so a start
+/// is refused wherever a create of that spec would be.
 ///
 /// # Errors
 ///
-/// Why the stored spec breaks its type's built-in root, worded for a start
-/// from it rather than a create. A create refuses it with exit 3, and so
-/// does the start.
+/// Why the stored spec breaks its type's built-in root, worded for a start rather than a create.
 pub(crate) fn stored_spec_root_refusal(
     spec: &serde_json_lenient::Value,
     record_type: &str,
@@ -2517,9 +2297,6 @@ pub(crate) fn stored_spec_root_refusal(
              `{key}` to `{value}`, and the built-in type `{builtin_type}` is its own root."
         ),
         Err(AdmissionRootRefusal::UnknownRoot(UnknownRootRefusal { key, value, .. })) => {
-            // As the create's refusal words it: a `type.root` that is not
-            // a built-in type, or a project type that does not name the
-            // built-in type it extends.
             if key == "type.root" {
                 format!(
                     "The settings it was created with set `type.root` to `{value}`, which is \
@@ -2536,8 +2313,6 @@ pub(crate) fn stored_spec_root_refusal(
     Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why))
 }
 
-/// Checks `spec` against the constraints of the built-in `root`, for a
-/// box of type `box_type`.
 fn builtin_root_refusal(
     spec: &serde_json_lenient::Value,
     box_type: String,
@@ -2575,11 +2350,9 @@ fn builtin_root_refusal(
     Ok(())
 }
 
-/// The Box Spec sections that a spec can carry and that this daemon does
-/// not enforce: the top-level key, the key inside it when the
-/// section is one key of a table, and the section as the log names it.
-/// `[[file_exports]]` is not one: the command that waits for the box
-/// copies it on the client.
+/// The spec sections this daemon does not enforce: the top-level key, the key inside it when the
+/// section is one key of a table, and the section as the log names it. `[[file_exports]]` is not
+/// one, because the command that waits for the box copies it on the client.
 const UNENFORCED_SECTIONS: [(&str, Option<&str>, &str); 4] = [
     ("file_imports", None, "[[file_imports]]"),
     ("github_imports", None, "[[github_imports]]"),
@@ -2591,16 +2364,15 @@ const UNENFORCED_SECTIONS: [(&str, Option<&str>, &str); 4] = [
     ),
 ];
 
-/// How many `lifecycle_hooks` the received spec carries, each with its
-/// `declared_by`. `None` for a spec with no hook list.
+/// How many `lifecycle_hooks` the spec carries, or `None` for a spec with no hook list.
 fn stored_hook_count(spec: &serde_json_lenient::Value) -> Option<usize> {
     spec.get("lifecycle_hooks")
         .and_then(serde_json_lenient::Value::as_array)
         .map(Vec::len)
 }
 
-/// The sections of `spec` that the daemon carries in the stored spec but
-/// does not enforce, in the order of [`UNENFORCED_SECTIONS`], each once.
+/// The sections of `spec` that the daemon stores but does not enforce, in the order of
+/// [`UNENFORCED_SECTIONS`], each once.
 fn unenforced_sections(spec: &serde_json_lenient::Value) -> Vec<&'static str> {
     let Some(object) = spec.as_object() else {
         return Vec::new();
@@ -2616,13 +2388,10 @@ fn unenforced_sections(spec: &serde_json_lenient::Value) -> Vec<&'static str> {
         .collect()
 }
 
-/// The identity every box on this daemon runs under, as the create span
-/// records it. No host this daemon runs on has an identity
-/// plane, so the mode is always `none`.
+/// The identity mode the create span records. No host this daemon runs on has an identity plane,
+/// so it is always `none`.
 pub(crate) const IDENTITY_MODE_NONE: &str = "none";
 
-/// The names of the `[secrets]` entries of `spec` that set
-/// `source = "broker"`, in name order.
 fn brokered_secrets(spec: &serde_json_lenient::Value) -> Vec<String> {
     let Some(secrets) = spec.get("secrets").and_then(|s| s.as_object()) else {
         return Vec::new();
@@ -2636,8 +2405,7 @@ fn brokered_secrets(spec: &serde_json_lenient::Value) -> Vec<String> {
     names
 }
 
-/// Whether the `[secrets]` entry `entry` asks for a `github:` scope, the
-/// same test as [`boxes::core::bep::SecretGrant::is_github`].
+/// The same test as [`boxes::core::bep::SecretGrant::is_github`], on a spec entry.
 fn is_github_grant(entry: &serde_json_lenient::Value) -> bool {
     entry
         .get("scopes")
@@ -2650,12 +2418,10 @@ fn is_github_grant(entry: &serde_json_lenient::Value) -> bool {
         })
 }
 
-/// The names of the brokered secrets of `spec` that a create refuses
-/// while no identity plane is configured, in name order. With no
-/// node-local proxy, every brokered secret is refused. A node-local proxy
-/// serves only a GitHub grant, so with a proxy the brokered secrets with
-/// no `github:` scope are refused. A `source = "store"` secret is never
-/// refused here.
+/// The names of the brokered secrets of `spec` that a create refuses while no identity plane is
+/// configured, in name order. With no node-local proxy, every brokered secret is refused. A
+/// node-local proxy serves only a GitHub grant, so with a proxy the brokered secrets with no
+/// `github:` scope are refused. A `source = "store"` secret is never refused here.
 fn refused_broker_grants(spec: &serde_json_lenient::Value, proxy_serves: bool) -> Vec<String> {
     let mut names = brokered_secrets(spec);
     if proxy_serves {
@@ -2669,11 +2435,9 @@ fn refused_broker_grants(spec: &serde_json_lenient::Value, proxy_serves: bool) -
     names
 }
 
-/// The refusal of a create whose spec carries a brokered secret that
-/// nothing on this host can serve, with the names of the refused
-/// secrets. `proxy_serves` says whether the request carries one
-/// well-formed root certificate ([`proxy_root_certificate`]). A client sets
-/// it only from an identity that a node-local proxy published.
+/// The refusal of a create whose spec carries a brokered secret that nothing on this host can
+/// serve, with the names of the refused secrets. `proxy_serves` says whether the request carries
+/// one well-formed root certificate ([`proxy_root_certificate`]).
 fn unenrolled_broker_refusal(
     spec: &serde_json_lenient::Value,
     proxy_serves: bool,
@@ -2682,9 +2446,8 @@ fn unenrolled_broker_refusal(
     if grants.is_empty() {
         return None;
     }
-    // The refusal text calls a grant a "GitHub grant" unless this flag is
-    // set, and then it says "secret". A grant with no `github:` scope is
-    // not a GitHub grant, so the text must say "secret" for it.
+    // The refusal text says "GitHub grant" unless this flag is set, and then it says "secret",
+    // because a grant with no `github:` scope is not a GitHub grant.
     let secrets = spec.get("secrets").and_then(|s| s.as_object());
     let not_github = grants.iter().any(|name| {
         !secrets
@@ -2695,45 +2458,37 @@ fn unenrolled_broker_refusal(
         boxes::core::bep::unenrolled_node(
             grants.clone(),
             not_github,
-            // When `proxy_serves` is true, this cause's text is wrong: a
-            // proxy is present and serves only GitHub grants. The cause
-            // for that case lives in `crates/boxes`.
+            // When `proxy_serves` is true, this cause's text is wrong: a proxy is present and
+            // serves only GitHub grants.
             boxes::core::bep::ProxyAbsence::NotServed,
-            // A spec comes from any entry, and not with the minimal.toml
-            // table that set its `secrets`, so the refusal names none.
+            // A spec comes from any entry, not with the minimal.toml table that set its
+            // `secrets`, so the refusal names none.
             None,
         ),
         grants,
     ))
 }
 
-/// Where the node-local proxy publishes its identity, under `home`:
-/// `.minimal/bep/identity.json`, the path `min` reads it from.
-/// [`BoxManager::init`] passes the daemon's home. A test passes its own
-/// directory, so a proxy on the test host does not change what it sees.
+/// Where the node-local proxy publishes its identity under `home`, the path `min` reads it from.
+/// A test passes its own directory, so a proxy on the test host does not change what it sees.
 fn published_identity_path(home: &std::path::Path) -> std::path::PathBuf {
     home.join(".minimal/bep/identity.json")
 }
 
-/// What the daemon found where the node-local proxy publishes its
-/// identity, for the create gate of BOX-081.
+/// What the daemon found where the node-local proxy publishes its identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PublishedRoot {
-    /// No identity file is there, or the daemon has no path to look at.
-    /// That is the case on a microVM guest, where the proxy publishes on
-    /// the host. The gate checks only the certificate's shape.
+    /// No identity file is there, or the daemon has no path to look at, as on a microVM guest,
+    /// where the proxy publishes on the host. The gate checks only the certificate's shape.
     Absent,
-    /// The root certificate in the published identity.
     Root(String),
-    /// An identity file is there, but the daemon cannot use it: another
-    /// user can change it, it is not valid JSON, it was not read, or it
-    /// carries no root certificate. The gate does not fall back to the
-    /// shape check, so nothing matches.
+    /// An identity file is there, but the daemon cannot use it: another user can change it, it
+    /// is not valid JSON, it was not read, or it carries no root certificate. The gate does not
+    /// fall back to the shape check, so nothing matches.
     Unusable,
 }
 
 impl PublishedRoot {
-    /// A short name for the log, without the certificate itself.
     fn label(&self) -> &'static str {
         match self {
             Self::Absent => "absent",
@@ -2743,12 +2498,10 @@ impl PublishedRoot {
     }
 }
 
-/// What the node-local proxy published at `path`. Only a missing file
-/// (or no path) makes the gate advisory. Any other read error makes the
-/// identity [`PublishedRoot::Unusable`], so a damaged file or one with the
-/// wrong owner does not let a made-up certificate through. An identity with
-/// no root certificate is unusable too: it names no root, so no
-/// certificate can match it.
+/// What the node-local proxy published at `path`. Only a missing file (or no path) makes the gate
+/// advisory. Any other read error makes the identity [`PublishedRoot::Unusable`], so a damaged
+/// file or one with the wrong owner does not let a made-up certificate through. An identity with
+/// no root certificate is unusable too, because no certificate can match it.
 fn published_root_certificate(path: Option<&std::path::Path>) -> PublishedRoot {
     let Some(path) = path else {
         return PublishedRoot::Absent;
@@ -2780,8 +2533,7 @@ fn published_root_certificate(path: Option<&std::path::Path>) -> PublishedRoot {
     }
 }
 
-/// The DER bytes of the one certificate in `pem`, or `None` when `pem` is
-/// not one PEM certificate.
+/// The DER bytes of the one certificate in `pem`, or `None` when `pem` is not one PEM certificate.
 fn certificate_der(pem: &str) -> Option<Vec<u8>> {
     bep::publish::Identity {
         root_certificate: Some(pem.to_owned()),
@@ -2791,30 +2543,24 @@ fn certificate_der(pem: &str) -> Option<Vec<u8>> {
     .ok()
 }
 
-/// Whether `certificate` counts as the node-local proxy's root
-/// certificate for the BOX-081 gate. On a microVM host the proxy runs
-/// beside the host daemon, outside this guest. So the gate takes the
-/// certificate the caller read from the proxy's published identity, and
-/// it accepts only one well-formed certificate block. An empty or
-/// malformed value counts as no certificate, and the brokered secret is
-/// refused.
+/// Whether `certificate` counts as the node-local proxy's root certificate. On a microVM host the
+/// proxy runs beside the host daemon, outside this guest, so the gate takes the certificate the
+/// caller read from the proxy's published identity. It accepts only one well-formed certificate
+/// block, and an empty or malformed value counts as no certificate.
 ///
-/// `published` is what this daemon found where the proxy publishes its
-/// identity. When it reads a root (a native host), the certificate counts
-/// only when it is that root, and a made-up certificate is refused. When
-/// an identity file is there but unusable, or it carries no root, no
-/// certificate counts. Only with no published identity file is the check
-/// advisory: it trusts the caller, and a made-up certificate passes it.
-/// Even then, only a GitHub grant passes, because a node-local proxy
-/// serves no other brokered secret.
+/// `published` is what this daemon found where the proxy publishes its identity. When it reads a
+/// root (a native host), the certificate counts only when it is that root. When an identity file
+/// is there but unusable, or it carries no root, no certificate counts. Only with no published
+/// identity file is the check advisory: it trusts the caller, and a made-up certificate passes
+/// it. Even then, only a GitHub grant passes, because a node-local proxy serves no other
+/// brokered secret.
 fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) -> bool {
     let Some(certificate) = certificate.filter(|c| crate::trust_store::is_one_certificate(c))
     else {
         return false;
     };
     match published {
-        // An identity with a root that is not one PEM certificate names
-        // no root to match, so nothing matches it.
+        // A root that is not one PEM certificate matches nothing.
         PublishedRoot::Root(root) => {
             certificate_der(root).is_some_and(|root| Some(root) == certificate_der(certificate))
         }
@@ -2823,14 +2569,9 @@ fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) 
     }
 }
 
-/// The exit code of a create that the admission check of BOX-160 refused:
-/// the error carries a [`RootConstraintRefusal`] or an
-/// [`UnknownRootRefusal`]. A [`VerbAttributeRefusal`], a spec whose
-/// attributes the creating verb does not admit, and an
-/// [`UnsupportedRootRefusal`] give their exit codes too. So do a [`ProjectNameRefusal`], a
-/// requested name that breaks a naming rule, a host-address
-/// declaration this host cannot enforce (exit 3) and a
-/// [`TrustedCaRefusal`]. `None` for any other error.
+/// The exit code of a create that admission refused, when the error carries one of the refusals
+/// above, a name that breaks a naming rule, or a host-address declaration this host cannot
+/// enforce. `None` for any other error.
 pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
     let inner = error.get_ref()?;
     let code = if let Some(refusal) = inner.downcast_ref::<RootConstraintRefusal>() {
@@ -2853,7 +2594,6 @@ pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
     u8::try_from(code).ok()
 }
 
-/// The un-enrolled refusal an error from a create carries, if any.
 pub(crate) fn unenrolled_refusal(
     error: &std::io::Error,
 ) -> Option<&boxes::core::bep::ActivationRefused> {
@@ -2864,97 +2604,77 @@ pub(crate) fn unenrolled_refusal(
 
 enum ManagerMessage {
     List(Responder<Vec<BoxInfo>>),
-    /// Every retained record, in any state. Read-only against
-    /// the store: it starts no actor and probes no host.
+    /// Every retained record, in any state. It starts no actor and probes no host.
     Records(Responder<Vec<boxes::Record>>),
-    /// [`Self::Records`], each record with whether its box has a terminal
-    /// ([`record_has_pty`]), for the listing and the read.
+    /// [`Self::Records`], each record with its [`ListedTraits`].
     Listing(Responder<Vec<(boxes::Record, ListedTraits)>>),
     GetRecord(BoxKeyPredicate, Responder<Option<boxes::Record>>),
-    /// The retained box an events read follows: its on-disk
-    /// object, so the read runs off the mainloop. `None` for an id no
-    /// retained record names.
+    /// The retained box's on-disk object, so an events read runs off the mainloop. `None` for an
+    /// id no retained record names.
     EventsSource(SessionId, Responder<Option<boxes::store::DiskBox>>),
-    /// The record and the on-disk object of the box `id`, read under one
-    /// teardown check. `None` for an id no record names, and
-    /// for a box being torn down, as to [`GetRecord`](Self::GetRecord).
-    /// It never starts an actor.
+    /// The record and the on-disk object of the box `id`, read under one teardown check. `None`
+    /// for an id no record names, and for a box being torn down, as for
+    /// [`GetRecord`](Self::GetRecord). It never starts an actor.
     EndedSource(
         SessionId,
         Responder<Option<(boxes::Record, boxes::store::DiskBox)>>,
     ),
     GetSession(BoxKeyPredicate, Responder<Option<BoxHandle>>),
-    /// The handle of the session's live actor, if it has one. Read-only
-    /// against the `running` map: unlike [`GetSession`](Self::GetSession)
-    /// it never starts an actor, so a stopped box stays without one. Linux
-    /// only, like the publish-move receiver that asks it: on macOS minimald
-    /// runs inside the Linux guest.
+    /// The handle of the session's live actor, if it has one. Unlike
+    /// [`GetSession`](Self::GetSession) it never starts an actor, so a stopped box stays without
+    /// one. Linux only, like the publish-move receiver that asks it. On macOS minimald runs
+    /// inside the Linux guest.
     #[cfg(target_os = "linux")]
     GetRunning(SessionId, Responder<Option<BoxHandle>>),
-    /// Snapshot a running session's terminal screen (`min dash`'s
-    /// `GetSessionScreen`). Read-only against the `running` map — unlike
-    /// [`GetSession`](Self::GetSession) it never starts an actor, and a
-    /// session with no live host answers `None`.
+    /// Snapshot a running session's terminal screen. It never starts an actor, and a session
+    /// with no live host answers `None`.
     GetScreen(
         BoxKeyPredicate,
         Responder<Option<minimald_rpc::ScreenSnapshot>>,
     ),
-    /// Read a session's persisted composition snapshot. Read-only
-    /// against the store — like [`GetRecord`](Self::GetRecord) and
-    /// unlike [`GetSession`](Self::GetSession), it never starts an
-    /// actor, so inspecting a stopped session leaves it stopped.
+    /// Read a session's persisted composition snapshot. It never starts an actor, so inspecting
+    /// a stopped session leaves it stopped.
     GetComposition(
         BoxKeyPredicate,
         Responder<Option<boxes::core::compose::Composition>>,
     ),
-    /// How many session actors are live. Test-only, and the only way
-    /// to observe the read-only-ness of [`GetRecord`](Self::GetRecord)
-    /// and [`GetComposition`](Self::GetComposition) — "did that query
-    /// start an actor?" is otherwise invisible from outside.
+    /// How many session actors are live. Test-only, so a test can check that a read started no
+    /// actor.
     #[cfg(test)]
     RunningCount(Responder<usize>),
-    /// The ids of the live session actors, in the order the `running`
-    /// map holds them. Test-only: it shows that the holder keeps its boxes
-    /// in box id order, which is their creation order.
+    /// The ids of the live session actors, in the order the `running` map holds them. Test-only.
     #[cfg(test)]
     RunningIds(Responder<Vec<SessionId>>),
     CreateSession(Box<CreateSessionMsg>),
-    /// A create that carries the box's spec.
     CreateBox(Box<CreateBoxMsg>),
-    /// Destroy a session; with `true`, only if it has not finished
-    /// activating (`None` when it was kept).
+    /// Destroy a session. With `true`, only if it has not finished activating (`None` when it
+    /// was kept).
     DeleteSession(SessionId, bool, Responder<Option<Vec<String>>>),
-    /// Reap the box `id` only if its record is `stopped` or `exited` and
-    /// no resume of it is in flight. Otherwise it refuses, and
-    /// the box is left as it is. A reap is a destroy otherwise: it runs
-    /// the box's `on_destroy` hooks and releases its address and name.
+    /// Reap the box `id` only if its record is `stopped` or `exited` and no resume of it is in
+    /// flight. Otherwise it refuses and leaves the box as it is. A reap otherwise runs the box's
+    /// `on_destroy` hooks and releases its address and name like a destroy.
     ReapEnded(SessionId, Responder<ReapEnd>),
-    /// Releases the name row of a reaped box, if its teardown left it, and
-    /// registers the row for the next retained box with the name.
-    /// The successor is picked here, among the boxes not being
-    /// removed. A no-op for the successor when another box took the row
-    /// since, or when a resume of a box with that name is in flight.
+    /// Releases the name row of a reaped box, if its teardown left it, and registers the row for
+    /// the next retained box with the name. The successor is picked here, among the boxes not
+    /// being removed. A no-op for the successor when another box took the row since, or when a
+    /// resume of a box with that name is in flight.
     #[cfg(target_os = "linux")]
     HandOverName(NameHandOver, Responder<Option<SessionId>>),
     Shutdown(bool, Responder<Result<(), ()>>),
-    /// Bring up the actor of every `Active` record whose box owns a name,
-    /// so a restarted daemon routes the names of the sessions it restored
-    /// (see [`BoxManagerHandle::resume_active_sessions`]). Answers with how many
-    /// actors it started.
+    /// Bring up the actor of every `Active` record whose box owns a name, so a restarted daemon
+    /// routes the names of the sessions it restored. Answers with how many actors it started.
     #[cfg(target_os = "linux")]
     ResumeActive(Responder<usize>),
-    /// The box, other than the one named by the id, that holds the name a
-    /// resume asks for, or `None`. A `None` claims the name for
-    /// the id until [`Self::ReleaseNameClaim`]. Read from the store and the
-    /// claims alone, so it never waits on an actor.
+    /// The box, other than the one named by the id, that holds the name a resume asks for, or
+    /// `None`. A `None` claims the name for the id until [`Self::ReleaseNameClaim`]. Read from the
+    /// store and the claims alone, so it never waits on an actor.
     RunningNameHolder(SessionId, String, Responder<Option<NameHolder>>),
-    /// Fire-and-forget: drop the name claim of a resume that ended, as
-    /// refused or as running. A no-op for an id with no claim.
+    /// Fire-and-forget: drop the name claim of a resume that ended. A no-op for an id with no
+    /// claim.
     ReleaseNameClaim(SessionId),
-    /// Fire-and-forget: drop the `running` entry for a session whose actor
-    /// terminated on its own (abort, failed verdict resume, create failure).
-    /// A no-op for an id already removed; ids are never reused, so a stale
-    /// evict can't remove a fresh actor.
+    /// Fire-and-forget: drop the `running` entry for a session whose actor terminated on its own.
+    /// A no-op for an id already removed. Ids are never reused, so a stale evict cannot remove a
+    /// fresh actor.
     Evict(SessionId),
 }
 
@@ -2978,9 +2698,7 @@ impl ManagerMessage {
             #[cfg(test)]
             Self::RunningIds(..) => "RunningIds",
             Self::CreateSession(..) => "CreateSession",
-            // A create with a spec is still the create RPC's message: the
-            // span kind stays `CreateSession`, so traces and the trace tests
-            // see one kind for every create.
+            // Traces and the trace tests see one span kind for every create.
             Self::CreateBox(..) => "CreateSession",
             Self::DeleteSession(..) => "DeleteSession",
             Self::ReapEnded(..) => "ReapEnded",
@@ -2996,14 +2714,7 @@ impl ManagerMessage {
     }
 }
 
-/// Routes session operations to per-session [`BoxActor`] actors, spawning
-/// them as needed: `CreateSession` allocates a record and spawns the actor
-/// that owns the create flow, `GetSession` brings a known session's actor up
-/// from disk, and `DeleteSession` tears one down. Everything session-
-/// specific (compose state, verdicts, rename, attach) lives on the session
-/// actor behind its [`BoxHandle`].
-///
-/// Follows the actor pattern.
+/// Routes session operations to per-session [`BoxActor`] actors, spawning them as needed.
 #[derive(Debug)]
 pub struct BoxManager {
     /// Cancelled once a shutdown proceeds, before any session is stopped.
@@ -3011,10 +2722,8 @@ pub struct BoxManager {
     /// can tell (see [`BoxManagerHandle::is_shutting_down`]).
     in_shutdown: CancellationToken,
     receiver: crate::traced::Receiver<ManagerMessage>,
-    /// The live session actors, keyed by box id. A box id is a `UUIDv7`
-    /// and orders by its bytes, so the map holds its boxes in the time
-    /// order their ids were minted: creation order. The shutdown stops
-    /// them in that order.
+    /// The live session actors, keyed by box id. A box id is a `UUIDv7` and orders by its bytes,
+    /// so the map iterates in creation order, which is the order shutdown stops them in.
     running: BTreeMap<SessionId, BoxHandle>,
     /// Sessions whose teardown runs on a task of its own (`DeleteSession`):
     /// out of `running`, their record on disk until the task deletes it. The
@@ -3034,57 +2743,38 @@ pub struct BoxManager {
     teardowns: tokio::task::JoinSet<()>,
     store: StoreHandle,
 
-    /// A weak handle to this manager, which can be duplicated so
-    /// that downstream actors (session, session host) have a handle
-    /// to do operations on us.
+    /// A weak handle to this manager, for downstream actors that send it operations.
     weak_self: WeakBoxManagerHandle,
 
-    /// Daemon-scoped mctx state (config, stdlib_dir, vcs, cache) cloned
-    /// into each session actor, which composes its loadout and builds its
-    /// per-session `mctx::Context` on top. Built once at daemon startup by
-    /// the caller (which keeps its own handle on it, for the housekeeping
-    /// that runs outside any session) and shared here behind an `Arc`.
+    /// Daemon-scoped mctx state cloned into each session actor. The caller keeps its own handle
+    /// for housekeeping that runs outside any session.
     daemon_ctx: Arc<mctx::DaemonContext>,
 
     minimal_state_dir: DaemonAbsPath,
     minimal_cache_dir: DaemonAbsPath,
-    /// The daemon-scoped gvproxy switch, handed to each session it starts so an
-    /// `OwnIp` PTask attaches to the one per-host switch (R1.4/R1.5/R1.6).
+    /// The daemon-scoped gvproxy switch, handed to each session it starts.
     net_switch: Arc<Mutex<crate::net::SwitchClient>>,
 
-    /// In-memory PTask hostname registry (Unit 3). Shared behind an `Arc<RwLock>`
-    /// so the daemon's host-side proxies ([`crate::net::proxy`]) can resolve a
-    /// `Host:` header without routing through the actor mainloop, while the
-    /// manager still mutates it under `&mut self`. The lock is only ever held for
-    /// a synchronous register/deregister/resolve, never across an `.await`.
-    /// `HostNet` PTasks register on launch and withdraw on teardown.
+    /// The PTask hostname registry. Shared behind an `Arc<RwLock>` so the host-side proxies
+    /// ([`crate::net::proxy`]) can resolve a `Host:` header without going through the actor
+    /// mainloop. The lock is only held for a synchronous register, deregister or resolve, never
+    /// across an `.await`.
     #[cfg(target_os = "linux")]
     hostnames: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
 
-    /// The answerer's lease book for this host: the durable record
-    /// of which published namespace — a box or the node — holds which granted
-    /// address of the reserved local range, one record per host, written
-    /// through by every daemon on it. It is the address half of a publish, as
-    /// the registry beside it is the name half: a session's own-address box
-    /// asks it at finalize and returns its address at destroy, holding it
-    /// through its `BoxActorConfig`. Every ask is a synchronous
-    /// read-modify-write under the record's own lock file, so two daemons on
-    /// one host are serialized by the file system rather than by each other —
-    /// no daemon asks another for an address, and none self-assigns (design
-    /// §7.1).
+    /// The durable record, one per host and shared by every daemon on it, of which published
+    /// namespace (a box or the node) holds which granted address of the reserved local range.
+    /// Every ask is a synchronous read-modify-write under the record's own lock file, so two
+    /// daemons on one host are serialized by the file system.
     #[cfg(target_os = "linux")]
     loopback: Arc<crate::net::dns::LoopbackLeaseBook>,
 
-    /// Whether this daemon opted out of the deny-all egress default,
-    /// threaded from the server config into every session actor
-    /// so each one resolves its own effective egress the same way
-    /// the RPC path does.
+    /// Whether this daemon opted out of the deny-all egress default.
     deny_all_opt_out: bool,
 
-    /// Where the node-local proxy publishes its identity, or `None` when
-    /// the daemon has no home to look in. On a microVM guest the path
-    /// names no file, because the proxy publishes on the host. The create
-    /// gate of BOX-081 reads it (see [`proxy_root_certificate`]).
+    /// Where the node-local proxy publishes its identity, or `None` when the daemon has no home to
+    /// look in. On a microVM guest the path names no file, because the proxy publishes on the
+    /// host. See [`proxy_root_certificate`].
     bep_identity: Option<std::path::PathBuf>,
 }
 
@@ -3124,15 +2814,9 @@ impl BoxManager {
     ) -> Result<BoxManagerHandle, std::io::Error> {
         let store = Store::init(minimal_state_dir.clone()).await?;
 
-        // Reap unresumable on-disk records left over from a prior
-        // daemon lifetime. Both `Pending` (compose in flight — the
-        // in-memory `PendingComposeState` didn't survive the
-        // restart) and `Materializing` (composition ready but
-        // patches upload state is lost) are meaningless without
-        // in-memory context, so the record can't be brought back
-        // to a working state. Delete them here rather than let
-        // them linger and confuse `min ls` / hold their names
-        // hostage.
+        // `Pending` and `Materializing` records depend on in-memory state that did not survive the
+        // restart, so they cannot be resumed. Deleting them frees their names and keeps them out of
+        // `min ls`.
         reap_unresumable_records(
             &store,
             minimal_state_dir.as_utf8_path().as_std_path(),
@@ -3140,11 +2824,8 @@ impl BoxManager {
         )
         .await?;
 
-        // BOX-154: no box process outlives the daemon that launched it, so
-        // every record still `running` here has no process left. Set each
-        // to `stopped` with no code and no signal. An attach resumes it
-        // from its stored spec, and the restart's resume below
-        // no longer brings it back.
+        // No box process outlives the daemon that launched it, so every record still `running`
+        // here has no process left. Each is set to `stopped` with no code and no signal.
         let stopped = stop_orphaned_running_records(&store).await?;
         if stopped > 0 {
             tracing::info!(
@@ -3153,10 +2834,8 @@ impl BoxManager {
             );
         }
 
-        // A box that Minimal 0.7 created has no project root, project name
-        // or entry. Fill them once from what its record carries, so the
-        // listing, the read and an attach see the same values. A failure
-        // leaves a field absent and never stops the start.
+        // A box created by Minimal 0.7 has no project root, project name or entry. A failure to
+        // fill them leaves the field absent and never stops the start.
         let completed = upgrade::complete_upgraded_records(&store).await;
         if completed > 0 {
             tracing::info!(
@@ -3167,21 +2846,12 @@ impl BoxManager {
 
         let running = BTreeMap::new();
         let (sender, receiver) = crate::traced::channel(8);
-        // The manager's root: it serves every request for the
-        // daemon's life, so it never pins whatever span its creator ran in,
-        // and the hand-over and publish-move loops below run under it too,
-        // as its children: they live exactly as long, and a lifetime loop
-        // that is a root of its own reads as a stray trace in the export.
-        // Its ids are noted (`adopt_trace` with no caller), so the work no
-        // request asks for (the boot resume, a hand-over the daemon's own
-        // range walk makes) joins this trace instead of starting one. Made
-        // before the registry below, so a microVM daemon's start walk runs
-        // in it too.
-        //
-        // The root closes when the mainloop ends: the loops end with the
-        // mainloop (`mainloop_done`), not at the runtime's drop, so a root
-        // that never closed (and never exported) cannot hide the boot work
-        // as orphans.
+        // The manager's root span serves every request for the daemon's life, so it must not
+        // inherit its creator's span. The hand-over and publish-move loops run under it, and the
+        // work no request asks for (the boot resume, a hand-over the range walk makes) joins its
+        // trace through `adopt_trace`. It is made before the registry so a microVM daemon's start
+        // walk runs in it too. It closes when the mainloop ends, so it is exported with the boot
+        // work under it.
         let root = tracing::info_span!(
             parent: None,
             "sessions.manager",
@@ -3194,95 +2864,50 @@ impl BoxManager {
         let lifetime = root.in_scope(crate::traced::caller_context);
         #[cfg(target_os = "linux")]
         let mainloop_done = CancellationToken::new();
-        // Shared so the host-side proxies can resolve `Host:` headers directly;
-        // a clone is held by both the actor (which mutates it) and the handle
-        // (which hands it to the proxies via `hostnames()`). Whether the
-        // daemon sits on the gvproxy switch decides how an own-address box's
-        // name routes: straight to its lease on a VM host (the daemon holds a
-        // tap on the switch), or through the published-loopback forwarder on a
-        // native host.
+        // The registry mints its names under this daemon instance's host id, the one the switch
+        // carries, so two daemons on one host mint distinct names instead of overwriting each
+        // other's registrations under the shared `local` label. Whether the daemon sits on the
+        // gvproxy switch decides how an own-address box's name routes: straight to its lease on a
+        // VM host, or through the published-loopback forwarder on a native host.
         //
-        // The registry mints its names under this daemon instance's host id —
-        // the same one the switch carries, seeded from the daemon id — so two
-        // daemons on one host mint distinct names and route both sets at the
-        // same time instead of the second daemon's registrations
-        // overwriting the first's under the shared `local` label.
+        // Allocation in the reserved local range is host-global and arbitrated through the lease
+        // book's record, so a restarted daemon re-derives its live grants from it. The sweep below
+        // frees the grants of boxes whose sessions are gone, and every live box keeps its line for
+        // its resumed session to re-register with.
         //
-        // The registry and the lease book are one publish's two halves, built
-        // beside each other: the book is the answerer's record of the
-        // addresses granted on this host (NET-010's arbitration, design §7.1),
-        // the registry the names that answer them. Allocation in the reserved
-        // local range is host-global and arbitrated through that record, so
-        // this daemon asks it rather than carving the range for itself — and
-        // the same record is what a restarted daemon re-derives its live
-        // grants from, rather than starting from an empty table: the sweep
-        // below frees the grants of boxes whose sessions are gone, and every
-        // box that is still live keeps its line for its resumed session to
-        // re-register with.
-        //
-        // A VM daemon asks for one address for its *node* before any box does
-        // (NET-129: "one allocated address per VM node") — the address its
-        // host-address boxes answer at. A native node's address is the host
-        // loopback itself, which it already owns.
+        // A VM daemon asks for one address for its node before any box does. A native node's
+        // address is the host loopback, which it already owns.
         #[cfg(target_os = "linux")]
         let range_walk: Arc<std::sync::OnceLock<Arc<RangeWalk>>> = Arc::default();
         #[cfg(target_os = "linux")]
         let (hostnames, loopback) = {
-            // This daemon's start, on the record's own clock: the stamp the
-            // sweep's race guard reads. A grant another daemon on this host
-            // makes from this moment on — most importantly for a session
-            // whose record the liveness snapshot below was read without —
-            // is never this sweep's to free, so a stopped host's fresh
-            // grants survive this daemon's start rather than being read as
-            // dead by a snapshot that predates them.
+            // The sweep's race guard reads this stamp: a grant another daemon on this host makes
+            // after it is never this sweep's to free, even if the liveness snapshot below predates
+            // that grant's session.
             let daemon_start = crate::net::dns::unix_now_secs();
             let switch = net_switch.lock().await;
             let transport = switch.transport();
             let on_switch = matches!(transport, crate::net::SwitchTransport::HostShuttle { .. });
-            // The daemon-start bind probe (NET-123's obligation): the
-            // addresses the book grants are only publishable where the
-            // reserved local range binds, so the probe is run once here —
-            // over the host the publishes will bind on — and its verdict
-            // gates every grant. Which host that is depends on where this
-            // daemon's forwarder lives: a native daemon spawns its gvproxy
-            // itself, so its own loopback is the publish surface and the
-            // local bind probe is the honest one; a daemon on the gvproxy
-            // switch is inside a microVM, and its forwarder binds the
-            // *host's* loopback — a machine the guest cannot see, and whose
-            // verdict its own `lo` would lie about, since the guest carries
-            // the whole `127/8` whatever the host carries. So that shape
-            // conducts the same whole-range walk through the forwarder
-            // itself, over the same shuttle the publishes ride: the bind is
-            // the only question that decides whether an address is
-            // publishable, and the forwarder is the only thing that can do
-            // the binding there. Either arm is the real probe, never the
-            // session-start stand-in `rpc.rs`'s tests install: the stand-in
-            // is process-global, and a daemon built in one test must not see
-            // another test's absent verdict.
+            // Addresses are only publishable where the reserved local range binds, so the bind
+            // probe's verdict gates every grant. A native daemon's own loopback is the publish
+            // surface, so it probes locally. A daemon on the gvproxy switch is inside a microVM
+            // whose forwarder binds the host's loopback. The guest's own `lo` carries all of
+            // `127/8` whatever the host carries, so it would give a false verdict, and the walk
+            // has to run through the forwarder instead.
             //
-            // The two arms are not equally cheap, and only the cheap one is
-            // waited on. The local bind probe answers in microseconds, so it
-            // is read here, on the way to the book. The forwarder-conducted
-            // walk is two request/response rounds per address of the range on
-            // one control channel, and a channel that does not answer takes
-            // seconds to say so — long enough that awaiting it here would put
-            // it on `BoxManager::init`'s critical path, which is the one path
-            // `Server::run` waits on before it starts *accepting*: a guest
-            // daemon that held its own SSH accept for the host's loopback
-            // verdict would make every `minvmd stop` race the probe instead
-            // of reaching the daemon behind it. So that arm is spawned here
-            // and its verdict applied when it lands
-            // (`land_range_verdict`): the book opens on the pending verdict
-            // (no box publishes at an address nothing has vouched for; a
-            // namespace the record already names keeps its line, and the
-            // present landing restores it) and the walk, once it
-            // has an answer, both un-withholds and hands the node its
-            // address, and re-points the publishes the window left
-            // standing — a hand the landing overrules moves onto the
-            // interim, an interim ask the landing upgrades to a grant or
-            // its hand — so no box holds an address the landed
-            // verdict contradicts, and the interim never outstays the
-            // window that made it.
+            // Only the local probe is waited on. The forwarder walk is two request/response rounds
+            // per address on one control channel, and an unresponsive channel takes seconds to
+            // fail. `Server::run` waits on `BoxManager::init` before it accepts connections, so
+            // awaiting the walk here would delay a guest daemon's SSH accept and make `minvmd stop`
+            // race the probe. That arm is spawned instead and its verdict applied when it lands
+            // (`land_range_verdict`). Until then the book is pending: no box publishes at an
+            // unvouched address, and a namespace the record already names keeps its line. The
+            // landing re-points the publishes made in the window, so no box holds an address the
+            // landed verdict contradicts.
+            //
+            // Both arms are the real probe, never the session-start stand-in that tests in
+            // `rpc.rs` install. The stand-in is process-global, and a daemon built in one test
+            // must not see another test's absent verdict.
             let (probe, shuttle) = match transport {
                 crate::net::SwitchTransport::HostShuttle { cid, port } => (None, Some((cid, port))),
                 _ => (
@@ -3310,23 +2935,15 @@ impl BoxManager {
                 );
             }
             let present = probe.as_ref().is_some_and(|probe| probe.present());
-            // The state the book opens on. Where a probe ran, its answer is
-            // the host's: a native daemon's own loopback is its publish
-            // surface, so it measures the range itself on the way here. The
-            // one arm that leaves `probe` unset — the gvproxy switch above —
-            // is the daemon that cannot measure its own, so its book opens
-            // pending and the spawned walk below lands the verdict. That a
-            // book can be open without one is the whole reason the verdict is
-            // a state and not a fact.
+            // With no local probe (the gvproxy switch arm) the book opens pending, and the spawned
+            // walk below lands the verdict.
             let verdict = match (&probe, present) {
                 (None, _) => crate::net::dns::RangeVerdict::Pending,
                 (Some(_), true) => crate::net::dns::RangeVerdict::Present,
                 (Some(_), false) => crate::net::dns::RangeVerdict::Absent,
             };
-            // The answerer's record for this host, under the state root every
-            // daemon instance on it shares. Unreadable records withhold
-            // grants (never guess an address another namespace may hold);
-            // absent ranges grant nothing, the interim's business.
+            // The record lives under the state root every daemon instance on this host shares. An
+            // unreadable record withholds grants, and an absent range grants nothing.
             let book = crate::net::dns::LoopbackLeaseBook::open(&minimal_state_dir, verdict)?;
             let swept = book.release_dead_boxes(&live_session_ids(&store).await?, daemon_start);
             if !swept.is_empty() {
@@ -3335,29 +2952,16 @@ impl BoxManager {
                     "released loopback leases whose sessions are gone from the store",
                 );
             }
-            // The collision report the record's own arbitration cannot make
-            // (reported like a port collision): every
-            // reserved-range address a live publish holds on this host that
-            // this record does not name. That is the shape a second state
-            // root produces — its daemon grants an address this root's
-            // record already gave out, neither record naming the other's
-            // grants, and the collision being on the address means no bind
-            // ever fails to tell either daemon. Advisory: a warn per
-            // address, the operator's signal to separate the roots or land
-            // the host-side arbiter that closes the gap. This is the
-            // daemon-start half — over whatever was live before this daemon
-            // came up; the session-start half
-            // (`BoxActor::report_unrecorded_publishes`) catches the grants a
-            // second root makes after it.
+            // Warns for every reserved-range address a live publish holds on this host that this
+            // record does not name. A second state root produces that: its daemon grants an address
+            // this root already gave out, neither record names the other's grants, and no bind
+            // fails to tell either daemon. This covers what was live before the daemon came up.
+            // `BoxActor::report_unrecorded_publishes` covers grants a second root makes later.
             for address in book.unrecorded_publishes() {
                 crate::net::dns::warn_publish_collision(address);
             }
-            // The node's own address: a native node's is the host
-            // loopback it already owns, and a VM node's is a grant the range
-            // verdict gates — so on a VM node it is the spawned walk's to
-            // make, not this block's, and the registry opens on the interim
-            // address a withheld grant falls back to (`new`'s own default,
-            // named here because it is the interim, not an omission).
+            // A VM node's address is a grant the range verdict gates, so the spawned walk makes it
+            // and the registry opens on the interim address a withheld grant falls back to.
             let registry =
                 crate::net::dns::HostnameRegistry::new(switch.host_id().to_owned(), on_switch)
                     .with_node_address(Ipv4Addr::LOCALHOST);
@@ -3365,40 +2969,22 @@ impl BoxManager {
                 Arc::new(RwLock::new(registry));
             let loopback = Arc::new(book);
             if let Some((cid, port)) = shuttle {
-                // Spawned after the sweep above, so the node's grant cannot
-                // race the daemon-start liveness pass that frees dead boxes'
-                // lines; the book's own flock serializes it against every
-                // other ask either way. Holds only `Arc`s, so a daemon that
-                // shuts down mid-walk leaves it to land on a closed book —
-                // grants then withhold, the shutdown-time answer anyway.
+                // Spawned after the sweep above, so the node's grant cannot race the liveness pass
+                // that frees dead boxes' lines. It holds only `Arc`s, so a daemon that shuts down
+                // mid-walk leaves it to land on a closed book, where grants withhold.
                 //
-                // The blocking work below — the book's std-Mutex'd flock and
-                // the registry's std RwLock, not the awaited walk — is a
-                // deliberate choice, not an oversight: it is the same class
-                // of ask a session actor's own `lease_loopback_address`
-                // makes on the same runtime, and both are bounded by the
-                // other holders' critical sections (a small-file
-                // read-modify-write, a registry read), so neither parks a
-                // worker for an unbounded length. `spawn_blocking` would move
-                // the ask but not shorten it, and would add a thread whose
-                // whole job is to wait on a lock the actor path already waits
-                // on inline.
+                // The walk blocks on the book's flock and the registry's std `RwLock`, as a session
+                // actor's `lease_loopback_address` does on the same runtime. Both are bounded by
+                // short critical sections, and `spawn_blocking` would not shorten the wait.
                 //
-                // The landing runs on this spawned task — off the manager's
-                // mailbox and off every session actor's — so nothing orders
-                // it against a destroy, a stop, or a rename. The present
-                // arm's apply ([`apply_interim_upgrade`]) therefore re-checks
-                // each box under the registry's write lock before it
-                // publishes, and releases a grant drawn for a box whose
-                // publish is gone.
+                // The landing runs off the manager's mailbox and every session actor's, so nothing
+                // orders it against a destroy, a stop or a rename. [`apply_interim_upgrade`]
+                // therefore re-checks each box under the registry's write lock before it
+                // publishes, and releases a grant drawn for a box whose publish is gone.
                 //
-                // The same walk runs again at each session start
-                // ([`RangeWalk::session_start`]), so a host that gains the
-                // range after this daemon started publishes its next box in
-                // the range, and a host that loses it moves its boxes to the
-                // interim. The walk lets one walk
-                // run at a time, so the session-start walk never overlaps
-                // this one on the forwarder.
+                // The same walk runs again at each session start ([`RangeWalk::session_start`]),
+                // so a host that gains or loses the range is followed. One walk runs at a time,
+                // so the two never overlap on the forwarder.
                 let walk = Arc::new(RangeWalk::new(
                     RangeWalkSource::Forwarder(crate::net::policy::ControlChannel::Vsock {
                         cid,
@@ -3431,13 +3017,10 @@ impl BoxManager {
             #[cfg(all(test, target_os = "linux"))]
             loopback: Arc::clone(&loopback),
         };
-        // A non-owning path back to this actor, handed to each spawned session
-        // so its binding can request destruction (see `weak_self`).
         let weak_self = handle.downgrade();
-        // NET-129: each shared-address port the registry hands to a new
-        // holder is passed to that box's session, which binds the port's
-        // forward if the box is running. Off the registry's lock and off
-        // the session that made the hand-over, which may be the destroyed
+        // Each shared-address port the registry hands to a new holder is passed to that box's
+        // session, which binds the port's forward if the box is running. This runs off the
+        // registry's lock and off the session that made the hand-over, which may be the destroyed
         // holder this manager is still waiting on.
         #[cfg(target_os = "linux")]
         {
@@ -3447,10 +3030,8 @@ impl BoxManager {
                 .expect("hostname registry lock poisoned")
                 .notify_hand_overs(sender);
             let manager = weak_self.clone();
-            // Serves hand-overs for the manager's life, under its root. Each
-            // hand-over is handled in a span of its own in the trace of the
-            // work that made it (a destroy, a release, a publish),
-            // or in the manager's when the daemon made it by itself.
+            // Each hand-over is handled in a span in the trace of the work that made it, or in the
+            // manager's when the daemon made it by itself.
             let done = mainloop_done.clone();
             let serve = async move {
                 loop {
@@ -3491,13 +3072,10 @@ impl BoxManager {
             let serve = tracing::Instrument::instrument(serve, lifelong);
             root.in_scope(|| crate::traced::spawn(serve));
         }
-        // Each move of a box's publish is passed to that box's
-        // session, which binds its declared ports at the new address and
-        // moves the forwards its `min net expose` bound at the old one, if
-        // the box is running. Off the registry's lock, like the hand-overs
-        // above. Only a live actor is asked: the landing moves stopped boxes
-        // too, and a box with no actor has no forward to move, so none is
-        // started for it. Its next attach binds at the new address.
+        // Each move of a box's publish is passed to that box's session, which binds its declared
+        // ports at the new address and moves the forwards its `min net expose` bound at the old
+        // one. Only a live actor is asked. The landing moves stopped boxes too, and a box with no
+        // actor has no forward to move, so its next attach binds at the new address.
         #[cfg(target_os = "linux")]
         {
             let (sender, mut moves) = tokio::sync::mpsc::unbounded_channel();
@@ -3506,8 +3084,6 @@ impl BoxManager {
                 .expect("hostname registry lock poisoned")
                 .notify_publish_moves(sender);
             let manager = weak_self.clone();
-            // Under the manager's root, each move in its sender's trace, as
-            // the hand-overs above.
             let done = mainloop_done.clone();
             let serve = async move {
                 loop {
@@ -3566,10 +3142,8 @@ impl BoxManager {
             bep_identity,
         };
 
-        // The manager's mainloop runs in its root (see above). Each
-        // message's span names its sender (see `mainloop`). Its end, however
-        // it ends (all senders gone, a panic, the runtime's drop), ends the
-        // loops above, so the root closes with it.
+        // The mainloop's end, however it ends (all senders gone, a panic, the runtime's drop), ends
+        // the loops above, so the root closes with it.
         #[cfg(target_os = "linux")]
         let ends_loops = mainloop_done.drop_guard();
         let serve = async move {
@@ -3625,9 +3199,7 @@ fn range_probe_refused(probe: &crate::net::loopback::RangeProbe) -> bool {
     )
 }
 
-/// The forwarder-conducted walk of the reserved local range and
-/// the landing of its verdict, shared by the daemon-start walk and every
-/// session-start walk of a microVM daemon.
+/// The forwarder-conducted walk of the reserved local range and the landing of its verdict.
 ///
 /// One walk runs at a time: the walks share one probe port on one
 /// forwarder, and a session start that waits behind a walk takes that
@@ -3695,8 +3267,8 @@ impl RangeWalk {
     /// of the channel, not a fact about the host's loopback. Over a landed
     /// present verdict such a walk lands nothing: the verdict stays present
     /// and every box keeps its range address. The returned flag says so.
-    /// Over a pending or absent verdict the walk lands absent as before,
-    /// because the interim is what the surface can promise without an answer.
+    /// Over a pending or absent verdict the walk lands absent, because the interim is what the
+    /// surface can promise without an answer.
     async fn walk_and_land(&self) -> (crate::net::loopback::RangeProbe, usize, bool) {
         let probe = self.probe().await;
         if !probe.present() && !range_probe_refused(&probe) && self.present_landed() {
@@ -3735,19 +3307,14 @@ impl RangeWalk {
     }
 
     /// Hands the node its own loopback address once the range is present.
-    /// The grant is idempotent by namespace, so a later present
-    /// landing asks again at no cost.
+    /// The grant is idempotent by namespace.
     fn grant_node_address(&self) {
         let node = match self.book.grant(crate::net::dns::LeaseNamespace::Node) {
             crate::net::dns::LoopbackGrant::Granted(address) => address,
             crate::net::dns::LoopbackGrant::RecordUnavailable => {
-                // The shutdown shape: a daemon that went down mid-walk has
-                // closed its book, and the grant that comes back is the
-                // closed book's, not a fault on the host — the manager stops
-                // every session before it closes, so there is nothing left
-                // to publish an interim for either. An unreadable record
-                // lands here too, said at the same level: neither is a
-                // verdict about this host's range.
+                // A daemon that went down mid-walk has closed its book, and the manager stops every
+                // session before it closes, so nothing is left to publish an interim for. An
+                // unreadable record lands here too. Neither says anything about the host's range.
                 tracing::debug!(
                     grant = ?crate::net::dns::LoopbackGrant::RecordUnavailable,
                     "the node's own loopback address was not granted — \
@@ -3771,8 +3338,7 @@ impl RangeWalk {
             .set_node_address(node);
     }
 
-    /// The daemon-start walk: spawned off `BoxManager::init`'s critical
-    /// path, it lands the first verdict the book opened pending on.
+    /// The daemon-start walk: lands the first verdict the book opened pending on.
     pub(crate) async fn daemon_start(&self) {
         let mut last = self.last.lock().await;
         let (probe, _, _) = self.walk_and_land().await;
@@ -3794,15 +3360,11 @@ impl RangeWalk {
         *last = Some(probe);
     }
 
-    /// The session-start walk: walks the range again at every session
-    /// start, whatever verdict landed last, and lands what it finds. The
-    /// range can go away under a running VM, so a present verdict is
-    /// bind-probed again too: a present-to-absent walk lands the absent
-    /// arm, which moves every box in the range onto the `127.0.0.1`
-    /// interim. Only a refusal the forwarder answered lands that arm over a
-    /// present verdict. A walk that got no answer keeps the verdict
-    /// ([`Self::walk_and_land`]). A walk that ended while this call waited for its turn gives
-    /// this call its answer.
+    /// The session-start walk: walks the range at every session start, whatever verdict landed
+    /// last, and lands what it finds. The range can go away under a running VM, so a present
+    /// verdict is probed again. Only a refusal the forwarder answered lands the absent arm over a
+    /// present verdict. A walk that got no answer keeps the verdict ([`Self::walk_and_land`]). A
+    /// walk that ended while this call waited for its turn gives this call its answer.
     pub(crate) async fn session_start(&self) -> RangeWalkAnswer {
         let seen = self.walks.load(std::sync::atomic::Ordering::Acquire);
         let mut last = self.last.lock().await;
@@ -3836,13 +3398,9 @@ impl RangeWalk {
     }
 }
 
-/// One box's move off the `127.0.0.1` interim, as the present landing's
-/// sweep draws it: the box (`session`, `name`, `ports`) and the address it
-/// is to move to — its own hand for a box a creator handed one (`hand`,
-/// never a grant drawn from the pool: a hand is only ever replaced by
-/// `127.0.0.1`, and the attach path's forwards name the hand as their
-/// `local`), a grant the answerer just leased for a box nobody handed an
-/// address.
+/// One box's move off the `127.0.0.1` interim, as the present landing's sweep draws it. The
+/// address is the box's own hand when a creator handed it one, never a grant drawn from the pool,
+/// and otherwise a grant the answerer just leased.
 #[cfg(target_os = "linux")]
 pub(crate) struct InterimUpgrade {
     /// The session whose box the move re-publishes.
@@ -3853,64 +3411,36 @@ pub(crate) struct InterimUpgrade {
     pub(crate) ports: BTreeSet<u16>,
     /// The address the box moves to.
     pub(crate) address: Ipv4Addr,
-    /// Whether `address` is the box's own hand rather than a grant the
-    /// landing drew — the arm that discards a move must not release a hand
-    /// it never drew.
+    /// Whether `address` is the box's own hand rather than a grant the landing drew. The arm that
+    /// discards a move must not release a hand it never drew.
     pub(crate) hand: bool,
 }
 
-/// Lands a range verdict the way the deferred walk lands it
-/// ([`RangeWalk`]'s daemon-start and session-start walks): the state moves
-/// first, then the arm that follows it runs over the publishes the old
-/// verdict left standing — the one moment a verdict's landing has effects
-/// beside the atomic it sets, and the reason the walk cannot simply store
-/// its answer.
+/// Lands a range verdict: the state moves first, then the arm that follows it runs over the
+/// publishes the old verdict left standing.
 ///
-/// An **absent** landing moves every own-address publish standing inside the
-/// reserved local range onto the `127.0.0.1` interim: the surface
-/// cannot bind what those boxes hold, so their attach would fail at it until
-/// destroy. The landing is the one moment the daemon holds both facts — the
-/// verdict and every publish it contradicts — so it re-publishes each such
-/// box at the interim, name and route with it, and the box's attach binds
-/// where the surface listens instead of failing until destroy. The node's
-/// own address moves to the interim too when it stands in the range, so
-/// the names of host-address boxes stop answering at it. The arm is
-/// a belt behind the pending window's gate: no production path publishes a
-/// reserved-range address under anything but a landed present verdict — a
-/// hand waits for one or stands at the interim, and a resumed box the
-/// record already names is answered with the interim until the present
-/// landing restores its recorded address — so a publish this arm finds is
-/// one a verdict vouched for and a later landing contradicts.
+/// An **absent** landing moves every own-address publish standing inside the reserved local range
+/// onto the `127.0.0.1` interim, name and route with it, because the surface cannot bind what
+/// those boxes hold. The node's own address moves too when it stands in the range. No production
+/// path publishes a reserved-range address under anything but a landed present verdict, so a
+/// publish this arm finds is one a verdict vouched for and a later landing contradicts.
 ///
-/// A **present** landing moves every own-address publish standing at the
-/// interim onto the address it is owed: its own hand for a box a creator
-/// handed one, a grant the answerer just leased for a box nobody handed an
-/// address. The interim is the ask's own answer for a verdict that had not
-/// landed, never an address the box owns, so the landing that replaces the
-/// verdict is the moment those asks upgrade — without it the box would
-/// stand at `127.0.0.1` until destroy. The move is drawn in two halves
-/// ([`draw_interim_upgrades`], [`apply_interim_upgrade`]) because the draw
-/// runs outside every registry lock — the ask is a read-modify-write of the
-/// answerer's record under its own lock file — and the box can die inside
-/// that window: the apply re-checks, under the write lock, that the box
-/// still holds its name and still stands at the interim, and a box that
-/// does not has nothing published — names are first-writer-owned, so a
-/// destroyed box's re-registered name would block the next box that takes
-/// it — and, when its publish is gone (the destroyed box), its drawn grant
-/// released unpublished.
+/// A **present** landing moves every own-address publish standing at the interim onto the address
+/// it is owed: its own hand for a box a creator handed one, a grant the answerer just leased
+/// otherwise. The move is drawn in two halves ([`draw_interim_upgrades`],
+/// [`apply_interim_upgrade`]) because the draw runs outside every registry lock and the box can
+/// die in that window. The apply re-checks under the write lock that the box still holds its name
+/// and still stands at the interim. A box that does not has nothing published, since names are
+/// first-writer-owned and a destroyed box's name would block the next box that takes it. When its
+/// publish is gone, its drawn grant is released.
 ///
-/// The verdict is set **before** either arm runs, so a registration racing
-/// the landing reads the landed verdict: its hand is gated by
-/// [`crate::net::dns::LoopbackLeaseBook::vouches_for`] — and a hand that
-/// meets it unvouched is woken by the landing's broadcast, inside the
-/// daemon's one verdict deadline it waits bounded by
-/// ([`crate::net::dns::LoopbackLeaseBook::await_vouch_for`]), or re-reads
-/// the verdict under the registry's write lock before it publishes — its
-/// ask by the verdict's own arm, and each sweep only re-publishes what
-/// still stands.
+/// The verdict is set **before** either arm runs, so a registration racing the landing reads the
+/// landed verdict. Its hand is gated by [`crate::net::dns::LoopbackLeaseBook::vouches_for`]. A
+/// hand that meets it unvouched is woken by the landing's broadcast within the verdict deadline
+/// ([`crate::net::dns::LoopbackLeaseBook::await_vouch_for`]), or re-reads the verdict under the
+/// registry's write lock before it publishes.
 ///
-/// Returns how many boxes the present arm moved off the interim, for the
-/// session-start walk's log line. The other arms return `0`.
+/// Returns how many boxes the present arm moved off the interim. The other arms return `0`.
 #[cfg(target_os = "linux")]
 fn land_range_verdict(
     book: &crate::net::dns::LoopbackLeaseBook,
@@ -3924,10 +3454,7 @@ fn land_range_verdict(
             .filter(|upgrade| apply_interim_upgrade(book, registry, upgrade))
             .count(),
         crate::net::dns::RangeVerdict::Absent => {
-            // The boxes the window published at reserved-range addresses:
-            // the surface cannot bind what they hold, and their attach
-            // would fail at it until destroy. One registry lock across the
-            // sweep, so no answer reads a half-moved table.
+            // One registry lock across the sweep, so no answer reads a half-moved table.
             let mut reg = registry.write().expect("hostname registry lock poisoned");
             for (session, name, from, ports) in reg.own_publishes_in_reserved_range() {
                 tracing::warn!(
@@ -3944,10 +3471,8 @@ fn land_range_verdict(
                 reg.publish_own_address(session, &name, Ipv4Addr::LOCALHOST, ports.clone());
                 reg.register_own_ip(session, &name, ports);
             }
-            // The node's own address a present landing granted: host-address
-            // boxes route at it, and the surface cannot bind it now. The
-            // node's lease stays in the book, so the next present landing
-            // grants the same address back.
+            // The node's lease stays in the book, so the next present landing grants the same
+            // address back.
             let node = reg.node_address();
             if ::switch::loopback::range_hosts().any(|host| host == node) {
                 tracing::warn!(
@@ -3962,25 +3487,19 @@ fn land_range_verdict(
             }
             0
         }
-        // The state a book opens on and the state a test re-opens it in:
-        // nothing has been published under it to sweep.
+        // Nothing has been published under a pending verdict, so there is nothing to sweep.
         crate::net::dns::RangeVerdict::Pending => 0,
     }
 }
 
-/// The present landing's first half: enumerate the boxes standing at the
-/// interim under a read lock, then — outside every registry lock — draw the
-/// address each is to move to, the hand a creator gave it or a grant the
-/// answerer just leased. Split from the apply because the draw's grant is a
-/// read-modify-write of the answerer's record under its lock file, and the
-/// registry is what every DNS answer this daemon serves reads; the apply
-/// re-checks under the write lock what the box is *now*, because the window
-/// between the two halves is long enough for a box to die in.
+/// The present landing's first half: enumerate the boxes standing at the interim under a read
+/// lock, then draw outside every registry lock the address each is to move to. The draw's grant is
+/// a read-modify-write of the answerer's record under its lock file, and every DNS answer reads
+/// the registry, so no registry lock is held while the draw waits on that file.
 ///
-/// A grant withheld at the draw leaves the box at the interim — the
-/// surface's own answer again, said out loud — and its next finalize
-/// re-asks. A hand the (just-landed) present verdict does not vouch for is
-/// not moved at all: the same gate the registration path reads.
+/// A grant withheld at the draw leaves the box at the interim, and its next finalize re-asks. A
+/// hand the just-landed verdict does not vouch for is not moved, the same gate the registration
+/// path reads.
 #[cfg(target_os = "linux")]
 pub(crate) fn draw_interim_upgrades(
     book: &crate::net::dns::LoopbackLeaseBook,
@@ -3992,12 +3511,10 @@ pub(crate) fn draw_interim_upgrades(
         .interim_own_publishes();
     let mut drawn = Vec::new();
     for publish in standing {
-        // A box a creator handed an address moves back to it, never to a
-        // grant from the pool: the hand is the host-side table's row, the
-        // address the attach path's expose requests name, and a hand is
-        // only ever replaced by `127.0.0.1` — so the landing's move for it
-        // is the return, not a substitution, and a hand the verdict does
-        // not vouch for leaves the box where it is, never drawing a grant.
+        // A box a creator handed an address moves back to it, never to a grant from the pool. The
+        // hand is the host-side table's row and the address the attach path's expose requests
+        // name, and it is only ever replaced by `127.0.0.1`. A hand the verdict does not vouch for
+        // leaves the box where it is.
         if let Some(hand) = publish.hand {
             if book.vouches_for(hand) {
                 drawn.push(InterimUpgrade {
@@ -4020,9 +3537,6 @@ pub(crate) fn draw_interim_upgrades(
                 address,
                 hand: false,
             }),
-            // A grant withheld at the draw leaves the box at the interim
-            // — the surface's own answer again — and its next finalize
-            // re-asks.
             granted => tracing::warn!(
                 session_id = %publish.session,
                 session_name = &publish.name,
@@ -4036,49 +3550,36 @@ pub(crate) fn draw_interim_upgrades(
     drawn
 }
 
-/// The present landing's second half: re-publish one drawn box at the
-/// address it was drawn — under the write lock, and only if the box still
-/// exists. The draw ran outside every registry lock, so between it and this
-/// the box may have been destroyed, its name taken over by a
-/// rename or a later session, or its publish moved off the interim by its
-/// own next registration; names are first-writer-owned, so any of those
-/// means the move publishes nothing. `true` when the move was made, `false`
-/// when it was discarded. A discarded box whose publish is gone — the
-/// destroyed box — has the drawn grant released back through the
-/// answerer's channel, outside the registry's lock the same way the draw
-/// took it, so a dead box's landing cannot spend an address the pool would
-/// then hold spoken for. One whose publish still stands keeps the grant:
-/// the grant is idempotent by namespace, so a box that moved off the
-/// interim through its own re-registration stands at the very address the
-/// draw recorded, and a renamed one is answered with it at its next
-/// registration; releasing it would free an address a live box holds. A
-/// stopped box keeps its name, so the move applies to it with its stopped
-/// marker intact.
+/// The present landing's second half: re-publish one drawn box at the address it was drawn, under
+/// the write lock, and only if the box still exists. The draw ran outside every registry lock, so
+/// the box may have been destroyed, its name taken over by a rename or a later session, or its
+/// publish moved off the interim by its own next registration. Names are first-writer-owned, so
+/// any of those means the move publishes nothing. Returns `true` when the move was made and
+/// `false` when it was discarded.
 ///
-/// A move also sends the move itself, with a hand-over for each port the box
-/// declares ([`crate::net::dns::HostnameRegistry::hand_over_moved_publish`]).
-/// A box that runs has its forwards at the interim, where its attach,
-/// its `min net expose` and its listen watcher bound them, so without these
-/// its name would answer at an address no forward listens on. Its actor
-/// binds the declared forwards and moves the exposed ones to the new
-/// address. Its listen watcher reads the new address on its next poll and
-/// moves the ports it published. A box with no actor running gets nothing:
-/// none is started for it, and its next attach binds at the new address.
+/// A discarded box whose publish is gone has the drawn grant released, outside the registry's
+/// lock. One whose publish still stands keeps the grant. The grant is idempotent by namespace, so
+/// that box stands at, or is next answered with, the address the draw recorded, and releasing it
+/// would free an address a live box holds. A stopped box keeps its name, so the move
+/// applies to it with its stopped marker intact.
 ///
-/// The re-check is a runtime one, not an ordering argument: the landing
-/// runs on the deferred walk's own spawned task
-/// ([`crate::box_manager::BoxManager::init`]), never through the manager's
-/// mailbox or a session actor's, so a destroy can land anywhere between
-/// the draw's enumeration, its grant, and this apply.
+/// A move also sends a hand-over for each port the box declares
+/// ([`crate::net::dns::HostnameRegistry::hand_over_moved_publish`]). A running box has its
+/// forwards at the interim, so without these its name would answer at an address no forward
+/// listens on. A box with no actor running gets nothing, and its next attach binds at the new
+/// address.
+///
+/// The re-check is a runtime one because the landing runs on the walk's own spawned task, not
+/// through the manager's mailbox or a session actor's, so a destroy can land anywhere between the
+/// draw and this apply.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_interim_upgrade(
     book: &crate::net::dns::LoopbackLeaseBook,
     registry: &RwLock<crate::net::dns::HostnameRegistry>,
     upgrade: &InterimUpgrade,
 ) -> bool {
-    // The re-check, and the move, under the one write lock: no answer reads
-    // a half-moved table, and no other registration can slip between the
-    // check and the publish.
+    // The re-check and the move share one write lock, so no answer reads a half-moved table and
+    // no other registration can slip between the check and the publish.
     let (applied, publish_gone) = {
         let mut reg = registry.write().expect("hostname registry lock poisoned");
         let standing = reg.published_own_address(upgrade.session);
@@ -4087,9 +3588,6 @@ pub(crate) fn apply_interim_upgrade(
         let applied = if !box_still_exists {
             false
         } else {
-            // The move is said out loud, naming the box and both addresses
-            // (NET-123 §7.1): the interim was a publishable stand-in, the
-            // move is the box taking the address it was owed.
             tracing::warn!(
                 session_id = %upgrade.session,
                 session_name = &upgrade.name,
@@ -4107,10 +3605,8 @@ pub(crate) fn apply_interim_upgrade(
                 upgrade.ports.clone(),
             );
             reg.register_own_ip(upgrade.session, &upgrade.name, upgrade.ports.clone());
-            // The forwards follow the name: a box that runs bound
-            // them at the interim, so its actor binds each port again at the
-            // address the name now answers at, and moves the ports its
-            // `min net expose` published there.
+            // A running box bound its forwards at the interim, so its actor binds each port again
+            // at the new address and moves the ports its `min net expose` published.
             reg.hand_over_moved_publish(upgrade.session, Ipv4Addr::LOCALHOST);
             true
         };
@@ -4119,14 +3615,8 @@ pub(crate) fn apply_interim_upgrade(
     if applied {
         return true;
     }
-    // The discard: publish nothing, and hand the drawn grant back only when
-    // the box's publish is gone — the destroyed box. A box still standing
-    // somewhere keeps the grant (see the doc above). A hand is never
-    // released — it was never drawn from the pool, and the host-side table's
-    // row keeps it whatever this daemon does. The release runs outside the
-    // registry's lock, the same order the draw's grant took it in; its
-    // answer says which call actually took the line, the discard's or a
-    // destroy that got there first.
+    // A hand is never released: it was never drawn from the pool. The release runs outside the
+    // registry's lock, and its answer says whether this call or a destroy took the line.
     let released = if upgrade.hand || !publish_gone {
         None
     } else {
@@ -4148,14 +3638,10 @@ pub(crate) fn apply_interim_upgrade(
     false
 }
 
-/// The ids of every session record the store holds: the store's whole live
-/// set, not this daemon's. The session store lives under the shared state
-/// root, so every daemon instance on the host reads the same set — which is
-/// what makes a box's session id a host-global key, and the answerer's
-/// start-time sweep ([`crate::net::dns::LoopbackLeaseBook::release_dead_boxes`])
-/// a verdict about the *host*, not about which daemon happened to restart:
-/// a grant is dead exactly when its session is gone from the store, however
-/// many daemons are running.
+/// The ids of every session record the store holds. The store lives under the shared state root,
+/// so every daemon on the host reads the same set. A grant is therefore dead exactly when its
+/// session is gone from the store ([`crate::net::dns::LoopbackLeaseBook::release_dead_boxes`]),
+/// however many daemons are running.
 #[cfg(target_os = "linux")]
 async fn live_session_ids(
     store: &crate::store::StoreHandle,
@@ -4167,12 +3653,8 @@ async fn live_session_ids(
     Ok(live)
 }
 
-/// Delete on-disk records whose status is unresumable after a
-/// daemon restart. See [`BoxManager::init`] for why `Pending` and
-/// `Materializing` records fall into this category. A delete
-/// failure is logged and skipped — a leftover record wastes a
-/// name until it's cleaned up manually but shouldn't block
-/// startup.
+/// Deletes on-disk records whose state is unresumable after a daemon restart. A delete failure is
+/// logged and skipped, so it never blocks startup.
 async fn reap_unresumable_records(
     store: &crate::store::StoreHandle,
     state_dir: &std::path::Path,
@@ -4191,10 +3673,8 @@ async fn reap_unresumable_records(
                 continue;
             }
         };
-        // BOX-012: the restart reaps only pending and materializing
-        // records. Every other state, running included, is kept.
-        // A stopped or exited record whose ending this build cannot read
-        // is not pending or materializing, so the restart keeps it.
+        // A stopped or exited record whose ending this build cannot read is not pending or
+        // materializing, so it is kept.
         let Ok(state) = record.state() else {
             continue;
         };
@@ -4202,7 +3682,6 @@ async fn reap_unresumable_records(
             continue;
         }
         let id = *handle.id();
-        // NET-165: the box's build table ends with it.
         crate::build_boxes::drop_table(state_dir, id, switch).await;
         if let Err(e) = handle.delete().await {
             tracing::warn!(
@@ -4222,19 +3701,15 @@ async fn reap_unresumable_records(
     Ok(())
 }
 
-/// BOX-154: sets every record the daemon finds `running` at its start, with
-/// no process left in the box, to `stopped` with no exit code and no signal,
-/// and records an `exited` event with that reason and no signal. No signal
-/// of this daemon ended such a box. Answers how many records it set.
+/// Sets every record found `running` at daemon start to `stopped` with no exit code and no
+/// signal, and records an `exited` event with that reason. Answers how many records it set.
 ///
-/// Every box process dies with the daemon that launched it (the container
-/// arms `PR_SET_PDEATHSIG`), so a starting daemon finds no process in any
-/// box. A record marked to end with its run is left to the resume, which
-/// destroys it.
+/// Every box process dies with the daemon that launched it (the container arms
+/// `PR_SET_PDEATHSIG`), so a starting daemon finds no process in any box. A record marked to end
+/// with its run is left to the resume, which destroys it.
 ///
-/// [`BoxManager::init`] calls this before the restart's resume
-/// ([`BoxManager::resume_active_sessions`]), so that resume finds no
-/// orphaned `running` record to bring back.
+/// [`BoxManager::init`] calls this before [`BoxManager::resume_active_sessions`], so that resume
+/// finds no orphaned `running` record to bring back.
 pub(crate) async fn stop_orphaned_running_records(
     store: &crate::store::StoreHandle,
 ) -> Result<usize, std::io::Error> {
@@ -4274,8 +3749,7 @@ pub(crate) async fn stop_orphaned_running_records(
     Ok(stopped)
 }
 
-/// The data of the `resumed` event a resume records: the state
-/// the box resumed from, `stopped` or `exited`.
+/// The data of the `resumed` event: the state the box resumed from, `stopped` or `exited`.
 pub(crate) fn resumed_event_data(from: &boxes::core::record::RecordState) -> EventData {
     let mut data = EventData::new();
     data.insert("from".to_string(), from.name().into());
@@ -4486,11 +3960,9 @@ impl BoxManagerHandle {
         stop_dispatch_seam::reached(id).await;
         tracing::info!(session_id = %id, force, "stop: dispatching to the session");
         let session = self.get_session(BoxKeyPredicate::Id(id)).await;
-        // The entrypoint can return between the read above and here, and
-        // its actor then ends the box as `exited`. A handle given
-        // out after that is a fresh actor with no host, whose stop would
-        // write a second ending over the first. Read the record again, so
-        // the box keeps the ending it already has.
+        // The entrypoint can return between the read above and here, and its actor then ends the
+        // box as `exited`. A handle given out after that is a fresh actor with no host, whose stop
+        // would write a second ending over the first. Reading the record again keeps the first.
         if let Some(answer) = self.ended_while_stopping(id).await {
             return Ok(answer);
         }
@@ -4505,10 +3977,7 @@ impl BoxManagerHandle {
                 );
                 Ok(StopAnswer::Stopped(ending))
             }
-            // The actor ended before it took the stop: an earlier stop of
-            // the same box, or the entrypoint's own return, ended it. The
-            // record then says how the box ended, and that is this stop's
-            // answer too.
+            // The actor ended before it took the stop, so the record says how the box ended.
             Err(error) => match self.ended_while_stopping(id).await {
                 Some(answer) => Ok(answer),
                 None => Err(error),
@@ -4516,10 +3985,8 @@ impl BoxManagerHandle {
         }
     }
 
-    /// The answer for a stop of `id` when the record says the box already
-    /// ended, as it does when another stop or the entrypoint's return
-    /// ended it first. `None` while the box still runs, or when
-    /// the record cannot be read.
+    /// The answer for a stop of `id` when the record says the box already ended. `None` while the
+    /// box still runs, or when the record cannot be read.
     async fn ended_while_stopping(&self, id: SessionId) -> Option<StopAnswer> {
         let record = self.get_record(BoxKeyPredicate::Id(id)).await.ok()??;
         let answer = match record.state().ok()? {
@@ -4583,8 +4050,6 @@ impl BoxManagerHandle {
             .await
             .map_err(AttachError::LoadoutFailed)?
             .ok_or_else(unknown)?;
-        // The user the box's processes run as, as a host launched with no
-        // client takes it.
         let username = record.username.clone().unwrap_or_else(|| "user".into());
         tracing::info!(box_id = %id, "resume: dispatching a detached resume to the box");
         let box_handle = self
@@ -4639,8 +4104,6 @@ impl BoxManagerHandle {
             .await
             .map_err(RestartError::Failed)?
             .ok_or_else(unknown)?;
-        // The user the box's processes run as, as a host launched with no
-        // client takes it.
         let username = record.username.clone().unwrap_or_else(|| "user".into());
         tracing::info!(session_id = %id, "restart: dispatching to the session");
         let session = self
@@ -4665,8 +4128,7 @@ impl BoxManagerHandle {
         &self,
         id: SessionId,
     ) -> Result<Option<EndedBox>, BoxManagerError> {
-        // One manager message reads the record and the object, so a delete
-        // cannot start between the two reads.
+        // One manager message reads both, so a delete cannot start between the two reads.
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self
@@ -4689,8 +4151,6 @@ impl BoxManagerHandle {
         ) {
             return Ok(None);
         }
-        // The object is the store's object for the record, with no actor
-        // behind it. Its directories are the box's retained files.
         use boxes::store::BoxObject as _;
         Ok(Some(EndedBox {
             state,
@@ -4705,10 +4165,8 @@ impl BoxManagerHandle {
     }
 }
 
-/// The test seam for a stop that the entrypoint's return races:
-/// a test pauses the stop of one box after it read the record as running
-/// and before it reaches the box's actor. Keyed by box id, so tests running
-/// beside each other never pause each other's stops.
+/// Lets a test pause the stop of one box after it read the record as running and before it reaches
+/// the box's actor. Keyed by box id, so tests running beside each other never pause each other.
 #[cfg(test)]
 pub(crate) mod stop_dispatch_seam {
     use std::collections::HashMap;
@@ -4789,21 +4247,13 @@ pub(crate) struct EndedBox {
     pub paths: crate::box_actor::BoxPaths,
 }
 
-/// Per-session deadline for the host probes this manager makes — the
-/// attributes [`ManagerMessage::List`] reports, and the screen snapshot
-/// [`ManagerMessage::GetScreen`] answers with.
+/// Per-session deadline for the host probes behind [`ManagerMessage::List`] and
+/// [`ManagerMessage::GetScreen`].
 ///
-/// A probe crosses two more actor mailboxes — the session actor, then its
-/// host — either of which can legitimately be mid-operation. The manager's
-/// mainloop is serial and is the single entry point for *every* session RPC,
-/// so it must never wait on one of them without a bound: a session that could
-/// not answer once wedged `min ls`, `min session ...` and even `Shutdown`
-/// daemon-wide until the daemon was killed. A session that misses the
-/// deadline reports no `attrs` / no screen, which is what a session with no
-/// running host already reports.
-///
-/// Aliases the session actor's bound on the same probes rather than picking
-/// its own number, so the two hops cannot drift apart.
+/// The manager's mainloop is serial and is the entry point for every session RPC, so it must never
+/// wait on a session without a bound. A session that misses the deadline reports no `attrs` and no
+/// screen, as a session with no running host does. It equals the session actor's bound on the same
+/// probes so the two hops cannot drift apart.
 const HOST_PROBE_TIMEOUT: std::time::Duration = crate::box_actor::HOST_PROBE_TIMEOUT;
 
 impl BoxManager {
@@ -4811,9 +4261,7 @@ impl BoxManager {
     /// manager.
     async fn mainloop(mut self) {
         while let Some((msg, caller)) = self.receiver.recv().await {
-            // One span per message, opened now and a child of the sender's
-            // ids (see `traced::Receiver::recv`): a message that holds the
-            // loop (an inline await on a busy actor) shows as a long span
+            // A message that holds the loop (an inline await on a busy actor) shows as a long span
             // here, and every caller queued behind it waits for its end.
             let span = tracing::info_span!(
                 parent: None,
@@ -4829,18 +4277,13 @@ impl BoxManager {
         }
     }
 
-    /// Resolves the predicate to a live session actor, spawning one from the
-    /// on-disk record if the session is known but not running. Shared by
-    /// every manager operation that needs a session actor.
+    /// Resolves the predicate to a live session actor, spawning one from the on-disk record if the
+    /// session is known but not running.
     ///
-    /// The store is consulted *before* the running map so a session mid-
-    /// self-teardown (its actor deleted the record but hasn't been evicted
-    /// yet) resolves to `None` rather than a dying handle. Record status
-    /// doesn't gate resolution: the actor's state machine decides which
-    /// operations are valid, including for a `Pending` record brought up
-    /// without its (in-memory only, so long-gone) compose state — such a
-    /// session resolves to an unconfigured `Draft` that can be re-configured
-    /// or aborted, rather than to an unreachable record.
+    /// The store is consulted before the running map so a session mid-self-teardown (its actor
+    /// deleted the record but has not been evicted yet) resolves to `None` rather than a dying
+    /// handle. Record status does not gate resolution: a `Pending` record is brought up without its
+    /// lost compose state as an unconfigured `Draft`.
     async fn resolve_session(
         &mut self,
         pred: BoxKeyPredicate,
@@ -4855,12 +4298,10 @@ impl BoxManager {
             return Ok(None);
         };
         let session_id = *handle.id();
-        // Being torn down: the record outlives the actor by the length of
-        // its teardown task, and a session in that window is gone, not idle.
-        // Checked before `running`: a cleanup destroy leaves its actor there
-        // while the actor decides (it may keep the session), and a handle
-        // given out meanwhile would queue behind that destroy, against a
-        // session the system may have ended by the time it is served.
+        // The record outlives the actor by the length of its teardown task, and a session in that
+        // window is gone. This is checked before `running` because a cleanup destroy leaves its
+        // actor there while it decides whether to keep the session, and a handle given out
+        // meanwhile would queue behind that destroy.
         if self
             .tearing_down
             .lock()
@@ -4872,10 +4313,9 @@ impl BoxManager {
         if let Some(h) = self.running.get(&session_id) {
             return Ok(Some(h.clone()));
         }
-        // Not running, start it! The find above is an await, so a teardown
-        // can delete the record and leave the tearing-down set before the
-        // check that follows it; the actor then fails to read a record that
-        // is gone, and that is "no such session" to the caller, not an error.
+        // The find above is an await, so a teardown can delete the record and leave the
+        // tearing-down set before the check that follows it. The actor then fails to read a record
+        // that is gone, which is "no such session", not an error.
         let h = match BoxActor::run(self.session_config(handle)).await {
             Ok(h) => h,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -4885,11 +4325,8 @@ impl BoxManager {
         Ok(Some(h))
     }
 
-    /// Whether the session that answers to `name` is in the tearing-down
-    /// set: `None` when no record answers to it any more (a teardown that
-    /// ended since the caller's collision). A store error reads as
-    /// `Some(false)`: the caller then reports the plain collision it
-    /// already had.
+    /// Whether the session that answers to `name` is in the tearing-down set. `None` when no
+    /// record answers to it any more. A store error reads as `Some(false)`.
     async fn name_is_being_destroyed(&self, name: &str) -> Option<bool> {
         match self
             .store
@@ -4910,64 +4347,44 @@ impl BoxManager {
     /// Starts the actor of every `Active` record whose box owns a name
     /// (`HostNet`, `OwnIp`) and has no actor yet.
     ///
-    /// A restart no longer relaunches a box whose processes are gone:
-    /// [`BoxManager::init`] already set each such record to
-    /// `stopped`, so this resume skips it, and the box's next attach resumes
-    /// it from its stored spec. What this resume still finds
-    /// `Active` is a record whose box is still live, plus a run's box, which
-    /// it destroys. A session's name is
-    /// registered when its actor starts ([`BoxActor::run`]), and a restarted
-    /// daemon otherwise starts an actor only when an RPC first names the
-    /// session, so until then the name of a session `min ls` lists as active
-    /// answers NXDOMAIN and the proxy has no route for it.
+    /// [`BoxManager::init`] already set each record whose processes are gone to `stopped`, so this
+    /// resume skips it. What it still finds `Active` is a record whose box is still live, plus a
+    /// run's box, which it destroys. A session's name is registered when its actor starts
+    /// ([`BoxActor::run`]), and otherwise an actor starts only when an RPC first names the
+    /// session, so until then the name of an active session answers NXDOMAIN and the proxy has no
+    /// route for it.
     ///
-    /// A resumed box with an own address its VM handed it
-    /// (`record.box_addresses`) also gets its host launched, detached from
-    /// this resume and unattached to any client: the host's launch is what
-    /// attaches the box's shuttle, whose lease announcement — a gratuitous
-    /// ARP from the box's address, the one frame an idle box sends — marks
-    /// the box's host-side row carried (minvmd's `BoxTable::carry`), and
-    /// the attach binds its declared ingress forwards — so the box's
-    /// published name keeps answering and its ingress binds without waiting
-    /// for a client's first exec or attach.
-    /// The row a reloaded host registry reinstated awaits this first frame
-    /// under its resume bound, which the VM's cold boot must fit inside.
+    /// A resumed box with an own address its VM handed it (`record.box_addresses`) also gets its
+    /// host launched, detached and unattached to any client. The launch attaches the box's shuttle,
+    /// whose lease announcement (a gratuitous ARP from the box's address, the one frame an idle box
+    /// sends) marks the box's host-side row carried (minvmd's `BoxTable::carry`), and the attach
+    /// binds its declared ingress forwards. The row a reloaded host registry reinstated awaits
+    /// this first frame under its resume bound, which the VM's cold boot must fit inside.
     ///
-    /// Resuming through [`BoxActor::run`] keeps one registration path, with
-    /// its collision rules and its rule never to wait on the range verdict.
-    /// It is idempotent: a session already in `running` is skipped, and a
-    /// later RPC that names a resumed session finds its actor there rather
-    /// than registering it again.
+    /// It is idempotent: a session already in `running` is skipped.
     ///
-    /// A record whose box name is already routed for another session is not
-    /// resumed: [`crate::net::dns::HostnameRegistry`] lets the later
-    /// registration take the route over, and a restart must not move a name
-    /// from one session to another. The check keys on the session id, not
-    /// the name — two restored sessions can share one registry name
-    /// outright (two unnamed sessions whose project directories share a
-    /// basename), the pair the store's name-uniqueness check never sees, as
-    /// well as fold to one hostname. That record keeps the lazy path.
-    /// A record that cannot be read, or whose actor fails to start, is
-    /// logged and skipped, so one bad record costs only its own name.
+    /// A record whose box name is already routed for another session is not resumed, because
+    /// [`crate::net::dns::HostnameRegistry`] lets the later registration take the route over and a
+    /// restart must not move a name between sessions. The check keys on the session id, since two
+    /// restored sessions can share one registry name (two unnamed sessions whose project
+    /// directories share a basename), a pair the store's name-uniqueness check never sees. That
+    /// record keeps the lazy path. A record that cannot be read, or whose actor fails to start, is
+    /// logged and skipped.
     #[cfg(target_os = "linux")]
     async fn resume_active_sessions(&mut self) -> Result<usize, BoxManagerError> {
         if self.in_shutdown.is_cancelled() {
             return Ok(0);
         }
         let mut resumed = 0;
-        // Oldest session first (the id is a UUIDv7): each resumed box
-        // publishes as its actor starts, and a shared-address port goes to
-        // the first box publishing it, so this order gives the port to the
-        // box created earliest — the box a live hand-over elects
-        // — unless a later box bound it before the restart, which takes it
-        // back at its own publish (`restore_bound_ports`). The store lists
-        // its keys by a random suffix of the id.
+        // Oldest session first (the id is a UUIDv7). A shared-address port goes to the first box
+        // publishing it, so this gives the port to the earliest box, as a live hand-over does,
+        // unless a later box bound it before the restart and takes it back at its own publish
+        // (`restore_bound_ports`). The store lists its keys by a random suffix of the id.
         let mut handles = self.store.handles().await?;
         handles.sort_by_key(|handle| *handle.id());
         for handle in handles {
             let session_id = *handle.id();
-            // Running, or being torn down (its record outlives its actor by
-            // the teardown task's length): either way not one to bring up.
+            // A session being torn down has a record that outlives its actor.
             if self.running.contains_key(&session_id)
                 || self
                     .tearing_down
@@ -4989,40 +4406,19 @@ impl BoxManager {
                     continue;
                 }
             };
-            // A box that ends with its run dies with it even when the
-            // daemon did not: the create marked the record, so a
-            // daemon death at any point after the create leaves the mark
-            // set. Destroying here is the same teardown a finished run's
-            // own box-end takes, so the box's `on_destroy` hooks run and
-            // its record is removed. The status and network filter below
-            // never sees it: a run box can hold any status the run's
-            // launch left it in.
+            // A box that ends with its run dies with it even when the daemon did not: the create
+            // marked the record. The destroy is the teardown a finished run's own box-end takes,
+            // so the `on_destroy` hooks run and the record is removed. The status filter below
+            // never sees it, because a run box can hold any status the run's launch left it in.
             //
-            // The actor comes up without registering the box's name, so
-            // it never takes over a name another box routes. The hooks
-            // run off the manager's message handling: each can take up to
-            // its timeout, and daemon startup and every queued RPC must
-            // not wait on them. The actor sits in `running` until they
-            // end, so an RPC naming the box in that window, such as the
-            // surviving run client's `DeleteSession`, reaches this actor
-            // rather than bringing up a second one.
+            // The actor comes up without registering the box's name, so it never takes over a
+            // name another box routes. The hooks run off the manager's message handling because
+            // each can take up to its timeout. The actor stays in `running` until they end, so an
+            // RPC naming the box in that window, such as the surviving run client's
+            // `DeleteSession`, reaches this actor rather than bringing up a second one.
             //
-            // The interim is deliberate, not an oversight: the
-            // architecture's stopped-with-reason flip is BOX-012/BOX-154
-            // work owned by gominimal/inbox#731. The stored status enum
-            // (`BoxState`) has no `stopped` spelling and `Record`
-            // carries no `reason` field yet, so a restart cannot set
-            // `stopped` with `reason = "stopped"` here without adding
-            // both first. Applying that change on this PR would grow
-            // its scope past the run-owned-box reap it ships. Keeping
-            // this TODO until the inbox work lands and removes it.
-            //
-            // TODO(gominimal/inbox#731, BOX-012/BOX-154): this reap of a
-            // run's `running` record at restart is an interim against
-            // architecture line 495: a restart sets an orphaned `running`
-            // record to `stopped` and keeps it. BOX-012
-            // reaps only `pending` and `materializing`. The flip sets the
-            // record to `stopped` and keeps it.
+            // TODO: a restart should set a run's orphaned `running` record to `stopped` and keep
+            // it, as `stop_orphaned_running_records` does for every other box, not destroy it.
             if record.ends_with_run {
                 tracing::info!(
                     session_id = %session_id,
@@ -5048,33 +4444,19 @@ impl BoxManager {
                                          box failed; the box is destroyed anyway",
                                     );
                                 }
-                                // A manager-initiated teardown does not
-                                // evict itself.
+                                // A manager-initiated teardown does not evict itself.
                                 if let Some(manager) = manager.upgrade() {
                                     manager.evict(session_id).await;
                                 }
                             }
-                            // The destroy ended the actor, but its record
-                            // is still on disk. The closed actor stays in
-                            // `running`, so a later `DeleteSession` reaches
-                            // it, its destroy answers `Ok` with no hooks
-                            // run, and the fallback record delete removes
-                            // the record. Evicting here instead makes that
-                            // delete bring up a new actor, which runs the
-                            // `on_destroy` hooks a second time.
-                            //
-                            // No retry until one of those two comes: the
-                            // run's client may have died with the daemon,
-                            // so no delete may ever arrive. That is
-                            // deliberate: the next restart reaps the record
-                            // through this same path, so the leftover is
-                            // bounded by a restart and not retried inside
-                            // this run.
-                            // Retrying sooner means evicting the closed
-                            // actor or spawning a second teardown, and
-                            // either lets a later delete bring up a fresh
-                            // actor that runs the `on_destroy` hooks a
-                            // second time.
+                            // The destroy ended the actor, but its record is still on disk. The
+                            // closed actor stays in `running`, so a later `DeleteSession` reaches
+                            // it, its destroy answers `Ok` with no hooks run, and the fallback
+                            // record delete removes the record. Evicting the actor or spawning a
+                            // second teardown would let that delete bring up a fresh actor that
+                            // runs the `on_destroy` hooks a second time. The run's client may have
+                            // died with the daemon, so no delete may arrive, and the next restart
+                            // reaps the record through this path.
                             Err(error) => tracing::warn!(
                                 %error,
                                 "resume: destroying the run-owned box failed; \
@@ -5112,13 +4494,10 @@ impl BoxManager {
             }
             match BoxActor::run(self.session_config(handle)).await {
                 Ok(session) => {
-                    // An own-address box's host is what carries its shuttle,
-                    // and with the shuttle the row's first frame — the lease
-                    // announcement its attach sends (`net::switch`), the frame
-                    // that stands the reloaded row and binds the declared
-                    // ingress. Launched detached from this resume and never
-                    // attached to a client, so the next attach or exec finds
-                    // it and reuses it, as an exec-minted host is reused.
+                    // An own-address box's host carries its shuttle, and with it the row's first
+                    // frame, the lease announcement its attach sends (`net::switch`). That frame
+                    // stands the reloaded row and binds the declared ingress. The host is detached
+                    // from this resume, so the next attach or exec reuses it.
                     if matches!(record.network, boxes::NetworkMode::OwnIp)
                         && record.box_addresses.is_some()
                     {
@@ -5160,12 +4539,10 @@ impl BoxManager {
         Ok(resumed)
     }
 
-    /// The running box other than `id` whose name is `name`: the
-    /// name its route answers to, as [`crate::box_actor::registry_name`]
-    /// gives it, compared without ASCII case as hostnames are. Answers that
-    /// box's name and id, or `None`. A box being torn down holds no name. A
-    /// record that cannot be read can belong to a running box that holds the
-    /// name, so it fails the check, and the resume is refused.
+    /// The running box other than `id` whose name is `name`, as [`crate::box_actor::registry_name`]
+    /// gives it, compared without ASCII case as hostnames are. Answers that box's name and id, or
+    /// `None`. A box being torn down holds no name. A record that cannot be read can belong to a
+    /// running box that holds the name, so it fails the check and the resume is refused.
     async fn running_name_holder(
         &self,
         id: SessionId,
@@ -5217,18 +4594,16 @@ impl BoxManager {
         Ok(None)
     }
 
-    /// [`Self::running_name_holder`], then the claims of the resumes in
-    /// flight. When neither holds `name`, `id` claims it. The
-    /// manager loop runs one message at a time, so of two checks for one
-    /// name, the later one sees the claim of the earlier one.
+    /// [`Self::running_name_holder`], then the claims of the resumes in flight. When neither holds
+    /// `name`, `id` claims it. The manager loop runs one message at a time, so of two checks for
+    /// one name, the later one sees the claim of the earlier one.
     async fn claim_name(
         &mut self,
         id: SessionId,
         name: String,
     ) -> Result<Option<NameHolder>, BoxManagerError> {
-        // A box that a removal tears down does not start again: the
-        // removal's destroy can be queued behind the attach that resumes
-        // it, and it then destroys a box that is running.
+        // A box that a removal tears down must not start again: the removal's destroy can be
+        // queued behind the attach that resumes it, and it would then destroy a running box.
         let removing = self
             .tearing_down
             .lock()
@@ -5265,15 +4640,13 @@ impl BoxManager {
         Ok(None)
     }
 
-    /// The manager's half of a teardown: the box's actor in `running`, or one
-    /// brought up from its record and put in `running`. The actor stays there
-    /// until its caller removes or evicts it once the teardown ends, so an
-    /// RPC naming the box meanwhile reaches the same actor; its mailbox is
-    /// closed after the destroy, so a second destroy answers `Ok` with no
-    /// hooks run. `None` when the actor refuses to come up, and the record is
-    /// then removed without its hooks. `registers_name` is the bring-up's
-    /// [`BoxActorConfig::registers_name`]: `false` for the resume's
-    /// teardown, whose actor must not take over another box's name.
+    /// The manager's half of a teardown: the box's actor in `running`, or one brought up from its
+    /// record and put in `running`. The actor stays there until its caller removes or evicts it, so
+    /// an RPC naming the box meanwhile reaches the same actor. Its mailbox is closed after the
+    /// destroy, so a second destroy answers `Ok` with no hooks run. `None` when the actor refuses
+    /// to come up, and the record is then removed without its hooks. `registers_name` is the
+    /// bring-up's [`BoxActorConfig::registers_name`], `false` for the resume's teardown, whose
+    /// actor must not take over another box's name.
     async fn start_box_teardown(
         &mut self,
         id: SessionId,
@@ -5290,11 +4663,8 @@ impl BoxManager {
                 self.running.insert(id, hnd.clone());
                 Some(hnd)
             }
-            // A record the actor refuses to come up on — a
-            // restart-orphaned `Materializing` one is the known case —
-            // must still be destroyable, so fall through to deleting it
-            // directly. A box that cannot be torn down is worse than one
-            // torn down without its hooks.
+            // A record the actor refuses to come up on, such as a restart-orphaned `Materializing`
+            // one, must still be destroyable, so it is deleted directly.
             Err(e) => {
                 tracing::warn!(
                     session_id = %id,
@@ -5317,11 +4687,9 @@ impl BoxManager {
         match actor {
             Some(hnd) => {
                 let hook_failures = hnd.destroy().await?;
-                // Belt-and-braces: a dead actor (self-terminated but not
-                // yet evicted) reads as `Ok` above, and may have died
-                // *without* deleting its record (its own delete failed).
-                // Remove any leftover; `NotFound` is the normal
-                // already-deleted case.
+                // A dead actor (self-terminated but not yet evicted) reads as `Ok` above, and may
+                // have died without deleting its record because its own delete failed. `NotFound`
+                // is the already-deleted case.
                 if let Err(e) = handle.delete().await
                     && e.kind() != NotFound
                 {
@@ -5336,9 +4704,8 @@ impl BoxManager {
         }
     }
 
-    /// The spawn-time config for a session actor backing `record`. The one
-    /// place the daemon-scoped dependencies are gathered, so the create and
-    /// bring-up-from-disk paths can't hand their actors different worlds.
+    /// The spawn-time config for a session actor backing `record`. The create and
+    /// bring-up-from-disk paths share it so they hand their actors the same dependencies.
     fn session_config(&self, record: BoxRecordHandle) -> BoxActorConfig {
         BoxActorConfig {
             minimal_state_dir: self.minimal_state_dir.clone(),
@@ -5357,19 +4724,11 @@ impl BoxManager {
         }
     }
 
-    /// Allocate a session's record and bring its actor up as `Draft`.
-    /// Compose is *not* driven from here: the client's `cmd_activate` runs
-    /// its own workspace upload (`WorkspaceFilesTarZst`) after the
-    /// returned id, then sends a separate `ConfigureLoadout` RPC that the
-    /// actor handles to compose the loadout and promote itself to
-    /// `Active`. That split is load-bearing — the compose reads the
-    /// project mfile off the daemon-side workspace, which is only
-    /// populated once the upload has landed.
-    ///
-    /// If the actor can't be spawned the record is rolled back — the caller
-    /// never received an id, so nothing else could ever reach the session to
-    /// abort it, and a `Pending` record left parked would hold its name
-    /// hostage.
+    /// Files the box record and starts its actor as `Draft`. Compose is not driven from here: it
+    /// reads the project config from the daemon-side workspace, which the client's upload fills
+    /// only after this returns, so the client's later `ConfigureLoadout` RPC drives it. A failed
+    /// spawn deletes the record, because the caller never received an id and the record would hold
+    /// its name.
     #[tracing::instrument(
         level = "info",
         name = "box.create",
@@ -5381,16 +4740,11 @@ impl BoxManager {
             spec_bytes = tracing::field::Empty,
             name_given = tracing::field::Empty,
             name = tracing::field::Empty,
-            // BOX-140: the identity the box runs under.
             identity = IDENTITY_MODE_NONE,
             fresh,
-            // BOX-160: the admission refusal, when the create is refused.
             refusal = tracing::field::Empty,
-            // BOX-071: the client's and the daemon's projection digests.
             client_projection_digest = tracing::field::Empty,
             daemon_projection_digest = tracing::field::Empty,
-            // BOX-073: the host is not enrolled, so no policy is evaluated
-            // against the projection.
             policy = PROJECTION_POLICY_NONE,
         )
     )]
@@ -5415,8 +4769,6 @@ impl BoxManager {
                 minimald_rpc::SHUTDOWN_REFUSAL,
             ));
         }
-        // BOX-216: a project name that is not a DNS label is refused before
-        // any name is derived, and before anything is allocated.
         if let Some(refusal) = ProjectNameRefusal::of(&config) {
             tracing::info!(
                 project_name = %refusal.value,
@@ -5428,21 +4780,11 @@ impl BoxManager {
                 refusal,
             ));
         }
-        // NET-079: a host that decides per box refuses a host-address
-        // declaration naming rules its classifier cannot enforce — a denied
-        // range, a narrowing allow list — and refuses it here, before
-        // anything is allocated: no record, no id, no name held, no actor
-        // spawned. The host's state is the daemon's one node fact, as
-        // [`create_host_ip_fact`] returns it: the stored fact, except that
-        // a host-address create re-reads the host when the stored fact says
-        // the start-up probe could not read the table. The gate asks the
-        // same `can_decide_per_box` the launch that follows re-reads for
-        // its own gate; a host that cannot decide per box answers `false`
-        // and the create falls through to the exception whole — the box is
-        // created, runs unenforced and is recorded as such, never refused
-        // on this ground. Own-address boxes are untouched here: their
-        // declarations are enforced on the address the box holds, so the
-        // gate is the host-address mode's alone.
+        // A host-address declaration naming rules the classifier cannot enforce (a denied range, a
+        // narrowing allow list) is refused before anything is allocated. Own-address boxes are
+        // enforced on their own address, so the gate is the host-address mode's alone. A host that
+        // cannot decide per box never refuses here: the box is created, runs unenforced and is
+        // recorded as such.
         let host_ip_fact = create_host_ip_fact(
             config.network,
             config
@@ -5469,9 +4811,8 @@ impl BoxManager {
             );
             return Err(refusal);
         }
-        // BOX-211: the box takes the request's name, else the name derived
-        // from its project and entry. The span keeps the name the request gave, so a refusal
-        // reads against what the client asked for.
+        // The span keeps the name the request gave, so a refusal reads against what the client
+        // asked.
         let span = tracing::Span::current();
         span.record(
             "name_given",
@@ -5481,13 +4822,8 @@ impl BoxManager {
                 .unwrap_or(crate::rpc::ANONYMOUS_SESSION),
         );
         let (base, source) = creation_name(&config, spec.as_ref());
-        // BOX-007: a requested name is a written name. One that breaks a
-        // naming rule refuses the create with exit 2, before any name is
-        // assigned and before any record is read. A fresh instance's name
-        // is `<base>-<n>`, which nobody wrote: `min task run` sends an
-        // interactive task's entry name this way. Only a base that is not
-        // one DNS label refuses it. A reserved or box-id-form base takes a
-        // number, as any name the form rule excludes does.
+        // A fresh instance's name is `<base>-<n>`, which nobody wrote, so only a base that is not
+        // one DNS label refuses it. A reserved or box-id-form base takes a number.
         if source == NameSource::Request
             && let Err(refusal) = boxes::box_name::check_written_name(&base)
             && (!fresh || refusal.rule == boxes::box_name::NameRule::NotDnsLabel)
@@ -5500,18 +4836,14 @@ impl BoxManager {
             );
             return Err(refusal.into());
         }
-        // The record keeps where its name came from, the project name and
-        // the entry, stamped here from the request and the spec. Nothing the
-        // box itself runs writes them.
+        // The record's naming fields come from the request and the spec. Nothing the box runs
+        // writes them.
         let naming = RecordNaming::of(&config, spec.as_ref(), source);
-        // BEP-082: a fresh instance and a derived-name create registered
-        // under a creation key, and only a key for their own base counts.
-        // A derived name's base is its first candidate: the store can give
-        // the box `<base>-<n>` after the mint. See `host_ip_mint_name`.
+        // Only a key for the box's own base counts. A derived name's base is its first candidate,
+        // because the store can give the box `<base>-<n>`. See `host_ip_mint_name`.
         let key_base = (fresh || source == NameSource::Derived).then(|| base.clone());
-        // A derived name goes to the store, which walks its candidates
-        // against every retained record and files the record in one step.
-        // Until then the box carries the first candidate.
+        // A derived name goes to the store, which walks its candidates against every retained
+        // record and files the record in one step. Until then the box carries the first candidate.
         let derived =
             (source == NameSource::Derived).then(|| derived_name_of(&config, spec.as_ref()));
         let name = match base {
@@ -5543,20 +4875,12 @@ impl BoxManager {
             name.as_deref().unwrap_or(crate::rpc::ANONYMOUS_SESSION),
         );
         config.name = name;
-        // BOX-076: the sections the daemon carries but does not enforce,
-        // read before the spec becomes its stored bytes.
         let unenforced = spec.as_ref().map(unenforced_sections).unwrap_or_default();
-        // BOX-068, BOX-179: the hooks the stored spec keeps, each with its
-        // declarer, counted for the log line that stores the spec.
         let stored_hooks = spec.as_ref().and_then(stored_hook_count);
-        // BOX-081: no identity plane is configured on this host, so a
-        // brokered secret is refused unless a node-local proxy serves the
-        // box and the secret is a GitHub grant. The refusal comes before the record exists, so it leaves no
-        // record, id or name behind. A certificate that is not one
-        // well-formed block does not count as the proxy's.
-        // Where this daemon can read the proxy's published identity, the
-        // certificate must also be that identity's root. An identity file
-        // that is there but unusable counts no certificate as the root.
+        // With no identity plane configured, a brokered secret is refused unless a node-local proxy
+        // serves the box and the secret is a GitHub grant. A certificate counts as the proxy's only
+        // if it is one well-formed block and, where the published identity is readable, that
+        // identity's root. An unusable identity file counts no certificate as the root.
         let published = match config.root_certificate {
             Some(_) => published_root_certificate(self.bep_identity.as_deref()),
             None => PublishedRoot::Absent,
@@ -5593,10 +4917,9 @@ impl BoxManager {
                 refusal,
             ));
         }
-        // A client never sets `infrastructure_cas`, and every `trusted_cas`
-        // item must be one CA certificate in canonical PEM, within its
-        // validity, whatever the client checked. The refusal comes before
-        // the record exists, so it leaves nothing.
+        // Every `trusted_cas` item must be one CA certificate in canonical PEM, within its
+        // validity, whatever the client checked. A spec that carries `infrastructure_cas` is
+        // refused, because only this daemon adds it.
         if let Some(refusal) = spec
             .as_ref()
             .and_then(|spec| TrustedCaRefusal::of(spec, unix_now()))
@@ -5616,12 +4939,9 @@ impl BoxManager {
                 refusal,
             ));
         }
-        // BOX-160: the daemon re-checks the spec against its root's
-        // constraints at admission, whatever the client checked. The
-        // refusal comes before the record exists, so it leaves nothing.
-        // A spec with no `box.type` is checked as the type the creating
-        // verb stamps for it, so leaving the type out skips nothing. The
-        // verb's type is never an admission rule of its own.
+        // The daemon re-checks the spec against its root's constraints, whatever the client
+        // checked. A spec with no `box.type` is checked as the creating verb's type, so leaving the
+        // type out skips nothing.
         let verb_type = match config.creating_verb {
             minimald_rpc::CreatingVerb::Session => boxes::SESSION_BOX_TYPE,
             minimald_rpc::CreatingVerb::Task => boxes::TASK_BOX_TYPE,
@@ -5667,8 +4987,8 @@ impl BoxManager {
             }
             Some(Ok(())) | None => {}
         }
-        // BOX-063: the daemon refuses a root this release does not create
-        // boxes of, whatever the client checked.
+        // The daemon refuses a root this release does not create boxes of, whatever the client
+        // checked.
         if let Some(refusal) = spec
             .as_ref()
             .and_then(|spec| unsupported_root_refusal(spec, verb_type))
@@ -5686,10 +5006,9 @@ impl BoxManager {
                 refusal,
             ));
         }
-        // BOX-001: a start creates a box with a terminal that runs no
-        // command, and a run a box with no terminal that runs a command
-        // until it completes. The check reads the spec's attributes, so
-        // it holds for every type, before the record exists.
+        // A start creates a box with a terminal that runs no command, and a run a box with no
+        // terminal that runs a command to completion. The check reads the spec's attributes, so it
+        // holds for every type.
         if let Some(refusal) = spec
             .as_ref()
             .and_then(|spec| verb_attribute_refusal(spec, config.creating_verb, verb_type))
@@ -5707,18 +5026,15 @@ impl BoxManager {
                 refusal,
             ));
         }
-        // BOX-071: the daemon recomputes the projection digest from the
-        // spec it received, and the record stores it beside the client's.
-        // The daemon's key is its own: a client that sends it has it
-        // dropped.
+        // The daemon recomputes the projection digest from the spec it received and stores it
+        // beside the client's. The daemon's key is its own, so a client value under it is dropped.
         config
             .attrs
             .remove(minimald_rpc::DAEMON_PROJECTION_DIGEST_ATTR);
         let digests = projection_digests(&config, spec.as_ref(), verb_type);
-        // A client value that is not a digest in form is not stored. A
-        // client digest is stored only beside a daemon digest: with no
-        // spec, or a spec the daemon cannot project, the record has
-        // nothing to compare it with. The log still names it.
+        // A client value that is not a digest in form is not stored. A client digest is stored only
+        // beside a daemon digest, because with no spec or an unprojectable spec there is nothing to
+        // compare it with.
         if !matches!(digests.client, ClientDigest::Digest(_)) || digests.daemon.is_none() {
             config
                 .attrs
@@ -5731,9 +5047,6 @@ impl BoxManager {
             );
         }
         digests.record(&span, session_name);
-        // BOX-072: a client that projected the spec to another digest
-        // read it otherwise. The refusal comes before the record exists,
-        // so it leaves no record, id or name behind.
         if digests.mismatch(spec.is_some()) {
             let refusal = ProjectionDigestRefusal;
             span.record("refusal", "projection digest mismatch");
@@ -5748,21 +5061,12 @@ impl BoxManager {
                 refusal,
             ));
         }
-        // BOX-073: this host is not enrolled, so the create evaluates no
-        // policy against the projection. The span's `policy` field says so.
-        // BOX-068: the spec is checked before the record exists, so a
-        // refused spec leaves no record, id or name behind.
-        // BOX-001: the record's type is the one the received spec names,
-        // such as a project type built on `session` or `task`. A create with
-        // no spec, or a spec that names no type, takes the creating verb's
-        // type. A client that predates the verb sends none, which reads as
-        // the session verb. Admission above refused a spec with no built-in
+        // The record's type is the one the received spec names. With no spec, or a spec that names
+        // no type, it is the creating verb's type. Admission above refused a spec with no built-in
         // root, so the spec's type always has one.
         let box_type = record_box_type(spec.as_ref(), verb_type);
-        // BEP-011: the proxy's interception anchor joins the stored spec's
-        // `infrastructure_cas`, after the digest check: the projection
-        // never holds it. Every launch of the box reads it from there.
-        // A create with no spec keeps the anchor on the record instead.
+        // The proxy's interception anchor joins the stored spec's `infrastructure_cas` after the
+        // digest check, because the projection never holds it. With no spec it stays on the record.
         let mut spec = spec;
         let mut record_cas = Vec::new();
         match (spec.as_mut(), interception_anchor(&config, proxy_serves)) {
@@ -5796,16 +5100,14 @@ impl BoxManager {
         if let Some(bytes) = &spec {
             tracing::Span::current().record("spec_bytes", bytes.len());
         }
-        // BOX-001, BOX-002: a client never names a box's id, so the id the
-        // request carries is dropped here. On a VM guest the VM host daemon
-        // mints the id and this daemon files the record under it. A box
-        // with a row takes the id its registration minted, so the record
-        // and the row name one id. On a native host the store mints it.
+        // A client never names a box's id, so the request's id is dropped. On a VM guest the VM
+        // host daemon mints the id and this daemon files the record under it. A box with a row
+        // takes the id its registration minted. On a native host the store mints it.
         let mut config = config;
         let client_box_id = config.box_id.take();
         let switch_address = config.box_addresses.as_ref().map(|a| a.switch_address);
-        // BEP-082: a `host_ip` grant box has no row, and its registration
-        // minted its id under the box's name. See `host_ip_mint_name`.
+        // A `host_ip` grant box has no row, and its registration minted its id under the box's
+        // name. See `host_ip_mint_name`.
         let host_ip_name = host_ip_mint_name(&config, key_base.as_deref());
         let control = crate::box_actor::switch_control_of(&self.net_switch).await;
         let minted = match crate::net::listeners::mint_box_id(
@@ -5824,12 +5126,10 @@ impl BoxManager {
                     %error,
                     "refused a create: the VM host daemon handed no box id"
                 );
-                // A typed refusal, so the client gets this text as the
-                // create's reply and never a closed channel. A refusal
-                // names a row the client registered: the client withdraws
-                // that row on a failed create and registers a fresh one on
-                // the next run, so a re-run gets a new id. A VM that never
-                // answered gives no such promise, so that text stops.
+                // A typed refusal, so the client gets this text as the create's reply and not a
+                // closed channel. The client withdraws a refused row and registers a fresh one on
+                // the next run, so a re-run gets a new id. A VM that never answered makes no such
+                // promise, so that text stops.
                 let cause = error.to_string();
                 let cause = cause.trim_end_matches('.');
                 let next = if error.kind() == std::io::ErrorKind::TimedOut {
@@ -5857,16 +5157,11 @@ impl BoxManager {
                 "ignored the box id the request carried; the store mints the box id"
             );
         }
-        // The record's row id is the minted id, and only for a box with a
-        // row: a box with no row has no row id.
+        // Only a box with a row has a row id.
         config.box_id = minted.filter(|_| switch_address.is_some());
-        // BOX-001, BOX-140: no caller reaches this daemon from inside a box
-        // (a host with no nesting carries no per-box caller identity), so
-        // every box created here has no parent. A parent comes from the
-        // creating connection once one can carry that identity, never from
-        // the request body.
+        // No caller reaches this daemon from inside a box, so every box created here has no parent.
+        // A parent must come from the creating connection's identity, never from the request body.
         let parent = None;
-        // BOX-001: the record takes the type read from the spec above.
         let mut record = build_record(
             config,
             username,
@@ -5891,8 +5186,7 @@ impl BoxManager {
             }
         };
         let (handle, created_name) = if let Some(derived) = derived {
-            // BOX-163, BOX-211: a derived name is never refused. A taken
-            // one gives the smallest free `<name>-<n>`.
+            // A derived name is never refused. A taken one gives the smallest free `<name>-<n>`.
             let (handle, assigned) = store.create_derived(record, minted, derived, fresh).await?;
             tracing::Span::current().record("name", assigned.name.as_str());
             if fresh && let Some(n) = assigned.instance {
@@ -5908,17 +5202,12 @@ impl BoxManager {
         } else {
             let handle = match create(record).await {
                 Ok(handle) => handle,
-                // The name may be held by a session whose destroy is still
-                // running (its record outlives its actor by the length of the
-                // teardown task, a stalled clone's connect timeout at worst):
-                // say so, rather than report a plain collision the user cannot
-                // see in `min ls`, where that session is no longer listed.
+                // The name may be held by a session whose destroy is still running. Say so, rather
+                // than report a plain collision the user cannot see in `min ls`.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // The teardown runs beside this mainloop, so it can end
-                    // between the collision and the re-read: a record gone by
-                    // then was a session destroyed meanwhile, and the name is
-                    // free now, so take it. Once: a second collision is a
-                    // session created meanwhile, which is a plain collision.
+                    // The teardown runs beside this mainloop, so a record gone at the re-read was a
+                    // session destroyed meanwhile and the name is free: take it, once. A second
+                    // collision is a plain collision.
                     let Some(name) = name.clone() else {
                         return Err(e);
                     };
@@ -5939,8 +5228,6 @@ impl BoxManager {
                             }
                             Err(e) => return Err(e),
                         },
-                        // BOX-163: a running box holds the name, so the create
-                        // is refused, naming the holder, and files nothing.
                         Some(false) => return Err(self.held_name_refusal(&name, e).await),
                     }
                 }
@@ -5967,10 +5254,9 @@ impl BoxManager {
             "filed the box record"
         );
 
-        // BOX-040: the `created` event is the first line of the box's
-        // events, written as its record is filed. An event that cannot be
-        // written takes the record with it, as a spec that cannot be stored
-        // does below: the caller never received the id.
+        // The `created` event is the first line of the box's events. An event that cannot be
+        // written takes the record with it, as a spec that cannot be stored does below, because the
+        // caller never received the id.
         let object = match handle.object().await {
             Ok(object) => object,
             Err(e) => {
@@ -5988,9 +5274,8 @@ impl BoxManager {
             return Err(e);
         }
 
-        // BOX-068: the spec is written beside the record before the actor
-        // starts. A spec that cannot be written takes the record with it:
-        // the caller never received the id, so nothing else could reach it.
+        // The spec is written beside the record before the actor starts. A spec that cannot be
+        // written takes the record with it, because the caller never received the id.
         if let Some(bytes) = &spec {
             let stored = object.store_spec(bytes).map(|()| object.spec_path());
             match stored {
@@ -6002,9 +5287,6 @@ impl BoxManager {
                         lifecycle_hooks = ?stored_hooks,
                         "stored the box spec"
                     );
-                    // BOX-076: one warning for each unenforced section.
-                    // The stored spec keeps the section, and the box is
-                    // created.
                     for section in &unenforced {
                         tracing::warn!(
                             session_id = %session_id,
@@ -6042,10 +5324,9 @@ impl BoxManager {
                 self.running.insert(session_id, session);
                 Ok((session_id, host_ip_fact, created_name))
             }
-            // The actor never started, so no one else will delete the
-            // record. Best-effort: the spawn error is what the client needs
-            // to see, and a leftover `Pending` record is inert — no actor
-            // holds it, so it only costs a name until it is deleted.
+            // The actor never started, so no one else will delete the record. Best-effort: the
+            // client needs the spawn error, and a leftover `Pending` record is inert and only costs
+            // a name.
             Err(e) => {
                 if let Err(del_err) = handle.delete().await
                     && del_err.kind() != NotFound
@@ -6172,10 +5453,8 @@ impl BoxManager {
         std::io::Error::new(std::io::ErrorKind::AlreadyExists, refusal)
     }
 
-    /// Handles a specific message recieved by the manager.
     async fn handle_message(&mut self, msg: ManagerMessage) {
         match msg {
-            // Lists all sessions.
             ManagerMessage::List(r) => {
                 let running = &self.running;
                 let store = &self.store;
@@ -6195,12 +5474,9 @@ impl BoxManager {
                         }
                         records.push(handle.record().await?);
                     }
-                    // The attrs probes run in parallel and each under
-                    // `HOST_PROBE_TIMEOUT`, so one unresponsive session
-                    // costs its own `attrs` rather than the mainloop.
-                    // Serially they would also cost N deadlines instead of
-                    // one, which the mainloop pays on behalf of every
-                    // queued RPC.
+                    // The attrs probes run in parallel, each under `HOST_PROBE_TIMEOUT`, so one
+                    // unresponsive session costs its own `attrs` and not one deadline per session
+                    // on the mainloop.
                     let out =
                         futures::future::join_all(records.into_iter().map(|record| async move {
                             let attrs = match running.get(&record.id) {
@@ -6222,7 +5498,6 @@ impl BoxManager {
                 })
                 .await;
             }
-            // Gets every retained record, in any state.
             ManagerMessage::Records(r) => {
                 // A record in teardown is gone here, as it is to `List`.
                 let tearing_down = self
@@ -6281,7 +5556,6 @@ impl BoxManager {
                 })
                 .await;
             }
-            // Gets the record for a specific session.
             ManagerMessage::GetRecord(pred, r) => {
                 let tearing_down = self
                     .tearing_down
@@ -6380,18 +5654,11 @@ impl BoxManager {
             // actor. A name resolves through the store to its id, then the
             // `running` map answers only for live actors.
             ManagerMessage::GetScreen(pred, r) => {
-                // Resolving the predicate to a live actor stays on the
-                // mainloop: the store's handlers are all synchronous, so
-                // that hop cannot park. The probe does not stay — it
-                // crosses the session actor and then its host, either of
-                // which can be mid-attach or mid-teardown, and this loop
-                // is the single entry point for every session RPC.
-                //
-                // `min dash` polls this for the focused session on every
-                // refresh tick, so leaving it inline meant one wedged host
-                // froze `List`, `GetRecord`, `CreateSession` and `Shutdown`
-                // daemon-wide — the same failure `List` was just fixed for,
-                // reached through `GetSessionScreen` instead.
+                // Resolving the predicate stays on the mainloop, because the store's handlers are
+                // all synchronous. The probe does not stay: it crosses the session actor and its
+                // host, either of which can be mid-attach or mid-teardown, and this loop is the
+                // single entry point for every session RPC. Inline, one wedged host would freeze
+                // every other RPC daemon-wide.
                 let resolved = async {
                     let id = match pred {
                         BoxKeyPredicate::Id(id) => id,
@@ -6406,9 +5673,8 @@ impl BoxManager {
                 }
                 .await;
                 match resolved {
-                    // Spawned *and* bounded: spawning alone would only move
-                    // the hang off this loop and onto a task nothing reaps,
-                    // leaving the client on an unanswered oneshot.
+                    // Spawned and bounded: spawning alone would only move the hang onto a task
+                    // nothing reaps, leaving the client on an unanswered oneshot.
                     Ok(Some(h)) => {
                         crate::traced::spawn(async move {
                             r.handle(async move {
@@ -6424,12 +5690,7 @@ impl BoxManager {
                     other => r.handle(async move { other.map(|_| None) }).await,
                 }
             }
-            // Create a session: allocate the record (as `Pending`) and spawn
-            // the session actor. Composing the loadout and promoting the
-            // record still belong to the actor; the RPC handler drives that
-            // step inline against the freshly-spawned actor, so the client
-            // sees the composition outcome in the same `CreateSession`
-            // response rather than a separate round-trip.
+            // Allocates the record as `Pending` and spawns the session actor.
             ManagerMessage::CreateSession(msg) => {
                 let CreateSessionMsg {
                     config,
@@ -6467,7 +5728,6 @@ impl BoxManager {
                     });
                 responder.handle(async move { created }).await;
             }
-            // Deletes a session: see `delete_box`.
             ManagerMessage::DeleteSession(id, only_if_unfinalized, r) => {
                 self.destroy_box(id, only_if_unfinalized, r).await;
             }
@@ -6487,12 +5747,9 @@ impl BoxManager {
             }
             ManagerMessage::Shutdown(force, r) => {
                 r.handle(async {
-                    // Busy sessions (a `Draft` awaiting its verdict, or a
-                    // live host) block an unforced shutdown. Idle actors
-                    // don't: every created session now has one, so mere
-                    // existence can't be the guard or a create-and-
-                    // disconnect client would wedge unforced shutdowns
-                    // forever.
+                    // Busy sessions (a `Draft` awaiting its verdict, or a live host) block an
+                    // unforced shutdown. Idle actors do not, or a create-and-disconnect client
+                    // would wedge unforced shutdowns forever.
                     if !force {
                         for hnd in self.running.values() {
                             if hnd.is_busy().await {
@@ -6502,45 +5759,30 @@ impl BoxManager {
                     }
 
                     self.in_shutdown.cancel();
-                    // Stop live sessions. Each actor kills its host and
-                    // withdraws its own PTask hostname (R3.5) on the way
-                    // down; records — and, with them, the loopback grants
-                    // their boxes would resume at — are kept, since shutdown
-                    // is not deletion.
+                    // Each actor kills its host and withdraws its own hostname on the way down.
+                    // Records, and the loopback grants their boxes would resume at, are kept, since
+                    // shutdown is not deletion.
                     for hnd in self.running.values() {
                         hnd.stop().await;
                     }
                     self.running.clear();
-                    // Teardowns in flight (`DeleteSession` runs them on tasks
-                    // of their own) end before the volume is quiesced: a hook
-                    // mid-run or a record delete mid-write would otherwise
-                    // race the unmount. The wait is as long as the slowest
-                    // of them: a claimed actor reaches its `Destroy` only
-                    // after the message it is in, so one inside a stalled
-                    // package-graph clone holds shutdown for that clone's
-                    // connect timeout (minutes on a dropped route), as the
-                    // inline destroy used to; its hooks' timeouts come after.
-                    // So does a wait for a hook slot: a destroy with hooks
-                    // first takes one of the actor's `DESTROY_HOOK_RUNS`, so
-                    // with every slot held it waits behind those runs, each
-                    // bounded by its own hooks' timeouts. That wait is the
-                    // price of the cap, and it ends: no slot is held past
-                    // its run.
+                    // Teardowns in flight (`DeleteSession` runs them on tasks of their own) end
+                    // before the volume is quiesced, or a hook mid-run or a record delete mid-write
+                    // would race the unmount. The wait is as long as the slowest teardown: a
+                    // claimed actor reaches its `Destroy` only after the message it is in, so one
+                    // inside a stalled package-graph clone holds shutdown for that clone's connect
+                    // timeout, then its hooks' timeouts. A destroy with hooks also waits for one of
+                    // the actor's `DESTROY_HOOK_RUNS` slots, and no slot is held past its run.
                     while let Some(joined) = self.teardowns.join_next().await {
                         log_teardown_join(joined);
                     }
-                    // Release the cache's held-open alog fd: it lives on the
-                    // state volume, and a surviving write-open fd there makes
-                    // the post-drain quiesce (R2.1 syncfs + unmount) fail
-                    // EBUSY, leaving the ext4 journal dirty on clean stops.
+                    // Release the cache's held-open alog fd: a write-open fd on the state volume
+                    // makes the post-drain quiesce (syncfs and unmount) fail EBUSY and leaves the
+                    // ext4 journal dirty.
                     self.daemon_ctx.release_cache_read_tracker();
                     #[cfg(target_os = "linux")]
-                    // And the answerer's lease book's lock-file fd — the one
-                    // descriptor the book holds open, on the same state
-                    // volume, for the same quiesce contract. Read-only, so
-                    // it holds no journal back on its own, but the contract
-                    // is that the stop leaves *no* descriptor of the
-                    // daemon's on the volume.
+                    // The lease book's lock-file fd is the one descriptor the book holds open on
+                    // the state volume. The stop must leave no descriptor of the daemon's there.
                     self.loopback.close();
                     Ok(Ok(()))
                 })
@@ -6559,16 +5801,13 @@ impl BoxManager {
 }
 
 impl BoxManager {
-    /// Deletes a session: tears down its running host and actor (if any),
-    /// then removes its on-disk record. With `only_if_unfinalized`, only a
-    /// session that has not finished activating (`None` when it was kept).
+    /// Deletes a session: tears down its running host and actor (if any), then removes its on-disk
+    /// record. With `only_if_unfinalized`, only a session that has not finished activating (`None`
+    /// when it was kept).
     ///
-    /// The mainloop resolves the record and claims the actor; the teardown
-    /// itself runs on a task of its own. Awaiting the actor here held every
-    /// queued caller behind it: the reap of a session whose client gave up
-    /// on `min session activate` while the actor was inside a stalled
-    /// package-graph clone parked `min ls` for the rest of the clone's
-    /// connect timeout (70 s in the lab, 710d).
+    /// The mainloop resolves the record and claims the actor, and the teardown runs on a task of
+    /// its own. Awaiting the actor here would hold every queued caller behind a stalled
+    /// package-graph clone.
     async fn delete_box(
         &mut self,
         id: SessionId,
@@ -6606,12 +5845,10 @@ impl BoxManager {
                 return;
             }
         };
-        // A destroy only for an unfinished session goes
-        // to a live actor unclaimed: the actor decides, after any
-        // finalize ahead of it in its mailbox, and evicts itself if
-        // it destroys. An idle session has no finalize in flight, so
-        // its record answers: a finished one is kept, an unfinished
-        // one takes the unconditional path below.
+        // A destroy only for an unfinished session goes to a live actor unclaimed: the actor
+        // decides after any finalize ahead of it in its mailbox, and evicts itself if it destroys.
+        // An idle session has no finalize in flight, so its record answers: a finished one is kept,
+        // an unfinished one takes the unconditional path below.
         if only_if_unfinalized {
             let busy = self
                 .tearing_down
@@ -6633,17 +5870,12 @@ impl BoxManager {
                 return;
             }
             if let Some(hnd) = self.running.get(&id).cloned() {
-                // In the tearing-down set until the actor answers, as
-                // an unconditional destroy is for its whole teardown:
-                // a second destroy is refused rather than queued
-                // behind this one (where it would destroy a session
-                // this one reports kept), a listing skips the
-                // session rather than reading a record the actor may
-                // be deleting, and a resolve finds nothing (the actor
-                // stays in `running`, unclaimed, since the session
-                // may be kept; the set is what hides it). A kept
-                // session leaves the set with the answer, and is
-                // listed and resolved again.
+                // In the tearing-down set until the actor answers, as an unconditional destroy is
+                // for its whole teardown: a second destroy is refused rather than queued behind
+                // this one, a listing skips the session rather than reading a record the actor may
+                // be deleting, and a resolve finds nothing. The actor stays in `running`,
+                // unclaimed, because the session may be kept, so the set is what hides it. A kept
+                // session leaves the set with the answer.
                 let tearing_down = Arc::clone(&self.tearing_down);
                 let handle = handle.clone();
                 tearing_down
@@ -6659,14 +5891,10 @@ impl BoxManager {
                         };
                         let answer: Result<Option<Vec<String>>, BoxManagerError> = async {
                             let answer = hnd.destroy_if_unfinalized().await?;
-                            // Belt-and-braces, as on the unconditional
-                            // path: a dead actor (self-terminated, not
-                            // yet evicted) reads as destroyed above,
-                            // and may have died without deleting its
-                            // record. Only a destroyed answer removes
-                            // a leftover: a kept session's record is
-                            // the session. `NotFound` is the normal,
-                            // already-deleted case.
+                            // As on the unconditional path, a dead actor can read as destroyed
+                            // without having deleted its record. Only a destroyed answer removes a
+                            // leftover, because a kept session's record is the session. `NotFound`
+                            // is the already-deleted case.
                             if answer.is_some()
                                 && let Err(e) = handle.delete().await
                                 && e.kind() != NotFound
@@ -6676,10 +5904,9 @@ impl BoxManager {
                             Ok(answer)
                         }
                         .await;
-                        // Out of the set before the answer goes out: a
-                        // caller that reads the record or the listing on
-                        // the reply must not find a kept session still
-                        // hidden behind the set.
+                        // Out of the set before the answer goes out, so a caller that reads the
+                        // record or the listing on the reply does not find a kept session still
+                        // hidden.
                         drop(release);
                         r.handle(async { answer }).await;
                     },
@@ -6724,19 +5951,12 @@ impl BoxManager {
             .await;
             return;
         }
-        // Teardown belongs to the actor, so an idle session gets
-        // one brought up rather than having its record deleted
-        // out from under it. That used to be a fair shortcut —
-        // "nothing to undo" — but a session's `on_destroy` hooks
-        // now run on this path, and skipping the actor skipped
-        // them silently for any session whose actor had been
-        // reaped (every session, after a daemon restart).
-        //
-        // Claimed here, brought up and torn down on a task of its
-        // own: the mainloop awaits neither the actor's start (a
-        // record and composition read) nor its destroy (hooks), so
-        // a listing served meanwhile neither waits nor probes it.
-        // The caller gets the outcome when the task ends.
+        // Teardown belongs to the actor, so an idle session gets one brought up: its `on_destroy`
+        // hooks run on this path, and a session whose actor was reaped (every session, after a
+        // daemon restart) would otherwise skip them silently. Claimed here, brought up and torn
+        // down on a task of its own, because the mainloop awaits neither the actor's start (a
+        // record and composition read) nor its destroy (hooks), so a listing served meanwhile
+        // neither waits nor probes it. The caller gets the outcome when the task ends.
         let claimed = self.running.remove(&id);
         let seed = match claimed {
             Some(_) => None,
@@ -6752,12 +5972,9 @@ impl BoxManager {
                     id,
                 };
                 r.handle(async {
-                    // A shutdown that began after this destroy was
-                    // accepted: an idle session is not brought up
-                    // now (a fresh actor and sandbox while shutdown
-                    // waits on this task). The destroy is refused, as
-                    // one that arrived during shutdown is above, and
-                    // the record stays for the next start.
+                    // A shutdown that began after this destroy was accepted: an idle session is not
+                    // brought up now, because shutdown waits on this task. The destroy is refused
+                    // and the record stays for the next start.
                     if seed.is_some() && in_shutdown.is_cancelled() {
                         return Err(BoxManagerError::new(
                             std::io::ErrorKind::ConnectionRefused,
@@ -6767,11 +5984,9 @@ impl BoxManager {
                     let actor = match (claimed, seed) {
                         (Some(hnd), _) => Some(hnd),
                         (None, Some(seed)) => match BoxActor::run(seed).await {
-                            // The check above ran before the bring-up;
-                            // a shutdown that began during it stops the
-                            // fresh actor as it stops a live one, and
-                            // the destroy is refused before its hooks
-                            // would mint a sandbox.
+                            // A shutdown that began during the bring-up stops the fresh actor as it
+                            // stops a live one, and the destroy is refused before its hooks would
+                            // mint a sandbox.
                             Ok(hnd) if in_shutdown.is_cancelled() => {
                                 hnd.stop().await;
                                 return Err(BoxManagerError::new(
@@ -6780,12 +5995,9 @@ impl BoxManager {
                                 ));
                             }
                             Ok(hnd) => Some(hnd),
-                            // A record the actor refuses to come up on — a
-                            // restart-orphaned `Materializing` one is the
-                            // known case — must still be destroyable, so
-                            // fall through to deleting it directly. A
-                            // session that cannot be torn down is worse
-                            // than one torn down without its hooks.
+                            // A record the actor refuses to come up on, such as a restart-orphaned
+                            // `Materializing` one, must still be destroyable, so fall through to
+                            // deleting it directly.
                             Err(e) => {
                                 tracing::warn!(
                                     session_id = %id,
@@ -6796,18 +6008,14 @@ impl BoxManager {
                                 None
                             }
                         },
-                        // A claimed actor comes with no seed; the
-                        // match above covers every pair that occurs.
                         (None, None) => None,
                     };
                     match actor {
                         Some(hnd) => {
                             let hook_failures = hnd.destroy().await?;
-                            // Belt-and-braces: a dead actor (self-terminated
-                            // but not yet evicted) reads as `Ok` above, and
-                            // may have died *without* deleting its record
-                            // (its own delete failed). Remove any leftover;
-                            // `NotFound` is the normal already-deleted case.
+                            // Belt-and-braces: a dead actor (self-terminated, not yet evicted)
+                            // reads as `Ok` above and may have died without deleting its record.
+                            // `NotFound` is the already-deleted case.
                             if let Err(e) = handle.delete().await
                                 && e.kind() != NotFound
                             {
@@ -7936,21 +7144,17 @@ impl Drop for TearingDown {
     }
 }
 
-/// The name a box's id mint asks the VM host daemon to answer from a
-/// registration, or `None` for a fresh mint.
+/// The name a box's id mint asks the VM host daemon to answer from a registration, or `None` for a
+/// fresh mint.
 ///
-/// Only a `host_ip` box with no box addresses and a declared credentialed
-/// upstream registered, so only that box sends a name. It sends the name
-/// it registered under: the config's `host_ip_registration`, else the
-/// box's name. A fresh instance and a derived-name create registered
-/// under a creation key, because this daemon names them `<base>` or
-/// `<base>-<n>` only after the registration. `key_base` is that base: the
-/// first derived candidate for a derived name. It is `None` for a create
-/// with a written name. The key counts only as `<key_base>~<hex>`. Any other value
-/// is ignored, so a client cannot name another box's registration and
-/// take its id. A `host_ip` box with no grant registered nothing. If it
-/// sent its name, it could take the id of another live box that
-/// registered the same name.
+/// Only a `host_ip` box with no box addresses and a declared credentialed upstream registered, so
+/// only that box sends a name: the config's `host_ip_registration`, else the box's name. A fresh
+/// instance and a derived-name create registered under a creation key, because this daemon names
+/// them `<base>` or `<base>-<n>` only after the registration. `key_base` is that base, the first
+/// derived candidate for a derived name, and `None` for a create with a written name. The key
+/// counts only as `<key_base>~<hex>`. Any other value is ignored, so a client cannot name another
+/// box's registration and take its id. A `host_ip` box with no grant registered nothing, and
+/// sending its name could take the id of another live box that registered the same name.
 fn host_ip_mint_name(config: &minimald_rpc::BoxConfig, key_base: Option<&str>) -> Option<String> {
     let grant_box = matches!(config.network, boxes::NetworkMode::HostNet)
         && config.box_addresses.is_none()
@@ -8021,8 +7225,6 @@ mod host_ip_mint_name_tests {
         config
     }
 
-    // BEP-082: a `host_ip` box with no grant registered nothing, so its
-    // mint is a fresh one.
     #[test]
     fn host_ip_box_record_takes_the_registration_id_only_with_a_grant() {
         assert_eq!(
@@ -8031,14 +7233,12 @@ mod host_ip_mint_name_tests {
         );
     }
 
-    // BEP-082: a `host_ip` grant box asks for the id its registration minted.
     #[test]
     fn host_ip_box_record_takes_the_registration_id_of_a_grant_box() {
         let config = with_upstream(config(boxes::NetworkMode::HostNet));
         assert_eq!(host_ip_mint_name(&config, None), Some("agent".to_string()));
     }
 
-    // BEP-082: a box with addresses takes its id from its row, never a name.
     #[test]
     fn host_ip_box_record_takes_the_registration_id_never_for_a_row_box() {
         let mut config = with_upstream(config(boxes::NetworkMode::HostNet));
@@ -8049,8 +7249,6 @@ mod host_ip_mint_name_tests {
         assert_eq!(host_ip_mint_name(&config, None), None);
     }
 
-    // BEP-082: the mint asks by a creation key only on a fresh instance or
-    // a derived-name create, and only by a key for the box's own base.
     #[test]
     fn host_ip_box_record_takes_the_registration_key_only_for_its_own_fresh_base() {
         let key = "agent~00112233445566778899aabbccddeeff";
@@ -8168,9 +7366,6 @@ mod create_stamp_tests {
         None
     }
 
-    /// BOX-068: the spec on the create request is stored beside the new
-    /// box's record. A create with no spec stores none, and a spec without
-    /// a version is refused before any record is filed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_stores_the_spec_beside_the_record() {
         let (state, _cache, mngr) = manager().await;
@@ -8229,9 +7424,6 @@ mod create_stamp_tests {
         );
     }
 
-    /// BCLI-022: `GetBoxSpec` answers with the spec stored beside the
-    /// box's record, as the creating client sent it. A box with no stored
-    /// spec answers with none, and an id no record names finds no box.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn get_box_spec_returns_stored_spec() {
         let (_state, _cache, mngr) = manager().await;
@@ -8300,7 +7492,6 @@ mod create_stamp_tests {
         }
     }
 
-    /// BOX-001: the record's type is the creating verb's, one box per verb.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn legacy_create_path_records_type_from_creating_verb() {
         let (_state, _cache, mngr) = manager().await;
@@ -8323,11 +7514,6 @@ mod create_stamp_tests {
         }
     }
 
-    /// BOX-001: a create whose spec names a project type records that
-    /// type, and the stored spec keeps it with its built-in root. A listing
-    /// reports the root, so the type nouns list the box (BCLI-030; owner
-    /// ruling 2026-12-03, gominimal/minimal#3997). A built-in type is its
-    /// own root, and a create with no spec takes the verb's type.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_records_the_project_type_its_spec_names() {
         let (state, _cache, mngr) = manager().await;
@@ -8409,11 +7595,6 @@ mod create_stamp_tests {
         }
     }
 
-    /// BOX-001, BOX-046: a spec of the built-in type `box`, started with a
-    /// terminal or run with a command, files a record of the type `box`
-    /// whose listed root is `box`. Neither type noun matches it, the
-    /// daemon's digest equals the client's, and a start from the stored
-    /// spec passes admission.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_records_box_type_and_root_for_typeless_entry() {
         use minimald_rpc::{CreatingVerb, DAEMON_PROJECTION_DIGEST_ATTR};
@@ -8475,11 +7656,8 @@ mod create_stamp_tests {
         }
     }
 
-    /// BOX-001: a create whose spec's attributes the creating verb does not
-    /// admit is refused with exit 3 naming the attribute, and files no
-    /// record. The check reads attributes, never the type: a `task` spec
-    /// with no `[execution]` runs a command through the entrypoint its root
-    /// implies, so a run admits it.
+    /// The check reads attributes, never the type: a `task` spec with no `[execution]` runs a
+    /// command through the entrypoint its root implies, so a run admits it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_refuses_a_spec_whose_attributes_break_the_verb() {
         use minimald_rpc::CreatingVerb::{Session, Task};
@@ -8587,7 +7765,6 @@ mod create_stamp_tests {
                 .unwrap_or_else(|| panic!("{name}: a verb attribute refusal: {err}"));
             assert_eq!(refusal.exit_code(), 3);
             assert_eq!(refusal.to_string(), message, "{name}");
-            // The reply to the client carries the exit code (rpc.rs).
             assert_eq!(admission_refusal(&err), Some(3), "{name}");
             assert!(
                 mngr.get_record(BoxKeyPredicate::Name(name.to_string()))
@@ -8620,7 +7797,6 @@ mod create_stamp_tests {
                 Session,
                 spec("session", Some(true), None, None),
             ),
-            // BOX-160: a start admits a command on a terminal, and runs it there.
             (
                 "start-runs-command-pty",
                 Session,
@@ -8640,9 +7816,6 @@ mod create_stamp_tests {
         }
     }
 
-    /// BOX-063: a create whose spec's type is built on a root this release
-    /// does not create boxes of is refused with exit 3 and files no record,
-    /// whatever its attributes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_refuses_a_spec_built_on_an_unsupported_root() {
         let (_state, _cache, mngr) = manager().await;
@@ -8697,8 +7870,6 @@ mod create_stamp_tests {
         }
     }
 
-    /// BOX-001: the record holds the project root the client resolved, not
-    /// the working path. A client that sends no root gets the working path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_records_project_root() {
         let (_state, _cache, mngr) = manager().await;
@@ -8821,17 +7992,11 @@ mod ended_box_tests {
         id
     }
 
-    /// A delete that has started hides the box from `ended_box`, as it
-    /// does from every other read: the read hands out no paths of a box
-    /// that the delete is about to remove.
-    ///
-    /// The delete message goes into the manager's mailbox ahead of the
-    /// read, with no wait for its answer. The mailbox is served in order,
-    /// one message at a time, and the delete puts the box in the
-    /// tearing-down set before the manager takes the next message. So the
-    /// read lands after the delete has started: inside its window, or
-    /// after it removed the record. A stopped box's delete has no hook
-    /// that a test can hold open, because no actor hosts an ended box.
+    /// A delete that has started hides the box from `ended_box`, as from every other read. The
+    /// delete message goes into the manager's mailbox ahead of the read without waiting for its
+    /// answer, and the delete puts the box in the tearing-down set before the manager takes the
+    /// next message. A stopped box's delete has no hook a test can hold open, because no actor
+    /// hosts an ended box.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ended_box_refuses_a_box_whose_delete_has_started() {
         let (_state, _cache, mngr) = manager().await;

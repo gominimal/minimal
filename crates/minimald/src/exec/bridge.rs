@@ -4,11 +4,7 @@
 
 use super::*;
 
-/// An async task which binds some program execution to an ssh channel.
-///
-/// The `exec` field carries every parameter the process needs (argv,
-/// cwd, env); `ExecTask` itself is just the wiring that connects it to
-/// the SSH channel.
+/// Binds an exec to an SSH channel.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub(super) struct ExecTask<S: Exec> {
@@ -26,20 +22,10 @@ impl<S: Exec> ExecTask<S> {
     /// the channel is closed once this returns.
     pub async fn run(self, channel: Channel<Msg>) -> u32 {
         let (rs, ws) = channel.split();
-        // SSH_EXTENDED_DATA_STDERR (RFC 4254 §5.2) — selects the stderr
-        // stream on the same channel as a separate extended-data type.
-        // Every write to either goes through `ChannelOut`, which writes
-        // nothing more to a writer whose write was given up part way.
+        // SSH_EXTENDED_DATA_STDERR (RFC 4254 §5.2).
         let mut w = ChannelOut::new(ws.make_writer());
         let mut e = ChannelOut::new(ws.make_writer_ext(Some(1)));
 
-        // Drive `rs.wait()` directly rather than `rs.make_reader()` so we
-        // see `ChannelMsg::Close` and `None` (sender dropped) — the signals
-        // that the SSH client is gone. `make_reader()` reduces the read half
-        // to a bare `AsyncRead`, which only surfaces `ChannelMsg::Data` and
-        // `ChannelMsg::Eof`; a lost client then looks like a normal stdin
-        // EOF, and a silent child (sleep, quiet build) keeps running
-        // indefinitely.
         // An in-memory pipe: unlike pipe(2) it cannot fail (no fds to run
         // out of), and dropping the pump's half still gives the bridge EOF.
         let held = HeldInput::new(HeldInputLimits::for_daemon());
@@ -47,6 +33,8 @@ impl<S: Exec> ExecTask<S> {
         let (end_tx, end_rx) = watch::channel(None);
         let unread = self.exec.unread_stdin();
 
+        // `rs.make_reader()` would surface only `Data` and `Eof`, so a lost client would look like
+        // a stdin EOF and a silent child (sleep, a quiet build) would run indefinitely.
         let msgs = Box::pin(stream::unfold(rs, |mut rs| async move {
             rs.wait().await.map(|msg| (msg, rs))
         }));
@@ -76,9 +64,7 @@ impl<S: Exec> ExecTask<S> {
         {
             tracing::warn!(error = %err, "exec: the input pump ended abnormally");
         }
-        // The notice names the bound; a command that happened to finish on
-        // its own in the same instant still gets it, which is the rarer
-        // wrong of the two (the other being no notice for an ended exec).
+        // A command that finished on its own in the same instant still gets the notice.
         let notice = match *end_rx.borrow() {
             Some(ExecEnd::InputHeldOver(bound)) => Some(held_input_notice(bound)),
             Some(ExecEnd::InputHeldUnstarted(bound)) => Some(unstarted_input_notice(bound)),
@@ -104,11 +90,9 @@ impl<S: Exec> ExecTask<S> {
     }
 }
 
-/// Ends the command a start already in flight yields, once it does: the exec
-/// it was for ended while it was starting ([`bridge_until_end`]). Takes one
-/// item only, the start that was pending, so no further command of a
-/// sequence is started. A start that never returns keeps this waiting, with
-/// the client already answered and its channel closed.
+/// Ends the command that a start still in flight yields, for an exec that ended while it was
+/// starting ([`bridge_until_end`]). Takes one item only, so no further command of a sequence is
+/// started. A start that never returns keeps this waiting.
 pub(super) async fn reap_late_start<S, P>(stream: &mut S)
 where
     P: Process,
@@ -121,27 +105,21 @@ where
     }
 }
 
-/// The line an exec the daemon's shutdown ended leaves on stderr, so the
-/// client is told why its command stopped rather than handed a bare 137.
+/// Left on stderr of an exec that the daemon's shutdown ended, in place of a bare 137.
 pub(super) const SHUTDOWN_NOTICE: &[u8] =
     b"the daemon is shutting down, so the command was stopped\n";
 
-/// The line an exec leaves on stderr when the next process of its sequence
-/// fails to spawn.
 pub(super) fn spawn_failed_notice(err: &impl Display) -> String {
     format!("failed to spawn process: {err}\n")
 }
 
-/// The line an exec the session's destroy ended leaves on stderr, for the
-/// same reason: the client is told why its command stopped, not handed a
-/// bare 137 with nothing on the wire to explain it.
+/// Left on stderr of an exec that the session's destroy ended, in place of a bare 137.
 pub(super) const DESTROYED_NOTICE: &[u8] = b"the session was destroyed; the command was stopped\n";
 
 /// The destroy token the bridge watches for an exec of kind `S`.
 ///
-/// Only an exec whose process the destroy ends gets one
-/// ([`Exec::ENDED_BY_BOX_DESTROY`]). A process outside the box outlives the
-/// destroy, so the bridge does not stop it and does not name the destroy.
+/// A process outside the box outlives the destroy, so only an exec with
+/// [`Exec::ENDED_BY_BOX_DESTROY`] gets a token.
 pub(super) fn destroy_signal<S: Exec>(
     token: impl FnOnce() -> CancellationToken,
 ) -> Option<CancellationToken> {
@@ -227,10 +205,8 @@ impl<P: Process> Process for StoppedOnDestroy<P> {
 /// Runs [`bridge`] and writes the notice for why the command ended to `e`
 /// before it returns the exit status. The status always passes through.
 ///
-/// `destroyed` is the box's destroy token, for an exec whose process the
-/// destroy ends. When it fires while a command runs, the bridge stops the
-/// command and notes the destroy. A command that exits on its own, with
-/// any status, gets no destroy notice.
+/// `destroyed` is the box's destroy token. When it fires while a command runs, the bridge stops
+/// the command and notes the destroy.
 ///
 /// `shutting_down` is asked once the bridge returns, and only for a
 /// kill-shaped status (128 or more, the shell convention for a signal).
@@ -280,16 +256,12 @@ where
     let end = client_lost.clone();
     let (exit_status, late_start) =
         bridge_until_end(channel_id, stream, r, w, e, client_lost, unread).await;
-    // A shutdown stops a command only by tearing down what runs it: a
-    // box exec is SIGKILLed with the container and the injection shim
-    // reports `128 + signo`, and a task exec is killed through its
-    // handle. A command that ends on its own during a shutdown — a
-    // graceful exit, a failure — was not stopped by it, so only a
-    // kill-shaped status (see `KILLED_STATUS_MIN`) gets the notice.
-    // Nothing the shutdown stops is silenced: every exec kind it stops
-    // reports a status of 128 or more. (The host-side git exec is
-    // signalled by nothing here — a signal-terminated `TokioProcess`
-    // maps to 1 — and it is the one kind the shutdown never stops.)
+    // A shutdown stops a command only by tearing down what runs it: a box exec is SIGKILLed with
+    // the container and the injection shim reports `128 + signo`, and a task exec is killed
+    // through its handle. A command that ends on its own during a shutdown was not stopped by
+    // it, so only a kill-shaped status (see `KILLED_STATUS_MIN`) gets the notice. Every exec kind
+    // the shutdown stops reports 128 or more. The host-side git exec reports 1 when signalled,
+    // and the shutdown never stops it.
     let shutting_down = exit_status >= KILLED_STATUS_MIN && shutting_down();
     if let Some(notice) = exit_notice(shutting_down, exit_status, stopped.load(Ordering::SeqCst)) {
         let _ = write_unless_lost(e, notice, &end).await;
@@ -297,54 +269,38 @@ where
     (exit_status, late_start)
 }
 
-/// How much of an exec's input the daemon holds for a command that is not
-/// reading it, before the exec is ended instead (the
-/// second half of #866; Eugeny/russh#730).
+/// How much of an exec's input the daemon holds for a command that is not reading it, before the
+/// exec is ended instead.
 ///
-/// russh grants the client's send window on receipt and gives the server
-/// no way to hold it back, so the client is never slowed down from here:
-/// what the command has not read is held in the daemon or the connection
-/// hangs. At this much the pump stops taking from the channel, which parks
-/// the connection for a bounded time: until the command starts (at most
-/// [`EXEC_INPUT_UNSTARTED`]), and then
-/// for at most [`EXEC_INPUT_STALL`] without it reading a byte, after which
-/// the exec ends with a notice on its stderr ([`held_input_notice`]), an
-/// active reject rather than a hang.
+/// russh grants the client's send window on receipt and gives the server no way to hold it back,
+/// so what the command has not read is held in the daemon or the connection hangs. At this much
+/// the pump stops taking from the channel, which parks the connection until the command starts
+/// (at most [`EXEC_INPUT_UNSTARTED`]) and then for at most [`EXEC_INPUT_STALL`] without it
+/// reading a byte. After that the exec ends with a notice on its stderr ([`held_input_notice`]).
 pub(super) const EXEC_INPUT_HELD_MAX: usize = 256 * 1024 * 1024;
 
 /// How long a running command may leave its held input at a bound without
-/// reading any of it before the exec ends. While the pump waits it takes
-/// nothing from the channel, so the connection is parked for at most this
-/// long per bound hit. A command that reads at least a byte within each
-/// such window releases it and is never ended; one that reads nothing for
-/// a whole window is. The window counts this exec's own reads only: another
-/// exec's release never restarts it. At the daemon bound an exec holding
-/// input of its own is the one ended; one that holds nothing waits for the
-/// others, up to [`EXEC_INPUT_STARVED`].
+/// reading any of it before the exec ends. The window counts this exec's own reads only: another
+/// exec's release never restarts it. At the daemon bound an exec holding input of its own is the
+/// one ended, and one that holds nothing waits for the others, up to [`EXEC_INPUT_STARVED`].
 pub(super) const EXEC_INPUT_STALL: Duration = Duration::from_secs(10);
 
 /// How long an exec that holds no input of its own waits at the daemon bound
-/// for the execs that do. Each of those is ended within its own stall unless
-/// it reads, so the wait is normally short; but execs that each read a byte
-/// per window keep the budget full forever, and the waiting exec's channel —
-/// with the connection behind it — would be parked as long. Past this the
-/// waiting exec ends with the daemon-bound notice instead.
+/// for the execs that do. Execs that each read a byte per window keep the budget full forever,
+/// and the waiting exec's channel, with the connection behind it, would be parked as long. Past
+/// this the waiting exec ends with the daemon-bound notice.
 pub(super) const EXEC_INPUT_STARVED: Duration = Duration::from_secs(60);
 
-/// How long the pump waits at a bound for a command that has not started.
-/// A fast client puts the cap in flight before a cold box has spawned the
-/// command, and that wait normally ends with the start; this bounds it for
-/// a spawn that never returns. Past it the held input is released, the pump
-/// lets go of the channel (so the connection is no longer parked), and the
-/// exec is ended with [`ExecEnd::InputHeldUnstarted`] at once: the bridge
-/// races each start against the exec's end ([`bridge_until_end`]), and the
-/// command a late start yields is ended when it comes ([`reap_late_start`]).
+/// How long the pump waits at a bound for a command that has not started, which bounds a spawn
+/// that never returns. A fast client can reach the cap before a cold box has spawned the
+/// command. Past it the held input is released, the pump lets go of the channel, and
+/// the exec ends with [`ExecEnd::InputHeldUnstarted`] at once: the bridge races each start
+/// against the exec's end ([`bridge_until_end`]), and the command a late start yields is ended
+/// when it comes ([`reap_late_start`]).
 pub(super) const EXEC_INPUT_UNSTARTED: Duration = Duration::from_secs(300);
 
-/// The most unread exec input this daemon holds across all its execs. The
-/// per-exec cap alone would let N stalled execs hold N times it in a guest
-/// with bounded memory; past this total the exec that would cross it ends,
-/// the same way, and the others are untouched.
+/// The most unread exec input this daemon holds across all its execs. The per-exec cap alone
+/// would let N stalled execs hold N times it in a guest with bounded memory.
 pub(super) const EXEC_INPUT_HELD_DAEMON_MAX: usize = 512 * 1024 * 1024;
 
 /// Unread exec input held across this daemon's execs, in bytes.
@@ -355,21 +311,16 @@ pub(super) static EXEC_INPUT_HELD_DAEMON: AtomicUsize = AtomicUsize::new(0);
 pub(super) static EXEC_INPUT_PROGRESS: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// How much of what it holds a command at a bound must read per stall
-/// window for the window to restart: a share, not a byte. A real reader
-/// clears it by orders of magnitude; a command that reads one byte per
-/// window used to keep an exec at its cap alive forever, holding its share
-/// of the daemon's budget from every other exec. An exec that holds
-/// less than this must read everything it holds.
+/// window for the window to restart: a share, not a byte, so a command that reads one byte per
+/// window cannot hold its share of the daemon's budget from every other exec forever. An exec
+/// that holds less than this must read everything it holds.
 pub(super) const EXEC_INPUT_DRAIN_QUANTUM: usize = EXEC_INPUT_HELD_MAX / 64;
 
-/// Every live exec's held input with the handle that ends it, so a pump
-/// starved at the daemon bound can end the holder that is not draining
-/// rather than itself. Entries are weak: a gone exec is skipped on
-/// the next walk, and each pump removes its own entry when it returns.
+/// Every live exec's held input with the handle that ends it, so a pump starved at the daemon
+/// bound can end the holder that is not draining rather than itself. Entries are weak, and each
+/// pump removes its own entry when it returns.
 pub(super) type ExecRegistry = std::sync::Mutex<Vec<RegisteredExec>>;
 
-/// One registry entry: the exec's held input and the sender the bridge
-/// watches for how the exec is to end.
 pub(super) struct RegisteredExec {
     pub(super) held: std::sync::Weak<HeldInput>,
     pub(super) end: Arc<watch::Sender<Option<ExecEnd>>>,
@@ -404,13 +355,9 @@ pub(crate) enum ExecEnd {
 }
 
 impl ExecEnd {
-    /// The level the bridge logs this end at ([`log_exec_end`], and the end
-    /// of an exec whose command is still starting, [`bridge_until_end`]).
-    ///
-    /// A client that closed its channel left on purpose, and its command
-    /// ending with it is the contract, so that is info.
-    /// A connection that ended with no close, and an input bound that ran
-    /// out, are warnings.
+    /// The level the bridge logs this end at. A client that closed its channel left on purpose,
+    /// so that is info. A connection that ended with no close, and an input bound that ran out,
+    /// are warnings.
     pub(super) fn log_level(self) -> tracing::Level {
         match self {
             Self::ClientClosed => tracing::Level::INFO,
@@ -433,8 +380,6 @@ macro_rules! info_or_warn {
     };
 }
 
-/// Logs why the bridge is ending the exec on `channel_id`, at the level
-/// [`ExecEnd::log_level`] gives.
 pub(super) fn log_exec_end(channel_id: &impl Display, end: ExecEnd) {
     let level = end.log_level();
     match end {
@@ -513,8 +458,6 @@ impl HeldInputLimits {
     }
 }
 
-/// The line an exec gets on its stderr when its command had not started by
-/// the end of the wait at a bound ([`ExecEnd::InputHeldUnstarted`]).
 pub(super) fn unstarted_input_notice(bound: HeldBound) -> String {
     let mib = |n: usize| n / (1024 * 1024);
     let waited = EXEC_INPUT_UNSTARTED.as_secs();
@@ -551,12 +494,9 @@ pub(super) fn held_input_notice(bound: HeldBound) -> String {
     }
 }
 
-/// Input taken off the SSH channel and not yet read by the command. The
-/// pump pushes as packets arrive; the bridge reads through
-/// [`HeldInputReader`]; every byte is charged to the exec's and the daemon's
-/// held counts from push to read (or to [`HeldInput::clear`]), so the counts
-/// are the memory this holds, in `Vec`s rather than russh's power-of-two
-/// locked buffers.
+/// Input taken off the SSH channel and not yet read by the command. Every byte is charged to the
+/// exec's and the daemon's held counts from push to read (or to [`HeldInput::clear`]), so the
+/// counts are the memory this holds, in `Vec`s rather than russh's power-of-two locked buffers.
 pub(super) struct HeldInput {
     pub(super) inner: std::sync::Mutex<HeldInner>,
     pub(super) waker: futures::task::AtomicWaker,
@@ -644,12 +584,10 @@ impl HeldInput {
         self.limits.daemon_progress.notify_waiters();
     }
 
-    /// Bytes this exec holds unread.
     pub(super) fn held_bytes(&self) -> usize {
         self.held.load(Ordering::Acquire)
     }
 
-    /// Bytes ever released from this exec's held input.
     pub(super) fn released_bytes(&self) -> usize {
         self.released.load(Ordering::Acquire)
     }
@@ -806,32 +744,21 @@ impl Drop for HeldInputReader {
     }
 }
 
-/// Takes the SSH channel's read half off the channel as it arrives into
-/// `held` (the bridge reads it from there) and reports how the exec is to
-/// end, if the client goes or the held input crosses a bound.
+/// Reads the SSH channel into `held` and reports in `end` how the exec is to end, if the client
+/// goes or the held input crosses a bound.
 ///
-/// The channel is read without ever waiting on the command. russh delivers
-/// each packet by awaiting a bounded per-channel queue, and a session loop
-/// parked on that queue delivers nothing to *any* channel, including this
-/// command's own output, whose draining is what lets the command read its
-/// stdin again (Eugeny/russh#730). So `Data` is
-/// queued, bounded per exec and for the daemon as a whole
-/// ([`HeldInputLimits`]): past either, the queue is cleared (its bytes
-/// released at once), the command sees EOF, and `end` carries the bound so
-/// the bridge ends the exec under that reason. The pump then goes on reading
-/// the channel, dropping its data, so a client lost after the bound is still
-/// seen: the bound does not give up a write of output under way, and the
-/// loss is what does ([`until_client_lost`]). A loss replaces the bound.
-/// A command that never started when its wait at a bound ran out
-/// ([`ExecEnd::InputHeldUnstarted`]) has no write under way, and there the
-/// pump returns, letting go of the channel.
+/// The channel is read without ever waiting on the command. A session loop parked on russh's
+/// bounded per-channel queue delivers nothing to any channel, including the command's own
+/// output, whose draining is what lets the command read its stdin again. So `Data` is queued
+/// within the per-exec and daemon bounds ([`HeldInputLimits`]). Past either, the queue is
+/// cleared, the command sees EOF, and `end` carries the bound. The pump then keeps reading the
+/// channel and dropping its data, so a client lost after the bound is still seen
+/// ([`until_client_lost`]), and a loss replaces the bound. For a command that never started
+/// ([`ExecEnd::InputHeldUnstarted`]) no write is under way, and the pump returns.
 ///
-/// `Eof` closes the held input (the command sees EOF once it has read what
-/// is queued) but keeps watching the channel: `min task run` from a
-/// terminal half-closes stdin straight away, so a disconnect almost always
-/// arrives *after* EOF and must still be seen. `Close` (the client closed
-/// its channel) sends [`ExecEnd::ClientClosed`]; the end of `msgs` with no
-/// `Close` (the channel's sender dropped with the connection) sends
+/// `Eof` closes the held input but keeps watching the channel: `min task run` from a terminal
+/// half-closes stdin straight away, so a disconnect almost always arrives after EOF. `Close`
+/// sends [`ExecEnd::ClientClosed`], and the end of `msgs` with no `Close` sends
 /// [`ExecEnd::ClientLost`]. Either returns.
 pub(super) async fn pump_channel_input<M>(
     mut msgs: M,
@@ -842,12 +769,10 @@ pub(super) async fn pump_channel_input<M>(
 {
     let end = Arc::new(end);
     let _registered = Registered::new(&held, &end);
-    // The wait at a bound, kept across channel chunks: a client that feeds
-    // one byte per chunk while the command reads one byte per window would
-    // otherwise get every chunk in after one read and a fresh window for
-    // the next, and an exec at its cap would never be ended (#2238's
-    // trickle, in small chunks). The wait begins at the first chunk refused
-    // and ends only when a quantum has drained since it began.
+    // The wait at a bound, kept across channel chunks: with a fresh window per chunk, a client
+    // feeding one byte per chunk against a command reading one byte per window would keep an
+    // exec at its cap from ever ending. It begins at the first refused chunk and ends only when
+    // a quantum has drained since.
     let mut wait: Option<BoundWait> = None;
     let mut open = true;
     loop {
@@ -856,14 +781,11 @@ pub(super) async fn pump_channel_input<M>(
                 if !open {
                     continue;
                 }
-                // At a bound the pump stops taking from the channel, which
-                // parks the connection behind russh's buffer, for a bounded
-                // time: until the command starts (a fast client puts the cap
-                // in flight before a command spawns), up to `unstarted`, and once it runs, for
-                // at most `stall` without this exec reading a byte, or, for
-                // an exec that holds nothing at the daemon bound, `starved`.
-                // The window restarts only on this exec's own reads; another
-                // exec's release wakes the pump to retry, at the daemon bound
+                // At a bound the pump stops taking from the channel, which parks the connection
+                // behind russh's buffer: until the command starts (up to `unstarted`), then for
+                // at most `stall` without this exec reading a byte, or `starved` for an exec that
+                // holds nothing at the daemon bound. The window restarts only on this exec's own
+                // reads. Another exec's release wakes the pump to retry, at the daemon bound
                 // only, and leaves the window where it was.
                 loop {
                     let bound = match held.push(&data) {
@@ -950,11 +872,10 @@ pub(super) async fn pump_channel_input<M>(
                         _ = held.limits.daemon_progress.notified(), if daemon_bound => continue,
                         () = tokio::time::sleep_until(since + allowed) => {}
                     }
-                    // Starved by holders that are not draining: the largest
-                    // of them is the one ended, not this exec, and the wait
-                    // goes on with a fresh window. Only when every holder
-                    // is draining (a genuinely busy daemon) does the wait
-                    // end this exec, as the ceiling always did.
+                    // Starved by holders that are not draining: the largest of them is the one
+                    // ended, not this exec, and the wait goes on with a fresh window. Only when
+                    // every holder is draining (a genuinely busy daemon) does the wait end this
+                    // exec.
                     if starved
                         && let Some(victim) =
                             w.holders.take().and_then(HolderAtWindow::not_draining)
@@ -1091,17 +1012,13 @@ pub(super) struct HolderAtWindow {
 }
 
 impl HolderAtWindow {
-    /// Every other live exec holding input right now, whose command is
-    /// running. One whose command has not started holds input it cannot read
-    /// yet and is under its own `unstarted` grace, which ends it on its own
-    /// terms; it is not a holder another exec may end.
+    /// Every other live exec holding input right now, whose command is running. One whose command
+    /// has not started holds input it cannot read yet and is under its own `unstarted` grace, so
+    /// another exec may not end it.
     ///
-    /// The registry spans every session of this daemon, and the daemon
-    /// serves one user (`rpc.rs` refuses any peer whose uid is not the
-    /// daemon's own, and the socket is mode 0600): every exec here is that
-    /// user's, so ending the one
-    /// that is not reading is a fairness rule among their own commands, not
-    /// a boundary between tenants.
+    /// The registry spans every session of this daemon, which serves one user, so ending the exec
+    /// that is not reading is a fairness rule among that user's own commands, not a boundary
+    /// between tenants.
     pub(super) fn snapshot(waiter: &Arc<HeldInput>) -> Vec<Self> {
         waiter
             .limits
@@ -1160,27 +1077,14 @@ impl Drop for Registered {
     }
 }
 
-/// Bridges a [`Stream`] of [`Process`]es with the SSH channel halves,
-/// running each child to completion before pulling the next.
+/// Bridges a [`Stream`] of [`Process`]es with the channel halves, running each child to
+/// completion before pulling the next. Returns the SSH-encoded exit code of the last process run,
+/// or 0 if the stream was empty.
 ///
-/// The SSH channel reader/writers (`r`, `w`, `e`) are borrowed across
-/// the whole sequence; only child stdio is re-grabbed per step. If the
-/// SSH client sends stdin EOF mid-sequence, subsequent children get
-/// immediate EOF on their stdin without us having to keep reading.
-///
-/// `client_lost` is a watch receiver set to `true` when the SSH client
-/// disconnects (channel close or sender drop). The bridge kills the
-/// current child and stops the sequence when it fires, whatever exit
-/// code that child reports.
-///
-/// On any non-zero exit the sequence stops and that code is returned —
-/// matching `set -e` shell semantics for chained task invocations. If
-/// the stream yields an `Err` item (e.g. setup failed in the producer),
-/// the message is written to the SSH stderr stream and the bridge
-/// returns exit 1.
-///
-/// Returns the SSH-encoded exit code of the last process run (or 0 if
-/// the stream was empty).
+/// If the client sends stdin EOF mid-sequence, later children get immediate EOF. When
+/// `client_lost` ends the exec, the current child is killed and the sequence stops, whatever exit
+/// code that child reports. On any non-zero exit the sequence stops and that code is returned, as
+/// `set -e` does. If the stream yields an `Err`, the message goes to stderr and the exit is 1.
 #[cfg(test)]
 pub(super) async fn bridge<S, P, R, W, E>(
     channel_id: impl Display + Clone,
@@ -1220,15 +1124,12 @@ pub(super) async fn until_ended(end: &mut watch::Receiver<Option<ExecEnd>>) {
     }
 }
 
-/// [`bridge`], and the stream back when the exec's end came while a command
-/// was still starting. The wait for each command's start is raced against
-/// the end ([`ExecEnd`]), so an exec whose client goes, or whose input's
-/// wait at a bound runs out ([`ExecEnd::InputHeldUnstarted`]), ends at once
-/// rather than once a spawn that may never return does. It reports exit 1,
-/// as a spawn that fails does. The start in flight lives in the stream, not
-/// in the abandoned `next()`, so the caller can finish it later and end what
-/// it yields ([`reap_late_start`]): dropping it instead could orphan the
-/// process it started.
+/// [`bridge`], and the stream back when the exec's end came while a command was still starting.
+/// The wait for each start is raced against the end ([`ExecEnd`]), so an exec whose client goes,
+/// or whose wait at an input bound runs out, ends at once rather than once a spawn that may never
+/// return does. It reports exit 1. The start in flight lives in the stream, not in the abandoned
+/// `next()`, so the caller can finish it later and end what it yields ([`reap_late_start`]).
+/// Dropping it could orphan the process it started.
 pub(super) async fn bridge_until_end<S, P, R, W, E>(
     channel_id: impl Display + Clone,
     mut stream: S,
@@ -1302,70 +1203,52 @@ where
     (last_exit, None)
 }
 
-/// Drives one [`Process`] to completion: pumps `r → child stdin` and
-/// `child stdout/stderr → w/e` concurrently, and returns the
-/// SSH-encoded exit code once **the child exits** — not once its pipes
-/// close.
+/// Drives one [`Process`] to completion, pumping `r` to the child's stdin and its stdout and
+/// stderr to `w` and `e`, and returns the SSH-encoded exit code once the child exits, not once
+/// its pipes close.
 ///
-/// The two are usually the same event: when the child exits the kernel
-/// closes its stdio fds and our read side sees EOF. They come apart
-/// when the child forks a grandchild that inherits stdout/stderr and
-/// outlives it — `sh -c 'sleep 20 & echo STARTED'`. The write ends stay
-/// open, so waiting for EOF would hold the caller for as long as the
-/// grandchild lives. Note that the direct child here is the `nsenter`
-/// shim, which itself blocks in `Child::wait` on the session shell, so
-/// "the child exited" already means "the user's command finished";
-/// pipelines and foreground jobs are waited on by that shell and are
-/// unaffected.
+/// The two come apart when the child forks a grandchild that inherits stdout/stderr and outlives
+/// it (`sh -c 'sleep 20 & echo STARTED'`): the write ends stay open, so waiting for EOF would hold
+/// the caller for as long as the grandchild lives. The direct child here is the `nsenter` shim,
+/// which blocks in `Child::wait` on the session shell, so "the child exited" already means "the
+/// user's command finished".
 ///
-/// So the loop ends on the *first* of: both output streams at EOF, the
-/// child exiting, the SSH client disconnecting, or an SSH-channel write
-/// failing. On child exit we then, in order:
+/// The loop ends on the first of: both output streams at EOF, the child exiting, the client
+/// disconnecting, or a channel write failing. On child exit this then, in order:
 ///
-/// 1. **Drain what is already buffered** ([`drain_ready`]): everything
-///    the child wrote before exiting is sitting in the pipe and still
-///    belongs to the caller. Reads stop the moment a pipe would block,
-///    so this costs nothing when there is no grandchild.
-/// 2. **Return the exit code.**
-/// 3. **Hand any still-open read end to a detached drain-and-discard
-///    task** ([`spawn_pipe_drain`]). Dropping it instead would leave
-///    the grandchild writing into a pipe with no reader — EPIPE, and
-///    SIGPIPE, which kills a detached service on its first log line.
+/// 1. **Drains what is already buffered** ([`drain_ready`]): everything the child wrote before
+///    exiting is in the pipe and still belongs to the caller. Reads stop the moment a pipe would
+///    block, so this costs nothing when there is no grandchild.
+/// 2. **Returns the exit code.**
+/// 3. **Hands any still-open read end to a detached drain-and-discard task**
+///    ([`spawn_pipe_drain`]). Dropping it would leave the grandchild writing into a pipe with no
+///    reader: EPIPE and SIGPIPE, which kills a detached service on its first log line.
 ///
-/// The trade is that a grandchild's output after we return is silently
-/// discarded; `nohup cmd >/dev/null 2>&1 &` is the way to detach
-/// cleanly (documented in `docs/reference/cli-min.md`). A `nohup`'d job
-/// stays in the exec's process group, which a client lost mid-exec ends
-/// (see `nsenter::GROUP_GRACE`), so a job that must survive the client
-/// going away is started with `setsid`: `setsid nohup cmd >/dev/null 2>&1 &`.
+/// A grandchild's output after the return is discarded, and `nohup cmd >/dev/null 2>&1 &`
+/// detaches cleanly. A `nohup`'d job stays in the exec's process group, which a client lost
+/// mid-exec ends (see `nsenter::GROUP_GRACE`), so a job that must survive the client going away
+/// is started with `setsid`: `setsid nohup cmd >/dev/null 2>&1 &`.
 ///
-/// Polling the I/O sources in a single `select!` lets a slow consumer
-/// on one side apply backpressure without starving the others, which is
-/// why the branches stay unbiased rather than ranking `process.wait()`
-/// last. The cost is that `wait` can win a race against readable
-/// output; step 1 is what makes that harmless. Nothing is lost to the
-/// branches `select!` cancels either way: `read` and the child-stdin
-/// `write` are cancel-safe, and the SSH-channel writes live in branch
-/// *handlers*, which run after the `select!` has already resolved.
+/// The branches of the `select!` stay unbiased so that a slow consumer on one side applies
+/// backpressure without starving the others. The cost is that `wait` can win a race against
+/// readable output, and step 1 makes that harmless. Nothing is lost to the branches `select!`
+/// cancels: `read` and the child-stdin `write` are cancel-safe, and the SSH-channel writes live in
+/// branch handlers, which run after the `select!` has resolved.
 ///
-/// A handler's channel write waits for as long as the client takes to read,
-/// and while it waits the `select!` polls nothing. So the write itself
-/// watches two things the loop would ([`relay_output`]): the client's loss,
-/// which gives the write up and ends the command as a loss seen between
-/// writes does, and the process, whose exit is recorded and ends the loop
-/// once the write is done. A client that has gone without a word (a russh
-/// writer at zero window waits on a window grant that a dead session never
-/// sends) cannot keep its command running. An input bound is not raced: it
-/// ends the exec once the write is done.
+/// A handler's channel write waits for as long as the client takes to read, and while it waits
+/// the `select!` polls nothing. So the write itself watches two things ([`relay_output`]): the
+/// client's loss, which gives the write up and ends the command, and the process, whose exit is
+/// recorded and ends the loop once the write is done. A russh writer at zero window waits on a
+/// window grant that a dead session never sends, so without this a client that has gone without a
+/// word would keep its command running. An input bound is not raced: it ends the exec once the
+/// write is done.
 ///
-/// On an SSH-channel write failure or client disconnect we stop and
-/// `start_kill` the child: with no one reading its output the pipe
-/// buffer would fill, the child would block on write, and `wait` would
-/// never resolve.
+/// On a channel write failure or client disconnect the child gets `start_kill`: with no one
+/// reading its output the pipe buffer would fill, the child would block on write, and `wait`
+/// would never resolve.
 ///
-/// `stdin_open` is threaded by `&mut` so once the SSH client closes
-/// stdin (EOF or read error), every subsequent child in the sequence
-/// sees immediate EOF on its stdin without re-reading from `r`.
+/// `stdin_open` is threaded by `&mut` so once the client closes stdin, every later child in the
+/// sequence sees immediate EOF on its stdin without re-reading from `r`.
 #[expect(
     clippy::too_many_arguments,
     reason = "the channel's three halves, the sequence's stdin state, and the two ways an exec ends"
@@ -1389,8 +1272,6 @@ where
     let (stdin, mut child_stdout, mut child_stderr) = process
         .take_stdio()
         .expect("freshly spawned Process must yield stdio on first take_stdio");
-    // If the SSH client already sent EOF in an earlier step, drop the
-    // child's stdin straight away so it sees EOF immediately.
     let mut child_stdin = if *stdin_open { Some(stdin) } else { None };
 
     let mut stdin_buf = vec![0u8; 8 * 1024];
@@ -1435,8 +1316,6 @@ where
                 match read_res {
                     Ok(0) => {
                         *stdin_open = false;
-                        // Dropping the write half closes the pipe so
-                        // the child sees EOF on its stdin.
                         child_stdin = None;
                     }
                     Err(err) => {
@@ -1569,18 +1448,12 @@ where
                     }
                 }
             }
-            // Lowest-value branch but deliberately unbiased: `select!`
-            // picks at random among ready branches, so this can win a
-            // race with pending output. That is what the post-loop
-            // `drain_ready` covers. No other branch future touches
-            // `process`, so the `&mut process` this future holds is
-            // uncontended; the output handlers that wait on it
-            // ([`relay_output`]) run once this future is dropped.
+            // `select!` picks at random among ready branches, so this can win a race with pending
+            // output, which the post-loop `drain_ready` covers. No other branch future touches
+            // `process`, so the `&mut process` this future holds is uncontended. The output
+            // handlers that wait on it ([`relay_output`]) run once this future is dropped.
             status = process.wait() => child_exit = Some(status),
 
-            // The SSH client disconnected (channel close or sender
-            // drop). Kill the child and stop — same path as a failed
-            // SSH write.
             res = client_lost.changed(), if client_watch_open => {
                 if res.is_err() {
                     client_watch_open = false;
@@ -1600,7 +1473,6 @@ where
     // recorded ([`relay_output`]) is not signalled: it is gone, and its
     // status is the one it exited with.
     if ssh_write_failed && child_exit.is_none() {
-        // A `--detach` exec, if one is ever added, must not reach this client-loss kill.
         let _ = process.start_kill();
     }
 
@@ -1670,8 +1542,6 @@ where
                 } => {
                     if let Some(end) = end {
                         log_exec_end(&channel_id, end);
-                        // A `--detach` exec, if one is ever added, must not reach this
-                        // client-loss kill.
                         let _ = process.start_kill();
                     }
                     process.wait().await
@@ -1770,15 +1640,12 @@ pub(super) const DRAIN_GRACE: Duration = Duration::from_millis(100);
 /// are still owed to the caller, but there is nothing beyond them worth
 /// waiting for.
 ///
-/// The stopping condition is a short timeout rather than a single
-/// `now_or_never` poll, and that distinction is load-bearing. Tokio
-/// learns a pipe is readable from a reactor turn, so a lone poll issued
-/// on the turn where `wait()` resolved can report "would block" for a
-/// pipe that already holds the child's output — silently truncating the
-/// common `min session exec echo hi` case. Waiting for readiness
-/// instead of guessing at it costs nothing when EOF is already pending
-/// (the overwhelmingly common shape) and at most one [`DRAIN_GRACE`]
-/// when a grandchild really is holding the write end open.
+/// The stopping condition is a short timeout rather than a single `now_or_never` poll. Tokio
+/// learns a pipe is readable from a reactor turn, so a lone poll issued on the turn where
+/// `wait()` resolved can report "would block" for a pipe that already holds the child's output,
+/// silently truncating the common `min session exec echo hi` case. Waiting for readiness costs
+/// nothing when EOF is already pending and at most one [`DRAIN_GRACE`] when a grandchild really is
+/// holding the write end open.
 ///
 /// Each write to `sink` is raced against the client's loss
 /// ([`write_unless_lost`]): the process is gone, so a write is all that
@@ -2092,16 +1959,12 @@ pub(super) async fn until_client_lost(end: &watch::Receiver<Option<ExecEnd>>) {
 /// Reads and discards a grandchild's inherited stdio for as long as it
 /// holds the write end open.
 ///
-/// Handed the read ends of an exited child's stdout/stderr once
-/// [`bridge_one`] has stopped relaying. Simply dropping them would
-/// point the orphan's next write at a pipe with no reader: EPIPE, and
-/// SIGPIPE, whose default disposition kills the process — turning a
-/// visible hang into a backgrounded service that dies on its first log
-/// line. Draining costs two fds and one task for the orphan's life,
-/// which is what the blocking bridge held anyway.
+/// Handed the read ends of an exited child's stdout/stderr once [`bridge_one`] has stopped
+/// relaying. Dropping them would point the orphan's next write at a pipe with no reader: EPIPE
+/// and SIGPIPE, whose default disposition kills a backgrounded service on its first log line.
 ///
-/// Does nothing (and spawns nothing) when both handles are `None`, the
-/// case for every child that closes its pipes on exit.
+/// Does nothing when both handles are `None`, the case for every child that closes its pipes on
+/// exit.
 pub(super) fn spawn_pipe_drain<O, E>(channel_id: String, stdout: Option<O>, stderr: Option<E>)
 where
     O: AsyncRead + Unpin + Send + 'static,
@@ -3185,10 +3048,9 @@ mod detach_tests {
         }
     }
 
-    /// BCLI-068: the detach keys end an exec attach as a box attach ends,
-    /// with status 0 on the channel and a line that says the exec runs on.
-    /// The leader and the detach key never reach the exec's terminal. The
-    /// exec keeps running, and a second attach reaches it.
+    /// The detach keys end an exec attach with status 0 and a line that says the exec runs on.
+    /// The leader and the detach key never reach the exec's terminal, and a second attach reaches
+    /// the exec.
     #[tokio::test]
     async fn serve_exec_attach_detach_key_ends_channel_exec_runs() {
         use tokio::io::AsyncReadExt as _;
@@ -3201,7 +3063,6 @@ mod detach_tests {
         let (entry, _terminal_input) = live_tty_entry(&dir);
         let keys = boxes::keys::SessionKeys::default();
 
-        // First attach: `ab`, then Ctrl-] d.
         let (tx, msgs) = msg_stream();
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
         let first = crate::traced::spawn({
@@ -3234,7 +3095,6 @@ mod detach_tests {
         assert!(entry.exit.borrow().is_none(), "the exec keeps running");
         assert!(find_exec(entry.box_id, &entry.id).is_some());
 
-        // Second attach: it takes input, and ends with the exec.
         let (tx, msgs) = msg_stream();
         let (_client, mut server) = tokio::io::duplex(1 << 16);
         let second = crate::traced::spawn({
@@ -3262,9 +3122,7 @@ mod detach_tests {
         assert_eq!(status, Some(3), "the second attach ends with the exec");
     }
 
-    /// BCLI-068: the detach keys end an exec attach whose client does not
-    /// read. The notice waits at most its bound, and the channel still ends
-    /// with status 0 while the exec runs on.
+    /// The detach keys end an exec attach whose client does not read.
     #[tokio::test(start_paused = true)]
     async fn serve_exec_attach_detach_key_ends_channel_exec_runs_for_a_client_that_does_not_read() {
         let session = crate::box_actor::WeakBoxHandle::answering(Vec::new())
@@ -3293,10 +3151,7 @@ mod detach_tests {
         assert!(entry.exit.borrow().is_none(), "the exec keeps running");
     }
 
-    /// BCLI-068: the leader bell never parks the relay behind a client that
-    /// does not read. What the client types after the leader presses goes
-    /// to the exec at once, and the detach then ends the attach within its
-    /// short bound.
+    /// The leader bell never parks the relay behind a client that does not read.
     #[tokio::test(start_paused = true)]
     async fn serve_exec_attach_detach_key_ends_channel_exec_runs_bell_never_stalls() {
         let session = crate::box_actor::WeakBoxHandle::answering(Vec::new())

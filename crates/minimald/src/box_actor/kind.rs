@@ -3,7 +3,6 @@
 use super::BoxMessage;
 
 impl BoxMessage {
-    /// The variant's name, for the actor's per-message span.
     pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::GetPaths { .. } => "GetPaths",

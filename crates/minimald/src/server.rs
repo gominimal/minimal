@@ -2,53 +2,39 @@ use ::paths::DaemonAbsPath;
 use russh::keys::key::safe_rng;
 use russh::keys::{PrivateKey, ssh_key::Error as KeyError};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{UnixListener, UnixStream};
-// The host-side proxies and their startup retry live behind the Linux gate
-// with the `net` module they route against.
 #[cfg(target_os = "linux")]
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(target_os = "linux")]
 use tokio::net::TcpListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-/// File name under the daemon's per-instance directory
-/// ([`Config::daemon_identity_dir`]) that holds the stable identity from
-/// which the switch octet is derived. Written once on first start and read on
-/// every subsequent start, so the daemon's /24 stays the same across
-/// restarts. Keyed per instance, so each `--instance-num` on one state root
-/// hashes its own identity and keeps its own /24 whatever order the
-/// instances start in.
+/// File under [`Config::daemon_identity_dir`] holding the identity the switch octet is derived
+/// from. It is keyed per instance, so each `--instance-num` on one state root keeps its own /24.
 const DAEMON_IDENTITY_FILE: &str = "daemon-identity";
 
-/// Runtime directory for per-octet switch locks: the per-user
-/// `XDG_RUNTIME_DIR`, else `/run` (writable for root). Each native daemon
-/// holds an exclusive lock on `<RUNTIME_DIR>/minimald-switch-<octet>.lock`
-/// for its lifetime, so a second daemon that would derive the same octet
-/// detects the collision and re-derives. Daemons run by different users see
-/// different runtime dirs, so they never see each other's locks.
+/// Directory for the per-octet switch lock files: the per-user `XDG_RUNTIME_DIR`, else `/run`.
+/// Daemons run by different users see different directories, so they never see each other's locks.
 #[cfg(target_os = "linux")]
 fn switch_lock_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| {
-            // Fall back to /run on Linux when XDG_RUNTIME_DIR is unset
-            // (e.g. under sudo or in a container).
             let run = std::path::PathBuf::from("/run");
             run.is_dir().then_some(run)
         })
 }
 
-/// Read the persisted daemon identity from `identity_dir`, or generate and
-/// persist a new one. Returns the identity string used for octet derivation.
+/// Read the persisted daemon identity from `identity_dir`, or generate and persist a new one.
 fn load_or_create_daemon_identity(identity_dir: &DaemonAbsPath) -> std::io::Result<String> {
     let path = identity_dir
         .as_utf8_path()
@@ -143,8 +129,6 @@ fn resolve_switch_octet(lock_dir: Option<&std::path::Path>, identity: &str) -> u
             return octet;
         }
     }
-    // Collision: another daemon on this machine holds this octet.
-    // Re-derive with a counter appended to the identity.
     for n in 1u32..16 {
         let candidate = format!("{identity}-{n}");
         let octet = octet_for_daemon_id(&candidate);
@@ -159,11 +143,8 @@ fn resolve_switch_octet(lock_dir: Option<&std::path::Path>, identity: &str) -> u
             return octet;
         }
     }
-    // Exhausted attempts — take the last octet anyway. The lock file
-    // acquisition failed for all 16 attempts, which means either 16+
-    // daemons are running or the runtime dir is unwritable. Log and
-    // proceed; the answerer's lease record arbitrates published addresses
-    // across daemons.
+    // All 16 attempts failed: either 16+ daemons are running or the runtime dir is unwritable.
+    // Take the derived octet anyway.
     let octet = octet_for_daemon_id(identity);
     tracing::warn!(
         identity = %identity,
@@ -204,57 +185,36 @@ pub struct Config {
     /// to the installed location (`switch::installed_gvproxy_bin`) when unset.
     #[serde(default)]
     pub gvproxy_bin: Option<PathBuf>,
-    /// Whether this `minimald` runs inside a `minvmd` libkrun VM (DM1/3/4). When
-    /// `true`, `OwnIp` PTasks attach to the **host** gvproxy (owned by `minvmd`)
-    /// over a vsock shuttle instead of spawning gvproxy in-guest.
-    /// `false` (DM2, native Linux) keeps the local-spawn + tap relay path.
+    /// Whether this `minimald` runs inside a `minvmd` libkrun VM. When `true`, `OwnIp` PTasks
+    /// attach to the host gvproxy, owned by `minvmd`, over a vsock shuttle instead of spawning
+    /// gvproxy in the guest.
     #[serde(default)]
     pub in_microvm: bool,
-    /// Whether the guest boot path actually mounted the writable data volume
-    /// at `minimal_state_dir`. Gates the shutdown quiesce (R2.1/R2.2): only a
-    /// filesystem this daemon mounted may be synced and unmounted — the vsock
-    /// transport alone doesn't imply one (a native `--vsock` daemon, or a
-    /// microVM booted without a data volume, must never unmount its state dir).
+    /// Whether the guest boot path mounted the writable data volume at `minimal_state_dir`. Only a
+    /// filesystem this daemon mounted may be synced and unmounted at shutdown. The vsock transport
+    /// alone does not imply one: a native `--vsock` daemon, or a microVM booted without a data
+    /// volume, must never unmount its state dir.
     #[serde(default)]
     pub state_volume_mounted: bool,
-    /// The port the host-side hostname proxy must listen on, when this
-    /// deployment pins one — the documented default clients' `HTTP(S)_PROXY`
-    /// recipes assume is [`crate::net::proxy::DEFAULT_EGRESS_PROXY_PORT`].
-    ///
-    /// `None` means the daemon takes that default first, so those recipes
-    /// keep working on a quiet host, and only when it is busy asks the OS
-    /// for a free port, publishing whichever port it got wherever a client
-    /// needs it — the report's `port_source` says which
-    /// of the three happened ("configured", "default", "selected").
+    /// The port the host-side hostname proxy must listen on, when this deployment pins one. `None`
+    /// takes [`crate::net::proxy::DEFAULT_EGRESS_PROXY_PORT`] first and asks the OS for a free port
+    /// only when that is busy. The startup report's `port_source` says which happened
+    /// ("configured", "default", "selected").
     #[serde(default)]
     pub hostname_proxy_port: Option<u16>,
-    /// The port the box-zone answerer must listen on (UDP), when this
-    /// deployment pins one — the documented default the host-resolver
-    /// recipe assumes is [`crate::net::answerer::ANSWERER_PORT`]. `None`
-    /// gives it the same default-then-select treatment
-    /// [`Config::hostname_proxy_port`] documents.
+    /// The UDP port the box-zone answerer must listen on, when this deployment pins one. `None`
+    /// gets the same default-then-select treatment as [`Config::hostname_proxy_port`], with
+    /// [`crate::net::answerer::ANSWERER_PORT`] as the default.
     #[serde(default)]
     pub zone_answerer_port: Option<u16>,
-    /// The third octet of the /24 inside the default switch /16
-    /// ([`crate::net::DEFAULT_SUBNET`]) that this daemon's gvproxy switch
-    /// draws its `OwnIp` PTask leases from. `None` (the default) derives the
-    /// octet from the daemon identity (persisted under
-    /// [`Config::daemon_identity_dir`] when set, else the per-start instance
-    /// id), so two daemons on one machine take two different octets and with
-    /// them two different switch /24s: their PTask leases can never collide
-    /// (NET-027's switch half).
+    /// The third octet of the /24 inside [`crate::net::DEFAULT_SUBNET`] that this daemon's
+    /// gvproxy switch draws its `OwnIp` PTask leases from. `None` derives it from the daemon
+    /// identity (persisted under [`Config::daemon_identity_dir`] when set, else the per-start
+    /// instance id), so two daemons on one machine get different switch /24s. It keys no
+    /// published address.
     ///
-    /// This octet no longer keys any *published* address: allocation in the
-    /// reserved local range is host-global, arbitrated through the answerer's
-    /// lease record (NET-010, design §7.1), which two daemons share whatever
-    /// their octets are — so no wrap-around octet pair can hand two daemons
-    /// one address between them, and pinning the octet pins only where the
-    /// switch's leases sit.
-    ///
-    /// Only a daemon that owns its gvproxy — a native host, DM2 — can honor
-    /// this at all: a daemon in a microVM attaches to the host gvproxy
-    /// `minvmd` owns, whose config the guest cannot change, so it carries
-    /// that switch's default /16 whatever this field says (see
+    /// Only a daemon that owns its gvproxy can honor it. A daemon in a microVM attaches to the
+    /// host gvproxy `minvmd` owns, so it carries the default /16 whatever this says (see
     /// [`switch_subnet_for`]).
     #[serde(default)]
     pub switch_subnet_octet: Option<u8>,
@@ -265,17 +225,12 @@ pub struct Config {
     #[serde(default)]
     pub daemon_identity_dir: Option<DaemonAbsPath>,
 
-    /// The daemon's opt-out of the deny-all egress default. With
-    /// the default in force (see [`boxes::EGRESS_DEFAULT_PHASE`]), an
-    /// own-address box created with no `egress` section reaches nothing
-    /// outside itself and shows `deny-all (default)` in
-    /// `min session policy`. A deployment that cannot carry that
-    /// yet opts out, and its boxes keep the earlier allow-all default of
-    /// 03-spec R2.1. Set by `minimald run --egress-deny-all-opt-out`. A box
-    /// that declares its own egress section keeps its declared lists either
-    /// way; the opt-out also keeps the earlier allow-all reading of a
-    /// destination list the section left absent, which in force resolves to
-    /// present and empty (`boxes::effective_egress`).
+    /// Opts out of the deny-all egress default. An own-address box created with no `egress`
+    /// section then keeps the allow-all default instead of reaching nothing outside itself. A box
+    /// that declares its own egress section keeps its declared lists either way. The opt-out also
+    /// reads a destination list the section left absent as allow-all, where it otherwise resolves
+    /// to present and empty (`boxes::effective_egress`). Set by
+    /// `minimald run --egress-deny-all-opt-out`.
     #[serde(default)]
     pub deny_all_opt_out: bool,
     /// How the create gate learns the host's verdict on the unprivileged
@@ -306,9 +261,8 @@ pub fn this_daemon_path() -> String {
         .unwrap_or_else(|| "<path to this minimald>".to_string())
 }
 
-/// The verdict [`UsernsGate::Fixed`] carries, re-exported so the daemon
-/// binary and the harness-driven tests name it without a `sandbox`
-/// dependency of their own.
+/// Re-exported so the daemon binary and harness-driven tests can name the verdict
+/// [`UsernsGate::Fixed`] carries without a `sandbox` dependency of their own.
 pub use sandbox::UsernsRestriction;
 
 /// Where the create gate's user-namespace verdict comes from.
@@ -324,17 +278,14 @@ pub enum UsernsGate {
     /// without ever starting a sandbox, so a live probe there would refuse
     /// creates that are not about this gate at all.
     Off,
-    /// Answer with this verdict, whatever the host says: the seam the gate's
-    /// own tests refuse a create through.
+    /// Answer with this verdict whatever the host says. The gate's own tests refuse a create
+    /// through it.
     Fixed(UsernsRestriction),
 }
 
 impl Config {
-    /// Resolves the configured gvproxy binary path, falling back to the
-    /// installed location when unset: the user-local `bin/gvproxy-min` the
-    /// curl|sh installer stamps, else the system-wide path. The `GVPROXY_BIN`
-    /// env var is scoped to the `#[ignore]` netns proof and is never consulted
-    /// by the daemon.
+    /// Resolves the configured gvproxy binary path, falling back to the installed location when
+    /// unset. The daemon never consults the `GVPROXY_BIN` env var.
     fn gvproxy_bin_path(&self) -> PathBuf {
         self.gvproxy_bin
             .clone()
@@ -343,8 +294,8 @@ impl Config {
 
     /// Returns the SSH host key to use.
     ///
-    /// For [`HostKey`] variant `OnDisk{ create_on_missing: true, ..}`,
-    /// a new key will be generated and written if the file does not exist.
+    /// [`HostKey::OnDisk`] with `create_if_missing` set generates and writes a new key when the
+    /// file does not exist.
     pub fn host_key(&self) -> Result<PrivateKey, KeyError> {
         match &self.host_key {
             HostKey::Ephemeral => {
@@ -373,25 +324,19 @@ impl Config {
     }
 }
 
-/// A one-shot closure that closes the daemon's file-log appender — reloading
-/// its tracing layer off and dropping the worker guard, flushing buffered
-/// records and releasing the file descriptor. Authored by the binary's
-/// `DaemonLogger` (which owns the reload handle and the guard); owned here
-/// and run once at shutdown via [`ServerStateHandle::release_log`], so no
-/// process-global mutable state is needed. In the microVM this must precede
-/// the volume quiesce — an open fd under the mountpoint defeats the clean
-/// unmount and leaves a dirty ext4 journal.
+/// A one-shot closure that closes the daemon's file-log appender: it turns the tracing layer off
+/// and drops the worker guard, flushing buffered records and releasing the file descriptor. Run at
+/// shutdown via [`ServerStateHandle::release_log`]. In the microVM it must precede the volume
+/// quiesce, because an open fd under the mountpoint defeats the clean unmount and leaves a dirty
+/// ext4 journal.
 pub struct DaemonLogRelease(Box<dyn FnOnce() + Send>);
 
 impl DaemonLogRelease {
-    /// Wraps the release action. Called by the binary's `DaemonLogger`.
     pub fn new(release: impl FnOnce() + Send + 'static) -> Self {
         Self(Box::new(release))
     }
 
-    /// Run the release: the file layer off, the appender flushed and closed.
-    /// Once, at shutdown ([`ServerStateHandle::release_log`]), or by a test of
-    /// the binary's `DaemonLogger` that wants to read what the file holds.
+    /// Runs the release: the file layer off, the appender flushed and closed.
     pub fn run(self) {
         (self.0)()
     }
@@ -410,28 +355,23 @@ pub struct ServerState {
     sessions: box_manager::BoxManagerHandle,
     daemon_id: String,
 
-    /// The daemon-scoped gvproxy switch, cloned beside the copy the sessions
-    /// manager owns, so daemon-level startup work that runs after the manager
-    /// took its copy — [`HostProxyStartup::record_bound`] — can update the
-    /// switch's hostname-proxy port to the port the proxy actually bound.
+    /// The daemon-scoped gvproxy switch, shared with the sessions manager so
+    /// [`HostProxyStartup::record_bound`] can update its hostname-proxy port to the port the proxy
+    /// actually bound.
     net_switch: Arc<Mutex<crate::net::SwitchClient>>,
 
-    /// Daemon-scoped mctx state (dirs, VCS, local cache, stdlib), built once
-    /// at startup and shared with the sessions manager. Held here too so
-    /// daemon-level work that belongs to no session — [`crate::maintenance`]'s
-    /// cache clean — can reach the cache without a project mfile.
+    /// Daemon-scoped mctx state, shared with the sessions manager. Held here too so daemon-level
+    /// work that belongs to no session, such as [`crate::maintenance`]'s cache clean, can reach the
+    /// cache without a project mfile.
     daemon_ctx: Arc<mctx::DaemonContext>,
 
-    /// The housekeeping actor, installed by [`Server::run`] once the state
-    /// exists (the actor holds a handle to it, so it can't be built in
-    /// [`ServerState::new`]). `None` before that, and for a state built
-    /// directly in a unit test. Held here so that anything wanting a cache
-    /// clean asks the one actor rather than starting its own.
+    /// The housekeeping actor, installed by `Server::serve` once the state exists, because the
+    /// actor holds a handle to it. `None` before that and for a state built directly in a unit
+    /// test. Anything wanting a cache clean asks this one actor rather than starting its own.
     maintenance: Option<crate::maintenance::MaintenanceHandle>,
 
-    /// Fired by the `Shutdown` RPC handler once the session manager has been
-    /// torn down, telling [`Server::run`]'s accept loop to stop accepting,
-    /// drain in-flight connections, and return so the process can exit.
+    /// Fired by the `Shutdown` RPC handler once the session manager has been torn down. It makes
+    /// the accept loop stop accepting, drain in-flight connections, and return.
     shutdown: CancellationToken,
 
     /// Closes the daemon's file-log appender at shutdown (before the volume
@@ -442,13 +382,9 @@ pub struct ServerState {
     host_key: Option<PrivateKey>,
 
     /// Why the host-side egress proxy is not reachable, if it is not. Set by
-    /// [`start_host_proxies`] and read by the `ListSessions` RPC.
-    ///
-    /// Both failure paths land here, because they produce the same symptom
-    /// from different places: on DM2 the bind itself fails, and on DM1 the
-    /// bind succeeds inside the guest but publishing it on the host loopback
-    /// does not. A fix that surfaced only the first would stay silent on
-    /// macOS, which is the platform the failure was reported from.
+    /// `drive_proxy_until_serving` and read by the `ListSessions` RPC. Both failure paths land
+    /// here: on DM2 the bind itself fails, and on DM1 the bind succeeds inside the guest but
+    /// publishing it on the host loopback does not.
     proxy_unavailable: Option<String>,
 
     /// The RPCs a harness server refuses as a daemon of an older release
@@ -462,25 +398,19 @@ pub struct ServerState {
     #[cfg(any(test, feature = "test-support"))]
     boxes_busy: bool,
 
-    /// The port the hostname proxy is actually listening on, once its
-    /// startup retry has bound (and, in a microVM, published) it: the
-    /// configured port when the deployment pinned one, the documented
-    /// default when nobody did and it was free, else the OS-selected free
-    /// port the fallback asked for. `None` until then —
-    /// which is also what a client talking to a pre-discovery daemon sees —
-    /// and on a state whose proxies were never started (unit-test states).
+    /// The port clients reach the hostname proxy on, once it is bound (and, in a microVM,
+    /// published). `None` until then and on a state whose proxies were never started (unit-test
+    /// states).
     hostname_proxy_port: Option<u16>,
 
-    /// The port the box-zone answerer is actually listening on (UDP), once
-    /// its startup has bound (and, in a microVM, published) it. Carries the
-    /// same configured/default/selected story [`Self::hostname_proxy_port`]
-    /// does; reported beside it so the host-resolver recipe can name the
-    /// port to point at.
+    /// The UDP port the box-zone answerer is actually listening on, set the same way as
+    /// [`Self::hostname_proxy_port`] and reported beside it so the host-resolver recipe can name
+    /// the port to point at.
     zone_answerer_port: Option<u16>,
 
-    /// The running WireGuard mesh peer, when one is configured (Unit 4). Only
-    /// present under the `networking-wg` feature; the `GetMeshStatus` RPC reads
-    /// it through [`ServerStateHandle::mesh_status`].
+    /// The running WireGuard mesh peer, when one is configured. Only present under the
+    /// `networking-wg` feature. The `GetMeshStatus` RPC reads it through
+    /// [`ServerStateHandle::mesh_status`].
     #[cfg(feature = "networking-wg")]
     mesh: Option<Arc<crate::net::wg::MeshHandle>>,
 }
@@ -493,17 +423,6 @@ impl ServerState {
         let minimal_state_dir = config.minimal_state_dir.clone();
         let minimal_cache_dir = config.minimal_cache_dir.clone();
         let daemon_id = common::random_alphanumeric(5);
-        // Construct the per-host switch once, here at daemon scope, so a single
-        // gvproxy runs for the host and a single allocator hands each address
-        // to one live attach at a time (R1.4/R1.6). Its config/socket/pid
-        // live under `<state>/gvproxy/<daemon_id>/`, keyed per daemon instance
-        // so two native daemons sharing a state root never unlink each
-        // other's control socket or overwrite each other's config or pid
-        // file. The shared `Arc` is the single source of truth, injected into
-        // every per-launch `SandboxLauncher` through the sessions manager.
-        // DM1/3/4 (in a libkrun VM): attach `OwnIp` PTasks to the host gvproxy
-        // (owned by `minvmd`) over a vsock shuttle. DM2 (native Linux): spawn +
-        // own gvproxy locally.
         let transport = if config.in_microvm {
             crate::net::SwitchTransport::HostShuttle {
                 cid: crate::net::VSOCK_HOST_CID,
@@ -512,22 +431,13 @@ impl ServerState {
         } else {
             crate::net::SwitchTransport::LocalSpawn
         };
-        // This daemon's switch octet — pinned by the deployment, else derived
-        // from the persisted daemon identity on native Linux, or from the
-        // per-start instance id in a microVM — names the /24 a switch it owns
-        // runs on (a native host, DM2); a microVM daemon carries the host's
-        // default /16 whatever this says (see [`switch_subnet_for`]). It names nothing
-        // about published addresses: those are granted per host through the
-        // answerer's lease record (NET-010, design §7.1), never keyed on the
-        // daemon, so two daemons on one host cannot both start at one
-        // address and no octet wrap-around can hand them one between them.
-        //
-        // On native Linux, the octet is derived from an identity persisted
-        // in the daemon's instance dir (created once, reused on every start)
-        // so the daemon's /24 — and with it every own-address box's switch
-        // address and the host alias — stays fixed across restarts. A
-        // per-octet lock in the runtime dir detects collisions with another
-        // daemon on the same host and re-derives with a logged warning.
+        // The switch octet is pinned by the deployment, else derived from a persisted daemon
+        // identity on native Linux or from the per-start instance id in a microVM. It names the /24
+        // of a switch this daemon owns. A microVM daemon carries the host's default /16 whatever it
+        // says (see `switch_subnet_for`), and no published address is keyed on it. On native Linux
+        // the identity is created once and reused on every start, so the /24 stays fixed across
+        // restarts. A per-octet lock in the runtime dir detects a collision with another daemon on
+        // the host and re-derives with a logged warning.
         let slice_octet = config.switch_subnet_octet.unwrap_or_else(|| {
             native_switch_octet(
                 config.in_microvm,
@@ -535,25 +445,16 @@ impl ServerState {
                 &daemon_id,
             )
         });
-        // The subnet this daemon's switch carries — decided by who owns the
-        // gvproxy it attaches to; see [`switch_subnet_for`].
         let switch_subnet = switch_subnet_for(config.in_microvm, slice_octet);
-        // The port the hostname proxy's first bind asks for — the configured
-        // (in a microVM, the host-handed) port, or the documented default —
-        // is the node address's interim opening in every box's own-address
-        // set (design §7.1). The OS-picks `0` names no port, so no opening.
-        // When the bind lands elsewhere (an OS-chosen port), the
-        // opening is re-pointed to the port actually bound once the proxy is
-        // bound (see `record_bound`). Every seed — a pinned port included —
-        // is pending until that bind is recorded, and a box waits for it: a
-        // pinned port never relocates (NET-024: a busy one is retried, not
-        // moved), but while it retries another host process holds it, so an
-        // opening compiled from the seed would let a box reach that foreign
-        // process (design §7.1's parity rule). The pinned OS-picks `0` names
-        // no port until bound, so it is marked pending without a seed, and a
-        // box waits rather than reading "no port known" as "no proxy on this
-        // host". On Linux a proxy bind is always pending (the daemon always
-        // starts one).
+        // The port of the hostname proxy's first bind opens the node address in every box's
+        // own-address set. The OS-picks `0` names no port, so it gets no opening. When the bind
+        // lands elsewhere, the opening is re-pointed to the port actually bound (see
+        // `record_bound`). Every seed is pending until that bind is recorded, and a box waits for
+        // it. A pinned port is retried, not moved, and until it binds another host process holds
+        // it, so an opening compiled from the seed would let a box reach that process. A pinned
+        // `0` is marked pending without a seed, so a box waits instead of reading "no port known"
+        // as "no proxy on this host". On Linux a proxy bind is always pending, because the daemon
+        // always starts one.
         #[cfg(target_os = "linux")]
         let (hostname_proxy_port, hostname_proxy_pending) = (
             ProxyPort::from_config(
@@ -565,6 +466,11 @@ impl ServerState {
         );
         #[cfg(not(target_os = "linux"))]
         let (hostname_proxy_port, hostname_proxy_pending) = (None, false);
+        // Built once at daemon scope, so one gvproxy runs for the daemon and one allocator hands
+        // each address to one live attach at a time.
+        // The switch's config, socket and pid live under `<state>/gvproxy/<daemon_id>/`, so two
+        // native daemons sharing a state root never unlink each other's control socket or
+        // overwrite each other's config or pid file.
         let net_switch = Arc::new(Mutex::new(
             crate::net::SwitchClient::with_subnet(
                 config.gvproxy_bin_path(),
@@ -583,14 +489,10 @@ impl ServerState {
             .with_hostname_proxy_port(hostname_proxy_port)
             .with_hostname_proxy_pending(hostname_proxy_pending),
         ));
-        // One line at daemon start naming the switch subnet this instance's
-        // boxes lease on and the pool its published addresses are granted
-        // from — the facts a reader of two daemons' logs (a diagnostics
-        // bundle tails exactly this log) compares: the reserved local range
-        // is the one pool every daemon on this host is granted through, the
-        // answerer's lease record arbitrating, so two daemons'
-        // lines carry the *same* pool by design — what distinguishes them is
-        // the switch, and their grants, not their ranges.
+        // The start line names the switch subnet this instance's boxes lease on and the pool its
+        // published addresses are granted from. Every daemon on the host is granted from the one
+        // reserved local range, so two daemons' lines carry the same pool and differ in their
+        // switch.
         tracing::info!(
             daemon_id = %daemon_id,
             subnet = %switch_subnet,
@@ -604,10 +506,7 @@ impl ServerState {
              are granted from this host's reserved local range"
         );
 
-        // Build a daemon-scoped mctx config from what the daemon
-        // knows today (dirs). Additional flags (offline, stdlib
-        // override, num-parallel-builds) will thread through from
-        // the CLI as follow-up work; today the defaults hold.
+        // TODO: thread offline, stdlib override and num-parallel-builds through from the CLI.
         let mctx_config = crate::task_patches::config_builder()
             .with_cache_dir(minimal_cache_dir.as_utf8_path())
             .with_state_dir(minimal_state_dir.as_utf8_path())
@@ -615,8 +514,7 @@ impl ServerState {
             .build()
             .map_err(|e| std::io::Error::other(format!("mctx config: {e}")))?;
 
-        // Build the daemon-scoped mctx state once at startup: every session
-        // stacks a per-session `Context` on it via `Context::from_daemon`.
+        // Every session stacks a per-session `Context` on this via `Context::from_daemon`.
         let daemon_ctx = Arc::new(
             mctx::DaemonContext::init(mctx_config)
                 .map_err(|e| std::io::Error::other(format!("mctx daemon init: {e}")))?,
@@ -656,34 +554,23 @@ impl ServerState {
     }
 }
 
-/// The subnet this daemon's [`SwitchClient`](crate::net::SwitchClient)
-/// carries, decided by who owns the gvproxy it attaches to.
+/// The subnet this daemon's [`SwitchClient`](crate::net::SwitchClient) carries, decided by who
+/// owns the gvproxy it attaches to.
 ///
-/// A daemon that owns its switch (DM2, a native host: it spawns gvproxy
-/// from a config it renders itself) runs it on the /24 inside the default
-/// switch /16 whose third octet is `octet` — the octet a deployment pins,
-/// else the one its instance id derives — so two daemons on one machine take
-/// two different /24s and with them two disjoint `OwnIp` PTask-lease ranges.
-/// Their *published* addresses share one pool however their
-/// octets fall: the reserved local range is granted per host through the
-/// answerer's lease record, never keyed on the daemon's octet.
+/// A daemon that owns its switch (a native host) spawns gvproxy on the /24 inside the default
+/// switch /16 whose third octet is `octet`, so two daemons on one machine get disjoint `OwnIp`
+/// PTask-lease ranges.
 ///
-/// A daemon in a microVM (DM1/3/4) does **not** own its switch: it attaches
-/// its boxes' taps to the host gvproxy `minvmd` owns, whose config the
-/// guest can neither read nor change — `minvmd` renders it with
-/// [`crate::net::DEFAULT_SUBNET`], the default /16. Every address the
-/// guest derives from its switch must be one that gvproxy actually answers
-/// at: an `OwnIp` box's lease *and* its gateway and DNS server (the
-/// switch's `network + 1`, where gvproxy answers DNS), the resolver a
-/// host-address box gets, and the legacy host literal
-/// [`crate::net::switch`](crate::net::switch)'s relay watches
-/// (the subnet's `broadcast - 1` — the /16's `100.64.255.254` is the
-/// literal NET-004 names). A derived /24 here would point every box at
-/// `100.64.<octet>.1` — an address no gvproxy answers — and the boxes in
-/// the VM lose all egress, DNS first: the guest root tap
-/// ([`crate::guest::bring_up_root_egress`]) is configured from the same
-/// /16, so a microVM daemon carries that /16 whatever octet it was given —
-/// the guest cannot move a switch it does not own onto another.
+/// A daemon in a microVM does **not** own its switch: it attaches its boxes' taps to the host
+/// gvproxy `minvmd` owns, whose config the guest can neither read nor change. `minvmd` renders it
+/// with [`crate::net::DEFAULT_SUBNET`], the default /16. Every address the guest derives from its
+/// switch must be one that gvproxy answers at: an `OwnIp` box's lease and its gateway and DNS
+/// server (the switch's `network + 1`), the resolver a host-address box gets, and the host literal
+/// [`crate::net::switch`](crate::net::switch)'s relay watches (the subnet's `broadcast - 1`). A
+/// derived /24 would point every box at `100.64.<octet>.1`, which no gvproxy answers, and the
+/// boxes in the VM would lose all egress, DNS first. The guest root tap
+/// ([`crate::guest::bring_up_root_egress`]) is configured from the same /16, so a microVM daemon
+/// carries that /16 whatever octet it was given.
 fn switch_subnet_for(in_microvm: bool, octet: u8) -> crate::net::SwitchSubnet {
     if in_microvm {
         return crate::net::DEFAULT_SUBNET;
@@ -691,23 +578,16 @@ fn switch_subnet_for(in_microvm: bool, octet: u8) -> crate::net::SwitchSubnet {
     switch_subnet_for_octet(octet)
 }
 
-/// The per-daemon switch subnet a native daemon's own gvproxy runs: the /24
-/// inside the default switch /16 ([`crate::net::DEFAULT_SUBNET`]) whose
-/// third octet `octet` names — see [`switch_subnet_for`] for who may take
-/// one.
+/// The /24 inside the default switch /16 ([`crate::net::DEFAULT_SUBNET`]) whose third octet is
+/// `octet`: the switch subnet of a native daemon's own gvproxy.
 fn switch_subnet_for_octet(octet: u8) -> crate::net::SwitchSubnet {
     let [first, second, _, _] = crate::net::DEFAULT_SUBNET.network().octets();
     crate::net::SwitchSubnet::new(std::net::Ipv4Addr::new(first, second, octet, 0), 24)
         .expect("a /24 inside the default switch /16 is always a valid prefix")
 }
 
-/// The third octet a daemon instance id derives: FNV-1a over the id's bytes,
-/// folded into `1..=254`. Deterministic per id, so two daemons with distinct
-/// ids take distinct /24s in all but the id pairs that hash alike — a
-/// collision the reserved-address arithmetic of the /24 keeps from ever
-/// handing out the *same address twice within one daemon*, and which
-/// NET-010's host-global allocation is the layer that arbitrates across
-/// daemons.
+/// The third octet a daemon instance id derives: FNV-1a over the id's bytes, folded into
+/// `1..=254`. Deterministic per id.
 fn octet_for_daemon_id(id: &str) -> u8 {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in id.as_bytes() {
@@ -721,15 +601,12 @@ fn octet_for_daemon_id(id: &str) -> u8 {
     (hash % 254 + 1) as u8
 }
 
-/// The switch octet an unpinned daemon derives. On native Linux this is the
-/// stable, collision-checked path: the octet comes from an identity persisted
-/// in `identity_dir` (so restarts keep the same /24) and a per-octet lock
-/// detects another daemon on the same host holding the same block,
-/// re-deriving with a logged warning. A microVM daemon does not own
-/// its switch, so it never persists an identity or takes a lock — it carries
-/// the host's default /16 whatever octet this returns (see
-/// [`switch_subnet_for`]). With no `identity_dir`, nothing is persisted or
-/// locked and the octet comes from the per-start id.
+/// The switch octet an unpinned daemon derives. On native Linux it comes from an identity
+/// persisted in `identity_dir`, so restarts keep the same /24, and a per-octet lock detects
+/// another daemon on the same host holding the same block and re-derives with a logged warning. A
+/// microVM daemon does not own its switch, so it never persists an identity or takes a lock and
+/// carries the host's default /16 whatever octet this returns (see [`switch_subnet_for`]). With no
+/// `identity_dir`, nothing is persisted or locked and the octet comes from the per-start id.
 fn native_switch_octet(
     in_microvm: bool,
     identity_dir: Option<&DaemonAbsPath>,
@@ -738,10 +615,9 @@ fn native_switch_octet(
     #[cfg(target_os = "linux")]
     {
         let Some(identity_dir) = identity_dir.filter(|_| !in_microvm) else {
-            // A guest does not own its switch, so the octet is irrelevant to
-            // the /16 it carries; and with no identity dir there is nothing
-            // to persist. Derive from the per-start id as before — no
-            // identity file, no lock.
+            // No identity file and no lock: a guest does not own its switch, so the octet is
+            // irrelevant to the /16 it carries, and with no identity dir there is nothing to
+            // persist.
             return octet_for_daemon_id(daemon_id);
         };
         let identity = load_or_create_daemon_identity(identity_dir).unwrap_or_else(|e| {
@@ -765,7 +641,6 @@ fn native_switch_octet(
 pub struct ServerStateHandle(Arc<Mutex<ServerState>>);
 
 impl ServerStateHandle {
-    /// Constructs a fresh handle wrapping a newly-initialized [`ServerState`].
     pub(crate) async fn new(
         config: Config,
         log_release: Option<DaemonLogRelease>,
@@ -775,9 +650,8 @@ impl ServerStateHandle {
         ))))
     }
 
-    /// Runs and clears the daemon's file-log release (flushing records and
-    /// closing the appender's fd), so a subsequent volume quiesce is not
-    /// blocked by the open fd. A no-op after the first call, and for a
+    /// Runs and clears the daemon's file-log release, flushing records and closing the appender's
+    /// fd so a later volume quiesce is not blocked by it. A no-op after the first call and for a
     /// foreground run with no file log. Called by the Shutdown RPC.
     pub async fn release_log(&self) {
         let release = self.0.lock().await.log_release.take();
@@ -801,7 +675,6 @@ impl ServerStateHandle {
         }
     }
 
-    /// Returns a handle to the sessions manager.
     pub async fn sessions_manager(&self) -> box_manager::BoxManagerHandle {
         self.0.lock().await.sessions.clone()
     }
@@ -816,18 +689,16 @@ impl ServerStateHandle {
         self.0.lock().await.proxy_unavailable.clone()
     }
 
-    /// Whether this daemon opted out of the deny-all egress default:
-    /// the fact [`crate::rpc::serve_get_effective_session_policy`]
-    /// resolves a session's effective egress against, so the answer a client
-    /// gets reflects the daemon that is actually serving it.
+    /// Whether this daemon opted out of the deny-all egress default. The answer
+    /// [`crate::rpc::serve_get_effective_session_policy`] resolves a session's effective egress
+    /// against, so a client sees the policy of the daemon that is serving it.
     pub(crate) async fn deny_all_opt_out(&self) -> bool {
         self.0.lock().await.config.deny_all_opt_out
     }
 
-    /// The host's user-namespace verdict the create gate decides on,
-    /// per [`Config::user_namespace_gate`]: probed live from this
-    /// process on each call, so nothing is cached across creates; the lock
-    /// is held for the copy of the gate alone, never across the probe.
+    /// The host's user-namespace verdict the create gate decides on, per
+    /// [`Config::user_namespace_gate`]. Probed live on each call, so nothing is cached across
+    /// creates. The lock is held for the copy of the gate alone, never across the probe.
     pub(crate) async fn user_namespace_verdict(&self) -> Option<UsernsRestriction> {
         // Bound first so the guard is dropped before the probe runs; the
         // match scrutinee would otherwise hold it across the `/proc` reads.
@@ -839,9 +710,8 @@ impl ServerStateHandle {
         }
     }
 
-    /// Re-points the gate on a harness server: the seam the create-gate
-    /// tests refuse a create through ([`UsernsGate::Fixed`]) and clear again
-    /// ([`UsernsGate::Off`]), scoped to this server alone.
+    /// Re-points the gate on a harness server ([`UsernsGate::Fixed`] to refuse a create,
+    /// [`UsernsGate::Off`] to clear it), scoped to this server alone.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn set_user_namespace_gate(&self, gate: UsernsGate) {
         self.0.lock().await.config.user_namespace_gate = gate;
@@ -875,10 +745,9 @@ impl ServerStateHandle {
         self.0.lock().await.unserved_rpcs.contains(&name)
     }
 
-    /// Clears the hostname-routing unavailability note: the proxy's startup
-    /// retry bound and published it, so `ListSessions` stops reporting the
-    /// reason and `min ls` stops printing the warning — without a daemon
-    /// restart.
+    /// Clears the hostname-routing unavailability note once the proxy's startup retry has bound
+    /// and published it, so `ListSessions` stops reporting the reason and `min ls` stops printing
+    /// the warning without a daemon restart.
     pub(crate) async fn clear_proxy_unavailable(&self) {
         self.0.lock().await.proxy_unavailable = None;
     }
@@ -889,14 +758,13 @@ impl ServerStateHandle {
         self.0.lock().await.hostname_proxy_port = Some(port);
     }
 
-    /// Re-points the switch's node-address opening to the port the proxy
-    /// actually bound — distinct from [`Self::hostname_proxy_port`], which
-    /// carries the port a *client* dials. Boxes reach the bound port on the
-    /// loopback they share with the daemon, so their own-address openings
+    /// Re-points the switch's node-address opening to the port the proxy actually bound. Distinct
+    /// from [`Self::hostname_proxy_port`], which carries the port a *client* dials: boxes reach the
+    /// bound port on the loopback they share with the daemon, so their own-address openings
     /// compile from it, not the configured port the daemon may have moved off.
     #[cfg(target_os = "linux")]
     pub(crate) async fn set_switch_hostname_proxy_port(&self, port: u16) {
-        // NET-162: from the bind on, no host exposure reaches this port.
+        // From the bind on, no host exposure reaches this port.
         crate::net::switch::MinimalListeners::daemon().hold(crate::net::switch::MinimalListener {
             port,
             protocol: None,
@@ -915,16 +783,14 @@ impl ServerStateHandle {
         }
     }
 
-    /// The port the hostname proxy listens on, or `None` while it is still
-    /// coming up. Filled on the `ListSessions` and `CreateSession` replies
-    /// so a client can print — and point `HTTP(S)_PROXY` at — the port this
-    /// daemon is on.
+    /// The port the hostname proxy listens on, or `None` while it is still coming up. Filled on
+    /// the `ListSessions` and `CreateSession` replies so a client can point `HTTP(S)_PROXY` at it.
     pub(crate) async fn hostname_proxy_port(&self) -> Option<u16> {
         self.0.lock().await.hostname_proxy_port
     }
 
-    /// The switch's hostname-proxy port — the node address's interim opening
-    /// every box's own-address set compiles (design §7.1).
+    /// The switch's hostname-proxy port: the node address's interim opening every box's
+    /// own-address set compiles.
     #[cfg(test)]
     async fn switch_hostname_proxy_port(&self) -> Option<u16> {
         let switch = Arc::clone(&self.0.lock().await.net_switch);
@@ -941,7 +807,7 @@ impl ServerStateHandle {
     /// Records the port the box-zone answerer actually listens on (UDP),
     /// once its startup has bound (and, in a microVM, published) it.
     pub(crate) async fn set_zone_answerer_port(&self, port: u16) {
-        // NET-162: from the bind on, no host exposure reaches this port.
+        // From the bind on, no host exposure reaches this port.
         crate::net::switch::MinimalListeners::daemon().hold(crate::net::switch::MinimalListener {
             port,
             protocol: None,
@@ -956,21 +822,18 @@ impl ServerStateHandle {
         self.0.lock().await.zone_answerer_port = None;
     }
 
-    /// The port the box-zone answerer listens on (UDP), or `None` while it
-    /// is still coming up. Filled beside [`Self::hostname_proxy_port`] on
-    /// the `ListSessions` and `CreateSession` replies so a client can name
-    /// the port to point the host resolver at.
+    /// The UDP port the box-zone answerer listens on, or `None` while it is still coming up.
+    /// Filled beside [`Self::hostname_proxy_port`] on the `ListSessions` and `CreateSession`
+    /// replies so a client can name the port to point the host resolver at.
     pub(crate) async fn zone_answerer_port(&self) -> Option<u16> {
         self.0.lock().await.zone_answerer_port
     }
 
-    /// Returns the daemon-scoped mctx state.
     pub(crate) async fn daemon_context(&self) -> Arc<mctx::DaemonContext> {
         Arc::clone(&self.0.lock().await.daemon_ctx)
     }
 
-    /// Installs the housekeeping actor's handle. Called once by
-    /// [`Server::run`] just after spawning it.
+    /// Installs the housekeeping actor's handle. Called once by `Server::serve` after spawning it.
     pub(crate) async fn set_maintenance(&self, handle: crate::maintenance::MaintenanceHandle) {
         self.0.lock().await.maintenance = Some(handle);
     }
@@ -986,15 +849,14 @@ impl ServerStateHandle {
         self.0.lock().await.maintenance.clone()
     }
 
-    /// Returns a clone of the server shutdown token. [`Server::run`]'s accept
-    /// loop awaits [`CancellationToken::cancelled`] on it to leave the loop.
+    /// Returns a clone of the server shutdown token, which the accept loop in `Server::serve`
+    /// awaits to leave the loop.
     pub(crate) async fn shutdown_token(&self) -> CancellationToken {
         self.0.lock().await.shutdown.clone()
     }
 
-    /// Signals [`Server::run`] to stop accepting connections and drain. Called
-    /// by the `Shutdown` RPC handler after the session manager has shut down.
-    /// Idempotent: repeated calls (e.g. two `Shutdown` RPCs) are harmless.
+    /// Signals `Server::serve` to stop accepting connections and drain. Called by the `Shutdown`
+    /// RPC handler after the session manager has shut down. Idempotent.
     pub(crate) async fn trigger_shutdown(&self) {
         self.0.lock().await.shutdown.cancel();
     }
@@ -1029,14 +891,12 @@ impl ServerStateHandle {
         self.0.lock().await.config.in_microvm
     }
 
-    /// Returns the daemon ID.
     pub async fn daemon_id(&self) -> String {
         self.0.lock().await.daemon_id.clone()
     }
 
-    /// Builds the current WireGuard mesh status for the `GetMeshStatus` RPC
-    /// (R4.6). On a build without the `networking-wg` feature, or with no mesh
-    /// configured, this reports `configured = false`.
+    /// Builds the current WireGuard mesh status for the `GetMeshStatus` RPC. On a build without the
+    /// `networking-wg` feature, or with no mesh configured, this reports `configured = false`.
     pub async fn mesh_status(&self) -> minimald_rpc::MeshStatus {
         #[cfg(feature = "networking-wg")]
         {
@@ -1064,11 +924,8 @@ impl ServerStateHandle {
     }
 }
 
-/// A transport that accepts byte-stream connections for the SSH server.
-///
-/// The russh stack is transport-agnostic, so any listener yielding an
-/// async byte stream works: a [`UnixListener`] for the native UDS daemon
-/// or a [`crate::cloexec_vsock::VsockListener`] for the in-VM (pid-1) guest.
+/// A transport that accepts byte-stream connections for the SSH server: a [`UnixListener`] for the
+/// native UDS daemon or a [`crate::cloexec_vsock::VsockListener`] for the in-VM (pid-1) guest.
 pub trait Listener: Send {
     /// The accepted connection's byte stream.
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
@@ -1178,17 +1035,13 @@ impl Listener for UnixListener {
     }
 }
 
-/// The AF_VSOCK transport, used by the in-VM (pid-1) guest: the host
-/// registers the port via `krun_add_vsock_port2` and bridges client SSH
-/// connections to it. The vsock peer is host-mediated (`net=none`) and as
-/// trusted as the UDS peer, so accepted connections are treated as local
-/// ([`Auth::Local`]), matching the UDS transport. Sessions are driven over
-/// the bridged vsock stream directly, with no socat UDS relay in between.
+/// The AF_VSOCK transport of the in-VM (pid-1) guest. The host registers the port via
+/// `krun_add_vsock_port2` and bridges client SSH connections to it. The peer is host-mediated
+/// (`net=none`) and as trusted as the UDS peer, so connections are treated as local
+/// ([`Auth::Local`]).
 ///
-/// Requires libkrun >= 1.19.0: on 1.18.1 the bridged vsock intermittently
-/// stalled a full session (a multi-descriptor TX-chain bug in libkrun's vsock
-/// device, fixed upstream by `0ecf4d5f7`); a socat relay was the prior
-/// workaround.
+/// Requires libkrun >= 1.19.0: on 1.18.1 the bridged vsock intermittently stalled a full session
+/// (a multi-descriptor TX-chain bug in libkrun's vsock device).
 #[cfg(target_os = "linux")]
 impl Listener for crate::cloexec_vsock::VsockListener {
     type Stream = tokio_vsock::VsockStream;
@@ -1201,9 +1054,7 @@ impl Listener for crate::cloexec_vsock::VsockListener {
         crate::cloexec_vsock::VsockListener::accept(self).await
     }
 
-    /// The vsock listener serves only the host: a vsock listener
-    /// is what a VM-hosted daemon binds (`--vsock`), and its every peer
-    /// but CID 2 is refused at accept.
+    /// Only the host (CID 2) is served: every other peer is refused at accept.
     fn refused_cid(peer: &Self::Addr) -> Option<u32> {
         let cid = peer.cid();
         vsock_peer_refused(cid).then_some(cid)
@@ -1302,11 +1153,9 @@ impl Server {
             });
         }
 
-        // Start minimald's host-side egress proxy (B5, on its configured,
-        // default, or OS-selected port) and the box-zone answerer beside it
-        // for the server's lifetime, and in a microVM (DM1) publish them on
-        // the macOS host loopback. minimald is Linux-only, and the PTask
-        // hostname registry they route against only exists on Linux.
+        // Start minimald's host-side egress proxy and the box-zone answerer beside it for the
+        // server's lifetime, and in a microVM publish them on the macOS host loopback. Linux only,
+        // because the PTask hostname registry they route against only exists on Linux.
         #[cfg(target_os = "linux")]
         start_host_proxies(&state, in_microvm, hostname_proxy_port, zone_answerer_port).await;
         #[cfg(target_os = "linux")]
@@ -1317,12 +1166,11 @@ impl Server {
         Self::serve(state, listener).await
     }
 
-    /// The accept loop of [`Server::run`], from the state on: serve SSH
-    /// connections off the listener until it errors or shutdown is
-    /// requested, then drain. Split from `run` so a test can build the state
-    /// itself — holding a handle to the hostname registry the running proxy
-    /// routes against, which no RPC fills — start the same host proxies, and
-    /// still drive the listener path a real daemon serves on.
+    /// The accept loop of [`Server::run`], from the state on: serve SSH connections off the
+    /// listener until it errors or shutdown is requested, then drain. Separate from `run` so a
+    /// test can build the state itself, hold a handle to the hostname registry the running proxy
+    /// routes against, start the same host proxies, and still drive the listener path a real
+    /// daemon serves on.
     async fn serve<L: Listener>(
         state: ServerStateHandle,
         listener: L,
@@ -1331,14 +1179,11 @@ impl Server {
             .await
             .map_err(std::io::Error::other)?;
         let mut session_set = JoinSet::new();
-        // Fired by the `Shutdown` RPC handler once the session manager is torn
-        // down; ends the accept loop below so the daemon can exit gracefully.
         let shutdown = state.shutdown_token().await;
 
-        // Housekeeping (cache clean) for the daemon's lifetime: periodic, plus
-        // whatever asks the actor for one. It stops on the same token that ends
-        // this loop. Installed on the state so every would-be trigger reaches
-        // the same actor rather than starting a competing clean.
+        // Housekeeping (cache clean) runs for the daemon's lifetime and stops on the same token
+        // that ends this loop. It is installed on the state so every trigger reaches the one actor
+        // rather than starting a competing clean.
         let maintenance = crate::maintenance::spawn(state.clone(), shutdown.clone());
         state.set_maintenance(maintenance.clone()).await;
 
@@ -1357,18 +1202,15 @@ impl Server {
                 () = shutdown.cancelled() => break,
                 accepted = listener.accept() => accepted?,
             };
-            // NET-139: a peer the transport refuses is dropped here, at
-            // accept, before a byte of its stream is read and before it
-            // takes a connection id or a task.
+            // Dropped before a byte of its stream is read and before it takes a connection id or a
+            // task.
             if let Some(cid) = L::refused_cid(&peer) {
                 drop(stream);
                 log_refused_peer(L::TRANSPORT, cid);
                 continue;
             }
-            // One span per accepted connection: every record the connection
-            // and its channels emit carries `conn`, so accept, channel
-            // bindings, and close correlate across the log with a grep
-            // instead of manual id fields on each line.
+            // One span per accepted connection: every record the connection and its channels emit
+            // carries `conn`.
             let conn = CONN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let span = tracing::info_span!(
                 "conn",
@@ -1394,17 +1236,12 @@ impl Server {
                         {
                             Ok(Ok(conn)) => conn,
                             Ok(Err(e)) => {
-                                // A handshake failure must not take the daemon
-                                // down — in the guest minimald is pid-1. Drop
-                                // this connection and keep accepting.
-                                //
-                                // A peer that hung up before the id exchange is
-                                // the common case, not a failure: `min` probes
-                                // the socket that way before every command
-                                // (autospawn's liveness check), and a client
-                                // that gave up on a stalled daemon looks the
-                                // same. At WARN they would hide the
-                                // handshakes that did fail.
+                                // A handshake failure must not take the daemon down: in the guest
+                                // minimald is pid-1. A peer that hung up before the id exchange is
+                                // the common case, not a failure: `min` probes the socket that way
+                                // before every command (autospawn's liveness check), and a client
+                                // that gave up on a stalled daemon looks the same. At WARN they
+                                // would hide the handshakes that did fail.
                                 if closed_by_peer(&e) {
                                     handshake_span.record("outcome", "closed_before_id");
                                     handshake_span.in_scope(|| {
@@ -1436,9 +1273,6 @@ impl Server {
                     // exchange still runs inside `session_fut`. The outcome
                     // says only that much until the session ends.
                     handshake_span.record("outcome", "id_exchanged");
-                    // Log session errors instead of silently dropping the
-                    // spawned future, so a failed handshake is visible on any
-                    // transport.
                     let ended = session_fut.await;
                     let past_kex = conn_hnd.past_kex().await;
                     let outcome = if conn_hnd.authenticated().await {
@@ -1458,11 +1292,8 @@ impl Server {
                             tracing::warn!(error = %e, "SSH handshake failed; dropping connection");
                         }
                         Err(e) => {
-                            // Abrupt hangups are how the CLI's oneshot RPC
-                            // connections and Ctrl-C'd attaches normally end;
-                            // framing them as errors makes routine traffic
-                            // read like a transport incident during field
-                            // analysis. This is log framing only.
+                            // Abrupt hangups are how the CLI's oneshot RPC connections and
+                            // Ctrl-C'd attaches normally end, so they are not logged as errors.
                             let msg = e.to_string();
                             if closed_by_peer(&e) {
                                 tracing::info!(reason = %msg, "connection closed by peer");
@@ -1477,25 +1308,20 @@ impl Server {
             );
         }
 
-        // Housekeeping has no client waiting on it and nothing to drain, so it
-        // goes first — the token has already stopped it between passes; this
-        // covers the case where it was mid-pass.
+        // Housekeeping has no client waiting on it and nothing to drain, so it is aborted first.
+        // The token has already stopped it between passes, so this covers a pass in progress.
         maintenance.abort();
 
-        // Close the listener before the drain, not when `serve` returns. The
-        // loop above no longer accepts, but a listener that is still bound
-        // completes new connections into its backlog, and the kernel resets
-        // each one when the listener closes, up to `SHUTDOWN_GRACE` later. A
-        // client that connects in that window reads a live daemon, starts
-        // none, and fails its handshake with "connection reset by peer".
-        // Closed here, the socket refuses at once, which a client reads as
-        // "not running", so it starts a fresh daemon.
+        // Close the listener before the drain, not when `serve` returns. A listener that is still
+        // bound completes new connections into its backlog, and the kernel resets each one when
+        // the listener closes, up to `SHUTDOWN_GRACE` later. A client that connects in that window
+        // reads a live daemon and fails its handshake with "connection reset by peer". Closed
+        // here, the socket refuses at once, which a client reads as "not running", so it starts a
+        // fresh daemon.
         drop(listener);
 
-        // Shutdown requested: stop accepting (done — loop exited) and drain
-        // in-flight connections. The initiating client's own connection stays
-        // open until it disconnects, so bound the wait: after `SHUTDOWN_GRACE`,
-        // abort whatever is left so `serve` always returns and the process exits.
+        // The initiating client's own connection stays open until it disconnects, so the drain is
+        // bounded: after `SHUTDOWN_GRACE` the rest are aborted so `serve` always returns.
         tracing::info!(
             live = session_set.len(),
             "draining connections for shutdown"
@@ -1562,20 +1388,14 @@ async fn build_russh_config(
     }))
 }
 
-/// Finishes a connection that is gone. Reaps any session it created that
-/// never reached `Active` — a client that dropped mid-activation (Ctrl-C at
-/// the gating prompt, a crash, a network blip) would otherwise strand a
-/// `Pending` / `Materializing` session that holds its name hostage — and only
+/// Finishes a connection that is gone: reaps any session it created that never reached `Active`,
 /// then ends the connection's liveness.
 ///
-/// The order is the point. A session's creator-only attach gate holds while
-/// its creator's liveness does, so ending it before the reap would open the
-/// gate on a `Draft` the reap is about to delete: an attach from another
-/// connection landing in between would configure the half-uploaded workspace
-/// and, if it reached `Active` before the reap read the status, leave the
-/// session alive behind a layout conflict no retry clears. Held until the
-/// reap is done, the gate refuses that attach, and what the reap leaves
-/// behind is either gone or was never the creator's to finish.
+/// The order matters. A session's creator-only attach gate holds while its creator's liveness
+/// does, so ending it before the reap would open the gate on a `Draft` the reap is about to
+/// delete. An attach from another connection landing in between would configure the
+/// half-uploaded workspace and, if it reached `Active` before the reap read the status, leave the
+/// session alive behind a layout conflict no retry clears.
 async fn close_connection(state: &ServerStateHandle, conn: &ConnectionHandle) {
     let created = conn.take_created_sessions().await;
     #[cfg(test)]
@@ -1589,11 +1409,8 @@ async fn close_connection(state: &ServerStateHandle, conn: &ConnectionHandle) {
     conn.release_liveness().await;
 }
 
-/// The test seam for the window between a closed connection's teardown
-/// starting and its reap: a test holds one session id, and the teardown of
-/// the connection that created it parks just before the reap until the test
-/// lets it go. Keyed by session id, like the session actor's seams, so tests
-/// running beside each other in one process never park each other's
+/// Test seam that parks a closed connection's teardown just before its reap until the test lets
+/// it go. Keyed by session id, so tests running in one process never park each other's
 /// teardowns.
 #[cfg(test)]
 mod reap_seam {
@@ -1639,22 +1456,13 @@ mod reap_seam {
 
 /// Reap sessions a now-closed connection created but never finalized.
 ///
-/// `created` are the sessions [`CreateSession`](crate::rpc) allocated over
-/// the connection, each with the trace context of the request that created
-/// it. Only those still `Pending` (never got a
-/// `SubmitVerdict`) or `Materializing` (never got a `FinalizeSession`)
-/// are deleted — a client that dropped mid-activation (Ctrl-C at the
-/// gating prompt, a crash, a network blip) would otherwise strand a
-/// half-built session that holds its name hostage until the next daemon
-/// restart. A finalized (`Active`) session is long-lived and must
-/// survive the connection that created it, so it is left untouched.
-/// Best-effort and never fatal: minimald is pid-1 in the guest.
+/// `created` are the sessions [`CreateSession`](crate::rpc) allocated over the connection, each
+/// with the trace context of the request that created it. Only those still `Pending` or
+/// `Materializing` are deleted. A finalized (`Active`) session must survive the connection that
+/// created it. Best-effort and never fatal: minimald is pid-1 in the guest.
 ///
-/// Each reap is that request's cleanup, so it runs in a span of the
-/// request's trace: a child of the connection's `conn` span in the
-/// file log, as the request's `rpc` span is, and of the request's span in
-/// the export. Under `conn` alone it was a trace of its own, outside the
-/// client's (a stray trace in every lab run that created a session).
+/// Each reap runs in a span of the creating request's trace: a child of the connection's `conn`
+/// span in the file log, and of the request's span in the export.
 async fn reap_unfinalized_sessions(
     state: &ServerStateHandle,
     created: Vec<(::boxes::SessionId, crate::traced::Caller)>,
@@ -1713,9 +1521,8 @@ async fn reap_if_unfinalized(
     ) {
         return;
     }
-    // Only if still unfinished when the session gets to it: a finalize
-    // already in flight ends first, and a session it finished is kept
-    // (inbox#690's reap half) — on a native daemon; see above.
+    // Only if still unfinished when the session gets to it: a finalize already in flight ends
+    // first, and a session it finished is kept on a native daemon (see `keep_finished`).
     let reaped = if keep_finished {
         mngr.delete_session_if_unfinalized(id).await
     } else {
@@ -1739,31 +1546,21 @@ async fn reap_if_unfinalized(
     }
 }
 
-/// Binds and serves minimald's host-side listeners — the egress proxy, and
-/// beside it the box-zone answerer — for the daemon's lifetime and, in a
-/// microVM (DM1), publishes them on the macOS host loopback.
+/// Starts minimald's host-side listeners, the egress proxy and beside it the box-zone answerer,
+/// for the daemon's lifetime. In a microVM (DM1) it also publishes them on the macOS host
+/// loopback.
 ///
-/// The proxies route by `Host:` header through the sessions manager's shared
-/// PTask hostname registry; the answerer serves the same registry as DNS,
-/// answering `*.min.internal` for the host OS. In a microVM they
-/// bind the daemon's switch IP
-/// ([`DEFAULT_SUBNET`](crate::net::DEFAULT_SUBNET)`.daemon_ip()`) so the host
-/// gvproxy forward can reach them; on native Linux (DM2) they bind host
-/// loopback directly.
+/// The proxies route by `Host:` header through the sessions manager's shared PTask hostname
+/// registry. The answerer serves the same registry as DNS for `*.min.internal`. In a microVM they
+/// bind the daemon's switch IP ([`DEFAULT_SUBNET`](crate::net::DEFAULT_SUBNET)`.daemon_ip()`) so
+/// the host gvproxy forward can reach them. On native Linux (DM2) they bind host loopback.
 ///
-/// Each startup — the bind, and in a microVM the host-loopback publish —
-/// runs on a detached task that retries with backoff until it succeeds
-/// ([`drive_proxy_until_serving`]) and then clears the unavailable
-/// note `min ls` warns from. Nothing here is awaited: a listener
-/// whose port some other process holds must not hold the SSH accept loop
-/// hostage — the daemon starts serving regardless, reports the reason on its
-/// state, and the listener comes up on its own once the address frees.
+/// Each startup runs on a detached task that retries with backoff until it succeeds
+/// ([`drive_proxy_until_serving`]), then clears the unavailable note `min ls` warns from. Nothing
+/// here is awaited: a port some other process holds must not hold the SSH accept loop hostage.
 ///
-/// The answerer's native startup is not a bind at all but the acquisition
-/// ([`crate::net::answerer::acquire`]): the same detached rule, a
-/// different decision — publish this daemon's rows into the manager-held
-/// answerer over the machine-global channel, host the interim only while
-/// nothing serves, never both — described at its own site.
+/// The answerer's native startup is not a bind but the acquisition
+/// ([`crate::net::answerer::acquire`]), described at its own site.
 #[cfg(target_os = "linux")]
 async fn start_host_proxies(
     state: &ServerStateHandle,
@@ -1773,24 +1570,21 @@ async fn start_host_proxies(
 ) {
     use std::net::{IpAddr, Ipv4Addr};
 
-    // DM1 (in-VM): bind 0.0.0.0 so the listener comes up regardless of whether
-    // eth0 has finished coming up, then publish the port on the host loopback via
-    // the gvproxy forwarder. DM2: bind host loopback directly, no host-expose.
+    // In a microVM, bind 0.0.0.0 so the listener comes up whether or not eth0 is up yet, then
+    // publish the port on the host loopback via the gvproxy forwarder. Natively, bind host
+    // loopback directly.
     let bind_base: IpAddr = if in_microvm {
         Ipv4Addr::UNSPECIFIED.into()
     } else {
         Ipv4Addr::LOCALHOST.into()
     };
 
-    // B5 egress/DNS proxy, always. The port is the one the deployment pinned;
-    // with none pinned it takes the documented default first and
-    // only when that is busy asks the OS for a free one, so a second daemon
-    // on the same host takes its own port instead of silently losing routing.
-    // The driver records the port it ended up on where the RPCs a
-    // client discovers it from can read it. In a VM, the *publication* of
-    // that port on the host loopback follows the same default-first rule and
-    // walks to a host port of its own when the host already holds the
-    // default — the bind itself never moves for a publish.
+    // The egress proxy always starts. With no pinned port it takes the documented default first
+    // and asks the OS for a free one only when that is busy, so a second daemon on the same host
+    // takes its own port instead of silently losing routing. The driver records the port it ended
+    // up on where the RPCs a client discovers it from can read it. In a VM, the publication on
+    // the host loopback follows the same default-first rule and walks to a host port of its own
+    // when the host already holds the default. The bind never moves for a publish.
     crate::traced::spawn(drive_proxy_until_serving(
         state.clone(),
         HostProxyStartup::Egress {
@@ -1805,36 +1599,21 @@ async fn start_host_proxies(
         RetryBackoff::production(),
     ));
 
-    // The box-zone answerer (UDP), beside the hostname proxy — on a native
-    // host only: the loopback answerer the host's resolver is routed to for
-    // `*.min.internal` (design §7.1, NET-009).
-    //
-    // A daemon inside a microVM starts no answerer and publishes none
-    // through the forwarder: on a VM-backed host the zone is the VM host
-    // daemon's to answer — `minvmd`'s host answerer serves it on the host
-    // loopback from the host-authored table, the same semantics
-    // over the same shared decision — and an in-guest answerer behind the
-    // switch would only shadow it. The in-VM daemon's registry answers
-    // nothing, `min ls` carries no answerer port for a VM session to point
-    // a resolver at, and the hostname proxy above (which in-guest routing
-    // does depend on) keeps serving exactly as before.
+    // The box-zone answerer runs on a native host only. On a VM-backed host the VM host daemon's
+    // `minvmd` answerer serves the zone on the host loopback, and an in-guest answerer behind the
+    // switch would only shadow it. So a microVM daemon starts none: `min ls` carries no answerer
+    // port for a VM session, and the hostname proxy above keeps serving.
     if in_microvm {
         return;
     }
-    // Native: the zone is answered by the machine's *one*
-    // answerer, and this daemon is its client before it is its host. The
-    // acquisition below decides publish-or-host — publish this daemon's
-    // rows into the manager-held `minzoned` service over the
-    // machine-global channel when its channel answers, host the
-    // single-operator interim itself only while no channel answers and
-    // the hook port is free, never both — and its status cell feeds the
-    // control socket beside it, the same door `minvmd`'s answerer serves
-    // its own release handover on. The bind is the hook port the
-    // deployment pinned or the answerer's documented default;
-    // unlike the proxies there is no select-when-busy for the answerer
-    // (the port is the address the host's resolver is routed to, and a
-    // second one beside it answers nothing the first would not), so a
-    // held hook port is a surfaced error, never a move.
+    // Natively the zone is answered by the machine's one answerer, and this daemon is its client
+    // before it is its host. The acquisition publishes this daemon's rows into the
+    // manager-held `minzoned` service over the machine-global channel when its channel answers,
+    // and hosts the single-operator interim itself only while no channel answers and the hook
+    // port is free, never both. Its status cell feeds the control socket beside it. The hook port
+    // is the one the deployment pinned or the answerer's documented default. There is no
+    // select-when-busy: the port is the address the host's resolver is routed to, so a held hook
+    // port is a surfaced error, never a move.
     let answerer_status = crate::net::answerer::AnswererStatus::starting();
     if let Err(error) = crate::rpc::spawn_answerer_control(state, answerer_status.clone()).await {
         tracing::warn!(
@@ -1852,11 +1631,9 @@ async fn start_host_proxies(
     ));
 }
 
-/// Starts the host-address listen watcher of a daemon inside a microVM for
-/// the daemon's life: a host-address box shares the node's
-/// namespace, so the VM host daemon opens its listeners on the host only
-/// from the listen notices this watcher sends over the report door. It
-/// stops when the daemon shuts down.
+/// Starts the host-address listen watcher of a daemon inside a microVM, for the daemon's life. A
+/// host-address box shares the node's namespace, so the VM host daemon opens its listeners on the
+/// host only from the listen notices this watcher sends over the report door.
 #[cfg(target_os = "linux")]
 async fn start_host_address_listen_watcher(state: &ServerStateHandle) {
     let shutdown = state.shutdown_token().await;
@@ -1916,12 +1693,9 @@ impl RetryBackoff {
     }
 }
 
-/// How a host-side listener's port was chosen — the `port_source` field its
-/// startup line and diagnostics-bundle answer carry, which is exactly the
-/// question a reader of two daemons' logs asks: who chose this port?
-///
-/// "default" is the middle case a bare `None` config lands in on a quiet
-/// host: nobody pinned a port, and the documented default one was free.
+/// How a host-side listener's port was chosen: the `port_source` field its startup line and
+/// diagnostics-bundle answer carry. "default" is what a `None` config lands on when the
+/// documented default port was free.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortSource {
@@ -1964,12 +1738,9 @@ impl PortSource {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyPort {
-    /// Bind exactly this port. A busy one is a hard failure that keeps
-    /// retrying with backoff and never silently moves the listener: the
-    /// operator named the port, and `--hostname-proxy-port=7654` on a host
-    /// whose 7654 is held must be told so, not routed around.
-    /// Port `0` is the OS-picks form: the kernel is asked for a free port,
-    /// which cannot fail busy.
+    /// Bind exactly this port. A busy one is a hard failure that keeps retrying with backoff and
+    /// never moves the listener: the operator named the port and must be told it is held, not
+    /// routed around. Port `0` asks the kernel for a free port, which cannot fail busy.
     Pinned(u16),
     /// Nobody pinned one: bind the documented default first — the
     /// port every `HTTP(S)_PROXY` recipe assumes — and only when it is busy
@@ -1999,70 +1770,58 @@ impl ProxyPort {
         }
     }
 
-    /// The port every box's own-address set opens at the node address for
-    /// the interim hostname proxy (design §7.1): the first bind's port, or
-    /// `None` for the OS-picks `0`, which names no port before the bind.
+    /// The port every box's own-address set opens at the node address for the interim hostname
+    /// proxy: the first bind's port, or `None` for the OS-picks `0`, which names no port before
+    /// the bind.
     #[must_use]
     fn opening_port(self) -> Option<u16> {
         Some(self.first_port()).filter(|port| *port != 0)
     }
 
-    /// Whether a failed bind should fall back to asking the OS for a free
-    /// port: only the default-then-select choice — a pinned port's failure
-    /// is the operator's to clear, and moving the listener would be the
-    /// silent loss of routing the requirement rules out.
+    /// Whether a failed bind falls back to asking the OS for a free port. Only the
+    /// default-then-select choice does: a pinned port's failure is the operator's to clear.
     #[must_use]
     fn reselects_when_busy(self) -> bool {
         matches!(self, Self::DefaultThenSelect { .. })
     }
 
-    /// Whether a refused host-loopback publish may take a host port of its
-    /// own rather than keep proposing the bound one: any port the *guest*
-    /// chose — the OS-selected one, or the documented default nobody
-    /// pinned — is the daemon's to relocate on the host side; a port the
-    /// operator pinned keeps proposing it (the publish retry is the
-    /// remedy, and the report says so). Either way the walk moves the
-    /// publication, never the bind: the listener keeps the port its own
-    /// boxes reach it on.
+    /// Whether a refused host-loopback publish may take a host port of its own rather than keep
+    /// proposing the bound one. Any port the *guest* chose (the OS-selected one, or the documented
+    /// default nobody pinned) may be relocated on the host side. A port the operator pinned keeps
+    /// proposing it, and the publish retry is the remedy. The walk moves the publication, never
+    /// the bind: the listener keeps the port its own boxes reach it on.
     ///
-    /// On a VM boot this is false by construction: minvmd hands each VM
-    /// its own distinct node ports on the boot line
-    /// ([`crate::guest::handed_proxy_port`], and the answerer's beside it),
-    /// the daemon binds them as [`ProxyPort::Pinned`], and each VM's
-    /// publication lands on the host at exactly the number it was handed —
-    /// no two VMs contend for one host port, so the walk never runs on the
-    /// VM path. What the walk covers is boots with no handed port — an
-    /// older minvmd, a native run, a host that handed `0` — where two
-    /// daemons can meet on the one documented default: the first holds it
-    /// on the host loopback and the second's publication lands on the next
-    /// rung beside it, so both VMs on one host publish.
+    /// On a VM boot this is false by construction: minvmd hands each VM its own distinct node
+    /// ports on the boot line ([`crate::guest::handed_proxy_port`], and the answerer's beside it),
+    /// the daemon binds them as [`ProxyPort::Pinned`], and each VM's publication lands on the host
+    /// at the number it was handed. The walk covers boots with no handed port (a minvmd that hands
+    /// none, a native run, a host that handed `0`), where two daemons can meet on the one
+    /// documented default: the first holds it on the host loopback and the second's publication
+    /// lands on the next rung.
     ///
-    /// "Refused" means the host port was actually taken
-    /// ([`HostPublishFailure::port_taken`]) — a transient failure keeps the
-    /// port and retries, so a daemon that boots before its host gvproxy does
-    /// not move off its default.
+    /// "Refused" means the host port was actually taken ([`HostPublishFailure::port_taken`]). A
+    /// transient failure keeps the port and retries, so a daemon that boots before its host
+    /// gvproxy does not move off its default.
     #[must_use]
     fn reselects_when_publish_refused(self) -> bool {
         !matches!(self, Self::Pinned(port) if port != 0)
     }
 }
 
-/// Which host-side proxy a startup retry drives. The one left differs only in
-/// what serves a bound listener and which state note a failure lands on; the
-/// retry loop itself is shared.
+/// Which host-side proxy a startup retry drives. It differs in what serves a bound listener and
+/// which state note a failure lands on. The retry loop is shared.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(crate) enum HostProxyStartup {
-    /// The B5 egress/DNS proxy: plain HTTP routing through the shared
-    /// router, on `port` at `bind_base`.
+    /// The egress/DNS proxy: plain HTTP routing through the shared router, on `port` at
+    /// `bind_base`.
     Egress { bind_base: IpAddr, port: ProxyPort },
 }
 
 #[cfg(target_os = "linux")]
 impl HostProxyStartup {
-    /// The address base the listener binds: the port comes from
-    /// [`Self::port_choice`], and can move under the retry's fallbacks while
-    /// the base never does.
+    /// The address base the listener binds: the port comes from [`Self::port_choice`] and can move
+    /// under the retry's fallbacks, while the base never does.
     fn bind_base(&self) -> IpAddr {
         match self {
             Self::Egress { bind_base, .. } => *bind_base,
@@ -2084,12 +1843,10 @@ impl HostProxyStartup {
         }
     }
 
-    /// Spawns the serve loop for a bound listener. Runs for the daemon's
-    /// lifetime: the startup retry never rebinds a bound-and-served
-    /// listener — a host publish the host refuses moves the *publication*
-    /// to a host port of its own (see
-    /// [`ProxyPort::reselects_when_publish_refused`]) while the listener
-    /// keeps the port it bound.
+    /// Spawns the serve loop for a bound listener. Runs for the daemon's lifetime: the startup
+    /// retry never rebinds a bound-and-served listener. A host publish the host refuses moves the
+    /// *publication* to a host port of its own (see [`ProxyPort::reselects_when_publish_refused`])
+    /// while the listener keeps the port it bound.
     async fn spawn_serve(
         &self,
         state: &ServerStateHandle,
@@ -2133,22 +1890,14 @@ impl HostProxyStartup {
         }
     }
 
-    /// Reports the bound-and-published proxy on the state: the port a
-    /// client can reach — `reported_port` — is what the discovery fields of
-    /// the `ListSessions` and `CreateSession` replies carry, so a client can
-    /// find — and point `HTTP(S)_PROXY` at — this daemon's port.
-    /// That is the port the listener bound (`bound_port`) everywhere except
-    /// a VM whose publication had to take a host port of its own:
-    /// there the published port is the one a host client can dial, and the
-    /// boxes inside the VM keep reaching the bound one on the loopback they
-    /// share with the daemon. The one info line beside it is the
-    /// diagnostics-bundle answer to "which port is this daemon on, and who
-    /// chose it": the bundle tails the daemon log, and two daemons on one
-    /// host is exactly when the question gets asked.
-    ///
-    /// `source` is who chose the port — the flag, the documented default,
-    /// or the OS — which is what the line and the reader of two daemons'
-    /// logs want to know (see [`PortSource`]).
+    /// Reports the bound-and-published proxy on the state. `reported_port` is what the discovery
+    /// fields of the `ListSessions` and `CreateSession` replies carry, so a client can point
+    /// `HTTP(S)_PROXY` at this daemon's port. It is the port the listener bound (`bound_port`)
+    /// except on a VM whose publication had to take a host port of its own: there it is the
+    /// published port a host client can dial, and the boxes inside the VM keep reaching the bound
+    /// one on the loopback they share with the daemon. The info line answers "which port is this
+    /// daemon on, and who chose it" for a reader of the daemon log, and `source` says who chose it
+    /// (see [`PortSource`]).
     async fn record_serving(
         &self,
         state: &ServerStateHandle,
@@ -2171,40 +1920,31 @@ impl HostProxyStartup {
         }
     }
 
-    /// Points the switch's node-address opening at the port the listener
-    /// bound, the moment it is bound and its serve loop spawned — before any
-    /// host publication, which serves a *host* client, not this daemon's
-    /// boxes: they reach the bound port on the loopback they share with the
-    /// daemon, so a publish still retrying (or terminally refused) never
-    /// holds a box's opening back. This is the switch's serving transition
-    /// ([`crate::net::hostname_proxy_serving_port`] waits for it), and the
-    /// one place it happens: the listener is never rebound.
+    /// Points the switch's node-address opening at the port the listener bound, as soon as it is
+    /// bound and its serve loop spawned and before any host publication. Boxes reach the bound
+    /// port on the loopback they share with the daemon, so a publish still retrying never holds a
+    /// box's opening back. This is the switch's serving transition
+    /// ([`crate::net::hostname_proxy_serving_port`] waits for it), and it happens once because the
+    /// listener is never rebound.
     async fn record_bound(&self, state: &ServerStateHandle, bound_port: u16) {
         match self {
             Self::Egress { port, .. } => {
                 note_switch_opening_moved(port.opening_port(), bound_port);
-                // The switch's node-address opening follows the port this
-                // daemon's boxes reach on the loopback they share with it —
-                // the bound port — so an unpinned daemon whose default was
-                // busy compiles its own-address boxes at the port it
-                // actually landed on, not the configured one it moved off.
+                // Follows the bound port, not the configured one, so an unpinned daemon whose
+                // default was busy compiles its own-address boxes at the port it landed on.
                 state.set_switch_hostname_proxy_port(bound_port).await;
             }
         }
     }
 }
 
-/// Logs, once at the proxy's startup, when the port it bound is not the
-/// port the switch's node-address opening was built with (design §7.1): an
-/// unpinned daemon that found the default busy and took an OS-chosen port,
-/// or a pinned `0`. The opening is re-pointed to the bound port, and no box
-/// is ever compiled against the port it moved off: a box that attaches
-/// before the bind waits for it for a bounded time and gets the bound port,
-/// or, past the deadline, no opening at all
-/// ([`crate::net::hostname_proxy_serving_port`]). Boxes left with none are counted
-/// and warned about once the proxy serves
-/// ([`ServerStateHandle::set_switch_hostname_proxy_port`]), and the busy
-/// default is warned about at the bind, so this note is informational.
+/// Logs, once at the proxy's startup, when the port it bound is not the port the switch's
+/// node-address opening was built with: an unpinned daemon that found the default busy and took
+/// an OS-chosen port, or a pinned `0`. The opening is re-pointed to the bound port, and no box is
+/// compiled against the port it moved off: a box that attaches before the bind waits for it for
+/// a bounded time and gets the bound port, or, past the deadline, no opening at all
+/// ([`crate::net::hostname_proxy_serving_port`]). Boxes left with none are counted and warned
+/// about once the proxy serves ([`ServerStateHandle::set_switch_hostname_proxy_port`]).
 /// Returns whether it logged.
 #[cfg(target_os = "linux")]
 fn note_switch_opening_moved(opening: Option<u16>, bound_port: u16) -> bool {
@@ -2222,16 +1962,10 @@ fn note_switch_opening_moved(opening: Option<u16>, bound_port: u16) -> bool {
     true
 }
 
-/// Drives the hostname-routing proxy (the B5 egress proxy — the listener
-/// `*.min.internal` hostnames route through) to serving: binds `addr`
-/// (port `0` asks the OS for a free one), retrying with `retry`'s backoff
-/// until it succeeds, then keeps serving and clears the daemon's
-/// `proxy_unavailable` note so `min ls` stops warning.
-///
-/// Detached for the daemon's lifetime by `start_host_proxies`; also spawned
-/// directly by tests, which hold the address and watch the retry recover.
-/// The test path never publishes on a host loopback — the host gvproxy a
-/// publish needs is a harness this helper's callers don't have.
+/// Drives the hostname-routing proxy to serving for tests: binds `addr` (port `0` asks the OS for
+/// a free one), retrying with `retry`'s backoff until it succeeds, then clears the daemon's
+/// `proxy_unavailable` note. It never publishes on a host loopback, because that needs a host
+/// gvproxy its callers don't have.
 #[cfg(any(test, feature = "test-support"))]
 #[cfg(target_os = "linux")]
 pub async fn retry_hostname_proxy_until_serving(
@@ -2252,14 +1986,10 @@ pub async fn retry_hostname_proxy_until_serving(
     .await;
 }
 
-/// Drives the box-zone answerer to serving the same way
-/// [`retry_hostname_proxy_until_serving`] drives the proxy: binds `addr`
-/// (port `0` asks the OS for a free one) against the native scope and
-/// records the port it landed on, so a test's RPC replies carry the answerer's
-/// port beside the proxy's (`min ls` prints both).
-///
-/// The test path never publishes on a host loopback, for the same reason the
-/// proxy helper's does not.
+/// Drives the box-zone answerer to serving the way [`retry_hostname_proxy_until_serving`] drives
+/// the proxy: binds `addr` (port `0` asks the OS for a free one) against the native scope and
+/// records the port it landed on, so a test's RPC replies carry it beside the proxy's. It never
+/// publishes on a host loopback.
 #[cfg(any(test, feature = "test-support"))]
 #[cfg(target_os = "linux")]
 pub async fn retry_zone_answerer_until_serving(
@@ -2285,13 +2015,10 @@ pub async fn retry_zone_answerer_until_serving(
     .await;
 }
 
-/// How far apart the host-side ports a VM's proxy publication proposes are.
-/// The bound port is proposed first — a lone VM publishes on the documented
-/// default the host's recipes assume — and each further VM on the host takes
-/// the next rung up, a stride apart, so the rungs stay in the range a reader
-/// of two daemons' logs recognises while it is the forwarder's refusal, not
-/// the stride, that actually keeps two publications distinct: a rung the
-/// host already holds is skipped exactly like the held default.
+/// How far apart the host-side ports a VM's proxy publication proposes are. The bound port is
+/// proposed first and each further VM on the host takes the next rung up. The forwarder's
+/// refusal, not the stride, keeps two publications distinct: a rung the host already holds is
+/// skipped exactly like the held default.
 #[cfg(target_os = "linux")]
 pub(crate) const HOST_PUBLISH_PORT_STRIDE: u32 = 1_000;
 
@@ -2307,14 +2034,10 @@ pub(crate) fn next_host_publish_port(port: u16) -> Option<u16> {
         .and_then(|next| u16::try_from(next).ok())
 }
 
-/// The vsock port the guest dials to hand the VM host daemon a report: the
-/// boot-marker channel the `READY` and `MOUNT_FAILED` beacons already travel
-/// — `guest.rs`'s private `BOOT_MARKER_PORT`, pinned here beside its twin
-/// because the channel is the host's to own and the guest's to dial. The
-/// hostname proxy's host-publish outcome rides it: the VM host holds
-/// the port's reservation, so the redraw-or-fail decision is the host's —
-/// but only once it hears the publish failed, which is what this report
-/// is.
+/// The vsock port the guest dials to hand the VM host daemon a report: the boot-marker channel the
+/// `READY` and `MOUNT_FAILED` beacons already travel (`guest.rs`'s private `BOOT_MARKER_PORT`).
+/// The hostname proxy's host-publish outcome rides it, because the VM host holds the port's
+/// reservation and decides redraw-or-fail once it hears the publish failed.
 #[cfg(target_os = "linux")]
 const VM_HOST_MARKER_PORT: u32 = 7350;
 
@@ -2330,10 +2053,7 @@ fn publish_report(verb: &str, port: u16, generation: Option<u64>) -> String {
     }
 }
 
-/// Writes the `PROXY_SERVING\n<port>\n[<generation>\n]` report to the given
-/// async writer. Factored out of [`report_proxy_serving`] so tests can
-/// exercise the format with an in-memory writer, the twin of guest.rs's
-/// `write_ready_beacon`.
+/// Writes the `PROXY_SERVING\n<port>\n[<generation>\n]` report to the given async writer.
 #[cfg(target_os = "linux")]
 async fn write_proxy_serving_report<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
@@ -2347,10 +2067,8 @@ async fn write_proxy_serving_report<W: tokio::io::AsyncWrite + Unpin>(
         .await
 }
 
-/// Writes the `PROXY_PORT_HELD\n<port>\n[<generation>\n]` report — the
-/// terminal address-in-use failure, naming the host port the host already
-/// held — to the given async writer, factored out for tests like
-/// [`write_proxy_serving_report`].
+/// Writes the `PROXY_PORT_HELD\n<port>\n[<generation>\n]` report, the terminal address-in-use
+/// failure naming the host port the host already held, to the given async writer.
 #[cfg(target_os = "linux")]
 async fn write_proxy_port_held_report<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
@@ -2364,13 +2082,11 @@ async fn write_proxy_port_held_report<W: tokio::io::AsyncWrite + Unpin>(
         .await
 }
 
-/// Hands one publish-outcome report to the VM host daemon over the
-/// boot-marker channel: dials the host (CID 2) on [`VM_HOST_MARKER_PORT`],
-/// writes the payload, and closes. Best-effort on purpose — the host bounds
-/// its own watch and falls back to its own probes when no report arrives,
-/// so a report that cannot be sent never stalls the boot — mirroring
-/// guest.rs's `emit_marker`, with the same short dial retries for a vsock
-/// device that can lag the boot.
+/// Hands one publish-outcome report to the VM host daemon over the boot-marker channel: dials the
+/// host (CID 2) on [`VM_HOST_MARKER_PORT`], writes the payload, and closes. Best-effort, because
+/// the host bounds its own watch and falls back to its own probes when no report arrives, so an
+/// unsent report never stalls the boot. The dial retries briefly because a vsock device can lag
+/// the boot.
 #[cfg(target_os = "linux")]
 async fn report_publish_outcome(payload: &[u8], label: &str) {
     use tokio::io::AsyncWriteExt;
@@ -2427,9 +2143,8 @@ async fn report_publish_outcome(payload: &[u8], label: &str) {
     );
 }
 
-/// Reports the hostname proxy's publication landing on `port`: one report
-/// of the port the publication took ends the VM host's publish watch
-/// without waiting out its bound.
+/// Reports the hostname proxy's publication landing on `port`, which ends the VM host's publish
+/// watch without waiting out its bound.
 #[cfg(target_os = "linux")]
 async fn report_proxy_serving(port: u16) {
     let mut payload = Vec::new();
@@ -2438,11 +2153,9 @@ async fn report_proxy_serving(port: u16) {
     report_publish_outcome(&payload, "PROXY_SERVING").await;
 }
 
-/// Reports the hostname proxy's publication refused for address-in-use on
-/// `port` — the terminal publish failure: the VM host holds the
-/// reservation, so the redraw-or-fail decision is the host's, and this
-/// report is how it hears the failure instead of watching a retry it cannot
-/// see.
+/// Reports the hostname proxy's publication refused for address-in-use on `port`. This terminal
+/// failure is how the VM host, which holds the reservation and decides redraw-or-fail, hears it
+/// instead of watching a retry it cannot see.
 #[cfg(target_os = "linux")]
 async fn report_proxy_port_held(port: u16) {
     let mut payload = Vec::new();
@@ -2453,37 +2166,25 @@ async fn report_proxy_port_held(port: u16) {
 
 /// Drives one host-side proxy to serving, retrying with backoff.
 ///
-/// Two gates stand between daemon start and a serving proxy, in order: the
-/// listener must bind, and — in a microVM (DM1), where the listener binds
-/// inside the guest — the port must then be published on the host loopback via
-/// the gvproxy forwarder. Each failed attempt logs one warning carrying the
-/// failure's reason and remedy and the next retry delay, and records it on the
-/// state note the `ListSessions` RPC serves, so `min ls` and
-/// `min session activate` print it. Once both gates pass the note is
-/// cleared and — when any attempt failed — one info line marks the recovery:
-/// the warning disappears from `min ls` without a daemon restart.
-/// The port the listener ended up on — and who chose it, per the
-/// [`ProxyPort`] policy — is recorded on the state for the RPC replies'
-/// discovery field, and named in one startup info line.
+/// Two gates stand between daemon start and a serving proxy, in order: the listener must bind,
+/// and, in a microVM (DM1) where the listener binds inside the guest, the port must then be
+/// published on the host loopback via the gvproxy forwarder. Each failed attempt logs one warning
+/// carrying the failure's reason and remedy and the next retry delay, and records it on the state
+/// note the `ListSessions` RPC serves, so `min ls` and `min session activate` print it. Once both
+/// gates pass the note is cleared and, when any attempt failed, one info line marks the recovery.
+/// The port the listener ended up on, and who chose it per the [`ProxyPort`] policy, is recorded
+/// on the state for the RPC replies' discovery field and named in one startup info line.
 ///
-/// The serve loop starts as soon as the listener binds and stays up while the
-/// publish retries; the bind gate never runs again once it has passed, so a
-/// bound-and-served listener is never dropped and rebound — the one
-/// exception [`ProxyPort::reselects_when_publish_refused`] names moved the
-/// *bind*, and the walk that replaces it moves only the *publication*: a
-/// host port the host refuses is left for the next proposal, one rung
-/// further up, while the listener keeps the documented port this VM's own
-/// boxes share its loopback on.
+/// The serve loop starts as soon as the listener binds and stays up while the publish retries.
+/// The bind gate never runs again once it has passed, so a served listener is never dropped and
+/// rebound. A host port the host refuses moves only the *publication* (see
+/// [`ProxyPort::reselects_when_publish_refused`]), while the listener keeps its port.
 ///
-/// The one publish failure that is *terminal* rather than retried: inside a
-/// microVM, a host port the host already holds on the port the boot line
-/// handed this daemon (a handed port has no rung of its own) is reported
-/// to the VM host daemon over the boot-marker channel
-/// ([`report_proxy_port_held`]) and the drive ends there — the VM host owns
-/// the reservation, so it owns the retry, a redraw onto a fresh port, and
-/// its fail-the-start decision needs the report, not silence backed by a
-/// backoff the host never learns from. Every other publish failure —
-/// a transient one, a walk that exhausted its rungs — keeps the existing
+/// One publish failure is terminal rather than retried: inside a microVM, a host port the host
+/// already holds on the port the boot line handed this daemon (a handed port has no rung of its
+/// own). It is reported to the VM host daemon over the boot-marker channel
+/// ([`report_proxy_port_held`]) and the drive ends there, because the VM host owns the
+/// reservation, the retry, and a redraw onto a fresh port. Every other publish failure keeps the
 /// backoff.
 #[cfg(target_os = "linux")]
 pub(crate) async fn drive_proxy_until_serving(
@@ -2495,24 +2196,18 @@ pub(crate) async fn drive_proxy_until_serving(
 ) {
     let component = proxy.component();
     let bind_base = proxy.bind_base();
-    // Which port to ask for, and what a busy one does. The address the loop
-    // binds can move under the two fallbacks below; the base never does.
+    // The address the loop binds can move under the busy-default fallback below. The base never
+    // does.
     let choice = proxy.port_choice();
     let mut addr = SocketAddr::new(bind_base, choice.first_port());
-    // The port the bind currently asks for: 0 means "OS, pick a free one".
-    // The port the proxy *ended up* on can only be read off the
-    // bound listener, because the chosen one lives there and nowhere else.
+    // 0 means the OS picks a free port, which can only be read off the bound listener.
     let mut bound_port = addr.port();
     let mut source = PortSource::of(choice);
-    // The host-side port the publication proposes: the port the listener
-    // actually landed on first — a lone VM publishes on the documented
-    // default the host's recipes assume — and, once the host refuses that
-    // one, whatever rung of its own the walk has stepped to. Reset to the
-    // bound port whenever the walk gives up on a pass (see the publish
-    // arm), so the next pass re-proposes the default before its rungs.
+    // The host-side port the publication proposes: the port the listener landed on first, then
+    // whatever rung the walk has stepped to. Reset to the bound port whenever the walk gives up
+    // on a pass, so the next pass re-proposes the default before its rungs.
     let mut host_port = bound_port;
-    // The port the publication was accepted on, once it was: the port a
-    // client can reach, which is what the RPC discovery field carries.
+    // The port the publication was accepted on: the port a client can reach.
     let mut published_port: Option<u16> = None;
 
     let mut bound = false;
@@ -2565,16 +2260,12 @@ pub(crate) async fn drive_proxy_until_serving(
                     }
                 }
                 Err(failure) => {
-                    // Nobody pinned a port and the address is *busy*: fall
-                    // back to asking the OS for a free one rather
-                    // than retrying a port some other process owns — the one
-                    // bind failure that relocates. Any other failure (an
-                    // address that cannot be assigned, a permission the
-                    // daemon lacks) keeps its address and retries:
-                    // it is not another daemon holding the port, and moving
-                    // the listener would hide the report. The relocation
-                    // is a warning, not an unavailability — the proxy is
-                    // about to come up, one port over.
+                    // Nobody pinned a port and the address is busy: ask the OS for a free one
+                    // instead of retrying a port some other process owns. Only a busy address
+                    // relocates. Any other failure (an address that cannot be assigned, a
+                    // permission the daemon lacks) keeps its address and retries, because moving
+                    // the listener would hide the report. The relocation is a warning, not an
+                    // unavailability, since the proxy is about to come up one port over.
                     if choice.reselects_when_busy() && failure.is_addr_in_use() && addr.port() != 0
                     {
                         tracing::warn!(
@@ -2619,10 +2310,8 @@ pub(crate) async fn drive_proxy_until_serving(
             .await
         {
             None => {
-                // The bundle's answer to "where on the host is this VM's
-                // proxy published" — the diagnostics question two VMs on one
-                // host exist to ask — naming the host port beside the guest
-                // port the serving line below reports.
+                // The diagnostics-bundle answer to "where on the host is this VM's proxy
+                // published", naming the host port beside the guest port.
                 tracing::info!(
                     component,
                     host_port,
@@ -2631,29 +2320,20 @@ pub(crate) async fn drive_proxy_until_serving(
                     "hostname proxy is published on the host loopback"
                 );
                 published_port = Some(host_port);
-                // The VM host daemon's watch for exactly this moment:
-                // one report of the port the publication landed on ends it
-                // without waiting out the bound. This arm only runs on the
-                // in-VM publish path — a native daemon has no host daemon to
-                // tell. Sent in the background: the report's vsock dial can
-                // take seconds per try, and the drive must record serving
-                // without waiting on it.
+                // Ends the VM host daemon's publish watch with the port the publication landed
+                // on. This arm only runs on the in-VM publish path. Sent in the background,
+                // because the report's vsock dial can take seconds per try.
                 crate::traced::spawn(report_proxy_serving(host_port));
                 break;
             }
             Some(failure) => {
-                // The host already holds this port: publish on a host port
-                // of this VM's own — the next rung up — instead of moving the
-                // listener. The bind is the surface this VM's own boxes reach
-                // on its loopback, at the documented port every recipe
-                // assumes; the publication is the host's surface, and it is
-                // the one two VMs contend for. A pinned port has
-                // no rung to walk to: the operator named it, and the retry
-                // with the report is the remedy. A *transient* failure — the
-                // shuttle not up yet at boot, a stalled exchange — keeps the
-                // port it was proposing and retries with the existing
-                // backoff, so a daemon that starts before its host gvproxy
-                // does not move off its default.
+                // The host already holds this port: publish on a host port of this VM's own, the
+                // next rung up, instead of moving the listener. The bind is the surface this VM's
+                // boxes reach on its loopback at the documented port, and the publication is the
+                // surface two VMs contend for. A pinned port has no rung to walk to, so the retry
+                // with the report is the remedy. A transient failure (the shuttle not up yet, a
+                // stalled exchange) keeps the port and retries with the backoff, so a daemon that
+                // starts before its host gvproxy does not move off its default.
                 let walk = if failure.port_taken && choice.reselects_when_publish_refused() {
                     next_host_publish_port(host_port)
                 } else {
@@ -2671,18 +2351,13 @@ pub(crate) async fn drive_proxy_until_serving(
                     host_port = next;
                     continue;
                 }
-                // The one publish failure that is terminal rather than
-                // retried: inside a microVM, a host port the host already
-                // holds on the port the boot line handed this daemon — a
-                // handed port has no rung of its own — is the VM host's to
-                // answer for, not this daemon's to out-wait. The VM host
-                // holds the reservation and owns the retry (a redraw hands
-                // a fresh port, or the start fails naming this one), and
-                // the report is how it hears the failure. The VM host
-                // daemon then starts the VM with its proxy down and retries
-                // the port itself. `publish_on_host` is the in-VM flag, so
-                // the report has a listener exactly when it is sent; a
-                // native daemon never reaches this arm at all.
+                // Terminal rather than retried: inside a microVM, a host port the host already
+                // holds on the port the boot line handed this daemon. The VM host holds the
+                // reservation and owns the retry (a redraw hands a fresh port, or the start fails
+                // naming this one), and the report is how it hears the failure. It then starts
+                // the VM with its proxy down and retries the port itself. `publish_on_host` is
+                // the in-VM flag, so the report has a listener exactly when it is sent. A native
+                // daemon never reaches this arm.
                 if publish_on_host && failure.port_taken && !choice.reselects_when_publish_refused()
                 {
                     tracing::warn!(
@@ -2693,20 +2368,17 @@ pub(crate) async fn drive_proxy_until_serving(
                         %failure.report,
                         "the host holds the hostname proxy's port; reporting the terminal publish failure to the VM host daemon"
                     );
-                    // The VM host daemon records the cause, naming the
-                    // holder it can see, and its held-port watcher owns the
-                    // retry. The guest records none, so its note
-                    // never stands in for that cause. Reported in the
-                    // background: the drive ends here and never waits on the
-                    // report's vsock dial, which can take seconds per try.
+                    // The VM host daemon records the cause and its held-port watcher owns the
+                    // retry, so the guest records no note that would stand in for that cause.
+                    // Reported in the background, because the vsock dial can take seconds per
+                    // try.
                     crate::traced::spawn(report_proxy_port_held(host_port));
                     return;
                 }
-                // No rung left to walk to, a pinned port, or a transient
-                // failure: keep the listener where it is, report the failure
-                // on the state note `min ls` warns from, and let the backoff
-                // answer for the retry — the walk starts over from the
-                // bound port on the next pass.
+                // No rung left, a pinned port, or a transient failure: keep the listener where it
+                // is, record the failure on the state note `min ls` warns from, and let the
+                // backoff answer for the retry. The walk starts over from the bound port on the
+                // next pass.
                 tracing::warn!(
                     component,
                     host_port,
@@ -2734,59 +2406,36 @@ pub(crate) async fn drive_proxy_until_serving(
         );
     }
     proxy.clear_unavailable(&state).await;
-    // The port the RPC discovery field carries is the port a client can
-    // reach: the bound one, or — on a VM whose publication had to take a
-    // host port of its own — the published one.
+    // The port the RPC discovery field carries is the port a client can reach: the bound one,
+    // or, on a VM whose publication took a host port of its own, the published one.
     let reported_port = published_port.unwrap_or(bound_port);
     proxy
         .record_serving(&state, bound_port, source, reported_port)
         .await;
 }
 
-/// Drives the box-zone answerer to serving, the same two gates, the same
-/// backoff, the same [`ProxyPort`] policy and the same publication walk the
-/// routing proxies take ([`drive_proxy_until_serving`]). Retained
-/// for the test helpers that hold an address and watch the retry recover
-/// ([`retry_zone_answerer_until_serving`], and the tests that drive it
-/// directly): the daemon's own answerer start is the acquisition now
-/// ([`crate::net::answerer::acquire`]), which decides
-/// publish-or-host over the machine-global channel instead of binding
-/// unconditionally, so nothing in a production daemon's start reaches
-/// this drive.
+/// Drives the box-zone answerer to serving with the same two gates, backoff, [`ProxyPort`] policy
+/// and publication walk as [`drive_proxy_until_serving`]. Only test helpers reach it
+/// ([`retry_zone_answerer_until_serving`] and the tests that drive it directly). A production
+/// daemon's answerer start is [`crate::net::answerer::acquire`], which decides publish-or-host
+/// over the machine-global channel instead of binding unconditionally.
 ///
-/// Binds at
-/// `bind_base` on `port`, and — in a microVM (DM1), where the socket binds
-/// inside the guest — publishes the port on the host loopback through the
-/// gvproxy forwarder's **UDP** path, the transport the host resolver's
-/// datagrams travel on. Once both gates pass,
-/// [`crate::net::answerer::serve`] runs for the daemon's lifetime, and the
-/// port it ended up on — and who chose it — is recorded on the state for the
-/// RPC replies to carry beside the proxy's.
+/// Binds at `bind_base` on `port` and, in a microVM (DM1) where the socket binds inside the guest,
+/// publishes the port on the host loopback through the gvproxy forwarder's **UDP** path, the
+/// transport the host resolver's datagrams travel on. Once both gates pass,
+/// [`crate::net::answerer::serve`] runs for the daemon's lifetime, and the port it ended up on,
+/// and who chose it, is recorded on the state for the RPC replies to carry beside the proxy's.
 ///
-/// The daemon log names the listener's address and port at start (the bind's
-/// `reachable` event, the serving event here) and each failure warns once
-/// with its reason, remedy and next retry. The serving moment is also when
-/// the daemon logs its half of NET-018's one observability line
-/// ([`crate::rpc::log_live_name_surface`]): the answerer's bind is the
-/// daemon's half of the native condition, so the bind's success is the
-/// earliest moment that fact is true — and it is the daemon's moment,
-/// logged whether or not any client ever asks. Unlike a routing proxy, the
-/// answerer records no `min ls` note: a box's routing does not depend on it
-/// (the proxies carry that), and its failures are the host's resolver config
-/// to read in the log.
+/// The serving moment also logs the daemon's half of the live-name-surface line
+/// ([`crate::rpc::log_live_name_surface`]): the answerer's bind is the daemon's half of the
+/// native condition, so its success is the earliest moment that fact is true. Unlike a routing
+/// proxy, the answerer records no `min ls` note, because a box's routing does not depend on it.
 ///
-/// The serve loop starts as soon as the socket binds and stays up while the
-/// publish retries; the bind gate never runs again once it has passed, so a
-/// bound-and-served answerer is never dropped and rebound. The publish walk
-/// only ever covers boots with no handed port — a native run with the port
-/// unconfigured, or one that landed on `0` — where a host port the host
-/// refuses is left for the next proposal, one rung further up
-/// ([`next_host_publish_port`]), while the socket keeps the port it bound:
-/// the same "publication walks, bind stays" rule the proxies follow. A
-/// VM-hosted daemon never reaches this drive at all
-/// ([`start_host_proxies`] returns before it), so the walk's in-VM leg has
-/// no caller: the zone on a VM-backed host is the VM host daemon's host
-/// answerer's to serve, never a guest's.
+/// The serve loop starts as soon as the socket binds and stays up while the publish retries, and
+/// a served answerer is never rebound. The publish walk covers only boots with no handed port,
+/// where a host port the host refuses is left for the next proposal ([`next_host_publish_port`])
+/// while the socket keeps its port. A VM-hosted daemon never reaches this drive
+/// ([`start_host_proxies`] returns before it), so the walk's in-VM leg has no caller.
 #[cfg(target_os = "linux")]
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
@@ -2802,16 +2451,12 @@ pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
 
     let mut addr = SocketAddr::new(bind_base, port.first_port());
     let mut source = PortSource::of(port);
-    // The port the socket actually landed on — read off the bound socket, the
-    // only place a chosen one lives — which the publish and the state's
-    // discovery field both need: forwarding port 0 forwards nothing.
+    // Read off the bound socket, the only place an OS-chosen port lives. The publish needs it,
+    // because forwarding port 0 forwards nothing.
     let mut bound_port = addr.port();
-    // The host-side port the publication proposes: the port the socket
-    // actually landed on first — a lone VM publishes on the documented
-    // default the host's recipes assume — and, once the host refuses that
-    // one, whatever rung of its own the walk has stepped to. Reset to the
-    // bound port whenever the walk gives up on a pass (see the publish arm),
-    // so the next pass re-proposes the default before its rungs.
+    // The host-side port the publication proposes: the port the socket landed on first, then
+    // whatever rung the walk has stepped to. Reset to the bound port whenever the walk gives up
+    // on a pass, so the next pass re-proposes the default before its rungs.
     let mut host_port = bound_port;
     // The port the publication was accepted on, once it was: the port the
     // host's resolver reaches, which is what the RPC discovery field carries.
@@ -2825,12 +2470,9 @@ pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
             match crate::net::answerer::bind_answerer(addr).await {
                 Ok(socket) => match socket.local_addr() {
                     Ok(local) => {
-                        // Serving from the moment the socket is bound, like
-                        // the proxies: the publish can still retry behind it.
-                        // The serve loop takes a clone; the registry inside is
-                        // the daemon's one either way. The bound port — the
-                        // only place a selected one lives — is what the
-                        // publish below and the state's discovery field need.
+                        // Serving from the moment the socket is bound, like the proxies: the
+                        // publish can still retry behind it. The serve loop takes a clone, and the
+                        // registry inside is the daemon's one either way.
                         bound_port = local.port();
                         // The publication proposes the port the socket
                         // actually landed on, so a relocated bind (a busy
@@ -2889,11 +2531,9 @@ pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
                     }
                 },
                 Err(failure) => {
-                    // Nobody pinned a port and the address is *busy*: fall
-                    // back to asking the OS for a free one, the
-                    // same relocation the routing proxies take — and the
-                    // same rule that only a busy address relocates; every
-                    // other bind failure keeps its address and retries.
+                    // Nobody pinned a port and the address is busy: ask the OS for a free one, as
+                    // the routing proxies do. Only a busy address relocates, and every other bind
+                    // failure keeps its address and retries.
                     if port.reselects_when_busy() && failure.is_addr_in_use() && addr.port() != 0 {
                         tracing::warn!(
                             component = COMPONENT,
@@ -2933,10 +2573,8 @@ pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
             .await
         {
             None => {
-                // The bundle's answer to "where on the host is this VM's
-                // answerer published" — the same diagnostics question two VMs
-                // on one host ask of the proxy — naming the host port beside
-                // the guest port the serving line below reports.
+                // The diagnostics-bundle answer to "where on the host is this VM's answerer
+                // published", naming the host port beside the guest port.
                 tracing::info!(
                     component = COMPONENT,
                     host_port,
@@ -2948,20 +2586,13 @@ pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
                 break;
             }
             Some(failure) => {
-                // The host already holds this port: publish on a host port of
-                // this VM's own — the next rung up — instead of moving the
-                // socket. The bind is the surface this VM's own boxes query
-                // on its loopback, at the documented port the host's resolver
-                // recipes assume; the publication is the host's surface, and
-                // it is the one two VMs contend for: each VM's
-                // answerer serves its zone on a host port of its own, the
-                // same walk the routing proxies take. A pinned port has no
-                // rung to walk to: the operator named it, and the retry with
-                // the report is the remedy. A *transient* failure — the
-                // shuttle not up yet at boot, a stalled exchange — keeps the
-                // port it was proposing and retries with the existing
-                // backoff, so a daemon that starts before its host gvproxy
-                // does not move off its default.
+                // The host already holds this port: publish on a host port of this VM's own, the
+                // next rung up, instead of moving the socket. The bind is the surface this VM's
+                // boxes query on its loopback at the documented port, and the publication is the
+                // surface two VMs contend for. A pinned port has no rung to walk to, so the retry
+                // with the report is the remedy. A transient failure (the shuttle not up yet, a
+                // stalled exchange) keeps the port and retries with the backoff, so a daemon that
+                // starts before its host gvproxy does not move off its default.
                 let walk = if failure.port_taken && port.reselects_when_publish_refused() {
                     next_host_publish_port(host_port)
                 } else {
@@ -2979,11 +2610,9 @@ pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
                     host_port = next;
                     continue;
                 }
-                // No rung left to walk to, a pinned port, or a transient
-                // failure: keep the socket where it is, report the failure in
-                // the log the host's resolver config is read from, and let the
-                // backoff answer for the retry — the walk starts over from
-                // the bound port on the next pass.
+                // No rung left, a pinned port, or a transient failure: keep the socket where it is,
+                // log the failure, and let the backoff answer for the retry. The walk starts over
+                // from the bound port on the next pass.
                 tracing::warn!(
                     component = COMPONENT,
                     %addr,
@@ -3016,48 +2645,37 @@ pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
         "box-zone answerer is serving on its {} port",
         source.as_str()
     );
-    // The port the RPC discovery field carries is the port the host's
-    // resolver reaches: the bound one, or — on a VM whose publication had to
-    // take a host port of its own — the published one.
+    // The port the RPC discovery field carries is the port the host's resolver reaches: the
+    // bound one, or, on a VM whose publication took a host port of its own, the published one.
     let reached_port = published_port.unwrap_or(bound_port);
     state.set_zone_answerer_port(reached_port).await;
-    // The live bind a native table's resolver carve-out must name:
-    // the address and port the socket actually bound, beside the port the
-    // RPC discovery field carries.
+    // The live bind a native table's resolver carve-out must name: the address and port the
+    // socket actually bound.
     crate::net::classifier::set_live_answerer(SocketAddr::new(bind_base, bound_port));
-    // NET-018's observability line, at the moment its fact can first be
-    // true: the answerer's bind is the daemon's half of the native
-    // surface, so this — the bind's success — is when a diagnostics
-    // bundle's daemon-log tail can first read that half. The proxy half of
-    // the line is read behind a settle window; see the function. The port
-    // it names is the port the host's resolver reaches, the same one the
-    // discovery field above carries, so a VM whose publication walked to a
-    // host port of its own does not have its log point the host at a port
-    // the host never sees.
+    // The daemon's half of the live-name-surface line, logged at the earliest moment its fact can
+    // be true. It names the port the host's resolver reaches, the same one the discovery field
+    // carries, so a VM whose publication walked to a host port of its own does not point the host
+    // at a port it never sees.
     crate::rpc::log_live_name_surface(&state, reached_port).await;
 }
 
-/// Upper bound on one host-loopback publish attempt in
-/// [`expose_proxy_on_host`]. Deliberately far below `post_json`'s gvproxy
-/// control timeout: the startup retry's failed attempts must not each cost the
-/// full 5 s before the next try — when the forwarder control path is not
-/// reachable over the shuttle in every deployment, a retry every 5 s would
-/// spend nearly all its time waiting instead of checking. A reachable
-/// forwarder answers in well under this bound.
+/// Upper bound on one host-loopback publish attempt in [`expose_proxy_on_host`]. Far below
+/// `post_json`'s gvproxy control timeout, so the startup retry's failed attempts do not each cost
+/// the full 5 s: where the forwarder control path is not reachable over the shuttle, a retry
+/// every 5 s would spend nearly all its time waiting instead of checking. A reachable forwarder
+/// answers in well under this bound.
 #[cfg(target_os = "linux")]
 const HOST_EXPOSE_PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// A host-loopback publish that did not happen: the reason-and-remedy report
-/// (which the startup retry logs with its next delay and records on the state
-/// note a client prints), plus whether the host-side port was actually
-/// refused — the only publish failure a guest-chosen port's publication
-/// walks from.
+/// A host-loopback publish that did not happen: the reason-and-remedy report (which the startup
+/// retry logs with its next delay and records on the state note a client prints), plus whether
+/// the host-side port was actually refused, the only publish failure a guest-chosen port's
+/// publication walks from.
 ///
-/// Every other cause is *transient* — the shuttle not reachable, the host
-/// forwarder not up yet at boot, an exchange that stalls past its bound — and
-/// keeps the port it has: the retry comes on the same backoff, so a
-/// daemon that starts before its host gvproxy does not drift off the default
-/// port nobody configured and stay there until it restarts.
+/// Every other cause is *transient* (the shuttle not reachable, the host forwarder not up yet at
+/// boot, an exchange that stalls past its bound) and keeps the port it has: the retry comes on
+/// the same backoff, so a daemon that starts before its host gvproxy does not drift off the
+/// default port nobody configured and stay there until it restarts.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub(crate) struct HostPublishFailure {
@@ -3069,23 +2687,19 @@ pub(crate) struct HostPublishFailure {
     port_taken: bool,
 }
 
-/// Publishes a guest-side listener bound on `daemon_ip:port` — a routing
-/// proxy, or the box-zone answerer (`protocol` says which transport) — onto
-/// the macOS host's loopback (`127.0.0.1:host_port`) via the host gvproxy
-/// forwarder, reached over the vsock shuttle (DM1). Best-effort in that it
-/// never fails the daemon, since the host gvproxy may be absent; capped at
-/// [`HOST_EXPOSE_PUBLISH_TIMEOUT`] per attempt so a stalled forwarder cannot
-/// stretch the retry cadence.
+/// Publishes a guest-side listener bound on `daemon_ip:port` (a routing proxy, or the box-zone
+/// answerer, per `protocol`) onto the macOS host's loopback (`127.0.0.1:host_port`) via the host
+/// gvproxy forwarder, reached over the vsock shuttle (DM1). It never fails the daemon, since the
+/// host gvproxy may be absent, and each attempt is capped at [`HOST_EXPOSE_PUBLISH_TIMEOUT`] so a
+/// stalled forwarder cannot stretch the retry cadence.
 ///
-/// `host_port` is the host-side port the publication proposes — the bound
-/// port's own number while nobody else on the host holds it, and the rung a
-/// refused publication walked to when someone does.
+/// `host_port` is the host-side port the publication proposes: the bound port's own number while
+/// nobody else on the host holds it, and the rung a refused publication walked to when someone
+/// does.
 ///
-/// Returns `Some(failure)` when the publish did not happen — its `report` is
-/// the reason and remedy as one text, and its `port_taken` says whether the
-/// host port is actually unusable (a taken one is the guest-chosen port's
-/// cue to walk; a transient one keeps the port and retries) — and `None`
-/// once published.
+/// Returns `None` once published, else `Some(failure)`: its `report` is the reason and remedy as
+/// one text, and its `port_taken` says whether the host port is actually unusable (a taken one is
+/// the guest-chosen port's cue to walk, a transient one keeps the port and retries).
 #[cfg(target_os = "linux")]
 async fn expose_proxy_on_host(
     daemon_ip: std::net::Ipv4Addr,
@@ -3106,12 +2720,10 @@ async fn expose_proxy_on_host(
     .await
 }
 
-/// [`expose_proxy_on_host`]'s publish, over whichever control channel the
-/// forwarder is reached on: the vsock shuttle from inside a microVM, a unix
-/// control socket on a native host — and, in a test, whichever stand-in the
-/// classifier's two arms need. The control channel is the only thing the
-/// caller picks; the request shape, the bound, the report, and the
-/// taken-versus-transient classification are the same on every channel.
+/// [`expose_proxy_on_host`]'s publish, over whichever control channel the forwarder is reached
+/// on: the vsock shuttle from inside a microVM, or a unix control socket on a native host. The
+/// request shape, the bound, the report, and the taken-versus-transient classification are the
+/// same on every channel.
 #[cfg(target_os = "linux")]
 async fn publish_listener_on_control(
     control: &crate::net::policy::ControlChannel,
@@ -3164,13 +2776,11 @@ async fn publish_listener_on_control(
     }
 }
 
-/// The host-loopback publish a startup driver gates its bound listener
-/// behind. Production publishes through the gvproxy forwarder over the
-/// vsock shuttle ([`HostExpose::Shuttle`]); a test stands an answer in
-/// ([`HostExpose::Fixed`], [`HostExpose::HeldPorts`]) so each half of the
-/// publish's failure space — a host port actually taken, which walks to a
-/// port of its own, and a transient failure, which must not — can be
-/// driven deterministically, no host gvproxy required.
+/// The host-loopback publish a startup driver gates its bound listener behind. Production
+/// publishes through the gvproxy forwarder over the vsock shuttle ([`HostExpose::Shuttle`]). A
+/// test stands an answer in ([`HostExpose::Fixed`], [`HostExpose::HeldPorts`]) so a host port
+/// actually taken, which walks to a port of its own, and a transient failure, which must not,
+/// can each be driven without a host gvproxy.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub(crate) enum HostExpose {
@@ -3243,8 +2853,6 @@ pub(crate) fn test_config(dir: &std::path::Path) -> Config {
         zone_answerer_port: None,
         switch_subnet_octet: None,
         daemon_identity_dir: None,
-        // The default every unit-test daemon runs: the rollout phase this
-        // build ships, not opted out.
         deny_all_opt_out: false,
         // A unit-test daemon never starts a sandbox, and the host it runs on
         // may itself be restricted: the gate stays off unless a test fixes it.

@@ -1,27 +1,16 @@
 use super::*;
 
-/// A launched host: its handle, paired with the `JoinHandle` of its runtime
-/// loop so teardown can be awaited on destroy.
 pub(super) type LaunchedHost = (
     box_runtime::HostHandle,
     JoinHandle<Result<box_runtime::HostExit, std::io::Error>>,
 );
 
-/// The root-owned helper the privileged step installs. It adds
-/// one box leaf under the allow subtree to the table's set of leaves that
-/// are refused UDP to port 443, or removes it, and it refuses every other
-/// path. Spelled the same as `QUIC443_HELPER` in
-/// `scripts/install-host-classifier.sh`, whose sudoers drop-in lets the
-/// daemon's account run it with `sudo -n`.
+/// Must match `QUIC443_HELPER` in `scripts/install-host-classifier.sh`, whose sudoers drop-in lets
+/// the daemon's account run it with `sudo -n`.
 pub(super) const QUIC443_LEAF_HELPER: &str = "/usr/local/lib/minimal/quic443-leaf";
 
-/// Runs `helper` through `sudo` with `-n`, so it never waits for a
-/// password, to `verb` (`add` or `remove`) the box leaf `leaf` in the
-/// blocked-leaves set. A refusal or a failure to run is logged with what
-/// the helper said, and returned. A refused add leaves the leaf
-/// unrecorded and fails the launch that needed it, so the block never
-/// fails open. A refused remove keeps the leaf recorded for a retry, and
-/// the box keeps running.
+/// Runs `helper` through `sudo -n`, so it never waits for a password, with `verb` and the box leaf
+/// `leaf`. A refusal or a failure to run is logged with what the helper said, and returned.
 pub(super) fn run_quic443_leaf_helper(
     sudo: &std::path::Path,
     helper: &std::path::Path,
@@ -65,9 +54,6 @@ pub(super) fn run_quic443_leaf_helper(
     Err(error)
 }
 
-/// The cgroup operations of the daemon's launch and stop paths:
-/// the process moves of [`crate::net::classifier::KernelMoves`], and the
-/// blocked-leaves set changed through [`QUIC443_LEAF_HELPER`].
 pub(super) struct HostMoves;
 
 impl crate::net::classifier::CgroupMoves for HostMoves {
@@ -91,7 +77,6 @@ impl crate::net::classifier::CgroupMoves for HostMoves {
         change_leaf_set("remove", leaf)
     }
 
-    // BEP-083: the lane set changes through the helper's lane verbs.
     fn add_lane_leaf(&self, leaf: &std::path::Path) -> std::io::Result<()> {
         change_leaf_set("lane-add", leaf)
     }
@@ -101,12 +86,8 @@ impl crate::net::classifier::CgroupMoves for HostMoves {
     }
 }
 
-/// Changes one of the table's leaf sets for the box leaf `leaf`: `verb` is
-/// the helper's `add` or `remove` for the blocked-leaves set, or
-/// its `lane-add` or `lane-remove` for the lane set. A daemon
-/// that does not run as root runs the helper through `sudo -n`. A daemon
-/// that runs as root, as the VM guest's does, has no helper and no `sudo`
-/// to run, so it hands `nft` the element the helper would.
+/// A root daemon, as the VM guest's is, has no helper and no `sudo`, so it hands `nft` the element
+/// the helper would. Any other daemon runs the helper through `sudo -n`.
 fn change_leaf_set(verb: &str, leaf: &std::path::Path) -> std::io::Result<()> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } != 0 {
@@ -125,10 +106,8 @@ fn change_leaf_set(verb: &str, leaf: &std::path::Path) -> std::io::Result<()> {
     )
 }
 
-/// The root daemon's half of [`change_leaf_set`]: runs `nft` to add or
-/// delete the element for `leaf`, spelled as its path below the cgroup2
-/// mount `mount`, in the set the helper's `verb` names. A refusal is logged
-/// with what `nft` said, and returned.
+/// Runs `nft` for [`change_leaf_set`] when the daemon is root. The element is the path of `leaf`
+/// below the cgroup2 mount `mount`.
 fn run_leaf_set_nft(
     nft: &std::path::Path,
     mount: &std::path::Path,
@@ -195,20 +174,16 @@ fn run_leaf_set_nft(
     Err(error)
 }
 
-/// The `host_ip` launch's half of the cohort's QUIC stance: the
-/// launched box joins the daemon's cohort with its resolved `quic443`
-/// stance, and its processes move into the cohort's blocked leaf while any
-/// member blocks. A box that is not a host-address box (no
-/// `host_ip_enforcement`) shares no address and joins nothing. The box
-/// joins with its lane bit: it declares a credentialed upstream,
-/// and the lane is in effect on a host of kind `host`.
+/// Joins the launched box to the daemon's cohort with its resolved `quic443` stance, and moves its
+/// processes into the cohort's blocked leaf while any member blocks. A box with no
+/// `host_ip_enforcement` shares no address and joins nothing. The box joins with its lane bit: it
+/// declares a credentialed upstream, and the lane is in effect for that host kind.
 ///
 /// # Errors
 ///
-/// A [`crate::net::classifier::CohortPlaceError`] when the cohort blocks
-/// and a member's processes cannot all be placed in the blocked leaf. The
-/// box has left the cohort again by then, so a block it alone asked for is
-/// lifted, and the caller fails the launch.
+/// A [`crate::net::classifier::CohortPlaceError`] when the cohort blocks and a member's processes
+/// cannot all be placed in the blocked leaf. The box has left the cohort again by then, and the
+/// caller fails the launch.
 pub(super) fn join_quic443_cohort(
     record: &Record,
     host_ip_enforcement: Option<minimald_rpc::HostIpEnforcement>,
@@ -239,7 +214,6 @@ pub(super) fn join_quic443_cohort(
     placed
 }
 
-/// The refusal a launch ends with when [`join_quic443_cohort`] fails.
 fn quic443_placement_refused(error: &crate::net::classifier::CohortPlaceError) -> std::io::Error {
     std::io::Error::other(format!(
         "the session was stopped because QUIC (UDP to port 443) could not be blocked for it. \
@@ -248,9 +222,6 @@ fn quic443_placement_refused(error: &crate::net::classifier::CohortPlaceError) -
     ))
 }
 
-/// The stop's half of the cohort's QUIC stance: the box
-/// `box_id` leaves the cohort, and when it was the last blocking member
-/// every other member's processes move back to their own leaves.
 pub(super) fn leave_quic443_cohort(
     box_id: &str,
     cohort: &std::sync::Mutex<crate::net::classifier::CohortQuic443>,
@@ -259,20 +230,16 @@ pub(super) fn leave_quic443_cohort(
     crate::net::classifier::cohort_quic443_depart_over(cohort, box_id, moves);
 }
 
-/// Which launch of each box holds its `host_ip` cohort membership.
-/// A launch takes a new number before it joins, so the runtime
-/// loop of a host it replaced cannot take the new launch's membership away
-/// when that loop ends late.
+/// Which launch of each box holds its `host_ip` cohort membership. A launch takes a new number
+/// before it joins, so the runtime loop of a host it replaced cannot take the new launch's
+/// membership away when that loop ends late.
 #[derive(Debug, Default)]
 pub(super) struct Quic443Launches {
-    /// The number the next launch takes.
     next: u64,
-    /// The launch that holds each member's place, by box id.
     current: std::collections::BTreeMap<String, u64>,
 }
 
 impl Quic443Launches {
-    /// An empty table, for the daemon's one static.
     const fn new() -> Self {
         Self {
             next: 0,
@@ -281,11 +248,9 @@ impl Quic443Launches {
     }
 }
 
-/// The daemon's one table of cohort launches.
 static QUIC443_LAUNCHES: std::sync::Mutex<Quic443Launches> =
     std::sync::Mutex::new(Quic443Launches::new());
 
-/// The daemon's one table of cohort launches, for the launch and stop paths.
 pub(super) fn quic443_launches() -> &'static std::sync::Mutex<Quic443Launches> {
     &QUIC443_LAUNCHES
 }
@@ -298,8 +263,8 @@ fn lock_launches(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether a launch of `record` joins the `host_ip` cohort: a host-address
-/// box that the launch placed. [`join_quic443_cohort`] joins exactly these.
+/// Whether a launch of `record` joins the `host_ip` cohort. [`join_quic443_cohort`] joins exactly
+/// these.
 pub(super) fn joins_quic443_cohort(
     record: &Record,
     host_ip_enforcement: Option<minimald_rpc::HostIpEnforcement>,
@@ -307,8 +272,6 @@ pub(super) fn joins_quic443_cohort(
     host_ip_enforcement.is_some() && record.network == boxes::NetworkMode::HostNet
 }
 
-/// Gives the box `box_id` a new launch number, before that launch joins the
-/// cohort. Any earlier launch of the box stops holding its place.
 pub(super) fn begin_quic443_launch(
     box_id: &str,
     launches: &std::sync::Mutex<Quic443Launches>,
@@ -320,8 +283,7 @@ pub(super) fn begin_quic443_launch(
     launch
 }
 
-/// The stop's departure, with the launch table: the box `box_id` leaves the
-/// cohort whichever launch joined it, and no launch holds its place after.
+/// Leaves the cohort whichever launch joined it, and clears the box's launch.
 pub(super) fn stop_quic443_launch(
     box_id: &str,
     launches: &std::sync::Mutex<Quic443Launches>,
@@ -333,12 +295,8 @@ pub(super) fn stop_quic443_launch(
     leave_quic443_cohort(box_id, cohort, moves);
 }
 
-/// The exit path's half of the cohort's QUIC stance: the host
-/// process of launch `launch` ended on its own, so the box `box_id` leaves
-/// the cohort as a stop makes it leave. When it was the last blocking
-/// member, the other members move back to their own leaves. A launch that
-/// no longer holds the box's place changes nothing. Returns whether the box
-/// left.
+/// Leaves the cohort when the host process of launch `launch` ended on its own. A launch that no
+/// longer holds the box's place changes nothing. Returns whether the box left.
 pub(super) fn exit_quic443_launch(
     box_id: &str,
     launch: u64,
@@ -368,8 +326,6 @@ pub(super) fn exit_quic443_launch(
     true
 }
 
-/// Where a host's exit is observed for the cohort: the launch, the box and
-/// the cohort it leaves.
 pub(super) struct Quic443Exit {
     pub(super) box_id: String,
     pub(super) launch: u64,
@@ -378,12 +334,10 @@ pub(super) struct Quic443Exit {
     pub(super) moves: &'static (dyn crate::net::classifier::CgroupMoves + Sync),
 }
 
-/// Aborts the host's runtime loop when the task that watches it is
-/// aborted, so an abort of the watched handle reaches the loop as before.
+/// Aborts the host's runtime loop when the task that watches it is aborted.
 struct AbortLoopOnDrop(Option<tokio::task::AbortHandle>);
 
 impl AbortLoopOnDrop {
-    /// The loop ended by itself: nothing is left to abort.
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -397,19 +351,15 @@ impl Drop for AbortLoopOnDrop {
     }
 }
 
-/// Watches a `host_ip` box's runtime loop `task`. When the loop ends, the
-/// host process exited, and the box leaves the cohort
-/// ([`exit_quic443_launch`]). The handle it returns stands in for `task`:
-/// it yields the loop's result, and an abort of it aborts the loop. An
-/// aborted loop leaves nothing here, because the stop that aborts it leaves
-/// the cohort itself.
+/// Leaves the cohort ([`exit_quic443_launch`]) when the runtime loop `task` ends. The returned
+/// handle stands in for `task`: it yields the loop's result, and an abort of it aborts the loop. An
+/// aborted loop leaves nothing here, because the stop that aborts it leaves the cohort itself.
 pub(super) fn watch_quic443_exit(
     task: JoinHandle<Result<box_runtime::HostExit, std::io::Error>>,
     exit: Quic443Exit,
 ) -> JoinHandle<Result<box_runtime::HostExit, std::io::Error>> {
     let mut abort_loop = AbortLoopOnDrop(Some(task.abort_handle()));
-    // The watcher lives as long as the loop it watches: its own root, as the
-    // loop has.
+    // The watcher lives as long as the loop it watches, so its span is its own root, as the loop's.
     let root = tracing::info_span!(
         parent: None,
         "session.host.quic443_exit",
@@ -435,42 +385,28 @@ pub(super) fn watch_quic443_exit(
     })
 }
 
-/// The variables a task run hands the next entrypoint launch of its box.
-/// `min task run` resolves a task's `env_vars` against the caller's
-/// shell and sends them on the run's exec channel, so the values must reach
-/// the launch that starts the box's entrypoint, the task's command. The
-/// exec stages them here by box id, and the next [`BoxActor::ensure_host`]
-/// of the box takes them, whether it launches or not, so no value outlives
-/// the run it was sent for. The run also stages the names the client's
-/// `[vars] ignore` matched (`TaskExec::drop_env`), and the launch leaves
-/// them out.
-///
-/// Interim: a seam beside the actor, because the actor's `EnsureHost`
-/// message carries no environment. The values move into that message
-/// when it gains one: https://github.com/gominimal/minimal/issues/3043.
+/// Variables a task run stages for the next entrypoint launch of its box, by box id. The next
+/// [`BoxActor::ensure_host`] of the box takes them, whether it launches or not, so no value
+/// outlives the run it was sent for. The run also stages the names that the client's `[vars]
+/// ignore` matched (`TaskExec::drop_env`), and the launch leaves them out.
 pub(crate) mod entrypoint_env {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::{LazyLock, Mutex};
 
-    /// The variables staged for one box.
     type Vars = Vec<(String, String)>;
 
-    /// The names a task's variables lose for one box.
     pub(crate) type Drops = BTreeSet<String>;
 
-    /// What one run stages for its box's entrypoint launch: the variables,
-    /// the directory in the box where the entrypoint starts (`None` starts
-    /// it at the root of the tree), and the names to drop.
+    /// The variables, the directory in the box where the entrypoint starts (`None` is the root of
+    /// the tree), and the names to drop.
     type Staged = (Vars, Option<String>, Drops);
 
     static STAGED: LazyLock<Mutex<HashMap<boxes::SessionId, Staged>>> =
         LazyLock::new(Mutex::default);
 
-    /// Stages `vars`, `start_dir` and `drops` for the next entrypoint
-    /// launch of box `id`, in place of any staged before. Only a task run
-    /// that relays the box's entrypoint stages, so a staged entry also
-    /// tells the next [`super::BoxActor::ensure_host`] that it starts the
-    /// entrypoint.
+    /// Replaces anything staged for box `id`. Only a task run that relays the box's entrypoint
+    /// stages, so a staged entry also tells the next [`super::BoxActor::ensure_host`] that it
+    /// starts the entrypoint.
     pub(crate) fn stage(id: boxes::SessionId, vars: Vars, start_dir: Option<String>, drops: Drops) {
         STAGED
             .lock()
@@ -478,11 +414,10 @@ pub(crate) mod entrypoint_env {
             .insert(id, (vars, start_dir, drops));
     }
 
-    /// Takes what is staged for box `id`: the launch's entrypoint
-    /// variables (`AttachEnv::entrypoint`). A staged directory rides among
-    /// the variables under [`crate::box_runtime::START_DIR_KEY`], which the
-    /// launch takes out and starts the entrypoint in. A dropped name is left
-    /// out of them. `None` when no run staged anything.
+    /// Takes what is staged for box `id` as the launch's entrypoint variables
+    /// (`AttachEnv::entrypoint`). A staged directory rides among them under
+    /// [`crate::box_runtime::START_DIR_KEY`], which the launch takes out. A dropped name is left
+    /// out. `None` when no run staged anything.
     pub(crate) fn take(id: &boxes::SessionId) -> Option<Vars> {
         let (mut vars, start_dir, dropped) = STAGED
             .lock()
@@ -497,8 +432,7 @@ pub(crate) mod entrypoint_env {
         Some(vars)
     }
 
-    /// Removes what is staged for box `id`. Called when the box is
-    /// destroyed, so the map keeps no entry for a box that is gone.
+    /// Called when the box is destroyed, so the map keeps no entry for a box that is gone.
     pub(crate) fn forget(id: &boxes::SessionId) {
         STAGED
             .lock()
@@ -507,27 +441,16 @@ pub(crate) mod entrypoint_env {
     }
 }
 
-/// Why a task run cannot start the entrypoint of a box that has its own
-/// network address while a shell for its activate hooks runs. The
-/// run prints it after the line that names the task and the box. It
-/// prints only when the VM host daemon does not confirm that the box's
-/// host-side row stands, so a replaced shell would leave the box rowless.
-/// No command changes that answer, so the text states the situation and
-/// stops.
+/// Printed when a task run cannot start the entrypoint of a box that has its own network address
+/// while its activate-hook shell runs, because the VM host daemon does not confirm that the box's
+/// host-side row stands.
 pub(crate) const ENTRYPOINT_BEHIND_HOOK_SHELL: &str = "The box has its own network address. \
      The task must replace the shell that ran the project's activate hooks. \
      The box's host did not confirm that the box keeps the address when that shell ends.";
 
-/// The refusal of a task run whose entrypoint cannot start behind a hook
-/// shell, as [`BoxActor::ensure_host`] returns it inside
-/// [`AttachError::SpawnFailed`]. The run finds it by type, not by text,
-/// and answers with [`ENTRYPOINT_BEHIND_HOOK_SHELL`].
-///
-/// A box with its own network address and activate hooks runs its task
-/// while the VM host daemon confirms the box's host-side row stands: the
-/// run replaces the hook shell and its launch rejoins that row
-/// (https://github.com/gominimal/minimal/issues/3077). This refusal is
-/// left for a row that the host does not confirm, which fails closed.
+/// Returned by [`BoxActor::ensure_host`] inside [`AttachError::SpawnFailed`]. The run finds it by
+/// type, not by text, and prints [`ENTRYPOINT_BEHIND_HOOK_SHELL`]. It is used only for a row that
+/// the host does not confirm, which fails closed.
 #[derive(Debug)]
 pub(crate) struct EntrypointBehindHookShell;
 
@@ -540,7 +463,6 @@ impl std::fmt::Display for EntrypointBehindHookShell {
 impl std::error::Error for EntrypointBehindHookShell {}
 
 impl EntrypointBehindHookShell {
-    /// Whether `error` is this refusal.
     pub(crate) fn is(error: &AttachError) -> bool {
         matches!(
             error,
@@ -550,25 +472,17 @@ impl EntrypointBehindHookShell {
     }
 }
 
-/// Why an attach or an exec cannot start the command a box runs on its
-/// terminal (BOX-160) when the box has its own network address and holds a
-/// shell for its activate hooks. The attach prints it after the line that
-/// says it cannot attach, and the exec after the line that says its command
-/// did not start. It prints only when the VM host daemon does not confirm
-/// that the box's host-side row stands. A host that cannot be asked reads as
-/// no row, so a later attach or exec gets the same answer: no command
-/// changes it, and the text states the situation and stops, as
-/// [`ENTRYPOINT_BEHIND_HOOK_SHELL`] does.
+/// Printed when an attach or an exec cannot start the command a box runs on its terminal, because
+/// the box has its own network address, holds a shell for its activate hooks, and the VM host
+/// daemon does not confirm that the box's host-side row stands. A host that cannot be asked reads
+/// as no row.
 pub(crate) const COMMAND_BEHIND_HOOK_SHELL: &str = "The box has its own network address. \
      The box's command must replace the shell that ran the project's activate hooks. \
      The box's host did not confirm that the box keeps the address when that shell ends.";
 
-/// The refusal of an attach or an exec whose box's command on its terminal
-/// cannot replace the hook shell, as [`BoxActor::attach`] and
-/// [`BoxActor::ensure_host`] return it inside [`AttachError::SpawnFailed`].
-/// The attach and the exec find it by type and print
-/// [`COMMAND_BEHIND_HOOK_SHELL`] without the spawn-failure prefix. The
-/// attach fails closed, as a task run does ([`EntrypointBehindHookShell`]).
+/// Returned by [`BoxActor::attach`] and [`BoxActor::ensure_host`] inside
+/// [`AttachError::SpawnFailed`]. The attach and the exec find it by type and print
+/// [`COMMAND_BEHIND_HOOK_SHELL`] without the spawn-failure prefix.
 #[derive(Debug)]
 pub(crate) struct CommandBehindHookShell;
 
@@ -581,13 +495,10 @@ impl std::fmt::Display for CommandBehindHookShell {
 impl std::error::Error for CommandBehindHookShell {}
 
 impl CommandBehindHookShell {
-    /// Whether `error` is this refusal.
     pub(crate) fn is(error: &AttachError) -> bool {
         matches!(error, AttachError::SpawnFailed(e) if Self::is_io(e))
     }
 
-    /// Whether `error`, as [`exec_start_error`] hands it to an exec, is
-    /// this refusal.
     pub(crate) fn is_io(error: &std::io::Error) -> bool {
         error
             .get_ref()
@@ -595,10 +506,8 @@ impl CommandBehindHookShell {
     }
 }
 
-/// The error an exec that needed the box's host gets for a refused
-/// [`BoxActor::ensure_host`]. A [`CommandBehindHookShell`] keeps its type,
-/// so the exec finds it ([`CommandBehindHookShell::is_io`]) and its text
-/// carries no spawn-failure prefix. Any other refusal is its text.
+/// A [`CommandBehindHookShell`] keeps its type, so the exec finds it
+/// ([`CommandBehindHookShell::is_io`]). Any other refusal becomes its text.
 pub(crate) fn exec_start_error(error: AttachError) -> std::io::Error {
     if CommandBehindHookShell::is(&error) {
         return std::io::Error::other(CommandBehindHookShell);
@@ -606,21 +515,15 @@ pub(crate) fn exec_start_error(error: AttachError) -> std::io::Error {
     std::io::Error::other(format!("{error}"))
 }
 
-/// Why a restart cannot start the command of a box that has its own
-/// network address and holds a shell for its activate hooks. The restart
-/// prints it after the line that says the box did not start again. A
-/// restart does not ask the VM host daemon whether the box's host-side row
-/// stands, so replacing the shell would end that row. No command changes
-/// that answer, so the text states the situation and stops. Tracked by
-/// https://github.com/gominimal/minimal/issues/3231.
+/// Printed when a restart cannot start the command of a box that has its own network address and
+/// holds a shell for its activate hooks. A restart does not ask the VM host daemon whether the
+/// box's host-side row stands, so replacing the shell would end that row.
 pub(crate) const RESTART_BEHIND_HOOK_SHELL: &str = "The box has its own network address. \
      Its command must replace the shell that ran the project's activate hooks. \
      A restart cannot keep the address when that shell ends, so the command did not start.";
 
-/// The refusal of a restart whose command cannot start behind a hook shell,
-/// as [`BoxActor::restart_launch`] returns it inside
-/// [`AttachError::SpawnFailed`]. The restart finds it by type and prints
-/// [`RESTART_BEHIND_HOOK_SHELL`] without the spawn-failure prefix.
+/// Returned by [`BoxActor::restart_launch`] inside [`AttachError::SpawnFailed`]. The restart finds
+/// it by type and prints [`RESTART_BEHIND_HOOK_SHELL`] without the spawn-failure prefix.
 #[derive(Debug)]
 pub(crate) struct RestartBehindHookShell;
 
@@ -633,7 +536,6 @@ impl std::fmt::Display for RestartBehindHookShell {
 impl std::error::Error for RestartBehindHookShell {}
 
 impl RestartBehindHookShell {
-    /// Whether `error` is this refusal.
     pub(crate) fn is(error: &AttachError) -> bool {
         matches!(
             error,
@@ -643,8 +545,6 @@ impl RestartBehindHookShell {
     }
 }
 
-/// The actor's end of an [`watch_entrypoint_exit`] watch: it receives how
-/// the watched host's runtime loop ended, once, when it ends with an exit.
 pub(super) type EntrypointWatch = tokio::sync::oneshot::Receiver<box_runtime::HostExit>;
 
 /// Whether a box ends when its entrypoint returns: its spec sets
@@ -654,15 +554,12 @@ pub(super) fn ends_with_entrypoint(spec: Option<&mfile::spec::BoxSpec>) -> bool 
     spec.is_none_or(|spec| spec.lifetime == mfile::spec::Lifetime::UntilComplete)
 }
 
-/// The entry a box runs as its entrypoint and ends with: the spec
-/// sets `lifetime = "until_complete"`, names an argv entrypoint and has no
-/// terminal, so the entrypoint runs on pipes. A task run relays such a
-/// box's entrypoint, and the daemon log names the entry when it returns.
-/// The settings decide it, never the Box Type's name.
+/// The entry a box runs as its entrypoint and ends with: the spec sets `lifetime =
+/// "until_complete"`, names an argv entrypoint and has no terminal, so the entrypoint runs on
+/// pipes.
 ///
-/// A box whose argv runs on its terminal (a start's) is not one:
-/// no run relays it, it mounts no task patch, its failed setup keeps the
-/// sandbox's own status, and it ends as a shell's box ends.
+/// A box whose argv runs on its terminal (a start's) is not one: no run relays it, it mounts no
+/// task patch, its failed setup keeps the sandbox's own status, and it ends as a shell's box ends.
 pub(crate) fn entry_run_as_entrypoint(spec: &mfile::spec::BoxSpec) -> Option<&str> {
     let runs = spec.lifetime == mfile::spec::Lifetime::UntilComplete
         && !spec.pty_enabled
@@ -679,22 +576,14 @@ pub(super) fn timeout_of(spec: &mfile::spec::BoxSpec) -> Option<u64> {
         .flatten()
 }
 
-/// Watches a host's runtime loop `task` for the box's actor. When the loop
-/// ends, the watch receives its [`box_runtime::HostExit`], and the actor
-/// decides from it whether the box ends.
+/// Watches a host's runtime loop `task` for the box's actor. When the loop ends, the watch receives
+/// its [`box_runtime::HostExit`], and the actor decides from it whether the box ends.
 ///
-/// This is the one way a box ends without a request:
-/// its entrypoint returns. Nothing here, or anywhere in the daemon, ends a
-/// box because it is idle or because its clients went away. A client that
-/// detaches or drops leaves the entrypoint running, and the loop with it.
+/// The returned handle stands in for `task`, as [`watch_quic443_exit`]'s does.
 ///
-/// The handle it returns stands in for `task`, as [`watch_quic443_exit`]'s
-/// does: it yields the loop's result, and an abort of it aborts the loop.
-///
-/// `entry` names the task a launch runs as its entrypoint (see
-/// [`entry_run_as_entrypoint`]). When that entrypoint returns on its own,
-/// the watch logs the box, the task and the exit code. It logs whether or
-/// not a client is connected, so the daemon log names each task box's end.
+/// `entry` names the task a launch runs as its entrypoint (see [`entry_run_as_entrypoint`]). When
+/// that entrypoint returns on its own, the watch logs the box, the task and the exit code, whether
+/// or not a client is connected.
 pub(super) fn watch_entrypoint_exit(
     task: JoinHandle<Result<box_runtime::HostExit, std::io::Error>>,
     box_id: boxes::SessionId,
@@ -752,72 +641,42 @@ pub(super) fn watch_entrypoint_exit(
     (watched, watch)
 }
 
-/// Where in the session lifecycle a host launch is happening, which decides
-/// whether the launch has to wait for an `Active` record.
-///
-/// Only [`BoxActor::finalize`]'s launch is `Activating`. Every other
-/// launch happens after the session is attachable and keeps the status gate.
+/// Whether a host launch waits for an `Active` record. Only [`BoxActor::finalize`]'s launch is
+/// `Activating`. Every other launch keeps the status gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LaunchPhase {
-    /// A launch against a session that is already `Active`: an attach, or an
-    /// exec's [`BoxActor::ensure_host`]. Both check the record's status
-    /// themselves before getting here; the gate in [`BoxActor::context`] is
-    /// their backstop.
+    /// A launch against an `Active` session. The gate in [`BoxActor::context`] is a backstop,
+    /// because attach and exec check the record's status themselves.
     Attached,
-    /// The pre-activation launch inside [`BoxActor::finalize`]. It runs while
-    /// the record is still `Materializing` by construction — promoting to
-    /// `Active` is what finalize does *after* the activation hooks this host
-    /// exists to run — so it cannot take the `Active` gate without
-    /// deadlocking against itself.
+    /// The pre-activation launch inside [`BoxActor::finalize`]. The record stays `Materializing`
+    /// until the hooks this host exists to run have finished, so the `Active` gate would deadlock
+    /// it.
     Activating,
 }
 
-/// How long *all* of a teardown transition's hooks get, together.
-///
-/// A hook's own timeout is capped at
-/// [`MAX_HOOK_TIMEOUT`](boxes::core::lifecyclehook::MAX_HOOK_TIMEOUT)
-/// to keep one from holding a session open, but nothing bounds how many
-/// hooks a composition may carry — so without a total, N of them at the
-/// cap would hold a destroy for N×5 minutes and defeat the point. This
-/// is that total. Wide enough that an honest teardown never meets it;
-/// the hooks are a courtesy, and the destroy is the contract.
+/// How long all of a teardown transition's hooks get, together. One hook's timeout is capped at
+/// [`MAX_HOOK_TIMEOUT`](boxes::core::lifecyclehook::MAX_HOOK_TIMEOUT), but nothing bounds how many
+/// hooks a composition carries, so without a total N hooks at the cap would hold a destroy for N×5
+/// minutes.
 pub(super) const TEARDOWN_HOOK_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// How long a teardown transition will wait for the sandbox it needs to
-/// run its hooks in.
-///
-/// Nothing else about a host launch is time-bounded, because every other
-/// caller is a user waiting on their own attach. A teardown is not: the
-/// hooks are a courtesy and the destroy is the contract, so the launch
-/// gets a deadline and the session is torn down either way. Generous
-/// enough to cover a cold cache on a loaded box — this is a backstop
-/// against a wedge, not a performance budget.
+/// How long a teardown transition waits for the sandbox it needs to run its hooks in. No other host
+/// launch is time-bounded, but a destroy must always finish, so a launch that wedges costs its
+/// hooks rather than the teardown.
 pub(super) const HOOK_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Deadline for a read-only probe of a session's host — the terminal
-/// attributes and the screen snapshot.
+/// Deadline for a read-only probe of a session's host, such as the terminal attributes and the
+/// screen snapshot.
 ///
-/// Spawning those probes off the session actor (see
-/// [`BoxActor::handle_message`]) keeps the *actor* responsive, but says
-/// nothing about the spawned task: against a host that never answers, an
-/// unbounded probe outlives every caller that gave up on it. Nor does it
-/// stay parked in the same place:
-/// [`HOST_MAILBOX_CAPACITY`](crate::box_runtime::HOST_MAILBOX_CAPACITY)
-/// messages in, a wedged host's mailbox is full and the probe blocks in
-/// `send` rather than `recv` — still forever, and still one stranded task
-/// per poll. `min dash` polls the focused session's screen on every refresh
-/// tick, which makes that leak unbounded in the one case the bound exists
-/// for.
+/// Probes run in a task spawned off the session actor, so a host that never answers would strand
+/// that task. A wedged host's mailbox is full, so the probe blocks in `send` rather than `recv`,
+/// still forever, and `min dash` polls the focused session's screen on every refresh tick. A task
+/// that cannot answer within the deadline ends, and the caller reads the `None` that a session with
+/// no running host reports.
 ///
-/// So the probe is bounded here too, not only at its callers: a task that
-/// cannot answer within the deadline ends, and the caller reads the same
-/// `None` a session with no running host already reports.
-///
-/// [`crate::box_manager::BoxManager`] bounds these probes again on its own
-/// mainloop. That is not redundant — this deadline covers a wedged *host*,
-/// and the manager's covers a wedged *session actor*, which can be parked in
-/// an inline `EnsureHost`, `Attach`, or `ConfigureLoadout` and never reach
-/// the spawn at all.
+/// [`crate::box_manager::BoxManager`] bounds these probes again on its own mainloop. This deadline
+/// covers a wedged host, and the manager's covers a wedged session actor, which can be parked in an
+/// inline `EnsureHost`, `Attach` or `ConfigureLoadout` and never reach the spawn.
 pub(crate) const HOST_PROBE_TIMEOUT: std::time::Duration = minimald_rpc::HOST_PROBE_TIMEOUT;
 
 /// Awaits a host probe under [`HOST_PROBE_TIMEOUT`], collapsing both a
@@ -831,8 +690,7 @@ pub(crate) async fn probe_host<T>(
         .ok()
 }
 
-/// The PTY size a host minted with nothing attached starts at. A client that
-/// attaches later resizes it; until then only an unattached shell sees it.
+/// The PTY size of a host minted with nothing attached. An attach resizes it.
 pub(super) const UNATTACHED_WIN_SIZE: WinSize = WinSize {
     rows: 24,
     cols: 80,
@@ -840,31 +698,21 @@ pub(super) const UNATTACHED_WIN_SIZE: WinSize = WinSize {
     ypixel: 0,
 };
 
-/// Why a session host was launched.
-///
-/// The sandbox and the interactive shell are one spawn — the shell *is* the
-/// sandbox's session leader — so a launch that only wanted the sandbox still
-/// creates the shell a user may later attach to, and that shell's `environ`
-/// is fixed for its lifetime. This records which case a live host is in, so
-/// an attach can tell "the shell was made for a terminal" from "the shell was
-/// made for a hook, and no terminal has ever described itself to it".
+/// Why a session host was launched. The sandbox and the interactive shell are one spawn, and the
+/// shell's `environ` is fixed for its lifetime, so an attach needs to know whether a live host's
+/// shell was made for a terminal or for a hook that no terminal has described itself to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HostOrigin {
-    /// Minted by an attach, from a client with a PTY. Its environment already
-    /// describes a terminal.
+    /// Minted by an attach from a client with a PTY, so its environment describes a terminal.
     Interactive,
-    /// Minted by [`BoxActor::launch_host_for_hooks`] to run lifecycle hooks.
-    /// Nothing of the user's runs in it: its shell waits at the launch's
-    /// start gate, before it execs, until an attach releases it (see
-    /// `box_runtime::Launched::start_gate`), so neither the shell nor its
-    /// startup files have run when an attach arrives, and it is safe to
-    /// replace. A host kept instead ([`replaces_host_for_terminal`]) starts
-    /// its shell at that attach, after the activate hooks.
+    /// Minted by [`BoxActor::launch_host_for_hooks`]. Its shell waits at the launch's start gate
+    /// until an attach releases it (see `box_runtime::Launched::start_gate`), so nothing of the
+    /// user's has run and it is safe to replace. A host kept instead
+    /// ([`replaces_host_for_terminal`]) starts its shell at that attach, after the activate hooks.
     Hooks,
-    /// Minted by [`BoxActor::ensure_host`] to serve an exec. The command is
-    /// live inside that sandbox, so replacing the shell would kill it — this
-    /// one is never respawned, and the attaching terminal's facts reach it
-    /// through the per-attach environment instead.
+    /// Minted by [`BoxActor::ensure_host`] to serve an exec. Replacing the shell would kill the
+    /// live command, so the attaching terminal's facts reach it through the per-attach environment
+    /// instead.
     Exec,
 }
 
@@ -887,17 +735,14 @@ pub(super) fn replaces_host_for_terminal(
 }
 
 impl BoxActor {
-    /// Kills `host` and stops its runtime loop `task`, bounded so a wedged
-    /// host cannot park the caller. Both the kill and the wait for the loop to
-    /// act on it are bounded: `HostHandle::kill`'s `send_timeout` only bounds
-    /// the wait for mailbox *capacity*, so a loop parked mid-`step()` (mailbox
-    /// nearly empty) queues the kill yet never processes it, and awaiting that
-    /// loop unbounded would park the caller behind it forever.
+    /// Kills `host` and stops its runtime loop `task`, bounded so a wedged host cannot park the
+    /// caller. `HostHandle::kill`'s `send_timeout` only bounds the wait for mailbox capacity, so a
+    /// loop parked mid-`step()` queues the kill yet never processes it, and awaiting that loop
+    /// unbounded would park the caller forever.
     ///
-    /// When the kill cannot be queued the loop is aborted. When the kill
-    /// landed but the loop does not finish within `HOST_PROBE_TIMEOUT`, the
-    /// task is detached rather than aborted so the `NetGuard` teardown at the
-    /// end of `Host::mainloop` can still run once the loop drains.
+    /// When the kill cannot be queued the loop is aborted. When the kill landed but the loop does
+    /// not finish within `HOST_PROBE_TIMEOUT`, the task is detached rather than aborted so the
+    /// `NetGuard` teardown at the end of `Host::mainloop` can still run once the loop drains.
     pub(super) async fn kill_and_stop_loop(
         host: &box_runtime::HostHandle,
         task: &mut JoinHandle<Result<box_runtime::HostExit, std::io::Error>>,
@@ -905,43 +750,24 @@ impl BoxActor {
     ) {
         let killed = host.kill(for_shutdown).await.is_ok();
         if !killed {
-            // The kill could not be queued — the host is wedged past the
-            // mailbox-capacity deadline. Abort the loop; the NetGuard
-            // teardown in mainloop is skipped, but the host was already
-            // unreachable.
+            // The host is wedged past the mailbox-capacity deadline. Aborting skips the `NetGuard`
+            // teardown in `mainloop`, but the host was already unreachable.
             task.abort();
         } else if tokio::time::timeout(HOST_PROBE_TIMEOUT, &mut *task)
             .await
             .is_err()
         {
-            // The kill landed but the loop did not finish within the
-            // deadline. Detach rather than abort: the task continues
-            // running and will run the NetGuard teardown at the end of
-            // mainloop once it drains. Dropping the JoinHandle (when the
-            // caller's `task` binding goes out of scope) detaches it.
-            //
-            // worker-iterate: declined CodeRabbit's "keep timed-out hosts
-            // owned until cleanup is coordinated" finding. The suggested
-            // change — retain the timed-out JoinHandle under supervision and
-            // coordinate sandbox/NetGuard teardown before Destroy deletes the
-            // session or terminal-triggered replacement mints a second host —
-            // is a heavy architectural lift, not a behavior-preserving patch.
-            // It would restructure `BoxInner` to hold and later await the
-            // detached task and thread teardown coordination through both the
-            // Destroy and replacement paths, a change that cannot be validated
-            // here (the wedged-host scenario is not reproducible in this
-            // environment) and that risks regressing the bounded-caller
-            // response (`HOST_PROBE_TIMEOUT`) this function exists to
-            // preserve. The detach-on-timeout trade-off is deliberate and
-            // documented; full reclamation is a tracked follow-up.
+            // Dropping the `JoinHandle` when the caller's `task` binding goes out of scope detaches
+            // the task, which then runs the `NetGuard` teardown at the end of `mainloop` once it
+            // drains.
+            // TODO: keep a detached loop owned until its teardown ends. Nothing awaits it now, so a
+            // Destroy or a terminal replacement can go ahead while it still runs.
         }
     }
 
-    /// The actor's own answer to "is a box running behind this session": an
-    /// `active` session holding a live host. A stopped box's record still
-    /// reads `active`, but the actor resurrected for it holds no host — so
-    /// this, not the record's status, is what a publish must consult (and
-    /// what `IsBusy` consults for the same reason).
+    /// Whether an `active` session holds a live host. A stopped box's record still reads `active`,
+    /// but its resurrected actor holds no host, so a publish and `IsBusy` consult this and not the
+    /// record's status.
     pub(super) fn has_live_host(&self) -> bool {
         matches!(
             &self.inner,
@@ -976,55 +802,38 @@ impl BoxActor {
         }
     }
 
-    /// Tears down any runtime objects, such as the host or side ops. Shutdown
-    /// of these objects is complete once awaited.
+    /// Tears down the runtime objects, such as the host and side ops, and completes once awaited.
     ///
-    /// `for_shutdown` is threaded to the host's kill so attached clients get
-    /// the daemon-shutdown message (and a terminal reset) rather than a bare
-    /// disconnect when the session dies because the daemon is going away.
+    /// `for_shutdown` reaches the host's kill so attached clients get the daemon-shutdown message
+    /// and a terminal reset rather than a bare disconnect when the daemon is going away.
     pub(super) async fn stop_running(&mut self, for_shutdown: bool) {
-        // The session's forwards relay into its box: a session that is going
-        // away takes them with it, rather than leaving live relays pointed at
-        // a box that is being torn down. Both teardown paths — `Stop` and
-        // `Destroy` — come through here.
+        // The forwards relay into the box, so they go with it. Both teardown paths, `Stop` and
+        // `Destroy`, come through here.
         for forward in std::mem::take(&mut self.forwards) {
             forward.abort();
         }
 
-        // The ports the box published at runtime go with it too:
-        // unbind each forward the switch accepted, so a box that stops leaves
-        // no live publish behind. Best-effort, like the declared forwards'
-        // teardown — `remove_ingress` logs a failed unexpose and moves on,
-        // since there is no caller left to propagate to. This is the box's
-        // one ingress *revocation*: it takes every runtime publication down
-        // whoever published it — the expose surface's request-published
-        // forwards above, the watcher's listener-published forwards in the
-        // stop the host runs beside this — and the box's shared publication
-        // set is revoked with them, without asking who owns what: the set
-        // stops naming ports the revocation unbound, in the same turn, so a
-        // publish asked in the window between this stop and the next launch
-        // answers what stopped the box, not an entry whose publication came
-        // down with it.
-        // The declared forwards a native finalize bound before any attach
-        // go with the box too, when no attach adopted them.
+        // This is the box's one ingress revocation. It takes every runtime publication down whoever
+        // published it and revokes the box's shared publication set in the same turn, so a publish
+        // asked between this stop and the next launch answers what stopped the box, not an entry
+        // whose publication came down. Unbinding is best-effort because `remove_ingress` logs a
+        // failed unexpose and no caller is left to hear it. The declared forwards a native finalize
+        // bound go too, when no attach adopted them.
         #[cfg(target_os = "linux")]
         self.release_activation_forwards().await;
         let forwarders = self.live_ingress.take_all();
         self.publications.revoke_all();
-        // A declared port bound for this box at a shared-address port's
-        // hand-over goes the way the forwards its attach bound
-        // go: unbound here on a native host, left for the host on a
-        // VM-backed one.
+        // A declared port bound at a shared-address port's hand-over is unbound here on a native
+        // host and left for the host on a VM-backed one.
         let handed = self.live_ingress.take_handed();
         if !handed.is_empty() {
             let control = self.switch_control().await;
             crate::net::policy::release_declared_ingress(&control, &handed).await;
         }
         if !forwarders.is_empty() {
-            // The expose's revocation withdraws its admission at the box's
-            // gate first, so no new connection crosses the gap
-            // between a port the gate still admits and a forward that is
-            // coming down. A relay already gone took its gate with it.
+            // Withdraw admission at the box's gate first, so no new connection crosses the gap
+            // between a port the gate still admits and a forward that is coming down. A relay
+            // already gone took its gate with it.
             if let Some(gate) = self
                 .reported_switch_address
                 .and_then(crate::net::switch::live_gate)
@@ -1035,21 +844,15 @@ impl BoxActor {
             }
             let control = self.switch_control().await;
             crate::net::policy::remove_ingress(&control, &forwarders).await;
-            // The VM host daemon's row entries go with the forwards:
-            // each port this box admitted against the host-held
-            // grant is withdrawn once its forward is down — best-effort like
-            // the unexpose beside it, because a report that fails leaves a
-            // stale row entry, never a live forward, and the box's own
-            // destroy clears the row whole. The revocation takes both runtime
-            // surfaces' publishes down in one sweep and the runtime cell does
-            // not keep which surface published what, so every withdrawal
-            // rides the expose label: a withdrawal is never refused, and the
-            // host removes the port whatever the label says — it is the
-            // log's word, not the row's key.
-            // The address the publishes were admitted under, kept from the
-            // publish; the record's handed address only when no publish of
-            // this surface was admitted (a listen-published port's watcher
-            // withdraws its own).
+            // The VM host daemon's row entries go with the forwards, best-effort: a failed report
+            // leaves a stale row entry, never a live forward, and the box's destroy clears the row.
+            // The runtime cell does not keep which surface published a port, so every withdrawal
+            // rides the expose label. The host never refuses a withdrawal and removes the port
+            // whatever the label says, because the label is only the log's word.
+            //
+            // The address is the one the publishes were admitted under. The record's handed address
+            // is used only when no publish of this surface was admitted, because a listen-published
+            // port's watcher withdraws its own.
             let switch_address = match self.reported_switch_address {
                 Some(address) => Some(address),
                 None => self.record.record().await.ok().and_then(|record| {
@@ -1069,11 +872,9 @@ impl BoxActor {
                      (see gominimal/inbox#914)"
                 );
             }
-            // The withdrawals run side by side under one shared bound: the
-            // guest report door serves one connection at a time, so a door
-            // that accepts and never answers would otherwise hold each
-            // withdrawal's own deadline in turn. Past the bound the rest are
-            // abandoned, best-effort like every withdrawal here.
+            // The withdrawals run side by side under one shared bound. The guest report door serves
+            // one connection at a time, so a door that accepts and never answers would otherwise
+            // hold each withdrawal's own deadline in turn. Past the bound the rest are abandoned.
             if let Some(switch_address) = switch_address {
                 let withdrawals = forwarders.iter().map(|forwarder| {
                     let control = &control;
@@ -1112,12 +913,10 @@ impl BoxActor {
             }
         }
 
-        // Runtime port-publish asks still waiting on a human fail
-        // closed with the typed nobody-is-attached refusal: a session that is
-        // going away has no attached human to answer them, and no caller can
-        // be left parked on a reply that will never come. The decision is
-        // audited like every other — and a late answer from the
-        // task the ask routed through finds no ask left to answer.
+        // Pending port-publish asks fail closed with the nobody-is-attached refusal, because a
+        // session that is going away has no human to answer them and no caller may stay parked on a
+        // reply that never comes. A late answer from the task the ask routed through finds no ask
+        // left.
         for ask in std::mem::take(&mut self.pending_asks) {
             if let Some(host_ask) = &ask.host_ask {
                 host_ask.abort();
@@ -1139,34 +938,25 @@ impl BoxActor {
             BoxInner::Active { host, sops, .. } => Some((host.take(), std::mem::take(sops))),
             BoxInner::Draft { .. } => None,
         };
-        // The host is out of the actor's hands now: out of the slot too, so a
-        // handle that outlives a `Stop` reads no host rather than probing the
-        // one being stopped.
+        // The host leaves the slot too, so a handle that outlives a `Stop` reads no host rather
+        // than probing the one being stopped.
         self.publish_host();
         if let Some((host, mut sops)) = inner {
             for s in sops.drain(..) {
                 s.shutdown().await;
             }
             if let Some((host, mut task)) = host {
-                // BCLI-068: a removal tells the host before the kill, so an
-                // attached client is told the box was removed. Only
-                // `destroy_now` cancels `destroying`, right before it calls
-                // this.
+                // A removal tells the host before the kill, so an attached client is told the box
+                // was removed. Only `destroy_now` cancels `destroying`, right before it calls this.
                 if !for_shutdown && self.destroying.is_cancelled() {
                     host.announce_end(box_runtime::BoxEnd::Removal).await;
                 }
-                // Signal the process to die, then stop its runtime loop so the
-                // sandbox files backing its rootfs are released before the
-                // caller removes the session's directory tree. The wait is
-                // bounded and aborts a wedged loop rather than parking shutdown
-                // behind it — see [`BoxActor::kill_and_stop_loop`].
+                // Stopping the runtime loop releases the sandbox files backing the rootfs before
+                // the caller removes the session's directory tree. [`BoxActor::kill_and_stop_loop`]
+                // bounds the wait.
                 Self::kill_and_stop_loop(&host, &mut task, for_shutdown).await;
             }
         }
-        // BEP-018: the stopped box leaves the `host_ip` cohort. When it was
-        // the last blocking member, the other members move back to their
-        // own leaves and send UDP 443 again. A box that never joined
-        // changes nothing.
         stop_quic443_launch(
             &self.record.id().to_string(),
             quic443_launches(),
@@ -1175,27 +965,17 @@ impl BoxActor {
         );
     }
 
-    /// Launches a host for this session.
+    /// Launches a host for this session. All callers take this path: [`Self::attach`], which passes
+    /// its client channel as `progress` so the sandbox coming up renders on the client's terminal,
+    /// [`Self::ensure_host`], which has no channel, and [`Self::launch_host_for_hooks`], which runs
+    /// before the session is `Active` (hence `phase`). The channel is returned because progress
+    /// rendering borrows it, and the caller stores the result because attach only keeps a host it
+    /// could bind to.
     ///
-    /// The one path all callers take: [`Self::attach`], which has a client
-    /// channel and passes it in as `progress` so the sandbox coming up is
-    /// rendered on the client's terminal, [`Self::ensure_host`], which has
-    /// no channel at all, and [`Self::launch_host_for_hooks`], which
-    /// runs before the session is `Active` (hence `phase`). The channel goes
-    /// in and comes back out because progress rendering borrows it for the
-    /// duration; storing the result is left to the caller, since attach only
-    /// keeps a host it could bind to.
-    ///
-    /// `for_hooks` says what the launch is *for*, which `phase` cannot say:
-    /// the phase records the status-gate posture (an attach and a teardown
-    /// hook launch are both `Attached`; finalize's activation launch is
-    /// `Activating`), while this flag marks the launches minted only for
-    /// lifecycle hooks, whose pty nobody reads. It is the launcher's to
-    /// carry, so the launch-scoped decisions downstream (the
-    /// unenforced-placement advisory) can tell a session start from a hook
-    /// run.
-    // Left positional: three call sites, each naming every argument it means,
-    // so a struct would be ceremony rather than clarity.
+    /// `for_hooks` marks the launches minted only for lifecycle hooks, whose pty nobody reads.
+    /// `phase` cannot say that: an attach and a teardown hook launch are both `Attached`. The
+    /// launch-scoped decisions downstream, such as the unenforced-placement advisory, use the flag
+    /// to tell a session start from a hook run.
     #[expect(
         clippy::too_many_arguments,
         reason = "three call sites, each naming every argument it means"
@@ -1210,11 +990,9 @@ impl BoxActor {
         phase: LaunchPhase,
         for_hooks: bool,
     ) -> Result<(Option<Channel<Msg>>, LaunchedHost), AttachError> {
-        // BOX-013: a stop ended the box's processes and could not set its
-        // record to `stopped`. The record still says running, so no launch
-        // starts new processes in the box before the retried stop.
-        // BOX-037: the same for a timeout that ended the box's processes and
-        // could not set its record to `exited`.
+        // A stop that ended the box's processes but could not set its record to `stopped` leaves
+        // the record saying running, so no launch starts new processes before the retried stop. The
+        // same holds for a timeout that could not set its record to `exited`.
         if let Some(ending) = self.unrecorded_exit {
             tracing::warn!(
                 box_id = %self.record.id(),
@@ -1238,11 +1016,10 @@ impl BoxActor {
         // Taken first, so a confirmation never outlives the launch it was
         // read for, whichever way that launch ends.
         let rejoins_row = std::mem::take(&mut self.relaunch_row_confirmed) && !for_hooks;
-        // BOX-245: a command on the terminal that an attach starts waits for
-        // that attach's binding as well as for the switch, so nothing it
-        // prints goes out before a client is there to read it. The attach
-        // opens its gate (`Self::mint_session_host`); a launch with no
-        // channel, as an exec's, opens it below as before.
+        // A command on the terminal that an attach starts waits for that attach's binding as well
+        // as for the switch, so nothing it prints goes out before a client is there to read it. The
+        // attach opens the gate (`Self::mint_session_host`). A launch with no channel, as an
+        // exec's, opens it below.
         let releases_at_attach =
             progress.is_some() && !for_hooks && self.starts_command_on_terminal().await;
         // This launch's host replaces the slot's, so no earlier hold stands:
@@ -1250,17 +1027,14 @@ impl BoxActor {
         self.program_held_for_attach = false;
         let record = self.record.record().await.unwrap();
         let paths = self.paths().await;
-        // Kept before the launcher consumes `attach_env`: the launch folds
-        // these into the shell's environment, and the host keeps them so it
-        // can layer them onto everything it later runs in the session and
-        // republish them for the shell to re-read. BEP-007: the grants'
-        // sealed values join this layer here, so the shell's launch
-        // environment holds them before its entrypoint runs.
+        // The launcher consumes `attach_env`. The launch folds it into the shell's environment, and
+        // the host keeps it to layer onto everything it later runs in the session and to republish
+        // for the shell to re-read. The grants' sealed values join this layer here, so the shell's
+        // launch environment holds them before its entrypoint runs.
         let mut attach_env = attach_env;
-        // BEP-012: the proxy variables join the same layer, at the proxy's
-        // address on this daemon's switch subnet.
-        // BEP-085: a host_ip box gets them on a VM host only, so the
-        // launch reads the host kind from the switch's transport.
+        // The proxy variables join the same layer, at the proxy's address on this daemon's switch
+        // subnet. A host_ip box gets them on a VM host only, so the launch reads the host kind from
+        // the switch's transport.
         let (subnet, host_kind) = {
             let switch = self.net_switch.lock().await;
             (
@@ -1279,10 +1053,8 @@ impl BoxActor {
             record.id,
             &box_runtime::launch_deliveries(&record),
         );
-        // The box starts from its stored spec. The actor keeps its hold, so
-        // the next launch reads the same spec. A stored spec that cannot be
-        // read refuses the launch, as a resume of it is refused: the box's
-        // first process cannot be decided without it.
+        // A stored spec that cannot be read refuses the launch, as it refuses a resume, because the
+        // box's first process cannot be decided without it.
         let spec = self.held_spec().await.map_err(|error| {
             AttachError::SpawnFailed(std::io::Error::new(
                 error.kind(),
@@ -1313,9 +1085,7 @@ impl BoxActor {
                 3,
             ));
         }
-        // A hook launch holds the shell. Every other launch starts the
-        // spec's entrypoint, so a task box runs its task as its first
-        // process, and the box ends when that process returns.
+        // A hook launch holds the shell. Every other launch starts the spec's entrypoint.
         let spec = box_runtime::LaunchSpec { spec, for_hooks };
         // Read before the launcher takes the spec: the host hands it to each
         // binding, which raises no shell-exit prompt for a box that ends.
@@ -1324,9 +1094,8 @@ impl BoxActor {
             .then(|| spec.spec.as_deref().and_then(entry_run_as_entrypoint))
             .flatten()
             .map(str::to_string);
-        // BOX-037: a launch that starts the entrypoint of an `until_complete`
-        // box with a timeout arms the deadline. A hook launch starts no
-        // entrypoint and leaves the deadline as it is.
+        // A launch that starts the entrypoint of an `until_complete` box with a timeout arms the
+        // deadline. A hook launch starts no entrypoint and leaves the deadline as it is.
         let timeout_secs = (!for_hooks)
             .then(|| spec.spec.as_deref().and_then(timeout_of))
             .flatten();
@@ -1354,10 +1123,9 @@ impl BoxActor {
                 delta
             }
         };
-        // NET-129: the shared-address ports this box holds are the ones
-        // this launch binds forwards for. Marked before the spawn binds
-        // them, so no publish takes one from under the bind, and recorded
-        // below so a restarted daemon gives them back to this box.
+        // The shared-address ports this box holds are the ones this launch binds forwards for.
+        // Marked before the spawn binds them, so no publish takes one from under the bind, and
+        // recorded below so a restarted daemon gives them back to this box.
         #[cfg(target_os = "linux")]
         let bound_ports = matches!(record.network, boxes::NetworkMode::OwnIp).then(|| {
             self.hostnames
@@ -1365,12 +1133,11 @@ impl BoxActor {
                 .expect("hostname registry lock poisoned")
                 .mark_held_ports_bound(record.id)
         });
-        // NET-070: a resumed box stays `stopped` until its host's loop calls
-        // `mark_running`, and the launch can start its processes before that.
-        // The launch mark counts the box as live from here, so the hostname
-        // proxy looks up who owns a connection from the node's address.
-        // The launch number guards the stop mark: a host loop that this
-        // launch replaces cannot mark this launch's box stopped.
+        // A resumed box stays `stopped` until its host's loop calls `mark_running`, and the launch
+        // can start its processes before that. The launch mark counts the box as live from here, so
+        // the hostname proxy looks up who owns a connection from the node's address. The launch
+        // number guards the stop mark: a host loop that this launch replaces cannot mark this
+        // launch's box stopped.
         let host_launch = self
             .hostnames
             .write()
@@ -1384,7 +1151,6 @@ impl BoxActor {
                 paths,
                 sz,
                 channel: None,
-                // Mint a handle to this session ID in the sessions actor/manager.
                 control: Some(BoxControl::new(self.manager.clone(), record.id)),
                 delta,
                 archives_dir,
@@ -1460,33 +1226,26 @@ impl BoxActor {
             let _ = host.kill(false).await;
             return Err(AttachError::LaunchRecordUnwritable(e));
         }
-        // NET-079: the launch that just ran records its own outcome for
-        // this session's box on the box's record here — the one path every
-        // launch takes, so an attach, an exec, an activation and a hook run
-        // all record the placement they each made. A launch that cannot
-        // record its outcome does not hand its box back: the reads would
-        // answer the host's state for a box that did launch, which is what
-        // a record exists to outrank, so the box is killed here and the
-        // attach fails — and a record with no outcome keeps meaning "never
-        // launched", the state a created session's reads answer.
+        // Every launch takes this path, so an attach, an exec, an activation and a hook run all
+        // record the placement they made. A launch that cannot record its outcome does not hand its
+        // box back: the reads would answer the host's state for a box that did launch, which a
+        // record exists to outrank. The box is killed and the attach fails, and a record with no
+        // outcome keeps meaning "never launched", the state a created session's reads answer.
         if let Err(e) = self.record_launch_outcome(host_ip_enforcement).await {
             let _ = host.kill(false).await;
             return Err(AttachError::LaunchRecordUnwritable(e));
         }
-        // BEP-018: a `host_ip` box joins the cohort that shares its address,
-        // with its resolved `quic443` stance. One blocked member moves the
-        // cohort into the leaf the table rejects UDP 443 from. The move runs
-        // after the spawn, because the launcher places the first process in
-        // the box's own leaf.
-        // A launch whose box cannot be placed under the block fails here,
-        // and its box is killed: a blocked stance never fails open.
-        // The launch number is taken before the join, so the loop of a host
-        // this launch replaced cannot take the new membership away.
+        // A `host_ip` box joins the cohort that shares its address, with its resolved `quic443`
+        // stance. One blocked member moves the cohort into the leaf the table rejects UDP 443 from.
+        // The move runs after the spawn, because the launcher places the first process in the box's
+        // own leaf. A box that cannot be placed under the block fails the launch and is killed, so
+        // a blocked stance never fails open. The launch number is taken before the join, so the
+        // loop of a host this launch replaced cannot take the new membership away.
         let box_id = record.id.to_string();
         let joins = joins_quic443_cohort(&record, host_ip_enforcement);
         let launch = joins.then(|| begin_quic443_launch(&box_id, quic443_launches()));
-        // BEP-083: the lane bit is in effect for a host-address box on a VM
-        // host only, so the join reads the host kind from the switch.
+        // The lane bit is in effect for a host-address box on a VM host only, so the join reads the
+        // host kind from the switch.
         let host_kind = box_runtime::host_kind_of(self.net_switch.lock().await.transport());
         if let Err(error) = join_quic443_cohort(
             &record,
@@ -1505,8 +1264,8 @@ impl BoxActor {
             let _ = host.kill(false).await;
             return Err(AttachError::SpawnFailed(quic443_placement_refused(&error)));
         }
-        // BEP-018: a shell that exits on its own ends the host's loop with no
-        // Stop. The box leaves the cohort then, as a stop makes it leave.
+        // A shell that exits on its own ends the host's loop with no Stop. The box leaves the
+        // cohort then, as a stop makes it leave.
         let task = match launch {
             Some(launch) => watch_quic443_exit(
                 task,
@@ -1520,8 +1279,8 @@ impl BoxActor {
             ),
             None => task,
         };
-        // BOX-038: the actor reads how this launch's loop ends. A later
-        // launch replaces the watch, so an earlier loop never ends the box.
+        // The actor reads how this launch's loop ends. A later launch replaces the watch, so an
+        // earlier loop never ends the box.
         let box_name = record.name.clone().unwrap_or_else(|| record.id.to_string());
         let (task, watch) = watch_entrypoint_exit(task, record.id, box_name, entry);
         self.entrypoint_watch = Some(watch);
@@ -1566,27 +1325,23 @@ impl BoxActor {
         Ok(())
     }
 
-    /// Whether this registered box's host-side row is gone: the
-    /// record says a launch bound it, and the slot does not hold that
-    /// launch's host alive. The row lives exactly as long as the binding
-    /// launch's switch attachment and the daemon never registers it again,
-    /// so a box in this state must not be handed a host — every one would
-    /// be rowless, and the host gate silently drops a rowless box's frames.
-    /// False for a box that carries no host-handed addresses, and for a
-    /// registered box no launch has bound yet: its first launch binds it.
+    /// Whether this registered box's host-side row is gone: the record says a launch bound it, and
+    /// the slot does not hold that launch's host alive. The row lives exactly as long as the
+    /// binding launch's switch attachment and the daemon never registers it again, so a box in this
+    /// state must not be handed a host, because the host gate silently drops a rowless box's
+    /// frames. False for a box that carries no host-handed addresses, and for a registered box no
+    /// launch has bound yet.
     ///
-    /// When the binding launch's host is gone, the VM host daemon is asked
-    /// whether its row still stands ([`crate::net::listeners::host_row_standing`]):
-    /// the host detaches a row at the end of its box's attachment and
-    /// withdraws it only after a grace, and the box's creator may resume a
-    /// withdrawn one, so a row that stands is the host's own word that a
-    /// relaunch rejoins the switch under it. The answer is the host's
-    /// table, never a fact this daemon asserts; a host that cannot be asked
-    /// — a native host, or a door that does not answer — reads as no row.
+    /// When the binding launch's host is gone, the VM host daemon is asked whether its row still
+    /// stands ([`crate::net::listeners::host_row_standing`]). The host detaches a row at the end of
+    /// its box's attachment and withdraws it only after a grace, and the box's creator may resume a
+    /// withdrawn one, so a row that stands is the host's word that a relaunch rejoins the switch
+    /// under it. A host that cannot be asked, a native host or a door that does not answer, reads
+    /// as no row.
     ///
-    /// A row the host confirms while the slot holds no live host is left
-    /// for the relaunch that follows ([`Self::relaunch_row_confirmed`]), so
-    /// later attaches and execs reuse that host without asking again.
+    /// A row the host confirms while the slot holds no live host is left for the relaunch that
+    /// follows ([`Self::relaunch_row_confirmed`]), so later attaches and execs reuse that host
+    /// without asking again.
     pub(super) async fn host_row_lost(&mut self, record: &Record) -> bool {
         self.relaunch_row_confirmed = false;
         let slot_alive = matches!(
@@ -1605,10 +1360,9 @@ impl BoxActor {
     }
 
     /// Whether the VM host daemon says this registered box's row stands
-    /// ([`crate::net::listeners::host_row_standing`]), read for the box id
-    /// the record names. A record naming no box id cannot be told from
-    /// another box handed its address, so it reads as no row without
-    /// asking: fail-closed. A host that cannot be asked reads as no row.
+    /// ([`crate::net::listeners::host_row_standing`]). A record naming no box id cannot be told
+    /// from another box handed its address, so it reads as no row without asking, as does a host
+    /// that cannot be asked.
     pub(super) async fn host_row_stands(&mut self, record: &Record) -> bool {
         let (Some(addresses), Some(box_id)) = (record.box_addresses, record.box_id) else {
             return false;
@@ -1618,21 +1372,15 @@ impl BoxActor {
             == Some(true)
     }
 
-    /// Records the launch's own placement outcome on this session's record:
-    /// `per_box` when the launch placed this session's
-    /// host-address box in a classifier leaf of the host's tree, `none` when
-    /// it did not. The box's record of its own launch, in the daemon-owned
-    /// field the read surfaces show, rather than the host's state as it
-    /// stands now — so a box launched unenforced stays `none` for its life,
-    /// whatever a later launch of another box decided.
+    /// Records the launch's own placement outcome on this session's record: `per_box` when the
+    /// launch placed this host-address box in a classifier leaf of the host's tree, `none` when it
+    /// did not. It is the box's record of its own launch, not the host's state as it stands now, so
+    /// a box launched unenforced stays `none` for its life.
     ///
-    /// The write is not best-effort: the box is running by the time this
-    /// runs, but a box whose outcome cannot be recorded must not run as
-    /// though it had one, so the caller kills the box this launch minted
-    /// and fails the launch on `Err`. That is what keeps a record with no
-    /// outcome meaning "never launched", which is the state the reads'
-    /// fall-back answers for a created session
-    /// (`displayed_host_ip_enforcement`).
+    /// The write is not best-effort. A box whose outcome cannot be recorded must not run as though
+    /// it had one, so on `Err` the caller kills the box this launch minted and fails the launch.
+    /// That keeps a record with no outcome meaning "never launched", the state the reads' fall-back
+    /// answers for a created session (`displayed_host_ip_enforcement`).
     pub(super) async fn record_launch_outcome(
         &self,
         host_ip_enforcement: Option<minimald_rpc::HostIpEnforcement>,
@@ -1652,12 +1400,8 @@ impl BoxActor {
             ));
         }
         self.record.write(record).await?;
-        // NET-079's observability: one info line per host-address box launch,
-        // carrying what this launch recorded in the machine spelling every
-        // surface and log line share — so the bundle's tail says each box's
-        // own outcome beside the launch lines that decided it. Said after
-        // the write it describes, so the line's presence says the record
-        // carries the outcome it names.
+        // Logged after the write it describes, so the line's presence says the record carries the
+        // outcome it names.
         tracing::info!(
             session_id = %self.record.id(),
             host_ip_enforcement = %enforcement.machine_str(),
@@ -1667,10 +1411,8 @@ impl BoxActor {
         Ok(())
     }
 
-    /// The spec stored beside this box's record, read by the first launch
-    /// and then held by the actor. `None` for a box filed with no spec: that
-    /// box starts its shell, as every box did before its spec named an
-    /// entrypoint.
+    /// The spec stored beside this box's record, read by the first launch and then held by the
+    /// actor. `None` for a box filed with no spec, which starts its shell.
     ///
     /// # Errors
     ///
@@ -1697,7 +1439,6 @@ impl BoxActor {
                     return Err(error);
                 }
             },
-            // A box filed with no spec starts its shell.
             Ok(None) => None,
             Err(error) => {
                 tracing::warn!(
@@ -1751,17 +1492,12 @@ impl BoxActor {
         }
     }
 
-    /// Hands back this session's host, launching one if none is running.
+    /// Hands back this session's host, launching one if none is running. Unlike [`Self::attach`]
+    /// there is no channel: the caller wants the sandbox to run a command in, not a terminal. A
+    /// client that attaches later reuses this host and resizes its PTY.
     ///
-    /// Unlike [`Self::attach`] there is no channel: the host is minted with
-    /// nothing bound to it, because the caller wants the *sandbox* — to run a
-    /// command inside it — not a terminal. A client that attaches later reuses
-    /// this host and resizes its PTY, so the placeholder size is only ever what
-    /// an unattached session's shell sees.
-    ///
-    /// Gated on the same `Active` record status as `attach`, without its
-    /// draft-session shortcut: composing a loadout is a client-driven flow, and
-    /// an exec request is not the place to start one.
+    /// Gated on the same `Active` record status as `attach`, without its draft-session shortcut,
+    /// because composing a loadout is client-driven and an exec request must not start one.
     pub(super) async fn ensure_host(
         &mut self,
         session_hnd: BoxHandle,
@@ -1822,24 +1558,19 @@ impl BoxActor {
             BoxInner::Active { .. } => None,
         };
         if let Some(host) = running {
-            // A hook launch holds the shell, never the spec's argv. A task
-            // run on a box whose entrypoint is an argv, a task box,
-            // replaces that shell with its entrypoint here, or the task
-            // never runs. Any other caller (an exec, an attach, a resume)
-            // keeps the shell: it staged no environment for the entrypoint.
+            // A hook launch holds the shell, never the spec's argv. A task run on a box whose
+            // entrypoint is an argv replaces that shell with its entrypoint here, or the task never
+            // runs. Any other caller keeps the shell: it staged no environment for the entrypoint.
             //
-            // A box that holds a host-side row keeps that row
-            // across the replacement. The VM host daemon detaches a
-            // row when its host ends and withdraws it only after a grace,
-            // so the launch below rejoins the row while the daemon says it
-            // stands. That is asked before the hook shell ends: a row the
-            // daemon does not confirm keeps the shell, and the run is
-            // refused, so the box is never left rowless.
+            // A box that holds a host-side row keeps that row across the replacement. The VM host
+            // daemon detaches a row when its host ends and withdraws it only after a grace, so the
+            // launch below rejoins the row while the daemon says it stands. That is asked before
+            // the hook shell ends: a row the daemon does not confirm keeps the shell, and the run
+            // is refused, so the box is never left rowless.
             //
-            // A box that runs a command on its terminal (BOX-160) replaces
-            // the hook shell for any caller, as an attach does: the command
-            // is the box's own first process, not a run's, and a kept shell
-            // would later start in its place.
+            // A box that runs a command on its terminal replaces the hook shell for any caller, as
+            // an attach does. The command is the box's own first process, and a kept shell would
+            // later start in its place.
             let replace = self.host_origin == HostOrigin::Hooks
                 && if entrypoint_run {
                     self.starts_argv().await
@@ -1876,9 +1607,8 @@ impl BoxActor {
                 self.relaunch_row_confirmed = rejoins_row;
             } else {
                 if replace && !entrypoint_run {
-                    // BOX-245: no run exists here. An exec (or a forward)
-                    // needed the box's host, and the box's command on its
-                    // terminal must replace the hook shell first.
+                    // No run exists here. An exec or a forward needed the box's host, and the box's
+                    // command on its terminal must replace the hook shell first.
                     tracing::warn!(
                         box_id = %self.record.id(),
                         "refused the exec: the box runs a command on its terminal, which must \
@@ -1906,17 +1636,14 @@ impl BoxActor {
                 if entrypoint_run {
                     self.clear_ends_with_run().await;
                 }
-                // Same claim as the launch below, for a host this call did
-                // not mint: an exec is about to run in this sandbox, so a
-                // later attach must not replace the shell out from under
-                // it. Without this, a host minted for lifecycle hooks stays
-                // `Hooks` through every exec that reuses it, and the first
-                // interactive attach would respawn it — killing a command
-                // that is still running.
+                // Same claim as the launch below, for a host this call did not mint: an exec is
+                // about to run in this sandbox, so a later attach must not replace the shell out
+                // from under it. Otherwise a host minted for lifecycle hooks stays `Hooks` through
+                // every exec that reuses it, and the first interactive attach would respawn it and
+                // kill a command that is still running.
                 self.host_origin = HostOrigin::Exec;
-                // BOX-245: a command on the terminal still held for an attach
-                // whose binding never came (the attach was refused busy)
-                // starts at this exec, as the first exec starts one.
+                // A command on the terminal still held for an attach whose binding never came (the
+                // attach was refused busy) starts at this exec, as the first exec starts one.
                 self.release_held_program(&host).await;
                 return Ok(host);
             }
@@ -1977,12 +1704,11 @@ impl BoxActor {
             unreachable!("ensure_host returns early on a Draft session");
         };
         *slot = Some(launched);
-        // Minted for an exec: a command is about to run in this sandbox, so a
-        // later attach must not replace it. See [`HostOrigin::Exec`].
+        // A command is about to run in this sandbox, so a later attach must not replace it.
         self.host_origin = HostOrigin::Exec;
         self.publish_host();
-        // BOX-040: a new host started the box's entrypoint. An ended box is
-        // refused above, so no resume reaches this launch.
+        // A new host started the box's entrypoint. An ended box is refused above, so no resume
+        // reaches this launch.
         self.record_started("exec").await;
         if entrypoint_run {
             self.clear_ends_with_run().await;
@@ -2019,12 +1745,9 @@ impl BoxActor {
         if live_hooks_host {
             let starts_argv = self.starts_argv().await;
             if holds_host_row && starts_argv {
-                // Replacing the hook shell ends the box's host-side row
-                // here, and keeping it never starts the entrypoint.
-                // Known gap: a restart of such a box fails closed. Tracked by
-                // https://github.com/gominimal/minimal/issues/3231. A task
-                // run rejoins a standing row in `ensure_host`; a
-                // restart does not do that yet.
+                // Replacing the hook shell ends the box's host-side row here, and keeping it never
+                // starts the entrypoint, so a restart of such a box fails closed. A task run
+                // rejoins a standing row in `ensure_host`, and a restart does not.
                 tracing::warn!(
                     box_id = %self.record.id(),
                     "restart: refused the start: replacing the hook-launched shell would end \
@@ -2209,15 +1932,12 @@ impl BoxActor {
         )
     }
 
-    /// BOX-245: opens the program gate of the slot's host `host` when its
-    /// launch held it for an attach ([`Self::program_held_for_attach`]),
-    /// once. Every other host opened its gate at its launch and is sent
-    /// nothing, so an ordinary attach or exec, a box on pipes and a hook
-    /// shell make no extra round trip to their host. The send is bounded by
-    /// [`HOST_PROBE_TIMEOUT`]: a host whose mailbox stays full keeps its
-    /// hold for the next attach or exec to try again. A host whose loop has
-    /// ended answers at once with an error (its mailbox is closed), and its
-    /// gate went with it.
+    /// Opens the program gate of the slot's host `host` when its launch held it for an attach
+    /// ([`Self::program_held_for_attach`]), once. Every other host opened its gate at its launch
+    /// and is sent nothing, so an ordinary attach or exec, a box on pipes and a hook shell make no
+    /// extra round trip to their host. The send is bounded by [`HOST_PROBE_TIMEOUT`]: a host whose
+    /// mailbox stays full keeps its hold for the next attach or exec to try again. A host whose
+    /// loop has ended answers at once with an error, and its gate went with it.
     pub(super) async fn release_held_program(&mut self, host: &box_runtime::HostHandle) {
         if !std::mem::take(&mut self.program_held_for_attach) {
             return;
@@ -2237,11 +1957,10 @@ impl BoxActor {
         }
     }
 
-    /// Whether a launch of this box that is not for hooks starts a command
-    /// on the box's terminal (BOX-160): the spec names an argv entrypoint
-    /// and sets `io.pty_enabled`, as a start's box of an entry with a run
-    /// command does. A task box's argv runs on pipes and is not one. A spec
-    /// that cannot be read says no.
+    /// Whether a launch of this box that is not for hooks starts a command on the box's terminal:
+    /// the spec names an argv entrypoint and sets `io.pty_enabled`, as a start's box of an entry
+    /// with a run command does. A task box's argv runs on pipes and is not one. A spec that cannot
+    /// be read says no.
     pub(super) async fn starts_command_on_terminal(&mut self) -> bool {
         let on_terminal = match self.held_spec().await {
             Ok(Some(spec)) => spec.pty_enabled,
@@ -2276,31 +1995,26 @@ impl BoxActor {
         #[cfg(test)]
         let launched = mint_attach_seam::apply(*self.record.id(), launched).await;
 
-        // Wire the channel to the freshly launched host. A failure here is
-        // one of two things: the host died in the window between launch and
-        // attach, or it is alive but wedged and its mailbox stayed full past
-        // the attach deadline. The first is surfaced as a spawn failure rather
-        // than leaving a dead, channel-less host — which is why a host whose
-        // loop already ended is never stored. The second must not read as
-        // death: it is the same wedged case the re-attach path refuses with
-        // `SessionBusy`, and the host is stored before refusing, so a retry
-        // reaches it through that path instead of minting a second host over
-        // it, and teardown stops it instead of a dropped `JoinHandle`
-        // detaching a live loop.
+        // A failure here is one of two things. The host died between launch and attach, which is
+        // surfaced as a spawn failure so a dead, channel-less host is never stored. Or the host is
+        // alive but wedged, with its mailbox full past the attach deadline. That must not read as
+        // death: it is the case the re-attach path refuses with `SessionBusy`, and the host is
+        // stored before refusing, so a retry reaches it through that path instead of minting a
+        // second host over it, and teardown stops it instead of a dropped `JoinHandle` detaching a
+        // live loop.
         //
-        // The launch already folded this attach's connection facts into the
-        // shell's environment, so nothing new is passed here: the host holds
-        // them, and an empty map means "no revision", not "no terminal".
+        // The launch already folded this attach's connection facts into the shell's environment, so
+        // nothing new is passed here: the host holds them, and an empty map means "no revision",
+        // not "no terminal".
         let outcome = match launched
             .0
             .attach(channel, sz, box_runtime::ConnectionEnv::new(), session_keys)
             .await
         {
-            // BOX-245: the binding is in place, so a command on the terminal
-            // that the launch held for it starts now, and the client reads
-            // everything it prints. The host takes the release after the
-            // attach, in the order it was sent. Any other launch opened its
-            // gate itself, and its host is sent nothing.
+            // The binding is in place, so a command on the terminal that the launch held for it
+            // starts now, and the client reads everything it prints. The host takes the release
+            // after the attach, in the order it was sent. Any other launch opened its gate itself,
+            // and its host is sent nothing.
             Ok(()) => {
                 self.release_held_program(&launched.0).await;
                 Ok(())
@@ -2334,8 +2048,8 @@ impl BoxActor {
         // here, so nothing may replace it out from under that client.
         self.host_origin = HostOrigin::Interactive;
         self.publish_host();
-        // BOX-040: a new host started the box's entrypoint. On a resume,
-        // `finish_resume` writes `started` after `resumed`.
+        // A new host started the box's entrypoint. On a resume, `finish_resume` writes `started`
+        // after `resumed`.
         if self.resume_in_flight {
             self.resume_attach_minted = true;
         } else {
@@ -2361,28 +2075,22 @@ impl BoxActor {
             .any(|ph| event.script_of(ph.hook()).is_some())
     }
 
-    /// Runs this session's hooks for `event` headlessly, minting a host
-    /// first when none is running.
+    /// Runs this session's hooks for `event` headlessly, minting a host first when none is running.
     ///
-    /// The launch is what makes this reliable. A hook runs *inside* the
-    /// session, so it needs a process whose namespaces it can join, and
-    /// neither teardown transition is guaranteed one: the host slot outlives
-    /// the host process, so a session whose shell has exited still holds a
-    /// handle to a host that can no longer run anything, and a session that
-    /// was never attached may have no host at all. Minting here — the same
-    /// launch [`Self::finalize`] does for activation — covers both, and a
-    /// session whose shell is still up (the ctrl-w detach, a destroy from a
-    /// second terminal) reuses it rather than starting a second one.
+    /// A hook runs inside the session, so it needs a process whose namespaces it can join, and
+    /// neither teardown transition is guaranteed one. The host slot outlives the host process, so a
+    /// session whose shell has exited still holds a handle to a host that can no longer run
+    /// anything, and a session that was never attached may have no host at all. Minting here covers
+    /// both, and a session whose shell is still up (the ctrl-w detach, a destroy from a second
+    /// terminal) reuses it.
     ///
-    /// Best effort, and *bounded*: a teardown that cannot run its hooks
-    /// still happens, so every failure is logged, none is propagated, and
-    /// nothing here may block indefinitely — see [`HOOK_LAUNCH_TIMEOUT`].
-    /// Activation is the exception and keeps its own path in
-    /// [`Self::finalize`] — a failed activate hook aborts the activation
-    /// rather than being logged past.
+    /// Best effort and bounded: a teardown that cannot run its hooks still happens, so every
+    /// failure is logged and none is propagated, and nothing here may block indefinitely (see
+    /// [`HOOK_LAUNCH_TIMEOUT`]). Activation keeps its own path in [`Self::finalize`], where a
+    /// failed activate hook aborts the activation.
     ///
-    /// Returns the outcomes of the hooks that ran, for a caller that
-    /// reports them (destroy does); empty when none could.
+    /// Returns the outcomes of the hooks that ran, for a caller that reports them (destroy does).
+    /// Empty when none could.
     pub(super) async fn run_hooks_headless(
         &mut self,
         event: crate::hooks::HookEvent,
@@ -2390,17 +2098,14 @@ impl BoxActor {
         if !self.has_hooks_for(event) {
             return Vec::new();
         }
-        // `Attached`, not `Activating`: both transitions only happen once the
-        // session is `Active`, so neither has reason to skip the status gate.
-        // A session torn down before it activated (an aborted finalize leaves
-        // it `Materializing`) is refused here and skips its hooks — teardown
-        // for setup that never completed.
+        // `Attached`, not `Activating`: both transitions only happen once the session is `Active`.
+        // A session torn down before it activated (an aborted finalize leaves it `Materializing`)
+        // is refused here and skips its hooks.
         //
-        // Timed out rather than simply awaited: this runs on the destroy
-        // path, and building a sandbox reaches the filesystem, the package
-        // cache, and (for an own-IP session) the network switch. A session
-        // must always be destroyable, so a launch that wedges has to cost
-        // its hooks rather than the whole teardown.
+        // Timed out because this runs on the destroy path, and building a sandbox reaches the
+        // filesystem, the package cache and, for an own-IP session, the network switch. A session
+        // must always be destroyable, so a launch that wedges has to cost its hooks rather than the
+        // whole teardown.
         match tokio::time::timeout(
             HOOK_LAUNCH_TIMEOUT,
             self.launch_host_for_hooks(LaunchPhase::Attached),
@@ -2428,21 +2133,17 @@ impl BoxActor {
         run_session_hooks(&self.inner, &self.record, event).await
     }
 
-    /// Launch the session host so lifecycle hooks have namespaces to
-    /// join, and keep it as the session's host.
+    /// Launches the session host so lifecycle hooks have namespaces to join, and keeps it as the
+    /// session's host.
     ///
-    /// Headless: there is no client channel, no PTY negotiated, and no
-    /// forwarded locale — neither the activating RPC nor a departing
-    /// binding is an attach. The window size is a placeholder the first
-    /// real attach replaces.
+    /// Headless: there is no client channel, no PTY negotiated, and no forwarded locale. The window
+    /// size is a placeholder the first real attach replaces.
     ///
-    /// A host that is still *running* (an attach raced the finalize; a
-    /// ctrl-w detach left the shell up) is left alone. A dead one is
-    /// replaced rather than reused: the slot outlives the process, so a
-    /// session whose shell exited still holds a handle to a host that can no
-    /// longer run anything — which is exactly the state a detach hook meets
-    /// on the shell-exit path. Mirrors [`Self::ensure_host`]'s liveness
-    /// check for the same reason.
+    /// A host that is still running (an attach raced the finalize, or a ctrl-w detach left the
+    /// shell up) is left alone. A dead one is replaced rather than reused, because the slot
+    /// outlives the process: a session whose shell exited still holds a handle to a host that can
+    /// no longer run anything, which is the state a detach hook meets on the shell-exit path.
+    /// Mirrors [`Self::ensure_host`]'s liveness check.
     pub(super) async fn launch_host_for_hooks(
         &mut self,
         phase: LaunchPhase,
@@ -2478,9 +2179,7 @@ impl BoxActor {
                 box_runtime::AttachEnv::default(),
                 None,
                 phase,
-                // This launch exists only so the hooks have namespaces to
-                // join — a hook run, not a session start. See
-                // [`BoxActor::launch_host`].
+                // A hook run, not a session start.
                 true,
             )
             .await
@@ -2492,9 +2191,8 @@ impl BoxActor {
             unreachable!("a headless hook launch only reaches here from the Active state");
         };
         *host = Some(launched);
-        // Minted for hooks, with no terminal to describe: an interactive
-        // attach may replace this shell rather than inherit its blank `TERM`.
-        // See [`HostOrigin::Hooks`].
+        // Minted for hooks, with no terminal to describe: an interactive attach may replace this
+        // shell rather than inherit its blank `TERM`.
         self.host_origin = HostOrigin::Hooks;
         self.publish_host();
         Ok(())
@@ -2522,25 +2220,14 @@ fn stop_signal_name(signal: i32) -> &'static str {
 /// after SIGTERM before it sends SIGHUP. An interactive shell ignores
 /// SIGTERM and ends on SIGHUP, as on a closed terminal. A shell that ends on
 /// SIGTERM inside this wait records SIGTERM.
-///
-/// Interim: the SIGHUP step is the short-term option (a) of
-/// gominimal/arch#201. It is not part of the design's stop, which is
-/// SIGTERM, the grace period, then SIGKILL. A timeout (`time_out_box`)
-/// uses the step too. gominimal/minimal#3741 removes it, when an
-/// init runs in front of the session shell.
 const SHELL_HUP_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What a box runs as its entrypoint, as a stop reads it: the stop's
 /// signals depend on it.
-///
-/// Interim: only the SIGHUP step of a stop and a timeout reads it. That
-/// step is the short-term option (a) of gominimal/arch#201, not part of the
-/// design's SIGTERM, grace period, SIGKILL stop. `time_out_box`
-/// uses it too. gominimal/minimal#3741 removes the step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntrypointKind {
-    /// The box's login shell, a session's entrypoint, or a program the entry
-    /// names on the box's terminal (BOX-160), which may be a shell itself.
+    /// The box's login shell, a session's entrypoint, or a program the entry names on the box's
+    /// terminal, which may be a shell itself.
     Shell,
     /// A program the spec names on pipes, such as a task box's relay.
     Program,
@@ -2565,10 +2252,9 @@ impl EntrypointKind {
         }
     }
 
-    /// The kind of entrypoint of a box whose held spec is `held`. `None` is
-    /// a spec never read: that box is a `Program`, so its stop sends no
-    /// interim SIGHUP. `Some(None)` is a box filed with
-    /// no spec, which starts its shell.
+    /// The kind of entrypoint of a box whose held spec is `held`. `None` is a spec never read: that
+    /// box is a `Program`, so its stop sends no SIGHUP. `Some(None)` is a box filed with no spec,
+    /// which starts its shell.
     pub(crate) fn of_held(held: Option<Option<&mfile::spec::BoxSpec>>) -> Self {
         match held {
             None => Self::Program,
@@ -2577,7 +2263,6 @@ impl EntrypointKind {
     }
 }
 
-/// The names of `signals`, in order, for the log and the span.
 pub(super) fn signal_names(signals: &[i32]) -> Vec<&'static str> {
     signals.iter().map(|s| stop_signal_name(*s)).collect()
 }
@@ -2593,12 +2278,9 @@ fn timeout_grace(box_id: &boxes::SessionId) -> std::time::Duration {
     STOP_GRACE
 }
 
-/// What a stop's signals did to the box.
 #[derive(Debug)]
 pub(crate) struct StopOutcome {
-    /// How the box ended, as its record stores it.
     pub(crate) ending: boxes::core::record::StopEnding,
-    /// The signals the stop sent, in order.
     pub(crate) sent: Vec<i32>,
     /// The host's runtime loop, when it did not end inside
     /// [`HOST_PROBE_TIMEOUT`] after the last signal. The caller stops it.
@@ -2736,14 +2418,7 @@ pub(crate) async fn stop_task_containers(
 /// every process in the box. The shell then ends inside the grace period,
 /// and the ending stores SIGHUP. An entrypoint that handles neither keeps
 /// running through the grace period. The SIGKILL then ends it, and the
-/// ending stores SIGKILL. BOX-013 asks for that order: SIGTERM, the grace
-/// period, then SIGKILL to what still runs.
-///
-/// Interim: the SIGHUP step is the short-term option (a) of
-/// gominimal/arch#201. It is not part of the design's SIGTERM, grace period,
-/// SIGKILL stop. The timeout path (`time_out_box`) uses it too.
-/// gominimal/minimal#3741 removes it, when an init runs in front of the
-/// session shell. Then `kind` goes too.
+/// ending stores SIGKILL.
 pub(crate) async fn stop_box_processes(
     box_id: boxes::SessionId,
     processes: Option<box_runtime::BoxProcesses>,
@@ -2875,8 +2550,6 @@ pub(crate) async fn stop_box_processes(
     }
 }
 
-/// The `data` of the `exited` event a stop records: the reason,
-/// and the exit code or the signal the record stores.
 pub(crate) fn stopped_event_data(
     ending: boxes::core::record::StopEnding,
 ) -> boxes::events::EventData {
@@ -2892,20 +2565,14 @@ pub(crate) fn stopped_event_data(
     data
 }
 
-/// The key of an `exited` event's `data` that names the ending reason of
-/// the stop half of a restart. Its one value is
-/// [`STOPPED_BY_RESTART`]. The `reason` key stays `stopped`, as BOX-011
-/// gives it for every stopped record, and a plain stop writes no such key.
-/// A client that reads the box `stopped` after its attach ended reads this
-/// key, so it names the restart before the restart's start runs.
+/// The key of an `exited` event's `data` that names the ending reason of the stop half of a
+/// restart. Its one value is [`STOPPED_BY_RESTART`]. The `reason` key stays `stopped` for every
+/// stopped record, and a plain stop writes no such key. A client that reads the box `stopped` after
+/// its attach ended reads this key, so it names the restart before the restart's start runs.
 pub(crate) const STOPPED_BY: &str = "stopped_by";
 
-/// The value of [`STOPPED_BY`] for the stop half of a restart.
 pub(crate) const STOPPED_BY_RESTART: &str = "restart";
 
-/// The `data` of the `exited` event the stop that `end` names records:
-/// [`stopped_event_data`], plus the `restart` ending reason for the stop
-/// half of a restart.
 fn ending_event_data(
     ending: boxes::core::record::StopEnding,
     end: box_runtime::BoxEnd,
@@ -2918,12 +2585,10 @@ fn ending_event_data(
 }
 
 impl BoxActor {
-    /// The kind of entrypoint the box's host runs, from the spec its launch
-    /// read. A launch reads the spec before it starts a host, so a box with
-    /// a host holds it. A box whose spec was never read is a `Program`: a
-    /// stop that cannot decide sends the design's SIGTERM, grace period,
-    /// SIGKILL and no interim SIGHUP. A box filed with
-    /// no spec starts its shell, so it is a `Shell`.
+    /// The kind of entrypoint the box's host runs, from the spec its launch read. A launch reads
+    /// the spec before it starts a host, so a box with a host holds it. A box whose spec was never
+    /// read is a `Program`, so its stop sends no SIGHUP. A box filed with no spec starts its shell,
+    /// so it is a `Shell`.
     fn entrypoint_kind(&self) -> EntrypointKind {
         EntrypointKind::of_held(self.held_spec.as_ref().map(|spec| spec.as_deref()))
     }
@@ -2998,9 +2663,9 @@ impl BoxActor {
             BoxInner::Draft { .. } => None,
         };
         self.publish_host();
-        // BOX-037: the timeout ended the processes and could not write the
-        // `exited` record. `launch_host` refuses while it is unrecorded, so
-        // no process runs, and this stop writes the timeout's ending.
+        // The timeout ended the processes and could not write the `exited` record. `launch_host`
+        // refuses while it is unrecorded, so no process runs, and this stop writes the timeout's
+        // ending.
         if launched.is_none()
             && let Some(ending) = self.unrecorded_exit
         {
@@ -3025,9 +2690,8 @@ impl BoxActor {
             // unrecorded ending, its processes run now. This stop signals
             // them, and the record keeps how they ended.
             (_, Some((host, task))) => {
-                // BCLI-068: the host knows of the stop or the restart before
-                // any signal, so an attached client is told the box was
-                // stopped or restarted, and sees no shell-exit prompt.
+                // The host knows of the stop or the restart before any signal, so an attached
+                // client is told the box was stopped or restarted, and sees no shell-exit prompt.
                 host.announce_end(end).await;
                 // The task containers first, relay still up: the
                 // task's exit reaches the box, and what the entrypoint then
@@ -3098,8 +2762,7 @@ impl BoxActor {
         }
         self.unrecorded_stop = None;
         let state = boxes::core::record::RecordState::Stopped(ending);
-        // BOX-040: the record left `running`, so the next start writes
-        // `started` again.
+        // The record left `running`, so the next start writes `started` again.
         self.started_recorded = false;
         tracing::info!(
             box_id = %box_id,
@@ -3258,7 +2921,6 @@ impl BoxActor {
         ))
     }
 
-    /// Sets the box's record to `stopped` with `ending`.
     async fn write_stopped_record(
         &self,
         ending: boxes::core::record::StopEnding,
@@ -3276,7 +2938,6 @@ mod quic443_cohort_tests {
     use boxes::{BoxId, HostIpEnforcement, NetworkMode, Record};
     use sandbox::config::Verdict;
 
-    /// A launched `host_ip` box's record: `quic443` is its declared stance.
     fn host_ip_record(quic443: Option<boxes::core::bep::Quic443>) -> Record {
         Record {
             id: BoxId::mint(),
@@ -3314,13 +2975,6 @@ mod quic443_cohort_tests {
         }
     }
 
-    /// BEP-083 over the launch and stop paths: on a VM host, the own leaf
-    /// of a host-address box that declares a credentialed upstream is in
-    /// the lane set while it runs, and a member that declares none is never
-    /// in it. While the cohort blocks UDP 443, the lane member stays in its
-    /// own leaf, and its own leaf is in the blocked-leaves set. The
-    /// lane-less member moves into the blocked leaf. On a native host the
-    /// lane is not in effect, and the set stays empty.
     #[test]
     fn lane_less_cohort_member_stays_out_of_the_proxy_lane_set() {
         use boxes::core::bep::Quic443;
@@ -3408,9 +3062,6 @@ mod quic443_cohort_tests {
         );
     }
 
-    /// BEP-018 over the launch and stop paths: a blocking launch puts the
-    /// own leaf of every host-address member in the blocked-leaves set,
-    /// and its stop takes them all out again.
     #[test]
     fn cohort_flip_puts_member_leaves_in_the_blocked_set_over_launch_and_stop() {
         use boxes::core::bep::Quic443;
@@ -3461,9 +3112,6 @@ mod quic443_cohort_tests {
         assert_eq!(moves.where_is(100), plain_leaf);
     }
 
-    /// The set changes run the helper through `sudo -n`, and a refusal
-    /// comes back as an error with what the helper said, so the cohort
-    /// leaves the leaf unrecorded and the box keeps running.
     #[test]
     fn cohort_flip_puts_member_leaves_in_the_blocked_set_through_sudo_n() {
         use std::os::unix::fs::PermissionsExt;
@@ -3504,10 +3152,6 @@ mod quic443_cohort_tests {
         assert!(super::run_quic443_leaf_helper(&missing, helper, "add", leaf).is_err());
     }
 
-    /// BEP-018 over the launch and stop paths: a cohort with one blocked
-    /// member has every member's processes in the blocked leaf the table
-    /// rejects UDP 443 from, and when that member stops they go back to
-    /// their own leaves, where UDP 443 leaves again.
     #[test]
     fn host_ip_cohort_join_block_leave_drives_the_rule() {
         use boxes::core::bep::Quic443;
@@ -3538,21 +3182,17 @@ mod quic443_cohort_tests {
             leaf
         };
 
-        // An `auto` box with no grant resolves to allowed: nothing moves.
         let plain = host_ip_record(None);
         let plain_leaf = launch(&plain, 100);
         assert!(!cohort.lock().unwrap().blocked());
         assert_eq!(moves.where_is(100), plain_leaf);
 
-        // A `block` box joins: the whole cohort moves into the blocked leaf.
         let strict = host_ip_record(Some(Quic443::Block));
         launch(&strict, 200);
         assert!(cohort.lock().unwrap().blocked());
         assert_eq!(moves.where_is(100), blocked_leaf);
         assert_eq!(moves.where_is(200), blocked_leaf);
 
-        // A box that joins a blocked cohort moves at once, and a process
-        // forked while blocked is born in the blocked leaf.
         let late = host_ip_record(Some(Quic443::Allow));
         let late_leaf = launch(&late, 300);
         assert_eq!(moves.where_is(300), blocked_leaf);
@@ -3560,7 +3200,6 @@ mod quic443_cohort_tests {
         moves.fork(101, 102);
         assert_eq!(moves.where_is(102), blocked_leaf);
 
-        // An own-address box shares no address and joins nothing.
         let mut own = host_ip_record(Some(Quic443::Block));
         own.network = NetworkMode::OwnIp;
         own.host_ip_enforcement = None;
@@ -3572,8 +3211,6 @@ mod quic443_cohort_tests {
             "only the host-address box blocks"
         );
 
-        // The blocking member stops: everyone else goes home, the forked
-        // processes with their box.
         moves.kill(200);
         leave_quic443_cohort(&strict.id.to_string(), &cohort, &moves);
         assert!(!cohort.lock().unwrap().blocked());
@@ -3582,14 +3219,10 @@ mod quic443_cohort_tests {
         assert_eq!(moves.where_is(102), plain_leaf);
         assert_eq!(moves.where_is(300), late_leaf);
 
-        // A box that never joined changes nothing when it stops.
         leave_quic443_cohort(&own.id.to_string(), &cohort, &moves);
         assert!(!cohort.lock().unwrap().blocked());
     }
 
-    /// BEP-018, review finding 4370595764: a launch that cannot place the
-    /// cohort under its block fails, and the box that asked for the block
-    /// leaves the cohort again, so nobody stays half moved.
     #[test]
     fn host_ip_cohort_join_block_leave_drives_the_rule_or_fails_the_launch() {
         use boxes::core::bep::Quic443;
@@ -3616,7 +3249,6 @@ mod quic443_cohort_tests {
         )
         .expect("nothing to place");
 
-        // This host's tree has no blocked leaf: the blocked box fails.
         let strict = host_ip_record(Some(Quic443::Block));
         let strict_leaf =
             sandbox::classifier::create_box_leaf(root, &strict.id.to_string(), Verdict::Allow)
@@ -3643,7 +3275,6 @@ mod quic443_cohort_tests {
             "the refusal says what failed and why: {refusal}"
         );
 
-        // The leaf is there, but the other member's process cannot move.
         let blocked_leaf = quic443_blocked_leaf(root);
         std::fs::create_dir(&blocked_leaf).unwrap();
         moves.refused.lock().unwrap().insert(100);
@@ -3663,12 +3294,6 @@ mod quic443_cohort_tests {
         assert_eq!(moves.where_is(100), plain_leaf, "the member stays home");
     }
 
-    /// BEP-018 over the exit path: the only blocked member's shell exits on
-    /// its own, with no Stop and no destroy. Its host's loop ends, the box
-    /// leaves the cohort, and the other member's processes go home, where
-    /// UDP 443 leaves again. A loop of a launch that a later launch replaced
-    /// changes nothing when it ends, and an abort of the watched handle
-    /// still reaches the loop.
     #[tokio::test]
     async fn host_ip_cohort_shell_exit_leaves_and_lifts_the_block() {
         use super::{
@@ -3742,8 +3367,6 @@ mod quic443_cohort_tests {
         assert!(cohort.lock().unwrap().blocked());
         assert_eq!(moves.where_is(100), blocked_leaf);
 
-        // The blocked member's shell exits on its own: its loop ends with
-        // the shell's code, and the block lifts with no Stop.
         moves.kill(200);
         strict_exit.send(0).unwrap();
         assert_eq!(strict_task.await.unwrap().unwrap().code, 0);
@@ -3751,8 +3374,6 @@ mod quic443_cohort_tests {
         assert_eq!(cohort.lock().unwrap().blocking_members().count(), 0);
         assert_eq!(moves.where_is(100), plain_leaf, "UDP 443 leaves again");
 
-        // A relaunch of the blocked box replaces a loop that ends late: the
-        // late end leaves the relaunch's block in place.
         let (_, stale_exit, stale_task) = launch(&strict, 300);
         moves.kill(300);
         let (_, mut relaunch_exit, relaunch_task) = launch(&strict, 400);
@@ -3765,8 +3386,6 @@ mod quic443_cohort_tests {
         );
         assert_eq!(moves.where_is(100), blocked_leaf);
 
-        // An abort of the watched handle reaches the loop, as a stop's
-        // abort did before the watcher, and leaves the cohort to the stop.
         relaunch_task.abort();
         assert!(relaunch_task.await.unwrap_err().is_cancelled());
         tokio::time::timeout(std::time::Duration::from_secs(5), relaunch_exit.closed())
@@ -3774,8 +3393,6 @@ mod quic443_cohort_tests {
             .expect("the loop under the watcher is aborted too");
         assert!(cohort.lock().unwrap().blocked(), "the stop's to lift");
 
-        // A loop that panics still ends the launch: the box leaves before
-        // the panic reaches the watched handle, and the block lifts.
         let (_, panic_exit, panic_task) = launch(&strict, 500);
         assert_eq!(moves.where_is(100), blocked_leaf);
         moves.kill(500);
@@ -3786,12 +3403,6 @@ mod quic443_cohort_tests {
         plain_task.abort();
     }
 
-    /// BEP-018 and BEP-083 on the root daemon's path: `run_leaf_set_nft`
-    /// hands `nft` the element for the leaf's path below the mount, in the
-    /// lane set for a lane verb and in the blocked-leaves set for `add` and
-    /// `remove`. It refuses a leaf that is not below the mount, a verb the
-    /// helper does not know, and an add of a leaf that is not a directory,
-    /// without running `nft`.
     #[test]
     fn root_leaf_set_change_runs_nft_on_the_named_set() {
         use crate::net::classifier::{nft_calls, recording_nft};
@@ -3863,9 +3474,8 @@ mod quic443_cohort_tests {
     }
 }
 
-/// Test-only: fails the launch of a restart of a box, once,
-/// before it starts anything, so a test can see what a failed start leaves.
-/// Keyed by box id, so tests running beside each other keep their own.
+/// Fails the restart launch of a box once, before it starts anything. Keyed by box id, so tests
+/// running beside each other keep their own.
 #[cfg(test)]
 pub(crate) mod restart_launch_seam {
     use std::collections::HashSet;
@@ -3875,7 +3485,6 @@ pub(crate) mod restart_launch_seam {
 
     static SEEDED: Mutex<Option<HashSet<SessionId>>> = Mutex::new(None);
 
-    /// Makes the next restart launch of `id` fail.
     pub(crate) fn fail_next(id: SessionId) {
         SEEDED
             .lock()
@@ -3910,7 +3519,6 @@ pub(crate) mod run_end_revoke_seam {
             .push(id);
     }
 
-    /// Whether the run of `id` was reported as ended.
     pub(crate) fn revoked(id: SessionId) -> bool {
         REVOKED
             .lock()

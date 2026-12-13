@@ -1,9 +1,6 @@
-//! SSH `exec` request handling: Launching tasks defined in the session,
-//! git recieve-pack, and launching side ops.
+//! SSH `exec` request handling: tasks, git receive-pack and upload-pack, and commands in the box.
 //!
-//! Process spawning is abstracted via the [`Exec`] / [`Process`] traits
-//! so the bridge logic can be exercised with a mock in tests without
-//! going through `tokio::process` or russh.
+//! Process spawning goes through the [`Exec`] and [`Process`] traits, so tests can use a mock.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,8 +33,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-// Every task this module spawns carries the caller's span: the
-// clippy `disallowed-methods` for the crate names tokio's own spawn.
+// Carries the caller's span into the spawned task. Clippy `disallowed-methods` bans tokio's own
+// spawn.
 use crate::traced::spawn;
 
 use diagnostics::redact::{scrub_argv, scrub_secrets};
@@ -61,16 +58,9 @@ use git::*;
 pub use process::*;
 use run::*;
 
-/// "What to run." Turns into a [`Stream`] of one or more process
-/// spawns, run back-to-back.
-///
-/// Modelling as a `Stream` rather than a two-trait `IntoIter`/`Iter`
-/// split is a deliberate choice: an impl that needs stateful resources
-/// to outlive every spawned process keeps them on the stream's state.
-/// Trivial impls like [`TokioExec`] use [`stream::once`].
-///
-/// Setup errors and per-spawn errors both surface as `Err` items in the
-/// stream; the bridge handles them uniformly.
+/// What to run: a [`Stream`] of one or more process spawns, run back-to-back.
+/// Setup errors and per-spawn errors both surface as `Err` items. An impl whose resources must
+/// outlive every spawned process keeps them on the stream's state.
 pub trait Exec: Send + 'static {
     /// What the bridge does with input arriving after the current command
     /// closed its stdin: dropped for a single program, kept for the next in
@@ -123,25 +113,11 @@ pub trait Process: Send + 'static {
 
 /// Handles a request to run a program on an SSH channel.
 ///
-/// Looks up the target session via the `MINIMAL_SESSION_ID` env var the
-/// client previously set on this channel, fetches its workspace, accepts the
-/// request, and spawns an async task to take over the
-/// channel for the lifetime of the conversation.
-///
-/// Accepted forms are:
-///  * `git-receive-pack min://<session ID>` - handles a git receive-pack, routing
-///    with the trailing session ID. Matched before the vocabulary below, and
-///    not part of it: git speaks the pack protocol, not exec requests.
-///  * `git-upload-pack min://<session ID>` - handles a git upload-pack, routing
-///    with the trailing session ID the same way.
-///  * a [`minimald_rpc::exec::ExecRequest`], which is where the rest of the
-///    vocabulary is defined. The daemon-serviced forms — `min://task/run`,
-///    `min://package/build` and `min://check` — are each routed via a
-///    `MINIMAL_SESSION_ID` env var that must be set on the channel by the
-///    client. `min://shell` and `min://argv` are handed to the session.
-///  * anything else: a shell command for the session. Nothing about a
-///    command's text routes it, so a session command can never be mistaken
-///    for one of the daemon's own.
+/// `git-receive-pack min://<session ID>` and `git-upload-pack min://<session ID>` are matched
+/// first and route by the trailing session ID, because git speaks the pack protocol, not exec
+/// requests. Every other form routes by the `MINIMAL_SESSION_ID` env var that the client sets on
+/// the channel, and is parsed as a [`minimald_rpc::exec::ExecRequest`]. Nothing about a command's
+/// text routes it, so a session command is never mistaken for one of the daemon's own forms.
 pub(crate) async fn handle_exec(
     argv: &[u8],
     serv: ServerStateHandle,
@@ -190,9 +166,8 @@ pub(crate) async fn handle_exec(
         return Ok(());
     };
 
-    // The exec span (which adopts the client's TRACEPARENT) is opened before
-    // the session lookup, so the manager's GetSession is a child of the
-    // caller's trace instead of a root of its own.
+    // Opened before the session lookup so the manager's GetSession is a child of the caller's
+    // trace.
     let (span, traceparent) = exec_span(&config, session_id, &argv);
     let trace_env = minimald_rpc::taskenv::trace_env(
         mlog::otel::exporting(),
@@ -208,11 +183,9 @@ pub(crate) async fn handle_exec(
         Ok(Some(h)) => h,
         Ok(None) => {
             tracing::warn!(%session_id, "execution request rejected: unknown session");
-            // A command for a box removed while its exec was on the way is
-            // accepted and answered, so the client gets a status and its
-            // channel closes. Any other form is refused at the
-            // request layer: a wait or an attach answered with a status
-            // would read as the exec's own end.
+            // A command for a box removed while its exec was on the way is answered, so the client
+            // gets a status and its channel closes. Any other form is refused, because a wait or
+            // an attach answered with a status would read as the exec's own end.
             if names_a_command(&argv) {
                 answer_box_removed(session, id, channel)?;
             } else {
@@ -227,33 +200,24 @@ pub(crate) async fn handle_exec(
         }
     };
 
-    // Logged for every accepted form, before the dispatch that decides which
-    // one it is: an operator reading the log should see what a client asked to
-    // run, whether it was serviced by the daemon, handed to the session, or
-    // refused below. The command is scrubbed so a credential passed as an
-    // argument never lands in the log verbatim. For a client that opted out
-    // of telemetry the line says so and carries no command at all: the log
-    // exporter would otherwise ship the one record of what it ran.
+    // Logged before dispatch, so the log shows what a client asked to run even when the request
+    // is refused below. A client that opted out of telemetry gets no command in the line, because
+    // the log exporter would ship it.
     if minimald_rpc::trace::opted_out(&config.env_vars) {
         tracing::info!(%session_id, telemetry = OPT_OUT, "exec request (command not recorded)");
     } else {
         tracing::info!(%session_id, command = %logged_command(&argv), "exec request");
     }
 
-    // Parsed, never sniffed. The vocabulary in `minimald_rpc::exec` is the only
-    // way to ask for one of the daemon's own forms, so a session command can no
-    // longer be mistaken for one — `min --version` names the session's `min`
-    // and reaches it, where the old `strip_prefix("min ")` claimed and refused
-    // it.
+    // The vocabulary in `minimald_rpc::exec` is the only way to ask for one of the daemon's own
+    // forms, so `min --version` names the session's `min` and reaches it.
     let request = match minimald_rpc::exec::ExecRequest::parse(&argv) {
         Ok(request) => request,
         Err(e) => {
             tracing::warn!(%session_id, error = %e, "execution request rejected");
-            // Accept-then-report, as the bad-flag path does: a bare
-            // `channel_failure` would reach the client as an opaque "exec
-            // request failed" with none of the detail the error carries.
-            // A request only an older `min` sends gets the version-skew
-            // text: this daemon no longer serves it.
+            // Accept then report: a bare `channel_failure` would reach the client as an opaque
+            // "exec request failed" with none of the detail the error carries. A request only an
+            // older `min` sends gets the version-skew text.
             let reason = match e {
                 minimald_rpc::exec::ExecParseError::OlderClient => {
                     minimald_rpc::older_client_skew_message(version::VERSION)
@@ -270,9 +234,8 @@ pub(crate) async fn handle_exec(
 
     use minimald_rpc::exec::ExecRequest;
 
-    // A channel terminal serves only the forms that relay a terminal: a tty
-    // exec takes its size, and an attach resumes one. Every other form has
-    // pipes for stdio, as before.
+    // Only a tty exec (which takes the terminal's size) and an attach (which resumes one) relay a
+    // terminal. Every other form has pipes for stdio.
     let takes_terminal = match &request {
         ExecRequest::Exec(spec) => spec.mode == ExecMode::Tty,
         ExecRequest::ExecAttach(_) => true,
@@ -284,9 +247,8 @@ pub(crate) async fn handle_exec(
         return Ok(());
     }
 
-    // A command for the box runs only in a running box, and every one gets
-    // an exec id, whatever its mode. The id and the mode ride on
-    // the exec span, so every record the exec emits names them.
+    // A command for the box runs only in a running box, and gets an exec id whatever its mode.
+    // The id and the mode ride on the exec span.
     let mode = match &request {
         ExecRequest::Shell(_) | ExecRequest::Argv(_) => Some(ExecMode::Attached),
         ExecRequest::Exec(spec) => Some(spec.mode),
@@ -319,8 +281,7 @@ pub(crate) async fn handle_exec(
             });
             return Ok(());
         }
-        // BOX-153: a box whose stored spec sets `[io] exec_enabled = false`
-        // takes no command, in any mode.
+        // A box whose stored spec sets `[io] exec_enabled = false` takes no command, in any mode.
         let gate = match ExecBox::of(&session_handle).instrument(span.clone()).await {
             Ok(exec_box) => exec_box.exec_gate(),
             Err(e) => {
@@ -394,10 +355,9 @@ pub(crate) async fn handle_exec(
                 session.channel_failure(id)?;
                 return Ok(());
             }
-            // A task's `env_vars`, resolved by the client against the invoking
-            // shell and carried on the channel environment (#585), plus the
-            // exec span's TRACEPARENT on opt-in: a `min` the task
-            // runs joins the caller's trace.
+            // A task's `env_vars`, resolved by the client against the invoking shell and carried
+            // on the channel environment, plus the exec span's TRACEPARENT on opt-in so a `min`
+            // the task runs joins the caller's trace.
             let task_env = minimald_rpc::taskenv::with_trace(
                 minimald_rpc::taskenv::from_channel_env(&config.env_vars),
                 trace_env.clone(),
@@ -489,8 +449,6 @@ pub(crate) async fn handle_exec(
         }
         ExecRequest::ExecAttach(exec_id) => {
             session.channel_success(id)?;
-            // The keys the client negotiated, as a box attach reads them.
-            // A client that sent none gets the default keys.
             let keys = boxes::keys::SessionKeys::from_env(&config.env_vars).validated_or_default();
             spawn(
                 serve_exec_attach(channel, session_handle, session_id, exec_id, keys)
@@ -510,9 +468,7 @@ pub(crate) async fn handle_exec(
     Ok(())
 }
 
-/// Whether `argv` asks to run a command in the box: a shell command, an
-/// argv, or an exec. The daemon's other forms wait for, attach
-/// to or read an exec, or run a task.
+/// Whether `argv` asks to run a command in the box: a shell command, an argv, or an exec.
 fn names_a_command(argv: &str) -> bool {
     use minimald_rpc::exec::ExecRequest;
     matches!(
@@ -523,8 +479,7 @@ fn names_a_command(argv: &str) -> bool {
 
 /// Accepts the exec on channel `id` and answers it with
 /// [`minimald_rpc::exec::BOX_REMOVED_TEXT`] and its status, for a box that
-/// was removed before the command started. The answer closes the
-/// channel, so the client does not wait on it.
+/// was removed before the command started. The answer closes the channel.
 fn answer_box_removed(
     session: &mut Session,
     id: ChannelId,
@@ -546,7 +501,6 @@ fn answer_box_removed(
 /// The exit status of an exec that the box's spec refuses.
 pub(crate) const EXEC_DISABLED_STATUS: u32 = 5;
 
-/// The refusal of an exec into a box whose spec turns exec off.
 pub(crate) fn exec_disabled_message(box_label: &str) -> String {
     format!("box {box_label} does not run commands: its spec sets [io] exec_enabled = false.\n")
 }
@@ -589,12 +543,10 @@ async fn run_attached_exec(
         principal: conn_username.clone(),
         argv: argv.clone(),
     };
-    // BOX-151: an attached exec is known by its id while it runs, so a stop
-    // or a wait by that id finds it. It has no transcript. The path only
-    // ties the entry to the box's directory, which a reap removes.
-    // The stop is registered before the entry, and both before
-    // `exec_started`. A stop of the id that a follower of the events sees
-    // first then finds the exec and ends it.
+    // An attached exec is known by its id while it runs, so a stop or a wait by that id finds it.
+    // It has no transcript. The path only ties the entry to the box's directory, which a reap
+    // removes. The stop is registered before the entry, and both before `exec_started`, so a stop
+    // of the id that a follower of the events sees first finds the exec and ends it.
     let stop = register_stop(&exec_id);
     let entry = exec_box.as_ref().map(|exec_box| {
         let transcript = boxes::store::exec_transcript_path(&exec_box.dir, exec_id.as_str());
@@ -725,8 +677,8 @@ async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: Ma
     .await;
     match started {
         Ok(entry) => answer_exec(channel, format!("{}\n", entry.id).as_bytes(), b"", 0).await,
-        // A removal that began after the request was taken leaves the start
-        // without a box: answered as the box removed, as before the gate.
+        // A removal that began after the request was taken leaves the start without a box, so it
+        // is answered as the box removed.
         Err(error) if session.is_destroying() => {
             tracing::warn!(%exec_id, mode = mode.name(), %error, "exec: the box was removed before the command started");
             answer_exec(
@@ -745,8 +697,8 @@ async fn start_and_answer(session: BoxHandle, channel: Channel<Msg>, request: Ma
 }
 
 /// The line an exec whose command could not start writes on stderr. A box
-/// whose command cannot replace its hook shell (BOX-245) is refused in plain
-/// words, without the spawn-failure prefix.
+/// whose command cannot replace its hook shell is refused in plain words, without the
+/// spawn-failure prefix.
 fn exec_start_failure(error: &io::Error) -> String {
     if crate::box_actor::CommandBehindHookShell::is_io(error) {
         return format!(
@@ -757,12 +709,9 @@ fn exec_start_failure(error: &io::Error) -> String {
     format!("the command could not start in the box: {error}\n")
 }
 
-/// Accepts the channel and reports an exec request the daemon cannot serve on
-/// the SSH stderr stream, then exits non-zero. A bare `channel_failure` would
-/// reach the client only as an opaque "exec request failed", so — mirroring the
-/// accept-then-report shape `run_check_exec` uses for a bad flag — this relays
-/// the parse error, which already names the form asked for and lists the ones
-/// this daemon serves. The command is still refused; nothing is spawned.
+/// Accepts the channel, writes the reason an exec request cannot be served to the SSH stderr
+/// stream, then exits non-zero. A bare `channel_failure` would reach the client only as an opaque
+/// "exec request failed". Nothing is spawned.
 async fn reject_unsupported_exec(channel: Channel<Msg>, reason: String) {
     let (_rs, ws) = channel.split();
     let mut e = ws.make_writer_ext(Some(1));
@@ -785,14 +734,10 @@ fn unsupported_command_message(reason: &str) -> String {
 /// The tracing span an in-session exec runs under, mirroring the `rpc` span in
 /// [`crate::rpc::handle_ssh_rpc`].
 ///
-/// The client's propagated trace context is adopted — same trace id, fresh span
-/// id, the client's span as parent — so one `trace_id` grep joins the CLI's log
-/// with the daemon's. A missing or malformed value mints a fresh context:
-/// propagation is a diagnostic aid and must never fail a request. The command
-/// rides on the span, so every record the exec emits names what was asked for.
-/// The exec span, and its context as a `TRACEPARENT` (what a box gets on
-/// opt-in, so a `min` run inside joins this trace) — `None` unless the span
-/// is actually recorded (see [`box_traceparent`]).
+/// The client's trace context is adopted, so one `trace_id` grep joins the CLI's log with the
+/// daemon's. A missing or malformed value mints a fresh context, because propagation must never
+/// fail a request. The command rides on the span. Also returns the span's context as the
+/// `TRACEPARENT` for the box, `None` unless the span is recorded (see [`box_traceparent`]).
 fn exec_span(
     config: &ChannelConfig,
     session_id: SessionId,
@@ -835,24 +780,17 @@ fn exec_span(
 /// The command of an exec request as the daemon log records it, with its
 /// secrets masked.
 ///
-/// The whole line is scrubbed first with [`scrub_secrets`], so nothing that
-/// rule masks reaches the log: the task name and the cwd of a task run, a
-/// bare `min://task/run <payload>`, a shell command and a payload that does
-/// not parse among them. The two forms that carry an argv are then
-/// scrubbed again element by element with [`scrub_argv`]: the words of
-/// `min://argv [...]` and the `argv` of `min://exec {...}`. A value is masked whole however many words it holds,
-/// and the value after a sensitive flag is masked as its own element. The
-/// request is logged in the encoding the client sends, and the encoded line
-/// goes through [`scrub_secrets`] once more, so every branch ends in the line
-/// rule. A request with nothing to mask is logged as it came.
+/// The whole line is scrubbed first with [`scrub_secrets`]. The two forms that carry an argv,
+/// `min://argv [...]` and `min://exec {...}`, are then scrubbed again element by element with
+/// [`scrub_argv`], re-encoded as the client sends them, and passed through [`scrub_secrets`]
+/// once more, so every branch ends in the line rule. A request with nothing to mask is logged as
+/// it came.
 ///
-/// A placeholder the line rule left inside an element counts as the length
-/// it records when the element rule masks that element whole, so the
-/// recorded length is the original value's.
+/// A placeholder the line rule left inside an element counts as the length it records when the
+/// element rule masks that element whole, so the recorded length is the original value's.
 ///
-/// This is the on-disk log's rule. A bundle masks the field again by the
-/// argv rule when it carries the log or the spool
-/// ([`diagnostics::redact::mask_exec_command`], spec 10 R5.9).
+/// A bundle masks the field again by the argv rule when it carries the log or the spool
+/// ([`diagnostics::redact::mask_exec_command`]).
 fn logged_command(command: &str) -> Cow<'_, str> {
     let line = scrub_secrets(command);
     match scrubbed_request(&line) {
@@ -912,17 +850,15 @@ pub(crate) struct AdoptedTrace {
 }
 
 /// The `TRACEPARENT` a box may be given for `adopted`: only one that names a
-/// recorded span. Under `MINIMAL_OTEL_FILTER=warn`
-/// the daemon handed the box a `TRACEPARENT` whose span id was spooled and
-/// exported nowhere, so a `min` run inside parented itself to an orphan. A
-/// trace nobody can follow is worse than a fresh one: hand the box nothing.
+/// recorded span. Under `MINIMAL_OTEL_FILTER=warn` a span id is spooled and exported nowhere, and
+/// a `min` run inside would parent itself to an orphan, so the box gets nothing.
 pub(crate) fn box_traceparent(adopted: &AdoptedTrace) -> Option<String> {
     adopted.recorded.then(|| adopted.ctx.traceparent())
 }
 
 /// Makes `span` a child of the client's `TRACEPARENT` (channel env) and
 /// records its ids. With OTel export on and the span admitted, the exported
-/// span's ids are the ids; otherwise adopt-or-mint exactly as before. The
+/// span's ids are the ids; otherwise they are adopted from the client or minted. The
 /// span must declare the `trace_id`, `span_id` and `parent_span_id` fields.
 pub(crate) fn adopt_client_trace(span: &tracing::Span, config: &ChannelConfig) -> AdoptedTrace {
     use minimald_rpc::trace::{TRACEPARENT_ENV, TraceContext};
@@ -949,9 +885,8 @@ pub(crate) fn adopt_client_trace(span: &tracing::Span, config: &ChannelConfig) -
 pub(crate) fn adopt_opt_out(span: &tracing::Span) -> AdoptedTrace {
     use minimald_rpc::trace::TraceContext;
 
-    // `record` drops a field the span did not declare without a word, and
-    // the opt-out mark would be lost (the `git_receive`/`git_upload` spans
-    // once lacked it): fail loudly in tests instead.
+    // `record` silently drops a field the span did not declare, which would lose the opt-out
+    // mark. Fail loudly in tests instead.
     debug_assert!(
         span.metadata()
             .is_none_or(|m| m.fields().field("telemetry").is_some()),
@@ -978,7 +913,7 @@ pub(crate) fn adopt_opt_out(span: &tracing::Span) -> AdoptedTrace {
 /// travelled (the channel env for session channels and RPCs, the open
 /// request's originator field for a direct-tcpip forward) — and records its
 /// ids. With OTel export on and the span admitted, the exported span's ids
-/// are the ids; otherwise adopt-or-mint exactly as before. The span must
+/// are the ids; otherwise they are adopted from the client or minted. The span must
 /// declare the `trace_id`, `span_id` and `parent_span_id` fields.
 pub(crate) fn adopt_trace(
     span: &tracing::Span,
@@ -1013,9 +948,6 @@ pub(crate) fn adopt_trace(
 mod box_traceparent_tests {
     use super::{AdoptedTrace, box_traceparent};
 
-    /// A box gets a `TRACEPARENT` only for a recorded span: with export off,
-    /// or the export filter not admitting the exec span, the context exists
-    /// (the file log uses it) but names a span no exporter or spool sees.
     #[test]
     fn an_unrecorded_exec_span_gives_the_box_no_traceparent() {
         let ctx = minimald_rpc::trace::TraceContext::mint();
@@ -1035,8 +967,6 @@ mod box_traceparent_tests {
         );
     }
 
-    /// Without an exporter installed (this test process), `align` admits
-    /// nothing, so the adopted trace is never marked recorded.
     #[test]
     fn without_an_exporter_nothing_is_recorded() {
         assert!(!mlog::otel::exporting());
@@ -1056,8 +986,6 @@ mod logged_command_tests {
         ExecRequest::Argv(words.iter().map(|w| (*w).to_owned()).collect()).encode()
     }
 
-    /// Every word of a passphrase given as one element is masked, and the
-    /// line keeps the `min://argv [...]` shape.
     #[test]
     fn an_assignment_loses_every_word_of_its_value() {
         let command = argv(&["tool", "-password=correct horse battery staple"]);
@@ -1071,7 +999,6 @@ mod logged_command_tests {
         }
     }
 
-    /// The element after a one-dash sensitive flag is masked.
     #[test]
     fn the_value_after_a_one_dash_flag_is_masked() {
         assert_eq!(
@@ -1080,8 +1007,6 @@ mod logged_command_tests {
         );
     }
 
-    /// The argv of a `min://exec` request is scrubbed the same way, and the
-    /// request keeps its mode.
     #[test]
     fn the_argv_of_an_exec_request_is_masked() {
         let logged =
@@ -1092,15 +1017,12 @@ mod logged_command_tests {
         );
     }
 
-    /// A command with nothing to mask is logged as it came.
     #[test]
     fn an_ordinary_command_is_unchanged() {
         let command = argv(&["cargo", "test", "--jobs=4", "https://example.test/"]);
         assert_eq!(logged_command(&command), command);
     }
 
-    /// A command outside the argv encoding, and an argv payload that does
-    /// not parse, go through the line rule.
     #[test]
     fn a_command_outside_the_argv_encoding_goes_through_the_line_rule() {
         assert_eq!(
@@ -1113,9 +1035,7 @@ mod logged_command_tests {
         );
     }
 
-    /// The bare task-run form carries its whole payload as the task name,
-    /// with no args: the line rule masks the value after a sensitive flag
-    /// in it.
+    /// The bare task-run form carries its whole payload as the task name, with no args.
     #[test]
     fn a_secret_in_a_bare_task_run_is_masked() {
         assert_eq!(
@@ -1124,8 +1044,6 @@ mod logged_command_tests {
         );
     }
 
-    /// A task run in the form only an older `min` sends is refused, and
-    /// its payload, which can carry the task's arguments, is not logged.
     #[test]
     fn an_older_clients_task_run_is_logged_without_its_payload() {
         for command in [
@@ -1141,7 +1059,6 @@ mod logged_command_tests {
         }
     }
 
-    /// A framed task run loses a secret in its task name and in its cwd.
     #[test]
     fn a_secret_in_a_task_name_or_a_cwd_is_masked() {
         let task_run = |task: &str, cwd: &str| {
@@ -1161,9 +1078,6 @@ mod logged_command_tests {
         );
     }
 
-    /// A value the line rule masks across two elements (a quoted value a
-    /// client split at its space) stays masked, and the element rule then
-    /// masks what is left of it, recording the value's own length.
     #[test]
     fn a_value_the_line_rule_masks_across_elements_stays_masked() {
         let args = argv(&["tool", "PASSWORD=\"two", "words\""]);
@@ -1207,10 +1121,8 @@ mod logged_command_tests {
     const CWDS: &[&str] = &["", "sub", "sub/password={m}"];
 
     proptest::proptest! {
-        /// Whatever form a command takes and whatever its elements hold, a
-        /// secret the line rule masks in the command is masked in the line
-        /// the daemon logs: the element rule adds to the line rule and never
-        /// stands in for it.
+        /// A secret the line rule masks in a command is masked in the logged line. The element
+        /// rule adds to the line rule and never stands in for it.
         #[test]
         fn the_log_never_keeps_what_the_line_rule_masks(
             picks in proptest::collection::vec(proptest::sample::select(ELEMENTS), 1..6),
@@ -1245,9 +1157,6 @@ mod logged_command_tests {
         }
     }
 
-    /// A header under a credential name inside a shell command loses its
-    /// value, in the `min://shell` form and in a shell line given as an
-    /// argv element.
     #[test]
     fn a_header_inside_a_shell_command_is_masked() {
         assert_eq!(
@@ -1290,7 +1199,6 @@ mod mask_exec_command_tests {
         .to_vec()
     }
 
-    /// [`argv`] as the argv rule masks it.
     fn masked_argv() -> Vec<String> {
         [
             "deploy",
@@ -1305,10 +1213,6 @@ mod mask_exec_command_tests {
         .to_vec()
     }
 
-    /// Every form the daemon logs, encoded as a client sends it, masks to a
-    /// request of the same form that parses back with its argv masked by the
-    /// argv rule and the rest of the request kept, and masking twice equals
-    /// masking once.
     #[test]
     fn mask_exec_command_agrees_with_the_wire_forms() {
         let id = ExecId::parse("01890a5d-ac96-774b-bcce-b302099a8057").unwrap();
@@ -1398,8 +1302,6 @@ mod mask_exec_command_tests {
         }
     }
 
-    /// An exec timeout of more than three digits is a value the rule masks:
-    /// the record keeps the form and loses the number.
     #[test]
     fn mask_exec_command_masks_a_long_timeout() {
         let command = ExecRequest::Exec(ExecSpec {
@@ -1417,10 +1319,7 @@ mod mask_exec_command_tests {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    //! Mock `Process` for testing the exec bridge without spawning a
-    //! real subprocess. The test side holds a [`MockController`] for
-    //! driving exit and observing `start_kill`, plus duplex endpoints
-    //! mirroring each stdio stream.
+    //! Mock `Process` for testing the exec bridge without spawning a subprocess.
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1447,15 +1346,12 @@ pub(crate) mod testing {
     }
 
     /// Test-side handle for driving and observing a [`MockProcess`].
-    /// Cheaply cloneable — both sides share the same `Arc`.
     #[derive(Clone, Default)]
     pub struct MockController {
         inner: Arc<MockInner>,
     }
 
     impl MockController {
-        /// Signal that the mock process has exited with this code. Wakes
-        /// any pending `wait` future.
         pub async fn signal_exit(&self, code: i32) {
             *self.inner.exit.lock().await = Some(code);
             // notify_one stores a permit if no waiter is parked yet,
@@ -1470,7 +1366,6 @@ pub(crate) mod testing {
             *self.inner.exit_on_kill.lock().await = Some(code);
         }
 
-        /// Whether the bridge has called `start_kill` on the process.
         pub fn was_killed(&self) -> bool {
             self.inner.kill_requested.load(Ordering::SeqCst)
         }
@@ -1497,8 +1392,7 @@ pub(crate) mod testing {
         pub ctrl: MockController,
     }
 
-    /// Bridge-side `Process` impl. The bridge calls `take_stdio` to
-    /// grab the inner halves, then drives them like any other stdio.
+    /// Bridge-side `Process` impl.
     pub struct MockProcess {
         stdin: Option<DuplexStream>,
         stdout: Option<DuplexStream>,
@@ -1506,7 +1400,6 @@ pub(crate) mod testing {
         ctrl: MockController,
     }
 
-    /// A single bridge-side mock paired with its test-side endpoint.
     fn build_mock_pair() -> (MockProcess, MockEndpoints) {
         let (stdin_bridge, stdin_test) = duplex(PIPE_CAPACITY);
         let (stdout_bridge, stdout_test) = duplex(PIPE_CAPACITY);
@@ -1528,22 +1421,15 @@ pub(crate) mod testing {
         )
     }
 
-    /// A boxed stream of mock processes, shaped to match the trait
-    /// surface (`io::Result` items so test fixtures can inject failures
-    /// alongside successes).
+    /// The `io::Result` items let test fixtures inject failures alongside successes.
     pub type MockStream = BoxStream<'static, std::io::Result<MockProcess>>;
 
-    /// Build a single-process mock stream and its test-side endpoints.
-    /// Convenience for the common case where a test only needs one
-    /// process in the sequence.
     pub fn build_mock() -> (MockStream, MockEndpoints) {
         let (proc, endpoints) = build_mock_pair();
         (stream::iter(vec![Ok(proc)]).boxed(), endpoints)
     }
 
-    /// Build a multi-process mock stream and the corresponding ordered
-    /// endpoints. `endpoints[i]` drives the i-th process the bridge
-    /// pulls from the stream.
+    /// `endpoints[i]` drives the i-th process the bridge pulls from the stream.
     pub fn build_mock_seq(n: usize) -> (MockStream, Vec<MockEndpoints>) {
         let (procs, endpoints): (Vec<_>, Vec<_>) = (0..n).map(|_| build_mock_pair()).unzip();
         (stream::iter(procs.into_iter().map(Ok)).boxed(), endpoints)
@@ -1593,11 +1479,7 @@ pub(crate) mod testing {
 )]
 mod tests;
 
-/// The exec channel's spans (OTel TEL-021, TEL-022, TEL-043): the client's
-/// `TRACEPARENT` reaches the `exec` and `git_*` spans, and the session
-/// lookup those channels make runs inside them. Export is off here, so the
-/// ids are the ones `adopt_trace` records for the file log; with export on
-/// they are the exported ids (the same code path, see `adopt_trace`).
+/// Export is off here, so the ids are the ones `adopt_trace` records for the file log.
 #[cfg(test)]
 mod trace_tests {
     use crate::test_harness::{ExecRejected, SpanLog, TestServer};
@@ -1645,11 +1527,8 @@ mod trace_tests {
         );
     }
 
-    /// `command` on `argv`'s channel of a fresh server, with the client's
-    /// `TRACEPARENT` and `MINIMAL_SESSION_ID` naming no session: the request
-    /// is refused or answered after the lookup
-    /// ([`assert_unknown_session_answer`]). Returns what the spans looked
-    /// like.
+    /// Runs `command` against a fresh server with a `MINIMAL_SESSION_ID` naming no session, and
+    /// returns the spans ([`assert_unknown_session_answer`] checks the answer).
     async fn exec_unknown_session(command: &str) -> SpanLog {
         let log = SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
@@ -1666,10 +1545,8 @@ mod trace_tests {
         log
     }
 
-    /// `verb min://<session>` on a channel of a fresh server's configured
-    /// session, with the client's `TRACEPARENT`: the lookup succeeds and the
-    /// pack task runs (to whatever end; its outcome is not the point).
-    /// Returns what the spans looked like.
+    /// Runs `verb min://<session>` against a fresh server's configured session and returns the
+    /// spans. The pack task's own outcome does not matter.
     async fn exec_known_session(verb: &str) -> SpanLog {
         let log = SpanLog::default();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
@@ -1747,9 +1624,6 @@ mod trace_tests {
         assert_eq!(outcome.err(), Some(ExecRejected), "{wait}");
     }
 
-    /// TEL-021, TEL-022: an exec adopts the client's `TRACEPARENT`,
-    /// and its session lookup is a child of the exec span. TEL-043: the command
-    /// line on the span is scrubbed of secrets.
     #[tokio::test]
     async fn an_exec_session_lookup_runs_in_the_exec_span() {
         let log =
@@ -1763,18 +1637,9 @@ mod trace_tests {
         );
     }
 
-    /// An exec whose client opted out of telemetry
-    /// (`MINIMAL_OTEL=off` on the channel, no `TRACEPARENT`) leaves no
-    /// span in the daemon's export: a tracer under the daemon's subscriber
-    /// sees nothing of it or of what ran in it, while the same exec from a
-    /// client that did not opt out exports its `exec` span. The file log
-    /// still has the span, marked `telemetry=opt-out`, with unsampled ids
-    /// its session lookup shares, and no command line.
-    ///
-    /// The lookup's own `sessions.manager.message` span is a root that
-    /// adopts the request's ids through `mlog::otel::align`, which asks the
-    /// process-wide tracer and so cannot be driven by this test's; the
-    /// flags-00 ids it adopts are the mechanism TEL-024 proves.
+    /// The lookup's own `sessions.manager.message` span adopts the request's ids through
+    /// `mlog::otel::align`, which asks the process-wide tracer and so cannot be driven by this
+    /// test's tracer.
     #[tokio::test]
     async fn an_opted_out_request_leaves_no_daemon_span() {
         use opentelemetry::trace::TracerProvider as _;
@@ -1855,44 +1720,33 @@ mod trace_tests {
         );
     }
 
-    /// TEL-022: a push's session lookup runs in the
-    /// `git_receive` span, in the client's trace.
     #[tokio::test]
     async fn a_git_receive_lookup_runs_in_its_span() {
         let log = exec_unknown_session(&format!("git-receive-pack min://{UNKNOWN}")).await;
         assert_lookup_in(&log, "git_receive");
     }
 
-    /// TEL-022: a fetch's session lookup runs in the
-    /// `git_upload` span, in the client's trace.
     #[tokio::test]
     async fn a_git_upload_lookup_runs_in_its_span() {
         let log = exec_unknown_session(&format!("git-upload-pack min://{UNKNOWN}")).await;
         assert_lookup_in(&log, "git_upload");
     }
 
-    /// TEL-022: a push's receive-pack task runs in `git_receive`,
-    /// so its session messages join the client's trace instead of rooting
-    /// their own.
     #[tokio::test]
     async fn a_git_receive_task_runs_in_its_span() {
         let log = exec_known_session("git-receive-pack").await;
         assert_task_in(&log, "git_receive");
     }
 
-    /// TEL-022: a fetch's upload-pack task runs in `git_upload`
-    /// (here it refuses a session with no repository, after `GetPaths`).
+    /// The upload-pack task here refuses a session with no repository, after `GetPaths`.
     #[tokio::test]
     async fn a_git_upload_task_runs_in_its_span() {
         let log = exec_known_session("git-upload-pack").await;
         assert_task_in(&log, "git_upload");
     }
 
-    /// A push or a fetch from a client that opted out
-    /// (`MINIMAL_OTEL=off` on the channel) marks its git span
-    /// `telemetry=opt-out`, with ids for the file log and no parent. This
-    /// runs `adopt_opt_out` on both git spans, so its debug assertion that
-    /// the span declares `telemetry` fails here if either span loses it.
+    /// This runs `adopt_opt_out` on both git spans, so its debug assertion that the span
+    /// declares `telemetry` fails here if either span loses it.
     #[tokio::test]
     async fn an_opted_out_git_span_is_marked_opt_out() {
         for (verb, name) in [

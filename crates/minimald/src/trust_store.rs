@@ -1,22 +1,16 @@
-//! The one writer of the CAs a box trusts: the box's
-//! `trusted_cas`, then the `infrastructure_cas` its host added, written into
-//! the trust store of the box's rootfs in one pass. The same writer adds a
-//! box's `trusted_cas` to a microVM's own trust store, at the rootfs `/`.
+//! Writes the CAs a box trusts into a trust store: the box's `trusted_cas`, then the
+//! `infrastructure_cas` its host added, in one pass over the box's rootfs. The same writer adds
+//! `trusted_cas` to a microVM's own trust store, at the rootfs `/`.
 //!
-//! A store gets, for each certificate, once whatever list names it:
+//! Each certificate gets its own file `minimal-box-ca-<16 hex digits of its SHA-256>.pem` in
+//! [`BOX_CA_DIR`] with a `<subject hash>.<n>` link to it (the name OpenSSL looks a certificate up
+//! by in a hashed directory), a place in the combined file
+//! [`BOX_CAS`] for `NODE_EXTRA_CA_CERTS`, and a place appended to the CA bundle at
+//! [`BOX_CA_BUNDLE`]. A store with no bundle gets none, because a bundle of the added CAs alone
+//! would replace the public roots for a tool that reads it.
 //!
-//! - its own file, `minimal-box-ca-<16 hex digits of its SHA-256>.pem`, in
-//!   [`BOX_CA_DIR`], with a link `<subject hash>.<n>` to it, the name
-//!   OpenSSL looks a certificate up by in a hashed directory;
-//! - its place in the combined file [`BOX_CAS`], which holds every added
-//!   certificate, for `NODE_EXTRA_CA_CERTS`;
-//! - its place in the CA bundle at [`BOX_CA_BUNDLE`], the bundle the store
-//!   already holds with the certificate appended. A store with no bundle
-//!   gets none: a bundle with the added CAs alone would replace the public
-//!   roots for a tool that reads it.
-//!
-//! Every write adds, and none removes: a certificate already in a file is
-//! not written again, so a second pass with the same list changes nothing.
+//! Writes only add. A certificate already in a file is not written again, so a second pass with
+//! the same list changes nothing.
 //!
 //! [`BOX_CA_DIR`]: crate::box_runtime::BOX_CA_DIR
 //! [`BOX_CAS`]: crate::box_runtime::BOX_CAS
@@ -37,15 +31,12 @@ pub(crate) struct TrustInstall {
     pub(crate) bundle: bool,
 }
 
-/// Adds each certificate of `pems`, PEM-encoded, to the trust store of the
-/// rootfs at `rootfs`, as the module says. A certificate that two items
-/// name is written once.
+/// Adds each certificate of `pems`, PEM-encoded, to the trust store of the rootfs at `rootfs`. A
+/// certificate that two items name is written once.
 ///
-/// The rootfs of a box is hardlinked from the package store, so a file it
-/// holds can be the store's own. Each file is written as a new file in
-/// place of the one it replaces, and never through it, so no other box
-/// built from the same packages sees the certificates. A link in the rootfs
-/// resolves inside the rootfs, never on the daemon's side.
+/// The rootfs is hardlinked from the package store, so a file in it can be the store's own. Each
+/// file is written as a new file and never through the old one, so no other box built from the
+/// same packages sees the certificates. A link in the rootfs resolves inside the rootfs.
 ///
 /// # Errors
 ///
@@ -90,7 +81,6 @@ pub(crate) fn install_trust_cas(rootfs: &Path, pems: &[String]) -> std::io::Resu
     };
     let bundle = match shipped {
         Some(held) => {
-            // Read once, and written once with every certificate it lacks.
             if let Some(added) = with_missing(held, &ders) {
                 replace_file(&dir.join(file_name(BOX_CA_BUNDLE)), &added)?;
             }
@@ -112,7 +102,6 @@ pub(crate) fn install_trust_cas(rootfs: &Path, pems: &[String]) -> std::io::Resu
     Ok(TrustInstall { links, bundle })
 }
 
-/// The error of an item that is not one certificate.
 fn not_a_certificate() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -120,7 +109,6 @@ fn not_a_certificate() -> std::io::Error {
     )
 }
 
-/// The file name of the store path `path`.
 fn file_name(path: &str) -> std::ffi::OsString {
     Path::new(path)
         .file_name()
@@ -128,8 +116,6 @@ fn file_name(path: &str) -> std::ffi::OsString {
         .to_owned()
 }
 
-/// The name of the file that holds the certificate `der` alone:
-/// `minimal-box-ca-` and the first 16 hex digits of its SHA-256.
 fn single_file_name(der: &[u8]) -> String {
     let digest = Sha256::digest(der);
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -202,12 +188,10 @@ fn certificate_ders(text: &str) -> Vec<Vec<u8>> {
 /// creates read, append and replace the same bundle.
 static VM_STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Adds `pems`, a box's `trusted_cas`, to the trust store of the system
-/// whose root is `root`: the microVM's own store, at `/`, so the daemon's
-/// fetches for the box, and every process that reads the system store,
-/// trust them from their next connection. One addition at a time, for the
-/// whole process. Additive and idempotent, as the module says; nothing is
-/// ever removed.
+/// Adds `pems`, a box's `trusted_cas`, to the trust store of the system whose root is `root`:
+/// the microVM's own store, at `/`. The daemon's fetches for the box, and every process that
+/// reads the system store, trust them from their next connection. One addition runs at a time
+/// in the process.
 ///
 /// # Errors
 ///
@@ -238,7 +222,6 @@ pub(crate) fn copy_dereferenced(from: &Path, to: &Path) -> std::io::Result<usize
     copy_dereferenced_to_depth(from, to, COPY_DEPTH)
 }
 
-/// [`copy_dereferenced`], into at most `depth` more directory levels.
 fn copy_dereferenced_to_depth(from: &Path, to: &Path, depth: usize) -> std::io::Result<usize> {
     std::fs::create_dir_all(to)?;
     let mut copied = 0;
@@ -437,10 +420,7 @@ fn certificate_block(pem: &str) -> Option<&str> {
     Some(&pem[start..end])
 }
 
-/// Whether `pem` holds exactly one certificate block with a base64 body
-/// that is not empty. The create gate of a brokered secret reads this,
-/// so an empty or malformed value does not count as the
-/// proxy's root certificate.
+/// Whether `pem` holds exactly one certificate block with a base64 body that is not empty.
 pub(crate) fn is_one_certificate(pem: &str) -> bool {
     certificate_block(pem)
         .and_then(certificate_der)
@@ -456,13 +436,11 @@ fn certificate_der(pem: &str) -> Option<Vec<u8>> {
     openssl_hash::base64_decode(body)
 }
 
-/// The pieces of OpenSSL's hashed-directory lookup that [`install_trust_cas`]
-/// needs: the subject hash of a certificate, as `openssl x509 -subject_hash`
-/// prints it. The hash is SHA-1 over OpenSSL's canonical form of the
-/// subject (each string value lowercased, whitespace collapsed and
-/// re-encoded as UTF8String), which no X.509 crate in the tree computes, so
-/// the reading is local and small. A hash it gets wrong names a link that
-/// OpenSSL never opens; the bundle still holds the CA.
+/// The subject hash of a certificate, as `openssl x509 -subject_hash` prints it, for
+/// [`install_trust_cas`]. The hash is SHA-1 over OpenSSL's canonical form of the subject (each
+/// string value lowercased, whitespace collapsed and re-encoded as UTF8String). No X.509 crate
+/// in the tree computes it. A wrong hash names a link OpenSSL never opens, and the bundle still
+/// holds the CA.
 mod openssl_hash {
     /// One DER element: its tag, its content, and the bytes after it.
     fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
@@ -493,7 +471,6 @@ mod openssl_hash {
         Some((tag, content, rest))
     }
 
-    /// The DER encoding of one element with `tag` and `content`.
     fn encode(tag: u8, content: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
         let len = content.len();
@@ -512,7 +489,6 @@ mod openssl_hash {
         out
     }
 
-    /// The content of the certificate's subject `Name`.
     fn subject(der: &[u8]) -> Option<&[u8]> {
         const SEQUENCE: u8 = 0x30;
         let (SEQUENCE, certificate, _) = element(der)? else {
@@ -823,12 +799,10 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         items.iter().map(|pem| (*pem).to_owned()).collect()
     }
 
-    /// The name of the file that holds `pem` alone.
     fn single(pem: &str) -> String {
         single_file_name(&certificate_der(pem).unwrap())
     }
 
-    /// Every entry of `dir`, with the target of each link, in name order.
     fn listing(dir: &Path) -> Vec<(String, Option<PathBuf>)> {
         let mut out: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
@@ -844,9 +818,6 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         out
     }
 
-    /// BEP-011: the CA lands in the box's own bundle copy, its own file,
-    /// the combined file and the hashed directory, and the package store's
-    /// bundle keeps its bytes.
     #[test]
     fn a_ca_goes_into_the_box_copy_never_the_store() {
         let store = tempfile::tempdir().unwrap();
@@ -900,11 +871,6 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         );
     }
 
-    /// A link or a FIFO a package ships at the name of the combined file or
-    /// of a CA's own file is never read through: the daemon-side file it
-    /// leads to stays out of the box and unchanged, the write does not
-    /// block, and each name then holds a plain file of the CAs. No
-    /// temporary file is left beside them.
     #[test]
     fn a_shipped_link_at_a_store_name_is_not_read() {
         let outside = tempfile::tempdir().unwrap();
@@ -940,9 +906,6 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         );
     }
 
-    /// Several CAs, one named twice: each is written once, with a file and
-    /// a link of its own, and the combined file and bundle hold each once,
-    /// in order.
     #[test]
     fn several_cas_are_each_written_once() {
         let rootfs = tempfile::tempdir().unwrap();
@@ -984,8 +947,6 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         }
     }
 
-    /// The microVM's store: a second pass with the same CAs changes
-    /// nothing, and a pass with another CA only adds it.
     #[test]
     fn the_system_store_writer_is_idempotent_and_additive() {
         let root = tempfile::tempdir().unwrap();
@@ -1018,9 +979,6 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         assert_eq!(listing(&certs).len(), entries.len() + 2);
     }
 
-    /// BEP-011: a link in the rootfs resolves inside the rootfs, so an
-    /// absolute link never sends a write to the daemon's own `/etc`. With
-    /// no bundle shipped, no bundle is written.
     #[test]
     fn a_ca_follows_links_inside_the_rootfs() {
         let rootfs = tempfile::tempdir().unwrap();
@@ -1059,8 +1017,6 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         assert!(!rootfs.path().join("etc/ssl/certs").exists());
     }
 
-    /// BEP-011: an item with a second certificate block is refused, so no
-    /// trust anchor beyond the item's one reaches the box.
     #[test]
     fn an_item_with_two_blocks_is_refused() {
         let rootfs = tempfile::tempdir().unwrap();
@@ -1070,7 +1026,6 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         assert!(!rootfs.path().join("etc/ssl/certs").exists());
     }
 
-    /// BEP-011: text around the one block never reaches the store.
     #[test]
     fn text_outside_the_block_is_dropped() {
         let rootfs = tempfile::tempdir().unwrap();
@@ -1097,9 +1052,6 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         assert!(!rootfs.path().join("etc").exists());
     }
 
-    /// The guest's boot copy of its store: every file, each link followed,
-    /// as a plain file, and every directory with its files; a dangling
-    /// link is left out.
     #[test]
     fn the_boot_copy_follows_links() {
         let from = tempfile::tempdir().unwrap();
@@ -1140,8 +1092,6 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         );
     }
 
-    /// A link that leads back up the store does not make the boot copy go
-    /// on forever: it stops [`COPY_DEPTH`] levels down.
     #[test]
     fn the_boot_copy_stops_at_a_link_loop() {
         let from = tempfile::tempdir().unwrap();

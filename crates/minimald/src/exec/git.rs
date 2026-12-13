@@ -1,14 +1,11 @@
-//! `git-receive-pack` and `git-upload-pack` against a session's
-//! workspace.
+//! `git-receive-pack` and `git-upload-pack` against a session's workspace.
 
 use super::*;
 
-/// Serves `git-receive-pack min://<session>` (a `min` push to a session's
-/// workspace) on channel `id`.
+/// Serves `git-receive-pack min://<session>` on channel `id`.
 ///
-/// Runs in a `git_receive` span that adopts the client's `TRACEPARENT`: the
-/// session lookup and the spawned receive-pack process's work are its
-/// children, so a push is one trace with the CLI's.
+/// Runs in a `git_receive` span that adopts the client's `TRACEPARENT`, so a push is one trace
+/// with the CLI's.
 pub(super) async fn handle_git_receive(
     ident: &str,
     serv: ServerStateHandle,
@@ -38,8 +35,6 @@ pub(super) async fn handle_git_receive(
         }
     };
 
-    // The lookup runs in this push's span, so its manager message is not a
-    // trace root of its own (as for an exec: see `handle_exec`).
     let span = tracing::info_span!(
         "git_receive",
         telemetry = tracing::field::Empty,
@@ -68,14 +63,12 @@ pub(super) async fn handle_git_receive(
     };
     session.channel_success(id)?;
 
-    // The receive-pack process ends with this channel: request-bounded work,
-    // so it runs as the span's child (`traced::spawn` carries the entered
-    // span), not as a root of its own.
+    // `traced::spawn` carries the entered span, so the process runs as its child.
     let task = async move {
         let paths = match session_handle.paths().await {
             Ok(paths) => paths,
-            // The actor died between resolve and this call (raced an
-            // abort/destroy); the channel was already acked, so just drop it.
+            // The actor died between resolve and this call. The channel was already acked, so
+            // just drop it.
             Err(e) => {
                 tracing::warn!(error = %e, "git-receive-pack aborted: session is gone");
                 return;
@@ -84,10 +77,7 @@ pub(super) async fn handle_git_receive(
 
         let dotgit_dir = paths.working.as_utf8_path().join(".git");
         if let Ok(false) = tokio::fs::try_exists(&dotgit_dir).await {
-            // No .git directory exists, so this is likely
-            // the first push to populate. Create an empty git
-            // repo, and make sure its configured to checkout
-            // the ref it recieves.
+            // No .git directory exists, so this is likely the first push.
             let mut init = tokio::process::Command::new("git");
             init.arg("init").current_dir(paths.working.as_utf8_path());
             for name in git_repo_location_env() {
@@ -195,14 +185,10 @@ pub(super) async fn handle_git_receive(
             session: session_handle,
             channel_id: id,
             exec: TokioExec {
-                // receive.denyCurrentBranch=ignore: the workspace is a
-                // non-bare repo with the pushed branch typically checked
-                // out, and stock git refuses that ref update outright —
-                // before any hook runs. `ignore` accepts it silently; the
-                // post-receive hook above then syncs the worktree (or
-                // warns and skips when it is dirty). NOT `updateInstead`:
-                // that rejects the whole push on a dirty worktree, while
-                // the hook's contract is "ref lands, checkout best-effort".
+                // The workspace is a non-bare repo with the pushed branch typically checked out,
+                // and stock git refuses that ref update before any hook runs. `ignore` accepts
+                // it and the post-receive hook syncs the worktree. `updateInstead` would reject
+                // the whole push on a dirty worktree.
                 argv: format!(
                     "git -c core.hooksPath={} -c receive.denyCurrentBranch=ignore receive-pack .",
                     hooks_tmp.path().to_str().unwrap()
@@ -220,17 +206,12 @@ pub(super) async fn handle_git_receive(
     Ok(())
 }
 
-/// The line a fetch, clone or ls-remote of a session without a repository
-/// leaves on stderr.
 pub(super) const NO_REPOSITORY_NOTICE: &str = "session has no repository yet\n";
 
-/// Serves `git-upload-pack min://<session>` (a `min` fetch, clone or
-/// ls-remote of a session's workspace) on channel `id`.
+/// Serves `git-upload-pack min://<session>` on channel `id`.
 ///
-/// Runs in a `git_upload` span that adopts the client's `TRACEPARENT`, as a
-/// push runs in `git_receive`: the session lookup and the spawned pack
-/// process's work are its children, so a fetch is one trace with the CLI's
-/// rather than a root `GetSession` of its own.
+/// Runs in a `git_upload` span that adopts the client's `TRACEPARENT`, so a fetch is one trace
+/// with the CLI's.
 pub(super) async fn handle_git_upload(
     ident: &str,
     serv: ServerStateHandle,
@@ -260,8 +241,6 @@ pub(super) async fn handle_git_upload(
         }
     };
 
-    // The lookup runs in this fetch's span, so its manager message is not a
-    // trace root of its own (as for a push: see `handle_git_receive`).
     let span = tracing::info_span!(
         "git_upload",
         telemetry = tracing::field::Empty,
@@ -290,8 +269,7 @@ pub(super) async fn handle_git_upload(
     };
     session.channel_success(id)?;
 
-    // The pack process ends with this channel: request-bounded work, so it
-    // runs as the span's child (`traced::spawn` carries the entered span).
+    // `traced::spawn` carries the entered span, so the process runs as its child.
     let task = async move {
         let paths = match session_handle.paths().await {
             Ok(paths) => paths,
@@ -304,12 +282,9 @@ pub(super) async fn handle_git_upload(
 
         let dotgit_dir = paths.working.as_utf8_path().join(".git");
         if let Ok(false) = tokio::fs::try_exists(&dotgit_dir).await {
-            // A read-only request (ls-remote, fetch, clone) must not create
-            // a repository in the session workspace: `git init` would write
-            // a `.git` directory as the daemon user on an operation the
-            // client believes is read-only, and would turn an
-            // uploaded/generated workspace into a repo with an unborn
-            // branch. Reject instead of initializing.
+            // A read-only request must not create a repository: `git init` would write a `.git`
+            // directory on an operation the client believes is read-only, and would turn an
+            // uploaded workspace into a repo with an unborn branch.
             tracing::warn!("git-upload-pack rejected: session has no repository");
             let _ = channel
                 .extended_data(1, NO_REPOSITORY_NOTICE.as_bytes())

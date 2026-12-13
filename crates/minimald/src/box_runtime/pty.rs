@@ -1,16 +1,8 @@
-//! PTY + file-descriptor plumbing for [`super`]'s host.
-//!
-//! Owns the `WinSize`/`Pty` pair and the raw-`fd` helpers (`dup_fd`,
-//! `get_winsize`/`set_winsize`, `set_nonblocking`/`set_cloexec`) they and
-//! the host rely on.
+//! The `WinSize`/`Pty` pair and the raw-fd helpers the host uses.
 
 use super::*;
 
-/// The dimensions of a terminal.
-///
-/// This is the libc-facing view of a terminal size, mirroring `libc::winsize`.
-/// The SSH layer's [`RequestedPty`] carries the same dimensions (plus `term`
-/// and terminal modes) as `u32`s; convert via [`From`] when opening a PTY.
+/// The dimensions of a terminal, mirroring `libc::winsize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinSize {
     pub rows: u16,
@@ -20,9 +12,8 @@ pub struct WinSize {
 }
 
 impl From<&RequestedPty> for WinSize {
-    /// Extracts the terminal dimensions, clamping SSH's `u32` to
-    /// `u16` and replacing any zero dimension with a 24×80 default
-    /// (avoids a vt100 panic on unprobed clients).
+    /// Clamps SSH's `u32` to `u16` and replaces a zero dimension with 24x80, because a zero
+    /// size panics vt100 for clients that did not probe their size.
     fn from(pty: &RequestedPty) -> Self {
         let (cols, rows) = pty.char_sizes;
         let (xpixel, ypixel) = pty.pixel_sizes;
@@ -42,22 +33,14 @@ impl From<&RequestedPty> for WinSize {
 pub struct Pty {
     master: OwnedFd,
     slave: OwnedFd,
-    /// Filesystem path of the slave side (`/dev/pts/N`), captured at
-    /// open.
-    ///
-    /// Exists so a caller that needs the terminal *later* — a lifecycle
-    /// hook wanting a real tty for `[ -t 1 ]` and `tput` — can open a
-    /// short-lived descriptor and close it again, instead of retaining
-    /// a spare slave fd for the session's lifetime. Retaining one is
-    /// precisely the leak the `set_cloexec` comment below warns about:
-    /// while any slave fd stays open the master never sees EOF, so the
-    /// host never observes the shell exiting and the session is never
-    /// reaped.
+    /// Path of the slave side (`/dev/pts/N`). A caller that needs the terminal later opens a
+    /// short-lived descriptor from it. A retained spare slave fd would keep the master from
+    /// seeing EOF, so the shell's exit would never be observed.
     slave_path: std::path::PathBuf,
 }
 
 impl Pty {
-    /// Creates a new PTY pair via `openpty(3)` with the given initial size.
+    /// Creates a PTY pair via `openpty(3)` with the given initial size.
     pub fn open(size: WinSize) -> io::Result<Self> {
         let mut master: RawFd = -1;
         let mut slave: RawFd = -1;
@@ -89,18 +72,14 @@ impl Pty {
         let master = unsafe { OwnedFd::from_raw_fd(master) };
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
 
-        // `openpty` returns fds without close-on-exec. Set it so these fds
-        // don't leak into unrelated child processes that happen to `fork`
-        // concurrently: a leaked slave fd would keep this master from ever
-        // seeing EOF when our own child exits, stalling teardown. The child we
-        // intend to wire up still gets its stdio via `dup2`, which is unaffected
-        // by the source fd's close-on-exec flag.
+        // `openpty` returns fds without close-on-exec. A slave fd leaked into a concurrently
+        // forked child would keep this master from seeing EOF when our child exits. `dup2` onto
+        // the child's stdio is unaffected by the flag.
         set_cloexec(master.as_raw_fd())?;
         set_cloexec(slave.as_raw_fd())?;
 
-        // `ptsname_r`, not `ptsname`: the latter returns a pointer to a
-        // static buffer, which is not safe to call from a daemon that
-        // opens PTYs from more than one task.
+        // `ptsname_r`, not `ptsname`: the latter returns a pointer to a static buffer, which is
+        // unsafe when PTYs are opened from more than one task.
         let slave_path = {
             let mut buf = [0 as libc::c_char; 128];
             // SAFETY: `master` is a live PTY master fd; `buf` is a valid
@@ -125,47 +104,36 @@ impl Pty {
         })
     }
 
-    /// Path of the slave side, for opening a short-lived terminal
-    /// descriptor after the pair has been wired to a process. See
-    /// [`Pty::slave_path`](Self::slave_path) on the struct for why this
-    /// is a path rather than a retained descriptor.
     pub fn slave_path(&self) -> &std::path::Path {
         &self.slave_path
     }
 
-    /// Returns the raw file descriptor for the master side.
     pub fn master_fd(&self) -> RawFd {
         self.master.as_raw_fd()
     }
 
-    /// Returns the raw file descriptor for the slave side.
     pub fn slave_fd(&self) -> RawFd {
         self.slave.as_raw_fd()
     }
 
-    /// Returns a duplicate file descriptor for the slave side.
     pub fn dup_slave_fd(&self) -> io::Result<OwnedFd> {
         dup_fd(&self.slave)
     }
 
-    /// Consumes the PTY pair, returning the owned master and slave fds.
     pub fn into_fds(self) -> (OwnedFd, OwnedFd) {
         (self.master, self.slave)
     }
 
-    /// Gets the current terminal size of the slave side.
     pub fn get_size(&self) -> io::Result<WinSize> {
         get_winsize(self.master.as_raw_fd())
     }
 
-    /// Sets the terminal size of the slave side.
     pub fn set_size(&self, size: WinSize) -> io::Result<()> {
         set_winsize(self.master.as_raw_fd(), size)
     }
 }
 
-/// Duplicate `fd` into a new close-on-exec `OwnedFd` via
-/// `F_DUPFD_CLOEXEC`, so a concurrent `fork` can't inherit and hold
+/// Duplicates `fd` with `F_DUPFD_CLOEXEC`, so a concurrent `fork` cannot inherit it and hold
 /// the pty open past our child's exit.
 pub(crate) fn dup_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
     let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -176,7 +144,6 @@ pub(crate) fn dup_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// Reads the terminal window size for the given fd.
 pub(crate) fn get_winsize(fd: RawFd) -> io::Result<WinSize> {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: `ws` is a valid, zeroed `winsize` struct and `fd` is an open fd.
@@ -192,7 +159,6 @@ pub(crate) fn get_winsize(fd: RawFd) -> io::Result<WinSize> {
     })
 }
 
-/// Sets the terminal window size for the given fd.
 pub(crate) fn set_winsize(fd: RawFd, size: WinSize) -> io::Result<()> {
     let ws = libc::winsize {
         ws_row: size.rows,
@@ -208,7 +174,6 @@ pub(crate) fn set_winsize(fd: RawFd, size: WinSize) -> io::Result<()> {
     Ok(())
 }
 
-/// Puts a file descriptor into non-blocking mode.
 pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: fd is a valid open file descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -222,7 +187,6 @@ pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Marks a file descriptor close-on-exec (`FD_CLOEXEC`).
 pub(crate) fn set_cloexec(fd: RawFd) -> io::Result<()> {
     // SAFETY: fd is a valid open file descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };

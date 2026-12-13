@@ -1,27 +1,13 @@
-//! Free-function helper cluster for [`super`]'s session implementation:
-//! patch materialization, lifecycle-hook running and logging, composition
-//! loading, name registration, and the inherited-environment builder.
+//! Patch materialization, lifecycle-hook running and logging, composition loading, name
+//! registration, and the inherited-environment builder for [`super`]'s session implementation.
 
 use super::*;
 
-/// Copy every `composition.patches()` entry from the staged
-/// `<workspace>/patches/<dest>` into the session's home dir at
-/// the same relative path. Called once by [`BoxActor::finalize`]
-/// when the session goes `Active`; subsequent attaches see the
-/// populated home without re-copying.
+/// Copies every `composition.patches()` entry from the staged `<workspace>/patches/<dest>` into
+/// the session's home dir at the same relative path. A missing staged patch is an `io::Error`.
 ///
-/// Parent dirs are created as needed. A missing staged patch
-/// surfaces as an `io::Error` — the FinalizeSession precondition
-/// checked the patches-ready marker, so a missing file at this
-/// point is a bug (the marker was written but the file it should
-/// have gated on didn't land).
-///
-/// The copy is `fs::copy` specifically because it carries the source's
-/// permission bits across, which is the last link in the chain that
-/// keeps a patched script executable in the session (the unpacker set
-/// those bits on the staged file from the tar header). A hand-rolled
-/// read-then-write here would silently flatten every patch to the
-/// daemon's umask default.
+/// `fs::copy` carries the source's permission bits across, which keeps a patched script
+/// executable. A read-then-write would flatten every patch to the daemon's umask default.
 pub(crate) async fn materialize_patches_into_home(
     patches_dir: &DaemonAbsPath,
     home_dir: &DaemonAbsPath,
@@ -50,14 +36,10 @@ pub(crate) async fn materialize_patches_into_home(
     Ok(())
 }
 
-/// Run the session's hooks for `event` and log what each one did.
+/// Runs the session's hooks for `event` and logs what each one did.
 ///
-/// Returns an empty list when there is nothing to run *or nothing to
-/// run it in*: a session with no composition, or with no live host,
-/// has no namespaces to join. That is not an error — a session that
-/// was never attached, whose shell has exited, or that came up from
-/// disk after a daemon restart genuinely has no sandbox for a hook to
-/// enter, and teardown must proceed regardless.
+/// Returns an empty list when the session has no composition or no live host, because there is
+/// no sandbox for a hook to enter. That is not an error, and teardown must proceed.
 pub(super) async fn run_session_hooks(
     inner: &BoxInner,
     record: &BoxRecordHandle,
@@ -92,10 +74,8 @@ pub(super) async fn run_session_hooks(
         hooks_dir: object.hooks_path(),
         workspace: object.workspace_path(),
     };
-    // Teardown runs under one budget across all of its hooks; setup runs
-    // unbounded (see [`crate::hooks::run_hooks`]). Every event reaching
-    // this function is headless, and the two teardown ones are the pair
-    // that must not be able to hold a session open.
+    // Teardown hooks share one budget so they cannot hold a session open. Setup hooks run
+    // unbounded (see [`crate::hooks::run_hooks`]).
     let budget = event.is_teardown().then_some(TEARDOWN_HOOK_BUDGET);
     let outcomes = crate::hooks::run_hooks(
         handle,
@@ -109,10 +89,8 @@ pub(super) async fn run_session_hooks(
     outcomes
 }
 
-/// Emit one record per hook run. Failures are warnings so an operator
-/// sees them without turning on debug logging; the captured tail rides
-/// along because a hook's own output is usually the only explanation
-/// of why it failed.
+/// Emits one record per hook run. Failures are warnings and carry the captured output, which is
+/// usually the only explanation of why the hook failed.
 pub(crate) fn log_hook_outcomes(session: &str, outcomes: &[crate::hooks::HookOutcome]) {
     for o in outcomes {
         if o.failed() {
@@ -135,23 +113,12 @@ pub(crate) fn log_hook_outcomes(session: &str, outcomes: &[crate::hooks::HookOut
     }
 }
 
-/// True when `composition` has a hook whose external script can only
-/// reach the daemon through the hook-script upload — and which therefore
-/// must not be finalized until that upload lands.
+/// True when `composition` has a hook whose external script reaches the daemon only through the
+/// hook-script upload, so finalizing must wait for it.
 ///
-/// Two exclusions, and both are the difference between a session that
-/// activates and one that cannot:
-///
-/// - **Inline** hooks carry their body in the composition, so a session
-///   whose hooks are all inline uploads nothing and must not wait on a
-///   marker that will never appear.
-/// - **Project** hooks name a path inside the project, and the project
-///   tree is uploaded wholesale by the activation that precedes this.
-///   Their scripts arrive with it, which is why the client stages only
-///   *loadout* scripts and why [`crate::hooks::read_script`] falls back
-///   to the workspace for a project source. Gating on the marker here
-///   would demand an upload that is never sent, and no project could
-///   ever declare an external hook script.
+/// Inline hooks carry their body in the composition and upload nothing. Project hooks arrive
+/// with the project tree, and [`crate::hooks::read_script`] reads them from the workspace.
+/// Waiting on the marker for either would wait on an upload that is never sent.
 pub(crate) fn composition_needs_staged_scripts(composition: &Composition) -> bool {
     use boxes::core::lifecyclehook::{HookScript, HookScriptBody};
     use boxes::core::source::{Provenanced, Source};
@@ -174,13 +141,9 @@ pub(crate) fn composition_needs_staged_scripts(composition: &Composition) -> boo
         })
 }
 
-/// Load the persisted composition snapshot for an `Active` session
-/// brought up from disk after a daemon restart. Returns `None` (with
-/// a warning log) when the sidecar is missing or corrupt. The
-/// launcher then falls back to its baseline set, preserving the
-/// "attach still works" property at the cost of the lost loadout
-/// contributions. This is the loud-fallback path: the operator sees
-/// the warning instead of a silent drop.
+/// Loads the persisted composition snapshot for an `Active` session brought up from disk.
+/// Returns `None` with a warning when the sidecar is missing or corrupt, and the launcher falls
+/// back to its baseline set.
 pub(crate) async fn load_composition(record: &BoxRecordHandle) -> Option<Arc<Composition>> {
     match record.load_composition().await {
         Ok(Some(comp)) => Some(Arc::new(comp)),
@@ -202,9 +165,8 @@ pub(crate) async fn load_composition(record: &BoxRecordHandle) -> Option<Arc<Com
     }
 }
 
-/// The name a session's PTask hostname is registered under, doubling as the
-/// session host's display name: the session's assigned name, or the project
-/// directory's basename when unnamed.
+/// The session's name, or the project directory's basename when unnamed. Used as the registered
+/// hostname and the session host's display name.
 pub(crate) fn registry_name(record: &Record) -> String {
     match &record.name {
         Some(s) => s.clone(),
@@ -216,14 +178,9 @@ pub(crate) fn registry_name(record: &Record) -> String {
     }
 }
 
-/// The server-side `AcceptEnv` allowlist: locale and timezone vars a client is
-/// permitted to forward from its shell into the session (OpenSSH's default
-/// `AcceptEnv LANG LC_*`, plus `TZ`). Everything else the client set on the
-/// channel — e.g. `MINIMAL_SESSION_ID`, `TRACEPARENT`, and the session-key
-/// negotiation vars in `boxes::keys` (`LEADER_ENV`, `DETACH_KEY_ENV`,
-/// `FORWARD_KEY_ENV`, `BELL_ENV`) — is control plumbing read by the daemon's
-/// `shell_request` (and re-validated as a backstop) and must not leak into the
-/// shell environment, so it is filtered out here.
+/// The server-side `AcceptEnv` allowlist: `LANG`, `LC_*` and `TZ`. Everything else the client
+/// set on the channel is control plumbing read by the daemon and must not leak into the shell
+/// environment.
 pub(crate) fn inherited_session_env(
     channel_env: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, String)> {

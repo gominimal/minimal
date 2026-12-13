@@ -1,52 +1,33 @@
-//! The guest daemon's vsock sender for its telemetry
-//! (`docs/specs/25-spec-telemetry/guest-vsock.md`): inside a microVM the
-//! daemon has no network for telemetry, so the records `mlog` queues for
-//! forwarding (each one the spool's OTLP-JSON line) go to the VM host over
-//! AF_VSOCK, to the port `MINIMAL_OTEL_FORWARD=vsock:<port>` names on the
-//! host (CID 2), where `minvmd` receives them and exports them under the
-//! host's switches.
+//! Sends the records `mlog` queues for forwarding to the VM host over AF_VSOCK (CID 2), to the
+//! port `MINIMAL_OTEL_FORWARD=vsock:<port>` names, because inside a microVM the daemon has no
+//! network for telemetry.
 //!
-//! One dedicated thread owns the connection. It connects when the first
-//! record arrives, writes each burst of queued records as length-delimited
-//! frames (a 4-byte big-endian length, then the line), and reconnects after
-//! [`RETRY_EVERY`] when a write fails or the host is not there. Nothing on
-//! the daemon's request paths waits on it: the queue between `mlog` and
-//! this thread is bounded, and while the host is away the records are
-//! dropped and counted, not held. The spool is written before any of this
-//! and is never affected.
+//! One dedicated thread owns the connection and writes each burst as length-delimited frames (a
+//! 4-byte big-endian length, then the line). Nothing on the daemon's request paths waits on it:
+//! the queue is bounded, and while the host is away records are dropped and counted. The spool
+//! is written before any of this and is never affected.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-/// How long the sender waits after a failed connect or write before it
-/// tries the host again.
 pub const RETRY_EVERY: Duration = Duration::from_secs(5);
 
-/// A write that blocks this long is a host that stopped reading: the
-/// connection is dropped and made again, rather than the thread held.
+/// A write that blocks this long is a host that stopped reading, and the connection is remade.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Records written at most per frame burst: one `write_all` each.
 const BURST_LINES: usize = 64;
 
-/// Lines taken off the queue so far (sent or dropped here).
 static TAKEN: AtomicU64 = AtomicU64::new(0);
-/// Lines written to the host so far.
 static SENT: AtomicU64 = AtomicU64::new(0);
-/// Lines dropped here, with no connection to write them on, or too long
-/// (or empty) for the host to take as a frame.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
-/// Of [`DROPPED`], the lines no frame could carry: longer than
-/// `mlog::otel::FORWARD_MAX_FRAME_BYTES`, or empty.
+/// Of [`DROPPED`], the lines no frame could carry.
 static UNFRAMEABLE: AtomicU64 = AtomicU64::new(0);
-/// Connections made so far (one, plus one per reconnect).
 static CONNECTS: AtomicU64 = AtomicU64::new(0);
 
-/// Start the sender, once, after `mlog::otel::init`: a no-op when that
-/// init forwards nothing (no `MINIMAL_OTEL_FORWARD`, telemetry off, or a
-/// destination it refused), or when the sender already runs.
+/// Start the sender, once, after `mlog::otel::init`. A no-op when that init forwards nothing or
+/// the sender already runs.
 pub fn start() {
     let Some(rx) = mlog::otel::take_forward_receiver() else {
         return;
@@ -70,13 +51,10 @@ pub fn start() {
     }
 }
 
-/// Wait up to `timeout` for the sender to settle every record queued so
-/// far (written to the host, or dropped and counted): the daemon's last
-/// spans (its shutdown) are written to the host before the VM goes down.
-/// Settled, not taken: the sender counts a burst taken before its write,
-/// so a drain on the taken count returns while the last burst is still
-/// being written, and the `reboot(2)` after it cuts that write.
-/// Returns whether the queue drained.
+/// Wait up to `timeout` for the sender to settle every record queued so far, so the daemon's
+/// last spans are written before the VM goes down. Waits on settled, not taken, because the
+/// sender counts a burst as taken before its write, and the `reboot(2)` after a drain on the
+/// taken count would cut that write. Returns whether the queue drained.
 pub fn drain(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -91,35 +69,27 @@ pub fn drain(timeout: Duration) -> bool {
     }
 }
 
-/// Lines the sender is done with: written to the host, or dropped.
 fn settled() -> u64 {
     SENT.load(Ordering::Relaxed) + DROPPED.load(Ordering::Relaxed)
 }
 
-/// Lines written to the host so far.
 pub fn sent() -> u64 {
     SENT.load(Ordering::Relaxed)
 }
 
-/// Lines this sender dropped: for want of a connection, or because no
-/// frame could carry them. The queue's own drops (a full queue) are
-/// `mlog::otel::forward_dropped`.
+/// Lines this sender dropped. The queue's own drops are `mlog::otel::forward_dropped`.
 pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
 
-/// A connection to the host's receiver at `port`, with a write timeout.
 fn connect_vsock(port: u32) -> io::Result<Box<dyn Write + Send>> {
     let stream = vsock::VsockStream::connect_with_cid_port(libc::VMADDR_CID_HOST, port)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     Ok(Box::new(stream))
 }
 
-/// The sender's loop: for every burst of queued lines, connect when there
-/// is no connection and the last attempt is `retry` ago, write the burst
-/// as frames, and on a failed write drop the connection. Returns when the
-/// queue's writers are gone. `connect` is the one I/O choice, so the loop
-/// is tested over a socket pair.
+/// Returns when the queue's writers are gone. `connect` is a parameter so the loop is tested over
+/// a socket pair.
 pub(crate) fn run(
     rx: Receiver<String>,
     mut connect: impl FnMut() -> io::Result<Box<dyn Write + Send>>,
@@ -201,12 +171,9 @@ pub(crate) fn run(
     }
 }
 
-/// Write `lines` as frames: each a 4-byte big-endian length, then the line
-/// without a trailing newline. One write for the burst. A line the host
-/// would refuse as a frame (longer than `mlog::otel::FORWARD_MAX_FRAME_BYTES`,
-/// or empty) is left out rather than sent: the host ends the connection on
-/// such a frame, which would cost the burst and a [`RETRY_EVERY`] of
-/// records. Returns how many lines were left out.
+/// Write `lines` as frames in one write. A line longer than `mlog::otel::FORWARD_MAX_FRAME_BYTES`
+/// or empty is left out, because the host ends the connection on such a frame, which would cost
+/// the burst and a [`RETRY_EVERY`] of records. Returns how many lines were left out.
 pub(crate) fn write_frames(w: &mut impl Write, lines: &[String]) -> io::Result<usize> {
     let mut buf = Vec::with_capacity(lines.iter().map(|l| l.len() + 4).sum());
     let mut skipped = 0;
@@ -236,7 +203,6 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::sync_channel;
 
-    /// The frames a reader parses out of `bytes`.
     fn frames(mut bytes: &[u8]) -> Vec<String> {
         let mut out = Vec::new();
         while !bytes.is_empty() {
@@ -262,9 +228,6 @@ mod tests {
         assert_eq!(frames(&buf), vec!["{\"a\":1}", "{\"b\":2}"]);
     }
 
-    /// A record no frame can carry (over the host's frame bound, or empty)
-    /// is left out and counted, and the records around it still go: the
-    /// host would end the connection on that frame.
     #[test]
     fn a_record_over_the_frame_bound_is_dropped_not_sent() {
         let max = mlog::otel::FORWARD_MAX_FRAME_BYTES;
@@ -288,15 +251,11 @@ mod tests {
             vec!["{\"a\":1}".to_string(), at_bound, "{\"b\":2}".to_string()]
         );
 
-        // A burst of nothing but such records writes nothing at all.
         let mut buf = Vec::new();
         assert_eq!(write_frames(&mut buf, &["z".repeat(max + 1)]).unwrap(), 1);
         assert!(buf.is_empty());
     }
 
-    /// With the host away the sender drops and counts; once a connect
-    /// succeeds the later records arrive as frames; a failed write drops the
-    /// connection and the burst, and the next record reconnects.
     #[test]
     fn the_sender_drops_while_the_host_is_away_and_reconnects() {
         let (tx, rx) = sync_channel::<String>(16);
@@ -311,8 +270,6 @@ mod tests {
                     rx,
                     || {
                         let n = attempts.fetch_add(1, Ordering::Relaxed);
-                        // The first attempt fails; the next ones hand out the
-                        // pairs' guest ends in order.
                         if n == 0 {
                             return Err(io::Error::other("no host"));
                         }
@@ -324,7 +281,6 @@ mod tests {
                 );
             });
             tx.send("lost".into()).unwrap();
-            // Let the sender take the record with no host.
             while TAKEN.load(Ordering::Relaxed) == 0 {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -332,8 +288,6 @@ mod tests {
             let mut buf = [0u8; 7];
             host.read_exact(&mut buf).unwrap();
             assert_eq!(frames(&buf), vec!["one"]);
-            // The host closes: the next write fails, that burst is dropped,
-            // and the one after it goes out on the fresh connection.
             drop(host);
             tx.send("two".into()).unwrap();
             while dropped() - dropped_before < 2 {
