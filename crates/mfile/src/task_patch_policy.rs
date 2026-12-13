@@ -290,13 +290,19 @@ pub fn judge_task_patch_entries(
 
 /// The `[patches] allow` snippet approving `paths`, through the policy's own
 /// serializer so a path that needs TOML escaping still yields a snippet that
-/// parses.
+/// parses. Each path is written as a literal pattern, so a `$` or a glob
+/// character in it (`report$`, `a[1]`) names that path alone rather than a
+/// variable or a glob; a plain path is written as it is.
 ///
 /// # Errors
 ///
 /// When the snippet cannot be formatted.
 pub fn allow_snippet(paths: Vec<String>) -> anyhow::Result<String> {
-    let policy = UserPolicy::empty().with_patches(PatchesPolicy::empty().with_allow(paths));
+    let literal: Vec<String> = paths
+        .into_iter()
+        .map(|path| boxes::core::expansion::literal_policy_pattern(&path))
+        .collect();
+    let policy = UserPolicy::empty().with_patches(PatchesPolicy::empty().with_allow(literal));
     toml::to_string(&policy).context("formatting the `[patches] allow` snippet")
 }
 
@@ -885,6 +891,34 @@ mod tests {
         assert!(snippet.contains("[patches]"), "{snippet}");
         let approved: UserPolicy = toml::from_str(snippet).unwrap();
         assert_eq!(gate(&t, &dir_patch(&d), &approved).unwrap(), dir_patch(&d));
+    }
+
+    /// The snippet names each path literally: a path with a `$` or a glob
+    /// character is approved by the printed rule, and a plain path prints as
+    /// it is.
+    #[test]
+    fn the_allow_snippet_approves_a_path_with_a_dollar_or_a_glob_character() {
+        let t = Tree::new();
+        for name in ["plain", "report$", "a[1]"] {
+            let d = t.dir(name);
+            let err = gate(&t, &dir_patch(&d), &UserPolicy::empty())
+                .unwrap_err()
+                .to_string();
+            let snippet = err
+                .split("Add the following to /cfg/minimal/user_policy.toml:\n\n")
+                .nth(1)
+                .and_then(|s| s.split("\nThen re-run").next())
+                .unwrap();
+            if name == "plain" {
+                assert!(snippet.contains(d.as_str()), "{snippet}");
+            }
+            let approved: UserPolicy = toml::from_str(snippet).unwrap();
+            assert_eq!(
+                gate(&t, &dir_patch(&d), &approved).unwrap(),
+                dir_patch(&d),
+                "{name}: {snippet}"
+            );
+        }
     }
 
     /// A caller that can ask gets the undecided entries back, each path once,
