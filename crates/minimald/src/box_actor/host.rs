@@ -2724,7 +2724,7 @@ fn box_processes(attrs: Option<box_runtime::HostAttrs>) -> Option<box_runtime::B
     let attrs = attrs?;
     match (attrs.box_init, attrs.container_pid) {
         (Some((first, supervisor)), _) => {
-            Some(box_runtime::BoxProcesses::of_box(first, supervisor))
+            Some(box_runtime::BoxProcesses::of_box(first, supervisor).standing_in(attrs.stood_for))
         }
         (None, container_pid) => container_pid.map(box_runtime::BoxProcesses::of_container),
     }
@@ -2773,7 +2773,7 @@ pub(crate) async fn stop_box_processes(
     use boxes::core::record::StopEnding;
 
     let signal = |signal: i32| -> usize {
-        let reached = processes.map_or(0, |p| p.signal(signal));
+        let reached = processes.as_ref().map_or(0, |p| p.signal(signal));
         tracing::info!(
             box_id = %box_id,
             signal = stop_signal_name(signal),
@@ -2783,7 +2783,7 @@ pub(crate) async fn stop_box_processes(
         );
         reached
     };
-    let left = || processes.map_or(0, |p| p.pids().len());
+    let left = || processes.as_ref().map_or(0, |p| p.pids().len());
 
     // `Some(None)`: the entrypoint ended before the stop sent a signal.
     // `Some(Some(s))`: it ended after the signal `s`.

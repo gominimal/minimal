@@ -2095,6 +2095,7 @@ impl BoxLauncher for SandboxLauncher {
                         args: shell.args.iter().map(|a| (*a).to_owned()).collect(),
                         vars,
                         cwd: None,
+                        named: false,
                     }
                 }
                 LaunchEntrypoint::Argv { program, args } => {
@@ -2107,6 +2108,7 @@ impl BoxLauncher for SandboxLauncher {
                         args: args.clone(),
                         vars,
                         cwd: start_dir,
+                        named: true,
                     }
                 }
             };

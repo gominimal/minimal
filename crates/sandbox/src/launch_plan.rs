@@ -101,10 +101,27 @@
 //! the spawn.
 //!
 //! Not carried: the init the hakoniwa path puts in front of a named program
-//! ([`crate::Container::run_program_under_init`]). Under the launcher a task's
-//! command is the first process of its box, so a stop's SIGTERM does not end
-//! a command that has no handler for it: it runs on to the end of the grace
-//! period.
+//! ([`crate::Container::run_program_under_init`]). No process of Minimal's
+//! runs in a box's PID namespace under the launcher, so a named program is
+//! its box's first process, and the kernel drops a signal that process has
+//! no handler for. The daemon's stop makes up for that from outside the box
+//! (`boxplan::stop`): where its signal would have ended the program under
+//! the init, it sends a SIGKILL in the signal's place, and the program's
+//! end is recorded as the signal's. What the init does and a stop from
+//! outside does not:
+//!
+//! * **A signal from inside the box.** The init passes a signal sent to the
+//!   box's first process from inside the box on to the program, which takes
+//!   the signal's default where it has set nothing. Under the launcher that
+//!   signal goes to the program itself, and the kernel drops it: neither
+//!   `kill -TERM 1` in the box nor the program's own `kill -TERM $$` ends a
+//!   program with no handler.
+//! * **Orphans.** The init reaps the box's orphaned processes. Under the
+//!   launcher they are the program's to reap.
+//! * **A blocked signal.** A stop's signal that the program blocks is held
+//!   by the kernel. Under the init it ends the program once the program
+//!   lets it through; under the launcher the kernel drops it then, and the
+//!   stop's SIGKILL ends the program at the end of the grace period.
 //!
 //! Sources are opened here, once, by descriptor, with `O_PATH`: the
 //! rootfs's directories, `/run` and `/build` without following a final link

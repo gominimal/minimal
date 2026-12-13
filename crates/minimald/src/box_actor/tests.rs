@@ -15263,7 +15263,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
         SessionId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Program,
         false,
@@ -15354,7 +15354,7 @@ async fn session_box_stop_ends_within_grace() {
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
         SessionId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Shell,
         false,
@@ -15407,7 +15407,7 @@ async fn unread_spec_box_stop_sends_no_sighup() {
     let entrypoint = stand_in_entrypoint(child);
     let outcome = super::stop_box_processes(
         SessionId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         kind,
         false,
@@ -15438,7 +15438,7 @@ async fn stop_force_kills_at_once() {
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
         SessionId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Program,
         true,
@@ -15485,7 +15485,7 @@ async fn stop_forced_during_a_graceful_stop_kills_at_once() {
     let started = std::time::Instant::now();
     let outcome = super::stop_box_processes(
         SessionId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Program,
         false,
@@ -15528,7 +15528,7 @@ async fn stop_records_an_entrypoint_exit_125_as_its_exit_code() {
 
     let outcome = super::stop_box_processes(
         SessionId::mint(),
-        Some(processes),
+        Some(processes.clone()),
         entrypoint,
         super::EntrypointKind::Program,
         false,
@@ -16100,8 +16100,23 @@ fn held_launcher_box(test: &str, script: &str) -> Option<(boxlaunch::Launching, 
 /// that ends the box however the test ends.
 #[cfg(target_os = "linux")]
 fn run_launcher_box(
+    launching: boxlaunch::Launching,
+    output: std::fs::File,
+) -> (
+    tokio::task::JoinHandle<Result<crate::box_runtime::HostExit, std::io::Error>>,
+    KillOnDrop,
+) {
+    run_launcher_box_recording(launching, output, None)
+}
+
+/// [`run_launcher_box`] for a box whose first process is a program its spec
+/// names: its end is recorded with what a stop noted in `stood_for`, as
+/// the daemon's backend records it ([`crate::box_runtime::as_recorded`]).
+#[cfg(target_os = "linux")]
+fn run_launcher_box_recording(
     mut launching: boxlaunch::Launching,
     output: std::fs::File,
+    stood_for: Option<crate::box_runtime::StoodFor>,
 ) -> (
     tokio::task::JoinHandle<Result<crate::box_runtime::HostExit, std::io::Error>>,
     KillOnDrop,
@@ -16124,8 +16139,8 @@ fn run_launcher_box(
     assert_eq!(line.trim(), "ready", "the box's program set its trap");
     let entrypoint = crate::traced::spawn_blocking(move || {
         let status = launching.wait()?;
-        let reason =
-            crate::box_runtime::boxlaunch_exit(status, reading, launching.first_exit(), "sh");
+        let first = crate::box_runtime::as_recorded(launching.first_exit(), stood_for.as_ref());
+        let reason = crate::box_runtime::boxlaunch_exit(status, reading, first, "sh");
         Ok(crate::box_runtime::HostExit {
             code: reason.code,
             reason: Some(reason),
@@ -16280,6 +16295,172 @@ async fn stop_forces_a_recorded_launcher_task_box() {
         processes.pids().is_empty(),
         "no process of the box outlives the stop"
     );
+}
+
+/// Stops the box of the box launcher that runs `script` as a program its
+/// spec names, with `grace`: the stop's outcome, the signal the stop noted
+/// a kill in the place of, the box's exit as its host loop reported it, and
+/// how long the stop took. `None` where the host starts no such box.
+#[cfg(target_os = "linux")]
+async fn stop_a_named_launcher_program(
+    test: &str,
+    script: &str,
+    grace: Duration,
+) -> Option<(
+    super::StopOutcome,
+    Option<i32>,
+    crate::box_runtime::HostExit,
+    Duration,
+)> {
+    let (launching, output) = held_launcher_box(test, script)?;
+    let first = launching.first_pid().unwrap().cast_unsigned();
+    let supervisor = launching.pid().cast_unsigned();
+    let stood_for = crate::box_runtime::StoodFor::default();
+    let (reaping, _cleanup) =
+        run_launcher_box_recording(launching, output, Some(stood_for.clone()));
+    let processes = crate::box_runtime::BoxProcesses::of_box(first, supervisor)
+        .standing_in(Some(stood_for.clone()));
+    assert!(!processes.pids().is_empty(), "the box's program runs");
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let entrypoint = crate::traced::spawn(async move {
+        let exit = reaping.await.expect("the host loop");
+        if let Ok(exit) = &exit {
+            let _ = seen_tx.send(crate::box_runtime::HostExit {
+                code: exit.code,
+                reason: exit.reason.clone(),
+                requested: exit.requested,
+            });
+        }
+        exit
+    });
+    let started = std::time::Instant::now();
+    let outcome = super::stop_box_processes(
+        SessionId::mint(),
+        Some(processes.clone()),
+        entrypoint,
+        super::EntrypointKind::Program,
+        false,
+        grace,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(outcome.unfinished.is_none());
+    assert!(
+        processes.pids().is_empty(),
+        "no process of the box outlives the stop"
+    );
+    let exit = seen_rx.try_recv().expect("the host loop reported the exit");
+    Some((outcome, stood_for.signal(), exit, took))
+}
+
+/// BOX-013 under the box launcher: a named program that is its box's first
+/// process and has set nothing for SIGTERM. The kernel drops a SIGTERM from
+/// outside the box for such a process, so the stop ends it with a SIGKILL
+/// in the SIGTERM's place, at once, and its end is recorded as SIGTERM's:
+/// what a stop does to a program the hakoniwa path runs under its init.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_a_named_first_process_with_no_handler_as_by_sigterm() {
+    use boxes::core::record::StopEnding;
+    const TEST: &str = "a_stop_ends_a_named_first_process_with_no_handler_as_by_sigterm";
+    let Some((outcome, stood_for, exit, took)) =
+        stop_a_named_launcher_program(TEST, "echo ready; exec sleep 600", Duration::from_secs(30))
+            .await
+    else {
+        return;
+    };
+    assert!(
+        took < Duration::from_secs(10),
+        "the stop does not wait out its grace period: {took:?}"
+    );
+    assert_eq!(outcome.sent, vec![libc::SIGTERM]);
+    assert_eq!(
+        outcome.ending,
+        StopEnding::Signalled {
+            signal: libc::SIGTERM
+        }
+    );
+    assert_eq!(stood_for, Some(libc::SIGTERM));
+    let reason = exit.reason.expect("the exit has its reason");
+    assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGTERM, None));
+    assert_eq!(reason.reason, "process(sh) received signal SIGTERM");
+}
+
+/// A named first process that handles SIGTERM is sent the SIGTERM: its
+/// handler runs, and its own exit is the box's.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_sends_a_named_first_process_that_handles_sigterm_the_sigterm() {
+    const TEST: &str = "a_stop_sends_a_named_first_process_that_handles_sigterm_the_sigterm";
+    let Some((outcome, stood_for, exit, took)) = stop_a_named_launcher_program(
+        TEST,
+        "trap 'exit 7' TERM; echo ready; while :; do sleep 0.05; done",
+        Duration::from_secs(30),
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(outcome.sent, vec![libc::SIGTERM]);
+    assert_eq!(stood_for, None, "no kill went in the signal's place");
+    assert_eq!(exit.code, 7, "{:?}", exit.reason);
+    assert_eq!(exit.reason.expect("the reason").exit_code, Some(7));
+}
+
+/// A named first process that ignores SIGTERM runs through the grace
+/// period, as it does under the hakoniwa path's init, and the stop's SIGKILL
+/// ends it as a SIGKILL.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_leaves_a_named_first_process_that_ignores_sigterm_to_its_grace() {
+    use boxes::core::record::StopEnding;
+    const TEST: &str = "a_stop_leaves_a_named_first_process_that_ignores_sigterm_to_its_grace";
+    let grace = Duration::from_millis(700);
+    let Some((outcome, stood_for, exit, took)) = stop_a_named_launcher_program(
+        TEST,
+        "trap '' TERM; echo ready; while :; do sleep 0.05; done",
+        grace,
+    )
+    .await
+    else {
+        return;
+    };
+    assert!(took >= grace, "the stop waits its grace period: {took:?}");
+    assert_eq!(outcome.sent, vec![libc::SIGTERM, libc::SIGKILL]);
+    assert_eq!(
+        outcome.ending,
+        StopEnding::Signalled {
+            signal: libc::SIGKILL
+        }
+    );
+    assert_eq!(stood_for, None, "no kill went in the signal's place");
+    let reason = exit.reason.expect("the exit has its reason");
+    assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGKILL, None));
+}
+
+/// Where the box launcher's box differs from one whose program runs under
+/// the hakoniwa path's init: no process of Minimal's runs in the box's PID
+/// namespace, so a named program is the box's first process, and the kernel
+/// drops a signal from inside the box that it has no handler for. The
+/// program's own SIGTERM does not end it; under the init it would.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_first_process_is_not_ended_by_its_own_sigterm() {
+    const TEST: &str = "a_named_first_process_is_not_ended_by_its_own_sigterm";
+    let Some((launching, output)) = held_launcher_box(TEST, "echo ready; kill -TERM $$; exit 5")
+    else {
+        return;
+    };
+    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
+    let exit = entrypoint.await.unwrap().unwrap();
+    assert_eq!(
+        exit.code, 5,
+        "the program ran past its own SIGTERM: {:?}",
+        exit.reason
+    );
+    assert_eq!(exit.reason.unwrap().exit_code, Some(5));
 }
 
 /// BOX-013 under the box launcher switch: a box held at its gate while a

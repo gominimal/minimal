@@ -1026,12 +1026,121 @@ pub(super) fn supervisor_placement_refusal(cause: &std::io::Error) -> std::io::E
 /// an unrelated process by now, so the box has no processes and a stop
 /// signals nothing. The daemon spawns every supervisor itself, so a process
 /// with another parent is never the box's supervisor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoxProcesses {
     /// The box's container supervisor.
     root: u32,
     /// Where the box's processes are.
     scope: ProcessScope,
+    /// Set for a box whose first process is a program its spec names
+    /// ([`Self::standing_in`]).
+    stood_for: Option<StoodFor>,
+}
+
+/// The signal a stop sent a kill in the place of (`boxplan::stop`), for a
+/// box of the box launcher whose first process is a program its spec names.
+/// The stop writes it, and the box's reap reads it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StoodFor(std::sync::Arc<std::sync::atomic::AtomicI32>);
+
+impl PartialEq for StoodFor {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for StoodFor {}
+
+impl StoodFor {
+    fn note(&self, signal: i32) {
+        self.0.store(signal, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The signal, once a stop has sent a kill in the place of one.
+    pub(crate) fn signal(&self) -> Option<i32> {
+        match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => None,
+            signal => Some(signal),
+        }
+    }
+}
+
+/// Whether a stop's `signal` ends, by default, a process that has set
+/// nothing for it: the signals the hakoniwa path's init passes on to a
+/// named program, which a stop and a timeout send among them.
+fn ends_by_default(signal: i32) -> bool {
+    matches!(
+        signal,
+        libc::SIGTERM | libc::SIGINT | libc::SIGHUP | libc::SIGQUIT | libc::SIGUSR1 | libc::SIGUSR2
+    )
+}
+
+/// The mask `field` of a `/proc/<pid>/status` text holds: `SigBlk`,
+/// `SigIgn` or `SigCgt`, sixteen hex digits.
+fn signal_mask(status: &str, field: &str) -> Option<u64> {
+    let digits = status
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))?;
+    u64::from_str_radix(digits.trim(), 16).ok()
+}
+
+/// Whether `mask` holds `signal`.
+fn mask_holds(mask: u64, signal: i32) -> bool {
+    (1..=64).contains(&signal) && mask & (1_u64 << (signal - 1)) != 0
+}
+
+/// What a process has set for `signal`, from its `/proc/<pid>/status` text.
+fn disposition_in(status: &str, signal: i32) -> Option<boxplan::stop::Disposition> {
+    use boxplan::stop::Disposition;
+    let ignored = signal_mask(status, "SigIgn")?;
+    let caught = signal_mask(status, "SigCgt")?;
+    Some(if mask_holds(caught, signal) {
+        Disposition::Handled
+    } else if mask_holds(ignored, signal) {
+        Disposition::Ignored
+    } else {
+        Disposition::Default
+    })
+}
+
+/// How the process `pid` stands for `signal`: what it has set for it, and
+/// whether every one of its threads blocks it. `None` for a process that
+/// cannot be read.
+fn standing_of(pid: i32, signal: i32) -> Option<boxplan::stop::Standing> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let disposition = disposition_in(&status, signal)?;
+    let mut threads = 0_usize;
+    let mut blocking = 0_usize;
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))
+        .ok()?
+        .flatten()
+    {
+        let Ok(status) = std::fs::read_to_string(task.path().join("status")) else {
+            continue;
+        };
+        threads += 1;
+        if mask_holds(signal_mask(&status, "SigBlk")?, signal) {
+            blocking += 1;
+        }
+    }
+    Some(boxplan::stop::Standing {
+        disposition,
+        blocked: threads > 0 && blocking == threads,
+    })
+}
+
+/// Whether `pid` is the first process of the PID namespace it runs in, as
+/// the last number of its `NSpid` says.
+fn is_first_of_its_namespace(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("NSpid:"))
+                .and_then(|pids| pids.split_ascii_whitespace().last().map(|pid| pid == "1"))
+        })
+        .unwrap_or(false)
 }
 
 /// Where a box's processes are, as `BoxProcesses::of_container` found them.
@@ -1059,6 +1168,7 @@ impl BoxProcesses {
             return Self {
                 root,
                 scope: ProcessScope::Gone,
+                stood_for: None,
             };
         }
         let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
@@ -1078,7 +1188,11 @@ impl BoxProcesses {
                 ProcessScope::Gone
             }
         };
-        Self { root, scope }
+        Self {
+            root,
+            scope,
+            stood_for: None,
+        }
     }
 
     /// Whether `pid` is still one of the box's processes, read again from
@@ -1124,6 +1238,7 @@ impl BoxProcesses {
             (Some(boxed), Some(own)) if boxed != own => Self {
                 root: first,
                 scope: ProcessScope::Namespace(boxed),
+                stood_for: None,
             },
             _ => {
                 tracing::debug!(
@@ -1153,18 +1268,101 @@ impl BoxProcesses {
         }
     }
 
+    /// Notes `signal` in `stood_for`, as a stop that sent a kill in its
+    /// place does.
+    #[cfg(test)]
+    pub(crate) fn note_stood_for(stood_for: &StoodFor, signal: i32) {
+        stood_for.note(signal);
+    }
+
+    /// These processes, of a box of the box launcher whose first process is
+    /// a program its spec names: [`Self::signal`] then sends that process
+    /// what `boxplan::stop` says, and notes in `stood_for` the signal a
+    /// kill went in the place of. With `None`, these processes as they are.
+    #[must_use]
+    pub(crate) fn standing_in(mut self, stood_for: Option<StoodFor>) -> Self {
+        self.stood_for = stood_for;
+        self
+    }
+
+    /// The box's first process, for a box read from it ([`Self::of_box`]):
+    /// the process the box was read from, where it runs in the box's
+    /// namespace as its first process.
+    fn first(&self) -> Option<i32> {
+        let ProcessScope::Namespace(namespace) = self.scope else {
+            return None;
+        };
+        let first = i32::try_from(self.root).ok()?;
+        (namespace_id(std::path::Path::new(&format!("/proc/{first}/ns/pid"))) == Some(namespace)
+            && is_first_of_its_namespace(first))
+        .then_some(first)
+    }
+
     /// Sends `signal` to every live process of the box. Answers how many
     /// processes it reached. A process that ends between the scan and the
     /// signal is not counted.
+    ///
+    /// For a box whose first process is a program its spec names
+    /// ([`Self::standing_in`]), that process is signalled last, with what
+    /// `boxplan::stop::send_the_first` says for how it stands: the kernel
+    /// drops a signal from outside that the first process of a PID namespace
+    /// has no handler for, so where the signal would have ended a process
+    /// that is not first, a SIGKILL goes in its place.
     pub(crate) fn signal(&self, signal: i32) -> usize {
-        self.pids()
-            .into_iter()
+        let first = self
+            .stood_for
+            .as_ref()
+            .filter(|_| signal != libc::SIGKILL)
+            .and_then(|stood_for| Some((self.first()?, stood_for)));
+        let pids = self.pids();
+        let mut reached = pids
+            .iter()
+            .filter(|pid| first.is_none_or(|(first, _)| **pid != first))
             .filter(|pid| {
                 // SAFETY: `kill` reads no memory of ours. A pid that is gone
                 // answers ESRCH, which the count leaves out.
-                unsafe { libc::kill(*pid, signal) == 0 }
+                unsafe { libc::kill(**pid, signal) == 0 }
             })
-            .count()
+            .count();
+        if let Some((first, stood_for)) = first
+            && pids.contains(&first)
+            && self.send_the_first(first, signal, stood_for)
+        {
+            reached += 1;
+        }
+        reached
+    }
+
+    /// Sends the box's first process `first` what a stop sends it for
+    /// `signal`. The process is pinned, and read again as the box's, before
+    /// it is read and signalled. Whether it was reached.
+    fn send_the_first(&self, first: i32, signal: i32, stood_for: &StoodFor) -> bool {
+        use boxplan::stop::Sent;
+        let Ok(pinned) = u32::try_from(first)
+            .map_err(|_| ())
+            .and_then(|pid| pidfd_open(pid).map_err(|_| ()))
+        else {
+            return false;
+        };
+        if self.first() != Some(first) {
+            return false;
+        }
+        let sent = standing_of(first, signal).map_or(Sent::TheSignal, |standing| {
+            boxplan::stop::send_the_first(ends_by_default(signal), standing)
+        });
+        match sent {
+            Sent::TheSignal => pidfd_send_signal(&pinned, signal),
+            Sent::AKillInItsPlace => {
+                tracing::info!(
+                    first,
+                    signal_number = signal,
+                    "stop: the box's first process has set nothing for the signal; a SIGKILL \
+                     ends it in the signal's place"
+                );
+                stood_for.note(signal);
+                pidfd_send_signal(&pinned, libc::SIGKILL)
+            }
+        }
     }
 }
 
@@ -1982,6 +2180,43 @@ pub(crate) fn pid_namespaces_of(pid: u32) -> Option<Vec<(u64, u64)>> {
 #[cfg(test)]
 mod namespace_tests {
     use super::*;
+
+    #[test]
+    fn a_status_says_what_a_process_set_for_a_signal() {
+        use boxplan::stop::Disposition;
+        // SIGINT blocked, SIGHUP ignored, SIGTERM caught.
+        let status = "Name:\tsh\nSigBlk:\t0000000000000002\nSigIgn:\t0000000000000001\n\
+                      SigCgt:\t0000000000004000\n";
+        assert_eq!(
+            disposition_in(status, libc::SIGHUP),
+            Some(Disposition::Ignored)
+        );
+        assert_eq!(
+            disposition_in(status, libc::SIGTERM),
+            Some(Disposition::Handled)
+        );
+        assert_eq!(
+            disposition_in(status, libc::SIGINT),
+            Some(Disposition::Default)
+        );
+        let blocked = signal_mask(status, "SigBlk").unwrap();
+        assert!(mask_holds(blocked, libc::SIGINT));
+        assert!(!mask_holds(blocked, libc::SIGTERM));
+        assert_eq!(disposition_in("Name:\tsh\n", libc::SIGTERM), None);
+        assert!(!mask_holds(u64::MAX, 0));
+        assert!(!mask_holds(u64::MAX, 65));
+        assert!(mask_holds(1 << 63, 64));
+    }
+
+    #[test]
+    fn a_stops_signals_end_a_process_by_default_and_the_kill_is_not_among_them() {
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+            assert!(ends_by_default(signal), "{signal}");
+        }
+        for signal in [libc::SIGKILL, libc::SIGCHLD, libc::SIGWINCH, 0] {
+            assert!(!ends_by_default(signal), "{signal}");
+        }
+    }
 
     /// NET-070: a record names its box while the supervisor runs, and drops
     /// when the supervisor stops. A supervisor that is not this process's

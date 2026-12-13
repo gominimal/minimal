@@ -660,9 +660,7 @@ fn the_daemons_tap_is_moved_into_a_held_box_with_an_id_range() {
         "ip -o link show dev {tap}; ip -4 -o addr show dev {tap}; ip -4 route show default"
     );
     let (_, spec) = ranged_launch(&["/bin/sh", "-c", &script]);
-    let spec = spec
-        .with_network(boxlaunch::Network::None)
-        .with_held_gate();
+    let spec = spec.with_network(boxlaunch::Network::None).with_held_gate();
     let (streams, ends) = boxlaunch::Streams::pipes().expect("the streams");
     let mut launching = boxlaunch::spawn(&spec, streams).expect("spawning the box");
     let mut events: Vec<String> = Vec::new();

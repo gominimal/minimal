@@ -275,6 +275,22 @@ pub(crate) fn boxlaunch_exit(
     }
 }
 
+/// How a box's first process ended, as its end is recorded: an end by the
+/// kill a stop sent in the place of a signal is that signal's
+/// (`boxplan::stop`, theorem T3), and every other end is as the supervisor
+/// said it.
+pub(crate) fn as_recorded(
+    first: Option<boxlaunch::FirstExit>,
+    stood_for: Option<&StoodFor>,
+) -> Option<boxlaunch::FirstExit> {
+    match first {
+        Some(boxlaunch::FirstExit::Signal(ended_by)) => Some(boxlaunch::FirstExit::Signal(
+            boxplan::stop::recorded_signal(ended_by, stood_for.and_then(StoodFor::signal)),
+        )),
+        other => other,
+    }
+}
+
 /// A signal's name, `SIGKILL`, or its number where it has none.
 fn signal_name(signal: i32) -> String {
     nix::sys::signal::Signal::try_from(signal)
@@ -292,6 +308,9 @@ pub(crate) struct BoxlaunchBackend {
     telemetry: boxlaunch::telemetry::Telemetry,
     /// The program, for the exit's account.
     program: String,
+    /// Where a stop notes the signal it sent a kill in the place of, for a
+    /// program the box's spec names ([`BoxProgram::named`]).
+    stood_for: Option<StoodFor>,
     /// The end, once reaped.
     exit: Option<ExitReason>,
     /// The plan's sources and staging directory, held for the box's life.
@@ -365,7 +384,7 @@ impl BoxlaunchBackend {
             self.exit = Some(boxlaunch_exit(
                 status,
                 self.reading,
-                self.launching.first_exit(),
+                as_recorded(self.launching.first_exit(), self.stood_for.as_ref()),
                 &self.program,
             ));
         }
@@ -404,6 +423,10 @@ impl ProcessBackend for BoxlaunchBackend {
     fn box_init(&self) -> Option<(u32, u32)> {
         let first = self.launching.first_pid()?;
         Some((first.cast_unsigned(), self.launching.pid().cast_unsigned()))
+    }
+
+    fn stood_for(&self) -> Option<StoodFor> {
+        self.stood_for.clone()
     }
 
     /// The daemon's word on a gate the launch holds for a program the spec
@@ -461,6 +484,10 @@ pub(super) struct BoxProgram {
     /// Set on top of the env's own.
     pub(super) vars: Vec<(String, String)>,
     pub(super) cwd: Option<String>,
+    /// Whether the box's spec names the program: it is then the box's first
+    /// process where the hakoniwa path runs it under an init, and a stop
+    /// ends it as `boxplan::stop` says.
+    pub(super) named: bool,
 }
 
 /// Launches a box through the box launcher, in `env`, which the caller built
@@ -520,6 +547,7 @@ pub(super) async fn launch(
         args,
         vars,
         cwd,
+        named,
     } = program;
     // The daemon's side of the box's streams: the terminal's master, or the
     // read end of its stdout pipe and the other two pipes' ends.
@@ -617,6 +645,7 @@ pub(super) async fn launch(
             reading,
             telemetry,
             program: program_name,
+            stood_for: named.then(StoodFor::default),
             exit: None,
             _planned: planned_box,
             // From here the backend owns the leaf, and removes it once the
@@ -853,18 +882,19 @@ pub(crate) async fn start_box(
 
     // A box whose tap was moved in has it now, and its program starts.
     if moved_in && program == Program::Started && launching.held_at_its_gate() {
-        (launching, reading, telemetry) = crate::traced::spawn_blocking(move || -> io::Result<_> {
-            launching.release(&mut telemetry);
-            let reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
-            if reading == Launch::Started
-                && let Some(pid) = launching.first_pid()
-            {
-                telemetry.confirm(pid);
-            }
-            Ok((launching, reading, telemetry))
-        })
-        .await
-        .map_err(io::Error::other)??;
+        (launching, reading, telemetry) =
+            crate::traced::spawn_blocking(move || -> io::Result<_> {
+                launching.release(&mut telemetry);
+                let reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
+                if reading == Launch::Started
+                    && let Some(pid) = launching.first_pid()
+                {
+                    telemetry.confirm(pid);
+                }
+                Ok((launching, reading, telemetry))
+            })
+            .await
+            .map_err(io::Error::other)??;
     }
     Ok(Started {
         planned_box,
@@ -954,6 +984,35 @@ mod tests {
             "p",
         );
         assert_eq!((term.code, term.exit_code), (143, None));
+    }
+
+    #[test]
+    fn a_kill_that_stood_for_a_signal_is_recorded_as_the_signal() {
+        let stood_for = StoodFor::default();
+        let killed = Some(FirstExit::Signal(libc::SIGKILL));
+        assert_eq!(as_recorded(killed, Some(&stood_for)), killed);
+        assert_eq!(as_recorded(killed, None), killed);
+        BoxProcesses::note_stood_for(&stood_for, libc::SIGTERM);
+        assert_eq!(
+            as_recorded(killed, Some(&stood_for)),
+            Some(FirstExit::Signal(libc::SIGTERM))
+        );
+        assert_eq!(
+            as_recorded(Some(FirstExit::Code(3)), Some(&stood_for)),
+            Some(FirstExit::Code(3))
+        );
+        assert_eq!(
+            as_recorded(Some(FirstExit::Signal(libc::SIGSEGV)), Some(&stood_for)),
+            Some(FirstExit::Signal(libc::SIGSEGV))
+        );
+        let reason = boxlaunch_exit(
+            exited(137),
+            Launch::Started,
+            as_recorded(killed, Some(&stood_for)),
+            "/bin/sleep",
+        );
+        assert_eq!((reason.code, reason.exit_code), (143, None));
+        assert_eq!(reason.reason, "process(/bin/sleep) received signal SIGTERM");
     }
 
     #[test]

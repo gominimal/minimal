@@ -53,6 +53,8 @@ mod slots;
 
 pub(crate) use backend::*;
 pub(crate) use binding::*;
+#[cfg(test)]
+pub(crate) use box_launcher::as_recorded;
 pub(crate) use box_launcher::chosen_box_launcher;
 #[cfg(test)]
 pub(crate) use box_launcher::record_held_task_box;
@@ -1537,6 +1539,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // box's processes from it (BOX-013).
         let container_pid = process.container_pid();
         let box_init = process.box_init();
+        let stood_for = process.stood_for();
 
         let (sender, receiver) = mpsc::channel(HOST_MAILBOX_CAPACITY);
         let handle = HostHandle { sender };
@@ -1596,6 +1599,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 host_ip_enforcement,
                 container_pid: Some(container_pid),
                 box_init,
+                stood_for,
                 ..HostAttrs::default()
             },
 
