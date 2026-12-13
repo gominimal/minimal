@@ -913,16 +913,18 @@ mod tests {
         };
         let pipe = || crate::launch::pipe().unwrap();
         // Whether every write end of the pipe whose read end is `read` is
-        // closed, in this process and everywhere.
+        // closed, in this process and everywhere. A child another test of
+        // this process forked holds a copy until it closes its descriptors
+        // or ends, so the answer is waited for.
         let hung_up = |read: &OwnedFd| {
             let mut watched = libc::pollfd {
                 fd: read.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: poll reads and writes one pollfd on the stack; with
-            // no timeout it does not block.
-            let ready = unsafe { libc::poll(&raw mut watched, 1, 0) };
+            // SAFETY: poll reads and writes one pollfd on the stack, and
+            // returns within its timeout.
+            let ready = unsafe { libc::poll(&raw mut watched, 1, 5_000) };
             ready == 1 && watched.revents & libc::POLLHUP != 0
         };
 
