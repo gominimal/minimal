@@ -727,6 +727,12 @@ pub(crate) fn record_held_task_box(
 /// once it is recorded, and its provider is attached while it waits, so its
 /// program starts on a box already wired (#4184). The reading returned is
 /// then the gate's, and [`boxlaunch::Launching::held_at_its_gate`] is true.
+///
+/// An own-address box whose tap the provider moves in
+/// ([`sandbox::PlannedBox::tap_is_moved_in`]) is held at its gate whatever
+/// `program` says, its provider is attached while it waits, and with
+/// [`Program::Started`] it is released after that. So its program never
+/// runs before its interface is in its namespace, as on the hakoniwa path.
 pub(crate) async fn start_box(
     planned_box: sandbox::PlannedBox,
     planned: sandbox::PlannedLaunch,
@@ -735,6 +741,7 @@ pub(crate) async fn start_box(
     program: Program,
 ) -> io::Result<Started> {
     let own_address = planned.plan().tap().is_some();
+    let moved_in = planned_box.tap_is_moved_in();
     let exec_failed = |e: io::Error| io::Error::other(format!("exec failed: box launcher: {e}"));
     let (planned_box, launching, telemetry, tap) =
         crate::traced::spawn_blocking(move || -> io::Result<_> {
@@ -779,7 +786,7 @@ pub(crate) async fn start_box(
         net_guard = Some(plan_owner.attach(spawned).await.map_err(io::Error::other)?);
     }
 
-    let (launching, reading, telemetry, task_record) =
+    let (mut launching, mut reading, mut telemetry, task_record) =
         crate::traced::spawn_blocking(move || -> io::Result<_> {
             let mut launching = launching;
             let mut telemetry = telemetry;
@@ -808,7 +815,8 @@ pub(crate) async fn start_box(
                     task_record =
                         Some(record_held_task_box(run, &launching).map_err(io::Error::other)?);
                 }
-                if program == Program::Started {
+                // A box whose tap is moved in waits for it below.
+                if program == Program::Started && !moved_in {
                     launching.release(&mut telemetry);
                     reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
                 }
@@ -841,6 +849,22 @@ pub(crate) async fn start_box(
             }
             Err(e) => return Err(io::Error::other(e)),
         }
+    }
+
+    // A box whose tap was moved in has it now, and its program starts.
+    if moved_in && program == Program::Started && launching.held_at_its_gate() {
+        (launching, reading, telemetry) = crate::traced::spawn_blocking(move || -> io::Result<_> {
+            launching.release(&mut telemetry);
+            let reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
+            if reading == Launch::Started
+                && let Some(pid) = launching.first_pid()
+            {
+                telemetry.confirm(pid);
+            }
+            Ok((launching, reading, telemetry))
+        })
+        .await
+        .map_err(io::Error::other)??;
     }
     Ok(Started {
         planned_box,

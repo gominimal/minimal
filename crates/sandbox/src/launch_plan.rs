@@ -58,7 +58,7 @@
 //! | `MINIMAL_INTERNAL_CS_BUILD=1` | the host's `/proc` bound in, `MountFallback` for every bind | refused ([`Refusal::ConfidentialSpaceBuild`]) |
 //! | network `host_ip` | the daemon's network namespace, the confined-families seal | the same: [`Network::Host`], and the same seal |
 //! | network `own_ip`, a tap built in the box (`TapSpec`) | a namespace of its own, a tap built there by hakoniwa with the plan's address, netmask, gateway and MTU, its descriptor handed to the provider | [`Network::OwnIp`]: the launch builds the tap in the box's namespace with the same four (named [`OWN_IP_TAP_NAME`]), hands the daemon its descriptor, and waits at its gate until the daemon has attached it; the confined-families seal |
-//! | network `own_ip` with no tap (a privileged daemon moves one in) | a namespace of its own, the tap moved in after the spawn | refused ([`Refusal::Network`]); only a daemon that moves a tap into a box's namespace plans it |
+//! | network `own_ip` with no tap (a privileged daemon moves one in) | a namespace of its own, the tap moved in after the spawn | a namespace of its own with loopback ([`Network::None`]) and the confined-families seal, its program held at its gate ([`PlannedBox::tap_is_moved_in`]) while the caller's provider moves the tap in, as it does for hakoniwa; refused ([`Refusal::Network`]) when the caller holds no provider's launch |
 //! | a terminal (`set_session_leader`, a pty slave as stdio) | hakoniwa's session and controlling terminal, on the slave of a pty the daemon opened, bound at `/dev/console` | the same, given as [`BoxStreams::GivenTerminal`] ([`Streams::given_terminal`]), bound at `/dev/console` in the box's device directory by the launcher (boxplan's M7); a terminal of the box's own ([`BoxStreams::Terminal`]) is refused ([`Refusal::Terminal`]) |
 //! | a start gate (`Sandbox::hold_start`) | a FIFO in `/run` the closure waits on | the launcher's held gate, asked for with [`PlannedBox::with_held_gate`] and released by the daemon |
 //! | `set_session_leader_without_terminal` | `setsid` in the closure (without it the program stays in its parent's session) | the launcher always starts a session of its own |
@@ -187,7 +187,7 @@ pub enum Refusal {
     )]
     NetworkProvider,
     /// The box's network is one the launcher does not build: an isolated
-    /// namespace whose tap a privileged daemon moves in after the spawn.
+    /// namespace with no tap, and no provider's launch held to move one in.
     #[error(
         "the box launcher cannot launch this box yet: its network is {0}, whose tap the \
          launcher does not build"
@@ -528,6 +528,10 @@ enum BoxNetwork {
     Host,
     /// A namespace of the box's own with a tap built in it (`own_ip`).
     OwnIp(crate::network::TapSpec),
+    /// A namespace of the box's own with loopback, into which the caller's
+    /// provider moves a tap while the box waits at its gate (`own_ip` under
+    /// a daemon that builds a box's tap itself).
+    MovedIn,
 }
 
 /// The box, translated from the config: everything but what is opened.
@@ -585,6 +589,8 @@ pub struct PlannedBox {
     /// The box's id slot, when its daemon gave it one: each launch keeps it
     /// held for as long as the launch lives.
     slot: Option<crate::config::IdSlot>,
+    /// The box's tap is moved in by the caller's provider.
+    tap_moved_in: bool,
 }
 
 impl PlannedBox {
@@ -602,6 +608,15 @@ impl PlannedBox {
     pub fn with_held_gate(mut self) -> Self {
         self.spec = self.spec.with_held_gate();
         self
+    }
+
+    /// Whether the box's tap is moved in by the caller's provider after the
+    /// spawn. Such a box is held at its gate: attach the provider while it
+    /// stands there, then release it, so its program starts on a box that
+    /// has its interface.
+    #[must_use]
+    pub fn tap_is_moved_in(&self) -> bool {
+        self.tap_moved_in
     }
 
     /// The box's standard streams, for [`boxlaunch::spawn`]: once.
@@ -973,7 +988,7 @@ impl<C: Channel> Sandbox<C> {
         .map_err(planning)?
         .with_root(root)
         .with_network(match translation.network {
-            BoxNetwork::None => Network::None,
+            BoxNetwork::None | BoxNetwork::MovedIn => Network::None,
             BoxNetwork::Host => Network::Host,
             BoxNetwork::OwnIp(tap) => Network::OwnIp(
                 boxlaunch::Tap::new(
@@ -1001,6 +1016,11 @@ impl<C: Channel> Sandbox<C> {
         if let Some(leaf) = &translation.leaf {
             let opened = open_cgroup(leaf)?;
             spec = spec.with_cgroup(opened.as_fd()).map_err(planning)?;
+        }
+
+        let tap_moved_in = translation.network == BoxNetwork::MovedIn;
+        if tap_moved_in {
+            spec = spec.with_held_gate();
         }
 
         let (streams, ends) = match streams {
@@ -1051,6 +1071,7 @@ impl<C: Channel> Sandbox<C> {
             _sources: sources,
             staging,
             slot: self.config.id_slot.clone(),
+            tap_moved_in,
         })
     }
 
@@ -1108,7 +1129,8 @@ impl<C: Channel> Sandbox<C> {
         // a namespace confines. `own_ip`: a namespace of the box's own with a
         // tap built in it, sealed as `host_ip` is. An isolated plan with no
         // tap is an own-address box whose tap a privileged daemon moves in
-        // after the spawn, which the launcher does not do.
+        // after the spawn: planned for a caller that holds the provider's
+        // launch, which moves it, and for no other.
         let network = match (
             plan.blocks_outside_sockets(),
             plan.isolates_netns(),
@@ -1117,6 +1139,9 @@ impl<C: Channel> Sandbox<C> {
             (true, true, None) => BoxNetwork::None,
             (false, false, None) => BoxNetwork::Host,
             (false, true, Some(tap)) => BoxNetwork::OwnIp(tap),
+            (false, true, None) if config.network.is_some() && wiring == Wiring::Caller => {
+                BoxNetwork::MovedIn
+            }
             _ => return Err(Refusal::Network(plan.to_string()).into()),
         };
         let isolate = crate::isolation_decision(plan, host.netns)?;
@@ -2998,6 +3023,62 @@ mod tests {
         assert_eq!(result.unwrap().argv(), ["probe", "one"]);
     }
 
+    /// An isolated plan with no tap is an own-address box whose tap the
+    /// provider moves in after the spawn. A caller that holds the provider's
+    /// launch gets the box, held at its gate; without one the plan is
+    /// refused, as `an_isolated_network_with_no_tap_is_refused` has it.
+    #[test]
+    fn a_box_whose_tap_the_provider_moves_in_is_planned_held_at_its_gate() {
+        let provider = std::sync::Arc::new(NetPlan::none()) as std::sync::Arc<dyn crate::Network>;
+        let config = Config::new("plan-moved-in").with_network(provider.clone());
+        let (_tmp, sandbox) = make_sandbox(config, |_| {});
+        let t = sandbox
+            .translate(
+                &NetPlan::isolated(),
+                Wiring::Caller,
+                "probe",
+                vec![],
+                vec![],
+                None,
+                &HOST,
+            )
+            .unwrap();
+        assert_eq!(t.network, BoxNetwork::MovedIn);
+        assert_eq!(t.filter.seal, crate::network::SocketSeal::ConfinedFamilies);
+        assert_eq!(
+            refusal(translate(&sandbox, &NetPlan::isolated())),
+            Refusal::NetworkProvider
+        );
+
+        let result = sandbox.boxlaunch_spec_attaching(
+            &launch_of(&provider, NetPlan::isolated()),
+            "probe",
+            Vec::<String>::new(),
+            Vec::<(String, String)>::new(),
+            None,
+            BoxStreams::Pipes,
+        );
+        if let Some(refused) = ids_refused() {
+            assert!(
+                matches!(result, Err(PlanError::Refused(Refusal::Ids(error))) if error == refused),
+                "{result:?}"
+            );
+            return;
+        }
+        assert!(result.unwrap().tap_is_moved_in());
+        let on_the_host = sandbox
+            .boxlaunch_spec_attaching(
+                &launch_of(&provider, NetPlan::host()),
+                "probe",
+                Vec::<String>::new(),
+                Vec::<(String, String)>::new(),
+                None,
+                BoxStreams::Pipes,
+            )
+            .unwrap();
+        assert!(!on_the_host.tap_is_moved_in());
+    }
+
     /// A launch of some other provider is not the attach this sandbox's
     /// provider needs, and the refusal names the provider.
     #[test]
@@ -3659,6 +3740,98 @@ int main(int argc, char **argv) {
                 .iter()
                 .any(|line| line == "w /proc/self/fd/2 0"),
             "the box did not open its error stream again:\n{said}"
+        );
+    }
+
+    /// An own-address box whose tap its provider moves in waits at its gate
+    /// with a namespace of its own. A tap is moved into that namespace by
+    /// the pid of the box's first process, as the provider moves one, and
+    /// the program, released after, finds the interface at its first look.
+    ///
+    /// Root only: nobody else moves an interface into a box's namespace.
+    #[tokio::test]
+    async fn a_box_whose_tap_is_moved_in_starts_with_it() {
+        let name = "a_box_whose_tap_is_moved_in_starts_with_it";
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            skip(name, "only root moves an interface into a box's namespace");
+            return;
+        }
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let provider =
+            std::sync::Arc::new(NetPlan::isolated()) as std::sync::Arc<dyn crate::Network>;
+        let config = launchable("plan-moved")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_network(provider.clone());
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let sandbox = config
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let (input, input_end) = io::pipe().unwrap();
+        let (output_end, output) = io::pipe().unwrap();
+        let (error_end, error) = io::pipe().unwrap();
+        let mut planned = sandbox
+            .boxlaunch_spec_attaching(
+                &launch_of(&provider, NetPlan::isolated()),
+                "probe",
+                ["l:/proc/sys/net/ipv4/conf"],
+                [("", ""); 0],
+                None,
+                BoxStreams::Made {
+                    input: input.into(),
+                    output: output.into(),
+                    error: error.into(),
+                },
+            )
+            .expect("the plan");
+        assert!(planned.tap_is_moved_in());
+        let mut launching = planned.spawn().expect("spawning the box");
+        let mut events: Vec<String> = Vec::new();
+        let reading = launching.drive(&mut events).expect("driving the launch");
+        assert!(launching.held_at_its_gate(), "{reading:?} {events:?}");
+        let first = launching.first_pid().expect("the box has a first process");
+
+        let tap = format!("mvd{}", std::process::id() % 100_000);
+        let ip = |args: &[&str]| {
+            let done = std::process::Command::new("ip")
+                .args(args)
+                .output()
+                .expect("running ip");
+            assert!(
+                done.status.success(),
+                "ip {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        ip(&["tuntap", "add", "dev", &tap, "mode", "tap"]);
+        ip(&["link", "set", &tap, "netns", &first.to_string()]);
+
+        launching.release(&mut events);
+        let reading = launching.drive(&mut events).expect("driving the launch");
+        assert_eq!(reading, boxplan::status::Launch::Started, "{events:?}");
+        drop(input_end);
+        let output = drain(fs::File::from(OwnedFd::from(output_end)));
+        let error = drain(fs::File::from(OwnedFd::from(error_end)));
+        let exit = launching.wait().expect("waiting for the box");
+        let said = output.join().unwrap();
+        let _ = error.join().unwrap();
+        assert_eq!(exit.code(), Some(3), "{exit:?}\n{said}");
+        let interfaces = report(&said)
+            .into_iter()
+            .find(|line| line.starts_with("l:/proc/sys/net/ipv4/conf "))
+            .unwrap_or_else(|| panic!("the box did not list its interfaces:\n{said}"));
+        assert!(
+            interfaces.split(' ').any(|word| word == tap),
+            "the program started without its interface: {interfaces}"
         );
     }
 
