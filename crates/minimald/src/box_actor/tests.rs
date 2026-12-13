@@ -18232,11 +18232,15 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
         b"out-1\x00\xff\x01err-1err-2".len(),
         "{logged:?}"
     );
-    assert!(
-        logged.windows(8).any(|w| w == b"out-1\x00\xff\x01"),
-        "{logged:?}"
-    );
-    assert!(logged.windows(5).any(|w| w == b"err-1"), "{logged:?}");
+    // The log takes the two streams as they arrive, so each write is whole
+    // in it and the writes of one stream may have the other's between them.
+    let writes: [&[u8]; 4] = [b"out-1", b"\x00\xff\x01", b"err-1", b"err-2"];
+    for write in writes {
+        assert!(
+            logged.windows(write.len()).any(|w| w == write),
+            "{logged:?}"
+        );
+    }
 }
 
 // A task box whose entrypoint cannot launch fails the run with exit 125.
