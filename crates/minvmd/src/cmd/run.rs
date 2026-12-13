@@ -961,6 +961,10 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
 
     let listener =
         UnixListener::bind(&marker_sock_path).context("binding READY-marker unix socket")?;
+    // The socket is in /tmp, which every user can search, and the bind
+    // gives it the mode the umask leaves.
+    crate::sock::enforce_socket_permissions(&marker_sock_path)
+        .context("setting the mode of the READY-marker unix socket")?;
     listener
         .set_nonblocking(false)
         .context("setting listener to blocking")?;
