@@ -886,12 +886,20 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
         // what the drops run on; without them, a file capability or a setuid
         // bit on a program in the box could hand the injected process a
         // capability no box process may hold.
+        //
+        // A box with a range of ids does not map the daemon's own id, so
+        // there the process is not the box user yet and takes the ids before
+        // it clears the capabilities that allow it.
         cmd.pre_exec(|| {
-            // SAFETY: `assume_box_credentials` only makes async-signal-safe
-            // syscalls and owns no state; this is the pre-exec moment it is
-            // for, in the box's user namespace with the capabilities joining
-            // it granted.
-            sandbox::assume_box_credentials()
+            // SAFETY: both only make async-signal-safe syscalls and own no
+            // state; this is the pre-exec moment they are for, in the box's
+            // user namespace with the capabilities joining it granted.
+            // `getuid` reads the id as that namespace shows it.
+            if libc::getuid() == sandbox::config::BOX_UID {
+                sandbox::assume_box_credentials()
+            } else {
+                sandbox::assume_box_credentials_from_outside_the_map()
+            }
         });
 
         cmd.pre_exec(move || {

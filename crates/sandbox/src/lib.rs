@@ -2390,28 +2390,11 @@ fn cloexec_walk_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
 pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
     // no_new_privs, first: nothing that follows, and no file the box execs
     // later, can grant a privilege the process does not already hold.
-    // SAFETY: prctl with valid arguments; async-signal-safe.
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
+    set_no_new_privs()?;
 
     // The bounding set, dropped while CAP_SETPCAP is still held: it survives
     // exec, so it is the only set that has to be dropped rather than cleared.
-    for cap in config::BOX_FORBIDDEN_CAPABILITIES {
-        // SAFETY: prctl with valid arguments; async-signal-safe.
-        if unsafe {
-            libc::prctl(
-                libc::PR_CAPBSET_DROP,
-                libc::c_ulong::from(cap.number),
-                0,
-                0,
-                0,
-            )
-        } == -1
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
+    drop_forbidden_from_bounding_set()?;
 
     // Every other set, cleared by hand: exec recomputes them empty for a
     // process that is not root in its user namespace and carries no file
@@ -2432,6 +2415,145 @@ pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
 
+    Ok(())
+}
+
+/// Sets `no_new_privs` on this process. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn set_no_new_privs() -> std::io::Result<()> {
+    // SAFETY: prctl with valid arguments; async-signal-safe.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Drops each capability no box may hold
+/// ([`config::BOX_FORBIDDEN_CAPABILITIES`]) from this process's bounding
+/// set. Needs `CAP_SETPCAP`. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn drop_forbidden_from_bounding_set() -> std::io::Result<()> {
+    for cap in config::BOX_FORBIDDEN_CAPABILITIES {
+        // SAFETY: prctl with valid arguments; async-signal-safe.
+        if unsafe {
+            libc::prctl(
+                libc::PR_CAPBSET_DROP,
+                libc::c_ulong::from(cap.number),
+                0,
+                0,
+                0,
+            )
+        } == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// [`assume_box_credentials`] for a process that joined the user namespace
+/// of a box with a range of ids. It holds every capability in the namespace
+/// and an id the box's map does not hold, so it is not yet the box user and
+/// [`assume_box_credentials`], which clears the capability sets before it
+/// asserts the ids, would leave it unable to become that user.
+///
+/// It becomes the namespace's root, as that box's first process is born,
+/// and takes the steps of the launch's own plan from there, in the plan's
+/// order ([`boxplan::creds::drop_plan`] for a namespace's root): the
+/// supplementary groups, the gid and the uid change while the capabilities
+/// that allow it are held, and a new session keyring is joined as the box
+/// user. The plan's steps that are not about credentials are the caller's.
+///
+/// An id switch clears the parent-death signal. The one the caller armed is
+/// armed again where the plan arms it.
+///
+/// # Safety
+///
+/// Only async-signal-safe syscalls are used, so this is safe to call from a
+/// pre-exec closure; it is `unsafe` because it takes over the calling
+/// process's credentials.
+#[cfg(target_os = "linux")]
+pub unsafe fn assume_box_credentials_from_outside_the_map() -> std::io::Result<()> {
+    use boxplan::creds::{DropStep, StartsAs, drop_plan};
+    const KEYCTL_JOIN_SESSION_KEYRING: libc::c_int = 1;
+    let failed = |returned: libc::c_long| -> std::io::Result<()> {
+        if returned == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+
+    let mut armed: libc::c_int = 0;
+    // SAFETY: prctl writes the signal's number into `armed`, on this stack.
+    failed(libc::c_long::from(unsafe {
+        libc::prctl(libc::PR_GET_PDEATHSIG, &raw mut armed)
+    }))?;
+
+    // SAFETY: both take three ids and no pointer; async-signal-safe.
+    failed(libc::c_long::from(unsafe { libc::setresgid(0, 0, 0) }))?;
+    // SAFETY: as above.
+    failed(libc::c_long::from(unsafe { libc::setresuid(0, 0, 0) }))?;
+
+    for step in drop_plan(StartsAs::NamespaceRoot) {
+        match step {
+            DropStep::NoNewPrivs => set_no_new_privs()?,
+            DropStep::DropBoundingSet => drop_forbidden_from_bounding_set()?,
+            DropStep::ClearGroups => {
+                // SAFETY: setgroups with no groups reads no memory.
+                failed(libc::c_long::from(unsafe {
+                    libc::setgroups(0, std::ptr::null())
+                }))?;
+            }
+            DropStep::SetGid => {
+                let gid = config::BOX_GID;
+                // SAFETY: setresgid with three ids.
+                failed(libc::c_long::from(unsafe {
+                    libc::setresgid(gid, gid, gid)
+                }))?;
+            }
+            DropStep::SetUid => {
+                let uid = config::BOX_UID;
+                // SAFETY: setresuid with three ids.
+                failed(libc::c_long::from(unsafe {
+                    libc::setresuid(uid, uid, uid)
+                }))?;
+            }
+            DropStep::NewKeyring => {
+                // SAFETY: keyctl with a null name makes an anonymous keyring
+                // and touches no memory of ours.
+                let joined = unsafe {
+                    libc::syscall(
+                        libc::SYS_keyctl,
+                        KEYCTL_JOIN_SESSION_KEYRING,
+                        std::ptr::null::<libc::c_char>(),
+                    )
+                };
+                // A kernel built without keyrings has none to leave.
+                if joined == -1
+                    && std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            DropStep::ClearCapabilitySets => clear_capability_sets()?,
+            DropStep::ArmParentDeathSignal => {
+                // SAFETY: prctl with a signal number it gave; async-signal-safe.
+                failed(libc::c_long::from(unsafe {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, armed, 0, 0, 0)
+                }))?;
+            }
+            // The caller's own: the session or group, the working directory,
+            // the descriptors, the filter and the exec.
+            DropStep::SetLimits
+            | DropStep::SetUmask
+            | DropStep::ResetSignals
+            | DropStep::NewSession
+            | DropStep::EnterWorkingDirectory
+            | DropStep::MarkDescriptors
+            | DropStep::InstallSeccomp
+            | DropStep::Exec => {}
+        }
+    }
     Ok(())
 }
 
