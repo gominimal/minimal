@@ -16346,9 +16346,19 @@ async fn stop_a_named_launcher_program(
     .await;
     let took = started.elapsed();
     assert!(outcome.unfinished.is_none());
+    let left: Vec<String> = processes
+        .pids()
+        .into_iter()
+        .map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            format!("{pid}: {}", stat.chars().take(60).collect::<String>())
+        })
+        .collect();
     assert!(
-        processes.pids().is_empty(),
-        "no process of the box outlives the stop"
+        left.is_empty(),
+        "no process of the box outlives the stop: {left:?} after {took:?}, sent {:?}, first {first} \
+         supervisor {supervisor}, {processes:?}",
+        outcome.sent
     );
     let exit = seen_rx.try_recv().expect("the host loop reported the exit");
     Some((outcome, stood_for.signal(), exit, took))
@@ -16479,6 +16489,43 @@ async fn an_ended_boxs_processes_are_not_a_later_boxs() {
             later.pop_front();
         }
     }
+}
+
+/// A stop reads a signal wait of a named first process from the system call
+/// its threads wait in. The daemon can read that of a launcher box's first
+/// process.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_system_call_a_named_first_process_waits_in_can_be_read() {
+    const TEST: &str = "the_system_call_a_named_first_process_waits_in_can_be_read";
+    let Some((launching, output)) = held_launcher_box(TEST, "echo ready; exec sleep 600") else {
+        return;
+    };
+    let first = launching.first_pid().unwrap();
+    let supervisor = launching.pid().cast_unsigned();
+    let (entrypoint, _cleanup) = run_launcher_box(launching, output);
+    let path = format!("/proc/{first}/task/{first}/syscall");
+    let waits_in = |text: &str| {
+        text.split_ascii_whitespace()
+            .next()
+            .and_then(|number| number.parse::<libc::c_long>().ok())
+            .filter(|number| *number >= 0)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let read = loop {
+        let read = std::fs::read_to_string(&path);
+        if read.as_deref().is_ok_and(|text| waits_in(text).is_some())
+            || std::time::Instant::now() > deadline
+        {
+            break read;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    crate::box_runtime::BoxProcesses::of_box(first.cast_unsigned(), supervisor)
+        .signal(libc::SIGKILL);
+    let _ = entrypoint.await;
+    let text = read.expect("the first process's system call is read");
+    assert!(waits_in(&text).is_some(), "{text}");
 }
 
 /// Where the box launcher's box differs from one whose program runs under
