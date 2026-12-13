@@ -50,14 +50,15 @@ pub open spec fn state_inherits_nothing(state: CredState) -> bool {
     &&& state.descriptors_marked
 }
 
-/// What C2 to C4 say of one state: a process that has exec'd was fully
-/// dropped, parent-death signal included, and had replaced everything it
-/// was born with; and a keyring that counts as the box's own was made as the
-/// box user. [`apply`] keeps it; so every state reached by any number of
+/// What C2 to C4 and C7 say of one state: a process that has exec'd was
+/// fully dropped, parent-death signal included, and had replaced everything
+/// it was born with; a keyring that counts as the box's own was made as the
+/// box user; and an init stands only where the program was exec'd. [`apply`] keeps it; so every state reached by any number of
 /// steps has it.
 pub open spec fn exec_only_when_dropped(state: CredState) -> bool {
     &&& (state.execed ==> state_fully_dropped(state) && state_inherits_nothing(state))
     &&& (state.own_keyring ==> state.uid_is_box)
+    &&& (state.under_init ==> state.execed)
 }
 
 
@@ -66,7 +67,7 @@ pub open spec fn exec_only_when_dropped(state: CredState) -> bool {
 pub open spec fn step_refused(state: CredState, step: DropStep) -> Option<Violation> {
     if state.execed {
         Some(Violation::AfterExec(step))
-    } else if state.seccomp && !(step is Exec) {
+    } else if state.seccomp && !(step is Exec || step is ExecUnderInit) {
         Some(Violation::AfterTheFilter(step))
     } else {
         match step {
@@ -101,7 +102,7 @@ pub open spec fn step_refused(state: CredState, step: DropStep) -> Option<Violat
             } else {
                 None
             },
-            DropStep::Exec => if !state_fully_dropped(state) {
+            DropStep::Exec | DropStep::ExecUnderInit => if !state_fully_dropped(state) {
                 Some(Violation::ExecBeforeFullyDropped)
             } else if !state_inherits_nothing(state) {
                 Some(Violation::ExecWithInheritedState)
@@ -153,6 +154,7 @@ pub open spec fn state_after(state: CredState, step: DropStep) -> CredState {
         DropStep::MarkDescriptors => CredState { descriptors_marked: true, ..state },
         DropStep::InstallSeccomp => CredState { seccomp: true, ..state },
         DropStep::Exec => CredState { execed: true, ..state },
+        DropStep::ExecUnderInit => CredState { execed: true, under_init: true, ..state },
     }
 }
 
@@ -165,13 +167,22 @@ pub open spec fn step_result(state: CredState, step: DropStep) -> Result<CredSta
     }
 }
 
-/// Only the exec execs: no step is accepted after it, and no other accepted
-/// step changes whether the process has exec'd.
+/// Only the exec execs, in either of its forms: no step is accepted after
+/// it, and no other accepted step changes whether the process has exec'd.
 proof fn lemma_only_the_exec_execs(state: CredState, step: DropStep)
     ensures
         step_refused(state, step) is None ==> !state.execed,
-        step_refused(state, step) is None && !(step is Exec) ==> state_after(state, step).execed
-            == state.execed,
+        step_refused(state, step) is None && !(step is Exec || step is ExecUnderInit)
+            ==> state_after(state, step).execed == state.execed,
+{
+}
+
+/// C7 of one step: an accepted step leaves an init standing only where it
+/// stood already or the step is the exec under one.
+proof fn lemma_an_init_stands_only_by_the_exec_under_one(state: CredState, step: DropStep)
+    ensures
+        step_refused(state, step) is None ==> (state_after(state, step).under_init
+            ==> state.under_init || (step is ExecUnderInit && state_after(state, step).execed)),
 {
 }
 
@@ -203,7 +214,7 @@ pub proof fn lemma_a_change_of_id_disarms_the_signal(state: CredState, step: Dro
 {
 }
 
-/// C2 to C6, A5 and A38 of one step, as the rules give it.
+/// C2 to C7, A5 and A38 of one step, as the rules give it.
 pub proof fn lemma_one_step(state: CredState, step: DropStep)
     ensures
         match step_result(state, step) {
@@ -212,7 +223,12 @@ pub proof fn lemma_one_step(state: CredState, step: DropStep)
                 // step leaves a state that has exec'd only if it is fully
                 // dropped, signal included, with nothing of the daemon's.
                 &&& (next.execed ==> state_fully_dropped(next) && state_inherits_nothing(next))
-                // C2 to C4 as one invariant: kept by every accepted step.
+                // C7: an init is made by the exec under one and by no other
+                // step, so it is a copy of the fully dropped state.
+                &&& (next.under_init && !state.under_init ==> step is ExecUnderInit
+                    && state_fully_dropped(state) && state_inherits_nothing(state))
+                // C2 to C4 and C7 as one invariant: kept by every accepted
+                // step.
                 &&& (exec_only_when_dropped(state) ==> exec_only_when_dropped(next))
                 // C6: the daemon's groups held for good are neither gained
                 // nor lost.
@@ -224,8 +240,9 @@ pub proof fn lemma_one_step(state: CredState, step: DropStep)
         step is ClearGroups && state.groups is DaemonsHeld ==> step_result(state, step) is Err,
         // Nothing is accepted after the exec.
         state.execed ==> step_result(state, step) is Err,
-        // C5: nothing is accepted after the filter but the exec.
-        state.seccomp && !(step is Exec) ==> step_result(state, step) is Err,
+        // C5: nothing is accepted after the filter but the exec, as the
+        // first process or under an init.
+        state.seccomp && !(step is Exec || step is ExecUnderInit) ==> step_result(state, step) is Err,
         // A5, as the kernel asks it: a filter is installed only by a process
         // that has no_new_privs or still holds its capabilities.
         step is InstallSeccomp && step_result(state, step) is Ok ==> state.no_new_privs
@@ -234,6 +251,7 @@ pub proof fn lemma_one_step(state: CredState, step: DropStep)
     lemma_only_the_exec_execs(state, step);
     lemma_an_exec_is_fully_dropped(state, step);
     lemma_a_keyring_that_counts_stays_one_made_as_the_box_user(state, step);
+    lemma_an_init_stands_only_by_the_exec_under_one(state, step);
 }
 
 
@@ -274,6 +292,7 @@ pub open spec fn initial_state(starts_as: StartsAs) -> CredState {
             in_working_directory: false,
             descriptors_marked: false,
             execed: false,
+            under_init: false,
         },
         StartsAs::BoxUser => CredState {
             uid_is_box: true,
@@ -293,6 +312,7 @@ pub open spec fn initial_state(starts_as: StartsAs) -> CredState {
             in_working_directory: false,
             descriptors_marked: false,
             execed: false,
+            under_init: false,
         },
     }
 }
@@ -367,6 +387,72 @@ pub proof fn lemma_the_planned_drop_reaches_the_exec(starts_as: StartsAs)
     }
 }
 
+/// What `step` is in the drop of a launch that stays in the box as its
+/// program's init: the exec under an init for the exec, and the step itself
+/// otherwise.
+pub open spec fn step_as_under_init(step: DropStep) -> DropStep {
+    if step is Exec {
+        DropStep::ExecUnderInit
+    } else {
+        step
+    }
+}
+
+/// `steps`, each as [`step_as_under_init`] gives it.
+pub open spec fn steps_under_init(steps: Seq<DropStep>) -> Seq<DropStep>
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        steps
+    } else {
+        steps_under_init(steps.drop_last()).push(step_as_under_init(steps.last()))
+    }
+}
+
+/// The steps of the drop for a launch that `starts_as` and stays in the box
+/// as its program's init, in order: those of [`planned_drop`], with the exec
+/// under an init for the exec.
+pub open spec fn planned_drop_under_init(starts_as: StartsAs) -> Seq<DropStep> {
+    steps_under_init(planned_drop(starts_as))
+}
+
+/// C1 for a launch that stays as an init: run from the initial state, every
+/// step of the plan is accepted, and the run ends exec'd with the init
+/// standing.
+pub proof fn lemma_the_planned_drop_under_init_reaches_the_exec(starts_as: StartsAs)
+    ensures
+        run_result(initial_state(starts_as), planned_drop_under_init(starts_as)) is Ok,
+        run_result(initial_state(starts_as), planned_drop_under_init(starts_as))->Ok_0.execed,
+        run_result(initial_state(starts_as), planned_drop_under_init(starts_as))->Ok_0.under_init,
+{
+    match starts_as {
+        StartsAs::NamespaceRoot => {
+            assert(run_result(
+                initial_state(StartsAs::NamespaceRoot),
+                planned_drop_under_init(StartsAs::NamespaceRoot),
+            ) is Ok && run_result(
+                initial_state(StartsAs::NamespaceRoot),
+                planned_drop_under_init(StartsAs::NamespaceRoot),
+            )->Ok_0.execed && run_result(
+                initial_state(StartsAs::NamespaceRoot),
+                planned_drop_under_init(StartsAs::NamespaceRoot),
+            )->Ok_0.under_init) by (compute);
+        },
+        StartsAs::BoxUser => {
+            assert(run_result(
+                initial_state(StartsAs::BoxUser),
+                planned_drop_under_init(StartsAs::BoxUser),
+            ) is Ok && run_result(
+                initial_state(StartsAs::BoxUser),
+                planned_drop_under_init(StartsAs::BoxUser),
+            )->Ok_0.execed && run_result(
+                initial_state(StartsAs::BoxUser),
+                planned_drop_under_init(StartsAs::BoxUser),
+            )->Ok_0.under_init) by (compute);
+        },
+    }
+}
+
 } // verus!
 
 /// One step of the credential drop.
@@ -409,11 +495,16 @@ pub enum DropStep {
     InstallSeccomp,
     /// Exec the box's program.
     Exec,
+    /// Fork, exec the box's program in the child, and stay the box's first
+    /// process as that program's init: a copy of the state the exec is
+    /// accepted from, which passes signals on, reaps, and ends with the
+    /// program.
+    ExecUnderInit,
 }
 
 impl DropStep {
     /// Every step, for a harness that ranges over them.
-    pub const ALL: [DropStep; 16] = [
+    pub const ALL: [DropStep; 17] = [
         DropStep::NoNewPrivs,
         DropStep::DropBoundingSet,
         DropStep::ClearGroups,
@@ -430,6 +521,7 @@ impl DropStep {
         DropStep::MarkDescriptors,
         DropStep::InstallSeccomp,
         DropStep::Exec,
+        DropStep::ExecUnderInit,
     ];
 }
 
@@ -524,6 +616,29 @@ pub fn drop_plan(starts_as: StartsAs) -> &'static [DropStep] {
     }
 }
 
+/// What `step` is in the drop of a launch that stays in the box as its
+/// program's init: the exec under an init for the exec, and the step itself
+/// otherwise.
+///
+/// THEOREM C1, for such a launch: run from [`CredState::initial`], the steps
+/// of [`drop_plan`] for the same `starts_as`, each as this function gives
+/// it, are every one accepted by [`apply`], and the last is the exec under
+/// an init.
+#[must_use]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        // The step is the one the specification gives, of whose plan C1 is
+        // proved (`lemma_the_planned_drop_under_init_reaches_the_exec`).
+        result == step_as_under_init(step),
+))]
+pub fn under_init(step: DropStep) -> DropStep {
+    if matches!(step, DropStep::Exec) {
+        DropStep::ExecUnderInit
+    } else {
+        step
+    }
+}
+
 /// What the model tracks about a launch process's credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -564,6 +679,8 @@ pub struct CredState {
     pub descriptors_marked: bool,
     /// The box's program has been exec'd.
     pub execed: bool,
+    /// The launch stayed in the box as the program's init.
+    pub under_init: bool,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -606,6 +723,7 @@ impl CredState {
                 in_working_directory: false,
                 descriptors_marked: false,
                 execed: false,
+                under_init: false,
             },
             StartsAs::BoxUser => Self {
                 uid_is_box: true,
@@ -625,6 +743,7 @@ impl CredState {
                 in_working_directory: false,
                 descriptors_marked: false,
                 execed: false,
+                under_init: false,
             },
         }
     }
@@ -758,7 +877,7 @@ pub fn apply(state: CredState, step: DropStep) -> Result<CredState, Violation> {
 fn refused(state: CredState, step: DropStep) -> Option<Violation> {
     if state.execed {
         Some(Violation::AfterExec(step))
-    } else if state.seccomp && !matches!(step, DropStep::Exec) {
+    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {
         Some(Violation::AfterTheFilter(step))
     } else {
         match step {
@@ -803,7 +922,7 @@ fn refused(state: CredState, step: DropStep) -> Option<Violation> {
                     None
                 }
             }
-            DropStep::Exec => {
+            DropStep::Exec | DropStep::ExecUnderInit => {
                 if !state.fully_dropped() {
                     Some(Violation::ExecBeforeFullyDropped)
                 } else if !state.inherits_nothing() {
@@ -915,6 +1034,11 @@ fn after(state: CredState, step: DropStep) -> CredState {
             execed: true,
             ..state
         },
+        DropStep::ExecUnderInit => CredState {
+            execed: true,
+            under_init: true,
+            ..state
+        },
     }
 }
 
@@ -971,7 +1095,40 @@ pub fn run(state: CredState, steps: &[DropStep]) -> Result<CredState, Violation>
 
 #[cfg(test)]
 mod tests {
-    use super::{CredState, DropStep, Groups, StartsAs, Violation, apply, drop_plan, run};
+    use super::{
+        CredState, DropStep, Groups, StartsAs, Violation, apply, drop_plan, run, under_init,
+    };
+
+    /// The plan of a launch that stays as an init is the other plan with
+    /// its exec under one, and an init is refused wherever the exec is.
+    #[test]
+    fn the_plan_under_an_init_is_the_plan_with_its_exec_under_one() {
+        for starts_as in [StartsAs::NamespaceRoot, StartsAs::BoxUser] {
+            let first = drop_plan(starts_as);
+            let under: Vec<DropStep> = first.iter().copied().map(under_init).collect();
+            let under = under.as_slice();
+            assert_eq!(first[..first.len() - 1], under[..under.len() - 1]);
+            assert_eq!(under.last(), Some(&DropStep::ExecUnderInit));
+            let end = run(CredState::initial(starts_as), under).unwrap();
+            assert!(end.execed && end.under_init, "{starts_as:?}");
+            assert!(end.fully_dropped() && end.inherits_nothing());
+            assert!(
+                !run(CredState::initial(starts_as), first)
+                    .unwrap()
+                    .under_init
+            );
+            for done in 0..under.len() - 1 {
+                let state = run(CredState::initial(starts_as), &under[..done]).unwrap();
+                assert_eq!(
+                    apply(state, DropStep::ExecUnderInit).map(|_| ()),
+                    apply(state, DropStep::Exec).map(|_| ()),
+                    "after {:?}",
+                    &under[..done]
+                );
+                assert!(apply(state, DropStep::ExecUnderInit).is_err());
+            }
+        }
+    }
 
     /// C6: a launch that starts as the namespace's root execs with no group
     /// from outside the box; one that starts as the box user execs holding
@@ -1139,10 +1296,12 @@ mod tests {
         )
         .unwrap();
         for step in DropStep::ALL {
-            if step != DropStep::Exec {
+            if !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {
                 assert_eq!(apply(filtered, step), Err(Violation::AfterTheFilter(step)));
             }
         }
+        let under = apply(filtered, DropStep::ExecUnderInit).unwrap();
+        assert!(under.execed && under.under_init);
         assert!(apply(filtered, DropStep::Exec).unwrap().execed);
 
         let unmarked: Vec<DropStep> = plan[..plan.len() - 1]
@@ -1226,7 +1385,7 @@ mod tests {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{CredState, DropStep, Groups, StartsAs, apply, drop_plan, run};
+    use super::{CredState, DropStep, Groups, StartsAs, apply, drop_plan, run, under_init};
 
     /// The groups C6 says a launch that `starts_as` execs with.
     fn groups_at_exec(starts_as: StartsAs) -> Groups {
@@ -1250,6 +1409,31 @@ mod kani_proofs {
         DropStep::ALL[index]
     }
 
+    /// C1 for a launch that stays as an init: the planned order, each step
+    /// as [`under_init`] gives it, is accepted step by step and ends in the
+    /// exec with the init standing.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn the_planned_drop_under_an_init_reaches_the_exec() {
+        let starts_as = any_starts_as();
+        let mut state = CredState::initial(starts_as);
+        for &step in drop_plan(starts_as) {
+            let next = apply(state, under_init(step));
+            assert!(next.is_ok());
+            if let Ok(next) = next {
+                state = next;
+            }
+        }
+        assert!(state.execed && state.under_init);
+        kani::cover!(
+            state.under_init,
+            "the plan that stays as an init ends accepted"
+        );
+        assert!(state.fully_dropped());
+        assert!(state.inherits_nothing());
+        assert_eq!(state.groups, groups_at_exec(starts_as));
+    }
+
     /// C1: the planned order is accepted step by step and ends in the exec.
     #[kani::proof]
     #[kani::unwind(18)]
@@ -1259,6 +1443,7 @@ mod kani_proofs {
         assert!(end.is_ok());
         if let Ok(state) = end {
             assert!(state.execed);
+            assert!(!state.under_init);
             assert!(state.fully_dropped());
             assert!(state.inherits_nothing());
             assert_eq!(state.groups, groups_at_exec(starts_as));
@@ -1292,6 +1477,8 @@ mod kani_proofs {
             match apply(state, step) {
                 Ok(next) => {
                     assert!(!before.seccomp || next.execed);
+                    // C7: an init stands only where the program was exec'd.
+                    assert!(!next.under_init || next.execed);
                     assert!(!next.own_keyring || next.uid_is_box);
                     if next.execed {
                         assert!(before.fully_dropped());

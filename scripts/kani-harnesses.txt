@@ -49,6 +49,7 @@ rcache - index_file::kani_proofs::record_roundtrip_is_exact
 rcache cover index_file::kani_proofs::read_record_never_panics
 boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
 boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
+boxplan cover creds::kani_proofs::the_planned_drop_under_an_init_reaches_the_exec
 boxplan cover duty::kani_proofs::a_good_launch_is_owed_each_thing_once
 boxplan cover fds::kani_proofs::no_order_of_steps_leaks_a_descriptor_into_the_box
 boxplan cover fds::kani_proofs::the_planned_order_leaves_the_planned_table

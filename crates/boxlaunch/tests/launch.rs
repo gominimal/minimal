@@ -75,6 +75,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read as _, Write as _};
 use std::net::Ipv4Addr;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -1013,6 +1014,269 @@ fn the_program_is_the_first_process_of_its_box() {
     );
     let exit = launching.wait().unwrap();
     assert_eq!(exit.code(), Some(41), "the program's pid plus 40: {exit:?}");
+}
+
+/// A directory of `test`'s own for an init's reports, which any id may
+/// write: a box with a range of ids opens its report as an id of the range.
+fn reports_directory(test: &str) -> PathBuf {
+    let directory = std::env::temp_dir().join(format!("boxlaunch-{}-{test}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777)).unwrap();
+    directory
+}
+
+/// Drives `launching` to its program and waits for the box to end: how the
+/// supervisor ended, and what it said of the box's first process.
+fn run_to_its_end(launching: &mut Launching) -> (ExitStatus, Option<FirstExit>) {
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    let exit = launching.wait().unwrap();
+    (exit, launching.first_exit())
+}
+
+/// Under an init the program is not the first process of its box: it reads
+/// its own pid as 2, where the same program with no init reads 1.
+#[test]
+fn a_program_under_an_init_is_not_the_first_process_of_its_box() {
+    let name = "a_program_under_an_init_is_not_the_first_process_of_its_box";
+    let spec = shell_spec("exit $(($$ + 40))").with_init(None).unwrap();
+    let Some(mut launching) = start(name, &spec) else {
+        return;
+    };
+    let (exit, first) = run_to_its_end(&mut launching);
+    assert_eq!(exit.code(), Some(42), "the program's pid plus 40: {exit:?}");
+    assert_eq!(first, Some(FirstExit::Code(42)));
+}
+
+/// A signal with nothing set for it ends a program under an init, whoever
+/// sent it: the program itself here. The init then exits with 128 plus the
+/// signal and its report names the signal. The same program with no init is
+/// its box's first process, the kernel drops the signal, and it runs on to
+/// its own exit.
+#[test]
+fn a_signal_ends_a_program_under_an_init_and_the_report_names_it() {
+    let name = "a_signal_ends_a_program_under_an_init_and_the_report_names_it";
+    let reports = reports_directory(name);
+    for (word, signal) in [
+        ("TERM", libc::SIGTERM),
+        ("ABRT", libc::SIGABRT),
+        ("INT", libc::SIGINT),
+    ] {
+        let script = format!("kill -{word} $$; sleep 0.3; exit 7");
+        let Some(mut first) = start(name, &shell_spec(&script)) else {
+            return;
+        };
+        let (exit, said) = run_to_its_end(&mut first);
+        assert_eq!(exit.code(), Some(7), "{word} with no init: {exit:?}");
+        assert_eq!(said, Some(FirstExit::Code(7)), "{word} with no init");
+
+        let report = reports.join(word);
+        let spec = shell_spec(&script)
+            .with_init(Some(report.as_os_str()))
+            .unwrap();
+        let Some(mut under) = start(name, &spec) else {
+            return;
+        };
+        let (exit, said) = run_to_its_end(&mut under);
+        assert_eq!(exit.code(), Some(128 + signal), "{word}: {exit:?}");
+        assert_eq!(said, Some(FirstExit::Code(128 + signal)), "{word}");
+        assert_eq!(
+            std::fs::read_to_string(&report).unwrap(),
+            format!("signal {signal}\n"),
+            "{word}"
+        );
+    }
+}
+
+/// A program that exits by itself under an init leaves an empty report,
+/// whatever its code: 143 is then the program's own.
+#[test]
+fn a_program_that_exits_under_an_init_leaves_an_empty_report() {
+    let name = "a_program_that_exits_under_an_init_leaves_an_empty_report";
+    let reports = reports_directory(name);
+    let report = reports.join("report");
+    std::fs::write(&report, "signal 9\n").unwrap();
+    std::fs::set_permissions(&report, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let spec = shell_spec("exit 143")
+        .with_init(Some(report.as_os_str()))
+        .unwrap();
+    let Some(mut launching) = start(name, &spec) else {
+        return;
+    };
+    let (exit, first) = run_to_its_end(&mut launching);
+    assert_eq!(exit.code(), Some(143), "{exit:?}");
+    assert_eq!(first, Some(FirstExit::Code(143)));
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "");
+}
+
+/// The init passes a signal sent to it from inside the box on to the
+/// program: `kill -TERM 1` in the box ends a program with nothing set for
+/// the signal.
+#[test]
+fn an_init_passes_on_a_signal_sent_to_it_from_inside_the_box() {
+    let name = "an_init_passes_on_a_signal_sent_to_it_from_inside_the_box";
+    let spec = shell_spec("kill -TERM 1; sleep 5; exit 7")
+        .with_init(None)
+        .unwrap();
+    let Some(mut launching) = start(name, &spec) else {
+        return;
+    };
+    let started = Instant::now();
+    let (exit, _) = run_to_its_end(&mut launching);
+    assert_eq!(exit.code(), Some(128 + libc::SIGTERM), "{exit:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A signal from outside the box is the sender's to deliver: the init does
+/// not pass it on. Sent to the init alone, it leaves the program running.
+#[test]
+fn an_init_does_not_pass_on_a_signal_from_outside_the_box() {
+    let name = "an_init_does_not_pass_on_a_signal_from_outside_the_box";
+    let spec = shell_spec("sleep 0.6; exit 7").with_init(None).unwrap();
+    let Some(mut launching) = start(name, &spec) else {
+        return;
+    };
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    let init = launching.first_pid().expect("the box's first process");
+    // SAFETY: kill with a pid and a signal touches no memory.
+    assert_eq!(unsafe { libc::kill(init, libc::SIGTERM) }, 0);
+    let exit = launching.wait().unwrap();
+    assert_eq!(exit.code(), Some(7), "{exit:?}");
+}
+
+/// The init holds nothing: its standard streams and every descriptor of
+/// the launch are closed, and its report is all it keeps. The program's
+/// output reads as closed when the program closes it, with the init still
+/// there.
+#[test]
+fn an_init_holds_no_descriptor_but_its_report() {
+    let name = "an_init_holds_no_descriptor_but_its_report";
+    if let Some(why) = host_refuses() {
+        skip(name, &why);
+        return;
+    }
+    let reports = reports_directory(name);
+    let report = reports.join("report");
+    let spec = shell_spec("echo up; exec > /dev/null 2>&1 < /dev/null; sleep 2")
+        .with_init(Some(report.as_os_str()))
+        .unwrap();
+    let (streams, ends) = Streams::pipes().unwrap();
+    let Some(mut launching) = launched_or_skip(name, spawn(&spec, streams)) else {
+        return;
+    };
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    drop(ends.input);
+    // The program has closed its ends and still runs: only the init could
+    // hold the pipe open.
+    assert_eq!(read_to_the_end(ends.output), "up\n");
+    let init = launching.first_pid().expect("the box's first process");
+    let held: Vec<String> = std::fs::read_dir(format!("/proc/{init}/fd"))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .map(|target| target.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(held, [report.to_string_lossy().into_owned()]);
+    let exit = launching.wait().unwrap();
+    assert!(exit.success(), "{exit:?}");
+}
+
+/// The init reaps the box's orphans: a process whose parent ended is the
+/// init's child, and is gone from the box once it has ended, while the
+/// program, which waits for nothing, still runs.
+#[test]
+fn an_init_reaps_the_orphans_of_its_box() {
+    let name = "an_init_reaps_the_orphans_of_its_box";
+    let spec = shell_spec("( sleep 0.3 & ); exec sleep 2")
+        .with_init(None)
+        .unwrap();
+    let Some(mut launching) = start(name, &spec) else {
+        return;
+    };
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    let init = launching.first_pid().expect("the box's first process");
+    let (namespace, _held) = held_pid_namespace(init);
+    let started = Instant::now();
+    let mut left = processes_in(&namespace);
+    while left.len() != 2 && started.elapsed() < Duration::from_millis(1500) {
+        std::thread::sleep(Duration::from_millis(20));
+        left = processes_in(&namespace);
+    }
+    assert_eq!(left.len(), 2, "the init and the program: {left:?}");
+    let exit = launching.wait().unwrap();
+    assert!(exit.success(), "{exit:?}");
+}
+
+/// On a terminal, the interrupt character ends a program under an init that
+/// has nothing set for it, as it ends any foreground process. The same
+/// program with no init is its box's first process: the kernel drops the
+/// signal and it runs on.
+#[test]
+fn the_interrupt_character_ends_a_program_under_an_init() {
+    let name = "the_interrupt_character_ends_a_program_under_an_init";
+    if let Some(why) = host_refuses() {
+        skip(name, &why);
+        return;
+    }
+    let script = "echo ready; sleep 1; echo late";
+    for under_init in [false, true] {
+        let spec = shell_spec(script);
+        let spec = if under_init {
+            spec.with_init(None).unwrap()
+        } else {
+            spec
+        };
+        let Some(mut launching) =
+            launched_or_skip(name, spawn(&spec, Streams::terminal(WINDOW).unwrap()))
+        else {
+            return;
+        };
+        let mut events: Vec<String> = Vec::new();
+        assert_eq!(
+            launching.drive(&mut events).unwrap(),
+            Launch::Started,
+            "{events:?}"
+        );
+        let master = launching
+            .take_terminal()
+            .expect("the daemon holds the master");
+        read_terminal_until(&master, "ready");
+        let mut typed = std::fs::File::from(master.try_clone().unwrap());
+        typed.write_all(b"\x03").unwrap();
+        drop(typed);
+        let exit = launching.wait().unwrap();
+        let said = read_terminal(master);
+        if under_init {
+            assert_eq!(exit.code(), Some(128 + libc::SIGINT), "{exit:?}: {said:?}");
+            assert!(!said.contains("late"), "{said:?}");
+        } else {
+            assert!(exit.success(), "{exit:?}: {said:?}");
+            assert!(said.contains("late"), "{said:?}");
+        }
+    }
 }
 
 /// A box does not outlive its daemon, and nothing of ours is inside it. With

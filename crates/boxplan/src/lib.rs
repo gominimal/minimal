@@ -58,7 +58,7 @@
 //!   made only in the root, a tmpfs or the device directory, and a target
 //!   that lies in a bind must be there already.
 //! * [`creds`] — **C1** the drop plan for either starting identity ends in an
-//!   exec. **C2** whatever steps are run, in whatever order, an exec is
+//!   exec, of the program as the box's first process or under an init. **C2** whatever steps are run, in whatever order, an exec is
 //!   accepted only from the fully dropped state: every credential dropped
 //!   but the supplementary groups C6 names. **C3** in that state the
 //!   parent-death signal is armed, and a step that changes an id leaves it
@@ -74,7 +74,10 @@
 //!   holding the supplementary groups its start fixes: none from outside the
 //!   box for a box with an id range, which is planned only where they can
 //!   be cleared (I5), and exactly its daemon's for a self-mapped box, whose
-//!   namespace denies clearing them (A38).
+//!   namespace denies clearing them (A38). **C7** a launch stays in the box
+//!   as its program's init only by the exec under one, which is accepted
+//!   where the exec is and nowhere else: the init is a copy of the fully
+//!   dropped state.
 //! * [`fds`] — **D1** one order of opens, clones and closes, which the shell
 //!   is not made to follow, leaves
 //!   the program with its standard streams and nothing else, the supervisor

@@ -189,6 +189,6 @@ locks() {
 }
 
 expect netcore 716
-expect boxplan 207
+expect boxplan 211
 
 exit "$failed"

@@ -291,7 +291,7 @@ header = "[[control]]"
 results = "../boxplan-lock/results"
 version = "0.2026.11.02.8bf68ee"
 rlimit = "50"
-verified = "207"
+verified = "211"
 cover = "every"
 source = "src"
 ends = [
@@ -336,6 +336,7 @@ says = [
 harnesses = [
   {step = "kani", name = "creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop"},
   {step = "kani", name = "creds::kani_proofs::the_planned_drop_reaches_the_exec"},
+  {step = "kani", name = "creds::kani_proofs::the_planned_drop_under_an_init_reaches_the_exec"},
   {step = "kani", name = "duty::kani_proofs::a_good_launch_is_owed_each_thing_once"},
   {step = "kani", name = "fds::kani_proofs::no_order_of_steps_leaks_a_descriptor_into_the_box"},
   {step = "kani", name = "fds::kani_proofs::the_planned_order_leaves_the_planned_table"},

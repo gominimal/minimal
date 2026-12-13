@@ -175,6 +175,8 @@ pub struct LaunchSpec {
     held: bool,
     cgroup: Option<Arc<OwnedFd>>,
     hostname: Option<CString>,
+    under_init: bool,
+    init_report: Option<CString>,
     #[cfg(feature = "test-faults")]
     fault: Option<Fault>,
 }
@@ -219,6 +221,8 @@ impl LaunchSpec {
             held: false,
             cgroup: None,
             hostname: None,
+            under_init: false,
+            init_report: None,
             #[cfg(feature = "test-faults")]
             fault: None,
         })
@@ -342,6 +346,28 @@ impl LaunchSpec {
             ));
         }
         self.hostname = Some(c_string(name)?);
+        Ok(self)
+    }
+
+    /// The same launch, with its program run under an init: the launch
+    /// forks at the end of its drop and stays the box's first process, and
+    /// the program is its child, so a signal does to the program what it
+    /// does to any process. The init holds what the program is born with
+    /// and no more (the box's ids, no capability, the box's filter); it
+    /// passes on signals sent to it from inside the box, reaps, and exits
+    /// with the program's status, `128 + n` for a program signal `n`
+    /// ended. With `report`, a path inside the box's root, it writes
+    /// `signal <n>` there for such an end, which the exit code alone does
+    /// not tell from the program's own exit; the file is opened before the
+    /// drop and is the box's to replace, so its reader trusts none of it. A
+    /// command that joins the box runs under no init.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when the path holds a NUL byte.
+    pub fn with_init(mut self, report: Option<&OsStr>) -> io::Result<Self> {
+        self.init_report = report.map(c_string).transpose()?;
+        self.under_init = true;
         Ok(self)
     }
 
@@ -642,6 +668,11 @@ fn start(
         // say: the box user for a self-mapped box, the namespace's root for
         // a box with a range, whose supervisor becomes that root first.
         drop_steps: drop_plan(begins),
+        init: (spec.under_init && join.is_none()).then(|| {
+            spec.init_report
+                .as_ref()
+                .map_or(std::ptr::null(), |report| report.as_ptr())
+        }),
         becomes_root: matches!(begins, StartsAs::NamespaceRoot),
         forbidden: spec.confinement.forbidden.as_ptr(),
         forbidden_len: spec.confinement.forbidden.len(),

@@ -98,6 +98,7 @@ impl kani::Arbitrary for Keyed<CredState> {
             in_working_directory: kani::any(),
             descriptors_marked: kani::any(),
             execed: kani::any(),
+            under_init: kani::any(),
         })
     }
 }

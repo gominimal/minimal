@@ -84,6 +84,8 @@ mod child;
 #[cfg(target_os = "linux")]
 mod inherit;
 #[cfg(target_os = "linux")]
+mod init;
+#[cfg(target_os = "linux")]
 mod join;
 #[cfg(target_os = "linux")]
 mod launch;

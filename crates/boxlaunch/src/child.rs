@@ -15,7 +15,7 @@
 //! sealed binary started with shared memory and an immediate exec, so that no
 //! daemon memory enters the box; that is a later step.
 
-use boxplan::creds::DropStep;
+use boxplan::creds::{DropStep, under_init};
 use boxplan::status::{Stage, StatusRecord};
 
 use crate::inherit::RawLimit;
@@ -108,6 +108,11 @@ pub(crate) struct ChildPlan {
     /// The steps of the credential drop, in the kernel's order
     /// ([`boxplan::creds::drop_plan`]). The last is the exec.
     pub(crate) drop_steps: &'static [DropStep],
+    /// For a launch that stays in the box as its program's init: where the
+    /// init reports the signal that ended its program, a path inside the
+    /// box's root, or null for an init with no report. Each step of such a
+    /// launch is what [`boxplan::creds::under_init`] gives for it.
+    pub(crate) init: Option<*const libc::c_char>,
     /// The capabilities no box may hold, dropped from the bounding set.
     pub(crate) forbidden: *const u32,
     /// How many of them there are.
@@ -313,9 +318,16 @@ impl ChildPlan {
     /// chooses it. A step that fails is reported under the drop stage.
     ///
     /// Calls: `prctl`, `capset`, `setgroups`, `setgid`, `setuid`, `poll`,
-    /// `seccomp`, and those of [`Self::exec`].
+    /// `seccomp`, and those of [`Self::open_init_report`], [`Self::exec`]
+    /// and [`Self::exec_under_init`].
     fn drop_and_exec(&self, alive: libc::c_int) -> ! {
+        let report = self.open_init_report();
         for step in self.drop_steps {
+            let step = if self.init.is_some() {
+                under_init(*step)
+            } else {
+                *step
+            };
             match step {
                 DropStep::NoNewPrivs => self.no_new_privs(),
                 DropStep::DropBoundingSet => self.drop_bounding_set(),
@@ -346,6 +358,7 @@ impl ChildPlan {
                 DropStep::MarkDescriptors => self.mark_descriptors(),
                 DropStep::InstallSeccomp => self.install_seccomp(),
                 DropStep::Exec => self.exec(),
+                DropStep::ExecUnderInit => self.exec_under_init(report),
             }
         }
         // A plan that does not end in the exec is not one of the kernel's.
@@ -528,7 +541,7 @@ impl ChildPlan {
     ///
     /// Calls: `write`, `prctl`, `getpid`, `kill` and `poll` (test faults
     /// only), `execve`, `_exit`.
-    fn exec(&self) -> ! {
+    pub(crate) fn exec(&self) -> ! {
         self.stage(Stage::Dropped);
         if self.faults.disarm {
             disarm();

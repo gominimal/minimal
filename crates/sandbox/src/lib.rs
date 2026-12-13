@@ -2551,7 +2551,8 @@ pub unsafe fn assume_box_credentials_from_outside_the_map() -> std::io::Result<(
             | DropStep::EnterWorkingDirectory
             | DropStep::MarkDescriptors
             | DropStep::InstallSeccomp
-            | DropStep::Exec => {}
+            | DropStep::Exec
+            | DropStep::ExecUnderInit => {}
         }
     }
     Ok(())
