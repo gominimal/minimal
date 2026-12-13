@@ -2315,6 +2315,7 @@ impl BoxLauncher for SealingMockLauncher {
             listen_plan: None,
             // A plain host child: no pre-exec closure to hold.
             start_gate: None,
+            shell_held: false,
             program_gate: None,
             pipes: None,
         })
@@ -2364,6 +2365,7 @@ impl BoxLauncher for GatedMockLauncher {
             host_ip_enforcement: None,
             listen_plan: None,
             start_gate: None,
+            shell_held: false,
             program_gate: Some(sandbox::StartGate::create(self.gate).map_err(io::Error::other)?),
             pipes: None,
         })
@@ -2475,6 +2477,7 @@ impl BoxLauncher for GatedTerminalLauncher {
             host_ip_enforcement: None,
             listen_plan: None,
             start_gate: None,
+            shell_held: false,
             program_gate,
             pipes: None,
         })
@@ -2740,6 +2743,9 @@ impl ProcessBackend for HeldProgramBackend {
 /// the launch's.
 struct HeldProgramLauncher {
     released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The program is a shell held for its first attach
+    /// ([`Launched::shell_held`]).
+    shell_held: bool,
 }
 
 impl BoxLauncher for HeldProgramLauncher {
@@ -2782,6 +2788,7 @@ impl BoxLauncher for HeldProgramLauncher {
             host_ip_enforcement: None,
             listen_plan: None,
             start_gate: None,
+            shell_held: self.shell_held,
             program_gate: None,
             pipes: None,
         })
@@ -2797,6 +2804,7 @@ async fn the_host_tells_a_process_that_holds_its_program_when_to_start_it() {
     let (handle, task, _) = Host::spawn(
         HeldProgramLauncher {
             released: released.clone(),
+            shell_held: false,
         },
         HostParams {
             name: "test-session".to_string(),
@@ -2826,6 +2834,52 @@ async fn the_host_tells_a_process_that_holds_its_program_when_to_start_it() {
     handle.kill(false).await.expect("the host takes the kill");
     let _ = task.await;
     assert_eq!(told(), 1, "a host that ends tells nothing more");
+}
+
+/// A launch minted only for hooks under the box launcher holds its shell at
+/// the launch's own gate ([`Launched::shell_held`]). The box actor's release
+/// after the launch leaves it there, and the first attach opens it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_holds_a_hook_launchs_shell_for_its_first_attach() {
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (handle, task, _) = Host::spawn(
+        HeldProgramLauncher {
+            released: released.clone(),
+            shell_held: true,
+        },
+        HostParams {
+            name: "test-session".to_string(),
+            username: "user".to_string(),
+            paths: test_paths(),
+            sz: DEFAULT_SIZE,
+            channel: None,
+            control: None,
+            delta: None,
+            archives_dir: std::env::temp_dir(),
+            holds_host_row: false,
+            ends_with_entrypoint: false,
+            session_id: boxes::SessionId::nil(),
+            composition: Some(bare_composition()),
+            connection_env: ConnectionEnv::new(),
+            #[cfg(target_os = "linux")]
+            name_marker: None,
+        },
+    )
+    .await
+    .expect("host");
+    let told = || released.load(std::sync::atomic::Ordering::SeqCst);
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 0, "the shell waits for an attach, not the launch");
+    // Each release after an attach is answered after that attach is done,
+    // and reaches the process itself once the shell is no longer held.
+    let (_channel, _client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 2, "the first attach started the shell");
+    let (_second, _second_client) = ssh_attach(&handle).await;
+    handle.release_program().await.expect("the host answers");
+    assert_eq!(told(), 3, "a later attach starts nothing");
+    handle.kill(false).await.expect("the host takes the kill");
+    let _ = task.await;
 }
 
 /// The seal a lifecycle hook is injected with follows the session's own.

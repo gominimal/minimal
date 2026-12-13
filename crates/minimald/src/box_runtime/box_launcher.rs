@@ -119,8 +119,6 @@ pub(crate) fn chosen_box_launcher() -> BoxLauncherChoice {
 pub(crate) enum OutsideTheSlice {
     /// The daemon is the VM guest's, whose uid is its kernel's uid 0.
     GuestDaemon,
-    /// The launch is for lifecycle hooks, whose shell waits at a start gate.
-    StartGate,
 }
 
 impl std::fmt::Display for OutsideTheSlice {
@@ -131,7 +129,6 @@ impl std::fmt::Display for OutsideTheSlice {
                 "the daemon is a VM guest's, whose uid is its kernel's uid 0, and its boxes need \
                  a range of ids of their own"
             ),
-            Self::StartGate => write!(f, "it is launched for lifecycle hooks, behind a start gate"),
         }
     }
 }
@@ -140,20 +137,15 @@ impl std::fmt::Display for OutsideTheSlice {
 /// order they are checked. Every network is inside: `none`, `host_ip`, and
 /// `own_ip` on a native daemon, whose tap the launch builds. So is every
 /// entrypoint, the login shell too, on pipes or on a terminal the daemon
-/// makes.
-pub(crate) fn outside_the_slice(guest: bool, for_hooks: bool) -> Option<OutsideTheSlice> {
-    if guest {
-        Some(OutsideTheSlice::GuestDaemon)
-    } else if for_hooks {
-        Some(OutsideTheSlice::StartGate)
-    } else {
-        None
-    }
+/// makes, and a launch for lifecycle hooks, whose shell waits at the
+/// launch's gate.
+pub(crate) fn outside_the_slice(guest: bool) -> Option<OutsideTheSlice> {
+    guest.then_some(OutsideTheSlice::GuestDaemon)
 }
 
 /// The refusal of a request outside the slice, while the switch is on.
-pub(crate) fn refuse_outside_the_slice(guest: bool, for_hooks: bool) -> io::Result<()> {
-    match outside_the_slice(guest, for_hooks) {
+pub(crate) fn refuse_outside_the_slice(guest: bool) -> io::Result<()> {
+    match outside_the_slice(guest) {
         None => Ok(()),
         Some(why) => {
             tracing::warn!(refusal = %why, "the box launcher refused a box outside its slice");
@@ -492,6 +484,11 @@ pub(super) struct BoxProgram {
 /// ended or dropped first never runs its program: the gate is the launch's,
 /// and it opens only when the daemon says so.
 ///
+/// With `hold_shell`, the shell of a launch minted only for lifecycle hooks
+/// stays at that gate too, as the hakoniwa path's [`Launched::start_gate`]
+/// holds it: the hooks run in a box whose shell has not started, and the
+/// host opens the gate at the first attach ([`Launched::shell_held`]).
+///
 /// With `late_notice` and a terminal, the second value is a copy of the
 /// terminal's box end for one notice written after the caller's attach
 /// checks (an own-address box the hostname proxy stranded), as the hakoniwa
@@ -504,6 +501,7 @@ pub(super) async fn launch(
     env: crate::env::Env,
     program: BoxProgram,
     hold_program: bool,
+    hold_shell: bool,
     terminal: Option<Pty>,
     late_notice: bool,
     leaf_guard: Option<BoxLeafGuard>,
@@ -568,7 +566,8 @@ pub(super) async fn launch(
         .cloned()
         .unwrap_or_else(|| program.clone());
     let host_address = network_mode == NetworkMode::HostNet;
-    let planned_box = if host_address || hold_program {
+    let held = hold_program || hold_shell;
+    let planned_box = if host_address || held {
         planned_box.with_held_gate()
     } else {
         planned_box
@@ -586,7 +585,7 @@ pub(super) async fn launch(
         planned,
         host_address.then_some(session_id),
         None,
-        if hold_program {
+        if held {
             Program::Held
         } else {
             Program::Started
@@ -634,6 +633,7 @@ pub(super) async fn launch(
         leaf: leaf.clone(),
         listen_plan: None,
         start_gate: None,
+        shell_held: hold_shell,
         // A held program waits at the launch's own gate, which the backend
         // holds and opens ([`BoxlaunchBackend::release_program`]).
         program_gate: None,
@@ -1021,23 +1021,17 @@ mod tests {
     }
 
     #[test]
-    fn only_a_hook_launch_or_a_guest_lies_outside_the_slice() {
-        assert_eq!(outside_the_slice(false, false), None);
-        assert_eq!(
-            outside_the_slice(true, false),
-            Some(OutsideTheSlice::GuestDaemon)
-        );
-        assert_eq!(
-            outside_the_slice(false, true),
-            Some(OutsideTheSlice::StartGate)
-        );
-        let refused = refuse_outside_the_slice(false, true).unwrap_err();
+    fn only_a_guest_lies_outside_the_slice() {
+        assert_eq!(outside_the_slice(false), None);
+        assert_eq!(outside_the_slice(true), Some(OutsideTheSlice::GuestDaemon));
+        assert!(refuse_outside_the_slice(false).is_ok());
+        let refused = refuse_outside_the_slice(true).unwrap_err();
         let said = refused.to_string();
         assert!(
             said.contains("MINIMALD_BOX_LAUNCHER=boxlaunch is set"),
             "{said}"
         );
-        assert!(said.contains("behind a start gate"), "{said}");
+        assert!(said.contains("a VM guest's"), "{said}");
     }
 
     #[test]

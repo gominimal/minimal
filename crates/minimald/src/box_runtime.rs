@@ -239,6 +239,10 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// [`Launched::start_gate`] and [`Self::attach`].
     start_gate: Option<sandbox::StartGate>,
 
+    /// Whether the launch's own gate holds the shell until the first attach
+    /// ([`Launched::shell_held`]); see [`Self::attach`].
+    shell_held: bool,
+
     /// A program's gate, still shut ([`Launched::program_gate`]), until the
     /// box actor asks for it to open ([`HostHandle::release_program`]).
     /// Declared after `process`, so a host that ends first reaps the box
@@ -1495,6 +1499,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             host_ip_enforcement,
             listen_plan,
             start_gate,
+            shell_held,
             program_gate,
             pipes,
         } = launched?;
@@ -1620,6 +1625,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             seal_injection,
             leaf,
             start_gate,
+            shell_held,
             program_gate,
             chord_matcher: ChordMatcher::new(SessionKeys::default()),
             chord_flush_deadline: None,
@@ -2305,8 +2311,11 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                             gate.release();
                         }
                         // A box launcher box's program waits at the launch's
-                        // own gate, which its process holds.
-                        self.process.release_program();
+                        // own gate, which its process holds. A shell held
+                        // there for its first attach stays.
+                        if !self.shell_held {
+                            self.process.release_program();
+                        }
                         let _ = s.send(());
                     }
                     Message::GetScreen(s) => {
@@ -2841,6 +2850,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 "released the hook-launched session shell to start for the attaching client"
             );
             gate.release();
+        } else if std::mem::take(&mut self.shell_held) {
+            tracing::info!(
+                session = %self.session_name,
+                "released the hook-launched session shell to start for the attaching client"
+            );
+            self.process.release_program();
         }
 
         // After the binding is installed and sized, so a hook writing to

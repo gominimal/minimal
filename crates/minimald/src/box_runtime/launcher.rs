@@ -629,6 +629,11 @@ pub(crate) struct Launched<P, G> {
     /// startup files are the user's — waits for the first attach. `None` on
     /// every other launch, whose shell starts at once.
     pub(super) start_gate: Option<sandbox::StartGate>,
+    /// Whether the launch's own gate holds the launched shell, on a launch
+    /// minted only for lifecycle hooks under the box launcher, as
+    /// [`Self::start_gate`] holds it on the hakoniwa path. The host opens it
+    /// at the first attach, through the box's process.
+    pub(super) shell_held: bool,
     /// The daemon's ends of the entrypoint's stdin and stderr, on a launch
     /// whose entrypoint runs on pipes ([`LaunchSpec::runs_on_pipes`]).
     /// `None` on a launch that gives its process the terminal.
@@ -1515,7 +1520,7 @@ impl BoxLauncher for SandboxLauncher {
         // falls back to hakoniwa.
         let box_launcher = self.box_launcher;
         if box_launcher == BoxLauncherChoice::Boxlaunch {
-            refuse_outside_the_slice(guest, self.for_hooks)?;
+            refuse_outside_the_slice(guest)?;
         }
         let unstarted_code = self.spec.unstarted_program_code(&entrypoint);
         let ctx = self.ctx;
@@ -2113,6 +2118,9 @@ impl BoxLauncher for SandboxLauncher {
                 // gate until the box actor releases it (#4184), as it waits
                 // at the hakoniwa path's gate below.
                 releases_after_attach(&entrypoint),
+                // A launch minted only for hooks holds its shell there
+                // until the first attach, as the start gate below holds it.
+                for_hooks,
                 terminal,
                 late_notice,
                 leaf_guard.take(),
@@ -2547,6 +2555,7 @@ impl BoxLauncher for SandboxLauncher {
             // cancelled launch's plan never reaches any host at all.
             listen_plan,
             start_gate,
+            shell_held: false,
             program_gate: namespace_gate,
             pipes,
         })
