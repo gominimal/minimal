@@ -1,4 +1,5 @@
-//! The status pipe, and what ends with what: A10, A11, A12, A18, A19, A20.
+//! The status pipe, and what ends with what: A10, A11, A12, A18, A19, A20,
+//! A53.
 
 use crate::shared::{Setting, children_get_a_new_pid_namespace, skip};
 use crate::sys::{self, Status, Verdict, truth};
@@ -321,6 +322,124 @@ fn killed_in(group: &std::path::Path) -> Verdict {
         format!(
             "a process of other credentials in the group {}",
             if died { "was killed" } else { "survived" }
+        ),
+    ))
+}
+/// What a first process has set for `SIGTERM` in a leg of A53.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Default,
+    Ignored,
+    Handled,
+}
+
+/// The exit codes of a leg of A53: no new pid namespace, a leg that could
+/// not be set up, a first process ended by a signal, one whose handler ran,
+/// one that exited otherwise, one that ran on and was then killed, and one
+/// that ran on past the kill.
+const NO_NAMESPACE: i32 = 2;
+const NOT_SET_UP: i32 = 3;
+const ENDED_BY_A_SIGNAL: i32 = 10;
+const HANDLER_RAN: i32 = 11;
+const EXITED: i32 = 12;
+const RAN_ON: i32 = 13;
+const OUTLIVED_THE_KILL: i32 = 14;
+
+/// One leg of A53: what the first process of a new pid namespace, with
+/// `action` set for `SIGTERM`, does when a process outside sends it one,
+/// as one of the codes above.
+fn a_first_process_sent_sigterm_from_outside(action: Action) -> sys::Answer<i32> {
+    let outside = sys::fork()?;
+    if outside == 0 {
+        if !children_get_a_new_pid_namespace() {
+            sys::exit_now(NO_NAMESPACE);
+        }
+        // Closes when the first process is gone.
+        let (Ok((life_read, life_write)), Ok((ready_read, ready_write))) =
+            (sys::pipe(), sys::pipe())
+        else {
+            sys::exit_now(NOT_SET_UP);
+        };
+        let Ok(first) = sys::fork() else {
+            sys::exit_now(NOT_SET_UP);
+        };
+        if first == 0 {
+            sys::close(life_read);
+            sys::close(ready_read);
+            match action {
+                Action::Default => sys::default_action(libc::SIGTERM),
+                Action::Ignored => sys::ignore(libc::SIGTERM),
+                Action::Handled => sys::exit_on(libc::SIGTERM),
+            }
+            let is_first = sys::pid() == 1 && sys::parent() == 0;
+            sys::write(ready_write, if is_first { b"1" } else { b"0" });
+            sys::sleep(Duration::from_secs(20));
+            sys::exit_now(0);
+        }
+        sys::close(life_write);
+        sys::close(ready_write);
+        if sys::read(ready_read, 1) != b"1" {
+            sys::kill(first, libc::SIGKILL);
+            sys::exit_now(NOT_SET_UP);
+        }
+        sys::kill(first, libc::SIGTERM);
+        if sys::closed_within(life_read, Duration::from_secs(1)) {
+            let status = sys::wait(first);
+            sys::exit_now(if libc::WIFSIGNALED(status) {
+                ENDED_BY_A_SIGNAL
+            } else if sys::exit_code(status) == sys::HANDLED {
+                HANDLER_RAN
+            } else {
+                EXITED
+            });
+        }
+        sys::kill(first, libc::SIGKILL);
+        let killed = sys::closed_within(life_read, Duration::from_secs(3));
+        sys::exit_now(if killed { RAN_ON } else { OUTLIVED_THE_KILL });
+    }
+    Ok(sys::exit_code(sys::wait(outside)))
+}
+
+/// A53: a signal from outside a pid namespace reaches its first process
+/// only where the process handles it; `SIGKILL` ends it all the same.
+pub fn a53_a_signal_from_outside_reaches_a_first_process_only_through_a_handler() -> Verdict {
+    // A process that is not first, with the default action: the signal ends
+    // it.
+    let another = sys::fork()?;
+    if another == 0 {
+        sys::default_action(libc::SIGTERM);
+        sys::sleep(Duration::from_secs(20));
+        sys::exit_now(0);
+    }
+    sys::sleep(Duration::from_millis(200));
+    sys::kill(another, libc::SIGTERM);
+    let status = sys::wait(another);
+    let another_ended = libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGTERM;
+
+    let default = a_first_process_sent_sigterm_from_outside(Action::Default)?;
+    if default == NO_NAMESPACE {
+        return skip("no new pid namespace here");
+    }
+    let ignored = a_first_process_sent_sigterm_from_outside(Action::Ignored)?;
+    let handled = a_first_process_sent_sigterm_from_outside(Action::Handled)?;
+    let word = |code: i32| match code {
+        ENDED_BY_A_SIGNAL => "was ended by it",
+        HANDLER_RAN => "ran its handler",
+        EXITED => "exited",
+        RAN_ON => "ran on until SIGKILL ended it",
+        OUTLIVED_THE_KILL => "OUTLIVED SIGKILL",
+        _ => "could not be set up",
+    };
+    let ok = another_ended && default == RAN_ON && ignored == RAN_ON && handled == HANDLER_RAN;
+    Ok((
+        Status::of(ok),
+        format!(
+            "SIGTERM from outside: a process that is not first, at the default, ended by it={}; \
+             a first process at the default {}, ignoring it {}, handling it {}",
+            truth(another_ended),
+            word(default),
+            word(ignored),
+            word(handled)
         ),
     ))
 }

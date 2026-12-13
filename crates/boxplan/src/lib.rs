@@ -135,15 +135,21 @@
 //!   to one. **S2** a launch is read as started only after every stage
 //!   reported success, in order, and the channel then closed. **S3** a failed
 //!   or malformed launch is never read as started afterwards.
+//! * [`stop`] — **T1** a stop ends a box's first process exactly when its
+//!   signal would have ended the process had it not been first: a kill goes
+//!   in the signal's place only for a signal whose default ends a process,
+//!   left at the default and not blocked. **T2** a handler that would have
+//!   run, runs. **T3** an end by the kill that stood for a signal is
+//!   recorded as that signal's, and every other end as the kernel says it.
 //!
-//! How each is checked. `ids`, `creds`, `duty`, `fds` (D2 to D7), `net` (N2, N3, N4), `status`, the
+//! How each is checked. `ids`, `creds`, `duty`, `fds` (D2 to D7), `net` (N2, N3, N4), `status`, `stop`, the
 //! parser and the order of `path` (P1, P3, P4) and the planners of `mounts`
 //! (M2, M3, M5, M6, M7, M8) carry
 //! their theorems as Verus contracts on the functions themselves, checked
 //! against this source for every input, for runs of any length and for
 //! every plan that is made: a planner refuses more requests than its limit (`scripts/verus.sh` in CI; `README.md` has the command). S1 is Kani's, bit for bit. C1,
 //! D1 and N1 are proved by Verus by computation over the plans themselves,
-//! and Kani checks them again. Kani checks `ids`, `creds`, `duty`, `fds`, `net` and `status` in CI. M1 is a Verus
+//! and Kani checks them again. Kani checks `ids`, `creds`, `duty`, `fds`, `net`, `status` and `stop` in CI. M1 is a Verus
 //! contract too, and M4 follows from it for every plan that is made. So is
 //! the half of P2 that keeps an accepted string from being read as another
 //! path: what is parsed is the one spelling of its path, and what is
@@ -226,3 +232,4 @@ pub mod mounts;
 pub mod net;
 pub mod path;
 pub mod status;
+pub mod stop;

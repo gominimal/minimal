@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-24"]
+runs = ["run-25"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -2685,3 +2685,59 @@ fail_in = ["ids::free_slot"]
 also_in = []
 state = "live"
 edit = [{file = "ids.rs", text = "    let mut slot = 0;", replacement = "    let mut slot = 1;", within = "free_slot"}]
+[[control]]
+id = "stop:1"
+module = "stop"
+clause = "T1"
+what = "T1: the kill is sent for a signal the process blocks"
+fail_in = ["stop::send_the_first"]
+state = "live"
+edit = [{file = "stop.rs", text = "            if ends_by_default && !standing.blocked {", replacement = "            if ends_by_default {", within = "send_the_first"}]
+[[control]]
+id = "stop:2"
+module = "stop"
+clause = "T1"
+what = "T1: the kill is sent for a signal whose default ends no process"
+fail_in = ["stop::send_the_first"]
+state = "live"
+edit = [{file = "stop.rs", text = "            if ends_by_default && !standing.blocked {", replacement = "            if !standing.blocked {", within = "send_the_first"}]
+[[control]]
+id = "stop:3"
+module = "stop"
+clause = "T1"
+what = "T1: the signal itself is sent where it would have ended the process"
+fail_in = ["stop::send_the_first"]
+state = "live"
+edit = [{file = "stop.rs", text = "                Sent::AKillInItsPlace\n            } else {", replacement = "                Sent::TheSignal\n            } else {", within = "send_the_first"}]
+[[control]]
+id = "stop:4"
+module = "stop"
+clause = "T2"
+what = "T2: the kill is sent to a process that handles the signal"
+fail_in = ["stop::send_the_first"]
+state = "live"
+edit = [{file = "stop.rs", text = "        Disposition::Handled => Sent::TheSignal,", replacement = "        Disposition::Handled => Sent::AKillInItsPlace,", within = "send_the_first"}]
+[[control]]
+id = "stop:5"
+module = "stop"
+clause = "T1"
+what = "T1: the kill is sent to a process that ignores the signal"
+fail_in = ["stop::send_the_first"]
+state = "live"
+edit = [{file = "stop.rs", text = "        Disposition::Ignored => Sent::TheSignal,", replacement = "        Disposition::Ignored => Sent::AKillInItsPlace,", within = "send_the_first"}]
+[[control]]
+id = "stop:6"
+module = "stop"
+clause = "T3"
+what = "T3: an end by another signal is recorded as the signal a kill stood for"
+fail_in = ["stop::recorded_signal"]
+state = "live"
+edit = [{file = "stop.rs", text = "            if ended_by == KILL {\n                signal", replacement = "            if true {\n                signal", within = "recorded_signal"}]
+[[control]]
+id = "stop:7"
+module = "stop"
+clause = "T3"
+what = "T3: an end by the kill that stood for a signal is recorded as the kill"
+fail_in = ["stop::recorded_signal"]
+state = "live"
+edit = [{file = "stop.rs", text = "                signal\n            } else {", replacement = "                ended_by\n            } else {", within = "recorded_signal"}]

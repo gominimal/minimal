@@ -61,6 +61,8 @@ boxplan cover net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_
 boxplan cover status::kani_proofs::a_record_decodes_from_its_bytes
 boxplan cover status::kani_proofs::a_start_means_every_stage_succeeded_in_order
 boxplan cover status::kani_proofs::accepted_bytes_encode_back_to_themselves
+boxplan cover stop::kani_proofs::only_a_stand_in_is_recorded_as_another_signal
+boxplan cover stop::kani_proofs::the_kill_stands_exactly_where_the_signal_would_have_ended
 boxplan-model panics proofs::a_good_launch_of_groups_kept_is_caught
 boxplan-model - proofs::a_good_launch_reaches_the_exec
 boxplan-model panics proofs::descriptors_kept_is_caught

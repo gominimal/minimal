@@ -10,6 +10,7 @@ tied = [
   "src/net.rs",
   "src/path.rs",
   "src/status.rs",
+  "src/stop.rs",
 ]
 skip = [
   "target",
@@ -290,7 +291,7 @@ header = "[[control]]"
 results = "../boxplan-lock/results"
 version = "0.2026.11.02.8bf68ee"
 rlimit = "50"
-verified = "201"
+verified = "207"
 cover = "every"
 source = "src"
 ends = [
@@ -347,6 +348,8 @@ harnesses = [
   {step = "kani", name = "status::kani_proofs::a_record_decodes_from_its_bytes"},
   {step = "kani", name = "status::kani_proofs::a_start_means_every_stage_succeeded_in_order"},
   {step = "kani", name = "status::kani_proofs::accepted_bytes_encode_back_to_themselves"},
+  {step = "kani", name = "stop::kani_proofs::only_a_stand_in_is_recorded_as_another_signal"},
+  {step = "kani", name = "stop::kani_proofs::the_kill_stands_exactly_where_the_signal_would_have_ended"},
   {step = "kani-model", name = "proofs::a_good_launch_reaches_the_exec"},
   {step = "kani-model", name = "proofs::self_mapped_clears_passes_the_exec_gate"},
   {step = "kani-model", name = "proofs::the_generator_makes_every_variant"},

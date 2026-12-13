@@ -1,4 +1,4 @@
-==== functions of the crate in the account (293: 125 spec, 37 proof, 122 exec, 9 const)
+==== functions of the crate in the account (304: 130 spec, 37 proof, 127 exec, 10 const)
 # path, kind, marks, requirements, guarantees, digest of the statement
   creds::after  exec  -  0 1  325dfd189f440e50
   creds::apply  exec  -  0 1  615f73cb2b819450
@@ -293,8 +293,19 @@
   status::reading_is_honest  spec  -  0 0  f4bab351caaadd4b
   status::stage_following  spec  -  0 0  5bbc074254369edb
   status::stage_tag  spec  -  0 0  81147d371d423e4d
+  stop::KILL  const  -  0 0  d5190d49d0b19fd2
+  stop::ends_another  spec  -  0 0  a2e2c5fd013f21fe
+  stop::ends_the_first  spec  -  0 0  585baa9494ccb6dd
+  stop::impl 16::clone  exec  -  0 1  3893f16a96d926d8
+  stop::impl 2::clone  exec  -  0 1  dc45707098cb0cdf
+  stop::impl 9::clone  exec  -  0 1  3a85ad5effc68596
+  stop::recorded  spec  -  0 0  1b08b638cd6c2d48
+  stop::recorded_signal  exec  -  0 3  ffc242ccd81d8a9b
+  stop::runs_a_handler  spec  -  0 0  cd51736a388a7861
+  stop::runs_the_firsts_handler  spec  -  0 0  04b292329b57d581
+  stop::send_the_first  exec  -  0 2  d0591f16d14f83b4
 
-==== seen by the verifier and not checked (157)
+==== seen by the verifier and not checked (167)
   creds::impl 13::eq
   creds::impl 14::assert_fields_are_eq
   creds::impl 15::fmt
@@ -452,8 +463,18 @@
   status::impl 6::eq
   status::impl 7::assert_fields_are_eq
   status::impl 9::fmt
+  stop::KILL
+  stop::impl 0::fmt
+  stop::impl 12::eq
+  stop::impl 13::assert_fields_are_eq
+  stop::impl 14::fmt
+  stop::impl 19::eq
+  stop::impl 20::assert_fields_are_eq
+  stop::impl 5::eq
+  stop::impl 6::assert_fields_are_eq
+  stop::impl 7::fmt
 
-==== types of the crate in the account (42): path, digest
+==== types of the crate in the account (45): path, digest
   creds::CredState  4f5864710969b656
   creds::DropStep  85c1ae60cbc1fd65
   creds::Groups  e74e55b667b976a4
@@ -496,3 +517,6 @@
   status::Launch  3ecbbf1700dcc598
   status::Stage  34ccbca5c7bf5dfe
   status::StatusRecord  3895d50475b41be2
+  stop::Disposition  cc74afb4f2cc5240
+  stop::Sent  cd4bc418645a964e
+  stop::Standing  7057fe929199ca81

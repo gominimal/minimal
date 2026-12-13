@@ -646,6 +646,23 @@ pub fn default_action(signal: libc::c_int) {
     }
 }
 
+/// The status a process exits with from [`exit_on`]'s handler.
+pub const HANDLED: i32 = 77;
+
+extern "C" fn exit_handled(_: libc::c_int) {
+    // SAFETY: `_exit` is async-signal-safe.
+    unsafe { libc::_exit(HANDLED) }
+}
+
+/// Gives a signal a handler from here on, which exits with [`HANDLED`].
+pub fn exit_on(signal: libc::c_int) {
+    let handler: extern "C" fn(libc::c_int) = exit_handled;
+    // SAFETY: the handler calls nothing but `_exit`.
+    unsafe {
+        libc::signal(signal, handler as libc::sighandler_t);
+    }
+}
+
 /// An IPv4 UDP socket, close-on-exec.
 pub fn datagram_socket() -> Answer<RawFd> {
     // SAFETY: three integers.
