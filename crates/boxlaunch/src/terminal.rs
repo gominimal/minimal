@@ -89,7 +89,7 @@ impl ChildPlan {
     /// a box without one. The master goes to the daemon before the record
     /// of this stage is written, so the daemon finds it there.
     ///
-    /// Async-signal-safe. Calls: `open`, `ioctl`, `fchown`, `sendmsg`,
+    /// Async-signal-safe. Calls: `open`, `ioctl`, `sendmsg`,
     /// `dup2`, `close`.
     pub(crate) fn make_terminal(&self) {
         let Some(window) = self.terminal else {
@@ -123,16 +123,9 @@ impl ChildPlan {
         if slave == -1 {
             self.terminal_failed();
         }
-        // A terminal's slave belongs to the id that opened its master. A
-        // launch born as its namespace's root gives it to the box user,
-        // which the program will be; any other launch is the box user.
-        if self.becomes_root {
-            // SAFETY: fchown on a descriptor this process just opened; it
-            // takes no pointer. Async-signal-safe.
-            if unsafe { libc::fchown(slave, self.box_uid, self.box_gid) } == -1 {
-                self.terminal_failed();
-            }
-        }
+        // A terminal's slave belongs to the id that opened its master: the
+        // box user, which a launch born as its namespace's root makes its
+        // files as.
         let mut size = RawWindow {
             rows: window.rows,
             columns: window.columns,

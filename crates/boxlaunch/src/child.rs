@@ -238,7 +238,7 @@ impl ChildPlan {
     ///
     /// Calls: `getpid`, `getppid`, `rt_sigaction`, `sigprocmask`, `prctl`,
     /// `poll`, `write`, `read`, `mount`,
-    /// and those of [`Self::build_network`], [`Self::build_root`],
+    /// and those of [`Self::build_network`], [`Self::make_as_the_box_user`], [`Self::build_root`],
     /// [`Self::pivot`], [`Self::make_terminal`] and [`Self::drop_and_exec`].
     fn launch(&self, alive: libc::c_int) -> ! {
         // SAFETY: getpid has no preconditions and cannot fail.
@@ -261,6 +261,9 @@ impl ChildPlan {
             // born in them: the two stages have nothing left to do.
             self.stage(Stage::NetworkReady);
             self.stage(Stage::Mounted);
+            if self.becomes_root {
+                self.make_as_the_box_user(Stage::Pivoted);
+            }
         } else {
             // The network comes before the mounts: the launch still sees
             // the daemon's `/dev` and `/proc`, so the device a tap is made
@@ -268,6 +271,9 @@ impl ChildPlan {
             // inside the box.
             self.build_network();
             self.stage(Stage::NetworkReady);
+            if self.becomes_root {
+                self.make_as_the_box_user(Stage::Mounted);
+            }
             self.make_root_private();
             if self.root_staging.is_none() {
                 self.stage(Stage::Mounted);
@@ -406,6 +412,46 @@ impl ChildPlan {
         };
         if !became {
             self.fail(Stage::Mapped, errno());
+        }
+    }
+
+    /// Makes what this process creates the box user's, group first: the
+    /// root's filesystems, the directories and links made in them, and the
+    /// box's terminals, as they are in a box whose one id is the box user.
+    /// The kernel takes the file capabilities out of the effective set with
+    /// the change, and they are put back. Only for a box with a range of
+    /// ids; a failure is reported under `stage`.
+    ///
+    /// Calls: `setfsgid`, `setfsuid`, `capget`, `capset`.
+    fn make_as_the_box_user(&self, stage: Stage) {
+        const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+        let (uid, gid) = (self.box_uid, self.box_gid);
+        // Neither call reports a failure: each returns the id before it, so
+        // the second of two says whether the first took.
+        // SAFETY: each takes one id and no pointer; raw system calls,
+        // async-signal-safe.
+        let made = unsafe {
+            libc::syscall(libc::SYS_setfsgid, gid);
+            libc::syscall(libc::SYS_setfsuid, uid);
+            libc::syscall(libc::SYS_setfsgid, gid) == libc::c_long::from(gid)
+                && libc::syscall(libc::SYS_setfsuid, uid) == libc::c_long::from(uid)
+        };
+        if !made {
+            self.fail(stage, libc::EPERM);
+        }
+        let header = [LINUX_CAPABILITY_VERSION_3, 0];
+        // Two structs of (effective, permitted, inheritable).
+        let mut data = [0_u32; 6];
+        // SAFETY: capget reads the header and writes the six data words,
+        // both on this stack and outliving the call; async-signal-safe.
+        if unsafe { libc::syscall(libc::SYS_capget, header.as_ptr(), data.as_mut_ptr()) } == -1 {
+            self.fail(stage, errno());
+        }
+        data[0] = data[1];
+        data[3] = data[4];
+        // SAFETY: capset reads the header and the data words, as above.
+        if unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), data.as_ptr()) } == -1 {
+            self.fail(stage, errno());
         }
     }
 
