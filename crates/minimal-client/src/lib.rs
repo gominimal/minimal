@@ -1,8 +1,5 @@
-//! SSH client transport for talking to minimald over the UDS bridge.
-//!
-//! Provides a `russh`-based client that connects to `minimald` over the UNIX
-//! domain socket, authenticates (passwordless), and invokes oneshot RPCs
-//! defined in the `minimald-rpc` wire contract.
+//! SSH client for `minimald` over its Unix domain socket: connecting, oneshot RPCs, exec and
+//! subsystem channels, uploads, and the host path and version helpers that go with them.
 
 pub mod ask_dialog;
 pub mod attach;
@@ -18,11 +15,9 @@ use std::time::Duration;
 use anyhow::Context as _;
 use minimald_rpc::OneshotSshRpc;
 
-/// The process-wide trace context, minted once at command dispatch. The
-/// root span carries its ids into every log line, and the SSH client sends
-/// the same context to the daemon as a `TRACEPARENT` channel env request —
-/// one grep joins host and guest records — unless telemetry is off
-/// ([`set_telemetry_opted_out`]), when the channel says so instead.
+/// The process-wide trace context, minted on first use unless [`init_trace_context`] set it first.
+/// Channels send it to the daemon as a `TRACEPARENT` env request unless telemetry is off
+/// ([`set_telemetry_opted_out`]).
 pub fn trace_context() -> &'static minimald_rpc::trace::TraceContext {
     TRACE_CONTEXT.get_or_init(minimald_rpc::trace::TraceContext::mint)
 }
@@ -30,19 +25,12 @@ pub fn trace_context() -> &'static minimald_rpc::trace::TraceContext {
 static TRACE_CONTEXT: std::sync::OnceLock<minimald_rpc::trace::TraceContext> =
     std::sync::OnceLock::new();
 
-/// Whether this process's telemetry decision is off, whatever the cause
-/// (not opted in, `DO_NOT_TRACK`, `OTEL_SDK_DISABLED`). Set by the CLI at
-/// dispatch ([`set_telemetry_opted_out`]); off by default, so a caller that
-/// never says sends its `TRACEPARENT` as before.
 static TELEMETRY_OPTED_OUT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Record that this process's telemetry decision is off. From then on every
-/// channel to the daemon carries the opt-out marker (`MINIMAL_OTEL=off`)
-/// and no `TRACEPARENT`, so the daemon records nothing of this process's
-/// requests either (its request spans are unsampled, and it keeps their
-/// command lines out of its own records). The process's trace context is
-/// still minted: the CLI's own file log keeps joining its lines by it.
+/// Record that this process's telemetry decision is off. From then on every channel to the daemon
+/// carries the opt-out marker (`MINIMAL_OTEL=off`) and no `TRACEPARENT`. The trace context is
+/// still minted, because the CLI's own file log joins its lines by it.
 pub fn set_telemetry_opted_out(off: bool) {
     TELEMETRY_OPTED_OUT.store(off, std::sync::atomic::Ordering::Relaxed);
 }
@@ -53,9 +41,7 @@ pub fn telemetry_opted_out() -> bool {
     TELEMETRY_OPTED_OUT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Set the process-wide trace context before its first use (the CLI's root
-/// span decides it, so exported spans, log fields and the propagated
-/// `TRACEPARENT` agree). Ignored once the context exists.
+/// Set the process-wide trace context before its first use. Ignored once the context exists.
 pub fn init_trace_context(ctx: minimald_rpc::trace::TraceContext) {
     #[expect(
         clippy::let_underscore_must_use,
@@ -64,15 +50,10 @@ pub fn init_trace_context(ctx: minimald_rpc::trace::TraceContext) {
     let _ = TRACE_CONTEXT.set(ctx);
 }
 
-// ── VM name ─────────────────────────────────────────────────────────────────
-
 static VM_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Set the process-wide VM name (`--vm <NAME>`) so every host dir this
-/// process resolves names the same VM. First call wins; must be
-/// called at command dispatch, before any path resolution. A name outside
-/// the allowlist is rejected here rather than resolved to a directory outside
-/// the host dir.
+/// Set the process-wide VM name (`--vm <NAME>`) so every host dir this process resolves names the
+/// same VM. The first call wins, so call it at command dispatch before any path resolution.
 ///
 /// # Errors
 ///
@@ -84,8 +65,7 @@ pub fn set_vm_name(vm: &str) -> Result<(), paths::Error> {
     Ok(())
 }
 
-/// The VM this process talks to: the `--vm` name when set, else the default VM
-/// ([`paths::DEFAULT_VM_NAME`], whose paths are unchanged — NET-053).
+/// The VM this process talks to: the `--vm` name when set, else [`paths::DEFAULT_VM_NAME`].
 #[must_use]
 pub fn vm_name() -> &'static str {
     VM_NAME
@@ -94,30 +74,19 @@ pub fn vm_name() -> &'static str {
         .unwrap_or(paths::DEFAULT_VM_NAME)
 }
 
-/// Build a spinner bar on the process-global `MultiProgress` with the house
-/// animation and a caller-chosen `template`.
+/// Build a spinner bar on the process-global `MultiProgress` with the house animation and a
+/// caller-chosen `template`.
 ///
-/// Bars must be inserted before any style/message/tick configuration —
-/// otherwise `ProgressBar::hidden`'s defaults would draw directly to stderr
-/// and MP's coordinated redraws couldn't reach the stale lines
-/// (`finish_and_clear` only wipes lines MP itself drew).
-///
-/// Animation: three quadrant-block glyphs (`▗`, then `▚`, then `▚`)
-/// appear one at a time from left to right, hold for ~1 s, then
-/// disappear one at a time from right to left. Every frame is padded
-/// to the same 5-character width so the trailing `{msg}` doesn't
-/// jitter horizontally as the animation grows and shrinks. The last
-/// entry in `tick_strings` is indicatif's "finished" state — kept
-/// blank so `bar.finish()` / `finish_and_clear` leave no trailing
-/// glyphs behind.
+/// The bar is added before any style or message is set. `ProgressBar::hidden`'s defaults would
+/// otherwise draw straight to stderr, and `finish_and_clear` only wipes lines the `MultiProgress`
+/// drew. Every frame is 5 characters wide so the trailing `{msg}` does not shift. The last tick
+/// string is indicatif's finished state and is blank so a finished bar leaves no glyph.
 fn spinner_bar(msg: &'static str, template: &str) -> indicatif::ProgressBar {
     const FRAMES: &[&str] = &[
-        // build
         "     ",
         "▗    ",
         "▗ ▚  ",
         "▗ ▚ ▚",
-        // hold ~1 s at 100 ms/tick
         "▗ ▚ ▚",
         "▗ ▚ ▚",
         "▗ ▚ ▚",
@@ -128,11 +97,9 @@ fn spinner_bar(msg: &'static str, template: &str) -> indicatif::ProgressBar {
         "▗ ▚ ▚",
         "▗ ▚ ▚",
         "▗ ▚ ▚",
-        // fade (mirrors the build, right-to-left)
         "▗ ▚  ",
         "▗    ",
         "     ",
-        // finished
         "     ",
     ];
     let bar = ot::global_progress().add(indicatif::ProgressBar::hidden());
@@ -151,26 +118,18 @@ pub fn add_spinner_bar(msg: &'static str) -> indicatif::ProgressBar {
     spinner_bar(msg, "  {spinner} {msg} — {bytes} ({bytes_per_sec})")
 }
 
-/// Spinner bar for a plain narrated wait with no counter, rendering
-/// `  {spinner} {msg}` — the daemon autospawn wait uses it while the VM boots.
+/// Spinner bar for a wait with no counter, rendering `  {spinner} {msg}`.
 pub fn add_wait_spinner_bar(msg: &'static str) -> indicatif::ProgressBar {
     spinner_bar(msg, "  {spinner} {msg}")
 }
 
 /// Add a file-count progress bar to the process-global `MultiProgress`.
-/// Same insertion-before-configuration rationale as [`add_spinner_bar`].
 ///
-/// Bar rendering: a leading `▗` followed by up to [`PATCHES_BAR_TAIL_UNITS`]
-/// `" ▚"` units, growing left-to-right in proportion to `pos / len`.
-/// Sequence at increasing progress: `▗` → `▗ ▚ ▚` → `▗ ▚ ▚ ▚ ▚ ▚ ▚ ▚ ▚ ▚`
-/// → `▗ ▚ ▚ …`. Indicatif's built-in `{wide_bar}` renders one glyph per
-/// cell with no way to insert spaces between filled cells, so this
-/// registers a custom `{tail}` key and formats the string ourselves.
-/// The un-filled tail is padded with `"  "` (matching the width of a
-/// `" ▚"` unit) so `{pos}/{len}` etc. stay in a fixed column.
+/// The bar is a `▗` followed by up to `PATCHES_BAR_TAIL_UNITS` `" ▚"` units in proportion to
+/// `pos / len`. Indicatif's `{wide_bar}` cannot put spaces between filled cells, so a custom
+/// `{tail}` key renders it and pads the unfilled part with two spaces per unit to keep
+/// `{pos}/{len}` in a fixed column.
 fn add_patches_bar(total: u64) -> indicatif::ProgressBar {
-    /// Max number of `" ▚"` units at 100 % progress. Widen for a
-    /// longer bar; narrow for tighter terminals.
     const PATCHES_BAR_TAIL_UNITS: usize = 30;
 
     let bar = ot::global_progress().add(indicatif::ProgressBar::hidden());
@@ -194,8 +153,6 @@ fn add_patches_bar(total: u64) -> indicatif::ProgressBar {
                 for _ in 0..filled {
                     let _ = w.write_str(" ▚");
                 }
-                // Pad each un-filled unit with two spaces so total
-                // rendered width stays constant across the animation.
                 for _ in 0..(PATCHES_BAR_TAIL_UNITS - filled) {
                     let _ = w.write_str("  ");
                 }
@@ -210,46 +167,32 @@ fn add_patches_bar(total: u64) -> indicatif::ProgressBar {
 pub const CONNECT_RETRIES: u32 = 20;
 /// Delay between connection retries.
 pub const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
-/// Deadline for the SSH handshake + auth once the socket has accepted.
+/// Deadline for the SSH handshake and auth once the socket has accepted.
 ///
-/// A connect is not proof that anyone is home: on the VM backend the socket is
-/// libkrun's bridge, which accepts even when the guest behind it is wedged, so
-/// only a completed handshake proves there is a live server. Without a deadline
-/// the CLI blocks there forever (#730). Generous — a healthy endpoint answers in
-/// milliseconds, so this only bounds the pathological case. Mirrors `minvmd`'s
-/// own client, which guards the same bridge.
+/// A connect proves nothing on the VM backend: the socket is libkrun's bridge, which accepts even
+/// when the guest behind it is wedged, so only a completed handshake shows a live server.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline for a whole oneshot RPC round-trip.
 ///
-/// The handshake deadline covers a peer that never speaks SSH; it does not
-/// cover a peer that handshakes and then wedges (a suspended microVM behind
-/// libkrun's always-accepting bridge), where the reply wait would block
-/// forever. Generous — a healthy daemon answers in milliseconds, so this
-/// only bounds the pathological case.
+/// The handshake deadline does not cover a peer that handshakes and then wedges, such as a
+/// suspended microVM behind libkrun's always-accepting bridge. The reply wait would block forever.
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(60);
-/// The leash a caller is expected to run a [`Client::probe`] under: the
-/// probe's connect, its handshake, and the one RPC the caller makes on it,
-/// end to end. The retry ([`CONNECT_RETRIES`]), the handshake deadline and
-/// the RPC deadline each bound one wedge on their own; stacked, they hold a
-/// caller that spans every VM for about 72 s per wedged VM. A probe is of a
-/// VM the caller did not select — one answer among several, not the daemon
-/// the operator asked for — so it gets a short leash instead: the same 4 s
-/// the TUI allows a mid-run reconnect. The caller applies it, because the
-/// RPC it makes is the caller's.
+/// The deadline a caller should run a [`Client::probe`] under: the connect, the handshake and the
+/// one RPC made on it, end to end.
+///
+/// The retry ([`CONNECT_RETRIES`]), handshake and RPC deadlines each bound one wedge and stack to
+/// about 72 s per wedged VM, too long for a caller that spans every VM. The caller applies it
+/// because the RPC is the caller's.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Why [`Client::probe`] could not reach a daemon: the classification a
-/// caller of a VM it did not select needs, so "this VM is not running" is an
-/// answer it can act on rather than an error it must warn about.
+/// Why [`Client::probe`] could not reach a daemon.
 #[derive(Debug)]
 pub enum ProbeRefusal {
-    /// Nothing answers at the socket path — the stale `ssh.sock` of a VM
-    /// that is down, or a path that vanished since the caller looked. Not a
-    /// fault: a VM that is not running is a normal thing to find mid-list.
+    /// Nothing answers at the socket path: the stale `ssh.sock` of a VM that is down, or a path
+    /// that vanished since the caller looked.
     NotRunning,
-    /// The path is there and something is wrong beyond that: a wedged
-    /// handshake, an unexpected connect error, a refused auth. Worth a
-    /// warning, and worth the caller's attention.
+    /// Something is wrong beyond that: a wedged handshake, an unexpected connect error or a
+    /// refused auth.
     Unreachable(anyhow::Error),
 }
 
@@ -264,13 +207,11 @@ impl std::fmt::Display for ProbeRefusal {
 
 impl std::error::Error for ProbeRefusal {}
 
-/// russh client handler that accepts any ephemeral host key.
+/// russh client handler that accepts any host key.
 ///
-/// The daemon generates a fresh host key on every boot. Since we connect over
-/// a local UDS (not the network), TOFU trust is acceptable here. russh 0.63
-/// widened the callback to `PublicKeyOrCertificate`; both variants are accepted
-/// on that same rationale — minimald never presents a host certificate, and
-/// nothing here is verified either way.
+/// The daemon generates a fresh host key on every boot and the connection is a local UDS, so
+/// there is nothing to verify. Both `PublicKeyOrCertificate` variants are accepted for the same
+/// reason.
 struct MinimalClientHandler;
 
 impl russh::client::Handler for MinimalClientHandler {
@@ -293,14 +234,11 @@ impl Client {
     /// Connect to minimald over the UDS at `sock_path`, authenticate, and
     /// return a ready [`Client`].
     ///
-    /// Retries the UDS connect for up to ~2 seconds to absorb the post-boot
-    /// race on macOS where the libkrun bridge UDS appears slightly after the
-    /// `vm-up` line, and bounds the handshake by [`HANDSHAKE_TIMEOUT`] so a
-    /// wedged daemon behind an accepting socket fails instead of hanging.
-    /// That retry is for the VM this process *selected* — the one it just
-    /// ensured and is about to drive. A VM it did not select gets
-    /// [`Client::probe`] instead: waiting out the retry on a daemon nobody
-    /// promised would charge every stopped VM on the host to the caller.
+    /// Retries the UDS connect for up to ~2 seconds, because on macOS the libkrun bridge UDS can
+    /// appear slightly after the `vm-up` line, and bounds the handshake by [`HANDSHAKE_TIMEOUT`]
+    /// so a wedged daemon behind an accepting socket fails instead of hanging. The retry is for
+    /// the VM this process selected. A VM it did not select goes through [`Client::probe`], since
+    /// waiting out the retry would charge every stopped VM on the host to the caller.
     #[tracing::instrument(level = "info", name = "client.connect", skip_all)]
     pub async fn connect(sock_path: &Path) -> Result<Self, anyhow::Error> {
         Self::connect_as(sock_path, "minimal-cli").await
@@ -309,11 +247,10 @@ impl Client {
     /// Connect scoped to one session: the SSH username is the session's
     /// UUID.
     ///
-    /// The daemon's `direct-tcpip` handler parses the SSH username as the
-    /// session a channel belongs to, so channels opened on this connection
-    /// dial from that session's box (its own network namespace, when it has
-    /// one) rather than from the daemon's. Everything else — retries,
-    /// handshake deadline, RPC vocabulary — is [`Client::connect`].
+    /// The daemon's `direct-tcpip` handler reads the SSH username as the session a channel belongs
+    /// to, so channels opened on this connection dial from that session's box (its own network
+    /// namespace, when it has one) rather than from the daemon's. Retries and deadlines are those
+    /// of [`Client::connect`].
     pub async fn connect_scoped(
         sock_path: &Path,
         session: boxes::SessionId,
@@ -324,21 +261,15 @@ impl Client {
     /// Connect for a probe of a VM this process did not select: one attempt,
     /// no retry, with the refusal classified.
     ///
-    /// A stopped VM leaves its `ssh.sock` behind, so a present path is not
-    /// proof of a running daemon — and a VM nobody selected is not one to
-    /// wait for. One connect attempt, and the caller reads
-    /// [`ProbeRefusal::NotRunning`] as the answer it is rather than a fault
-    /// to warn about. Everything else — the handshake deadline, the SSH
-    /// vocabulary — is [`Client::connect`]. The caller runs the probe under
-    /// [`PROBE_TIMEOUT`] so a wedged VM answers one probe quickly instead of
-    /// holding a listing or a resolution that spans every VM.
+    /// A stopped VM leaves its `ssh.sock` behind, so a present path does not prove a running
+    /// daemon. The caller reads [`ProbeRefusal::NotRunning`] as an answer, not a fault. The
+    /// handshake deadline is that of [`Client::connect`], and the caller runs the probe under
+    /// [`PROBE_TIMEOUT`] so a wedged VM cannot hold up a listing that spans every VM.
     pub async fn probe(sock_path: &Path) -> Result<Self, ProbeRefusal> {
         let stream = match tokio::net::UnixStream::connect(sock_path).await {
             Ok(stream) => stream,
-            // Nothing answers at the path: the socket file a stopped VM
-            // left behind (`ConnectionRefused`), or one that vanished since
-            // the caller's existence check (`NotFound`) — both are "this VM
-            // is not running", not a fault.
+            // A stopped VM's leftover socket refuses the connect, and one that vanished since the
+            // caller's existence check is not found. Both mean the VM is not running.
             Err(e)
                 if e.kind() == std::io::ErrorKind::ConnectionRefused
                     || e.kind() == std::io::ErrorKind::NotFound =>
@@ -388,10 +319,9 @@ impl Client {
         Ok(Client { handle })
     }
 
-    /// The SSH handshake over an already-connected stream: version exchange
-    /// and `none` auth as `username`, bounded by [`HANDSHAKE_TIMEOUT`] — a
-    /// connect is not proof anyone is home (#730). The stream is the
-    /// daemon's Unix socket in the product; tests pass an in-memory pipe.
+    /// The SSH handshake over an already-connected stream: `none` auth as `username`, bounded by
+    /// [`HANDSHAKE_TIMEOUT`]. The stream is the daemon's Unix socket in the product and an
+    /// in-memory pipe in tests.
     async fn handshake<S>(
         stream: S,
         username: &str,
@@ -400,16 +330,13 @@ impl Client {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        // The client deliberately runs without keepalives: a laptop closed
-        // for an hour should reconnect transparently on wake rather than have
-        // the link torn down mid-sleep. The server's long-interval keepalive
-        // is the only liveness mechanism, and it no longer reaps
-        // idle-but-alive sessions.
+        // No client keepalives: a laptop closed for an hour must reconnect transparently on wake
+        // rather than have the link torn down mid-sleep. The server's long-interval keepalive is
+        // the only liveness mechanism.
         let config = Arc::new(russh::client::Config::default());
-        // The library's session loop writes its whole send buffer before it
-        // reads again, and so may the daemon's, including a VM guest built
-        // before the wrapper. Reading ahead while a write is blocked keeps the
-        // two from waiting on each other.
+        // The library's session loop writes its whole send buffer before it reads again, and the
+        // daemon's may too. Reading ahead while a write is blocked keeps the two from waiting on
+        // each other.
         let stream = common::read_while_writing::ReadWhileWriting::new(stream);
         let handshake = async {
             let mut handle = russh::client::connect_stream(config, stream, MinimalClientHandler)
@@ -440,24 +367,17 @@ impl Client {
     /// Open a `direct-tcpip` channel to `host:port`, as seen from the
     /// session this connection is scoped to.
     ///
-    /// On a [`Client::connect_scoped`] connection the daemon relays the
-    /// channel onto the address as dialed from the session's box, so
-    /// `127.0.0.1` is the box's own loopback — which is the point: a service
-    /// bound inside the box answers as if the request had come from there.
-    /// The caller owns both halves of the relay from here.
+    /// On a [`Client::connect_scoped`] connection the daemon dials from the session's box, so
+    /// `127.0.0.1` is the box's own loopback. The caller owns both halves of the relay.
     pub async fn open_direct_tcpip(
         &mut self,
         host: &str,
         port: u16,
     ) -> Result<russh::Channel<russh::client::Msg>, anyhow::Error> {
-        // The open request carries no channel env, and the daemon dials the
-        // target itself, so the originator address has no meaning for it:
-        // this process's trace context rides there instead (the daemon's
-        // `forward` span adopts it, so the relay and the session's
-        // TrackForward join this command's trace). An OpenSSH
-        // client's real address in that field parses as nothing there. With
-        // telemetry off the field carries the opt-out instead
-        // (`MINIMAL_OTEL=off`), as `send_trace_context` does on a channel.
+        // The open request carries no channel env and the daemon dials the target itself, so the
+        // originator address means nothing to it. The trace context rides there instead, and the
+        // daemon's `forward` span adopts it. With telemetry off the field carries the opt-out
+        // marker (`MINIMAL_OTEL=off`), as `send_trace_context` does on a channel.
         let originator = if telemetry_opted_out() {
             minimald_rpc::trace::OTEL_OFF_ORIGINATOR.to_owned()
         } else {
@@ -472,14 +392,6 @@ impl Client {
     /// Issue a oneshot RPC: open a channel, request the subsystem, write the
     /// serialized request, half-close, and decode the response.
     ///
-    /// The type parameter `R` picks the RPC from the wire contract; `request`
-    /// is serialized to JSON and the response is deserialized from JSON.
-    ///
-    /// Uses `channel.wait()` rather than `channel.into_stream()` so that
-    /// extended-data (stream 1) — where the daemon writes handler errors
-    /// (#901) — is visible instead of silently discarded by the stream's
-    /// `AsyncRead` impl.
-    ///
     /// Bounded by [`RPC_TIMEOUT`]: on expiry the in-flight channel is
     /// dropped with the future, which closes it.
     pub async fn oneshot_rpc<R: OneshotSshRpc>(
@@ -492,14 +404,13 @@ impl Client {
         self.oneshot_rpc_within::<R>(request, RPC_TIMEOUT).await
     }
 
-    /// Issue a oneshot RPC whose deadline is [`RPC_TIMEOUT`] plus
-    /// `hook_budget`, for `FinalizeSession`: it runs the composition's
-    /// `on_activate` hooks inside the single round-trip, and those hooks run
-    /// sequentially and without an aggregate budget on the daemon, so the
-    /// call can legitimately take as long as the summed declared hook
-    /// timeouts. The client knows that sum before the call; the base
-    /// [`RPC_TIMEOUT`] still covers the non-hook finalize work (the sandbox
-    /// build), so a zero budget behaves exactly like [`Self::oneshot_rpc`].
+    /// Issue a oneshot RPC whose deadline is [`RPC_TIMEOUT`] plus `hook_budget`, for
+    /// `FinalizeSession`.
+    ///
+    /// Finalize runs the composition's `on_activate` hooks inside the one round-trip, sequentially
+    /// and with no aggregate budget on the daemon, so the call can take as long as the summed hook
+    /// timeouts. The base [`RPC_TIMEOUT`] still covers the non-hook finalize work, so a zero
+    /// budget behaves like [`Self::oneshot_rpc`].
     pub async fn oneshot_rpc_with_hook_budget<R: OneshotSshRpc>(
         &mut self,
         request: R::Request<'_>,
@@ -512,12 +423,12 @@ impl Client {
             .await
     }
 
-    /// Issue a oneshot RPC with a deadline the caller names, for a call
-    /// that waits on work the daemon does not bound: the cleanup destroy
-    /// after a failed finalize waits in the session's mailbox behind that
-    /// finalize, which a stalled fetch can hold for longer than any fixed
-    /// deadline. The caller still names one, so the timer is finite; it is
-    /// the caller's job to make the user's interrupt the real bound.
+    /// Issue a oneshot RPC with a deadline the caller names, for a call that waits on work the
+    /// daemon does not bound.
+    ///
+    /// The cleanup destroy after a failed finalize waits in the session's mailbox behind that
+    /// finalize, which a stalled fetch can hold for longer than any fixed deadline. The caller
+    /// must make the user's interrupt the real bound.
     pub async fn oneshot_rpc_with_deadline<R: OneshotSshRpc>(
         &mut self,
         request: R::Request<'_>,
@@ -546,9 +457,8 @@ impl Client {
                 .with_context(|| format!("open channel for {}", R::NAME))?;
 
             send_trace_context(&channel).await;
-            // want_reply = true so an unknown subsystem (CLI/daemon version
-            // skew) surfaces as a Failure instead of the client writing into a
-            // channel nobody serves (#901).
+            // want_reply = true so an unknown subsystem (CLI/daemon version skew) surfaces as a
+            // Failure instead of the client writing into a channel nobody serves.
             channel
                 .request_subsystem(true, R::NAME)
                 .await
@@ -558,10 +468,8 @@ impl Client {
             channel.data_bytes(body).await.context("write request")?;
             channel.eof().await.context("shutdown write half")?;
 
-            // Drain the channel with wait() rather than into_stream() so that
-            // extended-data (stream 1) — where the daemon writes handler errors
-            // (#901) — is visible instead of silently discarded by the stream's
-            // AsyncRead impl.
+            // `wait()` rather than `into_stream()`: the stream's `AsyncRead` impl discards
+            // extended data (stream 1), where the daemon writes handler errors.
             let mut resp_buf = Vec::with_capacity(256);
             let mut err_buf = Vec::new();
             while let Some(msg) = channel.wait().await {
@@ -609,10 +517,7 @@ impl Client {
             .map_err(|_| anyhow::anyhow!("{} RPC timed out after {timeout:?}", R::NAME))
             .and_then(|r| r);
         if let Err(e) = &result {
-            // A failed or timed-out RPC marks its span, so a daemon-side
-            // "rpc failed" has a failed client-side span to match, and the
-            // status says what failed, without the
-            // reply's bytes when the reply did not decode.
+            // The status description carries no byte of an undecodable reply.
             let span = tracing::Span::current();
             span.record("otel.status_code", "ERROR");
             span.record(
@@ -637,20 +542,14 @@ impl Client {
             .await
     }
 
-    /// Like [`Self::open_exec_channel`], but sets `MINIMAL_SESSION_ID` on the
-    /// channel before the exec request, the routing contract the daemon's own
-    /// exec forms ([`minimald_rpc::exec::ExecRequest::TaskRun`] and its
-    /// siblings) are served under.
+    /// Like [`Self::open_exec_channel`], but sets `MINIMAL_SESSION_ID` on the channel before the
+    /// exec request.
     ///
-    /// `task_env` carries a task's `env_vars` already resolved against the
-    /// invoking shell: values under
-    /// [`TASK_ENV_PREFIX`](minimald_rpc::taskenv::TASK_ENV_PREFIX), and the
-    /// names to remove under
-    /// [`TASK_ENV_DROP`](minimald_rpc::taskenv::TASK_ENV_DROP). Only
-    /// [`ExecRequest::TaskRun`](minimald_rpc::exec::ExecRequest::TaskRun) has
-    /// any to send; every other caller passes an empty
-    /// [`TaskEnv`](minimald_rpc::taskenv::TaskEnv) and the daemon behaves
-    /// exactly as before.
+    /// `task_env` carries a task's `env_vars` already resolved against the invoking shell: values
+    /// under [`TASK_ENV_PREFIX`](minimald_rpc::taskenv::TASK_ENV_PREFIX), and the names to remove
+    /// under [`TASK_ENV_DROP`](minimald_rpc::taskenv::TASK_ENV_DROP). Only
+    /// [`ExecRequest::TaskRun`](minimald_rpc::exec::ExecRequest::TaskRun) has any to send, so
+    /// every other caller passes an empty [`TaskEnv`](minimald_rpc::taskenv::TaskEnv).
     pub async fn open_session_exec_channel(
         &mut self,
         session_id: boxes::SessionId,
@@ -688,9 +587,8 @@ impl Client {
                 .await
                 .with_context(|| format!("set task env {name}"))?;
         }
-        // Sent only when there is something to drop: an empty list and no
-        // list at all mean the same thing, and not sending one keeps the
-        // channel identical to what an older client produces.
+        // Sent only when there is something to drop: an empty list and no list mean the same
+        // thing.
         if !task_env.drop.is_empty() {
             channel
                 .set_env(
@@ -731,11 +629,8 @@ impl Client {
         session_id: boxes::SessionId,
         dir: &Path,
     ) -> Result<(), anyhow::Error> {
-        // Spinner-style bar: workspace file counts vary (and pre-walking to
-        // sum sizes would double the disk work), so we drive on
-        // wire-bytes-through-SSH with no fixed total. `finish_and_clear`
-        // wipes the bar off the terminal on success so it doesn't hang
-        // around above the next line.
+        // Pre-walking the tree to sum sizes would double the disk work, so the bar counts bytes
+        // through SSH with no fixed total.
         let bar = add_spinner_bar("Uploading project files");
         let result = self
             .upload_workspace_files_with(session_id, dir, &bar)
@@ -771,11 +666,6 @@ impl Client {
             constcat::concat!(minimald_rpc::RPC_SUBSYSTEM_PREFIX, "WorkspaceFilesTarZst"),
             "workspace file",
             async |writer| {
-                // `writer` is already `Box<dyn AsyncWrite + ...>`
-                // from `stream_upload`, and `stream_tar_zstd` is
-                // generic over `W: AsyncWrite + Unpin + Send` —
-                // `ProgressWriter<Box<...>>` satisfies that
-                // directly, no second heap allocation needed.
                 let writer = crate::file_upload::ProgressWriter::new(writer, bar_for_wrap);
                 crate::file_upload::stream_tar_zstd(dir, writer).await
             },
@@ -783,30 +673,20 @@ impl Client {
         .await
     }
 
-    /// Stream a zstd-compressed tarball of composition patches to the
-    /// daemon's `WorkspacePatchesTarZst` subsystem, which unpacks
-    /// each entry under `<workspace>/patches/<destination>`. The
-    /// launcher reads from that tree when materializing the session's
-    /// sandbox home.
+    /// Stream a zstd-compressed tarball of composition patches to the daemon's
+    /// `WorkspacePatchesTarZst` subsystem, which unpacks each entry under
+    /// `<workspace>/patches/<destination>`.
     ///
-    /// `patches` is a list of `(host_path, sandbox_destination)`
-    /// pairs pulled from the finalized [`Composition`]. An empty
-    /// list is a no-op — no channel is opened. Callers dedup by
-    /// destination first; the composer's post-gate
-    /// `check_patch_mismatches` guarantees no two Approved verdicts
-    /// share a destination with different sources, so any duplicates
-    /// here are exact matches and safe to collapse.
+    /// `patches` is a list of `(host_path, sandbox_destination)` pairs pulled from the finalized
+    /// [`Composition`]. An empty list is a no-op and opens no channel. Callers dedup by
+    /// destination first with [`dedup_patch_uploads`].
     ///
-    /// The archive is streamed with `follow_symlinks: true`, so a
-    /// `/nix/store/…` link source is copied by value rather than
-    /// arriving as a link into a store the sandbox doesn't have.
+    /// The archive is streamed with `follow_symlinks: true`, so a `/nix/store/…` link source is
+    /// copied by value rather than arriving as a link into a store the sandbox doesn't have.
     ///
-    /// Each entry carries **the source file's own permission bits**.
-    /// The exec bit is the reason — a script patched into the session
-    /// has to still be runnable — but preservation is exact, so a
-    /// read-only source (a store path, a `0400` secret) lands read-only
-    /// and takes a `chmod` to edit in the box. The daemon masks off
-    /// setuid/setgid/sticky on unpack.
+    /// Each entry carries the source file's own permission bits, so a patched script stays
+    /// runnable and a read-only source (a store path, a `0400` secret) lands read-only and takes
+    /// a `chmod` to edit in the box. The daemon masks off setuid/setgid/sticky on unpack.
     ///
     /// [`Composition`]: boxes::core::compose::Composition
     pub async fn upload_patches(
@@ -817,11 +697,6 @@ impl Client {
         if patches.is_empty() {
             return Ok(());
         }
-        // File-count bar: we know the target up front, so the operator
-        // sees "N/M patches" instead of a spinner. Incremented inside
-        // the tar loop after each `add_file` returns — the file is
-        // fully queued into the encoder at that point, even if it
-        // hasn't been fully compressed or shipped yet.
         let bar = add_patches_bar(patches.len() as u64);
         let result = self.upload_patches_with(session_id, patches, &bar).await;
         bar.finish_and_clear();
@@ -857,32 +732,24 @@ impl Client {
             constcat::concat!(minimald_rpc::RPC_SUBSYSTEM_PREFIX, "WorkspacePatchesTarZst"),
             "composition patch",
             async |writer| {
-                // Route through the pipe helper because SSH channel
-                // writers aren't Sync but `TarZstArchive` requires
-                // Sync. The pipe's tx (a `DuplexStream`) is Sync;
-                // its rx pumps into the channel writer on the same
-                // task.
+                // SSH channel writers are not Sync but `TarZstArchive` requires Sync, so go
+                // through the pipe: its tx (a `DuplexStream`) is Sync, and its rx pumps into the
+                // channel writer on the same task.
                 crate::file_upload::stream_via_pipe(writer, async |tx| {
                     let mut archive = crate::file_upload::TarZstArchive::new(tx);
-                    // Always finalize the archive, even on
-                    // build error: `async_tar::Builder` panics
-                    // from its `Drop` impl if dropped without
-                    // `finish()` (async-tar 0.6 builder.rs:668),
-                    // and `?`-propagation isn't a panic-unwind
-                    // so the Drop guard fires. If both branches
-                    // fail, prefer the build error — it's
-                    // usually the root cause (encoder writes
-                    // then error with "broken pipe" once the
-                    // upstream file read has already failed).
+                    // Always finalize the archive, even on a build error: `async_tar::Builder`
+                    // panics from its `Drop` if dropped without `finish()`, and `?` is not an
+                    // unwind. If both branches fail, prefer the build error, the likely root
+                    // cause (the encoder then fails with "broken pipe" once the upstream file
+                    // read has failed).
                     let build_result: Result<(), anyhow::Error> = async {
                         for (host_path, dest) in patches {
                             archive
                                 .add_file(
                                     host_path,
                                     dest.as_str(),
-                                    // Default options: the source's own
-                                    // mode rides the tar header. See the
-                                    // method docs.
+                                    // Default options: the source's own mode rides the tar
+                                    // header.
                                     crate::file_upload::AddFileOptions::default(),
                                 )
                                 .await
@@ -910,25 +777,20 @@ impl Client {
         .await
     }
 
-    /// Stream a zstd-compressed tarball of external lifecycle-hook
-    /// scripts to the daemon's `WorkspaceHookScriptsTarZst` subsystem,
-    /// which unpacks each entry under `<workspace>/hooks/<staged>`.
+    /// Stream a zstd-compressed tarball of external lifecycle-hook scripts to the daemon's
+    /// `WorkspaceHookScriptsTarZst` subsystem, which unpacks each entry under
+    /// `<workspace>/hooks/<staged>`.
     ///
     /// `scripts` comes from
-    /// [`stage_external_scripts`](boxes::client::hookscripts::stage_external_scripts),
-    /// which has already resolved every path against its anchor and
-    /// refused anything symlinked or outside it. An empty list is a
-    /// no-op — no channel is opened, and no hooks-ready marker is
-    /// written, which is what lets `FinalizeSession` skip its marker
-    /// check for an all-inline composition.
+    /// [`stage_external_scripts`](boxes::client::hookscripts::stage_external_scripts), which has
+    /// already resolved every path against its anchor and refused anything symlinked or outside
+    /// it. An empty list is a no-op: no channel is opened and no hooks-ready marker is written,
+    /// which lets `FinalizeSession` skip its marker check for an all-inline composition.
     ///
-    /// A separate stream from
-    /// [`upload_patches`](Self::upload_patches) rather than extra
-    /// entries in that archive: patch destinations are arbitrary
-    /// home-relative paths, so any prefix reserved inside the patch
-    /// archive is one a user could legitimately claim, and the whole
-    /// patch tree is copied into the sandbox home at finalize — which
-    /// is not where scripts belong.
+    /// This is a separate stream from [`upload_patches`](Self::upload_patches) because patch
+    /// destinations are arbitrary home-relative paths, so any prefix reserved inside the patch
+    /// archive is one a user could legitimately claim, and the whole patch tree is copied into the
+    /// sandbox home at finalize, which is not where scripts belong.
     pub async fn upload_hook_scripts(
         &mut self,
         session_id: boxes::SessionId,
@@ -947,10 +809,8 @@ impl Client {
             async |writer| {
                 crate::file_upload::stream_via_pipe(writer, async |tx| {
                     let mut archive = crate::file_upload::TarZstArchive::new(tx);
-                    // Always finalize, even on a build error:
-                    // `async_tar::Builder` panics from `Drop` if
-                    // dropped unfinished, and `?` here is not an
-                    // unwind. Same pattern as `upload_patches`.
+                    // Always finalize, even on a build error, as `upload_patches` does:
+                    // `async_tar::Builder` panics from `Drop` if dropped unfinished.
                     let build_result: Result<(), anyhow::Error> = async {
                         for s in scripts {
                             archive
@@ -984,11 +844,7 @@ impl Client {
         .await
     }
 
-    /// Common plumbing behind [`Self::upload_workspace_files`] and
-    /// [`Self::upload_patches`]: open a channel, set the session-id
-    /// env var, request a subsystem, drive `stream` over the
-    /// channel's writer, wait for the daemon's channel close,
-    /// surface any stderr the daemon relayed.
+    /// Common plumbing behind the workspace, patch and hook-script uploads.
     async fn stream_upload<F>(
         &mut self,
         session_id: boxes::SessionId,
@@ -997,10 +853,8 @@ impl Client {
         stream: F,
     ) -> Result<(), anyhow::Error>
     where
-        // `channel.make_writer()` returns `impl AsyncWrite + 'static`,
-        // not a named type. Take a closure that receives that opaque
-        // writer and pumps the tar into it. `AsyncFnOnce` handles the
-        // .await for us.
+        // `channel.make_writer()` returns an unnameable `impl AsyncWrite`, so take a closure that
+        // receives it boxed.
         F: for<'w> AsyncFnOnce(
             Box<dyn tokio::io::AsyncWrite + Unpin + Send + 'w>,
         ) -> Result<(), anyhow::Error>,
@@ -1025,16 +879,10 @@ impl Client {
         let writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send> = Box::new(channel.make_writer());
         stream(writer).await?;
 
-        // Drain the channel: collect extended-data (stream 1) errors from
-        // the daemon under the same cap the diagnostic download uses, and
-        // track whether we see an explicit Eof/Close to distinguish a clean
-        // post-unpack close from a dropped connection (#901). Without this
-        // check a connection drop mid-unpack looks identical to a successful
-        // close — empty err, Ok(()) — and cmd_activate proceeds with an
-        // empty workspace. An idle-progress backstop guards against a wedged
-        // transport that never delivers a Close — generous, since a
-        // legitimate unpack of a large archive may produce no channel
-        // messages for a while (#886).
+        // Without an explicit Eof or Close, a connection dropped mid-unpack looks like a clean
+        // close (empty `err`, `Ok(())`) and the caller proceeds with an empty workspace. The
+        // idle timeout backstops a wedged transport that never delivers a Close, and is long
+        // because unpacking a large archive can send no channel message for a while.
         const DRAIN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
         let mut err = Vec::new();
         let mut saw_close = false;
@@ -1209,20 +1057,16 @@ impl Client {
     /// [`minimald_rpc::DIAG_BUNDLE_SUBSYSTEM`] subsystem and collects the
     /// streamed tar+zstd archive, up to `max_bytes`.
     ///
-    /// Returns `(bytes, truncated)`. Errors the daemon reports — before or
-    /// during streaming — arrive over extended-data stream 1 and become the
-    /// `Err` here, discarding any partial bundle; a refused subsystem request
-    /// means the daemon predates the RPC.
+    /// Returns `(bytes, truncated)`. Hitting `max_bytes` ends collection, not the conversation:
+    /// the daemon may already have queued an error behind the frames that tripped the cap, so the
+    /// channel is drained for [`TRUNCATED_DRAIN_GRACE`], payload discarded and extended data
+    /// kept, before returning. An error the daemon emits after the cap trips is not observed.
     ///
-    /// Hitting `max_bytes` ends *collection*, not the conversation: the
-    /// daemon may already have queued an error behind the frames that tripped
-    /// the cap, so the channel is drained for
-    /// [`TRUNCATED_DRAIN_GRACE`] — payload discarded, extended data kept —
-    /// before returning. That window is deliberately short: a daemon still
-    /// streaming a runaway archive cannot be waited out without handing it
-    /// the caller's whole deadline, and losing an already-capped bundle to a
-    /// timeout is worse than missing a message that had not been sent yet.
-    /// So an error the daemon emits *after* the cap trips is not observed.
+    /// # Errors
+    ///
+    /// An error the daemon reports, before or during streaming, arrives over extended-data
+    /// stream 1 and becomes the `Err`, discarding any partial bundle. A refused subsystem request
+    /// means the daemon predates the RPC.
     pub async fn download_diag_bundle(
         &mut self,
         req: &minimald_rpc::DiagBundleRequest,
@@ -1268,11 +1112,8 @@ impl Client {
                 russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
                     append_daemon_error(&mut daemon_error, &data);
                 }
-                // The daemon refused the subsystem (`want_reply` failure). A
-                // healthy daemon replies `Success` then streams; a refusal
-                // means it doesn't serve this RPC — bail now rather than block
-                // on `wait()` until the caller's deadline, since a bare refusal
-                // doesn't close the channel.
+                // The daemon refused the subsystem. A bare refusal does not close the channel, so
+                // bail now rather than block in `wait()` until the caller's deadline.
                 russh::ChannelMsg::Failure => anyhow::bail!(
                     "daemon refused the {} subsystem — it likely predates the \
                      diagnostics RPC (upgrade minimald)",
@@ -1282,11 +1123,10 @@ impl Client {
             }
         }
 
-        // The cap stopped the collection loop, but an error the daemon put on
-        // the wire before that point may still be queued behind the frames
-        // that tripped it. Returning now would drop it and report a corrupt
-        // partial archive as a clean truncation. Payload is discarded here —
-        // the bundle is already at its cap — and only extended data is kept.
+        // An error the daemon sent before the cap tripped may still be queued behind the frames
+        // that tripped it, and returning now would report a corrupt partial archive as a clean
+        // truncation. Payload is discarded here, since the bundle is at its cap, and only
+        // extended data is kept.
         if truncated {
             let drained = tokio::time::timeout(TRUNCATED_DRAIN_GRACE, async {
                 while let Some(msg) = channel.wait().await {
@@ -1326,18 +1166,15 @@ impl Client {
     }
 }
 
-/// Cap on the accumulated daemon error message (extended-data stream 1) a
-/// streaming RPC will buffer — shared by the diagnostic-bundle download and
-/// the workspace-file upload.
+/// Cap on the buffered daemon error message (extended-data stream 1).
 const DAEMON_ERROR_MAX: usize = 64 * 1024;
 
-/// How long [`Client::download_diag_bundle`] keeps reading after the size cap
-/// trips, looking for an error the daemon already sent.
+/// How long [`Client::download_diag_bundle`] keeps reading after the size cap trips, looking for
+/// an error the daemon already sent.
 ///
-/// Sized for "already on the wire", not for "will finish streaming": a daemon
-/// with gigabytes still to write cannot be drained to completion without
-/// spending the caller's entire `--guest-timeout-secs`, which would turn a
-/// usable truncated bundle into a total loss.
+/// Sized for "already on the wire", not "will finish streaming": draining a daemon with gigabytes
+/// still to write would spend the caller's entire `--guest-timeout-secs` and turn a usable
+/// truncated bundle into a total loss.
 const TRUNCATED_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Why [`Client::open_box_file`] could not open a file in a box.
@@ -1425,17 +1262,15 @@ impl SubsystemLines {
     }
 }
 
-/// Appends `data` to the daemon's error message, bounded: a daemon streaming
-/// only extended data must not balloon the CLI past the bound the archive
-/// itself respects.
+/// Appends `data` to the daemon's error message, bounded by [`DAEMON_ERROR_MAX`] so a daemon
+/// streaming only extended data cannot balloon the CLI.
 fn append_daemon_error(buf: &mut Vec<u8>, data: &[u8]) {
     let room = DAEMON_ERROR_MAX.saturating_sub(buf.len());
     buf.extend_from_slice(&data[..room.min(data.len())]);
 }
 
-/// How much of an undecodable reply the decode error quotes. Generous enough
-/// for any oneshot response the daemon actually sends, bounded so a
-/// pathological body can't become the whole error message.
+/// How much of an undecodable reply the decode error quotes, bounded so a pathological body
+/// cannot become the whole message.
 const DECODE_EXCERPT_MAX: usize = 1024;
 
 /// Whether an RPC response body is a refusal: an `Errorable::Err` (an object
@@ -1458,17 +1293,12 @@ fn daemon_refused(body: &[u8]) -> bool {
         )
 }
 
-/// Context for a response that wouldn't decode, quoting the daemon's reply
-/// verbatim.
+/// Context for a response that wouldn't decode, quoting the daemon's reply verbatim.
 ///
-/// The body has to be in the message because serde's own error usually can't
-/// name the fault: every `Errorable<T>` response is `#[serde(untagged)]`, and
-/// an untagged enum discards its per-variant errors in favour of "data did
-/// not match any variant". So when a CLI meets a daemon of another build —
-/// the skew a `deny_unknown_fields` response type exists to catch — the error
-/// says only that nothing matched, and a bug report can't say which field
-/// tripped the guard. Quoting the reply makes that diagnosable
-/// without a live repro.
+/// The body has to be in the message because serde's own error usually can't name the fault:
+/// every `Errorable<T>` response is `#[serde(untagged)]`, and an untagged enum discards its
+/// per-variant errors in favour of "data did not match any variant". Quoting the reply shows which
+/// field tripped a `deny_unknown_fields` guard when the CLI meets a daemon of another build.
 fn decode_context(rpc: &str, body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
     let excerpt = match text.char_indices().nth(DECODE_EXCERPT_MAX) {
@@ -1495,12 +1325,11 @@ impl std::fmt::Display for RpcNotServed {
 
 impl std::error::Error for RpcNotServed {}
 
-/// A daemon reply that did not decode. Its message is [`decode_context`]'s,
-/// quoting the reply, and its source is the decoder's error, so the error a
-/// person sees reads as it always has. The reply can hold user content (a
-/// terminal snapshot, a box record), and the decoder's error can quote a
-/// value from it, so neither goes into telemetry: [`span_status_description`]
-/// names the RPC, the reply's size and where the decode failed instead.
+/// A daemon reply that did not decode. Its message is [`decode_context`]'s, quoting the reply, and
+/// its source is the decoder's error. The reply can hold user content (a terminal snapshot, a box
+/// record) and the decoder's error can quote it, so neither goes into telemetry:
+/// [`span_status_description`] names the RPC, the reply's size and where the decode failed
+/// instead.
 #[derive(Debug)]
 struct UndecodedReply {
     rpc: &'static str,
@@ -1569,10 +1398,8 @@ pub fn span_status_description(error: &anyhow::Error) -> String {
     links.join(": ")
 }
 
-/// The wording, the override, and the placeholder for a daemon too old to
-/// report its build all live in the wire crate: the daemon produces the same
-/// message when it refuses a `CreateSession` whose `must_match_version` does
-/// not name it, and one definition means one sentence.
+/// Defined in the wire crate because the daemon words its own refusal of a mismatched
+/// `must_match_version` the same way.
 pub use minimald_rpc::{SKEW_OVERRIDE_VAR, UNVERSIONED_DAEMON, version_skew_message};
 
 /// Whether the operator asked for a skewed pair to be driven anyway.
@@ -1580,16 +1407,12 @@ pub fn skew_override_set() -> bool {
     std::env::var_os(SKEW_OVERRIDE_VAR).is_some_and(|v| !v.is_empty())
 }
 
-/// The client-side patches of a loadout contribution as
-/// `(host path, sandbox destination)` upload pairs, for
-/// [`Client::upload_patches`].
+/// The client-side patches of a loadout contribution as `(host path, sandbox destination)` upload
+/// pairs, for [`Client::upload_patches`].
 ///
-/// Collect them *before* the contribution moves into the
-/// `ConfigureLoadout` RPC: they land in the final composition whether
-/// the response is `Materialized` or `Pending`, so the client is
-/// authoritative for them. Every activate path — `min session
-/// activate`, `min task run`, the `min dash` create — collects through
-/// this one function, then [`dedup_patch_uploads`] before the upload.
+/// Collect them before the contribution moves into the `ConfigureLoadout` RPC: they land in the
+/// final composition whether the response is `Materialized` or `Pending`, so the client is
+/// authoritative for them. Pass them through [`dedup_patch_uploads`] before the upload.
 #[must_use]
 pub fn contribution_patch_uploads(
     contribution: &boxes::wire::request::WireContribution,
@@ -1616,8 +1439,8 @@ pub fn dedup_patch_uploads(patches: &mut Vec<(std::path::PathBuf, paths::Sandbox
     patches.dedup_by(|a, b| a.1.as_str() == b.1.as_str());
 }
 
-/// This CLI's build, to be asserted by an RPC that acts before it replies —
-/// today `CreateSessionRequest::must_match_version`.
+/// This CLI's build, to be asserted by an RPC that acts before it replies, such as
+/// `CreateSessionRequest::must_match_version`.
 ///
 /// `None` under [`SKEW_OVERRIDE_VAR`]: the daemon-side check refuses the call
 /// outright, and a refusal is not something the client could downgrade to a
@@ -1628,25 +1451,19 @@ pub fn version_assertion() -> Option<String> {
     (!skew_override_set()).then(|| version::VERSION.to_string())
 }
 
-/// Refuse to drive a daemon built from a different tree than this CLI, given
-/// the build it just reported on a reply the caller was making anyway.
+/// Refuse to drive a daemon built from a different tree than this CLI, given the build it just
+/// reported on a reply the caller was making anyway.
 ///
-/// The RPC surface is versioned by nothing but the two binaries agreeing, and
-/// several response types are `#[serde(deny_unknown_fields)]` on purpose (see
-/// `FinalizeSessionResponse` in `minimald-rpc` for why that guard is
-/// load-bearing). A skewed pair therefore doesn't fail at connect time — it
-/// fails *mid-activation*, at `FinalizeSession`, after the session already
-/// exists on the daemon, and the activation's own cleanup then destroys it. To
-/// the operator every session is created and vanishes at once.
+/// The RPC surface is versioned by nothing but the two binaries agreeing, and several response
+/// types are `#[serde(deny_unknown_fields)]` (see `FinalizeSessionResponse` in `minimald-rpc`). A
+/// skewed pair therefore fails mid-activation, at `FinalizeSession`, after the session already
+/// exists on the daemon, and the activation's own cleanup then destroys it.
 ///
-/// `daemon` is `None` when the reply carried no version at all, which means a
-/// daemon older than the field — a skew by construction, reported as
-/// [`UNVERSIONED_DAEMON`] rather than waved through.
+/// `daemon` is `None` when the reply carried no version at all, which means a daemon older than
+/// the field: a skew by construction, reported as [`UNVERSIONED_DAEMON`].
 ///
-/// Costs no round trip: every caller passes a version that came back on an RPC
-/// it had to make regardless. Lives in this crate, beside the transport it
-/// guards, so the CLI and the `min dash` dashboard — which drives the same
-/// create/upload/configure/finalize sequence — gate through one implementation.
+/// Costs no round trip. It lives beside the transport so the CLI and the `min dash` dashboard
+/// gate through one implementation.
 pub fn ensure_version_reported(daemon: Option<&str>) -> Result<(), anyhow::Error> {
     if let Some(warning) = version_gate(version::VERSION, daemon, skew_override_set())? {
         eprintln!("warning: {warning}");
@@ -1675,13 +1492,11 @@ fn version_gate(
     anyhow::bail!("{message}");
 }
 
-/// [`ensure_version_reported`] for a path with no first RPC of its own to
-/// carry the assertion: spends a `GetVersion` round trip to learn the build.
+/// [`ensure_version_reported`] for a path with no first RPC of its own to carry the assertion:
+/// spends a `GetVersion` round trip to learn the build.
 ///
-/// Used by `connect_daemon` in the `minimal` crate, the generic connector that fronts
-/// the commands whose first call differs from one to the next. The
-/// activation path — the one the round trip actually showed up on — does not
-/// come through here; it asserts inside its own `CreateSession`.
+/// Used by `connect_daemon` in the `minimal` crate, the generic connector for commands whose
+/// first call differs. The activation path asserts inside its own `CreateSession` instead.
 pub async fn ensure_version_match(client: &mut Client) -> Result<(), anyhow::Error> {
     use minimald_rpc::GetVersion;
     let daemon = client
@@ -1693,11 +1508,10 @@ pub async fn ensure_version_match(client: &mut Client) -> Result<(), anyhow::Err
 
 /// The host kind the CLI should talk to, given `--provider`.
 ///
-/// The native minimald and minvmd backends now occupy distinct host dirs,
-/// so connecting — not just spawning — must pick the right one. macOS is always
-/// minvmd-backed regardless of the flag; keying on the compile target keeps the
-/// in-guest CLI (Linux, native) and the host CLI (macOS, minvmd) each pointed at
-/// the dir their local daemon actually uses.
+/// The minimald and minvmd backends occupy distinct host dirs, so connecting must pick the right
+/// one. macOS is always minvmd-backed regardless of the flag. Keying on the compile target points
+/// the in-guest CLI (Linux, native) and the host CLI (macOS, minvmd) at the dir their local
+/// daemon actually uses.
 pub fn client_host_kind(use_minvmd: bool) -> paths::HostKind {
     if use_minvmd || cfg!(target_os = "macos") {
         paths::HostKind::Minvmd
@@ -1807,9 +1621,7 @@ pub fn resolve_socket_path_named(
     Ok(resolve_host_dir_named(minimal_dir_override, use_minvmd, vm)?.join(paths::SSH_SOCK_FILE))
 }
 
-/// One VM's daemon socket with the name that selects it: the pair a client
-/// needs to reach one VM's daemon in particular — `--vm` selects it, and a
-/// listing or a box-name resolution spans every entry.
+/// One VM's name and the daemon socket that VM serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmSocket {
     /// The VM's name: [`paths::DEFAULT_VM_NAME`] for the default VM, the
@@ -1819,11 +1631,9 @@ pub struct VmSocket {
     pub sock: std::path::PathBuf,
 }
 
-/// Enumerate every VM's socket on this host, default VM first: the default
-/// VM's host dir plus one entry per named VM that has a state dir
-/// (NET-052's layout). A VM that is not running is still enumerated — its
-/// daemon simply is not answering, which each caller reports its own way —
-/// so the set is the host's, not the running half of it.
+/// Enumerate every VM's socket on this host, default VM first: the default VM's host dir plus one
+/// entry per named VM that has a state dir. A VM that is not running is still enumerated, since
+/// its daemon simply is not answering, so the set is the host's, not the running half of it.
 ///
 /// The native `minimald` backend hosts no VMs, so it enumerates nothing:
 /// callers fall back to [`resolve_socket_path`], the one socket that backend
@@ -1853,9 +1663,7 @@ pub fn enumerate_vm_sockets(
         vm: paths::DEFAULT_VM_NAME.to_string(),
         sock: dir.join(paths::SSH_SOCK_FILE),
     }];
-    // Deterministic order for the named half: alphabetical, after the
-    // default VM's entry, so a resolution that reports the VMs it looked at
-    // always reports them in the same order.
+    // Alphabetical after the default VM, so a report of the VMs probed is stable.
     let mut named: Vec<String> = Vec::new();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -1888,11 +1696,10 @@ pub fn enumerate_vm_sockets(
     Ok(vms)
 }
 
-/// Sends the process trace context as a `TRACEPARENT` channel env request,
-/// or, when this process's telemetry is off ([`telemetry_opted_out`]), the
-/// opt-out marker (`MINIMAL_OTEL=off`) and no `TRACEPARENT`. Best-effort
-/// and reply-less: trace propagation is a diagnostic aid, and a daemon
-/// predating either variable ignores unknown env names anyway.
+/// Sends the process trace context as a `TRACEPARENT` channel env request, or, when this process's
+/// telemetry is off ([`telemetry_opted_out`]), the opt-out marker (`MINIMAL_OTEL=off`) and no
+/// `TRACEPARENT`. Best-effort and reply-less: a daemon that predates either variable ignores
+/// unknown env names.
 async fn send_trace_context(channel: &russh::Channel<russh::client::Msg>) {
     use minimald_rpc::trace::{OTEL_ENV, OTEL_OFF, TRACEPARENT_ENV};
     let sent = if telemetry_opted_out() {
@@ -2002,9 +1809,6 @@ mod tests {
     use super::{Client, resolve_host_dir, resolve_socket_path};
     use std::path::Path;
 
-    /// An `Errorable::Err` body is a refusal, which marks the RPC's span
-    /// failed; a successful response, one with an `error` field among
-    /// others, or one whose `error` is not a string is not.
     #[test]
     fn an_errorable_err_body_is_a_refusal() {
         use minimald_rpc::Errorable;
@@ -2022,8 +1826,6 @@ mod tests {
         assert!(!super::daemon_refused(b"null"));
     }
 
-    /// A `SubmitVerdict` fault is a refusal too, though it decodes as
-    /// `Errorable::Ok`; a materialized step is not.
     #[test]
     fn a_submit_verdict_fault_is_a_refusal() {
         use boxes::wire::{errors::WireError, request::BoxStep};
@@ -2042,9 +1844,6 @@ mod tests {
         ));
     }
 
-    /// The daemon-error accumulator is bounded: a daemon that sprays extended
-    /// data on stream 1 (during a diagnostic download or a workspace upload)
-    /// must not be able to grow the client's buffer past the cap.
     #[test]
     fn append_daemon_error_is_capped() {
         let mut buf = Vec::new();
@@ -2055,10 +1854,6 @@ mod tests {
         assert_eq!(buf.len(), super::DAEMON_ERROR_MAX);
     }
 
-    /// A daemon of another build answering `FinalizeSession` in a shape this
-    /// CLI's wire types reject must produce an error that names the offending
-    /// field. `Errorable` is untagged, so serde alone only says "no variant
-    /// matched" — the reply itself is what makes the skew diagnosable.
     #[test]
     fn decode_errors_quote_the_daemon_reply() {
         use anyhow::Context as _;
@@ -2077,17 +1872,10 @@ mod tests {
         );
     }
 
-    /// A reply that does not decode is quoted in the error a person sees,
-    /// but a span's status description names only the RPC, the reply's size
-    /// and where the decode failed, under any context added above it: the
-    /// reply, here a terminal line, can be user content, and the decoder's
-    /// own error quotes the value it rejected.
     #[test]
     fn a_span_status_never_quotes_an_undecodable_reply() {
         use anyhow::Context as _;
 
-        // A terminal line where a count was expected: the decoder's error
-        // quotes the string it rejected.
         let body = br#""$ export TOKEN=hunter2""#;
         let source = serde_json_lenient::from_slice::<u32>(body).unwrap_err();
         assert!(source.to_string().contains("hunter2"), "{source}");
@@ -2105,13 +1893,10 @@ mod tests {
         );
         assert!(status.starts_with(&expected), "{status}");
 
-        // Any other error reads as `{:#}` prints it.
         let other = anyhow::anyhow!("connection reset").context("open channel for X");
         assert_eq!(super::span_status_description(&other), format!("{other:#}"));
     }
 
-    /// A pathological body is quoted, but bounded — the excerpt must not
-    /// become the whole error message.
     #[test]
     fn decode_context_bounds_the_excerpt() {
         let body = vec![b'x'; 8 * 1024];
@@ -2145,8 +1930,6 @@ mod tests {
         );
     }
 
-    /// A named VM must resolve to its own host dir and socket under a
-    /// per-name subdirectory.
     #[test]
     fn named_vm_gets_its_own_dir_and_socket() {
         let dir =
@@ -2166,8 +1949,6 @@ mod tests {
         );
     }
 
-    /// The default VM's paths must be byte-for-byte unchanged, whether the name
-    /// is spelled `default` or left unset.
     #[test]
     fn default_vm_paths_are_unchanged() {
         let base = Path::new("/tmp/minimal-test/providers/local-minvmd0");
@@ -2189,14 +1970,8 @@ mod tests {
         }
     }
 
-    /// The native `minimald` backend hosts no VMs, so a named VM must be
-    /// refused there rather than silently resolved to the base host dir:
-    /// `min --vm alpha` against the native backend would otherwise talk to
-    /// the default daemon while claiming to talk to alpha. The default VM
-    /// still resolves — it is the only VM that backend has.
-    ///
-    /// Linux-only: `client_host_kind` forces Minvmd on macOS, so a
-    /// `false` there is not the native backend.
+    /// Linux only: `client_host_kind` forces Minvmd on macOS, so a `false` there is not the native
+    /// backend.
     #[cfg(target_os = "linux")]
     #[test]
     fn native_backend_refuses_a_named_vm() {
@@ -2220,8 +1995,6 @@ mod tests {
         );
     }
 
-    /// A VM name outside the allowlist must be refused, not resolved to a
-    /// directory outside the host dir; the refusal states the rule.
     #[test]
     fn vm_name_must_fit_the_allowlist() {
         for name in [
@@ -2246,17 +2019,13 @@ mod tests {
         assert!(super::set_vm_name("a/b").is_err());
     }
 
-    /// `--vm` published at dispatch must steer every default-arg resolve this
-    /// process makes. The global is process-wide and first-call-wins,
-    /// so the assertion runs in a spawned copy of this test binary: under
-    /// plain `cargo test` the crate's tests share one process, and a global
-    /// set in this test would leak into the default-VM tests above (nextest
-    /// isolates per test, but the crate must pass under both).
+    /// The global is process-wide and first-call-wins, so the assertion runs in a spawned copy of
+    /// this test binary. Under plain `cargo test` the crate's tests share one process, and a
+    /// global set here would leak into the default-VM tests.
     #[test]
     fn set_vm_name_steers_the_default_resolvers() {
         const CHILD: &str = "MINIMAL_CLIENT_VM_STEER_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            // The child, whose process-global starts unset: the assertion.
             super::set_vm_name("alpha").unwrap();
             assert_eq!(super::vm_name(), "alpha");
             let dir = resolve_host_dir(Some(Path::new("/tmp/minimal-test")), true).unwrap();
@@ -2271,8 +2040,6 @@ mod tests {
             );
             return;
         }
-        // The parent: re-run just this test in a child process carrying the
-        // marker, so the global is set — and stays — in the child alone.
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("set_vm_name_steers_the_default_resolvers")
             .env(CHILD, "1")
@@ -2285,17 +2052,13 @@ mod tests {
         );
     }
 
-    /// A socket that accepts but never speaks SSH — a wedged guest behind
-    /// libkrun's always-accepting bridge — must fail at the handshake deadline
-    /// instead of blocking the CLI forever (#730).
     #[tokio::test(start_paused = true)]
     async fn connect_fails_at_the_handshake_deadline_on_a_mute_listener() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("mute.sock");
         let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
 
-        // `start_paused` auto-advances time while nothing is runnable, so the
-        // deadline elapses in virtual time — the test does not wait it out.
+        // `start_paused` advances virtual time while nothing is runnable, so nothing waits.
         let err = Client::connect(&sock).await.map(|_| ()).unwrap_err();
         assert!(
             err.to_string().contains("SSH handshake timed out"),
@@ -2303,10 +2066,6 @@ mod tests {
         );
     }
 
-    /// The gate's three outcomes, off a version a reply already carried:
-    /// matching builds cost nothing, a differing build is refused with the
-    /// skew message, and the override downgrades that refusal to a warning
-    /// the caller prints.
     #[test]
     fn the_gate_passes_a_match_refuses_a_skew_and_warns_under_the_override() {
         if let Some(warning) =
@@ -2334,10 +2093,6 @@ mod tests {
         assert_eq!(warning, err);
     }
 
-    /// A reply carrying no version at all comes from a daemon built before the
-    /// piggybacked handshake existed, which makes it a different build by
-    /// construction. It must be refused, and named — not waved through as an
-    /// unknown.
     #[test]
     fn a_reply_without_a_version_is_a_skew_not_an_unknown() {
         let err = super::version_gate("0.6.0", None, false)
@@ -2357,10 +2112,6 @@ mod tests {
             .expect("the override still warns");
     }
 
-    /// The assertion this CLI puts on a `CreateSession` is its own build —
-    /// except under the override, where it must be withheld entirely: the
-    /// daemon-side check refuses the call outright, and a refusal is not
-    /// something the client could downgrade to a warning after the fact.
     #[test]
     fn the_override_withholds_the_assertion_rather_than_softening_it() {
         // `version_assertion` reads the process environment, so exercise the
@@ -2370,9 +2121,6 @@ mod tests {
         assert_eq!(assertion(true), None);
     }
 
-    /// `probe_git_info` answers branch and toplevel for a plain repo, the
-    /// worktree flag for a linked worktree, and `None` for a non-repo
-    /// directory. Skipped where no git binary exists.
     #[tokio::test]
     async fn probe_git_info_reports_branch_toplevel_and_worktree() {
         if std::process::Command::new("git")
@@ -2438,11 +2186,9 @@ mod tests {
         assert_eq!(wt_info.branch, "feature");
         assert!(wt_info.is_worktree, "linked worktree must be flagged");
 
-        // Detach the non-repo fixture from any enclosing worktree:
-        // `tempfile::tempdir` may land under a Git worktree (e.g. a
-        // repo-scoped TMPDIR), and `git -C` would then discover the enclosing
-        // repository and return `Some`. Ceiling discovery at `plain` itself so
-        // the probe sees a non-repository.
+        // `tempfile::tempdir` may land under a Git worktree (a repo-scoped TMPDIR), and `git -C`
+        // would then find the enclosing repository. Ceiling discovery at `plain` so the probe
+        // sees a non-repository.
         let plain_ceiling = plain.path().to_str().unwrap().to_string();
         let prev_ceiling = std::env::var_os("GIT_CEILING_DIRECTORIES");
         unsafe { std::env::set_var("GIT_CEILING_DIRECTORIES", &plain_ceiling) };
@@ -2454,10 +2200,6 @@ mod tests {
         assert_eq!(plain_probe, None, "non-repo must probe to None");
     }
 
-    /// Enumerating the host's VMs covers the default VM plus every named one
-    /// with a state dir — default first, the rest alphabetical — and skips the
-    /// trappings a host dir also holds (NET-057 lists across every entry
-    /// this returns; NET-058's resolution probes them).
     #[test]
     fn enumerates_the_default_vm_then_every_named_one() {
         let base = tempfile::tempdir().unwrap();
@@ -2465,9 +2207,7 @@ mod tests {
         for vm in ["beta", "alpha"] {
             std::fs::create_dir_all(host_dir.join(vm)).unwrap();
         }
-        // The host dir's own trappings: a socket file and a reserved,
-        // non-VM directory. Neither is a VM, and neither must fail the
-        // enumeration.
+        // A socket file and the reserved `guest` directory are not VMs.
         std::fs::write(host_dir.join("ssh.sock"), b"").unwrap();
         std::fs::create_dir_all(host_dir.join("guest")).unwrap();
 
@@ -2491,9 +2231,6 @@ mod tests {
         );
     }
 
-    /// A host with no host dir yet still enumerates the default VM: a
-    /// socket nothing serves yet is a valid probe, not an error — the host's
-    /// set is enumerated, not the running half of it.
     #[test]
     fn a_host_with_no_host_dir_still_lists_the_default_vm() {
         let base = tempfile::tempdir().unwrap();
@@ -2511,11 +2248,8 @@ mod tests {
         );
     }
 
-    /// The native `minimald` backend hosts no VMs, so it enumerates nothing:
-    /// callers fall back to the one socket that backend serves. (Linux-only,
-    /// as [`super::native_backend_refuses_a_named_vm`]: `client_host_kind`
-    /// forces the minvmd kind on macOS, so a `false` there is not the native
-    /// backend.)
+    /// Linux only, as [`super::native_backend_refuses_a_named_vm`]: `client_host_kind` forces the
+    /// minvmd kind on macOS.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_native_backend_enumerates_no_vms() {
@@ -2527,11 +2261,6 @@ mod tests {
         );
     }
 
-    /// An initialized repository with an unborn `HEAD` (no commits yet) still
-    /// reports its branch, toplevel, and git dir: the branch probe reads
-    /// `symbolic-ref --short HEAD` (which resolves even before the first
-    /// commit) instead of failing the whole probe on `rev-parse --abbrev-ref
-    /// HEAD`'s exit 128. Skipped where no git binary exists.
     #[tokio::test]
     async fn probe_git_info_reports_an_unborn_repository() {
         if std::process::Command::new("git")
@@ -2575,8 +2304,6 @@ mod tests {
         );
     }
 
-    /// A wire patch from a user loadout, as `compose_user_contribution`
-    /// emits one.
     fn wire_patch(host: &str, dest: &str) -> boxes::wire::primitives::WireSessionPatch {
         boxes::wire::primitives::WireSessionPatch {
             patch: boxes::wire::primitives::WireResolvedPatch {
@@ -2589,11 +2316,6 @@ mod tests {
         }
     }
 
-    /// The shared collection every activate path uploads from: each wire
-    /// patch maps to its `(host path, sandbox destination)` pair, the pairs
-    /// sort by destination, and same-destination duplicates collapse. A
-    /// composition without patches collects nothing, so its upload is a
-    /// no-op.
     #[test]
     fn patch_uploads_map_sort_and_dedup_by_destination() {
         let contribution = boxes::wire::request::WireContribution {
@@ -2632,9 +2354,8 @@ mod tests {
 mod opt_out_tests {
     use std::sync::{Arc, Mutex};
 
-    /// A stand-in daemon that records what each channel open and request
-    /// carries, accepts everything, and ends every subsystem channel at
-    /// once (the client's RPC then fails to decode, which is not the point).
+    /// A stand-in daemon that records the env requests and originator addresses it receives,
+    /// accepts everything, and ends every subsystem channel at once.
     #[derive(Clone, Default)]
     struct Recorder {
         env: Arc<Mutex<Vec<(String, String)>>>,
@@ -2704,24 +2425,16 @@ mod opt_out_tests {
         }
     }
 
-    /// One RPC and one direct-tcpip open against the recorder, through the
-    /// real client; returns the channel env requests and the originator
-    /// addresses it sent.
+    /// One RPC and one direct-tcpip open against the recorder, through the real client.
     async fn drive(sock: &std::path::Path) {
         let mut client = super::Client::connect(sock).await.unwrap();
-        // The recorder ends the RPC channel unanswered and accepts the
-        // forward: neither outcome is the point, what was sent is.
+        // Neither outcome matters, only what was sent.
         drop(client.oneshot_rpc::<minimald_rpc::GetVersion>(()).await);
         drop(client.open_direct_tcpip("127.0.0.1", 8080).await);
         drop(client);
     }
 
-    /// With the process's telemetry off (`DO_NOT_TRACK`, no opt-in, or
-    /// `OTEL_SDK_DISABLED`: the CLI's one decision), every channel to the
-    /// daemon carries `MINIMAL_OTEL=off` and no `TRACEPARENT`, and a
-    /// forward's open carries the same marker as its originator. With it
-    /// on, the `TRACEPARENT` goes and no marker. Both run here in order on
-    /// the process-wide flag, so this is the one test that sets it.
+    /// Both phases run in order on the process-wide flag, so this is the one test that sets it.
     #[tokio::test]
     async fn do_not_track_sends_the_opt_out_and_no_traceparent() {
         let key = russh::keys::PrivateKey::random(
@@ -2940,11 +2653,6 @@ mod subsystem_tests {
         sock
     }
 
-    /// The box's subsystem channel carries `MINIMAL_SESSION_ID`, sends the
-    /// request whole, and gives back each line of the reply once, however
-    /// the daemon split it into frames, then `None`. A refusal of the
-    /// subsystem, and a stream that ends with only the daemon's message,
-    /// are errors that say so.
     #[tokio::test]
     async fn session_subsystem_channel_streams_reply_lines() {
         let dir = tempfile::Builder::new()
@@ -3133,12 +2841,6 @@ mod rpc_status_tests {
         }
     }
 
-    /// A `client.rpc` span carries the ERROR status when the daemon refuses
-    /// the call (`Errorable::Err` or a `SubmitVerdict` fault), when the
-    /// reply does not decode, and when the call times out, and its status
-    /// description says which: a refusal says the
-    /// daemon refused, a failure carries the error the caller gets. A
-    /// successful reply sets neither.
     #[tokio::test(flavor = "current_thread")]
     async fn a_refused_failed_or_timed_out_rpc_marks_its_span() {
         use boxes::wire::{errors::WireError, request::BoxStep};
@@ -3230,9 +2932,6 @@ mod rpc_status_tests {
             .oneshot_rpc_with_deadline::<SubmitVerdict>(verdict(), within)
             .await;
         let undecodable = undecodable.expect_err("the reply does not decode");
-        // The caller's error quotes the reply, for a bug report; the span's
-        // status names the RPC and the reply's size and quotes nothing, since
-        // a reply can carry user content.
         assert!(
             format!("{undecodable:#}").contains("not json"),
             "{undecodable:#}"
@@ -3279,9 +2978,7 @@ mod rpc_status_tests {
 /// The stall the transport wrapper ends. The library's session loop, on the client and on the
 /// daemon alike, writes its whole send buffer before it reads again. Over a pipe far smaller
 /// than a channel window, an exec that relays stdin and stdout at once puts both loops in that
-/// write, each waiting for the other to read. The probe tests make that state certain: the
-/// daemon stops reading, the client's write blocks, and then the daemon sends. The echo tests
-/// run a stand-in daemon that echoes 4 MiB, with the wrapper on one end only.
+/// write, each waiting for the other to read.
 #[cfg(test)]
 mod duplex_transport_tests {
     use std::path::Path;
@@ -3520,9 +3217,6 @@ mod duplex_transport_tests {
         daemon_probe.writes().accepted - before
     }
 
-    /// The client wrapped, through the real wiring in [`crate::Client::handshake`], and the
-    /// daemon bare: while the client's write is blocked, it still takes in what the daemon
-    /// sends, so the daemon's write goes through.
     #[tokio::test]
     async fn the_client_reads_while_its_write_is_blocked() {
         let accepted = daemon_progress_while_the_client_is_blocked(true, BOUND).await;
@@ -3574,8 +3268,6 @@ mod duplex_transport_tests {
         assert_eq!(exit_status, Some(0), "and then the exit status");
     }
 
-    /// The client wrapped, the daemon bare (as a VM guest built before the wrapper): the echo
-    /// completes, through the real wiring in [`crate::Client::handshake`].
     #[tokio::test]
     async fn the_client_alone_breaks_the_wait() {
         let (client_end, daemon_end) = tokio::io::duplex(PIPE_BYTES);
@@ -3591,9 +3283,6 @@ mod duplex_transport_tests {
         check(&payload, &echoed, exit_status);
     }
 
-    /// The daemon wrapped, the client bare (as a CLI built before the wrapper): the echo
-    /// completes. The daemon's own wiring, in minimald's `Connection::from_stream`, has its own
-    /// probe test there; this stand-in wraps its end the same way.
     #[tokio::test]
     async fn the_daemon_alone_breaks_the_wait() {
         let (client_end, daemon_end) = tokio::io::duplex(PIPE_BYTES);
@@ -3608,10 +3297,8 @@ mod duplex_transport_tests {
     }
 
     /// Neither end wrapped. Whether a free-running echo stalls depends on when each session loop
-    /// runs, so no gate may depend on it: `just ci` runs the ignored tests on Linux, and there
-    /// this one returns at once unless [`BARE_ECHO_BY_HAND`] is set to `1`. The probe control
-    /// above is the one that always runs. Run it by hand, with that set, to see the stall in a
-    /// whole echo.
+    /// runs, and `just ci` runs the ignored tests on Linux, so this one returns at once unless
+    /// [`BARE_ECHO_BY_HAND`] is set to `1`.
     #[tokio::test]
     #[ignore = "the stall depends on scheduling; run by hand with MINIMAL_BARE_ECHO_STALL=1"]
     async fn bare_ends_can_wait_on_each_other() {

@@ -1,21 +1,10 @@
-//! Building the `ssh` invocation for attaching to a session.
-//!
-//! Shared between the `min session attach` CLI path and the `min dash` TUI
-//! (which suspends itself around the attach). Both run the interactive
-//! attach through the client-owned terminal relay
-//! ([`run_interactive_attach`]); the CLI's exec path runs the command
-//! itself, with no pty of its own.
+//! Builds the `ssh` command that attaches to a session and runs the interactive form through the
+//! terminal relay. Also holds the VM host daemon control-socket exchanges that surround an attach:
+//! box rows, `host_ip` admission and the ask subscription.
 
 use std::path::Path;
 
 use crate::HANDSHAKE_TIMEOUT;
-// AskWatch is deliberately NOT re-exported here. CodeRabbit asked to
-// `pub use crate::ask_dialog::AskWatch` to keep the historical
-// `attach::AskWatch` path, but minimal-client is an in-workspace crate,
-// nothing names that path, and `ask_dialog` is a `pub mod`, so the public
-// path is `minimal_client::ask_dialog::AskWatch`. The re-export was
-// withdrawn by the reviewer (PR #2341); restoring it would re-couple the
-// two modules this refactor split apart.
 use crate::ask_dialog::{AskDialogEnd, AskWatch, is_dismissal_of, render_ask_dialog};
 use crate::tty_relay;
 use anyhow::Context as _;
@@ -24,18 +13,16 @@ use anyhow::Context as _;
 /// With [`EXEC_SERVER_ALIVE_COUNT_MAX`], a peer that stops answering ends the
 /// exec after about 60 s instead of hanging it.
 const EXEC_SERVER_ALIVE_INTERVAL_SECS: u32 = 15;
-/// Unanswered keepalive probes ssh tolerates before it drops an exec channel.
 const EXEC_SERVER_ALIVE_COUNT_MAX: u32 = 4;
 
-/// Read and validate the session-key config, returning the resolved
-/// [`boxes::keys::SessionKeys`] to negotiate at attach. A missing config
-/// file yields the shipped defaults; a present-but-invalid one (e.g. a
-/// termios-special leader) surfaces its error loudly so the user fixes the
-/// config rather than silently attaching with the wrong chord.
+/// Reads the session-key config and resolves the keys to negotiate at attach.
 ///
-/// The interactive attach and an attach to a terminal exec need the keys.
-/// Non-interactive exec channels have no detach, and callers pass `None` to
-/// [`attach_command`] for those.
+/// A missing config file yields the defaults.
+///
+/// # Errors
+///
+/// Returns an error if the config cannot be read or is invalid, for example a termios-special
+/// leader.
 pub fn resolve_session_keys(
     config_dir: Option<&Path>,
 ) -> Result<boxes::keys::SessionKeys, anyhow::Error> {
@@ -52,13 +39,11 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
-/// Quote a path for use as an `ssh -o` option value.
+/// Quotes a path as an `ssh -o` option value.
 ///
-/// ssh re-parses the value as a config line, splitting on whitespace to allow a
-/// file list and honouring `\` escapes inside quotes. So the quotes carry a path
-/// with spaces, and `\`/`"` must be escaped within them — unescaped, a `"`
-/// resolves the option to the wrong file and a trailing `\` swallows the closing
-/// quote, both of which make ssh reject the line outright.
+/// ssh re-parses the value as a config line, splitting it on whitespace and honouring `\` escapes
+/// inside quotes, so the path is quoted and `\` and `"` are escaped within the quotes. An unescaped
+/// `"` selects the wrong file and a trailing `\` swallows the closing quote.
 pub fn ssh_opt_quote(path: &Path) -> String {
     // Backslashes first: escaping quotes introduces backslashes of its own.
     let escaped = path
@@ -69,11 +54,10 @@ pub fn ssh_opt_quote(path: &Path) -> String {
     format!("\"{escaped}\"")
 }
 
-/// The `ssh` host-key options for attaching, given the `known_hosts` sitting
-/// next to the daemon socket.
+/// The `ssh` host-key options for attaching, given the `known_hosts` next to the daemon socket.
 ///
-/// minvmd records the guest's host key there from the boot beacon, so when the
-/// file is present we pin against it. A native minimald also writes this.
+/// minvmd records the guest's host key there from the boot beacon. When the file is present ssh
+/// pins against it, otherwise the check is waived.
 pub fn host_key_opts(known_hosts: &Path) -> [String; 2] {
     if known_hosts.is_file() {
         [
@@ -88,26 +72,23 @@ pub fn host_key_opts(known_hosts: &Path) -> [String; 2] {
     }
 }
 
-/// The exclusive lock this process holds for the proxies it drives, taken
-/// once and kept for the process's life; see [`hold_owner_lock`].
+/// The process-lifetime owner lock and its path; see [`hold_owner_lock`].
 static OWNER_LOCK: std::sync::OnceLock<(std::path::PathBuf, nix::fcntl::Flock<std::fs::File>)> =
     std::sync::OnceLock::new();
 
-/// Takes (once per process) the exclusive `flock` the proxy's owner watch
-/// reads, on a file beside the daemon socket named for this pid, and
-/// returns its path. Held in [`OWNER_LOCK`] until the process ends: that
-/// end — a SIGKILL as much as an exit — is what releases it, and what the
-/// proxy is waiting for. Best-effort: where the file cannot be made or
-/// locked (a socket path with no directory yet, a read-only state dir)
-/// the proxy keeps the pid watch alone, and the attach goes on.
+/// Takes (once per process) the exclusive `flock` that the proxy's owner watch reads, on a
+/// pid-named file beside the daemon socket, and returns its path.
+///
+/// The lock is held until the process ends, by SIGKILL as much as by an exit, and that release is
+/// what the proxy waits for. Returns `None` when the file cannot be created or locked, and the
+/// proxy then watches the pid alone.
 fn hold_owner_lock(sock: &Path) -> Option<std::path::PathBuf> {
     if let Some((path, _)) = OWNER_LOCK.get() {
         return Some(path.clone());
     }
-    // One coordination lock per directory, held across the sweep of stale
-    // owner files and this one's create-and-lock, so a sweep never removes
-    // a file between its creation and its owner's lock. Not taken, the
-    // proxy keeps the pid watch alone.
+    // One coordination lock per directory, held across the sweep of stale owner files and this
+    // file's create-and-lock, so a sweep never removes a file between its creation and its owner's
+    // lock.
     let coord_path = sock.with_file_name(OWNER_COORD_FILE);
     let coord = std::fs::OpenOptions::new()
         .create(true)
@@ -126,8 +107,8 @@ fn hold_owner_lock(sock: &Path) -> Option<std::path::PathBuf> {
     if let Some(dir) = sock.parent() {
         sweep_stale_owner_locks(dir);
     }
-    // Unique to this process, not just its pid: a recycled pid must not
-    // find (or be found by) a proxy still watching the old owner's path.
+    // Unique to this process, not just its pid: a recycled pid must not find a proxy still watching
+    // the old owner's path.
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -159,9 +140,8 @@ fn hold_owner_lock(sock: &Path) -> Option<std::path::PathBuf> {
             return None;
         }
     };
-    // A second caller racing this one holds the same lock: either value is
-    // the process's, and the loser's lock drops, released, with its file
-    // still ours through the winner.
+    // A second caller racing this one holds the same lock. Either value is the process's, and the
+    // loser's lock drops, released.
     let (path, _) = OWNER_LOCK.get_or_init(|| (path, lock));
     drop(coord);
     Some(path.clone())
@@ -170,12 +150,10 @@ fn hold_owner_lock(sock: &Path) -> Option<std::path::PathBuf> {
 /// The coordination lock beside the daemon socket; see [`hold_owner_lock`].
 const OWNER_COORD_FILE: &str = "proxy-owners.lock";
 
-/// Removes the `proxy-owner-*.lock` files in `dir` that no live process
-/// holds: an owner that ended (an attach or exec that completed, or one
-/// killed) leaves its file behind, and the proxy unlinks it only when it
-/// was still watching at that moment. A file is removed while this process
-/// holds its lock, then released. Called under the coordination lock, so a
-/// new file is never caught between its creation and its owner's lock.
+/// Removes the `proxy-owner-*.lock` files in `dir` that no live process holds.
+///
+/// Called under the coordination lock, so a new file is never caught between its creation and its
+/// owner's lock.
 fn sweep_stale_owner_locks(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -201,36 +179,26 @@ fn sweep_stale_owner_locks(dir: &Path) {
     }
 }
 
-/// Build the `ssh` command that attaches to session `id` via the daemon
-/// socket at `sock`.
+/// Builds the `ssh` command that attaches to session `id` through the daemon socket at `sock`,
+/// without spawning it.
 ///
-/// `wire` is an already-encoded [`minimald_rpc::exec`] request, or `None` for
-/// the interactive shell. Callers name their own form — [`remote_command`] for
-/// a user's argv, [`minimald_rpc::exec::ExecRequest::TaskRun`] for a task — so
-/// this function never has to guess what a caller meant.
+/// `wire` is an already-encoded [`minimald_rpc::exec`] request, or `None` for the interactive
+/// shell. The interactive command forces a PTY with `-tt` and is run through
+/// [`run_interactive_attach`].
 ///
-/// The interactive path (`wire: None`) forces a PTY with `-tt` — the
-/// daemon's shell_request handler mints the PTY-backed session shell. Its
-/// callers run the command through [`run_interactive_attach`], which owns
-/// the user's terminal and relays it to ssh over a local pty.
+/// `session_keys` negotiates the configurable detach/forward chord per channel: when `Some`, each
+/// resolved key is sent as an env var with a matching `SendEnv` option, which the daemon reads back
+/// and re-validates. Pass the keys for the interactive shell and for an `ExecAttach` `wire`. Pass
+/// `None` for non-interactive exec channels, which have no detach.
 ///
-/// `session_keys` negotiates the configurable detach/forward chord per
-/// channel: when `Some`, each resolved key is sent as an env var (with a
-/// matching `SendEnv` option) the daemon reads back alongside
-/// `MINIMAL_SESSION_ID` and re-validates as a silent backstop. Pass the
-/// keys for an `ExecAttach` `wire` too: the daemon runs the same detach on
-/// a terminal exec's attach. Pass `None` for non-interactive exec channels,
-/// which have no detach.
-///
-/// Returns the command without spawning ssh. Configures the proxy to close
-/// when this process exits, using a process-lifetime owner lock when available
-/// and a PID watch otherwise. Preparing the lock may create files beside
-/// `sock` and remove stale owner lock files; lock failures use the PID fallback.
+/// The proxy is configured to close when this process exits, using a process-lifetime owner lock
+/// when available and a PID watch otherwise. Preparing the lock may create files beside `sock` and
+/// remove stale owner lock files. A lock failure uses the PID fallback.
 ///
 /// # Errors
 ///
-/// Returns an error if the current executable cannot be located or `sock`
-/// has no parent from which an SSH host alias can be derived.
+/// Returns an error if the current executable cannot be located or `sock` has no parent from which
+/// an SSH host alias can be derived.
 pub fn attach_command(
     sock: &Path,
     id: boxes::SessionId,
@@ -240,16 +208,14 @@ pub fn attach_command(
     ssh_command(sock, id, wire, session_keys, None)
 }
 
-/// [`attach_command`] for a task run in an existing session, `min session
-/// run` (inbox#778): the exec `wire`, plus the task's `env_vars` the client
-/// resolved against its own shell.
+/// [`attach_command`] for a task run in an existing session (`min session run`): the exec `wire`
+/// plus the task's `env_vars` that the client resolved against its own shell.
 ///
 /// The variables travel as `min task run`'s own channel sends them, under
-/// [`TASK_ENV_PREFIX`](minimald_rpc::taskenv::TASK_ENV_PREFIX) with the drop
-/// list beside them, each set in ssh's environment and forwarded by a
-/// matching `SendEnv`. [`TASK_ENV_RESOLVED`](minimald_rpc::taskenv::TASK_ENV_RESOLVED)
-/// goes with them, so the daemon refuses an `inherit` the set does not
-/// answer instead of reading its own environment for it.
+/// [`TASK_ENV_PREFIX`](minimald_rpc::taskenv::TASK_ENV_PREFIX) with the drop list beside them, each
+/// set in ssh's environment and forwarded by a matching `SendEnv`.
+/// [`TASK_ENV_RESOLVED`](minimald_rpc::taskenv::TASK_ENV_RESOLVED) goes with them, so the daemon
+/// refuses an `inherit` the set does not answer instead of reading its own environment for it.
 ///
 /// # Errors
 ///
@@ -304,15 +270,13 @@ fn ssh_command(
     session_keys: Option<&boxes::keys::SessionKeys>,
     task_env: Option<&minimald_rpc::taskenv::TaskEnv>,
 ) -> Result<std::process::Command, anyhow::Error> {
-    // ProxyCommand points at our own `proxy` subcommand so we don't
-    // depend on socat or nc being installed. `--owner-lock` is a file this
-    // process holds an exclusive `flock` on for its lifetime, and `--owner`
-    // its pid: a `min` that dies without taking ssh down (SIGKILL, an OOM
-    // kill) leaves ssh and the proxy holding the daemon's socket open, and
-    // the daemon learns of a lost client only from that socket closing — so
-    // the proxy watches its owner and exits when it is gone. The lock is
-    // the watch that cannot be fooled: the kernel releases it on any end of
-    // this process, where a pid can be recycled or linger as a zombie.
+    // ProxyCommand runs our own `proxy` subcommand, so socat and nc need not be installed.
+    // `--owner-lock` is a file this process holds an exclusive `flock` on, and `--owner` is its
+    // pid. A `min` that dies without taking ssh down (SIGKILL, an OOM kill) leaves ssh and the
+    // proxy holding the daemon's socket open, and the daemon learns of a lost client only from that
+    // socket closing, so the proxy exits when its owner is gone. The lock cannot be fooled the way
+    // a pid can, which may be recycled or linger as a zombie: the kernel releases it on any end of
+    // this process.
     let exe = std::env::current_exe().context("cannot determine current exe")?;
     let mut proxy_cmd = format!(
         "{} proxy --socket {} --owner {}",
@@ -330,32 +294,25 @@ fn ssh_command(
     let [strict, known_hosts_file] = host_key_opts(&sock.with_file_name(paths::KNOWN_HOSTS_FILE));
 
     let mut ssh = std::process::Command::new("ssh");
-    // Pin the shell ssh uses to run the ProxyCommand. ssh launches a
-    // ProxyCommand via `$SHELL -c` and execs `$SHELL` with no PATH lookup, so a
-    // caller whose `$SHELL` is a bare name (`fish`) or points at a shell absent
-    // from this context fails with "<shell>: No such file or directory" and the
-    // transport dies at "banner exchange … Broken pipe". Our ProxyCommand is a
-    // full-path `min proxy …` that needs nothing but a POSIX `sh`, so force the
-    // always-present `/bin/sh` rather than inherit the user's interactive shell.
+    // ssh runs a ProxyCommand via `$SHELL -c` with no PATH lookup, so a `$SHELL` that is a bare
+    // name (`fish`) or absent from this context fails with "<shell>: No such file or directory" and
+    // the transport dies at "banner exchange … Broken pipe". Force `/bin/sh`: the full-path `min
+    // proxy …` needs only a POSIX `sh`.
     ssh.env("SHELL", "/bin/sh");
     ssh.env("MINIMAL_SESSION_ID", id.to_string());
-    // The CLI's trace context, as the native client sends it on every channel
-    // (`send_trace_context`): without it a `min session exec` / `run` /
-    // `attach` reached the daemon with no parent and its `exec` span began a
-    // trace of its own. With telemetry off the opt-out marker goes instead,
-    // and no `TRACEPARENT`. The daemon reads either from the channel config,
-    // not the session env (neither is in the `AcceptEnv` allowlist and
-    // neither reaches the box).
+    // Send the trace context on every channel, as the native client does, or the daemon's `exec`
+    // span starts a trace of its own. With telemetry off the opt-out marker goes instead, and no
+    // `TRACEPARENT`. The daemon reads either from the channel config, not the session env: neither
+    // is in the `AcceptEnv` allowlist and neither reaches the box.
     let (trace_var, trace_value) = trace_env();
     ssh.env(trace_var, trace_value);
     ssh.args(["-o", &format!("SendEnv={trace_var}")]);
     ssh.args([
         "-o",
         "SendEnv=MINIMAL_SESSION_ID",
-        // Forward the user's locale and timezone into the session, mirroring a
-        // conventional `SendEnv LANG LC_* TZ`. The daemon accepts only these
-        // (its `AcceptEnv` allowlist) and folds them in below any loadout.
-        // `TERM` needs no `SendEnv`: ssh always carries it in the PTY request.
+        // Forward the user's locale and timezone into the session. The daemon accepts only these
+        // (its `AcceptEnv` allowlist). `TERM` needs no `SendEnv`: ssh always carries it in the PTY
+        // request.
         "-o",
         "SendEnv=LANG",
         "-o",
@@ -372,19 +329,13 @@ fn ssh_command(
         // a bridge that accepts but never serves fails instead of hanging ssh.
         "-o",
         &format!("ConnectTimeout={}", HANDSHAKE_TIMEOUT.as_secs()),
-        // Quiet ssh's own status lines: a detach or a box stop
-        // would otherwise print "Connection to … closed." after `min`'s own
-        // line. ERROR still lets ssh print its real failures.
+        // Quiet ssh's own status lines: a detach or a box stop would otherwise print "Connection to
+        // … closed." after `min`'s own line. ERROR still lets ssh print its real failures.
         "-o",
         "LogLevel=ERROR",
     ]);
-    // Negotiate the session-key config per channel: send each resolved key
-    // as an env var the daemon reads back (alongside MINIMAL_SESSION_ID) and
-    // re-validates as a silent backstop. ssh's `SendEnv` forwards a var only
-    // when it's present in the child environment, so each `SendEnv` option is
-    // paired with its `env` set above. The interactive attach and the
-    // `ExecAttach` channel send these. Other exec and task channels pass
-    // `None`.
+    // `SendEnv` forwards a var only when it is present in the child environment, so each `SendEnv`
+    // option is paired with an `env` set here.
     if let Some(keys) = session_keys {
         ssh.env(boxes::keys::LEADER_ENV, keys.leader.as_config_str())
             .env(boxes::keys::DETACH_KEY_ENV, keys.detach_key.as_config_str())
@@ -412,16 +363,11 @@ fn ssh_command(
         set_task_env(&mut ssh, task_env);
     }
 
-    // The interactive path opens the in-sandbox session shell via the daemon's
-    // `shell_request`, which requires a PTY. Force one with `-tt` so ssh
-    // allocates it even when our stdin is a pty driven programmatically rather
-    // than the controlling terminal. The `--command` path is a non-interactive
-    // exec and needs no PTY.
-    //
-    // Note: `-tt` over a *non-terminal* stdin is a trap — ssh still forces the
-    // remote PTY, yet the interactive shell reading it never sees an EOF from a
-    // redirected local stdin (`< /dev/null`, a pipe), so the command blocks
-    // forever (#953). Callers must guarantee a terminal on stdin.
+    // The interactive path opens the session shell through the daemon's `shell_request`, which
+    // requires a PTY. `-tt` forces one even when our stdin is a pty driven programmatically rather
+    // than the controlling terminal. `-tt` over a non-terminal stdin hangs: the remote shell never
+    // sees an EOF from a redirected local stdin (`< /dev/null`, a pipe), so callers must guarantee
+    // a terminal on stdin.
     if wire.is_none() {
         ssh.arg("-tt");
     }
@@ -439,11 +385,8 @@ fn ssh_command(
         ]);
     }
 
-    // The SSH host identity must match the known_hosts entry the daemon wrote,
-    // which it keys on [`paths::ssh_host_alias`] (`local-minimald<N>` /
-    // `local-minvmd<N>` for the default VM, `<vm>.local-minvmd<N>` for a named
-    // VM).
-    // Derive it from the socket path so the client and daemon can never
+    // The host identity must match the known_hosts entry the daemon wrote, which it keys on
+    // [`paths::ssh_host_alias`]. Derive it from the socket path so client and daemon cannot
     // disagree on the name.
     let host_alias = sock
         .parent()
@@ -451,8 +394,6 @@ fn ssh_command(
         .context("daemon socket path has no provider-dir parent")?;
     ssh.arg(host_alias);
 
-    // If a command was provided, pass it to ssh (non-interactive exec).
-    // Otherwise, ssh opens an interactive shell via shell_request.
     if let Some(wire) = wire {
         ssh.arg(wire);
     }
@@ -460,26 +401,22 @@ fn ssh_command(
     Ok(ssh)
 }
 
-/// Run an interactive attach (`wire: None`) through the client-owned
-/// [relay](tty_relay) on the real terminal ([`tty_relay::RealTty::acquire`]):
-/// ssh goes on the slave end of a pty pair, the relay keeps the real
-/// terminal in ssh's own raw set, restores its attach-start termios on every
-/// exit path, and returns ssh's exit status unchanged, death by a signal
-/// included. The termios is restored by the time this returns, so any
-/// unwind codes the caller still owes the terminal land on a cooked tty.
+/// Runs an interactive attach (`wire: None`) through the client-owned [relay](tty_relay) on the
+/// real terminal and returns ssh's exit status unchanged, death by a signal included.
 ///
-/// `suspend` is the hook a prompt uses to borrow the real terminal
-/// mid-attach (the dynamic-ingress `ask` flow): it runs on its
-/// own thread for the duration of the attach with a
-/// [`tty_relay::RelayHandle`], whose `suspend` hands the terminal over
-/// (attach-start termios, session output buffered) and whose `resume`
-/// takes it back. The hook thread is not joined: an attach that ends
-/// while a prompt is up still exits with ssh's status, and every handle
-/// call after that is a no-op or an error. The VM-backed attach hands
-/// [`HostAsks::into_hook`]; `None` for callers that just attach.
+/// ssh runs on the slave end of a pty pair. The terminal's attach-start termios is restored on
+/// every exit path before this returns.
 ///
-/// The exec path (`wire: Some`) never comes here: the caller runs ssh
-/// itself, with no relay and no pty.
+/// `suspend` is the hook a prompt uses to borrow the terminal mid-attach (the dynamic-ingress `ask`
+/// flow). It runs on its own thread for the duration of the attach with a
+/// [`tty_relay::RelayHandle`], whose `suspend` hands the terminal over and whose `resume` takes it
+/// back. The hook thread is not joined: an attach that ends while a prompt is up still exits with
+/// ssh's status, and every handle call after that is a no-op or an error. The VM-backed attach
+/// passes [`HostAsks::into_hook`].
+///
+/// # Errors
+///
+/// Returns an error if no terminal can be acquired or the relay fails.
 pub fn run_interactive_attach(
     ssh: std::process::Command,
     suspend: Option<tty_relay::SuspendHook>,
@@ -510,13 +447,9 @@ pub fn run_interactive_attach_on(
     relay.join(None)
 }
 
-// ---------------------------------------------------------------------------
-// Host-side asks
-// ---------------------------------------------------------------------------
-
-/// The VM host daemon's control socket's file name beside its ssh socket:
-/// `minvmd::control::CONTROL_SOCK_FILE`, spelled here because this crate
-/// does not depend on the VM host daemon; the CLI's tests pin the two equal.
+/// The VM host daemon's control socket file name beside its ssh socket. It mirrors
+/// `minvmd::control::CONTROL_SOCK_FILE`, which this crate cannot depend on, and the CLI's tests pin
+/// the two equal.
 pub const VM_HOST_CONTROL_SOCK_FILE: &str = "control.sock";
 
 /// How long one exchange with the VM host daemon's control socket may take:
@@ -524,17 +457,15 @@ pub const VM_HOST_CONTROL_SOCK_FILE: &str = "control.sock";
 /// The subscription itself is held for the whole attach, with no bound.
 const HOST_ASK_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// An interactive attach's subscription to its box's pending asks on a
-/// VM-backed host: the VM host daemon offers each ask the in-VM
-/// daemon raises to every interactive attach subscribed to the box's row,
-/// and this side renders the dialog on the real terminal and records the
-/// human's answer through the host door. Only an interactive relay attach
-/// subscribes: an exec channel, a task and `min dash`'s list view never do,
-/// so none of them counts as attached.
+/// An interactive attach's subscription to its box's pending asks on a VM-backed host.
 ///
-/// Opened before the attach starts, so the subscription is in place by the
-/// time the human could expose a port; served for the attach's duration
-/// by the relay's suspend hook ([`Self::into_hook`]).
+/// The VM host daemon offers each ask the in-VM daemon raises to every interactive attach
+/// subscribed to the box's row. This side renders the dialog on the real terminal and records the
+/// answer through the host door. Only an interactive relay attach subscribes, so an exec channel, a
+/// task and `min dash`'s list view never count as attached.
+///
+/// Opened before the attach starts, so the subscription is in place before the human could expose a
+/// port, and served for the attach's duration by the relay's suspend hook ([`Self::into_hook`]).
 pub struct HostAsks {
     control_sock: std::path::PathBuf,
     subscription: std::io::BufReader<std::os::unix::net::UnixStream>,
@@ -543,16 +474,13 @@ pub struct HostAsks {
     held: std::collections::VecDeque<String>,
 }
 
-/// The terminal side of the ask dialog: the relay's suspend and resume, as
-/// a trait so the serving loop is testable without a pty.
+/// The terminal side of the ask dialog, a trait so the serving loop is testable without a pty.
 pub trait AskTerminal {
-    /// Hand the real terminal to the dialog: the relay stops forwarding and
-    /// puts the attach-start termios back. Errors once the attach ended.
+    /// Hands the real terminal to the dialog. Errors once the attach ended.
     fn suspend_for_ask(&self) -> Result<(), anyhow::Error>;
-    /// Take the terminal back and resume relaying.
     fn resume_after_ask(&self);
-    /// Whether the session ended while the dialog held the terminal: a
-    /// cancelled dialog records nothing.
+    /// Whether the session ended while the dialog held the terminal. A cancelled dialog records
+    /// nothing.
     fn ask_cancelled(&self) -> bool;
 }
 
@@ -646,14 +574,12 @@ fn host_control_within(
     Ok((reply, reader))
 }
 
-/// Holds (`hold`) or releases a `host_ip` box's name in the zone of the VM
-/// host daemon beside the daemon's ssh socket `ssh_sock`: the \[proposed\]
-/// pre-alias interim (deployment-and-egress-gateway ruling §7.1) that
-/// answers a held name NODATA where an unheld one answers NXDOMAIN.
-/// Best-effort for a caller that does not know whether the daemon is
-/// VM-backed: no control socket beside it is nothing to do, and a refusal
-/// or a failed exchange warns and leaves the name answering as it did.
-/// `session_id` is the session the hold is for: a release that names it
+/// Holds (`hold`) or releases a `host_ip` box's name in the zone of the VM host daemon beside
+/// `ssh_sock`, so that a held name answers NODATA where an unheld one answers NXDOMAIN.
+///
+/// Best-effort for a caller that does not know whether the daemon is VM-backed: no control socket
+/// beside it is nothing to do, and a refusal or a failed exchange warns and leaves the name
+/// answering as it did. `session_id` is the session the hold is for, and a release that names it
 /// frees only that session's hold.
 pub fn hold_box_name_beside(
     ssh_sock: &Path,
@@ -706,22 +632,20 @@ pub enum HostIpBoxChange {
     Retire(minimald_rpc::HostIpBoxEnd),
 }
 
-/// Admits ([`HostIpBoxChange::Admit`]) or retires a `host_ip` box's egress policy at the
-/// VM host daemon whose control socket is `control_sock`. A
-/// `host_ip` box leaves the VM from the node's own address, and the host
-/// gate decides its frames by the policies admitted here: a box whose
-/// policy is not admitted reaches nothing outside the VM. Keyed by the
-/// session `session_id`, so an unnamed box and a task box admit the same
-/// way. `credentialed_upstream` says whether the box declares a
-/// credentialed upstream: the host gate opens the cohort's lane
-/// to the Box Egress Proxy's listener while one resident box declares one.
-/// A retire ignores it. A retire carries how the box ended
-/// ([`HostIpBoxChange::Retire`]): only a destroyed box has its id revoked.
+/// Admits ([`HostIpBoxChange::Admit`]) or retires a `host_ip` box's egress policy at the VM host
+/// daemon whose control socket is `control_sock`.
 ///
-/// Blocking: an admit returns only once the VM host daemon answered, so a
-/// caller that admits before it starts the box's first process knows the
-/// gate holds the box's rules by then. Best-effort: a failed exchange warns
-/// and returns `false`. A daemon that predates the verbs refuses them, and
+/// A `host_ip` box leaves the VM from the node's own address, and the host gate decides its frames
+/// by the policies admitted here, so a box whose policy is not admitted reaches nothing outside the
+/// VM. Keyed by `session_id`, so an unnamed box and a task box admit the same way.
+/// `credentialed_upstream` says whether the box declares a credentialed upstream: the host gate
+/// opens the cohort's lane to the Box Egress Proxy's listener while one resident box declares one.
+/// A retire ignores it, and carries how the box ended ([`HostIpBoxChange::Retire`]): only a
+/// destroyed box has its id revoked.
+///
+/// Blocking: an admit returns only once the VM host daemon answered, so a caller that admits before
+/// it starts the box's first process knows the gate holds the box's rules by then. Best-effort: a
+/// failed exchange warns and returns `false`. A daemon that predates the verbs refuses them, and
 /// its gate predates the decision too.
 pub fn host_ip_box_at(
     control_sock: &Path,
@@ -760,22 +684,19 @@ pub fn host_ip_box_at(
     false
 }
 
-/// Withdraws a box's host row on the VM host daemon whose control
-/// socket is `control_sock`, once the session that registered it is gone:
-/// the creator presents the name and the pair the registration handed back,
-/// and the daemon stops the pair's addresses admitting anything and returns
-/// them to its hand-out books. `box_id` is the id the registration handed
-/// back beside the pair, where the caller still holds it: the daemon then
-/// withdraws only that box, never a newer one handed the same name and pair
-/// after the quarantine, and proves a session renamed since its
-/// registration. `None` — a record that predates the id — is the
-/// pair proof alone.
+/// Withdraws a box's host row on the VM host daemon whose control socket is `control_sock`, once
+/// the session that registered it is gone.
 ///
-/// Best-effort and blocking: a withdrawal that cannot be made — the socket
-/// unreachable, a daemon that refuses the line, no answer in time — leaves
-/// the row published and warns rather than failing the destroy or the
-/// activation error it rides on. A daemon answering with a pair that is not
-/// the pair asked is answering something else, and says the row stays too.
+/// The creator presents the name and the address pair the registration handed back, and the daemon
+/// stops the pair's addresses admitting anything and returns them to its hand-out books. `box_id`
+/// is the id the registration handed back, where the caller still holds it: the daemon then
+/// withdraws only that box, never a newer one handed the same name and pair after the quarantine,
+/// and proves a session renamed since its registration. `None` is the pair proof alone.
+///
+/// Best-effort and blocking: a withdrawal that cannot be made (the socket unreachable, a daemon
+/// that refuses the line, no answer in time) leaves the row published and warns rather than failing
+/// the destroy or the activation error it rides on. A daemon answering with a pair that is not the
+/// pair asked is answering something else, and the row stays too.
 pub fn withdraw_box_row_at(
     control_sock: &Path,
     box_name: &str,
@@ -836,45 +757,36 @@ pub fn withdraw_box_row_beside(
     withdraw_box_row_at(&control_sock, box_name, addresses, box_id);
 }
 
-/// The prefix minvmd puts on its refusal to give a box an address
-/// (`allocate_box_address_keeping` in `crates/minvmd/src/control.rs`). The
-/// reason after it comes from the zone answerer's allocator. It says why the
-/// box has no address: no DNS service for box names (it names
-/// `min finalize-install --show`), a full or quarantined box range, or a
-/// range bind check that failed. Some reasons name a step and some only state
-/// the situation. Each is plain text for the user, and a box without an
-/// address cannot go on, so a resume that it refuses fails the attach.
+/// The prefix minvmd puts on its refusal to give a box an address (`allocate_box_address_keeping`
+/// in `crates/minvmd/src/control.rs`). The reason after it comes from the zone answerer's allocator
+/// and is plain text for the user. A box without an address cannot go on, so a resume that it
+/// refuses fails the attach.
 ///
-/// This copies minvmd's literal, because minvmd's text is not in a crate
-/// that this one shares. A test in `box_registration` reads minvmd's source
-/// and fails when the two drift apart.
+/// This copies minvmd's literal, because minvmd's text is not in a crate that this one shares. A
+/// test in `box_registration` reads minvmd's source and fails when the two drift apart.
 pub const NO_ADDRESS_REFUSAL: &str = "could not give the box an address: ";
 
-/// Asks the VM host daemon whose control socket is `control_sock` for box
-/// `box_name`'s host row back, before an attach or an exec runs
-/// in a box whose row may have been withdrawn while nothing carried its
-/// frames — its host ended and stayed down past the daemon's detach grace,
-/// or the daemon restarted under it. The creator presents the name and the
-/// pair its registration handed back, the proof a withdrawal presents; the
-/// daemon reinstates the row from its own record of the registration, or
-/// keeps the one that stands. `box_id` narrows the proof to one creation,
-/// where the caller holds it.
+/// Asks the VM host daemon whose control socket is `control_sock` for box `box_name`'s host row
+/// back, before an attach or an exec runs in a box whose row may have been withdrawn while nothing
+/// carried its frames: its host stayed down past the daemon's detach grace, or the daemon restarted
+/// under it.
 ///
-/// Blocking. Any other reply is a warn line, and the attach goes ahead: a
-/// different pair, a refusal other than [`NO_ADDRESS_REFUSAL`], or the
-/// refusal of a daemon that predates the verb and cannot parse it. The
-/// in-VM daemon still refuses to relaunch a box whose row is gone. Returns
-/// whether the daemon answered with the row.
+/// The creator presents the name and the pair its registration handed back, the proof a withdrawal
+/// presents. The daemon reinstates the row from its own record of the registration, or keeps the
+/// one that stands. `box_id` narrows the proof to one creation, where the caller holds it.
+///
+/// Blocking. Returns whether the daemon answered with the row. Any other reply is a warn line and
+/// the attach goes ahead: a different pair, a refusal other than [`NO_ADDRESS_REFUSAL`], or the
+/// refusal of a daemon that predates the verb and cannot parse it. The in-VM daemon still refuses
+/// to relaunch a box whose row is gone.
 ///
 /// # Errors
 ///
-/// [`crate::box_registration::HostUnreachable`] when the daemon cannot be
-/// reached at all: the caller fails closed on it.
-/// [`crate::box_registration::HostRefusal`] when the daemon refused to give
-/// the box an address ([`NO_ADDRESS_REFUSAL`]). It carries the daemon's
-/// reason after that prefix, for example the text that names
-/// `min finalize-install --show` when the VM cannot reach the DNS service
-/// for box names.
+/// [`crate::box_registration::HostUnreachable`] when the daemon cannot be reached at all: the
+/// caller fails closed on it. [`crate::box_registration::HostRefusal`] when the daemon refused to
+/// give the box an address ([`NO_ADDRESS_REFUSAL`]). It carries the daemon's reason after that
+/// prefix, for example the text that names `min finalize-install --show` when the VM cannot reach
+/// the DNS service for box names.
 pub fn resume_box_row_at(
     control_sock: &Path,
     box_name: &str,
@@ -992,11 +904,10 @@ pub fn resume_box_row_answer(
             "the daemon answered with a different address pair, switch address {}",
             row.switch_address
         ),
-        // Only the no-address refusal fails the attach: its reason is plain
-        // text for the user. minvmd's other refusals carry internal text, and a daemon
-        // that predates the verb refuses a request it cannot parse. Those
-        // stay a warn line, and the in-VM daemon's own row check names the
-        // next step.
+        // Only the no-address refusal fails the attach, because its reason is plain text for the
+        // user. minvmd's other refusals carry internal text, and a daemon that predates the verb
+        // refuses a request it cannot parse. Those stay a warn line, and the in-VM daemon's own row
+        // check names the next step.
         Ok((minimald_rpc::BoxControlReply::Error { error }, _)) => {
             match error.strip_prefix(NO_ADDRESS_REFUSAL) {
                 Some(reason) => {
@@ -1070,11 +981,9 @@ impl HostAsks {
         })
     }
 
-    /// [`Self::subscribe`] on the VM host daemon's control socket beside
-    /// the daemon's ssh socket `ssh_sock`, for a caller that does not know
-    /// whether the daemon is VM-backed: anything but a subscription — no
-    /// such socket, a native daemon's socket that serves no rows, no row
-    /// for the box — is `None`, said at debug.
+    /// [`Self::subscribe`] on the control socket beside `ssh_sock`, for a caller that does not know
+    /// whether the daemon is VM-backed. Anything but a subscription (no such socket, a native
+    /// daemon's socket that serves no rows, no row for the box) is `None`, said at debug.
     pub fn subscribe_beside(ssh_sock: &Path, box_name: &str) -> Option<Self> {
         let control_sock = ssh_sock.parent()?.join(VM_HOST_CONTROL_SOCK_FILE);
         if !control_sock.exists() {
@@ -1228,29 +1137,17 @@ pub fn late_answer_line(port: u16, proto: boxes::IpProto, end: minimald_rpc::Ask
     }
 }
 
-/// The single command string to hand `ssh`, or `None` for the interactive
-/// shell.
+/// The single command string to hand `ssh`, or `None` for the interactive shell.
 ///
-/// ssh has no argv on the wire: it joins its trailing arguments with single
-/// spaces and the far side runs the result through a shell — so an argv passed
-/// through word by word is re-split by that shell, and every quote the *local*
-/// shell already removed is gone for good. `min session exec s sh -c 'echo A B'`
-/// arrived as `sh -c echo A B`, where `A` became `sh`'s `$0` and vanished from
-/// the output (gominimal/inbox#558 — fully qualified because the bare `#NNN`
-/// refs elsewhere in this tree point at this repo, and that one does not).
+/// ssh has no argv on the wire: it joins its trailing arguments with single spaces and the far side
+/// runs the result through a shell. An argv passed word by word is re-split by that shell and every
+/// quote the local shell removed is gone: `min session exec s sh -c 'echo A B'` arrives as `sh -c
+/// echo A B`, where `A` becomes `sh`'s `$0`.
 ///
-/// So the request is tagged instead ([`minimald_rpc::exec`]), and the arity
-/// picks the tag:
-///
-/// * One argument is a shell command, carried as-is — the `ssh host '...'` form
-///   the session e2e and the docs use (`min session exec s 'echo $PWD'`), where
-///   pipes, globs and `$PWD` are the point and must reach the session's shell.
-/// * Several arguments are an argv, carried as data. No shell reassembles them,
-///   so a word keeps its spaces and its metacharacters stay literal.
-///
-/// Arity is a default, not a limitation: both forms are nameable on the wire,
-/// so an explicit `--shell` / `--argv` flag could select one without changing
-/// the protocol.
+/// So the request is tagged instead ([`minimald_rpc::exec`]), and the arity picks the tag. One
+/// argument is a shell command carried as is, so pipes, globs and `$PWD` reach the session's shell.
+/// Several arguments are an argv carried as data: no shell reassembles them, so a word keeps its
+/// spaces and its metacharacters stay literal.
 pub fn remote_command(command: &[String]) -> Option<String> {
     use minimald_rpc::exec::ExecRequest;
     match command {
@@ -1262,25 +1159,23 @@ pub fn remote_command(command: &[String]) -> Option<String> {
 
 /// The largest encoded exec command `min session exec` will hand to ssh.
 ///
-/// Linux caps a single argument at `MAX_ARG_STRLEN` (128 KiB), so a command
-/// that large already fails with `E2BIG` on the box; larger still, the exec
-/// request exceeds the SSH transport's packet limit and tears the connection
-/// down instead of erroring, leaving the client with ssh's rc 255 — the same
-/// status a command's own `exit 255` produces. Refusing here, before ssh is
-/// contacted, keeps the failure a clear client-side error.
+/// Linux caps a single argument at `MAX_ARG_STRLEN` (128 KiB), so a command that large already
+/// fails with `E2BIG` on the box. Larger still, the exec request exceeds the SSH transport's packet
+/// limit and tears the connection down instead of erroring, leaving the client with ssh's rc 255,
+/// the same status a command's own `exit 255` produces. Refusing here, before ssh is contacted,
+/// keeps the failure a clear client-side error.
 ///
-/// The limit applies to the whole encoded wire for both forms on purpose. A
-/// multi-word argv is stricter than it needs to be for `E2BIG` alone, since
-/// each word is its own `execve` argument, but the whole wire still rides in
-/// one SSH exec request and must fit the transport's packet limit. Do not
-/// relax this into a per-word check without also bounding the packet.
+/// The limit applies to the whole encoded wire for both forms. A multi-word argv is stricter than
+/// `E2BIG` alone needs, since each word is its own `execve` argument, but the whole wire rides in
+/// one SSH exec request and must fit the transport's packet limit. Do not relax this into a
+/// per-word check without also bounding the packet.
 pub const MAX_EXEC_COMMAND_BYTES: usize = 128 * 1024;
 
-/// Encode a command for the wire, refusing one that exceeds
-/// [`MAX_EXEC_COMMAND_BYTES`].
+/// Encodes a command for the wire, refusing one that reaches [`MAX_EXEC_COMMAND_BYTES`].
 ///
-/// Returns the encoded command when it fits, or an error naming the size and
-/// pointing large data at stdin or a file under `/workbench`.
+/// # Errors
+///
+/// Returns an error naming the size and pointing large data at stdin or a file under `/workbench`.
 pub fn checked_remote_command(command: &[String]) -> anyhow::Result<Option<String>> {
     let wire = remote_command(command);
     if let Some(wire) = wire.as_deref()
@@ -1311,8 +1206,6 @@ pub(crate) fn trace_env() -> (&'static str, String) {
 mod tests {
     use super::*;
 
-    /// A stale owner file (its owner gone, its lock free) is swept; one a
-    /// live process holds stays, as does anything that is not an owner file.
     #[test]
     fn stale_owner_locks_are_swept_and_held_ones_kept() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1336,17 +1229,12 @@ mod tests {
     }
     use std::path::PathBuf;
 
-    /// The dashboard's hold verbs: a release is one release line naming the
-    /// box on the control socket beside the ssh socket, a hold one hold
-    /// line, and a daemon with no control socket beside it (a native host)
-    /// is sent nothing.
     #[test]
     fn hold_box_name_beside_speaks_the_hold_verbs_on_the_control_socket() {
         use std::io::{BufRead as _, Write as _};
         let dir = tempfile::TempDir::new().unwrap();
         let ssh_sock = dir.path().join("ssh.sock");
 
-        // No control socket: nothing to connect to, nothing happens.
         hold_box_name_beside(&ssh_sock, "web", None, false);
 
         let listener =
@@ -1385,7 +1273,6 @@ mod tests {
         assert_eq!(hold.name, "api");
     }
 
-    /// A late answer prints exactly how the ask had already ended.
     #[test]
     fn late_answer_line_names_the_real_end() {
         use minimald_rpc::{AskCancelCause, AskLateEnd};
@@ -1424,8 +1311,7 @@ mod tests {
             args.iter()
                 .any(|a| a.starts_with("ProxyCommand=") && a.contains("proxy --socket"))
         );
-        // The proxy is told who it serves (lab scenario 732): without the
-        // flag a SIGKILLed `min` leaves the daemon socket open again.
+        // Without `--owner`, a SIGKILLed `min` leaves the daemon socket open.
         let owner = format!("--owner {}", std::process::id());
         assert!(
             args.iter()
@@ -1434,9 +1320,6 @@ mod tests {
         );
     }
 
-    /// The exec path (`wire: Some`) is not the relay's: its command carries
-    /// no stdio of its own (ssh inherits whatever the caller does not
-    /// override) and no `-tt` forces a pty.
     #[test]
     fn exec_path_keeps_inherited_stdio() {
         let sock = PathBuf::from("/tmp/x/providers/local-minimald0/ssh.sock");
@@ -1454,11 +1337,6 @@ mod tests {
         }
     }
 
-    /// `min session run` carries the task's resolved `env_vars` the way the
-    /// daemon's own channel does: each value under the task-env
-    /// prefix, the drop list and the resolved marker beside them, every one
-    /// set in ssh's environment and forwarded by a `SendEnv` that comes
-    /// before the host alias, where ssh reads options.
     #[test]
     fn task_run_command_forwards_the_resolved_task_env() {
         use minimald_rpc::taskenv::{TASK_ENV_DROP, TASK_ENV_PREFIX, TASK_ENV_RESOLVED};
@@ -1513,8 +1391,6 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("wire"));
     }
 
-    /// Every other ssh command carries no task env and no resolved marker:
-    /// the daemon keeps its older behaviour for them.
     #[test]
     fn attach_command_carries_no_task_env() {
         let sock = PathBuf::from("/tmp/x/providers/local-minimald0/ssh.sock");
@@ -1533,9 +1409,6 @@ mod tests {
         );
     }
 
-    /// Every attach bounds its connect and handshake with the shared deadline;
-    /// only the non-interactive exec path adds keepalives, so a peer that
-    /// stops answering ends the exec instead of hanging it.
     #[test]
     fn attach_command_bounds_the_handshake() {
         let sock = PathBuf::from("/tmp/x/providers/local-minimald0/ssh.sock");
@@ -1577,8 +1450,6 @@ mod tests {
         }
     }
 
-    /// ssh prints no status line on a clean close, on an interactive
-    /// attach and on an exec alike, and still prints its errors.
     #[test]
     fn ssh_command_quiets_ssh_status_lines() {
         let sock = PathBuf::from("/tmp/x/providers/local-minimald0/ssh.sock");
@@ -1605,8 +1476,6 @@ mod tests {
         }
     }
 
-    /// A named VM's socket nests under a per-name subdirectory, so the ssh
-    /// host is the VM name namespaced under the host name.
     #[test]
     fn attach_command_targets_a_named_vm_alias() {
         let sock = PathBuf::from("/tmp/x/providers/local-minvmd0/alpha/ssh.sock");
@@ -1640,16 +1509,11 @@ mod tests {
         );
     }
 
-    /// No command is the interactive shell: ssh gets no trailing argument at
-    /// all, and the daemon opens the session shell via `shell_request`.
     #[test]
     fn no_command_is_the_interactive_shell() {
         assert_eq!(remote_command(&[]), None);
     }
 
-    /// The `ssh host '...'` form the e2e and docs use: a lone argument is a
-    /// shell command, so `$PWD`, pipes and `;` still mean what they say when
-    /// the session's shell sees them.
     #[test]
     fn a_lone_argument_is_carried_as_a_shell_command() {
         let wire = remote_command(&["echo EXEC_OK $PWD".to_string()]).unwrap();
@@ -1661,10 +1525,6 @@ mod tests {
         );
     }
 
-    /// The bug: `min session exec s sh -c 'echo A B C'`. ssh's join let the far
-    /// shell re-split the `-c` argument, so `A` was eaten as `sh`'s `$0` and
-    /// only `B C` printed. Carried as an argv, the words arrive as data and
-    /// `echo A B C` stays one argument.
     #[test]
     fn a_multi_word_argv_survives_as_data() {
         let wire = remote_command(&["sh".to_string(), "-c".to_string(), "echo A B C".to_string()])
@@ -1679,9 +1539,6 @@ mod tests {
         );
     }
 
-    /// A session command that merely looks like one of the daemon's own is the
-    /// session's: nothing about `min ...` is special on the wire any more, so
-    /// the session's `min` binary is reachable.
     #[test]
     fn a_min_command_still_belongs_to_the_session() {
         let wire = remote_command(&["min --version".to_string()]).unwrap();
@@ -1693,13 +1550,8 @@ mod tests {
         );
     }
 
-    /// A command just under the limit encodes and passes the guard; one byte
-    /// over is refused with the size in the message, before any ssh command is
-    /// built.
     #[test]
     fn checked_remote_command_refuses_an_oversized_command() {
-        // A lone argument encodes as `min://shell <cmd>`; size the payload so
-        // the wire lands exactly on the boundary.
         let prefix_len = "min://shell ".len();
         let under = "x".repeat(MAX_EXEC_COMMAND_BYTES - prefix_len - 1);
         let wire = checked_remote_command(&[under]).unwrap().unwrap();
@@ -1720,9 +1572,6 @@ mod tests {
         assert!(msg.contains(&format!("{} bytes", MAX_EXEC_COMMAND_BYTES + 1)));
     }
 
-    /// The interactive attach path negotiates the session-key config: each
-    /// resolved key is set on the child env with a matching `SendEnv` option
-    /// so the daemon adopts the user's chord for that channel.
     #[test]
     fn attach_command_negotiates_session_keys_when_given() {
         let sock = PathBuf::from("/tmp/x/providers/local-minimald0/ssh.sock");
@@ -1774,8 +1623,6 @@ mod tests {
         }
     }
 
-    /// Passing no session keys (`None`) sets no session-key env vars and asks
-    /// ssh to forward none: exec channels have no detach chord.
     #[test]
     fn attach_command_omits_session_keys_when_none() {
         let sock = PathBuf::from("/tmp/x/providers/local-minimald0/ssh.sock");
@@ -1818,8 +1665,6 @@ mod tests {
         }
     }
 
-    /// A VM-backed host dir carries the guest's recorded host key, so
-    /// attach must verify against it rather than waive the check.
     #[test]
     fn host_key_opts_pin_to_an_adjacent_known_hosts() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1834,8 +1679,6 @@ mod tests {
         );
     }
 
-    /// No recorded host key yet (first boot): the check is waived rather
-    /// than failing the attach, and nothing is written to a real known_hosts.
     #[test]
     fn host_key_opts_waive_when_no_known_hosts() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1844,9 +1687,7 @@ mod tests {
         assert_eq!(hosts_file, "UserKnownHostsFile=/dev/null");
     }
 
-    /// ssh re-parses the option value as a config line, so the path must survive
-    /// its quote and backslash handling intact. These expectations were checked
-    /// against OpenSSH's own parser with `ssh -G`.
+    /// The expectations were checked against OpenSSH's own parser with `ssh -G`.
     #[test]
     fn ssh_opt_quote_escapes_backslashes_and_quotes() {
         let q = |s: &str| ssh_opt_quote(std::path::Path::new(s));
@@ -1856,12 +1697,9 @@ mod tests {
         assert_eq!(q("/st ate/known_hosts"), r#""/st ate/known_hosts""#);
         assert_eq!(q(r#"/st"ate/known_hosts"#), r#""/st\"ate/known_hosts""#);
         assert_eq!(q(r"/st\ate/known_hosts"), r#""/st\\ate/known_hosts""#);
-        // A trailing backslash must not escape the closing quote.
         assert_eq!(q(r"/state\"), r#""/state\\""#);
     }
 
-    /// The assembled option for a state dir carrying every character ssh's
-    /// parser treats specially.
     #[test]
     fn host_key_opts_pin_to_a_path_needing_escapes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1878,10 +1716,6 @@ mod tests {
         );
     }
 
-    /// BEP-083: the admit of a `host_ip` box carries its lane declaration,
-    /// and returns only once the VM host daemon answered it. This test does
-    /// not check the admit's order against the create: `activate_box` in
-    /// the `minimal` crate sends the admit after the create returns.
     #[test]
     fn host_ip_admission_carries_the_lane_and_waits_for_the_answer() {
         use std::io::{BufRead as _, Write as _};
@@ -1900,7 +1734,6 @@ mod tests {
                 reader.read_line(&mut line).unwrap();
                 let request: minimald_rpc::BoxControlRequest =
                     serde_json_lenient::from_str(line.trim()).unwrap();
-                // The daemon takes its time: the admit waits for it.
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 let minimald_rpc::BoxControlRequest::AdmitHostIpBox(admit) = request else {
                     panic!("the admit sends the admit verb, got {request:?}");

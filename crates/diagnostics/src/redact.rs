@@ -1,13 +1,5 @@
-//! Key-based redaction of secret-shaped values in structured data.
-//!
-//! Shared by the CLI-side diagnostic bundler and the daemon-side
-//! diagnostic RPC so both apply identical rules, over both formats the
-//! producers read (JSON and TOML), plus the process-environment masking
-//! both sides use for their `env.json`, the default-deny mask of an argv
-//! whose element boundaries are known ([`mask_argv`]) and the list scrub of
-//! free text ([`scrub_secrets`]). Redaction is deliberately
-//! conservative: false positives (masking a harmless value) are
-//! acceptable, false negatives (leaking a secret) are not.
+//! Redaction of secret-shaped values: JSON and TOML by key, process environments, argv lists and
+//! free text. It is conservative: masking a harmless value is acceptable, leaking a secret is not.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -31,17 +23,14 @@ const SENSITIVE_KEY_PARTS: &[&str] = &[
 
 /// Table/object names whose *entire* contents are environment-variable style
 /// user data and must be masked regardless of key names.
-/// `env_vars` is the one table a project or loadout file sets variables in.
 /// `vars` and `vars_lenient` stay for files that still use them.
 const ENV_TABLE_NAMES: &[&str] = &["env_vars", "vars", "vars_lenient", "env", "environment"];
 
 /// Returns true when a key looks like it names secret material.
 ///
-/// `public_key` is exempt (`public_key`, `wg_public_key` must survive
-/// redaction — mesh diagnostics depend on them), but only the `public_key`
-/// token itself: a key that pairs it with a sensitive marker
-/// (`public_key_token`, `private_public_key`) stays sensitive. Removing the
-/// exempt token before the marker scan keeps that fail-closed.
+/// `public_key` is exempt so mesh diagnostics keep WireGuard public keys, but only that token: a
+/// key that also holds a sensitive marker (`public_key_token`) stays sensitive, because the token
+/// is removed before the marker scan.
 pub fn is_sensitive_key(key: &str) -> bool {
     let stripped = key.to_ascii_lowercase().replace("public_key", "");
     SENSITIVE_KEY_PARTS
@@ -49,16 +38,13 @@ pub fn is_sensitive_key(key: &str) -> bool {
         .any(|part| stripped.contains(part))
 }
 
-/// Names a project prefix would admit but whose values are reported by name
-/// only, by every bundle producer: the telemetry exporter settings
-/// (`MINIMAL_OTEL_EXPORTER_OTLP_[TRACES_|LOGS_]ENDPOINT`, `..._HEADERS`, ...).
-/// An endpoint URL can carry userinfo or a token in its query, and a headers
-/// value is where a collector's `Authorization` or API key goes; neither name
-/// looks sensitive to the key-based rule.
+/// Name prefixes whose values every bundle producer reports by name only. The telemetry exporter
+/// settings can carry URL userinfo, a token or an `Authorization` header under names the key rule
+/// does not flag.
 pub const ENV_VALUE_DENYLIST_PREFIXES: &[&str] = &["MINIMAL_OTEL_EXPORTER_OTLP_"];
 
-/// Name suffixes whose values are reported by name only, whatever the prefix:
-/// an OTLP-style `*_HEADERS` value carries credentials as `key=value` pairs.
+/// Name suffixes whose values are reported by name only, whatever the prefix: an OTLP-style
+/// `*_HEADERS` value carries credentials.
 pub const ENV_VALUE_DENYLIST_SUFFIXES: &[&str] = &["_HEADERS"];
 
 /// Whether `name` is on the shared deny list ([`ENV_VALUE_DENYLIST_PREFIXES`],
@@ -74,16 +60,9 @@ pub fn is_env_value_denylisted(name: &str) -> bool {
             .any(|s| name.ends_with(s))
 }
 
-/// Resolves an env-var name against a caller-supplied allowlist of exact names
-/// and name prefixes, fail-closed: a sensitive-shaped name always loses, even
-/// when the allowlist admits it (`MINIMALD_TOKEN` matches a project prefix but
-/// must never leave the machine), and so does a name on the shared deny list
-/// ([`is_env_value_denylisted`]: the telemetry exporter settings).
-///
-/// The *mechanic* and the deny list are here so every bundle producer, the
-/// CLI and the daemon, resolves them the same way; the *data* — which names a
-/// given producer considers safe — stays with the caller, per this crate's
-/// mechanics-vs-policy split.
+/// Resolves an env-var name against an allowlist of exact names and prefixes, fail-closed: a
+/// sensitive-shaped name or a deny-listed one ([`is_env_value_denylisted`]) never matches, even
+/// when the allowlist admits it (`MINIMALD_TOKEN` matches a project prefix).
 #[must_use]
 pub fn is_env_value_allowlisted(name: &str, exact: &[&str], prefixes: &[&str]) -> bool {
     !is_sensitive_key(name)
@@ -109,10 +88,9 @@ pub fn redaction_placeholder(original: &Value) -> Value {
 
 /// Recursively masks sensitive values in `value` in place.
 ///
-/// A leaf is masked when its own key is sensitive per [`is_sensitive_key`],
-/// or when any ancestor was named like an env table ([`is_env_table_name`])
-/// or like secret material — inside those, every leaf is masked, so a
-/// `tokens` object can't smuggle its members out under harmless inner keys.
+/// Every leaf under a key that is sensitive ([`is_sensitive_key`]) or env-table-named
+/// ([`is_env_table_name`]) is masked, so a `tokens` object cannot leak members under harmless inner
+/// keys.
 pub fn redact_json(value: &mut Value) {
     redact_json_inner(value, false);
 }
@@ -140,30 +118,24 @@ fn redact_json_inner(value: &mut Value, mask_all: bool) {
     }
 }
 
-/// Parses `input` as TOML and masks sensitive values: any value whose key is
-/// sensitive per [`is_sensitive_key`], and *every* value inside tables named
-/// like env-var containers ([`is_env_table_name`]), e.g. a loadout's `[vars]`.
+/// Parses `input` as TOML and returns it re-serialized with sensitive values masked, by the same
+/// rules as [`redact_json`].
 ///
-/// Returns the re-serialized document. Comments and key ordering are not
-/// preserved — callers record that in the bundle manifest. Unparseable input
-/// is an error; callers must withhold the file rather than pass it through.
+/// Comments and key ordering are not preserved.
+///
+/// # Errors
+///
+/// Fails on unparseable input and when the masked output does not parse back. Callers must withhold
+/// the file rather than pass it through.
 pub fn redact_toml(input: &str) -> Result<String, toml::de::Error> {
     let table: toml::Table = input.parse()?;
     let mut value = toml::Value::Table(table);
     redact_toml_value(&mut value, false);
     let rendered = toml::to_string_pretty(&value).expect("re-serializing a just-parsed TOML value");
 
-    // Parsing back is not paranoia about our own masking — it is that the
-    // round trip is not guaranteed to survive. A document of deeply nested
-    // inline tables parses at one depth and re-serializes into a form that
-    // trips the parser's recursion limit, so `to_string_pretty` succeeds and
-    // the output is unreadable. Found by the `redact_roundtrip` fuzz target.
-    //
-    // Erroring keeps this function's contract consistent: unparseable input is
-    // already an error precisely so callers withhold the file rather than pass
-    // it through, and a bundle carrying TOML no consumer can read is the same
-    // failure one step later. Costs a second parse of a config-sized file on a
-    // path that runs when a support bundle is built.
+    // The round trip is not guaranteed: deeply nested inline tables parse, then re-serialize into a
+    // form that exceeds the parser's recursion limit, so `to_string_pretty` succeeds on unreadable
+    // output. Erroring here keeps callers from bundling TOML no consumer can read.
     rendered.parse::<toml::Table>()?;
     Ok(rendered)
 }
@@ -204,14 +176,11 @@ fn toml_placeholder(original: &toml::Value) -> toml::Value {
     toml::Value::String(format!("<redacted:len={len}>"))
 }
 
-/// The process environment with every value the caller's policy does not
-/// explicitly allow masked to `<redacted:len=N>` (N = the OS value's byte
-/// length, so size-related issues stay diagnosable). Names are always
-/// recorded; only values are masked.
+/// The process environment with every value the policy does not allow masked to `<redacted:len=N>`,
+/// N the byte length of the OS value. Names are always recorded.
 ///
-/// Enumerates via `vars_os`, never `vars` — the latter panics on a
-/// non-UTF-8 name or value, and a panic inside a collector aborts the whole
-/// run with an unfinalized archive.
+/// Enumerates via `vars_os` because `vars` panics on a non-UTF-8 name or value, and a panic inside
+/// a collector aborts the run with an unfinalized archive.
 pub fn masked_process_env(is_value_allowed: impl Fn(&str) -> bool) -> BTreeMap<String, String> {
     std::env::vars_os()
         .map(|(name_os, value_os)| {
@@ -228,32 +197,11 @@ pub fn masked_process_env(is_value_allowed: impl Fn(&str) -> bool) -> BTreeMap<S
 
 /// Masks credential-shaped tokens in free text, fail-closed per token.
 ///
-/// Returns `Cow::Borrowed` when nothing was changed, so callers can skip
-/// re-encoding when the input was clean. The scrubber targets:
-///
-/// - `Authorization:` / `Proxy-Authorization:` header values (the credential
-///   after `Bearer`, `Basic`, or `token`).
-/// - The value of a header whose name names a credential as an attribute key
-///   does ([`is_credential_attribute_key`]): `X-Api-Key: v`, `PRIVATE-TOKEN:v`
-///   and `Cookie: a=b; c=d` inside a shell line. The argv element rule
-///   ([`scrub_argv`]) reads a header's name the same way.
-/// - URL userinfo (`scheme://<redacted>@host`).
-/// - Well-known token prefixes: `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
-///   `github_pat_`, `sk-`, `xoxa-`, `xoxb-`, `xoxp-`, `AKIA` + 16 hex.
-/// - `key=value` pairs whose key trips [`is_sensitive_key`], including a
-///   quoted value (`PASSWORD='two words'`, or `PASSWORD=\"x\"` inside a
-///   JSON-encoded argv).
-/// - The value after a long flag whose name trips [`is_sensitive_key`]
-///   (`--password hunter2`).
-///
-/// A header's or a pair's value that opens with a quote runs to its closing
-/// quote. One inside a quoted string (`-d 'password=two words'`,
-/// `-H "Cookie: a=b; c=d"`, an element of a JSON-encoded argv) runs to that
-/// string's closing quote. Any other value is one word: free text shows no
-/// other bound, and in a shell line an unquoted value is one word.
-///
-/// The placeholder reuses [`redaction_placeholder`]'s format so every
-/// redacted value in a bundle reads consistently.
+/// Returns `Cow::Borrowed` when nothing changed. Masks `Authorization` header values, values of
+/// headers under a credential name ([`is_credential_attribute_key`]), URL userinfo, well-known
+/// token prefixes, and `key=value` pairs and `--flag value` pairs whose key trips
+/// [`is_sensitive_key`]. A value that opens with a quote, or sits inside a quoted string, runs to
+/// that closing quote, and any other value is one word. Scrubbing the output again changes nothing.
 pub fn scrub_secrets(input: &str) -> Cow<'_, str> {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
@@ -269,9 +217,7 @@ pub fn scrub_secrets(input: &str) -> Cow<'_, str> {
             continue;
         }
         changed = true;
-        // Copy the safe prefix up to the match.
         output.push_str(&rest[..pos.start]);
-        // Emit the redacted placeholder.
         let len = original_len(matched);
         output.push_str(&format!("<redacted:len={len}>"));
         rest = &rest[pos.end..];
@@ -285,19 +231,16 @@ pub fn scrub_secrets(input: &str) -> Cow<'_, str> {
     }
 }
 
-/// Byte range of a credential-shaped token found in `input`.
 struct CredentialMatch {
     start: usize,
     end: usize,
 }
 
-/// Scans `input` for the leftmost credential-shaped token and returns its
-/// byte range, or `None` when the input is clean.
+/// Finds the leftmost credential-shaped token in `input`, the longest on a tie.
 ///
-/// Every finder is consulted and the leftmost match wins (the longest, on a
-/// tie). [`scrub_secrets`] copies everything before the match verbatim, so
-/// taking the first finder that matches anywhere would let an earlier
-/// credential of a different shape through unscrubbed.
+/// Every finder is consulted because [`scrub_secrets`] copies the text before the match verbatim,
+/// so taking the first finder that matches anywhere could pass an earlier credential of another
+/// shape.
 fn find_next_credential(input: &str) -> Option<CredentialMatch> {
     [
         find_auth_header(input),
@@ -328,13 +271,9 @@ fn token_len(s: &str) -> usize {
 
 /// Offset and length of the value at the start of `s`.
 ///
-/// A value opening with a quote, optionally backslash-escaped as in a
-/// JSON-encoded argv (`\"x\"`), runs from after that quote to its match:
-/// for an escaped opening quote, the next escaped quote of the same kind
-/// that is not itself a shell-escaped quote (`\\\"`);
-/// otherwise the next quote of the same kind that is not escaped. An
-/// unclosed quote runs to the end of input, so a cut-off value is still
-/// masked. Any other value is a [`token_len`] token.
+/// A value opening with a quote, optionally backslash-escaped as in a JSON-encoded argv (`\"x\"`),
+/// runs to its matching quote. An unclosed quote runs to the end of input, so a cut-off value is
+/// still masked. Any other value is a [`token_len`] token.
 fn value_span(s: &str) -> (usize, usize) {
     let escaped = s.starts_with('\\') && s[1..].starts_with(['\'', '"']);
     let open = usize::from(escaped);
@@ -380,7 +319,6 @@ fn find_auth_header(input: &str) -> Option<CredentialMatch> {
             let rest = &input[after_header..];
             let rest_lower = &lower[after_header..];
 
-            // Skip whitespace between `:` and the scheme.
             let scheme_start = rest.len() - rest.trim_start().len();
             let scheme_len = ["bearer", "basic", "token"]
                 .into_iter()
@@ -403,24 +341,14 @@ fn find_auth_header(input: &str) -> Option<CredentialMatch> {
         })
 }
 
-/// Matches the value of a header inside free text, such as a shell line, whose
-/// name names a credential as an attribute key does
-/// ([`is_credential_attribute_key`]), the test the argv element rule applies
-/// to a header that is a whole element ([`scrub_argv_element`]).
+/// Matches the value of a header inside free text, such as a shell line, whose name is a credential
+/// attribute key ([`is_credential_attribute_key`]).
 ///
-/// The name is the run of ASCII letters, digits, `-` and `_` that ends at a
-/// `:`, with spaces or tabs allowed before the `:`. So `X-Api-Key: v`,
-/// `x-api-key:v`, `X-Api-Key : v`, `-HX-Api-Key: v` (the run is
-/// `-HX-Api-Key`) and `--header=X-Api-Key: v` (the run is `X-Api-Key`) are
-/// headers. The run must not follow a `:`, `/` or `@`, and the `:` must not
-/// open `::` or `//`: a log target (`minimald::auth: ...`), a URL's host and
-/// port (`https://keyhost:8080`) and a URL's userinfo are not headers.
-///
-/// The value starts after the `:` and the spaces or tabs after it, and after
-/// an `Authorization` scheme word (`Bearer`, `Basic`, `token`) followed by a
-/// space, so the scheme stays readable as [`find_auth_header`] keeps it. It
-/// ends as [`value_bounds`] states: at the closing quote when the header sits
-/// inside quotes (`-H 'Cookie: a=b; c=d'`), else after one word.
+/// The name is the run of ASCII letters, digits, `-` and `_` before a `:`, with spaces or tabs
+/// allowed before the `:`. The run must not follow a `:`, `/` or `@`, and the `:` must not open
+/// `::` or `//`, so a log target (`minimald::auth: ...`), a URL's host and port and a URL's
+/// userinfo are not headers. An `Authorization` scheme word stays readable ([`find_auth_header`]).
+/// The value ends as [`value_bounds`] states.
 fn find_credential_header(input: &str) -> Option<CredentialMatch> {
     let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     input.match_indices(':').find_map(|(colon, _)| {
@@ -449,24 +377,16 @@ fn find_credential_header(input: &str) -> Option<CredentialMatch> {
     })
 }
 
-/// The byte range of the value that starts at `start` in free text, where
-/// `word_end` ends the name the value belongs to (a key's `=`, a header's
-/// name). The rule both [`find_sensitive_key_value`] and
-/// [`find_credential_header`] apply:
+/// The byte range of the value that starts at `start` in free text, where `word_end` ends the name
+/// the value belongs to (a key's `=`, a header's name).
 ///
-/// - a value that opens with its own quote, raw or backslash-escaped, runs
-///   to that quote's match ([`value_span`]);
-/// - a value inside a quoted string, whose opening quote stands between the
-///   whitespace before the name and the name and is still open at the name
-///   ([`quoted_end`]), runs to the closing quote, spaces and all:
-///   `-d 'password=two words'`, `-H "X-Api-Key: two words"`;
-/// - any other value is one word, to the next whitespace or quote.
+/// A value that opens with its own quote runs to that quote's match ([`value_span`]). A value
+/// inside a quoted string that is still open at the name ([`quoted_end`]) runs to the closing
+/// quote, spaces and all: `-d 'password=two words'`. Any other value is one word, because a shell
+/// splits a line at whitespace.
 ///
-/// Free text has no element boundary. A quote is the one bound it shows, and
-/// an unquoted value in a shell line is one word, because the shell splits
-/// the line at whitespace. A JSON string is a quoted string here, so a shell
-/// line that is one element of a JSON-encoded argv loses everything after a
-/// sensitive `=` to the element's end.
+/// A JSON string counts as a quoted string, so a shell line that is one element of a JSON-encoded
+/// argv loses everything after a sensitive `=` to the element's end.
 fn value_bounds(input: &str, word_end: usize, start: usize) -> (usize, usize) {
     let rest = &input[start..];
     let opens_quote = rest.starts_with(['\'', '"'])
@@ -493,11 +413,9 @@ fn scheme_len(s: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// The end of the quoted string a header at `name_start` sits in, when the
-/// last quote between the whitespace before the name and the name, raw or
-/// backslash-escaped, is still open at the name; `None` otherwise. The
-/// string ends where [`value_span`] closes it, which is at or before the
-/// value's start when the quoted header has no value.
+/// The end of the quoted string a header at `name_start` sits in, or `None` when no quote before
+/// the name is still open at it. The string ends where [`value_span`] closes it, which is at or
+/// before the value's start when the quoted header has no value.
 fn quoted_end(input: &str, name_start: usize) -> Option<usize> {
     let word_start = input[..name_start]
         .char_indices()
@@ -525,7 +443,6 @@ fn find_url_userinfo(input: &str) -> Option<CredentialMatch> {
         let start = idx + sep.len();
         let word = &input[start..start + token_len(&input[start..])];
         let at = word.rfind('@')?;
-        // Must contain a colon (user:password).
         word[..at].contains(':').then_some(CredentialMatch {
             start,
             end: start + at,
@@ -568,7 +485,6 @@ fn find_known_token(input: &str) -> Option<CredentialMatch> {
         })
     });
 
-    // AKIA + 16 uppercase alphanumerics (AWS access key).
     let aws = input.match_indices("AKIA").find_map(|(pos, _)| {
         let key = input.get(pos + 4..pos + 4 + 16)?;
         (at_word_start(pos)
@@ -644,20 +560,12 @@ fn find_sensitive_flag_value(input: &str) -> Option<CredentialMatch> {
     None
 }
 
-/// Scrubs an argv whose element boundaries are known with the list of
-/// secret shapes, one element at a time: the rule the daemon's own log
-/// writes the argv of an exec request with. Each element stays one element,
-/// so the result has the length of `argv`.
+/// Scrubs an argv whose element boundaries are known, one element at a time, so the result has the
+/// length of `argv`.
 ///
-/// The element after a sensitive flag (`--token`, `-password`) is masked
-/// whole. An assignment under a sensitive name (`-password=two words`)
-/// keeps its name and loses its whole value, and so does a header under a
-/// sensitive name (`X-Api-Key: v`). Any other element is scrubbed as free
-/// text with [`scrub_secrets`]. A value that is exactly a redaction
-/// placeholder is left as it is, so scrubbing twice equals scrubbing once.
-///
-/// A bundle does not use this list for an argv: it masks one by default
-/// with [`mask_argv`] (spec 10 R5.6).
+/// The element after a sensitive flag is masked whole. An assignment or a header under a sensitive
+/// name keeps its name and loses its whole value. Any other element goes through [`scrub_secrets`].
+/// Scrubbing twice equals scrubbing once. A bundle masks an argv with [`mask_argv`] instead.
 #[must_use]
 pub fn scrub_argv<S: AsRef<str>>(argv: &[S]) -> Vec<Cow<'_, str>> {
     let mut after_sensitive_flag = false;
@@ -671,44 +579,23 @@ pub fn scrub_argv<S: AsRef<str>>(argv: &[S]) -> Vec<Cow<'_, str>> {
         .collect()
 }
 
-/// Scrubs one true argv element. `after_sensitive_flag` says the element
-/// before it is a [sensitive flag](is_sensitive_flag).
+/// Scrubs one true argv element. `after_sensitive_flag` says the element before it is a [sensitive
+/// flag](is_sensitive_flag).
 ///
-/// - After a sensitive flag (`--token`, then this element), the whole
-///   element is masked, unless it is a long flag itself (`--verbose`).
-/// - An assignment under a sensitive name keeps its name and has its whole
-///   value masked, spaces included. The rule: an element is such an
-///   assignment when, at one of its `=`, the text before it holds no
-///   whitespace, `:`, `/` or `@` and is a sensitive key ([`is_sensitive_key`]),
-///   and its value is everything after the first such `=`. So
-///   `-password=two words`, `-Dpassword=x`, `db.password=x` and
-///   `--env=API_TOKEN=x` are assignments, and a URL, a path, a header or a
-///   shell line is not. The name it keeps goes to [`scrub_secrets`], so a
-///   known token in it is masked too.
-/// - A header under a sensitive name keeps its name, its `:` and one space
-///   after it, and has everything after them masked as one value. The rule:
-///   an element is such a header when the text before its first `:` is not
-///   empty, holds no whitespace, `=`, `/` or `@`, and names a credential as
-///   an attribute key does ([`is_credential_attribute_key`]). So
-///   `X-Api-Key: v`, `X-Auth-Token: v`, `PRIVATE-TOKEN: v`, `Cookie: a=b`
-///   and `Authorization: Bearer v` (scheme and credential together) are
-///   such headers, and a URL (`https://...`), a drive path (`C:\x`) or a
-///   `name:value` under any other name is not. The name it keeps goes to
-///   [`scrub_secrets`].
-/// - A header given as the value of a flag in one element keeps the flag,
-///   its `=` and the header's name, and has the header's value masked as
-///   above. The rule: the element starts with `-`, the text before its first
-///   `=` holds no whitespace, `:`, `/` or `@`, and the text after that `=` is
-///   such a header. So `--header=X-Api-Key: v`, `-H=Cookie: a=b` and
-///   `--header=Authorization: Bearer v` are masked, and `--url=https://...`
-///   and `--time=12:30` are not. An assignment under a sensitive flag name
-///   (`--token=a:b`) is an assignment, as the rule before this one states.
-/// - Any other element goes to [`scrub_secrets`] whole, which masks the
-///   userinfo of a URL, the value of a header under a credential name inside
-///   a longer line and the known token shapes in it.
+/// - After a sensitive flag, the whole element is masked, unless it is a long flag itself.
+/// - An assignment under a sensitive name (`-password=two words`, `db.password=x`) keeps its name
+///   and has its whole value masked, spaces included. The name before the `=` holds no whitespace,
+///   `:`, `/` or `@`, so a URL, a path, a header or a shell line is not an assignment.
+/// - A header under a credential name ([`is_credential_attribute_key`]) keeps its name, its `:` and
+///   one space, and has the rest masked as one value. The name holds no whitespace, `=`, `/` or
+///   `@`, so a URL (`https://...`) or a drive path (`C:\x`) is not a header.
+/// - A header given as the value of a flag (`--header=X-Api-Key: v`) keeps the flag, its `=` and
+///   the header's name. An assignment under a sensitive flag name (`--token=a:b`) stays an
+///   assignment.
+/// - Any other element goes to [`scrub_secrets`] whole.
 ///
-/// A value that is exactly a redaction placeholder is left as it is, so
-/// scrubbing twice equals scrubbing once.
+/// The name an assignment or header keeps also goes to [`scrub_secrets`]. A value that is already a
+/// redaction placeholder is left as it is.
 fn scrub_argv_element(after_sensitive_flag: bool, arg: &str) -> Cow<'_, str> {
     if after_sensitive_flag && !is_long_flag(arg) && !is_redaction_placeholder(arg) {
         return Cow::Owned(placeholder(arg));
@@ -731,7 +618,6 @@ fn is_sensitive_flag(arg: &str) -> bool {
         })
 }
 
-/// True for `--` followed by a letter or digit: the start of a long flag.
 fn is_long_flag(arg: &str) -> bool {
     arg.strip_prefix("--")
         .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphanumeric()))
@@ -855,50 +741,32 @@ fn placeholder(text: &str) -> String {
     format!("<redacted:len={}>", original_len(text))
 }
 
-/// The words [`mask_argv`] keeps as a value (spec 10 R5.7), matched exactly
-/// and case-sensitively: seven public answers, so one tells under 3 bits.
+/// The words [`mask_argv`] keeps as a value, matched exactly and case-sensitively: seven public
+/// answers, so one tells under 3 bits.
 const KEPT_VALUE_WORDS: &[&str] = &["-", "true", "false", "yes", "no", "on", "off"];
 
-/// The most ASCII digits an integer [`mask_argv`] keeps as a value may have,
-/// after an optional leading `-` (spec 10 R5.7). Leading zeros count as
-/// written (`007`, `-01`), so the kept strings are 2,220 in all and one
-/// tells under 12 bits.
+/// The most ASCII digits an integer [`mask_argv`] keeps as a value may have, after an optional
+/// leading `-`. Leading zeros count as written (`007`, `-01`), so the kept strings are 2,220 in all
+/// and one tells under 12 bits.
 const KEPT_INTEGER_DIGITS_MAX: usize = 3;
 
-/// The most bytes a long flag name [`mask_argv`] keeps may have after its
-/// `--` (spec 10 R5.6): `--[a-z0-9][a-z0-9-]{0,31}`.
+/// The most bytes a long flag name [`mask_argv`] keeps may have after its `--`:
+/// `--[a-z0-9][a-z0-9-]{0,31}`.
 const FLAG_NAME_LEN_MAX: usize = 32;
 
-/// The element after which [`mask_argv`] reads every element as a value
-/// (spec 10 R5.6).
+/// The element after which [`mask_argv`] reads every element as a value.
 const END_OF_FLAGS: &str = "--";
 
-/// Masks an argv whose element boundaries are known, for a bundle (spec 10
-/// R5.6, R5.7). It is default-deny: an element, or a part of one, is kept
-/// only when it is provably one of these shapes, and everything else becomes
-/// `<redacted:len=N>`:
+/// Masks an argv whose element boundaries are known, keeping only provably harmless shapes.
 ///
-/// - element 0, the command name, after the free-text scrub
-///   ([`scrub_secrets`]);
-/// - a long flag name, `--[a-z0-9][a-z0-9-]{0,31}` that the free-text scrub
-///   leaves unchanged; for `--name=value` the name and its `=` are kept and
-///   the value is judged alone;
-/// - a short flag `-X`, `X` one ASCII letter; for `-Xrest` the `-X` is
-///   kept and `rest` is masked whole. `-` and a digit open a number, not a
-///   flag: `-7` is a value kept as an integer, and `-1234` is masked whole;
-/// - `--`, after which every element is a value;
-/// - a value: an integer of 1 to 3 ASCII digits with an optional leading
-///   `-`, or exactly one of `-`, `true`, `false`, `yes`, `no`, `on`, `off`.
+/// It is default-deny: the command (after the free-text scrub), a lowercase long flag name, a short
+/// flag `-X`, `--`, an integer of up to 3 digits and a few words (`true`, `no`, `-`) are kept, and
+/// everything else becomes `<redacted:len=N>`. The result has as many elements as `argv`, and
+/// masking it again changes nothing.
 ///
-/// A shell script given as an element (the script of `sh -c`) is a value
-/// and is masked whole, as is a path, a host, a subcommand or a box name.
-/// The result has as many elements as `argv`, and masking it again changes
-/// nothing.
-///
-/// Two kept positions are not small sets and stay residual risk: a secret
-/// typed as a lowercase flag name, and a secret typed as the command. A
-/// third is small and stated: a value that opens with `-` and a letter
-/// shows that letter, as the short flag it may be.
+/// Two kept positions are not small sets and stay residual risk: a secret typed as a lowercase flag
+/// name, and a secret typed as the command. A value that opens with `-` and a letter shows that
+/// letter, as the short flag it may be.
 #[must_use]
 pub fn mask_argv<S: AsRef<str>>(argv: &[S]) -> Vec<Cow<'_, str>> {
     let mut after_end_of_flags = false;
@@ -920,8 +788,6 @@ pub fn mask_argv<S: AsRef<str>>(argv: &[S]) -> Vec<Cow<'_, str>> {
         .collect()
 }
 
-/// One element of an argv before [`END_OF_FLAGS`], other than the command,
-/// masked as [`mask_argv`] states.
 fn mask_flag_or_value(arg: &str) -> Cow<'_, str> {
     if is_kept_value(arg) {
         return Cow::Borrowed(arg);
@@ -951,7 +817,6 @@ fn mask_flag_or_value(arg: &str) -> Cow<'_, str> {
     mask_value(arg)
 }
 
-/// `value` when [`is_kept_value`] keeps it, its placeholder otherwise.
 fn mask_value(value: &str) -> Cow<'_, str> {
     if is_kept_value(value) {
         Cow::Borrowed(value)
@@ -960,9 +825,8 @@ fn mask_value(value: &str) -> Cow<'_, str> {
     }
 }
 
-/// True for a value [`mask_argv`] keeps (spec 10 R5.7): exactly one of
-/// [`KEPT_VALUE_WORDS`], or an integer of 1 to [`KEPT_INTEGER_DIGITS_MAX`]
-/// ASCII digits with an optional leading `-`. `+7`, `1e3`, full-width
+/// True for a value [`mask_argv`] keeps: exactly one of [`KEPT_VALUE_WORDS`], or an integer of 1 to
+/// [`KEPT_INTEGER_DIGITS_MAX`] ASCII digits with an optional leading `-`. `+7`, `1e3`, full-width
 /// digits, `True` and `ON` are not kept.
 fn is_kept_value(value: &str) -> bool {
     let digits = value.strip_prefix('-').unwrap_or(value);
@@ -971,11 +835,10 @@ fn is_kept_value(value: &str) -> bool {
             && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// True for the name of a long flag [`mask_argv`] keeps, the text after its
-/// `--` (spec 10 R5.6): 1 to [`FLAG_NAME_LEN_MAX`] bytes of ASCII lowercase
-/// letters, digits and `-`, opening with a letter or a digit, that the
-/// free-text scrub leaves unchanged, so a name that is a known token
-/// (`sk-...`, `xoxb-...`) is masked.
+/// True for the name of a long flag [`mask_argv`] keeps, the text after its `--`: 1 to
+/// [`FLAG_NAME_LEN_MAX`] bytes of ASCII lowercase letters, digits and `-`, opening with a letter or
+/// a digit, that the free-text scrub leaves unchanged, so a name that is a known token (`sk-...`,
+/// `xoxb-...`) is masked.
 fn is_kept_long_flag(name: &str) -> bool {
     let lower_or_digit = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     match name.as_bytes().split_first() {
@@ -1000,34 +863,17 @@ const TASK_RUN_OWNS_BOX: &str = "--owns-box ";
 /// The modes an exec request names, kept in a masked exec record.
 const EXEC_MODES: &[&str] = &["attached", "tty", "detached"];
 
-/// The field the daemon's exec record carries its command in: a member of
-/// its `exec request` log record (and of every record its `exec` span
-/// encloses, span fields being hoisted), and an attribute of the span in the
-/// telemetry spool (spec 10 R5.9).
+/// The field the daemon's exec record carries its command in: a member of its `exec request` log
+/// record (and of every record its `exec` span encloses, span fields being hoisted), and an
+/// attribute of the span in the telemetry spool.
 const EXEC_COMMAND_FIELD: &str = "command";
 
-/// The daemon's exec record, the command of an exec request, masked for a
-/// bundle by the argv rule (spec 10 R5.9). The request is parsed back to its
-/// argv in the forms the daemon logs, a port of the wire format
-/// `minimald-rpc` defines (this crate does not depend on it; a test in
-/// `minimald` holds the two together):
+/// Masks the command of the daemon's exec record for a bundle by the argv rule.
 ///
-/// - `min://argv <list>`: the list is masked by [`mask_argv`];
-/// - `min://exec <object>`: its `argv` is masked by [`mask_argv`], its
-///   `mode` kept when it names a mode and its `timeout_secs` judged as a
-///   value; any other member masks the payload whole;
-/// - `min://task/run [--owns-box ]<payload>`: a framed payload `[task,
-///   args]` or `[task, args, cwd]` is masked as the argv `[task, args...]`,
-///   with the cwd judged as a value; a bare payload is a task name, kept as
-///   a command is, unless it holds whitespace: that is a command line with
-///   no boundaries, masked whole;
-/// - `min://exec/attach`, `/output` and `/wait <id>`: the id is kept when
-///   it is UUID-shaped.
-///
-/// Any other form (a shell command, a package build, a check, an unknown
-/// tag) and a payload that does not parse have their payload masked whole,
-/// and a command outside the scheme is a shell line, masked whole. Masking
-/// twice equals masking once.
+/// The request is parsed back to its argv in the forms the daemon logs, a port of the wire format
+/// `minimald-rpc` defines. This crate does not depend on that crate, and a test in `minimald` holds
+/// the two together. Any other form, a payload that does not parse and a command outside the
+/// `min://` scheme are masked whole. Masking twice equals masking once.
 #[must_use]
 pub fn mask_exec_command(command: &str) -> Cow<'_, str> {
     let masked = masked_exec_command(command);
@@ -1173,11 +1019,11 @@ fn is_uuid_shaped(text: &str) -> bool {
         })
 }
 
-/// One line of a daemon log tail with the daemon's exec record masked by
-/// [`mask_exec_command`] (spec 10 R5.9): a JSON record's string members
-/// named `command`, wherever they sit. A line that is not JSON, or holds no
-/// such member, is returned as it is; it stays free text for
-/// [`scrub_secrets`] (R5.8).
+/// Masks the daemon's exec record in one daemon log line: a JSON record's string members named
+/// `command`, wherever they sit.
+///
+/// A line that is not JSON, or holds no such member, is returned as it is and stays free text for
+/// [`scrub_secrets`].
 #[must_use]
 pub fn mask_exec_record_line(line: &str) -> Cow<'_, str> {
     if !line.contains(EXEC_COMMAND_FIELD) {
@@ -1263,12 +1109,13 @@ pub const EXPORTER_HEADER_VARS: &[&str] = &[
 /// scrub ([`scrub_secrets`]).
 pub const HEADER_VALUE_MIN: usize = 8;
 
-/// Every exporter header value configured in the variables `var` gives
-/// ([`EXPORTER_HEADER_VARS`], each `name=value[,name=value...]`), as written
-/// and percent-decoded, plus each whitespace-separated part of the decoded
-/// value (the bare `<token>` of `Bearer%20<token>`, which a record can hold
-/// without its scheme word), each at least [`HEADER_VALUE_MIN`] bytes long,
-/// longest first so a value that contains another is replaced whole.
+/// Every exporter header value that `var` gives for the names in [`EXPORTER_HEADER_VARS`] (each
+/// `name=value[,name=value...]`), as written and percent-decoded, plus each whitespace-separated
+/// part of the decoded value, each at least [`HEADER_VALUE_MIN`] bytes long, longest first so a
+/// value that contains another is replaced whole.
+///
+/// The parts cover the bare `<token>` of `Bearer%20<token>`, which a record can hold without its
+/// scheme word.
 pub fn exporter_header_values(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in EXPORTER_HEADER_VARS {
@@ -1296,18 +1143,13 @@ fn order_header_values(mut values: Vec<String>) -> Vec<String> {
     values
 }
 
-/// The header values to scrub from one spool file: the
-/// `collector`'s own `base` set, plus the exporter header values of the
-/// process that wrote the file, when that is known. mlog names a spool file
-/// `<service>-<pid>-<start_ms>[-<n>].jsonl`; while that pid is a live process
-/// whose environment this process may read (same user: `/proc/<pid>/environ`
-/// on Linux, `sysctl(KERN_PROCARGS2)` on macOS), its
-/// [`EXPORTER_HEADER_VARS`] count too. So a header that minvmd or the daemon
-/// was started with, and the shell running `min bug` lacks, is still found.
-/// A reused pid only adds values to replace, never removes one. On another
-/// OS, for a producer that has exited, or one whose environment the kernel
-/// refuses to show, the set is `base`, and the key-name rule in
-/// [`scrub_spool_line`] is what stands.
+/// The header values to scrub from one spool file: `base`, plus the exporter header values of the
+/// process that wrote the file when it is still running and its environment can be read.
+///
+/// The writer's pid comes from the file name (`<service>-<pid>-<start_ms>[-<n>].jsonl`). The
+/// environment is read from `/proc/<pid>/environ` on Linux and `sysctl(KERN_PROCARGS2)` on macOS,
+/// for a process of the same user. A reused pid only adds values to replace. Otherwise the set is
+/// `base` and the key-name rule in [`scrub_spool_line`] is what stands.
 #[must_use]
 pub fn spool_file_header_values(file_name: &str, base: &[String]) -> Vec<String> {
     let mut out = base.to_vec();
@@ -1341,12 +1183,10 @@ fn process_exporter_header_values(pid: u32) -> Vec<String> {
 }
 
 /// The exporter header values in the environment process `pid` started with
-/// (`sysctl(KERN_PROCARGS2)`, which the kernel answers for a process of the
-/// same user), empty when it cannot be read. The kernel withholds the
-/// environment of Apple's platform binaries (`/bin/sh`, `/bin/sleep`; only
-/// their arguments come back), which are no telemetry producers; minimal's
-/// own binaries, ad hoc or hardened-runtime signed, show theirs (measured on
-/// macOS 26.6).
+/// (`sysctl(KERN_PROCARGS2)`, which the kernel answers for a process of the same user), empty when
+/// it cannot be read. The kernel withholds the environment of Apple's platform binaries (`/bin/sh`,
+/// `/bin/sleep`; only their arguments come back), which are no telemetry producers. Minimal's own
+/// binaries, ad hoc or hardened-runtime signed, show theirs.
 #[cfg(target_os = "macos")]
 fn process_exporter_header_values(pid: u32) -> Vec<String> {
     let Some(args) = procargs2(pid) else {
@@ -1440,7 +1280,6 @@ fn procargs2_environ(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
         .and_then(|n| usize::try_from(n).ok());
     let rest = argc.and(buf.get(4..)).unwrap_or_default();
     let mut strings = rest.split(|b| *b == 0);
-    // The executable path, then its NUL padding.
     strings.next();
     let mut strings = strings.skip_while(|s| s.is_empty());
     for _ in 0..argc.unwrap_or(0) {
@@ -1474,31 +1313,21 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// One spool line made safe to bundle, before the free-text
-/// [`scrub_secrets`] runs over it as over any log line:
+/// Makes one spool line safe to bundle, before the free-text [`scrub_secrets`] runs over it.
 ///
-/// - each of `header_values` ([`exporter_header_values`]) is replaced
-///   wherever it appears, so an exporter header value never travels even
-///   when a span recorded it under a harmless name;
-/// - the line is read as OTLP/JSON, and an attribute (`{"key": k, "value":
-///   v}`) whose `k` trips [`is_credential_attribute_key`] (a secret-shaped
-///   or header-like name) has its `v` replaced by a placeholder string
-///   value. Free text cannot see these, as the value sits apart from its
-///   name;
-/// - the daemon's exec record, the `command` attribute of its `exec` span,
-///   is masked by the argv rule ([`mask_exec_command`], spec 10 R5.9);
-/// - a line that is not JSON (the torn first line of a tail cap, a torn
-///   write) is withheld whole: it cannot be read as attributes, so it
-///   cannot be scrubbed as them.
+/// Each of `header_values` is replaced wherever it appears. The line is read as OTLP/JSON, and the
+/// value of an attribute whose key trips [`is_credential_attribute_key`] is replaced, because free
+/// text cannot see a value that sits apart from its name. The `command` attribute of the daemon's
+/// `exec` span is masked by [`mask_exec_command`]. A line that is not JSON, such as a torn write,
+/// is withheld whole.
 pub fn scrub_spool_line<'a>(line: &'a str, header_values: &[String]) -> Cow<'a, str> {
     if line.trim().is_empty() {
         return Cow::Borrowed(line);
     }
-    // Parse first, then replace the header values inside the JSON's strings:
-    // a replacement on the raw text turned a bare JSON number that happened
-    // to equal an all-digit value (`{"intValue":12345678}`) into invalid JSON,
-    // and the whole record was withheld. Parsed strings are unescaped, so a
-    // value with `"` or `\` is found in the one form it has here.
+    // Replace header values inside the parsed strings, not in the raw text: raw replacement turns
+    // a bare JSON number equal to an all-digit value (`{"intValue":12345678}`) into invalid JSON.
+    // Parsed strings are unescaped, so a value with `"` or `\` is found in the one form it has
+    // here.
     let Ok(mut json) = serde_json_lenient::from_str::<Value>(line) else {
         return Cow::Owned(format!(
             "<spool line withheld: not JSON, len={}>",
@@ -1608,10 +1437,6 @@ mod tests {
     use super::*;
     use serde_json_lenient::json;
 
-    /// A bare JSON number equal to an all-digit header value is not a
-    /// credential: the record survives intact, while the same digits in a
-    /// string are replaced (the raw-text replacement used to corrupt the
-    /// number and withhold the whole line).
     #[test]
     fn an_all_digit_header_value_does_not_corrupt_a_json_number() {
         let values = vec!["12345678".to_owned()];
@@ -1623,8 +1448,6 @@ mod tests {
         assert!(out.contains("<redacted:len=8>"), "{out}");
     }
 
-    /// A header value holding `"` or `\` is found in its JSON-escaped form
-    /// too, which is how it appears inside an OTLP/JSON string.
     #[test]
     fn a_header_value_with_a_quote_or_backslash_is_replaced_in_its_json_form() {
         let value = r#"tok"en\x"#.to_owned();
@@ -1638,10 +1461,6 @@ mod tests {
         assert!(out.contains("<redacted:len="), "no placeholder: {out}");
     }
 
-    /// TEL-044: a spool line keeps neither an exporter header value (even
-    /// under a harmless attribute name, and the bare token of a
-    /// `scheme%20token` value too) nor the value of a secret-shaped or
-    /// header-like attribute, and a line that is not JSON is withheld whole.
     #[test]
     fn a_spool_line_loses_header_values_and_secret_attributes() {
         let headers = exporter_header_values(|name| {
@@ -1675,17 +1494,11 @@ mod tests {
         assert_eq!(scrub_spool_line(r#"{"a":1}"#, &headers), r#"{"a":1}"#);
     }
 
-    /// A producer's header set: a spool file's pid names the
-    /// process that wrote it, and while that process runs (same user;
-    /// `/proc` on Linux, `KERN_PROCARGS2` on macOS) its exporter headers are
-    /// scrubbed too, though the collecting process's own environment has
-    /// none.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_live_producers_headers_are_scrubbed_from_its_spool_file() {
-        // On macOS the producer must not be an Apple platform binary (the
-        // kernel withholds those environments): this test binary stands in,
-        // running only `producer_stand_in`.
+        // On macOS the producer must not be an Apple platform binary, whose environment the kernel
+        // withholds, so this test binary stands in.
         #[cfg(target_os = "linux")]
         let mut producer = std::process::Command::new("sleep");
         #[cfg(target_os = "linux")]
@@ -1705,9 +1518,8 @@ mod tests {
             .spawn()
             .unwrap();
         let name = format!("minvmd-{}-1700000000000-2.jsonl", child.id());
-        // Right after the spawn, the kernel may not show the child's own
-        // environment yet. A real producer writes its spool file only
-        // once it runs, so wait, bounded, until its environment shows.
+        // Right after the spawn the kernel may not show the child's environment yet, so wait,
+        // bounded, until it does.
         let shown_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let values = loop {
             let values = spool_file_header_values(&name, &[]);
@@ -1734,9 +1546,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     const STAND_IN_ENV: &str = "DIAGNOSTICS_PRODUCER_STAND_IN";
 
-    /// Not a test: the process `a_live_producers_headers_are_scrubbed_from_its_spool_file`
-    /// spawns on macOS (this binary, with [`STAND_IN_ENV`] set) to stand in
-    /// for a producer. Run on its own it returns at once.
+    /// Not a test: the stand-in producer the test above spawns on macOS. Run on its own it returns
+    /// at once.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "a stand-in process for a_live_producers_headers_are_scrubbed_from_its_spool_file"]
@@ -1746,11 +1557,7 @@ mod tests {
         }
     }
 
-    /// macOS: a `KERN_PROCARGS2` block is read for its
-    /// environment only — not the executable path, its padding, the
-    /// arguments (one of which looks like a header setting here) or the
-    /// `apple[]` strings after the environment. Runs on every OS: the
-    /// block is built by hand.
+    /// Runs on every OS: the block is built by hand.
     #[test]
     fn a_procargs2_block_yields_only_its_environment() {
         let mut block = 2i32.to_ne_bytes().to_vec();
@@ -1780,8 +1587,6 @@ mod tests {
         assert_eq!(procargs2_environ(&cut).count(), 0, "a truncated block");
     }
 
-    /// The live-process read on the remaining OSes is empty: only `base`
-    /// and the key-name rule stand there.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn elsewhere_a_producers_environment_is_not_read() {
@@ -1805,7 +1610,6 @@ mod tests {
         );
     }
 
-    /// The shared deny list holds for every producer's allowlist.
     #[test]
     fn exporter_settings_are_denied_whatever_the_allowlist() {
         for name in [
@@ -1930,8 +1734,6 @@ mod tests {
         let mut v = json!({ "secret": "s3cr3t", "vars": { "A": "b" } });
         redact_json(&mut v);
         let once = v.clone();
-        // Placeholders re-redact to placeholders of the placeholder's length;
-        // assert full equality instead by redacting a fresh copy.
         let mut again = once.clone();
         redact_json(&mut again);
         assert_eq!(
@@ -2047,11 +1849,6 @@ mod tests {
         assert!(out.contains("Proxy-Authorization: Basic <redacted:len=12>"));
     }
 
-    /// A header under a credential name inside a line loses its value in
-    /// every spelling: quoted in either quote or not, with or without a
-    /// space after the `:` or before it, given to `-H` in one word or as a
-    /// flag's value, in lower case, a cookie with spaces and `;`, two in one
-    /// line, and inside a JSON-encoded argv. Scrubbing twice equals once.
     #[test]
     fn scrub_masks_a_credential_header_inside_a_line() {
         for (input, masked) in [
@@ -2114,8 +1911,6 @@ mod tests {
         }
     }
 
-    /// A log target, a URL's host and port, an ssh remote and a time are no
-    /// headers, whatever word their name holds.
     #[test]
     fn scrub_leaves_a_log_target_a_host_and_a_time() {
         for clean in [
@@ -2128,9 +1923,6 @@ mod tests {
         }
     }
 
-    /// A sensitive `key=value` inside a quoted string loses its value to the
-    /// string's closing quote, spaces and all; unquoted, its value is one
-    /// word, as a shell splits it.
     #[test]
     fn scrub_masks_a_pair_inside_a_quoted_string_to_the_closing_quote() {
         assert_eq!(
@@ -2153,12 +1945,6 @@ mod tests {
         assert_eq!(scrub_secrets(&once), once);
     }
 
-    /// A key after a multi-byte space is read from the next character: the
-    /// scrub returns and masks the value. Every Unicode whitespace character
-    /// is tried before a key and before a header name, together with
-    /// multi-byte text around it, and between a sensitive flag and its
-    /// value, each input with the output it must give. One more input puts
-    /// the space inside a quoted value: for it the test says what it checks.
     #[test]
     fn scrub_reads_a_key_after_a_multi_byte_space() {
         assert_eq!(
@@ -2190,8 +1976,6 @@ mod tests {
                     format!("ü{space}{space}secret=x"),
                     format!("ü{space}{space}secret=<redacted:len=1>"),
                 ),
-                // A sensitive flag, the space and its value as the next
-                // word: the scrub splits words at any whitespace.
                 (
                     format!("--token{space}x"),
                     format!("--token{space}<redacted:len=1>"),
@@ -2201,8 +1985,6 @@ mod tests {
                 assert_eq!(once, masked, "{input:?}");
                 assert_eq!(scrub_secrets(&once), once, "{input:?}");
             }
-            // The space inside a quoted value: the mask starts at the value,
-            // however much of the rest of the string it takes.
             let quoted = format!("-d 'é{space}password=x{space}y'");
             let once = scrub_secrets(&quoted);
             assert!(
@@ -2264,9 +2046,6 @@ mod tests {
         }
     }
 
-    /// The leftmost credential wins whatever its shape: the scrubber copies
-    /// the text before a match verbatim, so a later match of a
-    /// higher-priority shape must not carry an earlier secret through.
     #[test]
     fn scrub_masks_every_credential_whatever_their_order() {
         for (input, secrets) in [
@@ -2291,8 +2070,6 @@ mod tests {
         }
     }
 
-    /// A pair inside an element of a JSON-encoded argv is inside a quoted
-    /// string: its value runs to the element's closing quote.
     #[test]
     fn scrub_masks_env_style_pair() {
         let out = scrub_secrets(r#"min://argv ["sh","-c","GITHUB_TOKEN=abc run"]"#);
@@ -2314,9 +2091,6 @@ mod tests {
         );
     }
 
-    /// A quoted value is masked to its closing quote, whether the quote is
-    /// raw (a shell string) or backslash-escaped (the JSON-encoded argv
-    /// minimald logs).
     #[test]
     fn scrub_masks_quoted_values() {
         for (input, secret) in [
@@ -2359,8 +2133,6 @@ mod tests {
         );
     }
 
-    /// The escape before a JSON-encoded closing quote is not part of the
-    /// credential: the recorded length stays true and the escaping intact.
     #[test]
     fn scrub_stops_before_an_escaped_closing_quote() {
         assert_eq!(
@@ -2383,8 +2155,6 @@ mod tests {
         assert_eq!(once, twice);
     }
 
-    /// An assignment under a sensitive name loses its whole value whatever
-    /// form the name has, as long as it holds no whitespace, `:`, `/` or `@`.
     #[test]
     fn scrub_argv_element_masks_an_assignment_in_any_name_form() {
         for (arg, masked) in [
@@ -2410,9 +2180,6 @@ mod tests {
         }
     }
 
-    /// An element the line rule masked in part and the element rule then
-    /// masks whole records the length the value had, as one step records it.
-    /// Text that only looks like a placeholder counts as its own bytes.
     #[test]
     fn a_value_masked_in_two_steps_records_its_own_length() {
         for arg in ["-password=two words", "X-Api-Key: a b c", "--token=x y"] {
@@ -2425,9 +2192,6 @@ mod tests {
         assert_eq!(original_len("<redacted:len=x>"), 16);
     }
 
-    /// The name a masked assignment keeps is scrubbed as any other text: a
-    /// known token in it is masked, the value is still masked whole, and a
-    /// name with no token is kept as it is. Scrubbing twice equals once.
     #[test]
     fn scrub_argv_element_scrubs_the_name_an_assignment_keeps() {
         for (arg, masked) in [
@@ -2446,9 +2210,6 @@ mod tests {
         }
     }
 
-    /// A name with a separator of a URL, a path or a header is no
-    /// assignment: the element goes to [`scrub_secrets`] whole, which masks
-    /// the userinfo of a URL. A clean element is borrowed unchanged.
     #[test]
     fn scrub_argv_element_sends_a_url_or_a_shell_line_to_scrub_secrets() {
         let url = scrub_argv_element(
@@ -2468,8 +2229,6 @@ mod tests {
         }
     }
 
-    /// The element after a sensitive flag, with two dashes or one, is masked
-    /// whole, unless it is a long flag itself. A single letter names nothing.
     #[test]
     fn scrub_argv_masks_the_value_after_a_sensitive_flag() {
         let argv = [
@@ -2506,7 +2265,6 @@ mod tests {
         }
     }
 
-    /// Scrubbing an argv twice equals scrubbing it once.
     #[test]
     fn scrub_argv_is_idempotent() {
         let argv = [
@@ -2521,9 +2279,6 @@ mod tests {
         assert_eq!(once, twice);
     }
 
-    /// A header under a sensitive name keeps its name and loses everything
-    /// after its `:` and one space, whatever the header and whatever the
-    /// value holds. Scrubbing twice equals scrubbing once.
     #[test]
     fn scrub_argv_element_masks_a_header_under_a_sensitive_name() {
         for (arg, masked) in [
@@ -2548,9 +2303,6 @@ mod tests {
         }
     }
 
-    /// A header is masked as the element after `-H` and as an element of
-    /// its own; `-H` itself is no sensitive flag, so the element after it
-    /// keeps the header's name.
     #[test]
     fn scrub_argv_masks_a_header_after_its_flag_and_on_its_own() {
         let argv = ["curl", "-H", "X-Api-Key: abc123", "PRIVATE-TOKEN: v"];
@@ -2561,9 +2313,6 @@ mod tests {
         assert_eq!(scrubbed[1], "-H");
     }
 
-    /// A shell line that holds a header under a credential name loses the
-    /// header's value as an argv element, the way the events file and the
-    /// process table scrub it, in either quote.
     #[test]
     fn scrub_argv_masks_a_header_inside_a_shell_line() {
         let argv = [
@@ -2583,9 +2332,6 @@ mod tests {
         );
     }
 
-    /// A URL, a drive path and a `name:value` under a name that is no
-    /// credential are not headers: they are borrowed unchanged, and the
-    /// userinfo of a URL is masked by [`scrub_secrets`].
     #[test]
     fn scrub_argv_element_leaves_a_url_a_path_and_a_plain_pair() {
         for clean in [
@@ -2604,11 +2350,6 @@ mod tests {
         assert!(url.starts_with("https://"), "{url}");
     }
 
-    /// A header given as the value of a flag in one element keeps the flag,
-    /// its `=` and the header's name, and loses the header's value. An
-    /// assignment under a sensitive flag name stays an assignment, and a
-    /// flag whose value is a URL or a time is unchanged. Scrubbing twice
-    /// equals scrubbing once.
     #[test]
     fn scrub_argv_element_masks_a_header_given_as_a_flag_value() {
         for (arg, masked) in [
@@ -2635,8 +2376,6 @@ mod tests {
         }
     }
 
-    /// [`scrub_argv`] masks the element after a sensitive flag and forgets
-    /// the flag after one element.
     #[test]
     fn scrub_argv_carries_the_flag_one_element() {
         assert_eq!(
@@ -2645,16 +2384,12 @@ mod tests {
         );
     }
 
-    /// The made-up secret the argv mask tests plant.
     const SECRET: &str = "hunter2Secret";
 
-    /// What a value `v` becomes: its placeholder.
     fn masked(v: &str) -> String {
         format!("<redacted:len={}>", v.len())
     }
 
-    /// The shapes R5.6 and R5.7 keep are kept: the command, long flags, a
-    /// flag's small value, short flags, `--` and the small values after it.
     #[test]
     fn mask_argv_keeps_the_kept_shapes() {
         let argv = [
@@ -2683,18 +2418,14 @@ mod tests {
         );
     }
 
-    /// One negative control per kept shape: a secret shaped to pass it is
-    /// masked. Each pair is an element and what it becomes after a command.
     #[test]
     fn mask_argv_masks_a_secret_shaped_like_each_kept_shape() {
         let flag33 = format!("--{}", "a".repeat(33));
         let flag32 = format!("--{}", "a".repeat(32));
         for (element, expected) in [
-            // An integer: four and six digits, a sign, an exponent, full-width.
             ("1234", masked("1234")),
             ("123456", masked("123456")),
             ("-1234", masked("-1234")),
-            // `-` and a digit open a number, not a short flag: no digit is kept.
             ("-1x", masked("-1x")),
             ("+7", masked("+7")),
             ("1e3", masked("1e3")),
@@ -2702,11 +2433,9 @@ mod tests {
                 "\u{ff11}\u{ff12}\u{ff13}",
                 masked("\u{ff11}\u{ff12}\u{ff13}"),
             ),
-            // A word: another case, or a secret that starts with one.
             ("True", masked("True")),
             ("ON", masked("ON")),
             ("truehunter2", masked("truehunter2")),
-            // A long flag name: uppercase, `_`, 33 characters, a token prefix.
             ("--Password", masked("--Password")),
             ("--api_key", masked("--api_key")),
             (flag33.as_str(), masked(&flag33)),
@@ -2714,27 +2443,22 @@ mod tests {
             ("--xoxb-hunter2secret", masked("--xoxb-hunter2secret")),
             ("--Token=x", masked("--Token=x")),
             ("--=hunter2Secret", masked("--=hunter2Secret")),
-            // A flag's value is judged alone.
             (
                 "--password=hunter2Secret",
                 "--password=<redacted:len=13>".to_owned(),
             ),
             ("--password=", "--password=<redacted:len=0>".to_owned()),
-            // A short flag keeps only `-X`.
             ("-pSECRET", "-p<redacted:len=6>".to_owned()),
             ("-p=SECRET", "-p<redacted:len=7>".to_owned()),
             ("-token", "-t<redacted:len=4>".to_owned()),
-            // A placeholder-shaped value keeps no secret beside it.
             ("<redacted:len=3>hunter2", masked("123hunter2")),
             (
                 "--x=<redacted:len=3>hunter2",
                 "--x=<redacted:len=10>".to_owned(),
             ),
-            // No ASCII flag shape: multi-byte text is masked whole, no panic.
             ("-\u{e9}t\u{e9}", masked("-\u{e9}t\u{e9}")),
             ("--\u{e9}", masked("--\u{e9}")),
             ("\u{2014}p", masked("\u{2014}p")),
-            // A shell script is a value.
             ("curl https://x/?q=1", masked("curl https://x/?q=1")),
             (SECRET, masked(SECRET)),
         ] {
@@ -2742,12 +2466,9 @@ mod tests {
             let out = mask_argv(&args);
             assert_eq!(out[1], expected, "{element:?}");
         }
-        // The longest kept flag name is 32 characters.
         assert_eq!(mask_argv(&["tool", flag32.as_str()])[1], flag32);
     }
 
-    /// After `--`, every element is a value: a flag-like element is masked,
-    /// and so is a second `--`. Before it, `--` is kept.
     #[test]
     fn mask_argv_reads_every_element_after_the_end_of_flags_as_a_value() {
         assert_eq!(
@@ -2764,9 +2485,6 @@ mod tests {
         );
     }
 
-    /// The case the list scrub cannot close: a secret with no prefix and no
-    /// sensitive name in front of it, as a value, as `-pSECRET` and after
-    /// `--`, does not survive the mask.
     #[test]
     fn mask_argv_masks_an_unknown_shaped_secret() {
         let short = format!("-p{SECRET}");
@@ -2782,9 +2500,8 @@ mod tests {
         assert_eq!(out[2], "-p<redacted:len=13>");
     }
 
-    /// Residual risk R5.7 states, pinned so a change to it is noticed: a
-    /// secret typed as a lowercase flag name is kept, and so is one typed as
-    /// the command.
+    /// Pins the residual risk: a secret typed as a lowercase flag name is kept, and so is one typed
+    /// as the command.
     #[test]
     fn mask_argv_residual_a_secret_typed_as_a_lowercase_flag_name_is_kept() {
         assert_eq!(
@@ -2793,18 +2510,15 @@ mod tests {
         );
     }
 
-    /// See [`mask_argv_residual_a_secret_typed_as_a_lowercase_flag_name_is_kept`].
     #[test]
     fn mask_argv_residual_a_secret_typed_as_the_command_is_kept() {
         assert_eq!(mask_argv(&[SECRET, "x"])[0], SECRET);
-        // The command still goes through the free-text scrub.
         assert_eq!(
             mask_argv(&["ghp_commandTokenExample0123"])[0],
             "<redacted:len=27>"
         );
     }
 
-    /// Elements for the property below, in every shape the mask reads.
     const ARGV_CORPUS: &[&str] = &[
         "tool",
         "--",
@@ -2833,9 +2547,6 @@ mod tests {
         "ghp_tokenExample0123",
     ];
 
-    /// A recorded length near `usize::MAX` saturates the sum rather than
-    /// overflowing it: a placeholder records at most `usize::MAX`, and a mask
-    /// applied twice still equals one applied once.
     #[test]
     fn original_len_saturates_at_usize_max() {
         let near = format!("-1<redacted:len={}>", usize::MAX - 1);
@@ -2851,11 +2562,8 @@ mod tests {
         }
     }
 
-    /// Over every argv of up to three elements drawn from [`ARGV_CORPUS`]:
-    /// the mask keeps the length, masking twice equals masking once, and
-    /// `hunter2` survives only in the two residual positions (never here,
-    /// as the corpus has no lowercase flag holding it and the command
-    /// position is tested on its own).
+    /// `hunter2` is absent from every output: the corpus holds no lowercase flag with it, and the
+    /// command position is tested on its own.
     #[test]
     fn mask_argv_keeps_the_length_and_is_idempotent() {
         let n = ARGV_CORPUS.len();
@@ -2884,8 +2592,6 @@ mod tests {
         }
     }
 
-    /// The exec record of every request form is masked by the argv rule, and
-    /// masking twice equals masking once.
     #[test]
     fn mask_exec_command_masks_every_form_by_the_argv_rule() {
         let id = "01890a5d-ac96-774b-bcce-b302099a8057";
@@ -2955,10 +2661,6 @@ mod tests {
         }
     }
 
-    /// A daemon log record carries the exec record in `fields.command` (the
-    /// `exec request` record) and at the top level (a record inside the
-    /// `exec` span): both are masked, and the line rule leaves the rest. A
-    /// line that is not JSON is free text and is left to the line rule.
     #[test]
     fn a_log_record_loses_the_unknown_shaped_secret_of_its_exec_record() {
         let command = r#"min://argv ["deploy","hunter2Secret","-phunter2Secret","--","--hunter2"]"#;
@@ -2985,8 +2687,6 @@ mod tests {
         assert!(matches!(mask_exec_record_line(clean), Cow::Borrowed(_)));
     }
 
-    /// The `exec` span in a spool line carries the exec record as its
-    /// `command` attribute: the spool scrub masks it by the argv rule.
     #[test]
     fn a_spool_line_loses_the_unknown_shaped_secret_of_its_exec_record() {
         let command = r#"min://exec {"argv":["deploy","-phunter2Secret","--","hunter2Secret"]}"#;

@@ -80,7 +80,6 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
     // SAFETY: zeroed signal sets and a zeroed `sigaction` are valid, and
     // `forward` is async-signal-safe.
     let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
-    // The actions the signals had before, for the program to get back.
     let mut inherited: [libc::sigaction; FORWARDED.len()] = unsafe { std::mem::zeroed() };
     unsafe {
         let mut blocked: libc::sigset_t = std::mem::zeroed();
@@ -150,13 +149,10 @@ pub(crate) unsafe fn fork_into_init(report: Option<&std::os::fd::OwnedFd>) {
     }
 }
 
-/// Restores the mask `previous`, which unblocks the forwarded signals,
-/// with [`PASS_ALL`] set. Every signal that waited, blocked, from before the
-/// init knew the program is delivered to [`forward`] while the mask
-/// changes, and passed on to the program whoever sent it. A stop sends from
-/// outside the box, which `forward` otherwise ignores, and a stop that listed
-/// the box's processes before the program existed reached only the init.
-/// A signal that arrives after the restore is handled as usual.
+/// Restores the mask `previous`, which unblocks the forwarded signals, with [`PASS_ALL`] set, so
+/// [`forward`] passes on every signal that waited, whoever sent it. A stop sends from outside the
+/// box, which `forward` otherwise ignores, and a stop that listed the box's processes before the
+/// program existed reached only the init.
 ///
 /// # Safety
 ///
@@ -174,7 +170,6 @@ fn write_signal_report(report: &std::os::fd::OwnedFd, signal: libc::c_int) {
     use std::os::fd::AsRawFd as _;
     let mut out = [0u8; 12];
     out[..7].copy_from_slice(b"signal ");
-    // The digits, least significant first, then copied back in order.
     let mut digits = [0u8; 3];
     let mut count = 0;
     let mut n = signal.clamp(0, 999).unsigned_abs();
@@ -215,7 +210,6 @@ pub(crate) fn exit_code(status: libc::c_int) -> libc::c_int {
 mod tests {
     use std::time::{Duration, Instant};
 
-    /// A wait status for an exit with `code`, and for an end by `signal`.
     fn exited(code: i32) -> libc::c_int {
         (code & 0xff) << 8
     }
@@ -223,10 +217,6 @@ mod tests {
         signal & 0x7f
     }
 
-    /// A signal whose sender is outside the box's PID namespace, as the
-    /// daemon's stop is, shows a sender of 0, and the init does not pass it
-    /// on: the stop signals the program itself, and a second delivery would
-    /// run its TERM handler twice.
     #[test]
     fn a_signal_from_outside_the_box_is_not_passed_on() {
         let mut program = std::process::Command::new("sleep")
@@ -246,8 +236,6 @@ mod tests {
         assert!(still_running, "the signal from outside was not passed on");
     }
 
-    /// The report holds `signal <n>` for each signal number, with no
-    /// padding, so the host reads it back as the signal.
     #[test]
     fn the_signal_report_writes_the_signal_number() {
         for (signal, text) in [(9, "signal 9\n"), (15, "signal 15\n"), (64, "signal 64\n")] {
@@ -267,11 +255,6 @@ mod tests {
         assert_eq!(super::exit_code(signaled(libc::SIGKILL)), 137);
     }
 
-    /// The init passes a SIGTERM sent to it on to its program, reports that
-    /// SIGTERM ended it, and exits with the status the program ended with,
-    /// 143. Without the init's
-    /// handler the SIGTERM would end the init itself, and the wait would
-    /// read a signal, not an exit.
     #[test]
     fn the_init_forwards_sigterm_and_exits_143() {
         let sleep = ["/usr/bin/sleep", "/bin/sleep"]
@@ -311,9 +294,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        // The init holds none of the standard streams, so the program's
-        // pipes close when the program closes them. It closes them just
-        // after the fork, so wait for that.
+        // The init closes its standard streams just after the fork, so wait for that.
         let streams_open =
             || (0..3).any(|fd| std::path::Path::new(&format!("/proc/{init}/fd/{fd}")).exists());
         let closing = Instant::now();
@@ -340,19 +321,12 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "the program ended on SIGTERM, well before its 30 s"
         );
-        // The host reads the signal from the report, not from the code.
         assert_eq!(
             std::fs::read_to_string(&report_path).unwrap(),
             "signal 15\n"
         );
     }
 
-    /// A stop's SIGTERM that reaches the init before its program exists
-    /// waits, blocked, and [`super::release_waiting`] has [`super::forward`]
-    /// pass it on to the program as it unblocks, though its sender is
-    /// outside the box (pid 0), whom `forward` otherwise ignores. The test
-    /// installs `forward` as the init does and queues that signal with sender
-    /// pid 0, as a stop from outside the PID namespace reads.
     #[test]
     fn a_stop_that_waited_for_the_program_reaches_it() {
         // SAFETY: the child blocks and queues a signal, forks a sleep and
@@ -419,9 +393,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    /// The program gets back the actions its signals had before the init:
-    /// a signal the box's first process ignored stays ignored, as it would
-    /// across an exec without the init.
     #[test]
     fn the_program_keeps_an_ignored_signal_ignored() {
         // SAFETY: the child only sets a disposition, forks and reads its

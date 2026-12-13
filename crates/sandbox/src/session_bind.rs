@@ -1,66 +1,19 @@
-//! Patches in a session's home and workbench, bound through handles that no
-//! later rename or link swap can redirect.
+//! Binds a session's patches into its home and workbench through handles that no later rename or
+//! link swap can redirect.
 //!
-//! A box owns its session home and its workbench (the session's two trees),
-//! so code it runs can turn any path in them into a symbolic link at any
-//! moment, including between a check of the path and the mount that uses it.
-//! A bind made by path resolves the path again when the mount runs, so a
-//! check before it, of what the path is when the daemon looks, narrows the
-//! window and cannot close it (a rule refusing a link in place up front is
-//! proposed as minimal#3031, not merged). hakoniwa binds by path, before `pivot_root`,
-//! with both the source and the mount point resolved in the daemon's view:
-//! a source in a tree can be sent out of it, and a mount point under a tree
-//! walks the box's names, so hakoniwa's `mkdir_p`/`touch` of a missing one
-//! follows a box-made link and the mount lands wherever that link points.
+//! The box owns both trees and can turn any path in them into a link at any moment, so a bind by
+//! path would resolve the path again when the mount runs. [`plan`] keeps every mapping whose
+//! source or mount point is in a tree away from hakoniwa, and the box's pre-exec closure makes
+//! them with [`bind_all`] after the root is pivoted, while the box still holds its user
+//! namespace's root and the trees are mounted.
 //!
-//! So no mapping whose source or mount point lies in a tree is handed to
-//! hakoniwa by that path. [`plan`] sorts them out; the box's pre-exec closure
-//! makes them with [`bind_all`], after the root is pivoted and while the box
-//! still holds its user namespace's root, with the trees already mounted:
+//! Every source is opened before the first bind, so a `~/a/b` patch is the session home's `a/b`
+//! laid over a mapping at `/home/a`, never that mapping's own `b`. Mount points are resolved
+//! without `RESOLVE_NO_XDEV` for the same layering. A source outside the trees is bound by
+//! hakoniwa onto a [`STAGE`] path and moved from there.
 //!
-//! 1. Every source is opened first, before any of these binds is made. A
-//!    source in a tree is opened once, `O_PATH`, with `openat2(2)` beneath the
-//!    tree's mount, `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`: a relative link
-//!    that stays in the tree is followed wherever it points from (a stow
-//!    link `~/.config/nvim -> ../dotfiles/nvim/.config/nvim`
-//!    climbs above its own directory and stays in the home); `..` or a link
-//!    out of the tree, and every absolute link, is refused (`EXDEV`), as is a
-//!    `/proc` magic link (`ELOOP`). A refusal is then walked again by
-//!    [`walk`] to say which link or `..` it was and what to do ([`Refused`]).
-//!    A source outside the trees (a host path whose mount point is under
-//!    `/home`) is not the box's: hakoniwa binds it by path, but
-//!    onto a stage, [`STAGE`]`/<n>` on a tmpfs of the box's own that nothing
-//!    of the box's reaches before it runs, and the closure opens the stage.
-//! 2. Then, in target order, each mount point is resolved beneath its tree
-//!    the same way (made first, beneath the tree, when it is missing), and
-//!    the source lands on it without another name being looked up: a tree
-//!    source's tree is cloned from its handle (`open_tree(2)`), attached to
-//!    the mount point's handle (`move_mount(2)`) and remounted read-only
-//!    through `/proc/self/fd`; a staged source is moved off its stage onto
-//!    the mount point's handle (`move_mount(2)`), keeping the flags hakoniwa
-//!    gave it. The emptied stage is then unmounted.
-//!
-//! Opening every source before the first bind keeps hakoniwa's layering: a
-//! `~/a/b` patch is the session home's `a/b`, laid on top of a mapping that
-//! lands at `/home/a`, never that mapping's own `b`. Mount points are
-//! resolved without `RESOLVE_NO_XDEV` on purpose, so the `~/a/b` mount point
-//! is the one in the `/home/a` mapping, as hakoniwa's sorted mounts put it.
-//!
-//! The handles are opened in the child because hakoniwa closes every
-//! descriptor above stderr before it builds the namespaces; one the daemon
-//! opened would be gone by the time the mount runs. The kernel calls are in
-//! the supported floor (Linux 5.10): `openat2` is 5.6, `open_tree` and
-//! `move_mount` are 5.2.
-//!
-//! A path that does not exist yet (a read-write patch the daemon creates
-//! with [`create_beneath`], a missing mount point the closure makes) is made
-//! by [`walk`]: one name at a time, each looked up without following it in
-//! a directory opened beneath the tree's root, a link's target spliced into
-//! the rest of the path and a `..` taken back up the walked path, never above
-//! the tree's root. So a link that stays in the tree is followed from
-//! wherever it is, a dangling one gets its target made in the tree, and
-//! nothing is made out of it, where `create_dir_all` and `fs::write` would
-//! follow a link anywhere.
+//! The handles are opened in the child because hakoniwa closes every descriptor above stderr
+//! before it builds the namespaces. `openat2` needs Linux 5.6, `open_tree` and `move_mount` 5.2.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io::{self, Write as _};
@@ -68,28 +21,20 @@ use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
 
-/// Where hakoniwa binds a mapping from outside the trees whose mount point
-/// is in one: a tmpfs of the box's own at the root, mounted only when there
-/// is such a mapping. The closure moves each mount off it and unmounts it;
-/// the box then sees an empty directory of this name in its read-only root.
+/// Where hakoniwa binds a mapping from outside the trees whose mount point is in one: a tmpfs of
+/// the box's own at the root, which nothing the box runs reaches before the closure. The closure
+/// moves each mount off it and unmounts it, and the box then sees an empty directory of this name
+/// in its read-only root.
 pub(crate) const STAGE: &str = "/.minimal-patch";
-/// [`STAGE`], for `umount2(2)`.
 const STAGE_C: &CStr = c"/.minimal-patch";
 
-/// `open_tree(2)` flag: clone the tree rather than open it in place.
 const OPEN_TREE_CLONE: libc::c_uint = 1;
-/// `move_mount(2)` flag: the source is the descriptor itself.
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x04;
-/// `move_mount(2)` flag: the target is the descriptor itself.
 const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
 
-/// How a patch path is resolved beneath its tree: never outside it (no `..`
-/// or link out of it, no absolute link) and never through a `/proc` magic
-/// link. A relative link that stays in the tree is followed, as ARCH asks in
-/// inbox#1152: a rule about what a patch may name (no link in place at all,
-/// as minimal#3031 proposes, not yet merged) would be refused up front with
-/// its own message; this layer is the boundary that holds whatever the box
-/// does, with or without such a check.
+/// How a patch path is resolved beneath its tree: never outside it (no `..` or link out of it, no
+/// absolute link) and never through a `/proc` magic link. A relative link that stays in the tree
+/// is followed.
 const RESOLVE_IN_TREE: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
 
 /// How many times a resolve the kernel aborted with `EAGAIN` (a rename raced
@@ -100,7 +45,6 @@ const RESOLVE_RETRIES: usize = 16;
 /// the kernel's own limit.
 const MAX_LINKS: usize = 40;
 
-/// The longest link target [`read_link`] reads (`PATH_MAX`).
 const LINK_MAX: usize = 4096;
 
 /// `struct open_how` (`linux/openat2.h`). libc's own is `non_exhaustive`.
@@ -111,20 +55,15 @@ struct OpenHow {
     resolve: u64,
 }
 
-/// One of a session's two trees, which the box owns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tree {
-    /// The tree's host path, as the daemon sees it.
     pub(crate) host: PathBuf,
-    /// Where the box sees it: `/home`, or `/workbench` (unless renamed).
     pub(crate) mount: String,
     /// `home` or `workbench`, for a failure.
     pub(crate) name: &'static str,
 }
 
 impl Tree {
-    /// The home and the working directory of a session layout, mounted at
-    /// `/{SESSION_HOME}` and at `/{wd_name}`.
     pub(crate) fn session(home: &Path, working: &Path, wd_name: &str) -> Vec<Self> {
         vec![
             Self {
@@ -141,8 +80,8 @@ impl Tree {
     }
 }
 
-/// How a person sees one of the trees, for a refusal: `~` for the home, its
-/// mount (`/workbench`) for the workbench, and the tree's name.
+/// How a person sees one of the trees in a refusal: `~` for the home, its mount
+/// (`/workbench`) for the workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TreeView<'a> {
     pub(crate) shown: &'a str,
@@ -150,30 +89,30 @@ pub(crate) struct TreeView<'a> {
 }
 
 impl<'a> TreeView<'a> {
-    /// The view of the tree named `name` that the box sees at `mount`.
     pub(crate) fn of(mount: &'a str, name: &'static str) -> Self {
         let shown = if name == "home" { "~" } else { mount };
         Self { shown, name }
     }
 }
 
-/// Why a patch path was refused beneath its tree: what a [`walk`] of it found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Why {
-    /// A `..` in the patch path itself climbs above the tree.
     Climbs,
-    /// The link at `link` (relative to the tree) points at `to`, which climbs
-    /// above the tree.
-    LinkClimbs { link: PathBuf, to: PathBuf },
+    LinkClimbs {
+        link: PathBuf,
+        to: PathBuf,
+    },
     /// The link at `link` points at the absolute path `to`. Whose root an
     /// absolute link is read from (the daemon's or the box's) decides where
     /// it leads, so none is followed, also one that names a place in the tree.
-    Absolute { link: PathBuf, to: PathBuf },
-    /// More than [`MAX_LINKS`] links on the path: they loop.
+    Absolute {
+        link: PathBuf,
+        to: PathBuf,
+    },
     Loop,
-    /// The path goes on, by a name or a `..`, after `at` (relative to the
-    /// tree), which is not a directory.
-    NotDir { at: PathBuf },
+    NotDir {
+        at: PathBuf,
+    },
     /// The kernel refused the path with this errno (`EXDEV`, `ELOOP`) and a
     /// walk of it afterwards found nothing to blame: a link the box changed
     /// in between, or a `/proc` magic link.
@@ -185,18 +124,13 @@ pub(crate) enum Why {
 /// shows this sentence and not an errno.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refused {
-    /// The tree as the person sees it: `~`, `/workbench`.
     pub(crate) shown: String,
-    /// The tree's name.
     pub(crate) tree: &'static str,
-    /// The patch path, relative to the tree.
     pub(crate) rel: PathBuf,
     pub(crate) why: Why,
 }
 
 impl Refused {
-    /// The errno the refusal stands for, for the closure's report: `ELOOP`
-    /// for a loop, the kernel's own, or `EXDEV`.
     pub(crate) fn errno(&self) -> i32 {
         match self.why {
             Why::Loop => libc::ELOOP,
@@ -206,7 +140,6 @@ impl Refused {
         }
     }
 
-    /// `rel` as the person sees it: `~/.config/nvim`.
     fn show(&self, rel: &Path) -> String {
         if rel.as_os_str().is_empty() {
             self.shown.clone()
@@ -215,8 +148,6 @@ impl Refused {
         }
     }
 
-    /// The link at `link`, named with the patch path it is on when that is
-    /// not the link itself.
     fn the_link(&self, link: &Path) -> String {
         if link == self.rel {
             format!("`{}`", self.show(link))
@@ -284,12 +215,10 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// The [`Refused`] an error carries, if it is one.
 pub(crate) fn refusal(e: &io::Error) -> Option<&Refused> {
     e.get_ref()?.downcast_ref()
 }
 
-/// The errno of `e`, a refusal's or an explained failure's included.
 pub(crate) fn errno_of(e: &io::Error) -> Option<i32> {
     if let Some(errno) = e.raw_os_error() {
         return Some(errno);
@@ -300,9 +229,8 @@ pub(crate) fn errno_of(e: &io::Error) -> Option<i32> {
     refusal(e).map(Refused::errno)
 }
 
-/// A bind the kernel refused for a cause the person can act on, as the
-/// sentence the box's stderr shows in place of the errno, which names none.
-/// The errno stays with it for the closure's report line.
+/// A bind failure the person can act on, shown as a sentence in place of its errno. The errno
+/// stays for the closure's report line.
 #[derive(Debug)]
 struct Failed {
     errno: i32,
@@ -317,11 +245,6 @@ impl std::fmt::Display for Failed {
 
 impl std::error::Error for Failed {}
 
-/// `e`, from a bind of the patch at `target`, as what it most likely means
-/// and what to do: the remount's `EPERM` when the box swapped the path for
-/// a mount or a link between the daemon's check and the mount, `ENOENT`
-/// when a source went away after the check, `ENOTDIR` when a name on the
-/// path is a file. Any other error, and a refusal, stays as it is.
 pub(crate) fn explain_failure(target: &str, e: io::Error) -> io::Error {
     let Some(errno) = e.raw_os_error() else {
         return e;
@@ -346,7 +269,6 @@ pub(crate) fn explain_failure(target: &str, e: io::Error) -> io::Error {
     io::Error::other(Failed { errno, text })
 }
 
-/// `why` as the error a refused resolve or walk of `rel` returns.
 fn refused(view: TreeView<'_>, rel: &Path, why: Why) -> io::Error {
     io::Error::other(Refused {
         shown: view.shown.to_string(),
@@ -356,62 +278,50 @@ fn refused(view: TreeView<'_>, rel: &Path, why: Why) -> io::Error {
     })
 }
 
-/// Which step of [`bind_all`] a failure is in, for its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// Opening the patch's source.
     Source,
-    /// Resolving, or making, the place it is mounted at, and the mount.
     MountPoint,
 }
 
-/// Where a closure bind's source comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Source {
-    /// A path in a tree, resolved beneath the tree's `mount` into a handle.
     Tree {
         mount: String,
         name: &'static str,
         rel: PathBuf,
     },
-    /// A host path outside the trees, bound by hakoniwa at `stage`.
-    Staged { stage: String },
+    Staged {
+        stage: String,
+    },
 }
 
 /// One patch the box's pre-exec closure binds: its mount point is in a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionBind {
     pub(crate) source: Source,
-    /// The mount of the tree the mount point is in.
     pub(crate) mount: String,
-    /// That tree's name, for a failure.
     pub(crate) name: &'static str,
     /// The mount point relative to the tree; empty for the tree itself.
     pub(crate) rel: PathBuf,
-    /// The mount point in the sandbox, for a failure.
     pub(crate) target: String,
     pub(crate) read_only: bool,
     /// A file is bound alone; a directory with everything mounted below it.
     pub(crate) is_file: bool,
-    /// For a tree source, the flags the kernel may have locked on the mount
-    /// its host path is on, read by the daemon (as every bind the sandbox
-    /// makes reads them): a bind remount in a user namespace that leaves one
-    /// out is refused. A staged source keeps the flags hakoniwa gave it.
+    /// For a tree source, the flags the kernel may have locked on the mount its host path is on:
+    /// a bind remount in a user namespace that leaves one out is refused. A staged source keeps
+    /// the flags hakoniwa gave it.
     pub(crate) locked: libc::c_ulong,
 }
 
-/// Every mapping of a sandbox, split between hakoniwa and the closure.
 #[derive(Debug)]
 pub(crate) struct Plan<'a> {
-    /// What hakoniwa binds by path: each mapping with where it lands, which
-    /// is the stage for a staged source.
+    /// What hakoniwa binds by path, with where each lands (the stage, for a staged source).
     pub(crate) by_path: Vec<(&'a common::FsMapping, String)>,
-    /// What the closure binds, sorted by mount point.
     pub(crate) binds: Vec<SessionBind>,
 }
 
 impl Plan<'_> {
-    /// Whether the plan stages a source, and so needs the [`STAGE`] tmpfs.
     pub(crate) fn stages(&self) -> bool {
         any_staged(&self.binds)
     }
@@ -423,14 +333,10 @@ fn any_staged(binds: &[SessionBind]) -> bool {
         .any(|b| matches!(b.source, Source::Staged { .. }))
 }
 
-/// Splits `mappings` between hakoniwa and the closure. A mapping whose mount
-/// point is in one of `trees` is the closure's, whatever its source; any
-/// other is hakoniwa's. `locked_of_host` reads the locked flags of a
-/// host path. A mapping from a tree whose mount point is outside both is
-/// refused with its host path: its mount point is in the root the closure
-/// cannot write, and a bind by path would read the box's names (no session
-/// layout makes one; `mctx`'s `session_mapping` keeps a tree path in its
-/// tree).
+/// Splits `mappings` between hakoniwa and the closure. A mapping whose mount point is in one of
+/// `trees` is the closure's, whatever its source. A mapping from a tree whose mount point is
+/// outside both is refused with its host path, because its mount point is in the root the closure
+/// cannot write and a bind by path would read the box's names.
 pub(crate) fn plan<'a>(
     trees: &[Tree],
     mappings: &'a [common::FsMapping],
@@ -477,10 +383,8 @@ pub(crate) fn plan<'a>(
             locked,
         });
     }
-    // hakoniwa's own order: sorted by mount point, so a patch nested in
-    // another lands on top of it. The sort is stable, so of two mappings
-    // onto one mount point the later is on top, as hakoniwa's later entry
-    // replaced the earlier.
+    // Sorted by mount point, so a patch nested in another lands on top of it. The sort is stable,
+    // so of two mappings onto one mount point the later is on top.
     binds.sort_by(|a, b| a.target.cmp(&b.target));
     Ok(Plan { by_path, binds })
 }
@@ -509,9 +413,6 @@ fn target_in_tree<'t>(trees: &'t [Tree], target: &str) -> Option<(&'t Tree, Path
 }
 
 impl SessionBind {
-    /// What the closure was doing when this bind failed in `step`, for
-    /// `exit_child`'s `<what> failed: <err>` line. A refused path is the
-    /// error's own text ([`Refused`]), which says what to do.
     pub(crate) fn failure(&self, step: Step) -> String {
         let target = &self.target;
         match (step, &self.source) {
@@ -529,20 +430,18 @@ impl SessionBind {
     }
 }
 
-/// Binds every patch in `binds` (sorted by mount point, as [`plan`] leaves
-/// them) from the trees and stages the box sees. Runs in the box's pre-exec
-/// closure; the first failure is returned with what was being done, and the
-/// box must not run.
+/// Binds every patch in `binds`, sorted by mount point as [`plan`] leaves them. Runs in the box's
+/// pre-exec closure. The first failure is returned with what was being done, and the box must
+/// not run.
 ///
-/// Each tree's mount is opened afresh for each step: it is the rootfs's own
-/// mount point, not a name the box can change, and a fresh open sees a patch
-/// of the tree itself that an earlier bind laid over it.
+/// Each tree's mount is opened afresh for each step: it is the rootfs's own mount point, not a
+/// name the box can change, and a fresh open sees a patch of the tree itself that an earlier bind
+/// laid over it.
 pub(crate) fn bind_all(binds: &[SessionBind]) -> Result<(), (String, io::Error)> {
     if binds.is_empty() {
         return Ok(());
     }
-    // Step 1: every source, before any bind below changes what a name in a
-    // tree reaches.
+    // Every source is opened before any bind below changes what a name in a tree reaches.
     let mut sources = Vec::with_capacity(binds.len());
     for bind in binds {
         let source = match &bind.source {
@@ -562,7 +461,6 @@ pub(crate) fn bind_all(binds: &[SessionBind]) -> Result<(), (String, io::Error)>
         };
         sources.push(source);
     }
-    // Step 2: each mount point, in order, and the source onto it.
     for (bind, source) in binds.iter().zip(&sources) {
         let mount = &bind.mount;
         let root = open_dir(Path::new(mount)).map_err(|e| (format!("opening `{mount}`"), e))?;
@@ -594,11 +492,9 @@ pub(crate) fn bind_all(binds: &[SessionBind]) -> Result<(), (String, io::Error)>
     Ok(())
 }
 
-/// Resolves `rel` beneath the directory `root`, the tree `view`, into an
-/// `O_PATH` handle, in one `openat2(2)`: a relative link that stays beneath
-/// `root` is followed from wherever it is, and a path the kernel refuses
-/// (`..` above `root`, a link out of it, any absolute link, a magic link) is
-/// a [`Refused`] that says which and what to do. An empty `rel` is `root`.
+/// Resolves `rel` beneath the directory `root`, the tree `view`, into an `O_PATH` handle in one
+/// `openat2(2)`. A path the kernel refuses is a [`Refused`] that says which link or `..` and what
+/// to do. An empty `rel` is `root`.
 pub(crate) fn resolve(root: BorrowedFd<'_>, view: TreeView<'_>, rel: &Path) -> io::Result<OwnedFd> {
     let path = if rel.as_os_str().is_empty() {
         Path::new(".")
@@ -608,9 +504,8 @@ pub(crate) fn resolve(root: BorrowedFd<'_>, view: TreeView<'_>, rel: &Path) -> i
     openat2(root, path, libc::O_PATH, RESOLVE_IN_TREE).map_err(|e| explain(root, view, rel, e))
 }
 
-/// The kernel's refusal `e` of `rel` (`EXDEV`, `ELOOP`) as a [`Refused`],
-/// with the link or `..` a [`walk`] of the path blames; any other error as
-/// it is. The walk only reads: what it finds names the cause, and the
+/// The kernel's refusal `e` of `rel` (`EXDEV`, `ELOOP`) as a [`Refused`], with the link or `..` a
+/// [`walk`] of the path blames. Any other error is returned as it is. The walk only reads, and the
 /// kernel's refusal stands whatever it finds.
 fn explain(root: BorrowedFd<'_>, view: TreeView<'_>, rel: &Path, e: io::Error) -> io::Error {
     let Some(errno @ (libc::EXDEV | libc::ELOOP)) = e.raw_os_error() else {
@@ -622,10 +517,8 @@ fn explain(root: BorrowedFd<'_>, view: TreeView<'_>, rel: &Path, e: io::Error) -
     }
 }
 
-/// [`resolve`], making the path beneath `root` first when it is missing: a
-/// mount point hakoniwa used to make with `mkdir_p` or `touch` by path. A
-/// missing mount point under a link that stays in the tree, a dangling one
-/// included, is made where the link leads, in the tree.
+/// [`resolve`], making the path beneath `root` first when it is missing. A missing mount point
+/// under a link that stays in the tree, a dangling one included, is made where the link leads.
 fn resolve_or_create(
     root: BorrowedFd<'_>,
     view: TreeView<'_>,
@@ -645,11 +538,9 @@ fn resolve_or_create(
     }
 }
 
-/// Binds a clone of the tree `source` holds onto the object `target` holds,
-/// read-only when asked, and always `nosuid` as every bind the sandbox makes
-/// is, restating `locked`. Nothing here looks up a name: the tree is cloned
-/// from the handle, attached to the other handle, and remounted through the
-/// clone's own descriptor.
+/// Binds a clone of the tree `source` holds onto the object `target` holds, read-only when asked.
+/// The remount is always `nosuid` and restates `locked`. Nothing here looks up a name: the clone
+/// is attached to the other handle and remounted through its own descriptor.
 pub(crate) fn bind_clone(
     source: BorrowedFd<'_>,
     target: BorrowedFd<'_>,
@@ -690,8 +581,6 @@ pub(crate) fn bind_clone(
     Ok(())
 }
 
-/// Moves the mount `mount` holds (a clone, or a staged bind) onto the object
-/// `target` holds, both named by their descriptors.
 fn move_onto(mount: BorrowedFd<'_>, target: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: `move_mount(2)` with two live descriptors and NUL-terminated
     // empty paths; both `*_EMPTY_PATH` flags make the descriptors the source
@@ -722,13 +611,10 @@ fn unmount_stage() {
     }
 }
 
-/// Creates the patch path `rel` beneath the tree at `root`, the tree
-/// `view`, when it does not exist yet: a read-write patch's missing
-/// directories and its file or directory, by a [`walk`] that follows a link
-/// staying in the tree from wherever it is (a dangling one gets its target
-/// made) and never makes anything out of the tree. A file is created holding
-/// `contents`; one that appears meanwhile is left as it is. A path out of the
-/// tree is a [`Refused`].
+/// Creates the patch path `rel` beneath the tree at `root`, the tree `view`, when it does not exist
+/// yet, by a [`walk`] that never makes anything out of the tree. A file is created holding
+/// `contents`, and one that appears meanwhile is left as it is. A path out of the tree is a
+/// [`Refused`]. `create_dir_all` and `fs::write` would follow a box-made link out of the tree.
 pub(crate) fn create_beneath(
     root: &Path,
     view: TreeView<'_>,
@@ -740,45 +626,34 @@ pub(crate) fn create_beneath(
     walk(dir.as_fd(), view, rel, Some(Make { is_file, contents }))
 }
 
-/// What a [`walk`] makes of a name missing on its path: a directory, or the
-/// file holding `contents` when it is the last name and `is_file`.
 #[derive(Debug, Clone, Copy)]
 struct Make<'c> {
     is_file: bool,
     contents: &'c [u8],
 }
 
-/// One step of a [`walk`]: a name to look up, or a `..` with the link whose
-/// target it is in (an index into the walk's links; `None` for the patch
-/// path itself), for a refusal.
+/// One step of a [`walk`]. `Up` holds the index of the link whose target the `..` is in, or `None`
+/// for the patch path itself.
 enum Part {
     Name(OsString),
     Up(Option<usize>),
 }
 
-/// Walks `rel` beneath the directory `root`, the tree `view`, one name at a
-/// time, making each missing name when `make` asks for it.
+/// Walks `rel` beneath the directory `root`, the tree `view`, one name at a time, making each
+/// missing name when `make` asks for it.
 ///
-/// The walk holds the path it has reached as plain names from `root`. Each
-/// name is looked up with `O_NOFOLLOW` in that path's directory, opened
-/// afresh beneath `root` (`RESOLVE_BENEATH`); a link found there has its
-/// target read and spliced in front of the rest of the path, so a relative
-/// link is followed from where it is, whatever it climbs, while it stays in
-/// the tree; a `..` takes the last name off the path reached. A `..` with no
-/// name left to take is above the tree, an absolute link is refused before
-/// it is followed, and a name or `..` after something that is not a
-/// directory is refused as the kernel would (`ENOTDIR`): each is a
-/// [`Refused`], as is a loop.
+/// Each name is looked up with `O_NOFOLLOW` in a directory opened afresh beneath `root`
+/// (`RESOLVE_BENEATH`). A link's target is spliced in front of the rest of the path, so a relative
+/// link is followed from where it is while it stays in the tree. A `..` takes the last name off
+/// the path reached. An absolute link, a `..` above the tree, a loop and a name after a
+/// non-directory are each a [`Refused`]. Every directory the walk opens or makes in is one the
+/// kernel resolved beneath `root`, so nothing is opened or made out of the tree whatever the box
+/// swaps in meanwhile.
 ///
-/// The whole path is walked once without making anything first (see
-/// [`walk_pass`]), so a refusal anywhere on it leaves nothing behind; only
-/// then is it walked again, making each missing name in the directory
-/// reached, with `mkdirat(2)` or an `O_EXCL | O_NOFOLLOW` create, neither of
-/// which follows a link. Every directory the walk opens or makes in is one
-/// the kernel resolved beneath `root`, so whatever the box swaps in
-/// meanwhile, nothing is opened or made out of the tree; a swap between the
-/// two passes can at most leave a directory made in the tree before the
-/// second pass refuses.
+/// The path is walked once without making anything, so a refusal leaves nothing behind, and then
+/// again making each missing name with `mkdirat(2)` or an `O_EXCL | O_NOFOLLOW` create, neither of
+/// which follows a link. A swap between the two passes can at most leave a directory made in the
+/// tree before the second pass refuses.
 fn walk(
     root: BorrowedFd<'_>,
     view: TreeView<'_>,
@@ -898,8 +773,6 @@ fn push_parts(todo: &mut Vec<Part>, path: &Path, from: Option<usize>) -> io::Res
     Ok(())
 }
 
-/// The directory a [`walk`] has reached, `reached` from `root`, opened
-/// beneath `root`.
 fn open_reached(root: BorrowedFd<'_>, reached: &[OsString]) -> io::Result<OwnedFd> {
     let path: PathBuf = if reached.is_empty() {
         PathBuf::from(".")
@@ -914,7 +787,6 @@ fn open_reached(root: BorrowedFd<'_>, reached: &[OsString]) -> io::Result<OwnedF
     )
 }
 
-/// The target of the link `link` holds (opened `O_PATH | O_NOFOLLOW`).
 fn read_link(link: BorrowedFd<'_>) -> io::Result<PathBuf> {
     let mut buf = vec![0u8; LINK_MAX];
     // SAFETY: `readlinkat(2)` with a live descriptor, a NUL-terminated empty
@@ -936,8 +808,6 @@ fn read_link(link: BorrowedFd<'_>) -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_vec(buf)))
 }
 
-/// Creates the file `name` in `dir` holding `contents`. One that is there
-/// already, made meanwhile, is left as it is.
 fn create_file(dir: BorrowedFd<'_>, name: &OsStr, contents: &[u8]) -> io::Result<()> {
     let name = c_name(name)?;
     // SAFETY: `openat(2)` with a live directory descriptor, a NUL-terminated
@@ -958,8 +828,6 @@ fn create_file(dir: BorrowedFd<'_>, name: &OsStr, contents: &[u8]) -> io::Result
     }
 }
 
-/// Makes the directory `name` in `dir`. One that is there already, made
-/// meanwhile, is left as it is.
 fn make_dir(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
     let c = c_name(name)?;
     // SAFETY: `mkdirat(2)` with a live directory descriptor and a
@@ -973,8 +841,6 @@ fn make_dir(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens `path`, a directory the daemon or the rootfs owns (not a name in a
-/// tree), as an `O_PATH` handle to resolve beneath.
 fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     open_path(path, true)
 }
@@ -1031,7 +897,6 @@ fn openat2(
     }
 }
 
-/// The descriptor a syscall returned, or its errno.
 fn owned_fd(ret: libc::c_long) -> io::Result<OwnedFd> {
     if ret < 0 {
         return Err(io::Error::last_os_error());
@@ -1059,7 +924,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt as _;
 
-    /// The `(dev, ino)` of what `fd` holds.
     fn identity(fd: &OwnedFd) -> (u64, u64) {
         let meta = std::fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
         (meta.dev(), meta.ino())
@@ -1070,13 +934,11 @@ mod tests {
         (meta.dev(), meta.ino())
     }
 
-    /// How the tests' home is shown in a refusal.
     const HOME: TreeView<'static> = TreeView {
         shown: "~",
         name: "home",
     };
 
-    /// The refusal `e` carries; panics, naming `what`, when it carries none.
     fn why<'e>(e: &'e io::Error, what: &str) -> &'e Why {
         &refusal(e)
             .unwrap_or_else(|| panic!("{what}: not a refusal: {e:?}"))
@@ -1118,7 +980,6 @@ mod tests {
         home_and_outside_in(tempfile::tempdir().unwrap())
     }
 
-    /// [`home_and_outside`] in `root`.
     fn home_and_outside_in(root: tempfile::TempDir) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let home = root.path().join("home");
         let outside = root.path().join("outside");
@@ -1143,10 +1004,6 @@ mod tests {
         );
     }
 
-    /// The race itself: the box swaps the patch path for a link
-    /// out of the home after the resolve and before the bind. The handle
-    /// still holds the directory that was there, so the bind made from it
-    /// cannot reach the link's target.
     #[test]
     fn a_swap_after_the_resolve_does_not_change_the_handle() {
         let (_root, home, outside) = home_and_outside();
@@ -1187,12 +1044,6 @@ mod tests {
         );
     }
 
-    /// The whole bind, in a user and mount namespace of its own as the box's
-    /// closure runs it: the box swaps the patch path for a link out of the
-    /// home between the resolve and the bind. The patch still lands on the
-    /// directory that was resolved, read-only, and nothing is mounted over
-    /// the link's target. A bind by path at that moment would have followed
-    /// the link to `outside`.
     #[test]
     fn a_swap_between_the_resolve_and_the_bind_cannot_change_what_is_mounted() {
         if crate::skip_in_minimal_box(
@@ -1225,7 +1076,6 @@ mod tests {
                 let Ok(handle) = resolve(home.as_fd(), HOME, Path::new("x")) else {
                     return 11;
                 };
-                // The box's swap, after the resolve.
                 if std::fs::rename("/t/home/x", "/t/home/d").is_err()
                     || std::os::unix::fs::symlink("/t/outside", "/t/home/x").is_err()
                 {
@@ -1258,12 +1108,6 @@ mod tests {
         );
     }
 
-    /// [`bind_all`] in a namespace, with the layering hakoniwa's sorted
-    /// mounts gave: a staged mapping from outside the home lands at
-    /// `/home/a`, and a `~/a/b` patch lands on top of it with the session
-    /// home's own `a/b`, not the staged mapping's `b`. Sources are opened
-    /// before the first bind; mount points are resolved in order, across the
-    /// staged mount.
     #[test]
     fn bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did() {
         if crate::skip_in_minimal_box(
@@ -1397,10 +1241,6 @@ mod tests {
         );
     }
 
-    /// A kernel error at a bind the person can act on is shown as what it
-    /// means and what to do, not as its errno; the errno stays for the
-    /// closure's report, and an error that means nothing in particular, or a
-    /// refusal, is left as it is.
     #[test]
     fn a_kernel_error_at_a_bind_is_explained_with_its_next_step() {
         let eperm = explain_failure("/home/.config/x", io::Error::from_raw_os_error(libc::EPERM));
@@ -1423,10 +1263,6 @@ mod tests {
         assert_eq!(eio.raw_os_error(), Some(libc::EIO));
     }
 
-    /// What the closure says it was doing: reading a tree patch's source,
-    /// or placing a patch at its mount point, with the patch from outside
-    /// the session named as such, so a refused mount point is never told as
-    /// a source from outside the home.
     #[test]
     fn the_failure_names_the_step_and_the_patch() {
         let tree = SessionBind {
@@ -1467,9 +1303,6 @@ mod tests {
         );
     }
 
-    /// The refusal says what was refused, why, and what to do, with no errno
-    /// in its text: an absolute link (also one naming a place in the home),
-    /// a link that climbs out, a `..` in the path itself, a loop.
     #[test]
     fn a_refusal_says_what_was_refused_why_and_what_to_do() {
         let (_root, home, _outside) = home_and_outside();
@@ -1529,10 +1362,6 @@ mod tests {
         assert!(text.contains("loop"), "{text}");
     }
 
-    /// A refusal anywhere on the path leaves nothing behind: the walk makes
-    /// nothing until the whole path is known to stay in the home, also when a
-    /// missing name comes before the `..`, link or loop that is refused. A
-    /// name or `..` after a file is refused as not a directory.
     #[test]
     fn a_refused_create_leaves_nothing_behind() {
         let (_root, home, outside) = home_and_outside();
@@ -1571,11 +1400,6 @@ mod tests {
         assert!(!outside.join("new").exists(), "nothing was made outside");
     }
 
-    /// The stow shape (inbox#1152 review): `~/.config/nvim` is a relative
-    /// link that climbs above its own directory and stays in the home. A
-    /// patch under it resolves, a missing one is made where it leads, for
-    /// the daemon and for a missing mount point alike, and a sibling link
-    /// that climbs one level further, out of the home, is still refused.
     #[test]
     fn a_stow_link_that_climbs_within_the_home_is_followed() {
         let (_root, home, outside) = home_and_outside();
@@ -1621,11 +1445,6 @@ mod tests {
         assert!(!outside.join("new").exists(), "nothing was made outside");
     }
 
-    /// A file patch whose path is a dangling link that stays in the home
-    /// (`~/.c.json -> .dotfiles/c.json`, target missing): the daemon makes
-    /// the link's target in the home, the missing directory on the way
-    /// included, and the patch then resolves through the link. A missing
-    /// mount point that is such a link is made the same way.
     #[test]
     fn a_dangling_link_in_the_home_gets_its_target_made_in_the_home() {
         let (_root, home, _outside) = home_and_outside();
@@ -1670,10 +1489,6 @@ mod tests {
         Tree::session(Path::new("/s/home"), Path::new("/s/home/proj"), "workbench")
     }
 
-    /// Which mappings hakoniwa still binds by path, and which the closure
-    /// binds: every mount point in a tree is the closure's, from a tree
-    /// source or from a stage; nothing whose source or mount point is in a
-    /// tree reaches hakoniwa by that path.
     #[test]
     fn the_plan_keeps_every_tree_path_away_from_hakoniwa() {
         let mappings = vec![

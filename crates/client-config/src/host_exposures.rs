@@ -12,15 +12,9 @@
 //! vite = { port = 5173 }
 //! ```
 //!
-//! This is the one reader of the table. The native session daemon and the
-//! VM host daemon both read it here, so a bad entry is handled one way: an
-//! entry that is not a table with a port from 1 to 65535 and an optional
-//! `proto` of `tcp` or `udp` is skipped, the other entries stand, and the
-//! daemon log names the skipped entry. A file that does not parse, or a
-//! `host-exposures` key that is not a table, opens no exposure.
-//!
-//! [`HostExposuresFile`] holds the table of one `config.toml` and reads it
-//! again when the file changes, so each decision reads the current table.
+//! An entry that is not a table with a port from 1 to 65535 and an optional `proto` of `tcp` or
+//! `udp` is skipped, the other entries stand, and the log names the skipped entry. A file that
+//! does not parse, or a `host-exposures` key that is not a table, opens no exposure.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -214,9 +208,8 @@ pub fn read_host_exposures(path: &Path) -> Result<HostExposures, HostExposuresEr
     }
 }
 
-/// What identifies one version of the file: a changed file has a changed
-/// stamp. The change time is in it because a write always sets it, and a
-/// restore of an older modification time (`touch -r`) does not reset it.
+/// What identifies one version of the file. The change time is in it because a write always sets
+/// it, and a restore of an older modification time (`touch -r`) does not reset it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     modified: SystemTime,
@@ -230,10 +223,9 @@ struct FileStamp {
 /// The stamp of the file, `None` for a file that does not exist.
 type Stamp = Option<FileStamp>;
 
-/// How close to a read a modification time must be for the stamp alone not
-/// to prove the file unchanged. An edit inside one timestamp tick that keeps
-/// the length keeps the stamp too, and some filesystems tick once in two
-/// seconds.
+/// How close to a read a modification time must be for the stamp alone not to prove the file
+/// unchanged. An edit inside one timestamp tick that keeps the length keeps the stamp too, and
+/// some filesystems tick once in two seconds.
 const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 /// Whether a file with stamp `stamp`, read at `read_at`, can have changed
@@ -312,14 +304,10 @@ impl HostExposuresFile {
         &self.path
     }
 
-    /// The current table. The file is read again when its modification
-    /// time, change time, length, device or inode changed since the last
-    /// read, or when its
-    /// modification time is too close to the last read to prove it
-    /// unchanged. A read that finds what the last one found keeps the table,
-    /// the same `Arc`, and logs nothing. A table that does not read is an
-    /// empty one, so a broken file opens no exposure. The log says each
-    /// failure and each skipped entry once for each new version of the file.
+    /// The current table, read again when the file's stamp changed or is too recent to trust. A
+    /// read that finds the same text keeps the same `Arc` and logs nothing. A table that does not
+    /// read is an empty one. The log names each failure and skipped entry once for each version of
+    /// the file.
     pub fn current(&self) -> Arc<HostExposures> {
         let now = stamp(&self.path);
         let mut state = self
@@ -418,9 +406,6 @@ mod tests {
         assert!(table.opens(6, 5173), "the inline spelling reads the same");
     }
 
-    /// A bad entry is skipped and named, and the good entries beside it
-    /// stand. A file that does not parse, or a key that is not a table, is
-    /// an error.
     #[test]
     fn a_bad_entry_is_skipped() {
         let path = Path::new("config.toml");
@@ -461,8 +446,7 @@ mod tests {
         assert!(file.current().is_empty(), "a broken file exposes nothing");
     }
 
-    /// A broken file read again with the same text keeps the table it gave,
-    /// so the parse and its log line do not repeat for each frame.
+    /// The parse and its log line must not repeat while the text stays the same.
     #[test]
     fn a_broken_file_is_parsed_once_for_each_version() {
         let dir = tempfile::tempdir().unwrap();
@@ -485,8 +469,7 @@ mod tests {
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         let file = HostExposuresFile::new(path.clone());
         assert!(file.current().opens(6, 8080));
-        // The same length and inode, and the modification time put back:
-        // an edit inside one timestamp tick.
+        // The same length and inode with the modification time put back, as inside one tick.
         std::fs::write(&path, "[host-exposures.web]\nport = 8081\n").unwrap();
         std::fs::File::options()
             .write(true)
@@ -499,8 +482,6 @@ mod tests {
         assert!(table.opens(6, 8081), "the new port is open");
     }
 
-    /// An edit that keeps the length and restores an old modification time,
-    /// as `touch -r` does, still changes the change time, so it is read.
     #[test]
     fn an_edit_that_restores_an_old_mtime_is_read_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -528,7 +509,6 @@ mod tests {
     }
 
     /// A modification time after the read is racy for one more read only.
-    /// When that read finds the same stamp and text, the stamp is proof.
     #[test]
     fn a_future_mtime_is_proof_after_one_confirming_read() {
         let dir = tempfile::tempdir().unwrap();

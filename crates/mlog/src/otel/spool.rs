@@ -1,54 +1,16 @@
-//! The local telemetry spool: with telemetry
-//! on, every finished span and every exported log record is also appended,
-//! synchronously and as it happens, to a per-process OTLP-JSON file under
-//! `<state>/telemetry/spool/`. One line is one `ExportTraceServiceRequest`
-//! or `ExportLogsServiceRequest` in the OTLP/JSON encoding (the collector's
-//! file exporter writes the same shape), so a shipper can POST each line as
-//! is to `/v1/traces` or `/v1/logs`.
+//! The local telemetry spool: with telemetry on, every finished span and exported log record is
+//! also appended, as it happens, to a per-process OTLP-JSON file under
+//! `<state>/telemetry/spool/`. One line is one `ExportTraceServiceRequest` or
+//! `ExportLogsServiceRequest`, so a shipper can POST each line as is to `/v1/traces` or
+//! `/v1/logs`.
 //!
-//! Written on span end, not on a batch timer: a SIGKILL or a hang loses at
-//! most the spans still open, never a 5 s batch. The spool never blocks on
-//! the network and never fails a command.
+//! Records are written as each span ends, not on a batch timer, so a SIGKILL or a hang loses only
+//! the spans still open.
 //!
-//! Files: a process writes `<service>-<pid>-<start_ms>.jsonl`, and when that
-//! reaches [`SEGMENT_BYTES`] it rotates to `<service>-<pid>-<start_ms>-<n>.jsonl`
-//! (n = 1, 2, ...), so a long-lived `minimald` keeps spooling for its whole
-//! life. [`SpoolName`] is the one grammar of those names: the writer formats
-//! them and the pruner (and a shipper, through [`is_spool_file`]) parses them. Every file is opened on the first record that needs it (a process
-//! that records nothing creates nothing) with mode 0600 in a 0700 directory.
-//! The directory is checked before its first file: opened without following
-//! a symlink, it must be this user's and carry no group or other bits. One
-//! that is not (a shared `MINIMAL_OTEL_SPOOL_DIR`, a link someone planted)
-//! is refused with one warning naming it, and the spool moves to the
-//! state-dir default instead; a refused default leaves nowhere to spool.
-//!
-//! Bound: before a process opens a new file, the directory is pruned: spool
-//! files (named as above, see [`is_spool_file`]) older than [`MAX_AGE`] are
-//! deleted, then the oldest (by mtime) until at most [`MAX_BYTES`] minus one
-//! segment is left. Nothing else in the directory is touched but the
-//! `.pruned` stamp: `MINIMAL_OTEL_SPOOL_DIR` can name a directory that holds
-//! other files, other `*.jsonl` included. A rotation always prunes;
-//! a process's first file prunes only when nobody has in the last
-//! [`PRUNE_EVERY`] (the `.pruned` stamp's mtime), so a short CLI run costs one
-//! `stat`, not a scan of the directory. With one writer the directory stays
-//! under [`MAX_BYTES`]; it can go over by one segment per process writing at
-//! the same time, plus what short-lived processes write between two scans (at
-//! most [`PRUNE_EVERY`] of it). A writer notices within [`RECHECK_EVERY`] when
-//! another process pruned its open file away and moves to a new one.
-//!
-//! Errors: the spool is best effort. A failed open (a full or read-only
-//! filesystem, a directory that cannot be made) drops the record and is
-//! retried: the next record tries again, and after that at most once per
-//! [`RETRY_EVERY`] until a file opens, so a cause that goes away (space
-//! freed, a volume remounted) costs at most that long of records, and one
-//! that stays costs one `open` per [`RETRY_EVERY`]. The first failure is
-//! logged once, at warn. A failed write drops that record and the next record
-//! tries again. A short write (the disk filled mid-line) is finished if the file
-//! takes the rest, else the next record starts with a newline, so the torn
-//! line stays one bad line of its own and never swallows the next record.
-//!
-//! Not here yet: a daemon-side shipper (a spec 25 non-goal; the harness ships
-//! a VM's spool after the run with `otel/spool-ship.py`).
+//! The spool is best effort: it never blocks on the network and never fails a command. A process
+//! creates nothing until it records something. Files are mode 0600 in a 0700 directory, and a
+//! directory that is not private and the user's own is refused. Before a process opens a new
+//! file, the directory is pruned by age and total size.
 
 use std::fmt::{self, Write as _};
 use std::fs::{File, OpenOptions};
@@ -65,18 +27,15 @@ use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::logs::{LogProcessor, SdkLogRecord};
 use opentelemetry_sdk::trace::{SpanData, SpanProcessor};
 
-/// Spool files older than this are deleted when the directory is pruned.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-/// The spool directory's size bound (see the module docs for how tight).
+/// The directory's size bound. Concurrent writers can exceed it by one segment each, plus what
+/// short-lived processes write between two scans.
 pub(crate) const MAX_BYTES: u64 = 50 * 1024 * 1024;
-/// One spool file is at most this; the process then rotates to a new file.
 pub(crate) const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
-/// A process's first file scans the directory only if no scan is this recent.
+/// A process's first file prunes only if no prune is this recent.
 pub(crate) const PRUNE_EVERY: Duration = Duration::from_secs(60);
 /// How often a writer checks that its open file still has a name.
 pub(crate) const RECHECK_EVERY: Duration = Duration::from_secs(5);
-/// After a failed open, and a failed retry on the next record, a writer
-/// tries to open a file at most this often.
 pub(crate) const RETRY_EVERY: Duration = Duration::from_secs(5);
 /// Touched after each scan; its mtime gates [`PRUNE_EVERY`].
 const STAMP: &str = ".pruned";
@@ -102,28 +61,23 @@ impl Limits {
     };
 }
 
-/// The spool directory `MINIMAL_OTEL_SPOOL_DIR` names, when set and not
-/// empty: an explicit location (tests, isolated daemons) that wins over the
-/// state directory, both here and in [`super::relocate_spool`].
+/// The spool directory `MINIMAL_OTEL_SPOOL_DIR` names, when set and not empty. It wins over the
+/// state directory, here and in [`super::relocate_spool`].
 pub(crate) fn dir_override() -> Option<PathBuf> {
     std::env::var_os("MINIMAL_OTEL_SPOOL_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
 }
 
-/// The spool directory. Whether the spool is on is the switches' call
-/// ([`super::switches`]). `MINIMAL_OTEL_SPOOL_DIR` overrides the location
-/// ([`dir_override`]).
 pub(crate) fn dir() -> Option<PathBuf> {
     dir_override().or_else(state_dir_spool)
 }
 
-/// The default spool directory, `<state>/telemetry/spool`, whatever
-/// `MINIMAL_OTEL_SPOOL_DIR` says: where a refused directory falls back to
-/// ([`SpoolFile::open`]).
+/// The default spool directory, `<state>/telemetry/spool`, whatever `MINIMAL_OTEL_SPOOL_DIR`
+/// says.
 pub(crate) fn state_dir_spool() -> Option<PathBuf> {
-    // No state or home directory: no spool then, and no panic to catch (a
-    // caught one still ran the panic hook, and `panic = "abort"` has none).
+    // No state or home directory means no spool. A panic is not used for that: a caught one still
+    // runs the panic hook, and `panic = "abort"` has nothing to catch.
     paths::try_minimal_state_dir().map(|d| {
         d.as_utf8_path()
             .as_std_path()
@@ -132,17 +86,10 @@ pub(crate) fn state_dir_spool() -> Option<PathBuf> {
     })
 }
 
-/// Why a spool directory is not written to.
 #[derive(Debug)]
 enum DirRefusal {
-    /// The path is a symbolic link, or not a directory at all (opened
-    /// `O_NOFOLLOW | O_DIRECTORY`: Linux answers ENOTDIR for a link, macOS
-    /// ELOOP): whoever controls a link decides where spool files land.
     NotAPlainDirectory,
-    /// Owned by another user: a shared or foreign directory.
     ForeignOwner { uid: u32, ours: u32 },
-    /// Group or other permission bits are set: a shared directory, whose
-    /// other users would read every finished span.
     Shared { mode: u32 },
 }
 
@@ -163,9 +110,8 @@ impl fmt::Display for DirRefusal {
     }
 }
 
-/// What kept a record out of the spool: an open that failed (the caller
-/// retries), or a directory the spool refuses to use (the caller moves on
-/// to `fallback`, if there is one, and never comes back).
+/// What kept a record out of the spool. `Open` is retried. `Refused` is final: the caller moves on
+/// to `fallback`, if there is one, and never comes back.
 enum Failure {
     Open(PathBuf, std::io::Error),
     Refused {
@@ -175,19 +121,14 @@ enum Failure {
     },
 }
 
-/// Create `dir` (and its parents) with mode 0700 if it does not exist, then
-/// open it and check it is one this process may spool into: opened without
-/// following a final symlink, owned by the process's effective uid, and with
-/// no group or other permission bits. A directory that exists with wider bits
-/// is refused rather than tightened: it may be shared on purpose, and a spool
-/// of finished spans (command lines, hostnames) must not land in it.
-/// Returns the opened directory and whether it was created here.
+/// Creates `dir` with mode 0700 if it does not exist, then opens it without following a final
+/// symlink and checks it is owned by the effective uid with no group or other bits. Returns the
+/// opened directory and whether it was created here.
 ///
-/// The check is made on the descriptor that is then kept ([`SpoolDir`]), and
-/// every later open, listing, unlink and stamp goes through that descriptor,
-/// never through the path again. So a user who can write a parent directory
-/// and swaps the checked directory for a symlink or another directory after
-/// the check redirects nothing.
+/// A directory with wider bits is refused rather than tightened: it may be shared on purpose, and
+/// the spool holds command lines and hostnames. The check is made on the descriptor that is then
+/// kept ([`SpoolDir`]), and every later operation goes through it, so swapping the path for a
+/// symlink after the check redirects nothing.
 fn ensure_private_dir(dir: &Path) -> Result<(SpoolDir, bool), Failure> {
     let existed = dir.symlink_metadata().is_ok();
     let mut db = std::fs::DirBuilder::new();
@@ -203,14 +144,10 @@ fn ensure_private_dir(dir: &Path) -> Result<(SpoolDir, bool), Failure> {
     Ok((opened, !existed))
 }
 
-/// A spool directory, opened once and checked private
-/// ([`ensure_private_dir`]). On unix every operation is relative to the kept
-/// descriptor (`openat`, `fstatat`, `unlinkat`, and a listing of the same
-/// directory), so what was checked is what is written. Every file the spool
-/// creates or writes is opened with mode 0600 and `O_NOFOLLOW`: a symbolic
-/// link at a spool file's name or at the [`STAMP`] is never followed. Names
-/// passed in are single path components the spool chose (a [`SpoolName`] or
-/// [`STAMP`]), never a path.
+/// A spool directory, opened once and checked private ([`ensure_private_dir`]). On unix every
+/// operation is relative to the kept descriptor, and files are opened with mode 0600 and
+/// `O_NOFOLLOW`, so a symlink at a spool file's name or at the [`STAMP`] is never followed. Names
+/// passed in are single path components.
 #[derive(Debug)]
 pub(crate) struct SpoolDir {
     #[cfg(unix)]
@@ -219,15 +156,13 @@ pub(crate) struct SpoolDir {
     path: PathBuf,
 }
 
-/// One spool file in a [`SpoolDir`] listing: its name, mtime (nanoseconds
-/// since the epoch) and size.
+/// One spool file in a [`SpoolDir`] listing. `mtime` is nanoseconds since the epoch.
 struct Entry {
     name: String,
     mtime: u64,
     len: u64,
 }
 
-/// `name` as a C string, refused unless it is one path component.
 #[cfg(unix)]
 fn c_name(name: &str) -> std::io::Result<std::ffi::CString> {
     if name.contains('/') {
@@ -253,8 +188,8 @@ impl SpoolDir {
             .open(dir);
         let file = match opened {
             Ok(f) => f,
-            // `O_NOFOLLOW | O_DIRECTORY` on a symlink: ENOTDIR on Linux, ELOOP
-            // on macOS; the link is never followed and the refusal names it.
+            // `O_NOFOLLOW | O_DIRECTORY` on a symlink fails with ENOTDIR on Linux and ELOOP on
+            // macOS.
             Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
                 return Err(refused(DirRefusal::NotAPlainDirectory));
             }
@@ -276,8 +211,6 @@ impl SpoolDir {
         Ok(Self { fd: file.into() })
     }
 
-    /// `openat(2)` relative to the directory, creating with mode 0600, never
-    /// following a symbolic link at `name`.
     fn open_at(&self, name: &str, flags: libc::c_int) -> std::io::Result<File> {
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
         let c = c_name(name)?;
@@ -294,19 +227,19 @@ impl SpoolDir {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    /// Open `name` for appending, creating it. Readable too: a reused file's
-    /// last byte is read through this descriptor ([`ends_with_newline`]).
+    /// Also opened readable: a reused file's last byte is read through this descriptor
+    /// ([`ends_with_newline`]).
     fn open_append(&self, name: &str) -> std::io::Result<File> {
         self.open_at(name, libc::O_RDWR | libc::O_CREAT | libc::O_APPEND)
     }
 
-    /// Create `name` empty, or truncate it (which updates its mtime).
+    /// Truncating updates the mtime of an existing `name`.
     fn touch(&self, name: &str) -> std::io::Result<File> {
         self.open_at(name, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)
     }
 
-    /// `fstatat(2)` without following a link: whether `name` is a regular
-    /// file, its mtime in nanoseconds since the epoch, and its size.
+    /// Returns whether `name` is a regular file, its mtime in nanoseconds since the epoch, and
+    /// its size. A link is not followed.
     fn stat(&self, name: &str) -> std::io::Result<(bool, u64, u64)> {
         use std::os::fd::AsRawFd as _;
         let c = c_name(name)?;
@@ -343,7 +276,6 @@ impl SpoolDir {
         Ok((regular, mtime, len))
     }
 
-    /// `unlinkat(2)` of the file `name`.
     fn unlink(&self, name: &str) -> std::io::Result<()> {
         use std::os::fd::AsRawFd as _;
         let c = c_name(name)?;
@@ -354,10 +286,8 @@ impl SpoolDir {
         Ok(())
     }
 
-    /// The names in the directory other than `.` and `..`, read from a new
-    /// descriptor for the same directory (`openat(fd, ".")`), so the kept
-    /// descriptor's offset is never moved by a listing. Names that are not
-    /// UTF-8 are left out: no spool file has one.
+    /// Lists through a new descriptor for the same directory, so the kept descriptor's offset
+    /// never moves. Names that are not UTF-8 are left out: no spool file has one.
     fn names(&self) -> std::io::Result<Vec<String>> {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         let here = c_name(".")?;
@@ -452,8 +382,6 @@ impl SpoolDir {
 }
 
 impl SpoolDir {
-    /// The spool files ([`is_spool_file`]) that are regular files, listed
-    /// and stat'ed through the directory.
     fn spool_files(&self) -> Vec<Entry> {
         let Ok(names) = self.names() else {
             return Vec::new();
@@ -513,18 +441,16 @@ fn since_epoch(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, nanos)
 }
 
-/// A spool file's name: `<service>-<pid>-<start_ms>[-<n>].jsonl`, where
-/// the service is one or more ASCII letters, digits, `-` and `_`, the pid is
-/// a decimal `u32` with no leading zero, `start_ms` is milliseconds since the
-/// epoch in exactly 13 digits (any time from 2001 to 2286; the 13 digits
-/// keep a name like `report-2024-10.jsonl` out) and `n`, the rotation, is a
-/// decimal with no leading zero. The one grammar for the writer and every
-/// reader: `Display` formats a name and [`parse`](Self::parse) recognises
-/// one, and they round-trip both ways (`parse(x.to_string()) == Some(x)` for
-/// every `x` from [`new`](Self::new) and [`rotation`](Self::rotation);
-/// `parse(s).map(|x| x.to_string()) == Some(s)` for every accepted `s`). A
-/// name reads one way only: a pid has at most 10 digits and a start exactly
-/// 13, so the last field is a start or a rotation, never either.
+/// A spool file's name: `<service>-<pid>-<start_ms>[-<n>].jsonl`.
+///
+/// The service is one or more ASCII letters, digits, `-` and `_`. The pid is a decimal `u32` with
+/// no leading zero. `start_ms` is milliseconds since the epoch in exactly 13 digits (2001 to
+/// 2286), which keeps a name like `report-2024-10.jsonl` out. `n`, the rotation, is a decimal with
+/// no leading zero. `Display` and [`parse`](Self::parse) round-trip both ways:
+/// `parse(x.to_string()) == Some(x)` for every `x` from [`new`](Self::new) and
+/// [`rotation`](Self::rotation), and `parse(s).map(|x| x.to_string()) == Some(s)` for every
+/// accepted `s`. A pid has at most 10 digits and a start exactly 13, so a name parses one way
+/// only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SpoolName {
     service: String,
@@ -534,15 +460,11 @@ pub(crate) struct SpoolName {
 }
 
 impl SpoolName {
-    /// The 13-digit range of `start_ms`.
     const START_MS: std::ops::RangeInclusive<u64> = 1_000_000_000_000..=9_999_999_999_999;
 
-    /// This process's first file's name: `service` with every character
-    /// outside the grammar made `_` (and `_` for an empty one), `pid` (0,
-    /// which no process has, becomes 1) and `start` clamped into the 13-digit
-    /// range, so a clock before 2001 (a guest's pid 1 before timekeep) or
-    /// after 2286 gives the nearest name the grammar has, never one the
-    /// pruner would skip.
+    /// This process's first file's name. Characters of `service` outside the grammar become `_`
+    /// (`_` for an empty one), pid 0 becomes 1, and `start` is clamped into the 13-digit range, so
+    /// a clock before 2001 or after 2286 never gives a name the pruner would skip.
     pub(crate) fn new(service: &str, pid: u32, start: SystemTime) -> Self {
         let mut service: String = service
             .chars()
@@ -577,14 +499,12 @@ impl SpoolName {
         }
     }
 
-    /// The name `name` spells, `None` when it is not a spool file's.
     pub(crate) fn parse(name: &str) -> Option<Self> {
         fn number<T: std::str::FromStr>(s: &str) -> Option<T> {
             (!s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
                 .then(|| s.parse().ok())
                 .flatten()
         }
-        /// `<service>-<pid>-<start_ms>`
         fn stem(s: &str) -> Option<(String, u32, u64)> {
             let mut parts = s.rsplitn(3, '-');
             let (start, pid, service) = (parts.next()?, parts.next()?, parts.next()?);
@@ -627,7 +547,6 @@ impl fmt::Display for SpoolName {
     }
 }
 
-/// Whether the file's last byte, read through its descriptor, is a newline.
 fn ends_with_newline(f: &File, len: u64) -> bool {
     use std::os::unix::fs::FileExt as _;
     let mut b = [0u8; 1];
@@ -636,20 +555,16 @@ fn ends_with_newline(f: &File, len: u64) -> bool {
             .is_ok_and(|n| n == 1 && b[0] == b'\n')
 }
 
-/// Whether `name` is a spool file's name ([`SpoolName`]), this process's or
-/// any other spool writer's. The one predicate the pruner and a shipper
-/// share (exported as `mlog::otel::is_spool_file`), so what the writer
-/// names, the pruner bounds and a shipper ships are the same files.
+/// Whether `name` is a spool file's name ([`SpoolName`]). The pruner and a shipper share this
+/// predicate, so only these files are pruned or shipped: the directory can hold other `*.jsonl`.
 pub fn is_spool_file(name: &str) -> bool {
     SpoolName::parse(name).is_some()
 }
 
-/// Delete the spool files ([`is_spool_file`]) older than `max_age`, then
-/// the oldest until their total is at most `prune_to` (see [`plan_prune`]),
-/// and touch the [`STAMP`]; nothing else in `dir` is touched, and every step
-/// goes through the directory's descriptor ([`SpoolDir`]). Returns the spool
-/// bytes left. Errors are ignored: a file that cannot be deleted stays and
-/// counts, and a directory that cannot be listed is left alone.
+/// Deletes the spool files ([`is_spool_file`]) older than `max_age`, then the oldest until their
+/// total is at most `prune_to` (see [`plan_prune`]), and touches the [`STAMP`]. Nothing else in
+/// `dir` is touched. Returns the spool bytes left. Errors are ignored: a file that cannot be
+/// deleted stays and counts, and a directory that cannot be listed is left alone.
 pub(crate) fn prune(dir: &SpoolDir, now: SystemTime, max_age: Duration, prune_to: u64) -> u64 {
     let files = dir.spool_files();
     let sizes: Vec<(u64, u64)> = files.iter().map(|f| (f.mtime, f.len)).collect();
@@ -688,10 +603,8 @@ fn prune_due(dir: &SpoolDir, now: SystemTime, every: Duration) -> bool {
     }
 }
 
-/// One process's spool, shared by the span and log processors.
 #[derive(Debug)]
 pub(crate) struct SpoolFile {
-    /// This process's first file's name; rotations derive from it.
     name: SpoolName,
     limits: Limits,
     state: Mutex<State>,
@@ -701,46 +614,37 @@ pub(crate) struct SpoolFile {
 
 #[derive(Debug, Default)]
 struct State {
-    /// The directory files go in; `None` for a deferred spool (see
-    /// [`SpoolFile::deferred`]) until [`SpoolFile::relocate`] names one.
+    /// `None` for a deferred spool until [`SpoolFile::relocate`] names one.
     dir: Option<PathBuf>,
-    /// `dir`, created (0700), opened and checked private
-    /// ([`ensure_private_dir`]); every file operation goes through it. Opened
-    /// and checked again when `dir` changes or has gone away.
+    /// `dir` after [`ensure_private_dir`]. Every file operation goes through it.
     opened_dir: Option<SpoolDir>,
-    /// Where to spool instead if `dir` is refused: the state-dir default
-    /// when `dir` is somewhere else ([`SpoolFile::open`]). Used once.
+    /// Where to spool instead if `dir` is refused. Used once.
     fallback: Option<PathBuf>,
     file: Option<File>,
     path: Option<PathBuf>,
     /// Files opened so far (the next file's number).
     opened: u32,
-    /// Bytes in the open file.
     written: u64,
     /// The open file ends in a partial line.
     torn: bool,
     /// When the open file's link count was last checked.
     checked: Option<Instant>,
-    /// Opens that failed in a row since the last one that worked.
     failures: u32,
-    /// After a failed retry: no open is tried before this.
+    /// No open is tried before this.
     retry_at: Option<Instant>,
 }
 
 impl SpoolFile {
-    /// Name this process's files in `dir`. No I/O: the directory is pruned
-    /// and a file created on the first record. If `dir` turns out to be one
-    /// the spool refuses (a symlink, another user's, or group/other
-    /// readable; see [`ensure_private_dir`]) and it is not the state-dir
-    /// default, the spool moves to that default instead, once, and says so
-    /// in one warning that names the refused path.
+    /// Names this process's files in `dir` and does no I/O: the directory is pruned and a file
+    /// created on the first record. If `dir` is refused (see [`ensure_private_dir`]) and is not
+    /// the state-dir default, the spool moves to that default once and warns, naming the refused
+    /// path.
     pub(crate) fn open(dir: PathBuf, service: &str) -> Arc<Self> {
         let fallback = state_dir_spool().filter(|d| *d != dir);
         Self::with_fallback(dir, service, fallback, Limits::DEFAULT)
     }
 
-    /// The directory this spool writes to, once known: `None` for a deferred
-    /// spool that has not been relocated yet (the guest spools go under it).
+    /// The directory this spool writes to, `None` for a deferred spool not yet relocated.
     pub(crate) fn dir(&self) -> Option<PathBuf> {
         self.state
             .lock()
@@ -749,8 +653,7 @@ impl SpoolFile {
             .clone()
     }
 
-    /// [`open`](Self::open) with explicit limits and no fallback (tests, and
-    /// the guest spools).
+    /// [`open`](Self::open) with explicit limits and no fallback.
     pub(crate) fn with_limits(dir: PathBuf, service: &str, limits: Limits) -> Arc<Self> {
         Self::with_fallback(dir, service, None, limits)
     }
@@ -769,10 +672,9 @@ impl SpoolFile {
         f
     }
 
-    /// A spool with no directory yet: records are dropped until
-    /// [`relocate`](Self::relocate) names one. For a process whose state
-    /// directory is not known when telemetry initialises (the microVM's
-    /// `/init`, which has no home and mounts its state volume later).
+    /// A spool with no directory: records are dropped until [`relocate`](Self::relocate) names
+    /// one. For a process whose state directory is unknown when telemetry initialises (the
+    /// microVM's `/init` mounts its state volume later).
     pub(crate) fn deferred(service: &str) -> Arc<Self> {
         Self::deferred_with_limits(service, Limits::DEFAULT)
     }
@@ -786,10 +688,9 @@ impl SpoolFile {
         })
     }
 
-    /// Move the spool to `dir`: the next record opens this process's first
-    /// file there (pruning as a first file does), whatever was open before
-    /// stays as it is, and a spool waiting to retry a failed open tries again
-    /// at once. A no-op when `dir` is already the spool's directory.
+    /// Moves the spool to `dir`: the next record opens this process's first file there, the file
+    /// open before stays as it is, and a pending retry of a failed open is dropped. A no-op when
+    /// `dir` is already the spool's directory.
     pub(crate) fn relocate(&self, dir: PathBuf) {
         let Ok(mut st) = self.state.lock() else {
             return;
@@ -803,10 +704,8 @@ impl SpoolFile {
         };
     }
 
-    /// Close the open file and forget the directory: from here on records are
-    /// dropped, as a deferred spool drops them, until
-    /// [`relocate`](Self::relocate) names a directory again. What was written
-    /// stays on disk. A no-op on a spool with no directory.
+    /// Closes the open file and forgets the directory: records are dropped until
+    /// [`relocate`](Self::relocate) names a directory again. What was written stays on disk.
     pub(crate) fn release(&self) {
         let Ok(mut st) = self.state.lock() else {
             return;
@@ -817,17 +716,15 @@ impl SpoolFile {
         };
     }
 
-    /// The file written last (or being written), if any.
     #[cfg(test)]
     pub(crate) fn path(&self) -> Option<PathBuf> {
         self.state.lock().unwrap().path.clone()
     }
 
-    /// Append `line` plus a newline. Never fails, never panics.
+    /// Appends `line` plus a newline. Never fails, never panics.
     pub(crate) fn append(&self, line: &str) {
         let failed = self.append_locked(line);
-        // Logged with the lock released: the event may come back here
-        // through the log bridge.
+        // Logged with the lock released: the event may come back here through the log bridge.
         match failed {
             Some(Failure::Open(path, error)) => {
                 if !self.warned.swap(true, Ordering::Relaxed) {
@@ -844,29 +741,25 @@ impl SpoolFile {
                 path,
                 why,
                 fallback,
-            }) => {
-                // Once per refused directory (the spool never returns to it).
-                match fallback {
-                    Some(fallback) => tracing::warn!(
-                        refused = %path.display(),
-                        reason = %why,
-                        spool = %fallback.display(),
-                        "telemetry spool: directory refused, spooling to the default instead"
-                    ),
-                    None => tracing::warn!(
-                        refused = %path.display(),
-                        reason = %why,
-                        "telemetry spool: directory refused and no other to use, \
-                         records are dropped"
-                    ),
-                }
-            }
+            }) => match fallback {
+                Some(fallback) => tracing::warn!(
+                    refused = %path.display(),
+                    reason = %why,
+                    spool = %fallback.display(),
+                    "telemetry spool: directory refused, spooling to the default instead"
+                ),
+                None => tracing::warn!(
+                    refused = %path.display(),
+                    reason = %why,
+                    "telemetry spool: directory refused and no other to use, \
+                     records are dropped"
+                ),
+            },
             None => {}
         }
     }
 
-    /// [`append`](Self::append) under the lock. Returns what kept this
-    /// record out, for the caller to log.
+    /// [`append`](Self::append) under the lock. Returns what kept this record out.
     fn append_locked(&self, line: &str) -> Option<Failure> {
         let n = line.len() as u64 + 1;
         if n + 1 > self.limits.segment_bytes {
@@ -875,7 +768,6 @@ impl SpoolFile {
         let Ok(mut st) = self.state.lock() else {
             return None;
         };
-        // A deferred spool has nowhere to write yet.
         st.dir.as_ref()?;
         if st.file.is_some() {
             let full = st.written + n + u64::from(st.torn) > self.limits.segment_bytes;
@@ -890,11 +782,9 @@ impl SpoolFile {
             if let Err(e) = self.next_file(&mut st) {
                 return Some(e);
             }
-            // A reused file comes back with its real length: when that leaves
-            // no room for this record, rotate before writing it, so the bound
-            // holds for the first record after a reopen as for every other.
-            // Every rotation takes a fresh name, so a directory of full files
-            // is walked past, never written into, however many there are.
+            // A reused file comes back with its real length. When that leaves no room for this
+            // record, rotate before writing it. Every rotation takes a fresh name, so full files
+            // are walked past, never written into.
             while st.written > 0 && st.written + n + u64::from(st.torn) > self.limits.segment_bytes
             {
                 st.file = None;
@@ -918,22 +808,14 @@ impl SpoolFile {
         None
     }
 
-    /// Prune (always on a rotation; on the first file only when due) and
-    /// open the next file. When it cannot be opened, returns the path and
-    /// the error and schedules the retry: the next record tries again after
-    /// a first failure, a record [`Limits::retry_every`] later after any
-    /// further one.
-    ///
-    /// The directory is created (0700) and checked private the first time
-    /// a file is opened in it ([`ensure_private_dir`]). A refused directory
-    /// is left for good: the spool moves to its fallback, if it has one
-    /// (checked in turn on the next record), else it has nowhere to write.
+    /// Prunes (always on a rotation, on a first file only when due) and opens the next file. A
+    /// refused directory is left for good: the spool moves to its fallback, if it has one, else it
+    /// has nowhere to write.
     fn next_file(&self, st: &mut State) -> Result<(), Failure> {
         let Some(dir) = st.dir.clone() else {
             return Ok(());
         };
-        // A directory made here is empty: nothing to prune, no stamp to
-        // write for its first file.
+        // A directory created here is empty, so there is nothing to prune.
         let mut fresh = false;
         if st.opened_dir.is_none() {
             match ensure_private_dir(&dir) {
@@ -974,10 +856,9 @@ impl SpoolFile {
         let path = dir.join(&name);
         match handle.open_append(&name) {
             Ok(f) => {
-                // The name is reused after `release`, or a `relocate` back to
-                // a directory this process wrote in: the file is appended to,
-                // so its bound counts from its real size, and a torn last
-                // line is closed before the next record.
+                // The name is reused after `release`, or a `relocate` back to a directory this
+                // process wrote in. The file is appended to, so its bound counts from its real
+                // size, and a torn last line is closed before the next record.
                 let len = f.metadata().map_or(0, |m| m.len());
                 let torn = len > 0 && !ends_with_newline(&f, len);
                 st.file = Some(f);
@@ -991,8 +872,8 @@ impl SpoolFile {
                 Ok(())
             }
             Err(e) => {
-                // The directory went away under us (a clean-up, a tmpfs
-                // remount): the next try creates and checks it again.
+                // The directory went away (a clean-up, a tmpfs remount): the next try creates and
+                // checks it again.
                 if e.kind() == std::io::ErrorKind::NotFound {
                     st.opened_dir = None;
                 }
@@ -1002,9 +883,8 @@ impl SpoolFile {
         }
     }
 
-    /// Schedule the retry after a failed open (or a failed directory
-    /// create): the next record tries again after a first failure, a record
-    /// [`Limits::retry_every`] later after any further one.
+    /// Schedules the retry after a failed open: the next record tries again after a first
+    /// failure, a record [`Limits::retry_every`] later after any further one.
     fn note_failed_open(&self, st: &mut State) {
         st.failures = st.failures.saturating_add(1);
         st.retry_at = (st.failures > 1)
@@ -1012,8 +892,7 @@ impl SpoolFile {
             .flatten();
     }
 
-    /// Whether the open file was deleted under us (another process pruned
-    /// it), checked at most every `recheck_every`.
+    /// Whether another process pruned the open file away, checked at most every `recheck_every`.
     fn unlinked(&self, st: &mut State) -> bool {
         if st
             .checked
@@ -1037,10 +916,9 @@ impl SpoolFile {
     }
 }
 
-/// Write `buf` (one record, newline-terminated) with one `write`, which an
-/// append-mode file places whole at its end. A short write is continued
-/// (a few tries); returns the bytes written, so `0 < n < buf.len()` means the
-/// file now ends in a torn line.
+/// Writes `buf` (one record, newline-terminated) with one `write`, which an append-mode file
+/// places whole at its end. A short write is continued a few times. Returns the bytes written, so
+/// `0 < n < buf.len()` means the file now ends in a torn line.
 fn write_line(w: &mut impl std::io::Write, buf: &[u8]) -> usize {
     let mut done = 0;
     for _ in 0..4 {
@@ -1059,7 +937,6 @@ fn write_line(w: &mut impl std::io::Write, buf: &[u8]) -> usize {
     done
 }
 
-/// Writes each finished span to the spool as it ends.
 #[derive(Debug)]
 pub(crate) struct SpoolSpans {
     file: Arc<SpoolFile>,
@@ -1097,7 +974,6 @@ impl SpanProcessor for SpoolSpans {
     }
 }
 
-/// Writes each exported log record to the spool as it is emitted.
 #[derive(Debug)]
 pub(crate) struct SpoolLogs {
     file: Arc<SpoolFile>,
@@ -1479,9 +1355,8 @@ pub(crate) fn log_line(resource: &str, r: &SdkLogRecord, scope: &Instrumentation
     let name = r.target().map_or_else(|| scope.name(), |t| t.as_ref());
     scope_json(&mut o, name, scope);
     o.push_str(",\"logRecords\":[{");
-    // As the OTLP exporter does: timeUnixNano only when the record has a
-    // timestamp (the tracing bridge sets none), so a spooled record and the
-    // exporter's copy of it carry the same fields.
+    // As the OTLP exporter does: timeUnixNano only when the record has a timestamp (the tracing
+    // bridge sets none), so a spooled record and the exporter's copy carry the same fields.
     let observed = r.observed_timestamp().unwrap_or_else(SystemTime::now);
     if let Some(t) = r.timestamp() {
         o.push_str("\"timeUnixNano\":");
@@ -1551,8 +1426,7 @@ mod tests {
     use serde_json::Value as J;
     use std::io::Write as _;
 
-    /// The oracle is the shipper's own parser (strict `serde_json`, LangSec
-    /// F19), so a line passes here only if the consumer takes it.
+    /// Parses with strict `serde_json`, as the shipper does.
     fn lines(p: &Path) -> Vec<J> {
         std::fs::read_to_string(p)
             .unwrap_or_default()
@@ -1571,9 +1445,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no attribute {key} in {attrs}"))
     }
 
-    /// A span ends -> one line, in the shape the harness readers (q.py,
-    /// span-check.py) take from the collector's file exporter, already on
-    /// disk before any flush or shutdown.
     #[test]
     fn a_finished_span_is_on_disk_as_one_otlp_json_line() {
         let dir = private_tempdir();
@@ -1683,17 +1554,8 @@ mod tests {
         let _ = provider.shutdown();
     }
 
-    /// F19, writer side: for every string and double an attribute can carry
-    /// (controls, NUL, DEL, NEL, the line separators, a BOM, U+FFFD, an
-    /// astral character; subnormal, tiny, huge, negative zero and non-finite
-    /// doubles) the writer emits exactly one line, with no raw LF or CR,
-    /// that the strict consumer parses back to the same value: non-finite
-    /// doubles to the strings OTLP/JSON names them by, and every other
-    /// double bit for bit. The one exception is pinned, not hidden: the
-    /// consumer's serde_json (default features, no `float_roundtrip`)
-    /// parses a double as significand times a power of ten and overflows on
-    /// `f64::MAX` however it is spelled, so it refuses that line with
-    /// "number out of range". The fix is the consumer's feature flag.
+    /// `f64::MAX` is pinned as refused: serde_json without `float_roundtrip` parses a double as
+    /// significand times a power of ten and overflows on it however it is spelled.
     #[test]
     fn every_attribute_value_round_trips_through_the_strict_parser() {
         let controls: String = (0u8..0x20).map(char::from).collect();
@@ -1787,11 +1649,6 @@ mod tests {
         let _ = provider.shutdown();
     }
 
-    /// F19, consumer side: the lines the strict consumer refuses, and that
-    /// the former lenient oracle would have passed or that the writer could
-    /// be regressed into emitting: a trailing comma, a comment, a torn line,
-    /// a raw NUL, a BOM, a lone surrogate escape, nesting past 127 levels.
-    /// The writer's spelling of the same NUL is accepted.
     #[test]
     fn the_strict_parser_refuses_what_the_writer_must_never_emit() {
         let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
@@ -1810,7 +1667,7 @@ mod tests {
         ] {
             assert_eq!(strict(line), ok, "{line:?}");
         }
-        // Why the oracle changed: the lenient parser took these two.
+        // The lenient parser takes these two.
         for line in ["{\"resourceSpans\":[],}", "{\"resourceSpans\":[]/*x*/}"] {
             if let Err(e) = serde_json_lenient::from_str::<serde_json_lenient::Value>(line) {
                 panic!("the lenient parser refused {line:?}: {e}");
@@ -1818,12 +1675,8 @@ mod tests {
         }
     }
 
-    /// The one shape the writer can emit that the strict consumer refuses:
-    /// a log body nested as a list of lists 40 deep (3 JSON levels per list
-    /// plus the 8 of the envelope pass serde_json's 127). Nothing in the tree
-    /// nests a body (the tracing bridge's bodies are strings), so this pins
-    /// the boundary rather than a bug: a line for a body nested 39 deep is
-    /// taken, 40 deep is dropped by the shipper.
+    /// Each list takes 3 JSON levels and the envelope 8, so 40 deep reaches 128, past serde_json's
+    /// limit of 127. Nothing in the tree nests a body, so this pins the boundary.
     #[test]
     fn a_log_body_nested_forty_deep_is_a_line_the_strict_parser_drops() {
         fn nested(depth: usize) -> AnyValue {
@@ -1875,9 +1728,8 @@ mod tests {
         }
     }
 
-    /// A temporary directory with mode 0700: the spool refuses a directory
-    /// with group or other bits, and `tempfile` creates its directories with
-    /// the umask's default (0755).
+    /// The spool refuses a directory with group or other bits, and `tempfile` creates directories
+    /// with the umask's default (0755).
     fn private_tempdir() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt as _;
         tempfile::Builder::new()
@@ -1886,7 +1738,6 @@ mod tests {
             .unwrap()
     }
 
-    /// `dir` opened and checked as the spool opens it.
     fn opened(dir: &Path) -> SpoolDir {
         SpoolDir::open_checked(dir)
             .ok()
@@ -1924,8 +1775,6 @@ mod tests {
         }
     }
 
-    /// The bound: files past the age limit go, then the oldest until the
-    /// directory is under the size limit; other files are never touched.
     #[test]
     fn prune_drops_old_files_then_oldest_until_under_the_size_bound() {
         let dir = private_tempdir();
@@ -1954,9 +1803,6 @@ mod tests {
         assert_eq!(left, 800);
     }
 
-    /// A long-lived writer never stops: it rotates to a new file at the
-    /// segment size, and the rotation prunes its own oldest files, so the
-    /// directory stays under the bound while the newest records are kept.
     #[test]
     fn a_long_lived_process_rotates_and_keeps_the_directory_bounded() {
         let dir = private_tempdir();
@@ -1964,8 +1810,7 @@ mod tests {
         let file = SpoolFile::with_limits(d.to_path_buf(), "svc", small(10_000, 2_000));
         let mut peak = 0;
         for i in 0..1000 {
-            // 100-byte lines: 20 per file, 50_000 lines' worth of the old
-            // per-process budget five times over.
+            // 100-byte lines: 20 per file.
             file.append(&format!("{i:099}"));
             let total: u64 = jsonl(d).iter().map(|f| f.1).sum();
             peak = peak.max(total);
@@ -1976,19 +1821,13 @@ mod tests {
         assert!(files.iter().all(|f| f.1 <= 2_000), "{files:?}");
         let newest = std::fs::read_to_string(file.path().unwrap()).unwrap();
         assert!(newest.ends_with(&format!("{:099}\n", 999)), "{newest}");
-        // Every file holds only whole lines.
         for (name, _) in &files {
             let t = std::fs::read_to_string(d.join(name)).unwrap();
             assert!(t.ends_with('\n') && t.lines().all(|l| l.len() == 99));
         }
-        // The first file of the process (the oldest) was pruned away.
         assert!(!files.iter().any(|f| f.0 == file.name.to_string()));
     }
 
-    /// After `release` (or a relocate back to a directory this process wrote
-    /// in) the first file's name is reused: the file is appended to, so its
-    /// bound counts from its real size and the writer rotates on time instead
-    /// of doubling the segment, and a torn last line is closed first.
     #[test]
     fn a_reused_file_counts_from_its_real_size() {
         let dir = private_tempdir();
@@ -1998,7 +1837,6 @@ mod tests {
             file.append(&format!("{i:099}")); // 1500 bytes in the first file
         }
         let first = file.path().unwrap();
-        // A torn last line, as a crash mid-write leaves one.
         {
             use std::io::Write as _;
             let mut f = OpenOptions::new().append(true).open(&first).unwrap();
@@ -2007,7 +1845,7 @@ mod tests {
         file.release();
         file.relocate(d.to_path_buf());
         for i in 15..30 {
-            file.append(&format!("{i:099}")); // 3000 bytes in one file without the fix
+            file.append(&format!("{i:099}"));
         }
         let files = jsonl(d);
         assert!(files.len() >= 2, "rotated on the real size: {files:?}");
@@ -2017,8 +1855,6 @@ mod tests {
         assert!(t.ends_with('\n') && t.lines().all(|l| l.len() == 99 || l == "partial"));
     }
 
-    /// A reused file already at its bound is not written to: the first
-    /// record after the reopen rotates, as any record past the bound does.
     #[test]
     fn a_reused_file_at_its_bound_rotates_before_the_first_record() {
         let dir = private_tempdir();
@@ -2042,9 +1878,6 @@ mod tests {
         assert!(files.iter().all(|f| f.1 <= 2_000), "{files:?}");
     }
 
-    /// A directory full of this writer's own full files is walked past on a
-    /// reopen, however many there are: ten reopen cycles leave ten files at
-    /// the bound and the record in an eleventh, none of them written past it.
     #[test]
     fn a_reopen_walks_past_every_full_file() {
         let dir = private_tempdir();
@@ -2068,8 +1901,6 @@ mod tests {
         assert_eq!(newest.lines().count(), 1, "{newest:?}");
     }
 
-    /// A reused file that ended cleanly gets no blank line: the last byte
-    /// is read through the append descriptor, which must be readable.
     #[test]
     fn a_reused_file_that_ended_cleanly_gets_no_blank_line() {
         let dir = private_tempdir();
@@ -2088,8 +1919,6 @@ mod tests {
         );
     }
 
-    /// A file another process pruned away under a live writer (a quiet
-    /// daemon's file is the oldest) is noticed, and writing moves to a new file.
     #[test]
     fn a_file_pruned_away_under_a_writer_is_replaced() {
         let dir = private_tempdir();
@@ -2107,8 +1936,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(second).unwrap(), "two\n");
     }
 
-    /// A process's first file scans the directory only when no scan is
-    /// recent (the stamp), so a CLI run in a big spool costs one stat.
     #[test]
     fn a_first_file_prunes_only_when_no_scan_is_recent() {
         let dir = private_tempdir();
@@ -2146,9 +1973,6 @@ mod tests {
         assert!(age < PRUNE_EVERY, "the scan touched the stamp");
     }
 
-    /// A symbolic link at a spool file's name or at the [`STAMP`]'s name is
-    /// not followed: the open and the stamp's write fail on the link, and
-    /// the file it points at keeps its contents (code review, CodeRabbit).
     #[test]
     fn a_symlink_at_a_spool_file_or_the_stamp_is_not_followed() {
         let dir = private_tempdir();
@@ -2204,8 +2028,6 @@ mod tests {
         }
     }
 
-    /// A short write is continued when the file takes the rest; one that
-    /// cannot finish reports the torn length.
     #[test]
     fn a_short_write_is_continued_or_reported() {
         // 3 bytes, then the rest: the line is whole.
@@ -2223,15 +2045,12 @@ mod tests {
         assert_eq!(write_line(&mut w, b"abcdef\n"), 3);
     }
 
-    /// After a torn line, the next record starts with a newline, so the torn
-    /// line stays one bad line and the next record is whole on its own line.
     #[test]
     fn a_torn_line_never_joins_the_next_record() {
         let dir = private_tempdir();
         let file = SpoolFile::open(dir.path().to_path_buf(), "svc");
         file.append("{\"a\":1}");
         let path = file.path().unwrap();
-        // What a short write leaves: part of a record, no newline.
         std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -2245,9 +2064,6 @@ mod tests {
         assert!(!file.state.lock().unwrap().torn);
     }
 
-    /// A relocated spool opens its next file in the new directory and leaves
-    /// the old file as it was; a deferred spool writes nothing until it is
-    /// given a directory, then writes there.
     #[test]
     fn a_spool_relocates_and_a_deferred_one_waits_for_its_directory() {
         let tmp = private_tempdir();
@@ -2288,8 +2104,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&in_c[0]).unwrap(), "{\"kept\":1}\n");
     }
 
-    /// A released spool has closed its file (no descriptor is left on it)
-    /// and drops what comes after; a relocation brings it back.
     #[test]
     fn a_released_spool_closes_its_file_and_drops_later_records() {
         let tmp = private_tempdir();
@@ -2323,8 +2137,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(&b).unwrap().count(), 1, "relocated");
     }
 
-    /// A process that records nothing creates nothing (no file, no directory,
-    /// no stamp), even after the processors are built.
     #[test]
     fn a_process_that_records_nothing_leaves_no_file() {
         let dir = private_tempdir();
@@ -2341,7 +2153,6 @@ mod tests {
         assert!(!dir.path().join("spool").exists());
     }
 
-    /// A record bigger than a whole file is dropped; the next one is written.
     #[test]
     fn a_record_bigger_than_a_file_is_dropped() {
         let dir = private_tempdir();
@@ -2352,8 +2163,6 @@ mod tests {
         assert_eq!(text, "small\n");
     }
 
-    /// The names prune may touch: a spool writer's, first file or rotated,
-    /// whatever its service; nothing else.
     #[test]
     fn only_spool_names_are_spool_files() {
         for name in [
@@ -2386,11 +2195,6 @@ mod tests {
         ));
     }
 
-    /// One grammar for the writer and the pruner (LangSec F17, F18): every
-    /// name the writer can make, whatever the service string, pid or clock,
-    /// parses back to the same value, and every accepted name formats back
-    /// to itself. A clock before 2001 or after 2286 gives the nearest name
-    /// the grammar has, not one the pruner skips.
     #[test]
     fn spool_names_round_trip_through_one_grammar() {
         let ms = |n: u64| UNIX_EPOCH + Duration::from_millis(n);
@@ -2408,7 +2212,7 @@ mod tests {
                 ("a-b_c", u32::MAX, ms(9_999_999_999_999)),
                 "a-b_c-4294967295-9999999999999",
             ),
-            // F18: a clock before 2001 (the guest's pid 1 before timekeep)
+            // a clock before 2001
             (("minimald", 1, ms(5_000)), "minimald-1-1000000000000"),
             (("minimald", 1, UNIX_EPOCH), "minimald-1-1000000000000"),
             (
@@ -2439,9 +2243,8 @@ mod tests {
             "minimald-42-1700000000000.jsonl",
             "minimald-42-1700000000000-3.jsonl",
             "a-b-1-1700000000000-18446744073709551615.jsonl",
-            // 13 digits in the last place can only be a start: this is
-            // service `x-1`, pid 1700000000000? No: a pid is a u32, so it
-            // is service `x`, pid 1, rotation 1700000000000.
+            // A pid is a u32, so this is service `x`, pid 1, rotation 1700000000000, not service
+            // `x-1`.
             "x-1-1700000000000-1700000000000.jsonl",
         ] {
             let parsed = SpoolName::parse(text).unwrap_or_else(|| panic!("{text}"));
@@ -2458,10 +2261,6 @@ mod tests {
         );
     }
 
-    /// TEL-018: a spool whose file could not be opened (the
-    /// directory could not be made: a full or read-only filesystem, here a
-    /// regular file in the way) tries again on a later record once the cause
-    /// is gone, instead of staying off for the life of the process.
     #[test]
     fn a_failed_open_is_retried() {
         let tmp = private_tempdir();
@@ -2477,9 +2276,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p).unwrap(), "{\"kept\":2}\n");
     }
 
-    /// After the next record's retry fails too, the spool waits
-    /// [`Limits::retry_every`] before it tries again, so a cause that stays
-    /// costs one failed open per interval, not one per record.
     #[test]
     fn a_failing_open_backs_off_after_the_first_retry() {
         let tmp = private_tempdir();
@@ -2509,12 +2305,7 @@ mod tests {
         );
     }
 
-    /// TEL-019: a spool directory that is group- or
-    /// other-accessible, or reached through a symlink, is refused: nothing
-    /// is written there, the spool moves to its fallback (the state-dir
-    /// default in production) once, and with no fallback it drops records.
-    /// A foreign owner is refused by the same check (`ForeignOwner`); only
-    /// root could set one up here, so the mode and link cases stand for it.
+    /// `ForeignOwner` is not tested: only root could set one up here.
     #[cfg(unix)]
     #[test]
     fn a_shared_or_foreign_spool_dir_is_refused() {
@@ -2553,8 +2344,6 @@ mod tests {
         );
         assert!(jsonl(&shared).is_empty());
 
-        // A symlink to a private directory: refused without following it,
-        // and with no fallback the spool has nowhere to write.
         let target = tmp.path().join("target");
         let mut db = std::fs::DirBuilder::new();
         std::os::unix::fs::DirBuilderExt::mode(&mut db, 0o700);
@@ -2573,12 +2362,6 @@ mod tests {
         );
     }
 
-    /// The spool keeps the descriptor of the
-    /// directory it checked, and opens, prunes and stamps through it. A user
-    /// who renames the checked directory away and puts a symlink to another
-    /// directory at its path redirects nothing: every later file, rotations
-    /// included, lands in the directory that was checked, and nothing is
-    /// created behind the link.
     #[cfg(unix)]
     #[test]
     fn a_directory_swapped_after_the_check_does_not_redirect_writes() {
@@ -2590,8 +2373,7 @@ mod tests {
         std::os::unix::fs::DirBuilderExt::mode(&mut db, 0o700);
         db.create(&elsewhere).unwrap();
 
-        // A 64-byte segment: a few records force rotations, each of which
-        // prunes, stamps and opens a new file.
+        // A 64-byte segment: a few records force rotations.
         let file = SpoolFile::with_limits(spool.clone(), "svc", small(1 << 20, 64));
         file.append("{\"n\":0}");
         assert_eq!(
@@ -2621,10 +2403,6 @@ mod tests {
         );
     }
 
-    /// TEL-017: prune deletes this spool's files only. A `*.jsonl`
-    /// that is not named like a spool file (`<service>-<pid>-<start>[-n]`)
-    /// survives however old, in a directory a user named with
-    /// `MINIMAL_OTEL_SPOOL_DIR`.
     #[test]
     fn prune_leaves_foreign_jsonl_alone() {
         let dir = private_tempdir();
@@ -2637,8 +2415,6 @@ mod tests {
         assert_eq!(jsonl(d), [("results.jsonl".to_owned(), 10)]);
     }
 
-    /// Past [`MAX_AGE`] a file goes whatever the room; a file dated in the
-    /// future is never old.
     #[test]
     fn prune_drops_files_older_than_seven_days() {
         let now = 30 * nanos(MAX_AGE);

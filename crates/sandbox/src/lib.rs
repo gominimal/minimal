@@ -1,14 +1,9 @@
 //! The low-level sandbox implementation.
 //!
-//! Build a [`Config`] and use it to construct a [`Sandbox`].
-//!
-//! There are two main variants of sandboxes:
-//!
-//!  * those configured with [`WdSetup::Isolated`], which have no state directory, file mappings to the host system,
-//!    or mapped cwd. These are 'cleanroom' sandboxes, for hermetic builds.
-//!  * those configured with [`WdSetup::BoundDir`], which map a directory from the host for the cwd, allow additional
-//!    filesystem mappings into the sandbox, allows wiring a `/state` directory, and brings across a host of default
-//!    environment variables (like TERM) from the host. These are for task sandboxes.
+//! Build a [`Config`] and use it to construct a [`Sandbox`]. A [`WdSetup::Isolated`] sandbox has no
+//! state directory, host file mappings or mapped cwd, for hermetic builds. A [`WdSetup::BoundDir`]
+//! sandbox maps a host directory as the cwd, allows further mappings and a `/state` directory, and
+//! brings default environment variables (like TERM) from the host, for task sandboxes.
 
 pub mod config;
 use config::Config;
@@ -33,8 +28,6 @@ use crate::config::WdSetup;
 #[cfg(target_os = "linux")]
 use crate::error::ExecutionError;
 pub use error::Error;
-/// Re-export so downstream crates (e.g. `mctx`) can use the command type
-/// without depending on `hakoniwa` directly.
 #[cfg(target_os = "linux")]
 pub use hakoniwa::Command;
 
@@ -46,13 +39,10 @@ mod session_bind;
 
 /// Something that handles line-oriented RPCs from within the sandbox.
 pub trait Channel: Send {
-    // Return true to close the connection.
     fn handle(&mut self, stream: &mut UnixStream, line: &str, rootfs: &Path);
 
-    /// Handles a request line that was not valid UTF-8. `line` is its lossy
-    /// decode, with each invalid byte replaced by U+FFFD, and `raw` is the
-    /// line as the box sent it, so a channel can tell which values held an
-    /// invalid byte. The default handles `line` as [`Channel::handle`] does.
+    /// Handles a request line that was not valid UTF-8. `line` is its lossy decode and `raw` is the
+    /// line as the box sent it. The default handles `line` as [`Channel::handle`] does.
     fn handle_lossy(&mut self, stream: &mut UnixStream, line: &str, raw: &[u8], rootfs: &Path) {
         let _ = raw;
         self.handle(stream, line, rootfs);
@@ -65,38 +55,17 @@ impl Channel for () {
     }
 }
 
-/// The name of the working directory inside a session sandbox: the host
-/// directory given to [`Config::with_session_dirs`] is bind-mounted at
-/// `/{SESSION_DEFAULT_WD}` unless the config overrides the name.
-///
-/// Exported so callers that have to translate between a path typed inside the
-/// sandbox and the host directory backing it agree with the mount on where it
-/// lives.
-///
-/// [`Config::with_session_dirs`]: config::Config::with_session_dirs
+/// The name of the working directory inside a session sandbox, unless the config overrides it.
 pub const SESSION_DEFAULT_WD: &str = "workbench";
 
-/// The name of the home directory inside a session sandbox: the host directory
-/// given to [`Config::with_session_dirs`] is bind-mounted at `/{SESSION_HOME}`.
-///
-/// Exported for the same reason as [`SESSION_DEFAULT_WD`].
-///
-/// [`Config::with_session_dirs`]: config::Config::with_session_dirs
+/// The name of the home directory inside a session sandbox.
 pub const SESSION_HOME: &str = "home";
 
-/// The prompt a session sandbox's commands start with when the composed
-/// `env_vars` set no `PS1` of their own: the layout default of
-/// [`config::Config::command_env`], which says the shell is in a box.
-///
-/// Exported so a caller that starts a program without the box's prompt
-/// ([`Container::withhold_env`]) withholds this value and no other.
+/// The prompt a session sandbox's commands start with when the composed `env_vars` set no `PS1`.
+/// [`Container::withhold_env`] can withhold this value and no other.
 pub const SESSION_PS1: &str = r"minimal:\w\$ ";
 
-/// An initialized sandbox.
-///
-/// Sandboxes can have a [`Channel`] wired to the outside world for interactive operations and mutations
-/// to the sandbox itself that originate from inside the sandbox. Pass `()` as the channel to have this
-/// be effectively disabled.
+/// An initialized sandbox. Pass `()` as the channel to disable requests from inside the sandbox.
 #[derive(Debug)]
 pub struct Sandbox<C: Channel = ()> {
     pub(crate) base_dir: PathBuf,
@@ -140,38 +109,23 @@ impl<C: Channel> Drop for Sandbox<C> {
     }
 }
 
-// Sandbox initialization
 impl<C: Channel> Sandbox<C> {
-    /// The working directory a command in this sandbox starts in, as an
-    /// absolute path inside the sandbox.
-    ///
-    /// Exposed so a caller that runs a process in this sandbox by some route
-    /// other than [`Self::command`] — minimald joining a live session's
-    /// namespaces — starts it where the sandbox's own process started.
+    /// The working directory a command in this sandbox starts in, as an absolute path inside the
+    /// sandbox.
     pub fn command_cwd(&self) -> Result<String, Error> {
         self.config.command_cwd()
     }
 
-    /// The environment a command in this sandbox is launched with, before any
-    /// per-invocation additions. Companion to [`Self::command_cwd`].
+    /// The environment a command in this sandbox is launched with, before any per-invocation
+    /// additions.
     #[must_use]
     pub fn command_env(&self) -> std::collections::BTreeMap<String, String> {
         self.config.command_env()
     }
 
-    /// The host-side twin of the report file a leaf-bearing box's pre-exec
-    /// closure writes into its `/run` — the same file, through the sandbox's
-    /// read-write `/run` bind, named by the leaf ([`classifier::closure_report_name`]).
-    ///
-    /// For the daemon to read after the spawn: which cover the box took over
-    /// its classifier tree (the design's read-only cgroup2 mount of the
-    /// namespace root, or the recorded tmpfs fallback, with the errno that
-    /// forced it), or the errno the closure died on where the box never
-    /// reached its program — the `127` the spawn then reports, whose stderr
-    /// is the box's own stdio and reaches no daemon log without this file.
-    ///
-    /// `leaf` names a leaf this sandbox's box was placed in; the caller that
-    /// created the leaf is the caller that reads the report.
+    /// The host-side path of the report file the box's pre-exec closure writes into its `/run`,
+    /// named by `leaf`. It records which cover the box took over its classifier tree, or the errno
+    /// the closure died on before the program ran.
     #[must_use]
     pub fn closure_report_path(&self, leaf: &config::ClassifierLeaf) -> PathBuf {
         let name = leaf
@@ -183,50 +137,30 @@ impl<C: Channel> Sandbox<C> {
         self.base_dir.join("run").join(name)
     }
 
-    /// Where, on the daemon's side, the init a program runs under
-    /// ([`Container::run_program_under_init`]) reports that a signal ended
-    /// the program: `signal <n>` and a newline, or nothing when the
-    /// program exited by itself. It is in the box's `/run`, which the box
-    /// and the daemon share. Each launch truncates it.
+    /// The host-side path of the file in the box's `/run` where the init reports that a signal
+    /// ended the program: `signal <n>` and a newline, or nothing when the program exited by itself.
+    /// Each launch truncates it.
     #[must_use]
     pub fn init_end_report_path(&self) -> PathBuf {
         self.base_dir.join("run").join(INIT_END_NAME)
     }
 
-    /// Holds the program of every command `container` spawns at a start gate:
-    /// the command's pre-exec closure builds the whole box — namespaces,
-    /// classifier placement, credentials, seal — and then waits, before it
-    /// execs the program, until the returned [`StartGate`] is released or
-    /// dropped.
-    ///
-    /// For a launch whose box must exist before its program may run: minimald
-    /// runs a session's activate hooks in the namespaces of a box it launched
-    /// for them, and the box's program is the session's interactive shell,
-    /// whose startup files are the user's own and must not run before those
-    /// hooks have.
-    ///
-    /// The gate is a FIFO in the box's `/run`, which the daemon creates and
-    /// holds open for writing; the box opens it for reading and waits for
-    /// end-of-file, which the kernel delivers when the last writer closes.
-    /// Each call makes a FIFO of its own, so two gates on one sandbox never
-    /// share one: a container's commands wait at the gate its own call
-    /// returned, and releasing one gate starts no other container's program.
+    /// Holds the program of every command `container` spawns until the returned [`StartGate`] is
+    /// released or dropped. The pre-exec closure builds the whole box first. Each call makes a FIFO
+    /// of its own, so releasing one gate starts no other container's program.
     #[cfg(target_os = "linux")]
     #[tracing::instrument(level = "info", skip_all, err)]
     pub fn hold_start(&self, container: &mut Container) -> Result<StartGate, Error> {
         container.hold_start()
     }
 
-    /// Creates a new sandbox, containing all filesystem state within `base_dir`.
     #[tracing::instrument(level = "info", skip_all, err)]
     pub(crate) fn new(base_dir: PathBuf, config: Config, channel: C) -> Result<Self, Error> {
-        // Setup the rootfs
         let rootfs = base_dir.join("rootfs");
         fs::create_dir_all(&rootfs)
             .map_err(|e| Error::IO("create rootfs dir", rootfs.clone(), e))?;
         let hardlinking_start = SystemTime::now();
-        // The record names each differing path with the layer that lost;
-        // the layers, in link order, are what finds the one that won
+        // `layers`, in link order, identify the layer that won each recorded collision
         // (`log_rootfs_collisions`).
         let mut collisions = common::LinkCollisions::recording();
         let mut layers: Vec<PathBuf> = Vec::with_capacity(config.rootfs.len() + 2);
@@ -245,23 +179,9 @@ impl<C: Channel> Sandbox<C> {
         hardlink_dir_contents_counted(&synth, &rootfs, &mut collisions)?;
         layers.push(synth);
 
-        // MINIMAL_INTERNAL_CS_BUILD bundle: when the env var is "1"
-        // AND the convention path exists on host, hardlink that
-        // directory's contents into the sandbox rootfs root. This is
-        // the same mechanism the public `extra_rootfs` field used to
-        // provide; it now happens behind the (undocumented) CS flag
-        // with a hardcoded convention path, so there's no new public
-        // API surface.
-        //
-        // Convention: minimalmertic's hermetic-builder-rs stages its
-        // CS-only cache bundle (cargo-vendor, npm-cache, pnpm-store,
-        // bun-cache, pip-wheels, rust-stage0, goproxy) at
-        // /root/.cache/minimal/cs-mirror/. Inside the sandbox these
-        // appear at /cargo-vendor, /goproxy, etc. — top-level paths
-        // matching the existing pkg-build.sh offline-cache idiom.
-        //
-        // Inert when env var unset or the convention path doesn't
-        // exist (tests, dev environments, non-CS callers).
+        // With `MINIMAL_INTERNAL_CS_BUILD=1` and the mirror directory present, its contents are
+        // hardlinked into the rootfs root, so they appear at top-level paths such as /cargo-vendor
+        // and /goproxy.
         if std::env::var("MINIMAL_INTERNAL_CS_BUILD").as_deref() == Ok("1") {
             let cs_mirror = Path::new("/root/.cache/minimal/cs-mirror");
             if cs_mirror.exists() {
@@ -272,13 +192,9 @@ impl<C: Channel> Sandbox<C> {
         log_rootfs_collisions(&collisions, &layers, &rootfs);
         tracing::trace!("rootfs hardlinking took {:?}", hardlinking_start.elapsed());
 
-        // On aarch64, autotools/libtool defaults to installing libraries
-        // into lib64/. Create a usr/lib64 → lib symlink in the rootfs so
-        // configure scripts detect it and use usr/lib/ instead. Also create
-        // the same symlink in the output directory so DESTDIR installs that
-        // still target lib64/ land in lib/ transparently. A sandbox with no
-        // `usr/` of its own, such as a build box's fetch process, has nothing
-        // to link.
+        // Autotools and libtool default to lib64/ on aarch64. The usr/lib64 -> lib symlink makes
+        // configure scripts use usr/lib/ instead. A sandbox with no `usr/` of its own, such as a
+        // build box's fetch process, has nothing to link.
         let usr_lib64 = rootfs.join("usr").join("lib64");
         if fs::exists(rootfs.join("usr")).unwrap_or(false)
             && !fs::exists(&usr_lib64).unwrap_or(true)
@@ -287,7 +203,6 @@ impl<C: Channel> Sandbox<C> {
                 .map_err(|e| Error::IO("create usr/lib64 symlink", usr_lib64, e))?;
         }
 
-        // Setup the working directory
         match &config.wd {
             WdSetup::Isolated { working_inputs } => {
                 let b = base_dir.join("build");
@@ -324,8 +239,8 @@ impl<C: Channel> Sandbox<C> {
                 fs::create_dir_all(&output)
                     .map_err(|e| Error::IO("create output dir", b.clone(), e))?;
 
-                // Mirror the usr/lib64 → lib symlink into the output dir so
-                // that DESTDIR installs targeting lib64/ land in lib/.
+                // The same symlink in the output directory, so DESTDIR installs targeting lib64/
+                // land in lib/.
                 let out_usr_lib = output.join("usr").join("lib");
                 fs::create_dir_all(&out_usr_lib)
                     .map_err(|e| Error::IO("create output usr/lib", out_usr_lib.clone(), e))?;
@@ -356,8 +271,6 @@ impl<C: Channel> Sandbox<C> {
             }
         }
 
-        // Create bind-mount targets for the file mappings (none for an
-        // isolated working directory).
         for m in config.wd.fs_mappings() {
             let sp = m.path_in_sandbox();
             let sp = match sp.strip_prefix("/") {
@@ -374,7 +287,6 @@ impl<C: Channel> Sandbox<C> {
             }
         }
 
-        // Setup /state
         let state_dir = match &config.state_dir {
             None => base_dir.join("state"),
             Some(s) => s.to_path_buf(),
@@ -391,7 +303,6 @@ impl<C: Channel> Sandbox<C> {
         fs::create_dir_all(state_dir.join("cache"))
             .map_err(|e| Error::IO("mkdir /state/cache", state_dir.join("cache"), e))?;
 
-        // Create /run/minenv_sock as the pipe to higher-level functions.
         let run_dir = base_dir.join("run");
         fs::create_dir_all(&run_dir).map_err(|e| Error::IO("mkdir /run", run_dir.clone(), e))?;
         fs::set_permissions(&run_dir, Permissions::from_mode(0o700))
@@ -449,76 +360,52 @@ impl<C: Channel> Sandbox<C> {
 #[cfg(target_os = "linux")]
 pub struct Container {
     container: hakoniwa::Container,
-    /// The libc-only seccomp-BPF filter installed by this container before
-    /// exec. Stored as a `&'static` because a hakoniwa command closure is
-    /// `'static` and the filter must live as long as any command spawned from
-    /// this container.  The value is one of the process-wide `OnceLock`
-    /// builds ([`socket_family_filter_for_none_box`], or the
-    /// confined-families one), shared by every container running under that
-    /// seal; nothing is leaked per sandbox.
+    /// The libc-only seccomp-BPF filter installed before exec. It is `&'static` because a hakoniwa
+    /// command closure is `'static`. One process-wide `OnceLock` build is shared by every container
+    /// under the same seal.
     socket_family_filter: &'static SocketFamilyFilter,
-    /// Whether the launch unshares a fresh network namespace for the box, so
-    /// its pre-exec closure brings that namespace's `lo` up.  A box sharing
-    /// the host's (or VM's) namespace leaves its `lo` alone.
+    /// Whether the launch unshares a fresh network namespace, so the pre-exec closure brings its
+    /// `lo` up.
     fresh_netns: bool,
-    /// The start gate a command from this container waits at before it execs
-    /// its program, as the box spells it (`/run/<START_GATE_NAME>-<n>`). Set by
-    /// [`Sandbox::hold_start`]; `None` runs the program at once.
+    /// The path in the box (`/run/<START_GATE_NAME>-<n>`) of the start gate a command waits at
+    /// before it execs. `None` runs the program at once.
     start_gate: Option<PathBuf>,
-    /// The box's `/run` on the daemon's side, where [`Self::hold_start`]
-    /// makes the start gate's FIFO.
+    /// The box's `/run` on the daemon's side.
     run_dir: PathBuf,
-    /// Whether a command from this container calls `setsid(2)` in its
-    /// pre-exec closure, without taking a controlling terminal. Set by
-    /// [`Container::set_session_leader_without_terminal`].
+    /// Whether the pre-exec closure calls `setsid(2)` without taking a controlling terminal.
     new_session: bool,
-    /// The patches whose mount point is in the session's home or workbench,
-    /// bound by a command's pre-exec closure through handles rather than by
-    /// hakoniwa by path, sorted by where they land (see the
-    /// `session_bind` module).
+    /// The patches whose mount point is in the session's home or workbench, bound by the pre-exec
+    /// closure through handles rather than by hakoniwa by path, sorted by where they land.
     session_binds: Vec<session_bind::SessionBind>,
-    /// The status a command from this container exits with when a setup
-    /// step of its pre-exec closure fails, so its program never started.
-    /// Set by [`Container::set_unstarted_program_code`].
+    /// The status a command exits with when a setup step of its pre-exec closure fails.
     unstarted_code: i32,
-    /// Whether a command from this container runs its program under a small
-    /// init as the PID namespace's first process. Set by
-    /// [`Container::run_program_under_init`].
+    /// Whether the program runs under a small init as the PID namespace's first process.
     pid1_init: bool,
-    /// The variables a command from this container starts without while
-    /// they hold the paired value. Set by [`Container::withhold_env`].
+    /// The variables a command starts without while they hold the paired value.
     withheld_env: &'static [(&'static str, &'static str)],
 }
 
-/// The prefix of a start gate's FIFO name in the box's `/run`; each gate adds
-/// its own number. See [`Sandbox::hold_start`].
+/// The prefix of a start gate's FIFO name in the box's `/run`. Each gate adds its own number.
 pub const START_GATE_NAME: &str = "minimal-start-gate";
 
-/// The name, in the box's `/run`, of the file where the init a program runs
-/// under reports the signal that ended the program. See
-/// [`Sandbox::init_end_report_path`].
+/// The name, in the box's `/run`, of the file where the init reports the signal that ended the
+/// program.
 pub const INIT_END_NAME: &str = "minimal-init-end";
 
-/// The daemon's half of a box's start gate: the one writer of the FIFO the
-/// box's first process waits on, just before it execs its program. The
-/// program runs once every writer has closed, so dropping this — or calling
-/// [`Self::release`], which says so at the call site — lets it start. A
-/// daemon that loses the gate any other way (its host dropped, the daemon
-/// gone) releases it too: the gate can delay the program, never wedge it.
+/// The daemon's half of a box's start gate: the one writer of the FIFO the box waits on before it
+/// execs its program. The program starts when this is dropped or released, and also when the daemon
+/// is gone, so the gate can delay the program but never wedge it.
 #[derive(Debug)]
 pub struct StartGate {
     _writer: std::os::fd::OwnedFd,
-    /// The FIFO, host-side, removed when the gate goes. A box that has not
-    /// opened it by then finds no gate and runs at once, which is what a
-    /// released gate means anyway.
+    /// The host-side FIFO, removed when the gate goes. A box that has not opened it by then runs at
+    /// once.
     path: PathBuf,
 }
 
 impl StartGate {
-    /// Makes a gate at `path`: a new FIFO, held open as its one writer. A
-    /// process that opens `path` for reading and reads waits until the gate
-    /// is released or dropped. [`Container::hold_start`] makes one in the
-    /// box's `/run`.
+    /// Makes a FIFO at `path` and holds it open as its one writer. A process that opens `path` for
+    /// reading and reads waits until the gate is released or dropped.
     #[cfg(target_os = "linux")]
     pub fn create(path: PathBuf) -> Result<Self, Error> {
         use std::os::fd::FromRawFd as _;
@@ -568,8 +455,7 @@ impl Drop for StartGate {
 }
 
 #[cfg(target_os = "linux")]
-/// `env` without each variable of `defaults` that holds its paired value,
-/// as [`Container::withhold_env`] starts a command. A variable of the same
+/// `env` without each variable of `defaults` that holds its paired value. A variable of the same
 /// name with any other value stays.
 fn without_defaults(
     mut env: std::collections::BTreeMap<String, String>,
@@ -598,51 +484,39 @@ impl Container {
         self.container.runctl(hakoniwa::Runctl::NewSession);
     }
 
-    /// Makes each command from this container the leader of a new session
-    /// and process group, as [`Self::set_session_leader`] does, without a
-    /// controlling terminal. For a program whose stdin is not a terminal:
-    /// hakoniwa's own session step fails there, on `TIOCSCTTY`, before the
-    /// program runs.
+    /// Makes each command the leader of a new session and process group, as
+    /// [`Self::set_session_leader`] does, without a controlling terminal. For a program whose stdin
+    /// is not a terminal, where hakoniwa's own session step fails on `TIOCSCTTY`.
     pub fn set_session_leader_without_terminal(&mut self) {
         self.new_session = true;
     }
 
-    /// Makes each command from this container exit with `code`, rather
-    /// than [`UNSTARTED_PROGRAM_CODE`], when a step before the exec of its
-    /// program fails. A failed exec exits 127 or 126 as
-    /// [`exec_failure_code`] says, and a program that starts and exits with
-    /// any code keeps that code.
+    /// Makes each command exit with `code`, rather than [`UNSTARTED_PROGRAM_CODE`], when a step
+    /// before the exec of its program fails. A failed exec exits 127 or 126 as
+    /// [`exec_failure_code`] says, and a program that starts keeps its own exit code.
     pub fn set_unstarted_program_code(&mut self, code: i32) {
         self.unstarted_code = code;
     }
 
-    /// Runs the program of each command from this container under a small
-    /// init, for a program that is the first process of the box's
-    /// PID namespace. The kernel delivers a signal from outside the
-    /// namespace to that first process only when it has a handler for it,
-    /// so a program with none, such as a shell running a script, would
-    /// ignore a stop's SIGTERM. Under the init the program is not the first
-    /// process: SIGTERM ends it as it ends any process. The init forwards
-    /// the signals a stop or a timeout sends, reaps orphaned children, and
-    /// exits with the program's status, `128 + n` for a program that signal
-    /// `n` ended.
+    /// Runs the program of each command under a small init, for a program that is the first process
+    /// of the box's PID namespace. The kernel delivers a signal from outside the namespace to that
+    /// process only when it has a handler, so a program with none, such as a shell running a
+    /// script, would ignore a stop's SIGTERM. The init forwards the signals a stop or a timeout
+    /// sends, reaps orphaned children, and exits with the program's status, `128 + n` for a program
+    /// that signal `n` ended.
     pub fn run_program_under_init(&mut self) {
         self.pid1_init = true;
     }
 
-    /// Starts each command from this container without each variable of
-    /// `defaults` while it holds its paired value, the default the daemon
-    /// sets. A value the configured `env_vars` give the same name differs
-    /// from the default and still reaches the command, as does a variable a
-    /// command is given itself.
+    /// Starts each command without each variable of `defaults` while it holds its paired value. A
+    /// different value from the configured `env_vars`, or a variable the command is given itself,
+    /// still reaches the command.
     pub fn withhold_env(&mut self, defaults: &'static [(&'static str, &'static str)]) {
         self.withheld_env = defaults;
     }
 
-    /// Holds the program of every command this container spawns at a start
-    /// gate, as [`Sandbox::hold_start`] does. For a caller that has the
-    /// container but not its sandbox: the task launch, whose sandbox
-    /// `mctx::Env` keeps.
+    /// Holds the program of every command this container spawns at a start gate, as
+    /// [`Sandbox::hold_start`] does, for a caller that has the container but not its sandbox.
     #[tracing::instrument(level = "info", skip_all, err)]
     pub fn hold_start(&mut self) -> Result<StartGate, Error> {
         static NEXT_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -680,10 +554,8 @@ impl Container {
     {
         let mut command = self.container.command(program);
         command.args(args);
-        // Both are derived from the config rather than built here, so that a
-        // process injected into a *running* sandbox (minimald's `nsenter`) can
-        // reproduce the same working directory and environment without a second
-        // definition of them drifting from this one.
+        // Derived from the config so that a process injected into a running sandbox (minimald's
+        // `nsenter`) reproduces the same working directory and environment.
         command.current_dir(sandbox.config.command_cwd()?);
         command.envs(without_defaults(
             sandbox.config.command_env(),
@@ -693,16 +565,11 @@ impl Container {
             command.env(k.as_ref(), v.as_ref());
         }
 
-        // Every box execs with the same credentials: as the unprivileged box
-        // uid inside its user namespace, with no_new_privs set and the
-        // capabilities no box may hold dropped from its bounding set — the one
-        // capability set an exec does not clear. The closure below runs at the
-        // only moment that is possible, while the process still holds
-        // CAP_SETPCAP in its user namespace, and installs the box's
-        // socket-family seal there at the same moment hakoniwa would load a
-        // libseccomp filter. A box with a classifier leaf also joins it in the
-        // same closure — the last moment the process still sits in the
-        // daemon's cgroup namespace, where the leaf is reachable.
+        // The closure runs while the process still holds CAP_SETPCAP in its user namespace, the
+        // only moment the capabilities no box may hold can be dropped from the bounding set, which
+        // an exec does not clear. It installs the box's socket-family seal there, and joins the
+        // classifier leaf while the process still sits in the daemon's cgroup namespace, where the
+        // leaf is reachable.
         install_box_credentials(
             &self.container,
             &mut command,
@@ -721,134 +588,63 @@ impl Container {
     }
 }
 
-/// The classifier tree each host-address box's egress verdict is decided on
-/// (NET-079, design §4.1): one cgroup tree per daemon, holding a leaf for the
-/// daemon itself and one leaf per box.
+/// The classifier cgroup tree each host-address box's egress verdict is decided on: one tree per
+/// daemon, with a leaf for the daemon and one leaf per box.
 ///
 /// ```text
-/// <TREE_ROOT>/            delegated to the daemon's account — the directory
-///                         plus its cgroup.procs, cgroup.threads and
-///                         cgroup.subtree_control, the whole v2 delegation
-///                         contract. The kernel reads a write to a
-///                         cgroup.procs as a migration that needs write on
-///                         the *common ancestor* of source and destination,
-///                         so the contract is what makes the daemon's own
-///                         entry (and each box's) possible at all — and the
-///                         mount root above the tree, whose `cgroup.procs`
-///                         the contract does not cover, is the one file a
-///                         process outside the tree cannot write to get in.
-///                         No process ever lives here and no controller is
-///                         ever enabled on it (the no-internal-process rule —
-///                         a controller on a process-bearing cgroup makes
-///                         every child below it `domain invalid`, spike
-///                         finding F)
-///   daemon/               the daemon and its own helpers; entered at startup
-///   boxes/                every box leaf lives under here, and the daemon
-///                         never places itself under it (NET-078's two
-///                         identities)
-///     deny/               the subtree a box whose declaration admits no
-///                         destination lives in: the packet-filter rule that
-///                         refuses a deny-all box's connections matches this
-///                         subtree by cgroup path, so no leaf may sit
-///                         directly under `boxes/` — one there would be
-///                         decided by no rule at all (NET-079)
-///     allow/              every other box, whatever it declared: the shipped
-///                         allow-all included, and its traffic is one of the
-///                         cohort's (NET-078)
-///       <box-id>/         one leaf per box, named by its session id, created
-///                         before the spawn and removed after the box is
-///                         reaped; an empty one a daemon death left behind is
-///                         swept at the next daemon start
+/// <TREE_ROOT>/        delegated to the daemon's account, holds no process, no controller enabled
+///   daemon/           the daemon and its own helpers
+///   boxes/            every box leaf lives under here, the daemon never places itself under it
+///     deny/           boxes whose declaration admits no destination
+///     allow/          every other box
+///       <box-id>/     one leaf per box, created before the spawn and removed after the box is reaped
 /// ```
 ///
-/// Natively the tree is installed by the privileged step
-/// (`scripts/install-host-classifier.sh`), which delegates it to the daemon's
-/// account and leaves the cgroup2 mount root above it root-owned. Delegation
-/// does not move the daemon itself: a process cannot migrate itself into the
-/// tree from `user.slice`, where the daemon's first hop's common ancestor is
-/// the root-owned mount root, so natively the daemon must be *placed* — the
-/// installer's `--pid` step for a running daemon, or a systemd unit with
-/// `Delegate=yes` for one it starts — and a daemon that is not inside the
-/// tree does not place its boxes either (NET-079's exception: unenforced,
-/// never refused, and never a box that dies joining a leaf it cannot join).
-/// In a microVM the guest daemon is pid 1 and roots its own tree under the
-/// cgroup2 mount the guest boot path makes with namespace delegation.
+/// No leaf may sit directly under `boxes/`: the deny-all packet-filter rule matches the `deny/`
+/// subtree by cgroup path, so a leaf there would be decided by no rule. No controller is enabled on
+/// the root, because a controller on a process-bearing cgroup makes every child `domain invalid`.
 ///
-/// **Why a box stays in its leaf.** The box's leaf is the root of its cgroup
-/// namespace (architecture, *Box Resources*): the box's first process joins
-/// the leaf in its pre-exec closure, *then* unshares the cgroup namespace —
-/// `unshare(CLONE_NEWCGROUP)` roots the new namespace at the cgroup the
-/// caller stands in, so the namespace is rooted where the box already stands.
-/// Any cgroup view the box could mount after that starts at the namespace
-/// root — the leaf itself — so a sibling leaf is neither visible nor
-/// reachable, and with cgroup2 mounted `nsdelegate` the root's own
-/// `cgroup.procs` is not writable from inside the namespace (it is a
-/// delegation boundary, and the process running as the delegated account
-/// inside it holds no capability over it). The tree the sandbox binds at the
-/// conventional mountpoint for the join is *covered* once the join has run —
-/// with the design's own cover, a read-only cgroup2 mount of the namespace
-/// root, so the host's cgroup mount stays out of the box's mount namespace
-/// while the box keeps exactly the view a cgroup-aware runtime expects to
-/// find: its own limit readable (`memory.max`) at the conventional place, no
-/// cgroup but its own reachable, its own root's `cgroup.procs` not writable.
-/// Where the kernel refuses that mount inside the box's user namespace, the
-/// bind is covered by an empty read-only tmpfs instead — a *recorded
-/// fallback*, never the design's cover: the box still has no cgroup path to
-/// write a migration to, but none to read a limit from either, which is why
-/// the fallback is reported through the sandbox's `/run` for the daemon to
-/// warn, marked in the box's own environment (`MINIMAL_CLASSIFIER_COVER`),
-/// and asserted by the tests branch by branch rather than passed off as the
-/// design. The barrier against a box is therefore its cgroup-namespace root
-/// plus `nsdelegate` plus that cover — not the slice's uid, which the box
-/// shares with the daemon. Of those layers, the cover is the one the
-/// stand-in-tree tests can assert per branch (nothing resolves under the
-/// fallback's tmpfs; under the design's cover the box's own `memory.max`
-/// resolves and a sibling's path does not); the namespace root needs the
-/// kernel's own bookkeeping to see, which is what the delegated-tree test
-/// asserts: the host-side `cgroup.procs` holds the box's pid while the box
-/// reads `0::/`.
+/// The kernel migrates a process between cgroups only for a writer of the `cgroup.procs` of their
+/// common ancestor. A daemon started in `user.slice` shares only the root-owned cgroup2 mount root
+/// with the tree, so natively it must be placed by the installer's `--pid` step or a `Delegate=yes`
+/// unit. A daemon outside the tree places no boxes. In a microVM the guest daemon is pid 1 and
+/// roots its own tree under its cgroup2 mount.
+///
+/// A box joins its leaf and then unshares its cgroup namespace, which roots the namespace at the
+/// leaf. A sibling leaf is then unreachable, and with `nsdelegate` the root's `cgroup.procs` is not
+/// writable from inside. The classifier tree bound at the conventional mountpoint for the join is
+/// covered afterwards by a read-only cgroup2 mount of the namespace root, so the host's cgroup
+/// mount stays out of the box's mount namespace. Where the kernel refuses that mount in the box's
+/// user namespace, an empty read-only tmpfs covers it instead. That fallback is reported through
+/// the sandbox's `/run` and marked in the box's environment as `MINIMAL_CLASSIFIER_COVER`. The
+/// barrier is the namespace root, `nsdelegate` and the cover, not the uid, which the box shares
+/// with the daemon.
 pub mod classifier {
     use crate::config;
     use std::path::{Path, PathBuf};
 
-    /// The daemon's tree root: where the host's cgroup2 mount carries the
-    /// tree — `/sys/fs/cgroup/minimald.slice` natively and in the guest, whose
-    /// daemon mounts cgroup2 at the conventional place itself.
+    /// The daemon's tree root in the host's cgroup2 mount.
     pub const TREE_ROOT: &str = "/sys/fs/cgroup/minimald.slice";
 
-    /// The leaf the daemon itself runs in: a **sibling** of every box leaf,
-    /// never the tree root (spike finding F), so the daemon's own fetches are
-    /// decided as node-plane traffic and a controller enabled on
-    /// the root can never make the box leaves unusable.
+    /// The leaf the daemon itself runs in: a sibling of every box leaf, never the tree root, so a
+    /// controller enabled on the root can never make the box leaves unusable.
     pub const DAEMON_LEAF: &str = "daemon";
 
-    /// The host-address cohort: every box leaf lives under here, and the
-    /// daemon never places itself under it (NET-078's two identities).
+    /// The host-address cohort: every box leaf lives under here, and the daemon never places itself
+    /// under it.
     pub const BOXES_DIR: &str = "boxes";
 
-    /// The presence marker of the packet-filter table the privileged step
-    /// installs: a cgroup directory under the tree root — on real
-    /// cgroupfs a plain file cannot exist, so the marker is a cgroup that
-    /// holds no process, and on the stand-in trees a test rehearses against
-    /// it is a directory. The step writes it *after* the one `nft -f`
-    /// transaction that loads the table succeeds, so it records "the table
-    /// that decides a deny-all box's connections is loaded" — and the daemon
-    /// probes it read-only, because listing a table needs the very
-    /// capability the step runs with (`nft list table` is CAP_NET_ADMIN).
-    /// Nothing else creates it: the guest builds its own tree but no table,
-    /// so a guest's marker is honestly absent and its recorded state says
-    /// the table is not there.
+    /// The presence marker of the packet-filter table the privileged step installs: a cgroup
+    /// directory under the tree root that holds no process, because a plain file cannot exist on
+    /// cgroupfs. The step writes it after the `nft -f` transaction that loads the table succeeds.
+    /// The daemon probes it read-only, because `nft list table` needs CAP_NET_ADMIN. The guest
+    /// builds a tree but no table, so its marker is absent.
     pub const TABLE_MARKER: &str = "classifier-table";
 
-    /// The conventional cgroup2 mountpoint: where the box's classifier tree
-    /// is bound for the join, and where the cover — the design's read-only
-    /// cgroup2 mount of the box's own namespace root, or the recorded empty
-    /// read-only tmpfs fallback — is mounted over that bind once the join
-    /// has run. It is the one place a cgroup-aware runtime looks, so it is
-    /// the one place the cover has to hold: under the design's cover the
-    /// box finds its own limit there and no cgroup but its own; under the
-    /// fallback it finds no cgroup path at all — none to read a limit
-    /// from, and none to write a migration to.
+    /// The conventional cgroup2 mountpoint, where the box's classifier tree is bound for the join
+    /// and the cover is mounted over that bind once the join has run. It is the one place a
+    /// cgroup-aware runtime looks. Under the read-only cgroup2 cover the box finds its own limit
+    /// there and no other cgroup, under the tmpfs fallback no cgroup path at all.
     pub const CONVENTIONAL_CGROUP2_MOUNTPOINT: &str = "/sys/fs/cgroup";
 
     /// The daemon's own leaf under `root`.
@@ -861,16 +657,12 @@ pub mod classifier {
     /// `cgroup.procs` cannot be created and would shadow a migration target.
     const RESERVED_PREFIX: &str = "cgroup.";
 
-    /// The box-id a session's name becomes: a single path component the kernel
-    /// will accept, derived rather than trusted, because a session name is
-    /// user input and the leaf is a directory in a root-owned tree.
+    /// The box-id a session's name becomes: a single path component, derived because a session name
+    /// is user input and the leaf is a directory in a root-owned tree.
     ///
-    /// `[A-Za-z0-9][A-Za-z0-9._-]*`, truncated to the 64 bytes a cgroup name
-    /// is expected to fit in: no separator (a `..` or a `/` would escape the
-    /// cohort), no leading dot or dash (a hidden name is never the intent),
-    /// and never the kernel's own `cgroup.` prefix. A name that sanitizes to
-    /// nothing at all still gets a leaf of its own, not the cohort directory
-    /// itself.
+    /// `[A-Za-z0-9][A-Za-z0-9._-]*`, truncated to 64 bytes, with no separator (a `..` or `/` would
+    /// escape the cohort), no leading dot or dash, and never the kernel's own `cgroup.` prefix. A
+    /// name that sanitizes to nothing still gets a leaf of its own.
     #[must_use]
     pub fn sanitize_box_id(name: &str) -> String {
         let mut id = String::new();
@@ -894,15 +686,8 @@ pub mod classifier {
         }
     }
 
-    /// The leaf for `box_id` under `root`, in the cohort subtree `verdict`
-    /// picks — `<root>/boxes/<deny|allow>/<box-id>`, never
-    /// `<root>/boxes/<box-id>`: both subtrees share one depth, so the
-    /// cohort's source-identity match covers a leaf in either
-    /// subtree at the same level, and the deny-all refusal matches
-    /// the `deny` subtree alone — a leaf directly under the cohort would be
-    /// decided by no rule at all, which is why none may sit there. A
-    /// directory in the daemon's own namespaces, resolved before any of the
-    /// box's namespaces exist.
+    /// The leaf for `box_id` under `root`: `<root>/boxes/<deny|allow>/<box-id>` with the subtree
+    /// `verdict` picks, never directly under `boxes/`, where no rule would decide it.
     #[must_use]
     pub fn box_leaf(root: &Path, box_id: &str, verdict: config::Verdict) -> PathBuf {
         root.join(BOXES_DIR)
@@ -910,32 +695,19 @@ pub mod classifier {
             .join(sanitize_box_id(box_id))
     }
 
-    /// The name of the report file the box's pre-exec closure writes into
-    /// the sandbox's read-write `/run`, named by the leaf the box is placed
-    /// in so two sessions never share one. Spelled identically from both
-    /// sides of the `/run` bind: by the closure, which knows the leaf only
-    /// as the `cgroup.procs` it joined, and by the daemon, which knows the
-    /// leaf directory it created — see [`crate::Sandbox::closure_report_path`]
-    /// for the host-side twin. The report carries what nothing else can:
-    /// which cover the box took over its classifier tree, or the errno the
-    /// closure died on before the program ran.
+    /// The name of the report file the box's pre-exec closure writes into the sandbox's `/run`,
+    /// named by the leaf so two sessions never share one. The closure and the daemon spell it
+    /// identically, see [`crate::Sandbox::closure_report_path`].
     #[must_use]
     pub fn closure_report_name(box_id: &str) -> String {
         format!("minimal-closure-{box_id}")
     }
 
-    /// Creates the box's leaf under `root`, in the subtree `verdict` picks,
-    /// before the box's first process exists. Requires the tree the
-    /// privileged step installs (or the guest daemon builds): the cohort's
-    /// two subtrees must already exist and be delegated to the daemon's
-    /// account, and their absence is the `NotFound` that tells the daemon
-    /// this host has no per-box classifier at all — the box then runs
-    /// unenforced, never refused (NET-079's exception).
-    ///
-    /// A leaf that already exists is surfaced, not reused: the leaf is named
-    /// by its session's id, so on a fresh launch an existing one is a
-    /// collision — another session holds it — and [`sweep_box_leaves`] has
-    /// already taken the empty directories a daemon death leaves behind.
+    /// Creates the box's leaf under `root`, in the subtree `verdict` picks, before the box's first
+    /// process exists. A missing cohort subtree is the `NotFound` that tells the daemon this host
+    /// has no per-box classifier, and the box then runs unenforced. A leaf that already exists is
+    /// an error, because it is named by the session's id and [`sweep_box_leaves`] already removed
+    /// the empty leaves a daemon death leaves behind.
     pub fn create_box_leaf(
         root: &Path,
         box_id: &str,
@@ -945,19 +717,13 @@ pub mod classifier {
         std::fs::create_dir(&leaf).map(|()| leaf)
     }
 
-    /// Moves `pid` into the cgroup whose `cgroup.procs` is `procs` — the one
-    /// migration primitive the whole placement rests on. A write is a
-    /// migration command, not file content, so the kernel ignores the file's
-    /// offset entirely; the pid is therefore *appended*, so that over any
-    /// filesystem — cgroup2, where the kernel holds the membership, or the
-    /// stand-in tree a test builds — each call places one more process rather
-    /// than replacing the last. A process inherits its cgroup at fork, so a
-    /// box is placed by moving the processes that were forked before the leaf
-    /// existed, and everything they fork later lands in it without help.
+    /// Moves `pid` into the cgroup whose `cgroup.procs` is `procs`. A write is a migration command,
+    /// so the kernel ignores the file's offset, and the pid is appended so that each call places
+    /// one more process on cgroup2 or on a test's stand-in tree. A process inherits its cgroup at
+    /// fork, so a box is placed by moving the processes forked before the leaf existed.
     ///
-    /// The `cgroup.procs` is never created here: a missing one means the leaf
-    /// is not a cgroup at all, and that is the `NotFound` the caller should
-    /// see, not a stray file a later write would fill.
+    /// The `cgroup.procs` is never created: a missing one means the leaf is not a cgroup, and the
+    /// caller should see `NotFound`.
     pub fn place_pid(procs: &Path, pid: u32) -> std::io::Result<()> {
         use std::io::Write as _;
 
@@ -965,25 +731,13 @@ pub mod classifier {
         file.write_all(format!("{pid}\n").as_bytes())
     }
 
-    /// Moves a sandbox's supervisor, `pid`, into `leaf` and confirms it
-    /// there: the one function every launch in a box's leaf — a box's own
-    /// launch, a sandbox run, a task — places its supervisor with.
+    /// Moves a sandbox's supervisor, `pid`, into `leaf` and confirms the leaf lists it. hakoniwa
+    /// forks the supervisor inside `spawn()` in the spawner's cgroup, so it never runs the pre-exec
+    /// closure that joins the leaf. Both pids are in the spawner's PID namespace.
     ///
-    /// The supervisor is the one process of a sandbox that never runs the
-    /// pre-exec closure that joins the leaf: hakoniwa forks it inside
-    /// `spawn()`, in the cgroup of whoever spawned it. So the spawner writes
-    /// it in, from its own namespaces, and then reads the leaf's
-    /// `cgroup.procs` back, which must list it. Both name pids in the
-    /// spawner's PID namespace, where `pid` is the one the spawn returned.
-    ///
-    /// A supervisor that already exited is no process of the run left
-    /// outside the leaf, so a failure for a supervisor that is a zombie is
-    /// `Ok`. Every launch in a leaf holds its program at a start gate until
-    /// this returns, but the supervisor can still end first: the box can
-    /// fail to build before it reaches its gate.
-    /// `pid` must be the caller's own unreaped child, so that it still names
-    /// the supervisor. Any other `Err` means the supervisor is not in the
-    /// leaf.
+    /// A failure for a supervisor that already exited and is a zombie is `Ok`, because a box can
+    /// fail to build before it reaches its start gate. `pid` must be the caller's own unreaped
+    /// child.
     pub fn place_supervisor(leaf: &config::ClassifierLeaf, pid: u32) -> std::io::Result<()> {
         let placed = place_pid(&leaf.procs(), pid)
             .and_then(|()| std::fs::read_to_string(leaf.procs()))
@@ -1019,13 +773,10 @@ pub mod classifier {
             .is_some_and(|state| state == "Z" || state == "X")
     }
 
-    /// What a refused join of a box's leaf most likely means, for the line
-    /// the box's launch fails with: `None` for an error that is not a
-    /// refusal. The kernel moves a process into a cgroup only for a writer
-    /// of the `cgroup.procs` of the closest cgroup the process's own cgroup
-    /// and the leaf share, so a refusal says the process was somewhere the
-    /// daemon's tree does not reach — the scope a CPU weight put a box's
-    /// build in, before gominimal/inbox#1219, was such a place.
+    /// What a refused join of a box's leaf most likely means, or `None` for an error that is not a
+    /// refusal. The kernel moves a process only for a writer of the `cgroup.procs` of the closest
+    /// cgroup the process's cgroup and the leaf share, so a refusal means the process was somewhere
+    /// the daemon's tree does not reach.
     #[must_use]
     pub fn join_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
         // `EACCES` and `EPERM` both read as `PermissionDenied`.
@@ -1040,11 +791,9 @@ pub mod classifier {
         )
     }
 
-    /// Removes the box's leaf, once its last process is gone: a cgroup
-    /// directory is removed with `rmdir` and refuses while it holds a process
-    /// or a child cgroup, which is the failure a still-running box must
-    /// produce. A leaf that is already gone is success — removal is owed
-    /// once, not exactly once.
+    /// Removes the box's leaf once its last process is gone. `rmdir` refuses while the cgroup holds
+    /// a process or a child cgroup, which is the failure a still-running box must produce. A leaf
+    /// that is already gone is success.
     pub fn remove_box_leaf(leaf: &Path) -> std::io::Result<()> {
         match std::fs::remove_dir(leaf) {
             Ok(()) => Ok(()),
@@ -1053,27 +802,15 @@ pub mod classifier {
         }
     }
 
-    /// Removes the empty box leaves a daemon death leaves behind: a box's
-    /// leaf is removed when its launch is abandoned and when its process is
-    /// reaped, but nothing removes one when the daemon is killed first, and a
-    /// leaf named by its session's id must never be mistaken for a leftover
-    /// one the next launch of that id could take. Each is removed with the
-    /// same `rmdir` [`remove_box_leaf`] uses, and the kernel's refusal while
-    /// a cgroup holds a process is the sweep's own test of emptiness: a leaf
-    /// that goes was nobody's, and a leaf that stays belongs to a session the
-    /// daemon no longer knows — which is the collision its next launch
-    /// reports rather than a directory it reuses. A missing cohort is not an
-    /// error; it is the host with no tree at all.
+    /// Removes the empty box leaves a daemon death leaves behind, with the same `rmdir`
+    /// [`remove_box_leaf`] uses. The kernel's refusal while a cgroup holds a process is the test of
+    /// emptiness, so a leaf that stays belongs to a session the daemon no longer knows, and its
+    /// next launch reports the collision. A missing cohort is not an error.
     ///
-    /// Sweeps *both* subtrees and nothing else: a box's leaf is always under
-    /// one of them, so the cohort's own direct children — the two
-    /// subtrees the step installs — are not the sweep's to test. A leaf left
-    /// directly under the cohort by a daemon predating the subtrees is not
-    /// swept either: `rmdir` on a direct child would remove the subtrees
-    /// themselves the moment both were empty, so the sweep keeps to the
-    /// leaves it could own.
+    /// Sweeps only the `deny` and `allow` subtrees: `rmdir` on a direct child of the cohort would
+    /// remove the subtrees themselves once both were empty.
     ///
-    /// Returns the leaves it removed, so the caller can say what it swept.
+    /// Returns the leaves it removed.
     pub fn sweep_box_leaves(root: &Path) -> std::io::Result<Vec<PathBuf>> {
         let mut swept = Vec::new();
         for subtree in [config::DENY_DIR, config::ALLOW_DIR] {
@@ -1088,11 +825,9 @@ pub mod classifier {
                 if !path.is_dir() {
                     continue;
                 }
-                // `rmdir` refuses — `EBUSY` over a real tree, `ENOTEMPTY`
-                // over a stand-in holding a `cgroup.procs` — whatever still
-                // has a session in it, and that refusal is kept, not an
-                // error: the sweep owes a leaf its removal only when the
-                // leaf is empty.
+                // `rmdir` refuses with `EBUSY` over a real tree, or `ENOTEMPTY` over a stand-in
+                // holding a `cgroup.procs`, while a session is in the leaf. That refusal is kept,
+                // not an error.
                 if std::fs::remove_dir(&path).is_ok() {
                     swept.push(path);
                 }
@@ -1101,35 +836,18 @@ pub mod classifier {
         Ok(swept)
     }
 
-    /// Whether this daemon can place a box process in a leaf under `root` —
-    /// the daemon-side half of the placement, proved by doing it: a
-    /// throwaway child of this process migrates into a throwaway leaf and
-    /// back out, and the probe succeeding is the only evidence that the join
-    /// the box's own pre-exec closure makes can succeed. The leaf is made in
-    /// the subtree `verdict` picks, the same one the launch's own leaf will
-    /// live in: the subtrees share one delegation, but the probe answers for
-    /// the cgroup the box is actually about to be placed in.
+    /// Whether this daemon can place a box process in a leaf under `root`, proved by migrating a
+    /// throwaway child into a throwaway leaf and back out. The leaf is in the subtree `verdict`
+    /// picks, the one the launch's own leaf will live in.
     ///
-    /// The kernel gates that migration on write permission to the
-    /// `cgroup.procs` of the *common ancestor* of source and destination, so
-    /// the probe is exactly the question that matters: a daemon outside the
-    /// delegated tree — one systemd starts in `user.slice`, whose first hop's
-    /// common ancestor is the root-owned cgroup2 mount root — fails with the
-    /// same `EACCES` the box's join would die on, and its daemon then knows
-    /// to place no box at all rather than to spawn one that dies taking a
-    /// leaf it cannot take (NET-079's exception, decided at the launch
-    /// rather than in the box). A daemon inside the tree — placed by the
-    /// installer's `--pid` step or a `Delegate=yes` unit, or entered by its
-    /// own pid-1 hand in the guest — needs no help, and every launch pays
-    /// one throwaway migration for the proof.
+    /// The kernel gates the migration on write permission to the `cgroup.procs` of the common
+    /// ancestor of source and destination. A daemon outside the delegated tree fails with the same
+    /// `EACCES` the box's join would die on, so it places no box at all instead of spawning one
+    /// that dies joining its leaf. Every launch pays one throwaway migration.
     #[cfg(target_os = "linux")]
     pub fn probe_child_placement(root: &Path, verdict: config::Verdict) -> std::io::Result<()> {
-        // A throwaway leaf under the cohort, in the verdict's subtree, named
-        // by this daemon's pid and a per-process counter so two concurrent
-        // probes in one daemon never share one. The counter is a static
-        // atomic: the probe is called from a single daemon process, and the
-        // counter's only job is to make each probe's leaf unique within that
-        // process.
+        // The leaf is named by this daemon's pid and a per-process counter, so concurrent probes
+        // never share one.
         static PROBE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let leaf = box_leaf(
@@ -1139,17 +857,14 @@ pub mod classifier {
         );
         std::fs::create_dir(&leaf)?;
         let placed = place_child_in(&leaf.join("cgroup.procs"));
-        // The throwaway leaf is owed its removal. The child is gone by now,
-        // so over a real tree the kernel allows it; a refusal here is left
-        // alone — the probe has its answer, and the empty leaf is swept at
-        // the next daemon start by `sweep_box_leaves`.
+        // Removal is best effort. A refusal is left alone, and `sweep_box_leaves` removes the empty
+        // leaf at the next daemon start.
         let _ = std::fs::remove_dir(&leaf);
         placed
     }
 
-    /// Forks a child that writes its own pid to `procs`, and reports the
-    /// child's migration: `Ok(())` when the write placed it, the write's own
-    /// errno otherwise. Never called but by [`probe_child_placement`].
+    /// Forks a child that writes its own pid to `procs`. `Ok(())` when the write placed it, the
+    /// write's own errno otherwise.
     #[cfg(target_os = "linux")]
     fn place_child_in(procs: &Path) -> std::io::Result<()> {
         let path = match std::ffi::CString::new(procs.as_os_str().as_encoded_bytes()) {
@@ -1166,11 +881,8 @@ pub mod classifier {
             return Err(std::io::Error::last_os_error());
         }
         if pid == 0 {
-            // The child's report is its exit status: 0 for a placement made,
-            // the migration's own errno for one refused. `Error::last_os_error`
-            // is `Error::Os(RawOsError)` around this thread's errno — no
-            // allocation, so it belongs to the async-signal-safe set the
-            // child may run.
+            // The child reports through its exit status: 0 for a placement made, the migration's
+            // errno for one refused. `last_os_error` does not allocate, so the child may run it.
             let errno = match unsafe { place_self_in(path.as_ptr()) } {
                 Some(()) => 0,
                 None => std::io::Error::last_os_error().raw_os_error().unwrap_or(1),
@@ -1197,11 +909,9 @@ pub mod classifier {
         }
     }
 
-    /// The child half of the placement probe: this process writes its own
-    /// pid to `path` with the raw syscalls, the same migration the box's
-    /// pre-exec closure makes. `Ok(())` is a placement made; an `Err` carries
-    /// the failing syscall's errno for the exit status. No `O_CREAT`: a
-    /// missing `cgroup.procs` is a missing leaf and is reported, not made.
+    /// The child half of the placement probe: writes this process's pid to `path` with raw
+    /// syscalls, as the box's pre-exec closure does. `None` means a syscall failed, and errno holds
+    /// why. No `O_CREAT`: a missing `cgroup.procs` is a missing leaf and is reported, not made.
     #[cfg(target_os = "linux")]
     unsafe fn place_self_in(path: *const libc::c_char) -> Option<()> {
         // SAFETY: `open(2)` reads its arguments; the flags are the append
@@ -1211,8 +921,8 @@ pub mod classifier {
         if fd == -1 {
             return None;
         }
-        // The pid is formatted by hand into a stack buffer: `format!` would
-        // allocate, and this is the pre-exec environment.
+        // Formatted by hand into a stack buffer, because `format!` would allocate in the pre-exec
+        // environment.
         let mut digits = [0u8; 12];
         let mut len = 0;
         let mut pid = unsafe { libc::getpid() };
@@ -1241,12 +951,9 @@ pub mod classifier {
         Some(())
     }
 
-    /// This process's cgroup as the kernel names it: the `0::` line of
-    /// `/proc/self/cgroup`, without its prefix — the v2 spelling, which a
-    /// v1 host does not carry. This is where the *daemon* stands, and what a
-    /// placement advisory can name: a daemon outside the delegated tree
-    /// reads the cgroup its supervisor put it in, and a daemon inside it
-    /// reads the leaf it entered.
+    /// This process's cgroup as the kernel names it: the `0::` line of `/proc/self/cgroup` without
+    /// its prefix, which a v1 host does not carry. It is where the daemon stands, for a placement
+    /// advisory.
     #[must_use]
     pub fn own_cgroup_path() -> Option<String> {
         std::fs::read_to_string("/proc/self/cgroup")
@@ -1256,30 +963,17 @@ pub mod classifier {
             .map(str::to_string)
     }
 
-    /// The command a person runs on this host to give this daemon a
-    /// classifier tree: the installed CLI's own verb, `min finalize-install`,
-    /// which carries the privileged step itself and installs it
-    /// for the account this daemon runs as. The hint spells the whole
-    /// command: no placeholder — an un-enrolled host has no source identity
-    /// to be told (NET-078: its two identities are the classifier's own
-    /// cgroup matches, translated to nothing) — and no remote fetch, because
-    /// the step the CLI carries is the step of the release it came from.
+    /// The command to run on this host to give this daemon a classifier tree: `min
+    /// finalize-install`, which carries the privileged step of the release it came from.
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn install_hint() -> String {
         "min finalize-install".to_string()
     }
 
-    /// Makes one level of the classifier layout, taking `AlreadyExists` as
-    /// success: more than one hand builds the layout — the installer's,
-    /// a previous daemon's, this entry's own on a restart — and a level is
-    /// owed exactly one maker, so an entry that finds one made is not an
-    /// error to report but the common case to build on. Every other errno is
-    /// the caller's, unchanged: a `NotFound` is a parent this entry could not
-    /// make, a `PermissionDenied` a tree this account has no privilege over.
-    ///
-    /// Says whether this call made the level: `true` for a cgroup that was
-    /// not there, `false` for one found made.
+    /// Makes one level of the classifier layout, taking `AlreadyExists` as success, because the
+    /// installer, a previous daemon and a restarted entry all build it. Every other errno is the
+    /// caller's, unchanged. Says whether this call made the level.
     fn make_cgroup(dir: &Path) -> std::io::Result<bool> {
         match std::fs::create_dir(dir) {
             Ok(()) => Ok(true),
@@ -1288,47 +982,26 @@ pub mod classifier {
         }
     }
 
-    /// Moves this process into `root`'s [`DAEMON_LEAF`], as the daemon does at
-    /// startup: its own traffic then leaves from a leaf of its own,
-    /// never classed with a box's, and the daemon sits in a *sibling* of every
-    /// box leaf — never above them, where a controller it enabled for its own
-    /// benefit could make the box leaves `domain invalid` (spike finding F).
+    /// Moves this process into `root`'s [`DAEMON_LEAF`], as the daemon does at startup, so its own
+    /// traffic is never classed with a box's and a controller it enabled cannot make the box leaves
+    /// `domain invalid`.
     ///
-    /// Creates the tree first where this process has the privilege to (the
-    /// guest's pid 1). Natively the tree is the privileged step's to install,
-    /// and entering it is a migration: the daemon's first hop out of
-    /// `user.slice` has the root-owned cgroup2 mount root as its common
-    /// ancestor, so a daemon that starts outside the delegated tree cannot
-    /// make it itself — the installer's `--pid` step or a `Delegate=yes`
-    /// unit places it. A daemon left outside keeps running, with its boxes
-    /// unenforced: [`probe_child_placement`] is what tells an installed tree
-    /// it can place a box in from one it cannot, and nothing boxes into a
-    /// leaf before that.
+    /// Creates the tree first where this process has the privilege to (the guest's pid 1). Natively
+    /// the tree is the privileged step's to install, and a daemon that starts outside the delegated
+    /// tree cannot migrate in. It keeps running with its boxes unenforced, and
+    /// [`probe_child_placement`] tells a tree it can place a box in from one it cannot.
     ///
-    /// Also asks the kernel for the `memory` controller on the cohort and on
-    /// both of its subtrees — best-effort, and safe: none of them holds a
-    /// process, so enabling a controller on any of them breaks no
-    /// internal-process rule. A leaf without it carries no `memory.max` at
-    /// all, so no reader — a diagnostics bundle on the host side, or the box
-    /// itself under the design's own cover — can name the limit a box's
-    /// verdict is decided on. The controller reaches the cohort only from
-    /// the tree root, and the tree root only from the cgroup above it: a root
-    /// this entry made (the guest's) gets both, since nothing stands in a
-    /// cgroup it just made and the cgroup2 mount root above it, which holds
-    /// this process, is the one cgroup exempt from the internal-process rule.
-    /// A root that was already there is the installer's to enable, as root,
-    /// before anything is placed in it.
+    /// Also asks the kernel, best effort, for the `memory` controller on the cohort and both of its
+    /// subtrees, none of which holds a process. A leaf without it carries no `memory.max`. The
+    /// controller reaches the cohort only from the tree root, and the root only from the cgroup
+    /// above it. A root this entry made (the guest's) gets both, since the cgroup2 mount root above
+    /// it is the one cgroup exempt from the internal-process rule. A root that was already there is
+    /// the installer's to enable, as root, before anything is placed in it.
     pub fn enter_daemon_leaf(root: &Path) -> std::io::Result<()> {
-        // The layout, top down: the tree root, the cohort, both of its
-        // subtrees, then this daemon's own leaf. `create_dir` makes no
-        // parent, so each level is made only once the one above it stands —
-        // and the guest's pid 1, the one entry that has the privilege to
-        // build any of it, boots into a cgroup2 with nothing in it,
-        // `minimald.slice` included: the installer is the only other maker
-        // of that root, and natively this account cannot make it, so a root
-        // that is not there is the guest's to build and a native host's to
-        // be left outside. Already-there is the common case everywhere else
-        // (the installer made the root, a previous daemon made the rest).
+        // The layout, top down: the tree root, the cohort, both subtrees, then the daemon's leaf.
+        // `create_dir` makes no parent, so each level is made once the one above stands. Only the
+        // guest's pid 1 can build a missing root. A native host's daemon is left outside it.
+        // Already-there is the common case.
         let made_root = make_cgroup(root)?;
         let mut tree = vec![root.join(BOXES_DIR)];
         for dir in &tree {
@@ -1341,22 +1014,14 @@ pub mod classifier {
         }
         let daemon = daemon_leaf(root);
         make_cgroup(&daemon)?;
-        // Over a stand-in tree (a test's) this writes a plain file; over a
-        // real tree the kernel takes `+memory` as a subtree_control command
-        // and may refuse it — a host without the memory controller, or one
-        // that has it threaded off, still gets its boxes placed. Top down:
-        // over a real tree a controller reaches a cgroup only once the cgroup
-        // above it has enabled it, so the cascade order is the only one that
-        // works. A tree root that was already there is not in the cascade
-        // and must not be: this process is still a member of it until the
-        // `place_pid` below moves it out, and a controller enabled on a
-        // cgroup that holds a process makes its children `domain invalid` —
-        // the daemon's own leaf among them, the very cgroup this entry exists
-        // to take. A root this entry made holds nothing, so it joins the
-        // cascade, and so does the cgroup above it: the guest's pid 1 made
-        // the root under the cgroup2 mount root it boots in, whose children
-        // get a controller only once it is enabled there, and the mount root
-        // is the one cgroup the internal-process rule exempts.
+        // Over a stand-in tree this writes a plain file. Over a real tree the kernel may refuse
+        // `+memory`, on a host without the memory controller or with it threaded off, and the boxes
+        // are still placed. Top down, because a controller reaches a cgroup only once the cgroup
+        // above it has enabled it. A root that was already there stays out of the cascade: this
+        // process is a member of it until the `place_pid` below moves it out, and a controller on a
+        // cgroup that holds a process makes its children, the daemon's own leaf among them, `domain
+        // invalid`. A root this entry made holds nothing, so it and the cgroup above it join the
+        // cascade.
         if made_root {
             let mut above: Vec<PathBuf> =
                 root.parent().map(Path::to_path_buf).into_iter().collect();
@@ -1380,12 +1045,9 @@ pub mod classifier {
         place_pid(&daemon.join("cgroup.procs"), std::process::id())
     }
 
-    /// The cgroup2 mounts named in a `mountinfo`(5) text, with whether each
-    /// carries the `nsdelegate` option that makes a cgroup namespace a
-    /// delegation boundary — the property a box's confinement rests on.
-    ///
-    /// Pure over its input so a daemon can report it and a test can read the
-    /// mount table a host actually gave it.
+    /// The cgroup2 mounts named in a `mountinfo`(5) text, each with whether it carries the
+    /// `nsdelegate` option that makes a cgroup namespace a delegation boundary. Pure over its
+    /// input.
     #[must_use]
     pub fn host_cgroup2_mounts(mountinfo: &str) -> Vec<(PathBuf, bool)> {
         mountinfo
@@ -1411,14 +1073,9 @@ pub mod classifier {
             .collect()
     }
 
-    /// The cgroup2 mount that decides where a tree named `root` actually
-    /// lives: the deepest one containing it, with whether that mount treats
-    /// cgroup namespaces as delegation boundaries (`nsdelegate`). A `root`
-    /// under no cgroup2 mount is not a cgroup tree at all — plain
-    /// directories, whose `cgroup.procs` moves nothing.
-    ///
-    /// Pure over its input, so the daemon can refuse exactly the hosts whose
-    /// "tree" decides nothing and a test can pin the shape it refuses.
+    /// The cgroup2 mount that decides where a tree named `root` lives: the deepest one containing
+    /// it, with whether it has `nsdelegate`. A `root` under no cgroup2 mount is plain directories,
+    /// whose `cgroup.procs` moves nothing. Pure over its input.
     #[must_use]
     pub fn cgroup2_covering(root: &Path, mountinfo: &str) -> Option<(PathBuf, bool)> {
         host_cgroup2_mounts(mountinfo)
@@ -1429,21 +1086,12 @@ pub mod classifier {
             .max_by_key(|(mountpoint, _)| mountpoint.components().count())
     }
 
-    /// Whether the classifier tree at `root` can decide a box's verdict on
-    /// this host: the tree must sit on a cgroup2 mount — a directory tree
-    /// anywhere else is plain directories, and a box "placed" there is
-    /// unenforced while looking placed — and in a guest, where this daemon is
-    /// pid 1 and its own boot path is the only thing that could have mounted
-    /// that cgroup2, the mount must carry `nsdelegate`: a guest tree without
-    /// namespace delegation is a broken image, not a deployment state
-    /// (design §7.1).
-    ///
-    /// Natively a tree on a cgroup2 mounted without `nsdelegate` still
-    /// counts: the privileged step refuses to install one there, so a tree
-    /// that exists anyway was built by hand, and the confinement does not
-    /// rest on the host's mount options alone — see [`Self`]'s placement
-    /// order. Pure over its inputs, so the exact hosts a daemon must run
-    /// unenforced on — or refuse, in the guest — are pinned by a test.
+    /// Whether the classifier tree at `root` can decide a box's verdict on this host. The tree must
+    /// sit on a cgroup2 mount, because a box "placed" in plain directories is unenforced while
+    /// looking placed. In a guest, whose boot path is the only thing that could have mounted that
+    /// cgroup2, the mount must also carry `nsdelegate`. Natively a tree on a cgroup2 without
+    /// `nsdelegate` still counts: the privileged step refuses to install one there, and the
+    /// confinement does not rest on the host's mount options alone. Pure over its inputs.
     #[must_use]
     pub fn tree_is_real(root: &Path, mountinfo: Option<&str>, guest: bool) -> bool {
         match mountinfo.and_then(|mi| cgroup2_covering(root, mi)) {
@@ -1453,35 +1101,20 @@ pub mod classifier {
         }
     }
 
-    /// This host's mount table, as [`cgroup2_covering`] and
-    /// [`host_cgroup2_mounts`] read it. `None` where it cannot be read — a
-    /// host whose mount table cannot be read has no cgroup2 to build a tree
-    /// on either.
+    /// This host's mount table, as [`cgroup2_covering`] and [`host_cgroup2_mounts`] read it, or
+    /// `None` where it cannot be read.
     #[must_use]
     pub fn own_mountinfo() -> Option<String> {
         std::fs::read_to_string("/proc/self/mountinfo").ok()
     }
 }
 
-/// Install the box's classifier placement, credentials — and, for a none box,
-/// its seccomp-BPF filter — into a hakoniwa command as a program-closure.
-///
-/// The closure runs after namespaces and credentials are configured but before
-/// the supervised program execs, which is the correct moment for all three.
-/// For a box with a classifier leaf it joins the leaf, unshares the cgroup
-/// namespace onto it, and covers the tree the join went through — with the
-/// design's read-only cgroup2 mount of the namespace root, or the recorded
-/// tmpfs fallback where the kernel refuses that mount; it takes the box's
-/// credentials, loads the `&'static` seal filter the `Container` holds, and
-/// then execs the original program, since
-/// `command_from_closure` otherwise replaces the program entirely.
-///
-/// `command_from_closure` starts a fresh `Command`, so the working directory
-/// and environment already set on `command` are carried over to it: hakoniwa
-/// `chdir`s and rebuilds the child's `environ` from the command it spawns, and
-/// the exec in the closure inherits both.  Whatever a caller sets on the
-/// returned command afterwards (`SHELL`, `PS1`, stdio) lands on the closure
-/// command and reaches the program the same way.
+/// Installs the box's classifier placement, credentials and socket-family seccomp-BPF filter into
+/// a hakoniwa command as a program-closure. The closure runs after namespaces and credentials
+/// are configured and before the program execs, then execs the original program.
+/// `command_from_closure` starts a fresh `Command`, so the working directory and environment
+/// already set on `command` are copied to it, and whatever a caller sets on the returned command
+/// afterwards reaches the program the same way.
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::too_many_arguments,
@@ -1504,23 +1137,18 @@ fn install_box_credentials(
     let args = command.get_args();
     let current_dir = command.get_current_dir().map(Path::to_path_buf);
     let envs = command.get_envs();
-    // The leaf's `cgroup.procs` as the box itself will spell it: through the
-    // tree the sandbox bound at the conventional mountpoint, the only place
-    // the leaf is reachable from inside the box. The write happens before the
-    // cgroup namespace is unshared, and the cover mounted over the tree
-    // afterwards leaves no spelling of another leaf at all — so this is also
-    // the last spelling of *this* leaf that ever opens for a migration.
+    // The leaf's `cgroup.procs` as the box spells it, through the tree bound at the conventional
+    // mountpoint, the only place the leaf is reachable from inside. The write happens before the
+    // cgroup namespace is unshared, and the cover mounted afterwards leaves no spelling of another
+    // leaf, so this is the last spelling of this leaf that opens for a migration.
     let classifier_join = classifier_leaf.map(|leaf| {
         Path::new(classifier::CONVENTIONAL_CGROUP2_MOUNTPOINT)
             .join(leaf.relative_dir())
             .join("cgroup.procs")
     });
-    // The closure's report file, in the sandbox's read-write `/run`, named by
-    // the leaf so two sessions never share one: the closure knows the leaf
-    // only as the `cgroup.procs` it joins, so the name is derived from that
-    // path here, and the daemon derives the same name from the leaf
-    // directory it created — see [`Sandbox::closure_report_path`], the
-    // host-side twin.
+    // The closure's report file in `/run`, named by the leaf like `Sandbox::closure_report_path`.
+    // The closure knows the leaf only as the `cgroup.procs` it joins, so the name is derived from
+    // that path.
     let closure_report = classifier_join.as_deref().and_then(|procs| {
         procs
             .parent()
@@ -1563,37 +1191,20 @@ fn install_box_credentials(
     Ok(())
 }
 
-/// Writes the one line the box's pre-exec closure reports into the sandbox's
-/// read-write `/run` — the one directory the box and the daemon share — so
-/// the daemon can say, after the spawn, what nothing else can carry: which
-/// cover the box took over its classifier tree, or the errno that killed the
-/// closure before the program ran (the `127` the spawn then reports, whose
-/// stderr reaches only the box's own stdio, never a daemon log). Each write
-/// replaces the line wholesale, so a closure that covered and then failed
-/// leaves the failure — the line worth reading is the one that says the box
-/// never reached its program — and the daemon holds the file until the box's
-/// fate is known, so a failure that lands after a cover line is still the
-/// line it logs.
+/// Writes the one line the box's pre-exec closure reports into `/run`: which cover the box took
+/// over its classifier tree, or the errno that killed the closure before the program ran. Each
+/// write replaces the line wholesale, so a failure after a cover line is the line the daemon logs.
 ///
-/// The line appears whole or not at all: `fs::write` creates the report
-/// empty before it fills it, and a reader that caught that window would log
-/// an empty line and take the file away before the real one landed. A temp
-/// file beside the report, renamed over it, leaves no such window —
-/// `rename(2)` is atomic, and the temp sits in the same directory, the one
-/// read-write `/run` both sides share.
-///
-/// Best-effort by design: a box that cannot say what it did still runs, and
-/// the daemon says so when the report never appears.
+/// The line appears whole or not at all: `fs::write` creates the report empty before it fills it,
+/// so a temp file beside it is renamed over it, and `rename(2)` is atomic. Best effort: a box that
+/// cannot report still runs.
 #[cfg(target_os = "linux")]
 fn write_closure_report(report: Option<&Path>, line: &str) {
     replace_closure_report(report, &format!("{line}\n"));
 }
 
-/// Adds a line to the closure report below whatever it already holds, for a
-/// finding that must not replace the cover line before it: a `lo-down` line
-/// leaves the closure heading for its exec just as a cover line does, so the
-/// daemon reads both.  A later [`write_closure_report`] (a `failed` line)
-/// still replaces everything, which is the line worth reading then.
+/// Adds a line below whatever the closure report holds, for a finding that must not replace the
+/// cover line, such as `lo-down`. A later [`write_closure_report`] still replaces everything.
 #[cfg(target_os = "linux")]
 fn append_closure_report(report: Option<&Path>, line: &str) {
     let Some(path) = report else { return };
@@ -1614,22 +1225,15 @@ fn replace_closure_report(report: Option<&Path>, content: &str) {
         .unwrap_or("closure-report");
     let temp = report.with_file_name(format!("{name}.tmp{}", std::process::id()));
     let written = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, report));
-    // A rename that failed leaves the line nowhere — the state the daemon's
-    // watch already names — so the temp never lingers either.
+    // A failed rename leaves the line nowhere, so the temp must not linger.
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
 }
 
-/// Marks the cover the box took in its own environment
-/// (`MINIMAL_CLASSIFIER_COVER`: the design's `cgroup2`, or the recorded
-/// `tmpfs-fallback`) — the box-visible half of the fallback being recorded
-/// at all: a process inside the box can learn which it runs under, which is
-/// the question a cgroup-aware runtime in the box would ask first.
-///
-/// `setenv(3)` mutates this forked child's own `environ`, which the `execv(3)`
-/// below hands to the program, so the marker reaches everything the box
-/// execs after it.
+/// Marks the cover the box took in its own environment as `MINIMAL_CLASSIFIER_COVER` (`cgroup2` or
+/// `tmpfs-fallback`), so a process inside the box can learn which it runs under. `setenv(3)`
+/// changes this forked child's `environ`, which the `execv(3)` below hands to the program.
 #[cfg(target_os = "linux")]
 fn set_box_cover_marker(cover: &'static str) {
     // A `&str` carries no NUL of its own, so the value is rebuilt as a
@@ -1645,15 +1249,10 @@ fn set_box_cover_marker(cover: &'static str) {
     }
 }
 
-/// Brings the loopback interface up in the current network namespace.
-///
-/// A fresh network namespace starts with `lo` down.  The networked path
-/// brings it up from outside the box (`switch.rs:207`), but a none box has
-/// no provider to do that — so the pre-exec closure does it here, before
-/// the socket-family filter is installed (the `AF_INET` socket the ioctl
-/// needs would be refused by the filter).  Best-effort: a none box whose
-/// `lo` stays down still runs, just without loopback; the caller reports the
-/// error so the daemon can warn.
+/// Brings the loopback interface up in the current network namespace. A fresh one starts with `lo`
+/// down, and a none box has no provider to raise it from outside, so the pre-exec closure does it
+/// before the socket-family filter, which would refuse the `AF_INET` socket the ioctl needs. The
+/// caller reports the error.
 #[cfg(target_os = "linux")]
 fn bring_lo_up() -> std::io::Result<()> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1711,15 +1310,9 @@ fn bring_lo_up() -> std::io::Result<()> {
     Ok(())
 }
 
-/// The body of the launch closure in [`install_box_credentials`]: place the
-/// box in its classifier leaf, cover the tree the join went through, take
-/// the box's credentials, install the box's socket-family seal, then exec
-/// the program the caller asked for.  Never returns; a failure is reported
-/// on the child's stderr, into the closure's report file, and exits the
-/// child with the shell's "cannot run" status.
-///
-/// Split out of the closure so each unsafe operation sits in its own block
-/// rather than inheriting the one around `command_from_closure`.
+/// The body of the launch closure in [`install_box_credentials`], split out so each unsafe
+/// operation sits in its own block. Never returns: a failure is reported on the child's stderr and
+/// in the closure's report file, and exits the child.
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::too_many_arguments,
@@ -1743,20 +1336,15 @@ fn exec_box_program(
         report: closure_report,
         code: unstarted_code,
     };
-    // The patches in the session's home and workbench first, before anything
-    // else the box is given: each source and each mount point is opened once
-    // beneath its tree, refusing a path out of it, and the bind goes through
-    // those handles, so a link the box swaps in after any check cannot
-    // redirect it. The box's user namespace still holds
-    // CAP_SYS_ADMIN over this mount namespace here. A patch that cannot be
-    // bound so ends the box: it must not run with a patch missing or
-    // misplaced.
+    // Binds the session's home and workbench patches first. Each source and mount point is opened
+    // once beneath its tree, refusing a path out of it, and the bind goes through those handles, so
+    // a link the box swaps in after a check cannot redirect it. The box's user namespace still
+    // holds CAP_SYS_ADMIN over this mount namespace. A patch that cannot be bound ends the box.
     if let Err((what, e)) = session_bind::bind_all(session_binds) {
         exit_child(&what, &e, &exit);
     }
-    // A new session and process group for the program, with no controlling
-    // terminal: the box's own processes then share neither with the daemon,
-    // and none of them can open the daemon's terminal as `/dev/tty`.
+    // A new session and process group with no controlling terminal, so none of the box's processes
+    // can open the daemon's terminal as `/dev/tty`.
     // SAFETY: `setsid(2)` takes no arguments and is async-signal-safe. It
     // fails only for a process group leader, which this forked child is not.
     if new_session && unsafe { libc::setsid() } == -1 {
@@ -1766,24 +1354,17 @@ fn exec_box_program(
             &exit,
         );
     }
-    // Cap the box's PTY count before the credentials drop: PTYs are a
-    // machine-wide pool, and the box's devpts instance was mounted without a
-    // per-instance `max=`, so it draws from the one kernel-wide counter and a
-    // single box can starve every other box and the session host's own
-    // shells. The remount needs CAP_SYS_ADMIN over this mount namespace,
-    // which the box's user namespace still holds here, as it does for the
-    // classifier cover below. Best-effort: a box whose remount is refused
-    // still runs, on the shared pool as today. A leaf-bearing box records the
-    // refusal on its cover line for the daemon to warn; a leaf-less box has
-    // no report to record it in, so its refusal goes unreported (no in-child
-    // log: this runs between fork and exec, where a subscriber lock held at
-    // fork never releases). The refusal rides on the cover line rather than
-    // a line of its own because the report holds one line, and a later line
-    // replaces an earlier one.
+    // Caps the box's PTY count before the credentials drop. PTYs are a machine-wide pool and the
+    // box's devpts was mounted without a per-instance `max=`, so one box could starve every other.
+    // The remount needs CAP_SYS_ADMIN over this mount namespace, which the box's user namespace
+    // still holds. Best effort: a refused remount leaves the box on the shared pool. A leaf-bearing
+    // box records the refusal on its cover line, because the report holds one line and a later line
+    // replaces an earlier one. A leaf-less box has no report, and nothing logs in the child,
+    // because a subscriber lock held at fork never releases.
     //
-    // A devpts remount resets every option it is not given, and a remount
-    // without MS_NOSUID/MS_NOEXEC clears those flags, so both the data and
-    // the flags restate what the box's devpts was mounted with.
+    // A devpts remount resets every option it is not given, and a remount without
+    // MS_NOSUID/MS_NOEXEC clears those flags, so the data and the flags restate what the box's
+    // devpts was mounted with.
     // SAFETY: `mount(2)` with valid C strings; `data` carries the devpts
     // options and is read for the duration of the call.
     let devpts_refused = if unsafe {
@@ -1801,17 +1382,10 @@ fn exec_box_program(
     } else {
         String::new()
     };
-    // The box's classifier leaf, taken in the order the
-    // confinement rests on: join first, *then* unshare the cgroup namespace,
-    // so its root is the leaf the process just entered — the box's own view
-    // of the hierarchy starts at the one cgroup its verdict is decided on.
-    // The join is the last act that still runs in the daemon's namespaces,
-    // where the tree the sandbox bound resolves; what covers that bind once
-    // the join has run is what keeps the host's cgroup mount out of the
-    // box's mount namespace — the design's own cgroup2 view of the
-    // namespace root, or the recorded tmpfs fallback below. Failures exit
-    // the child: a box that cannot take the leaf its verdict is decided on
-    // must not run.
+    // Joins the leaf first and then unshares the cgroup namespace, so the namespace root is the
+    // leaf the process just entered. The join is the last act that runs in the daemon's namespaces,
+    // where the bound tree resolves. A box that cannot take the leaf its verdict is decided on must
+    // not run.
     if let Some(procs) = classifier_join {
         if let Err(e) = classifier::place_pid(procs, std::process::id()) {
             exit_child_hinted(
@@ -1832,30 +1406,16 @@ fn exec_box_program(
         }
         let target = std::ffi::CString::new(classifier::CONVENTIONAL_CGROUP2_MOUNTPOINT)
             .expect("the cgroup mountpoint has no NUL in it");
-        // The cover the design asks for (architecture, *Box Resources*): a
-        // read-only cgroup2 mount of the namespace root — the box's own
-        // leaf, the cgroup its verdict is decided on — at the one place a
-        // cgroup-aware runtime looks. No data string, and the box's user
-        // namespace still holds CAP_SYS_ADMIN over this mount namespace, so
-        // the mount is the box's own to make. Inside it the box reads its
-        // own limit where a runtime looks for it (`memory.max`) and reaches
-        // no cgroup but its own: a sibling leaf is not below the namespace
-        // root and its path does not resolve, and the read-only mount (with
-        // `nsdelegate` on the host's side) leaves the root's own
-        // `cgroup.procs` unwritable, which is what makes leaving the leaf —
-        // let alone joining another box's — impossible.
+        // The cover is a read-only cgroup2 mount of the namespace root at the one place a
+        // cgroup-aware runtime looks. The box's user namespace holds CAP_SYS_ADMIN over this mount
+        // namespace, so the mount is its own to make. Inside it the box reads its own `memory.max`
+        // and reaches no other cgroup, and with `nsdelegate` on the host side the root's
+        // `cgroup.procs` is unwritable, so leaving the leaf is impossible.
         //
-        // Where the kernel refuses that mount, the recorded fallback covers
-        // the bind with an empty read-only tmpfs instead: the host's cgroup
-        // mount still stays out of the box's mount namespace and no process
-        // the box runs is left a cgroup path to write a migration to, at
-        // the cost of the box reading no limit of its own either. That
-        // trade is why the fallback is *recorded* — reported through
-        // `/run` for the daemon to warn, marked in the box's environment —
-        // and never passed off as the design's cover. The fallback failing
-        // too is fatal, and not only in kind: a leaf-bearing box whose
-        // cover never came would keep the tree bind, writable, in its mount
-        // namespace.
+        // Where the kernel refuses that mount, an empty read-only tmpfs covers the bind instead. No
+        // cgroup path is left to write a migration to, but the box reads no limit either, so the
+        // fallback is recorded in the report and the box's environment. The fallback failing too is
+        // fatal, because the box would keep the writable tree bind.
         let mut refused: Option<String> = None;
         // Whether the first cgroup2 mount was refused with EBUSY: the one
         // refusal the retry over the fallback below is for.
@@ -1910,23 +1470,13 @@ fn exec_box_program(
                     &exit,
                 );
             }
-            // One more attempt at the design's cover, over the fallback,
-            // made only when the first mount was refused with EBUSY: that
-            // refusal comes from the launch's own bind, not from a cause
-            // a second mount would share. cgroup2 has one superblock per
-            // hierarchy, and `do_add_mount` refuses a fresh mount of the
-            // same superblock at a mountpoint its bind already covers —
-            // which the launch's own read-write bind of the classifier
-            // tree is, since the tree lives on the host's cgroup2, the
-            // same superblock a new mount would reuse. A tmpfs on top
-            // breaks that cover: the mountpoint is now the fallback's own
-            // superblock, so the cgroup2 mount grafts cleanly under it
-            // and the box reads its `memory.max` where a runtime looks —
-            // the bind, and the fallback beneath the new mount, stay
-            // hidden. A refusal here leaves the recorded fallback standing
-            // untouched, as the only cover the box got. Any other errno, and
-            // the forced knob, never reach this, so the fallback they get is
-            // the one the report names and the knob's tests assert on.
+            // After an EBUSY refusal, one more attempt at the cgroup2 cover over the fallback. The
+            // EBUSY comes from the launch's own read-write bind of the classifier tree: cgroup2 has
+            // one superblock per hierarchy, and `do_add_mount` refuses a fresh mount of the same
+            // superblock at a mountpoint a bind already covers. The tmpfs makes the mountpoint a
+            // different superblock, so the cgroup2 mount grafts cleanly and the box reads its
+            // `memory.max`. A refusal here leaves the recorded fallback standing. Other errnos and
+            // the forced knob never reach this, so their fallback is the one the report names.
             //
             // SAFETY: `mount(2)` exactly as the refused attempt above —
             // same source, target, and flags — only with the fallback
@@ -1947,30 +1497,23 @@ fn exec_box_program(
             }
         }
     }
-    // Bring loopback up before taking the box credentials: the ioctl needs
-    // CAP_NET_ADMIN, which `assume_box_credentials` drops from the bounding
-    // set.  A none box has no provider to do this from outside; the networked
-    // path does it in `switch.rs:207`.  Only in a fresh namespace of the
-    // box's own: a box sharing the host's (or VM's) leaves that `lo` alone.
-    // Best-effort: a box whose lo stays down still runs, just without
-    // loopback, and the failure is appended to the closure report, which
-    // the daemon logs at warn.
+    // Brings loopback up before the credentials drop, because the ioctl needs CAP_NET_ADMIN, which
+    // `assume_box_credentials` removes from the bounding set. Only in a fresh namespace of the
+    // box's own. Best effort: a failure is appended to the closure report, which the daemon logs at
+    // warn.
     if fresh_netns && let Err(e) = bring_lo_up() {
         append_closure_report(
             closure_report,
             &format!("lo-down errno {}", e.raw_os_error().unwrap_or(0)),
         );
     }
-    // Opened before the credentials drop, while the box still holds its
-    // user namespace's root: the FIFO sits in the daemon-owned `/run`, which
-    // the box uid cannot open. Waited on only after the seal is in, the last
-    // step before the exec.
+    // Opened before the credentials drop, while the box still holds its user namespace's root,
+    // because the box uid cannot open the FIFO in the daemon-owned `/run`. Waited on only after the
+    // seal is in.
     let start_gate = start_gate.and_then(open_start_gate);
-    // The init's report, opened here, while the box still holds its
-    // user namespace's root. Close-on-exec, so the program never holds it.
-    // The program can still replace the file in `/run`, so the daemon reads
-    // it as untrusted input. A box that cannot open it still runs, and its
-    // stop records the init's exit code, as without the report.
+    // The init's report is opened while the box still holds its user namespace's root,
+    // close-on-exec so the program never holds it. The program can still replace the file in
+    // `/run`, so the daemon reads it as untrusted input. A box that cannot open it still runs.
     let init_end = if pid1_init {
         open_init_end_report()
     } else {
@@ -1989,19 +1532,14 @@ fn exec_box_program(
             exit_child("installing the socket-family filter", &e, &exit);
         }
     }
-    // Held here until the daemon releases the gate (see
-    // [`Sandbox::hold_start`]): the box is complete — placed, credentialed,
-    // sealed — so processes injected into its namespaces run in the box they
-    // would find once the program is up, while the program itself has not
-    // started.
+    // Held until the daemon releases the gate. The box is complete (placed, credentialed, sealed),
+    // so processes injected into its namespaces find the box the program will run in.
     if let Some(gate) = start_gate {
         wait_at_start_gate(gate);
     }
-    // Nothing past the standard streams goes with the exec (inbox#1341).
-    // hakoniwa closes the descriptors it does not keep before it builds the
-    // container, so this marks only what the container's own steps opened
-    // since; it is here so that what the box program holds is decided at the
-    // exec, not by every step before it.
+    // Nothing past the standard streams goes with the exec. hakoniwa closes the descriptors it does
+    // not keep before it builds the container, so this marks only what the container's own steps
+    // opened since.
     // SAFETY: `mark_fds_cloexec_from` is async-signal-safe, and the
     // descriptors it marks are this child's own copies.
     if let Err(e) = unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) } {
@@ -2012,18 +1550,14 @@ fn exec_box_program(
             &exit,
         );
     }
-    // A program that must not be the PID namespace's first process runs
-    // under the init: the child goes on to the exec below, and this
-    // process stays the namespace's first process until the program ends.
+    // Under the init, the child goes on to the exec below and this process stays the namespace's
+    // first process until the program ends.
     if pid1_init {
         // SAFETY: this child is single-threaded and the init is
         // async-signal-safe: it forks, then only calls `sigaction`, `kill`,
         // `waitpid` and `_exit`.
         unsafe { init::fork_into_init(init_end.as_ref()) };
     }
-    // `command_from_closure` replaces the program with this closure; exec
-    // into the real program so the spawn runs what the caller asked for, now
-    // with the box's credentials and its socket-family seal in place.
     exec_or_exit(program, args, &exit)
 }
 
@@ -2066,29 +1600,16 @@ pub const PROGRAM_NOT_EXECUTABLE_CODE: i32 = 126;
 #[cfg(target_os = "linux")]
 pub const FIRST_UNHANDED_FD: libc::c_int = 3;
 
-/// Marks every descriptor from `first` up close-on-exec, so the exec that
-/// follows hands the program none of them.
+/// Marks every descriptor from `first` up close-on-exec, so the exec that follows hands the program
+/// none of them. The daemon creates its descriptors close-on-exec, but a library can create one
+/// without the flag, and a box must not depend on that.
 ///
-/// A process forked from the daemon holds a copy of every descriptor the
-/// daemon had open at the fork, and the exec keeps each one that is not
-/// close-on-exec. The daemon creates its own descriptors close-on-exec, but a
-/// library can create one without the flag, and a box must not depend on
-/// every library getting that right: a descriptor the box was never meant to
-/// have is the box's to use. So the last step before a box's program runs
-/// marks the rest of the table, whatever it holds.
-///
-/// Marked, not closed: whatever runs between this and the exec still has its
-/// descriptors — the closure's report file, and the pipe the spawn reports a
-/// failed exec on — and the exec itself closes them all. `close_range(2)`
-/// with `CLOSE_RANGE_CLOEXEC` does it in one call on Linux 5.11 and later.
-/// When it fails for any reason (an older kernel answers `ENOSYS` or
-/// `EINVAL`, and a seccomp filter the daemon runs under, such as an older
-/// container runtime's default profile, can answer `EPERM` or any other
-/// error), the fallback reads `/proc/self/fd` and marks each descriptor it
-/// lists, one `fcntl` pair per open descriptor. Where `/proc/self/fd`
-/// cannot be read either, it tries every descriptor number below 2^20, the
-/// kernel's default `fs.nr_open`. Each fallback does the same job, so no
-/// answer from `close_range` alone stops a box from starting.
+/// Marked, not closed, because what runs before the exec still needs its descriptors, such as the
+/// closure's report file and the pipe the spawn reports a failed exec on. `close_range(2)` with
+/// `CLOSE_RANGE_CLOEXEC` does it in one call on Linux 5.11 and later. When it fails for any reason
+/// (an older kernel answers `ENOSYS` or `EINVAL`, and a seccomp filter can answer `EPERM`), the
+/// fallback marks each descriptor `/proc/self/fd` lists. Where that cannot be read either, it tries
+/// every descriptor number below 2^20, the kernel's default `fs.nr_open`.
 ///
 /// # Errors
 ///
@@ -2158,14 +1679,12 @@ unsafe fn mark_fd_cloexec(fd: libc::c_int) -> std::io::Result<()> {
     Ok(())
 }
 
-/// [`mark_fds_cloexec_from`] where `close_range(2)` fails: marks each
-/// descriptor from `first` up that `/proc/self/fd` lists, so the cost is one
-/// `fcntl` pair per open descriptor, whatever the open-file limit. `None`
-/// when the directory cannot be opened (no `/proc`, or a `/proc` of another
-/// pid namespace) or read (a seccomp filter that refuses `getdents64`), for
-/// the caller to fall back on; marking is idempotent, so the fallback may
-/// revisit what a partial listing marked. A descriptor the listing found but
-/// could not mark is an error, not a fallback.
+/// [`mark_fds_cloexec_from`] where `close_range(2)` fails: marks each descriptor from `first` up
+/// that `/proc/self/fd` lists, one `fcntl` pair per open descriptor. `None` when the directory
+/// cannot be opened or read (no `/proc`, a `/proc` of another pid namespace, or a seccomp filter
+/// that refuses `getdents64`), for the caller to fall back on. Marking is idempotent, so the
+/// fallback may revisit what a partial listing marked. A descriptor the listing found but could not
+/// mark is an error, not a fallback.
 ///
 /// # Safety
 ///
@@ -2277,23 +1796,15 @@ fn descriptor_number(name: &[u8]) -> Option<libc::c_int> {
     Some(fd)
 }
 
-/// [`mark_fds_cloexec_from`] where neither `close_range(2)` nor
-/// `/proc/self/fd` serves: one `fcntl` pair per descriptor number below
-/// the kernel's default `fs.nr_open` (2^20), about a tenth of a second. A
-/// descriptor can be open above the current hard limit, which a process may
-/// lower after opening it, so the walk does not stop at the limit. It stops
-/// at 2^20 whatever the limit was: the check below reads the hard limit in
-/// force now, so a descriptor above 2^20, opened before the limit was
-/// lowered from above 2^20, is not marked.
+/// [`mark_fds_cloexec_from`] where neither `close_range(2)` nor `/proc/self/fd` serves: one `fcntl`
+/// pair per descriptor number below the kernel's default `fs.nr_open` (2^20), about a tenth of a
+/// second. The walk does not stop at the current hard limit, because a descriptor can be open above
+/// a limit lowered after it was opened. A descriptor above 2^20 opened before the limit was lowered
+/// from above 2^20 is not marked.
 ///
-/// A hard limit above 2^20 is refused with `EOVERFLOW` rather than walked: a
-/// container runtime whose service sets `LimitNOFILE=infinity` gets
-/// `fs.nr_open`, which systemd raises to about 2^30, and a billion `fcntl`
-/// calls would hold the spawn for minutes before the exec. Failing names the
-/// problem: the line the box's launch fails with says the hard limit is above
-/// 2^20, how to stop the daemon and how to lower the limit
-/// ([`cloexec_walk_refusal_hint`]). A walk that stopped at 2^20 would leave
-/// any descriptor above it open across the exec.
+/// A hard limit above 2^20 is refused with `EOVERFLOW` rather than walked: `LimitNOFILE=infinity`
+/// gives `fs.nr_open`, which systemd raises to about 2^30, and that many `fcntl` calls would hold
+/// the spawn for minutes before the exec. [`cloexec_walk_refusal_hint`] says what to do about it.
 ///
 /// # Safety
 ///
@@ -2336,11 +1847,9 @@ unsafe fn mark_fds_cloexec_by_number_below(
     Ok(())
 }
 
-/// What a failed [`mark_fds_cloexec_from`] most likely means, for the line
-/// the box's launch fails with: `None` for any error but the number walk's
-/// refusal. Nothing else the mark calls returns `EOVERFLOW`: a failed
-/// `close_range(2)` or `/proc/self/fd` read is fallen back from, and
-/// `fcntl`'s `F_GETFD` and `F_SETFD` do not return it.
+/// What a failed [`mark_fds_cloexec_from`] most likely means, for the line the box's launch fails
+/// with: `None` for any error but the number walk's refusal. Nothing else the mark calls returns
+/// `EOVERFLOW`.
 #[cfg(target_os = "linux")]
 fn cloexec_walk_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
     if err.raw_os_error() != Some(libc::EOVERFLOW) {
@@ -2356,26 +1865,19 @@ fn cloexec_walk_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
     )
 }
 
-/// Takes the credentials every box process execs with: sets `no_new_privs`,
-/// drops each capability no box may hold
-/// ([`config::BOX_FORBIDDEN_CAPABILITIES`]) from the bounding set, clears the
-/// remaining capability sets, and switches to the box uid and gid
-/// ([`config::BOX_UID`], [`config::BOX_GID`]).
+/// Takes the credentials every box process execs with: sets `no_new_privs`, drops each capability
+/// no box may hold ([`config::BOX_FORBIDDEN_CAPABILITIES`]) from the bounding set, clears the
+/// remaining capability sets, and switches to the box uid and gid ([`config::BOX_UID`],
+/// [`config::BOX_GID`]).
 ///
-/// The bounding set is the one capability set an exec does not clear, so a
-/// capability dropped from it can never be granted back — not by the process
-/// once it holds no capabilities, and not by a file capability or a setuid
-/// bit, which `no_new_privs` makes the kernel ignore at exec. The other sets
-/// are cleared here too, so the program that execs next holds no capability at
-/// all whatever the daemon's own credential state was.
+/// The bounding set is the one capability set an exec does not clear, so a capability dropped from
+/// it can never be granted back, not by a file capability or a setuid bit, which `no_new_privs`
+/// makes the kernel ignore at exec.
 ///
-/// The caller must still hold `CAP_SETPCAP` in the user namespace it is about
-/// to exec in — the drops need it — and `CAP_SETUID`/`CAP_SETGID` unless the
-/// box ids are already its own. Both hold for the two call sites: the launch
-/// path runs this in its pre-exec closure, where the process has just created
-/// the box's user namespace and therefore holds every capability in it, and
-/// `nsenter` runs it after joining a box's user namespace, which grants the
-/// joiner the same.
+/// The caller must still hold `CAP_SETPCAP` in the user namespace it is about to exec in, and
+/// `CAP_SETUID`/`CAP_SETGID` unless the box ids are already its own. The launch path's pre-exec
+/// closure holds them in the box's new user namespace, and `nsenter` holds them after joining a
+/// box's user namespace.
 ///
 /// # Safety
 ///
@@ -2489,7 +1991,6 @@ fn execv_in_child(program: &str, args: &[String]) -> std::io::Error {
     // SAFETY: execv only touches the C strings we just built, which `argv_c`
     // keeps alive for the call.
     unsafe { libc::execv(argv_c[0].as_ptr(), argv_ptrs.as_ptr()) };
-    // execv returns only on failure.
     std::io::Error::last_os_error()
 }
 
@@ -2568,14 +2069,11 @@ fn wait_at_start_gate(gate: std::os::fd::OwnedFd) {
     }
 }
 
-/// Reports a failure of the forked child on its stderr and exits it with
-/// `exit.code`, by default 127, the shell's "cannot run" status, so a spawn
-/// that never reached the program is distinguishable from the program's own
-/// exit codes.  The failure is
-/// reported into the closure's report file first, with its errno: the box's
-/// stderr is the session's own stdio, so without that line a `127` reaches no
-/// daemon log at all.  Called after the fork, so it uses `write(2)` and
-/// `_exit(2)` rather than the Rust stdio and exit machinery.
+/// Reports a failure of the forked child on its stderr and exits with `exit.code`, so a spawn that
+/// never reached the program is distinguishable from the program's own exit codes. The failure goes
+/// into the closure's report file first, with its errno, because the box's stderr is the session's
+/// own stdio and reaches no daemon log. It uses `write(2)` and `_exit(2)` because it runs after the
+/// fork.
 #[cfg(target_os = "linux")]
 fn exit_child(what: &str, err: &std::io::Error, exit: &ChildExit<'_>) -> ! {
     exit_child_hinted(what, err, None, exit)
@@ -2698,7 +2196,6 @@ fn apply_run_options(
     slot
 }
 
-// Sandbox usage
 #[cfg(target_os = "linux")]
 impl<C: Channel> Sandbox<C> {
     fn bind_mount(
@@ -2773,50 +2270,36 @@ impl<C: Channel> Sandbox<C> {
         container
             .rootfs(self.rootfs())
             .unwrap()
-            // The box's uid and gid inside its user namespace, mapped onto the
-            // daemon's own. Every box execs as this unprivileged uid with
-            // no_new_privs set, so the kernel clears its capability sets at
-            // exec; see `assume_box_credentials` for what the launch applies
-            // on top of the map, and `config::BOX_UID` for why this uid.
+            // The box's uid and gid inside its user namespace, mapped onto the daemon's own. Every
+            // box execs as this unprivileged uid with no_new_privs set, so the kernel clears its
+            // capability sets at exec.
             .uidmap(config::BOX_UID)
             .gidmap(config::BOX_GID)
             .devfsmount("/dev")
             .tmpfsmount("/tmp")
             .runctl(hakoniwa::Runctl::IgnoreCgroupSetupFailed);
 
-        // The IPC namespace is part of box isolation, whatever the network
-        // plan: every box gets its own System V message queues, semaphores
-        // and shared memory segments, and its own POSIX message queues. Every
-        // box maps onto the daemon's one kernel uid, so IPC permission bits
-        // cannot keep boxes apart; only the namespace does. A `host_ip` box
-        // shares the network namespace, never this one. An mqueue filesystem
-        // is bound to the namespace it was mounted in, so a box that ever
-        // mounts `/dev/mqueue` has to do it after this unshare.
+        // The IPC namespace is part of box isolation whatever the network plan. Every box maps onto
+        // the daemon's one kernel uid, so IPC permission bits cannot keep boxes apart and only the
+        // namespace does. A `host_ip` box shares the network namespace, never this one. An mqueue
+        // filesystem is bound to the namespace it was mounted in, so a box that mounts
+        // `/dev/mqueue` must do it after this unshare.
         container.unshare(hakoniwa::Namespace::Ipc);
 
-        // The cgroup namespace, whose root decides what the box can ever
-        // reach. A box with no classifier leaf takes it here, in the one
-        // `unshare()` every namespace goes through: its root is then the
-        // cgroup its forking parent sits in — the daemon's leaf, which has
-        // no children, and on a host with no per-box classifier is the
-        // whole of the confinement. A box *with* a leaf does not unshare it
-        // here: the pre-exec closure joins the leaf first and unshares the
-        // namespace second, so the root is the leaf itself (see
-        // `exec_box_program`) — and the tree the join writes through has to
-        // be bound into the box while the process still sits in the
-        // daemon's namespaces, where the tree's paths resolve.
+        // A box with no classifier leaf unshares the cgroup namespace here, so its root is the
+        // daemon's leaf, which has no children. On a host with no per-box classifier that is the
+        // whole confinement. A box with a leaf unshares it in the pre-exec closure after joining
+        // the leaf (see `exec_box_program`), and the tree the join writes through must be bound
+        // while the process is still in the daemon's namespaces, where its paths resolve.
         if self.config.classifier_leaf.is_none() {
             container.unshare(hakoniwa::Namespace::Cgroup);
         }
 
-        // Every box's launch posture, applied by the pre-exec
-        // closure on every command spawned from this container: exec as the
-        // unprivileged box uid with no_new_privs set — so the kernel clears
-        // every capability set at exec and ignores any file capability or
-        // setuid bit — with the capabilities no box may hold dropped from the
-        // bounding set, the one set an exec does not clear, so they cannot
-        // come back. Logged once per launch, so a diagnostics bundle's daemon
-        // log tail carries the posture the box was launched with.
+        // The launch posture the pre-exec closure applies to every command spawned from this
+        // container: an unprivileged box uid with no_new_privs, so the kernel clears every
+        // capability set at exec and ignores file capabilities and setuid bits, and the
+        // capabilities no box may hold dropped from the bounding set. Logged once per launch so a
+        // diagnostics bundle carries it.
         tracing::info!(
             uid = config::BOX_UID,
             gid = config::BOX_GID,
@@ -2826,16 +2309,11 @@ impl<C: Channel> Sandbox<C> {
             "sandbox launch: box execs as the box uid with no capability a box may not hold"
         );
 
-        // The box's classifier leaf: the cgroup its egress verdict
-        // is decided on, and the one every process of the box must stay in.
-        // The tree the leaf belongs to is bound at the conventional cgroup
-        // mountpoint, so the box's own pre-exec closure can write its way
-        // into the leaf — the one migration primitive the whole placement
-        // rests on — and the closure then covers the bind with a read-only
-        // cgroup2 mount of the box's own namespace root, or with an empty
-        // read-only tmpfs where the kernel refuses that mount, so the
-        // host's cgroup mount stays out of the box's mount namespace either
-        // way. The host's own cgroup2 mount is never bound into the box.
+        // The box's classifier leaf: the cgroup its egress verdict is decided on and the one every
+        // process of the box must stay in. The tree is bound at the conventional cgroup mountpoint
+        // so the pre-exec closure can write its way into the leaf. The closure then covers the
+        // bind, so the host's cgroup mount stays out of the box's mount namespace. The host's own
+        // cgroup2 mount is never bound into the box.
         if let Some(leaf) = self.config.classifier_leaf.clone() {
             let mountpoint = classifier::CONVENTIONAL_CGROUP2_MOUNTPOINT;
             let in_rootfs = self.rootfs().join(
@@ -2860,21 +2338,12 @@ impl<C: Channel> Sandbox<C> {
                 &mut container,
             )?;
 
-            // What the host's mount table says about cgroup2, for the launch
-            // log. The line's own claim is the hiding: none of these mounts
-            // is the box's to see — the tree bound for the join is the only
-            // cgroup2 the box is ever given, and it is covered over once the
-            // join has run — and which of them carries `nsdelegate` is what a
-            // diagnostics bundle would look for first (the confinement holds
-            // without it; its absence is the first thing to rule out).
+            // The host's cgroup2 mounts, for the launch log. None of them is the box's to see, and
+            // which carries `nsdelegate` is what a diagnostics bundle looks for first.
             //
-            // The cover branch is not this line's to name: the line is
-            // written before the box's pre-exec closure runs, and which
-            // cover the closure took — the design's cgroup2 view of the
-            // box's own namespace root, or the recorded tmpfs where the
-            // kernel refuses that mount — is the closure's own report into
-            // `/run`, which the daemon's watch logs and warns about when no
-            // report comes.
+            // The cover branch is not named here, because this line is written before the pre-exec
+            // closure runs. The closure reports its cover through `/run`, which the daemon's watch
+            // logs.
             let mountinfo = classifier::own_mountinfo().unwrap_or_default();
             let host_mounts = classifier::host_cgroup2_mounts(&mountinfo);
             let named = if host_mounts.is_empty() {
@@ -2901,35 +2370,26 @@ impl<C: Channel> Sandbox<C> {
             );
         }
 
-        // Network isolation (R1.4/R1.7). An isolating plan gets a fresh network
-        // namespace with only a down `lo`; wiring it is the provider's job,
-        // after the process exists. Unlike the cgroup-setup fallback above this
-        // is a *security* boundary, so it fails closed when the host cannot
-        // make the namespace (spec R1.2).
+        // An isolating plan gets a fresh network namespace with only a down `lo`, and wiring it is
+        // the provider's job after the process exists. This is a security boundary, so it fails
+        // closed when the host cannot make the namespace.
         let isolate = isolation_decision(plan, network_namespaces_available())?;
         if isolate {
             container.unshare(hakoniwa::Namespace::Network);
         }
 
-        // Socket-family seal for every plan. A fresh network namespace blocks
-        // IP/UNIX flows, but AF_VSOCK is not subject to the network namespace,
-        // so a process in any box could still reach the host over vsock.  The
-        // seal is an allowlist: the `none` plan's seal admits the families its
-        // own network namespace confines (unix, inet, inet6, netlink route), so the
-        // box can use its own loopback — but only when `isolate` says this
-        // launch unshares that namespace (hakoniwa fails the spawn if the
-        // unshare fails), and AF_UNIX alone otherwise, so a none box never
-        // holds inet sockets in a namespace that is not its own
-        // (`SocketSeal::in_netns`).  Every other plan's seal adds
-        // AF_PACKET (refused by the missing CAP_NET_RAW no box holds, not by this filter).
-        // A family that reaches past the
-        // namespace is refused in every box.  The filter is installed in the
-        // child after hakoniwa has set up namespaces and credentials but
-        // before exec, using `prctl` + `seccomp` via libc only.  A caller on
-        // the 32-bit compat ABI (i386 on x86_64, arm on aarch64) is judged
-        // against its own socket/socketpair numbers, and its socketcall(2)
-        // socket and socketpair sub-calls return ENOSYS; only a truly foreign
-        // ABI, or x32, dies with SIGSYS on its first syscall.
+        // Socket-family seal for every plan. AF_VSOCK is not subject to the network namespace, so a
+        // process in any box could otherwise reach the host over vsock. The seal is an allowlist.
+        // The `none` plan's seal admits the families its own network namespace confines (unix,
+        // inet, inet6, netlink route) only when `isolate` says this launch unshares that namespace
+        // (`SocketSeal::in_netns`), and AF_UNIX alone otherwise. Every other plan's seal adds
+        // AF_PACKET, which the missing CAP_NET_RAW refuses anyway. A family that reaches past the
+        // namespace is refused in every box. The filter is installed in the child after hakoniwa
+        // has set up namespaces and credentials and before exec, using `prctl` and `seccomp` via
+        // libc only. A caller on the 32-bit compat ABI (i386 on x86_64, arm on aarch64) is judged
+        // against its own socket/socketpair numbers, and its socketcall(2) socket and socketpair
+        // sub-calls return ENOSYS. Only a foreign ABI, or x32, dies with SIGSYS on its first
+        // syscall.
         #[cfg(target_os = "linux")]
         let socket_family_filter = {
             let filter = socket_family_filter_for_plan(plan, isolate);
@@ -2942,10 +2402,9 @@ impl<C: Channel> Sandbox<C> {
             filter
         };
 
-        // Have hakoniwa create + configure the TAP inside the sandbox's user+net
-        // namespace (rootless). `network()` does not imply the netns unshare,
-        // so it must follow the `unshare` above — which a tap-carrying plan
-        // guarantees, since `NetPlan` cannot describe a tap without isolation.
+        // hakoniwa creates and configures the TAP inside the sandbox's user and net namespace
+        // (rootless). `network()` does not imply the netns unshare, so it follows the `unshare`
+        // above, which a tap-carrying plan guarantees.
         if let Some(tap) = plan.tap() {
             container.network(
                 hakoniwa::RustSlirp::default()
@@ -2968,66 +2427,18 @@ impl<C: Channel> Sandbox<C> {
         Self::bind_mount(&self.state_dir, "/state", rec, &mut container)?;
         Self::bind_mount(&self.base_dir.join("run"), "/run", rec, &mut container)?;
 
-        // MINIMAL_INTERNAL_CS_BUILD: undocumented bundle of behaviors
-        // needed for running minimal as a library inside a GCP
-        // Confidential Space workload. Not for general callers; we
-        // expose it as a private "I am the trusted CS builder" flag so
-        // it can't accidentally enable non-hermetic behavior in normal
-        // `minimal package <pkg>` invocations.
-        //
-        // What the bundle does:
-        //
-        // 1. Bind-mount the outer /proc into the sandbox + enable
-        //    Runctl::MountFallback. CS workload containers get OCI
-        //    MaskedPaths (containerd's default — tmpfs over
-        //    /proc/{kcore,scsi,keys,...}). The Linux kernel's
-        //    anti-unmask guard then refuses any nested procfsmount
-        //    over a masked parent, so hakoniwa's implicit
-        //    `Container::new()::procfsmount("/proc")` returns EPERM.
-        //    Workaround: bind the outer (already-masked) /proc instead
-        //    of trying to mount a fresh procfs. The MountFallback
-        //    runctl is required for the same reason — hakoniwa emits
-        //    a mandatory MS_REMOUNT after every bind, which also
-        //    fails on the masked /proc until we let it retry with the
-        //    source mount's existing flags.
-        //
-        //    Caveat (noted by @twitchyliquid64 on the PR): MountFallback
-        //    is a container-global runctl, not per-mount. It applies
-        //    to every bind in the sandbox — a sandbox that wanted to
-        //    assert e.g. NOEXEC on a target may silently end up with
-        //    the source's existing flags instead. Acceptable inside
-        //    the CS attested boundary where outer isolation handles
-        //    the actual security property; the inner hakoniwa is for
-        //    build-script reproducibility, not isolation. Filed
-        //    upstream to see if hakoniwa would accept a per-mount
-        //    runctl that would let us scope this to /proc only.
-        //
-        // 2. (Cache delivery for hermetic-builder's ecosystem caches —
-        //    cargo-vendor, npm-cache, pnpm-store, bun-cache,
-        //    pip-wheels, rust-stage0, goproxy — happens in Sandbox::new
-        //    via hardlink_dir_contents from the convention path
-        //    /root/.cache/minimal/cs-mirror/. Earlier iteration of
-        //    this PR used /state/cs-mirror-pointing symlinks here,
-        //    but /state inside each sandbox is per-build state, not
-        //    shared with the orchestrator's outer state_dir, so the
-        //    symlinks pointed at unreachable paths. The hardlink
-        //    mechanism (matching the old extra_rootfs behavior) does
-        //    the right thing without expanding public API surface.)
-        //
-        // Inert when the env var is unset; default `minimal package`
-        // invocations see no behavior change.
+        // MINIMAL_INTERNAL_CS_BUILD=1 binds the outer /proc into the sandbox and enables
+        // `Runctl::MountFallback`. Containers of a GCP Confidential Space workload have OCI
+        // MaskedPaths (tmpfs over /proc/kcore and others), and the kernel's anti-unmask guard
+        // refuses a nested procfs mount over a masked parent, so hakoniwa's implicit
+        // `procfsmount("/proc")` returns EPERM. The already-masked outer /proc is bound instead.
+        // MountFallback is required because hakoniwa emits a mandatory MS_REMOUNT after every bind,
+        // which also fails on the masked /proc until it retries with the source mount's existing
+        // flags. MountFallback is container-global, so every bind in the sandbox may end up with
+        // the source's flags instead of the ones asked for.
         if std::env::var("MINIMAL_INTERNAL_CS_BUILD").as_deref() == Ok("1") {
             container.bindmount_rw("/proc", "/proc");
             container.runctl(hakoniwa::Runctl::MountFallback);
-            // Cache delivery (cargo-vendor, npm-cache, ...) is handled
-            // by the hardlink_dir_contents call in Sandbox::new — see
-            // lib.rs near line ~105. Earlier iteration of this PR
-            // used /state/<...>-pointing symlinks here, but /state
-            // inside each sandbox is per-build state (created via
-            // base_dir.join("state") in Sandbox::new), not shared with
-            // the orchestrator's outer state_dir, so the symlinks
-            // pointed at unreachable paths. The hardlink mechanism
-            // replaces them.
         }
 
         // Read-only host paths: a build box's fetch process runs the daemon's
@@ -3087,7 +2498,6 @@ impl<C: Channel> Sandbox<C> {
             container.symlink("/usr/lib", "/lib");
         }
 
-        // Mount in the working directory
         match &self.config.wd {
             WdSetup::Isolated { .. } => {
                 Self::bind_mount(&self.base_dir.join("build"), "/build", rec, &mut container)?;
@@ -3116,7 +2526,6 @@ impl<C: Channel> Sandbox<C> {
                 working_name_override,
                 ..
             } => {
-                // mount the given home path to /{SESSION_HOME}
                 Self::bind_mount(
                     home,
                     &format!("/{SESSION_HOME}"),
@@ -3126,7 +2535,6 @@ impl<C: Channel> Sandbox<C> {
                     },
                     &mut container,
                 )?;
-                // mount the given working directory to /{SESSION_DEFAULT_WD} (unless overridden)
                 Self::bind_mount(
                     working,
                     &format!(
@@ -3144,18 +2552,15 @@ impl<C: Channel> Sandbox<C> {
                 )?;
             }
         }
-        // Mount in any file mappings. hakoniwa applies mounts sorted by
-        // target, and the closure's binds below follow the same order.
+        // hakoniwa applies mounts sorted by target, and the closure's binds below follow the same
+        // order.
         //
-        // A mapping whose source or mount point is in a session's home or
-        // workbench is not given to hakoniwa by that path: the box owns those
-        // trees and can swap any path in them for a link between a check and
-        // a bind made by path. The command's pre-exec closure binds it through
-        // handles instead (see [`session_bind`]), after every
-        // mount here; one from outside the trees is bound here onto a stage
-        // the closure moves it from. hakoniwa makes no mount in a tree, so
-        // the order of the closure's binds among themselves is the whole of
-        // the layering under `/home` and `/workbench`.
+        // A mapping whose source or mount point is in a session's home or workbench is bound by the
+        // pre-exec closure through handles (see `session_bind`), after every mount here, because
+        // the box owns those trees and can swap a path in them for a link between a check and a
+        // bind made by path. A mapping from outside the trees is bound here onto a stage the
+        // closure moves it from. hakoniwa makes no mount in a tree, so the order of the closure's
+        // binds among themselves is the whole of the layering under `/home` and `/workbench`.
         let trees = match &self.config.wd {
             WdSetup::Session {
                 home,
@@ -3171,8 +2576,6 @@ impl<C: Channel> Sandbox<C> {
             ),
             _ => Vec::new(),
         };
-        // Not `plan`: that is the network plan this function was given, whose
-        // resolver and hosts are written below.
         let mounts = session_bind::plan(&trees, self.config.wd.fs_mappings(), locked_ms_flags)
             .map_err(|path| {
                 Error::Execution(ExecutionError::MountError {
@@ -3213,12 +2616,10 @@ impl<C: Channel> Sandbox<C> {
         // box's resolver does not know still answers from `/etc/hosts`.
         write_hosts(&self.rootfs(), plan.hosts(), ipv6_disabled())?;
 
-        // A box's leaf is the one cgroup its processes may sit in, and a
-        // weight's scope would move the first of them out of the daemon's
-        // tree before the closure joins the leaf, which the kernel then
-        // refuses. See `Config::hakoniwa_cpu_weight`.
-        // Without systemd no weight is ever applied, so there is nothing to
-        // drop and nothing to log.
+        // A weight's scope would move the box's first process out of the daemon's tree before the
+        // closure joins the leaf, which the kernel then refuses (see
+        // `Config::hakoniwa_cpu_weight`). Without systemd no weight is applied, so there is nothing
+        // to drop and nothing to log.
         if let Some(weight) = self.config.cpu_weight
             && booted_with_systemd()
         {
@@ -3321,23 +2722,7 @@ impl<C: Channel> Sandbox<C> {
         .await
     }
 
-    /// Runs the invocations in the sandbox, killing the container if `cancel`
-    /// fires.
-    ///
-    /// # Container lifetime (hakoniwa `PR_SET_PDEATHSIG`)
-    ///
-    /// The forked container arms `PR_SET_PDEATHSIG(SIGKILL)`, which Linux
-    /// delivers when the forking *thread* exits, so every container is forked
-    /// on the process-wide fork thread ([`forker::on_fork_thread`]) rather than
-    /// on the caller's. That thread is never retired, so this future may be
-    /// driven from any runtime thread, worker or blocking-pool; see the
-    /// [`forker`] module docs for the failure the fork thread rules out.
-    ///
-    /// `options` is a [`RunOptions`], or only its cancellation token. Every
-    /// invocation starts in [`RunOptions::current_dir`] when it is set. The
-    /// first invocation gets a stdin pipe when [`RunOptions::stdin`] is set,
-    /// and the slot gets that pipe once the process runs. The later
-    /// invocations get no stdin.
+    /// Runs the invocations in the sandbox, killing the container if `cancel` fires.
     #[cfg(target_os = "linux")]
     pub async fn run_with_cancel<W1, W2>(
         &mut self,
@@ -3361,14 +2746,11 @@ impl<C: Channel> Sandbox<C> {
                 return Err(Error::Execution(ExecutionError::Cancelled));
             }
 
-            // One launch per invocation: hakoniwa unshares per `spawn()`, so
-            // each invocation has its own netns and needs its own plan.
+            // hakoniwa unshares per `spawn()`, so each invocation has its own netns and needs
+            // its own plan.
             let planned = self.plan_launch().await?;
             let mut container = self.new_container(planned.plan())?;
-            // A run in a box's classifier leaf holds its program at a start
-            // gate until its supervisor is in the leaf too, so the supervisor
-            // is alive for the move and the program never runs beside a
-            // supervisor outside the leaf.
+            // The program waits at a start gate until its supervisor is in the leaf too.
             let leaf = self.config.classifier_leaf.clone();
             let gate = match &leaf {
                 Some(_) => Some(self.hold_start(&mut container)?),
@@ -3379,19 +2761,16 @@ impl<C: Channel> Sandbox<C> {
             let stdin_slot = apply_run_options(&mut cmd, current_dir.as_deref(), &mut stdin);
             cmd.stderr(hakoniwa::Stdio::MakePipe);
             cmd.stdout(hakoniwa::Stdio::MakePipe);
-            // The arguments are not logged: a log line is free text, where
-            // only the list of known secret shapes applies, and an argument
-            // can be a secret of no known shape (spec 10 R5.8).
+            // The arguments are not logged: an argument can be a secret of no known shape.
             tracing::debug!(args = exec.args.len(), "Executing: {}", &exec.executable);
 
+            // hakoniwa arms PR_SET_PDEATHSIG(SIGKILL), which fires when the forking thread
+            // exits, so the fork runs on the never-retired fork thread.
             let mut child = forker::on_fork_thread(move || cmd.spawn())
                 .map_err(|e| Error::Execution(ExecutionError::SpawnFailed(e)))?;
 
-            // NET-079: every process of a run in a box's leaf is in the leaf.
-            // The program joined it in its pre-exec closure; the supervisor
-            // never runs that closure, so it is moved here. A supervisor
-            // that is not in the leaf after the move fails the run: kill and
-            // reap it (a `hakoniwa::Child` does not terminate on drop).
+            // The supervisor never runs the pre-exec closure that moves the program into the
+            // leaf, so it is moved here. A `hakoniwa::Child` does not terminate on drop.
             if let Some(leaf) = &leaf {
                 let supervisor = child.id();
                 if let Err(e) = classifier::place_supervisor(leaf, supervisor) {
@@ -3402,9 +2781,7 @@ impl<C: Channel> Sandbox<C> {
                         "placing the run's supervisor in its classifier leaf failed; \
                          the run is stopped",
                     );
-                    // No attach adopts the tap descriptor now, and a
-                    // `hakoniwa::Child` never closes it: adopt it here so
-                    // it closes with this.
+                    // A `hakoniwa::Child` never closes the tap descriptor, so adopt it to close it.
                     drop(network::Spawned::from_child(&mut child));
                     let _ = child.kill();
                     let _ = child.wait();
@@ -3420,19 +2797,15 @@ impl<C: Channel> Sandbox<C> {
                     "placed the run's supervisor in its classifier leaf",
                 );
             }
-            // Held while the process can be signalled, and dropped the moment
-            // it is reaped, before anything awaits: once reaped, its PID can
+            // Dropped as soon as the process is reaped, before anything awaits: a reaped PID can
             // belong to another process.
             let mut spawned = match on_spawn.as_mut().map(|hook| hook(child.id())) {
                 None => None,
                 Some(Ok(held)) => Some(held),
                 Some(Err(e)) => {
-                    // No attach adopts the tap descriptor now, and a
-                    // `hakoniwa::Child` never closes it: adopt it here so
-                    // it closes with this.
+                    // A `hakoniwa::Child` never closes the tap descriptor, so adopt it to close it.
                     drop(network::Spawned::from_child(&mut child));
-                    // The process may have exited already: the reap below
-                    // runs whatever the kill answers.
+                    // The process may have exited already, so the reap runs whatever kill returns.
                     if let Err(error) = child.kill() {
                         tracing::debug!(%error, "killing a refused process");
                     }
@@ -3443,36 +2816,28 @@ impl<C: Channel> Sandbox<C> {
                 }
             };
 
-            // The program stays at its gate until the supervisor is placed
-            // and the spawn hook has the process, so a refused process never
-            // runs its program.
+            // A refused process never runs its program because it waits at the gate until here.
             if let Some(gate) = gate {
                 gate.release();
             }
 
-            // Step 3: wire this invocation's netns. Torn down explicitly once
-            // the invocation completes (both arms).
-            // A process that ended before its attach failed was reaped by
-            // that check: what the hook returned goes before the release
-            // awaits.
+            // A process that ended before its attach failed was reaped by that check, so the hook's
+            // held value is dropped before the release awaits.
             let net_guard = match planned
                 .attach_child(&mut child, || drop(spawned.take()))
                 .await
             {
                 Ok(guard) => guard,
                 Err(e) => {
-                    // Attach failed after spawn: kill+reap the child so it
-                    // doesn't outlive its sandbox (a `hakoniwa::Child` does
-                    // not terminate on drop). `wait` runs regardless of
-                    // `kill` (the process may have already exited).
+                    // `wait` runs even if `kill` fails: the process may have exited already.
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(e);
                 }
             };
 
-            // Hand the stdin pipe to its slot before the output is read, so
-            // what the slot sends its caller comes before any output line.
+            // The slot gets stdin before output is read, so what it sends its caller comes before
+            // any output line.
             if let Some(slot) = stdin_slot {
                 let started = match child.stdin.take() {
                     Some(pipe) => slot(fs::File::from(std::os::fd::OwnedFd::from(pipe))),
@@ -3489,15 +2854,10 @@ impl<C: Channel> Sandbox<C> {
                 }
             }
 
-            // Take pipes from the child so threads can stream them into the stdout/stderr
-            // files, as well as to the caller-provided writers if applicable.
             let child_stdout = child.stdout.take();
             let child_stderr = child.stderr.take();
 
-            // Stdout thread — like stderr, capture a rolling tail of the
-            // last ~4 KiB so the caller can include it in InvocationFailed
-            // when a build script swallows its stderr (mesa's pip install
-            // 2>/dev/null pattern) but emits the real diagnostic to stdout.
+            // The thread keeps a rolling tail of the last ~4 KiB for InvocationFailed.
             let stdout_file = self.stdout.take();
             let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
             let stdout_thread =
@@ -3523,8 +2883,8 @@ impl<C: Channel> Sandbox<C> {
                                 let start = tail.len() - 4096;
                                 tail = tail[start..].to_vec();
                             }
-                            // Ignore send errors: the receiver may have been dropped
-                            // if the async writer errored, but we still drain the pipe.
+                            // The receiver is dropped if the async writer errored, and the pipe is
+                            // still drained.
                             let _ = stdout_tx.blocking_send(buf[..n].to_vec());
                         }
                         if let Some(f) = file.as_mut() {
@@ -3539,7 +2899,6 @@ impl<C: Channel> Sandbox<C> {
                     Ok((file, tail))
                 });
 
-            // Stderr thread
             let stderr_file = self.stderr.take();
             let (stderr_tx, mut stderr_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
             let stderr_thread =
@@ -3579,7 +2938,6 @@ impl<C: Channel> Sandbox<C> {
                     Ok((file, tail))
                 });
 
-            // Forward chunks from the channels to the optional async writers.
             use tokio::io::AsyncWriteExt;
             let stdout_fwd = async {
                 while let Some(chunk) = stdout_rx.recv().await {
@@ -3602,16 +2960,12 @@ impl<C: Channel> Sandbox<C> {
                 Ok::<(), Error>(())
             };
 
-            // Race the forwarding against cancellation. When cancelled, kill the
-            // child process — this closes its pipes, which unblocks the reader
-            // threads, which drop the senders, which completes the fwd futures.
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     let _ = child.kill();
 
-                    // Recover stdout/stderr files from the reader threads.
-                    // The threads will finish promptly now that pipes are closed.
+                    // Killing the child closes its pipes, so the reader threads finish promptly.
                     if let Ok(Ok((f, _tail))) = stdout_thread.join() {
                         self.stdout = f;
                     }
@@ -3619,7 +2973,6 @@ impl<C: Channel> Sandbox<C> {
                         self.stderr = f;
                     }
 
-                    // Reap the child process, then tear down its network.
                     let _ = child.wait();
                     drop(spawned.take());
                     if let Some(net_guard) = net_guard {
@@ -3628,13 +2981,8 @@ impl<C: Channel> Sandbox<C> {
                     return Err(Error::Execution(ExecutionError::Cancelled));
                 }
                 (stdout_fwd_res, stderr_fwd_res) = async { tokio::join!(stdout_fwd, stderr_fwd) } => {
-                    // Compute the invocation outcome with a closure so every
-                    // failure path (reader-thread error, async writer error, wait
-                    // error, non-zero exit) funnels through one point; then tear
-                    // the network down unconditionally *before* propagating, so a
-                    // switch attachment is never leaked on an error return.
-                    // Whether the closure reaped the child. An early error
-                    // return leaves it unreaped, and it may still run.
+                    // An early error return from the closure leaves the child unreaped, and it may
+                    // still run.
                     let mut reaped = false;
                     let outcome: Result<(), Error> = (|| {
                         let (stdout_file, stdout_tail) = stdout_thread
@@ -3647,11 +2995,9 @@ impl<C: Channel> Sandbox<C> {
                         self.stdout = stdout_file;
                         self.stderr = stderr_file;
 
-                        // Propagate any async writer errors.
                         stdout_fwd_res?;
                         stderr_fwd_res?;
 
-                        // The pipes are drained, so the child should have exited.
                         let status = child
                             .wait()
                             .map_err(|e| Error::Execution(ExecutionError::SpawnFailed(e)))?;
@@ -3670,9 +3016,8 @@ impl<C: Channel> Sandbox<C> {
                         }
                         Ok(())
                     })();
-                    // What the spawn hook returned is held while the process
-                    // can be signalled. On an error before the reap, end the
-                    // process and reap it first, then release it.
+                    // On an error before the reap, end and reap the process before releasing what
+                    // the spawn hook returned.
                     if !reaped {
                         if let Err(error) = child.kill() {
                             tracing::debug!(%error, "killing an invocation after an output error");
@@ -3683,8 +3028,6 @@ impl<C: Channel> Sandbox<C> {
                     }
                     drop(spawned.take());
 
-                    // The invocation's process has exited; tear down its network
-                    // before propagating any error.
                     if let Some(net_guard) = net_guard {
                         net_guard.teardown().await;
                     }
@@ -3696,11 +3039,12 @@ impl<C: Channel> Sandbox<C> {
     }
 }
 
-// Output collection
 impl Sandbox {
-    /// Copies all output files into the given destination directory that match the globset.
+    /// Copies the output files that match the globset into `dest_dir`.
     ///
-    /// Symlinks are copied if they point to a file within the output, otherwise an error is returned.
+    /// # Errors
+    ///
+    /// Fails when a matching symlink points outside the output, or on an I/O error.
     pub fn match_outputs_into<P: AsRef<Path>>(
         &self,
         matcher: globset::GlobSet,
@@ -3717,22 +3061,18 @@ impl Sandbox {
             let path = entry.path();
             let file_type = entry.file_type();
 
-            // Skip directories
             if file_type.is_dir() {
                 continue;
             }
 
-            // Get relative path from output_dir for glob matching
             let rel_path = path
                 .strip_prefix(&output_dir)
                 .expect("path should be under output_dir");
 
-            // Check if this entry matches the glob
             if !matcher.is_match(rel_path) {
                 continue;
             }
 
-            // Create destination directory structure
             let dest_path = dest_dir.join(rel_path);
             if let Some(parent) = dest_path.parent() {
                 fs::create_dir_all(parent)
@@ -3740,7 +3080,6 @@ impl Sandbox {
             }
 
             if file_type.is_symlink() {
-                // Read the symlink target
                 let target = fs::read_link(path)
                     .map_err(|e| Error::IO("reading symlink", path.to_path_buf(), e))?;
 
@@ -3757,11 +3096,9 @@ impl Sandbox {
                     }));
                 }
 
-                // Recreate the symlink with the same target
                 std::os::unix::fs::symlink(&target, &dest_path)
                     .map_err(|e| Error::IO("creating symlink", dest_path.clone(), e))?;
             } else if file_type.is_file() {
-                // Copy the file
                 fs::copy(path, &dest_path)
                     .map_err(|e| Error::IO("copying file", dest_path.clone(), e))?;
             }
@@ -3771,8 +3108,8 @@ impl Sandbox {
     }
 }
 
-// Matches the logic in the libcgroups crate. If we do not conditionally
-// set cpu resources, the underlying code in libcgroups will panic :(
+// Mirrors the systemd check in libcgroups, which panics unless cpu resources are set only when
+// this check holds.
 #[cfg(target_os = "linux")]
 fn booted_with_systemd() -> bool {
     std::fs::symlink_metadata("/run/systemd/system")
@@ -3780,14 +3117,9 @@ fn booted_with_systemd() -> bool {
         .unwrap_or_default()
 }
 
-/// Stages one copied input in the working directory `build_dir`: the bytes
-/// and mode of `src`, under `name`.
-///
-/// The copy takes the declared name, not the name of `src`: a package file
-/// reached through a link is read from its target but keeps the name its
-/// build refers to it by. `name` must be one file name. A name with a
-/// separator, `.`, `..` or nothing in it is refused, so a copy cannot be put
-/// outside `build_dir`. An entry already at the name is left as it is.
+/// Copies `src` into `build_dir` under `name`, which a linked package file needs because the
+/// build refers to it by that name. `name` must be one file name, so a copy cannot land outside
+/// `build_dir`. An entry already at the name is left as it is.
 fn stage_file_copy(build_dir: &Path, src: &Path, name: &std::ffi::OsStr) -> Result<(), Error> {
     let dest = build_dir.join(name);
     let mut parts = Path::new(name).components();
@@ -3811,12 +3143,10 @@ fn stage_file_copy(build_dir: &Path, src: &Path, name: &std::ffi::OsStr) -> Resu
     Ok(())
 }
 
-/// Copy `src` to `dest` as a new file with `src`'s permission bits. Returns
-/// `false`, touching nothing, when `dest` already exists: two inputs with one
-/// basename keep the first, as a hardlinked `File` input does. `fs::copy`
-/// would truncate an existing `dest`, and a `dest` hardlinked in from a mapped
-/// directory shares its inode with that directory's source, so the copy would
-/// have rewritten the source in place.
+/// Copies `src` to `dest` as a new file with `src`'s permission bits. Returns `false`, touching
+/// nothing, when `dest` already exists, so the first of two inputs with one basename is kept.
+/// `fs::copy` would truncate an existing `dest`, and a `dest` hardlinked in from a mapped
+/// directory shares its inode with that directory's source, so the copy would rewrite the source.
 fn copy_input_file(src: &Path, dest: &Path) -> std::io::Result<bool> {
     let mut out = match fs::OpenOptions::new()
         .write(true)
@@ -3846,14 +3176,8 @@ fn hardlink_dir_contents_counted(
         .map_err(Error::HardlinkFailed)
 }
 
-/// The lines for the paths that more than one rootfs layer shipped. Each
-/// differing path on record gets a WARN naming both layers: the one whose
-/// file stays, found by the inode the assembled path carries among
-/// `layers` in link order, and the one whose copy was refused
-/// (gominimal/inbox#1226: the per-file line used to name the loser alone,
-/// and finding the pair meant re-assembling the box). The summary is INFO
-/// when some paths differ, and names the layers; an overlap where every
-/// path matches is the usual case, at debug.
+/// Logs the paths that more than one rootfs layer shipped: a WARN per differing path, then a
+/// summary that is INFO when some paths differ and DEBUG when all match.
 fn log_rootfs_collisions(c: &common::LinkCollisions, layers: &[PathBuf], rootfs: &Path) {
     for d in &c.differing {
         let winner = collision_winner(rootfs, layers, &d.rel);
@@ -3867,8 +3191,7 @@ fn log_rootfs_collisions(c: &common::LinkCollisions, layers: &[PathBuf], rootfs:
         );
     }
     if c.differ > 0 {
-        // the record holds the first `DIFFERING_KEPT` differing paths; past
-        // that a path is counted, and `unnamed` says how many got no line
+        // Differing paths past the first `DIFFERING_KEPT` are only counted, so they get no line.
         let kept = c.differing.len();
         tracing::info!(
             same = c.same,
@@ -3893,22 +3216,14 @@ fn log_rootfs_collisions(c: &common::LinkCollisions, layers: &[PathBuf], rootfs:
     }
 }
 
-/// The layer whose file stands at `rel` in the assembled `rootfs`: the
-/// first of `layers`, in link order, whose own `rel` is the same inode as
-/// the assembled one (the link pass hardlinks, so the winner's file and
-/// the rootfs path are one). A symlink is made anew in the rootfs, not
-/// linked, so it shares no inode with its layer: its winner is the first
-/// layer whose link points where the placed one does.
+/// The layer whose file stands at `rel` in the assembled `rootfs`.
 ///
-/// A file the assembly copied (the cache and the rootfs on different
-/// filesystems) has an inode of its own, so no layer matches it that way.
-/// The first-linked file stays, so its winner is the first layer, in link
-/// order, that ships the path, and that layer is named only when the link
-/// pass's own comparison calls its file the same as the placed one. `None`
-/// otherwise: the placed file came from somewhere other than `layers`, or
-/// the two have equal sizes above the compare limit
-/// ([`common::LinkCollision::Unchecked`]), which proves nothing about who
-/// placed it, so no layer is named rather than a possibly wrong one.
+/// The winner is the first of `layers`, in link order, whose `rel` is the same inode as the
+/// placed one. A symlink is made anew, so its winner is the first layer whose link points where
+/// the placed one does. A copied file has an inode of its own, so its winner is the first layer
+/// that ships the path, and only when the link pass's comparison calls the two the same. `None`
+/// when the placed file came from outside `layers`, or the sizes are equal above the compare limit
+/// ([`common::LinkCollision::Unchecked`]), which proves nothing about who placed it.
 fn collision_winner<'a>(rootfs: &Path, layers: &'a [PathBuf], rel: &Path) -> Option<&'a Path> {
     use std::os::unix::fs::MetadataExt as _;
     let at = rootfs.join(rel);
@@ -3936,10 +3251,8 @@ fn collision_winner<'a>(rootfs: &Path, layers: &'a [PathBuf], rel: &Path) -> Opt
     is_the_copy.then_some(first.as_path())
 }
 
-/// Logs a working input that was not placed at `dest` because something is
-/// already there, by the rootfs rule: debug when the two match or are too
-/// large to compare, a WARN when they differ. `verb` is "linking" or
-/// "copying".
+/// Logs an input not placed at `dest` because something is already there: debug when the two
+/// match or are too large to compare, a WARN when they differ. `verb` is "linking" or "copying".
 fn log_input_collision(verb: &str, src: &Path, dest: &Path) {
     match common::link_collision(src, dest) {
         common::LinkCollision::Differs(why) => tracing::warn!(
@@ -3958,13 +3271,10 @@ fn log_input_collision(verb: &str, src: &Path, dest: &Path) {
 
 /// Returns the kernel-locked mount flags for the mount containing `path`.
 ///
-/// In a user namespace, remounting a bind mount requires preserving all
-/// flags that the kernel has locked (CL_UNPRIVILEGED). If the remount
-/// omits a locked flag the kernel returns EPERM. By proactively reading
-/// these flags and including them in the mount options we hand to
-/// hakoniwa, the remount succeeds even in nested sandboxes—without
-/// resorting to MountFallback (which can silently drop requested
-/// restrictions like RDONLY).
+/// In a user namespace, remounting a bind mount must preserve every flag the kernel has locked
+/// (CL_UNPRIVILEGED), or the kernel returns EPERM. Passing them to hakoniwa makes the remount
+/// succeed in nested sandboxes without MountFallback, which can silently drop requested
+/// restrictions like RDONLY.
 #[cfg(target_os = "linux")]
 fn locked_mount_flags(path: &Path) -> hakoniwa::MountOptions {
     let ms = locked_ms_flags(path);
@@ -3982,12 +3292,6 @@ fn locked_mount_flags(path: &Path) -> hakoniwa::MountOptions {
     opts
 }
 
-/// The kernel-locked flags of the mount `path` is on, as `MS_*` bits:
-/// read-only, `nosuid`, `nodev`, `noexec`. The one reading of them, for
-/// hakoniwa's binds ([`locked_mount_flags`]) and for the session binds the
-/// pre-exec closure remounts itself (`session_bind`). A path whose mount
-/// cannot be read gives none, with a warning; the remount then says whether
-/// one was needed.
 #[cfg(target_os = "linux")]
 pub(crate) fn locked_ms_flags(path: &Path) -> libc::c_ulong {
     use nix::sys::statfs::statfs;
@@ -4019,16 +3323,10 @@ pub(crate) fn locked_ms_flags(path: &Path) -> libc::c_ulong {
     ms
 }
 
-/// Best-effort probe for whether this host can create network namespaces.
-///
-/// Reads `/proc/sys/user/max_net_namespaces`: a missing file or a zero limit
-/// means network namespaces are unavailable, so [`new_container`](Sandbox::new_container)
-/// fails closed for [`NetworkMode::NoNet`] and [`NetworkMode::OwnIp`] rather
-/// than silently sharing the host network. The quota is a necessary, not
-/// sufficient, signal — a positive quota can still be denied at `unshare` time
-/// by capability or seccomp policy — but with the fail-closed contract above a
-/// false positive surfaces as a spawn error, never as a silent loss of
-/// isolation.
+/// A missing `/proc/sys/user/max_net_namespaces` or a zero limit means network namespaces are
+/// unavailable, so [`new_container`](Sandbox::new_container) fails closed for
+/// [`NetworkMode::NoNet`] and [`NetworkMode::OwnIp`] rather than sharing the host network. A
+/// positive quota can still be denied at `unshare` time, which surfaces as a spawn error.
 #[cfg(target_os = "linux")]
 fn network_namespaces_available() -> bool {
     std::fs::read_to_string("/proc/sys/user/max_net_namespaces")
@@ -4048,8 +3346,6 @@ pub enum UsernsRestriction {
     Disabled,
     /// `kernel.apparmor_restrict_unprivileged_userns=1` (stock Ubuntu 24.04+)
     /// and this process is unconfined, so the kernel will deny the unshare.
-    /// Loading an AppArmor profile that grants this process `userns` lifts
-    /// the restriction for it alone (`packaging/apparmor/minimald`).
     ApparmorUnconfined,
 }
 
@@ -4072,29 +3368,21 @@ impl std::fmt::Display for UsernsRestriction {
     }
 }
 
-/// The binary a [`UsernsRestriction::remedy`] is written for. The AppArmor
-/// profile attaches by binary path, so the step that lifts that restriction
-/// differs per binary; the sysctl remedy does not.
+/// The binary a [`UsernsRestriction::remedy`] is written for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemedyTarget<'a> {
-    /// `minimald`. `min finalize-install` loads the profile for the daemon
-    /// at the path the installer wrote; a daemon built from source runs
-    /// elsewhere, so the remedy also names the loader with `--path` for
-    /// `bin`, this daemon's own path. No cheap check tells the two apart
-    /// here, so both forms are always printed. A profile attaches at exec,
-    /// so the daemon that is running stays unconfined until it is
-    /// restarted.
+    /// `minimald`. The remedy names `min finalize-install`, which loads the profile at the path
+    /// the installer wrote, and the loader with `--path` for `bin`, because a daemon built from
+    /// source runs elsewhere and no cheap check tells the two apart. A profile attaches at exec,
+    /// so a running daemon stays unconfined until it is restarted.
     Daemon { bin: &'a str },
-    /// A `mip` binary, which the installer's profile does not cover: the
-    /// loader script is run with `--path` for it. `bin` is the binary's
-    /// path; `data_dir` is the installer's data prefix, where the loader
-    /// lands (`<data_dir>/apparmor/install-apparmor-profile.sh`).
+    /// A `mip` binary, which the installer's profile does not cover. `bin` is the binary's path
+    /// and `data_dir` is the installer's data prefix, where the loader lands.
     Mip { bin: &'a str, data_dir: &'a str },
 }
 
 impl UsernsRestriction {
-    /// The cause in the words a person reads inside a refusal — never the
-    /// sysctl key alone, which names the mechanism rather than the fact.
+    /// The cause in the words a person reads inside a refusal.
     #[must_use]
     pub fn cause(self) -> &'static str {
         match self {
@@ -4105,14 +3393,10 @@ impl UsernsRestriction {
         }
     }
 
-    /// The remedy this restriction takes for `target`, one sentence a person
-    /// can act on. The AppArmor restriction is lifted by the profile — the
-    /// install step for the daemon, the loader with `--path` for `mip` —
-    /// never by `sudo sysctl`, which switches the protection off for every
-    /// program, is lost at boot, and leaves the install's record unchanged.
-    /// Switched-off namespaces no profile can lift: the sysctl set now (the
-    /// gate re-reads it on the next create) and made persistent, or a kernel
-    /// built with them.
+    /// The remedy this restriction takes for `target`, one sentence a person can act on.
+    ///
+    /// The AppArmor restriction is lifted by the profile, never by `sudo sysctl`, which switches
+    /// the protection off for every program and is lost at boot.
     #[must_use]
     pub fn remedy(self, target: RemedyTarget<'_>) -> String {
         match (self, target) {
@@ -4154,26 +3438,17 @@ fn shell_word(path: &str) -> String {
     shlex::try_quote(path).map_or_else(|_| path.to_string(), |q| q.into_owned())
 }
 
-/// Probe for whether this host will refuse the unprivileged user namespace
-/// every sandbox starts by unsharing — the counterpart of the network probe
-/// above, for the namespace that has no fallback.
+/// Probes whether this host will refuse the unprivileged user namespace every sandbox starts by
+/// unsharing.
 ///
-/// Returns the obstruction it finds, or `None` when none is visible. The
-/// sandbox child is forked from the calling process with no exec in between,
-/// so the caller's own privileges and AppArmor label are exactly what the
-/// kernel will check at `unshare`/`uid_map` time — probe from the daemon,
-/// not from a helper. Like the network probe this is a necessary-not-
-/// sufficient signal (seccomp or LSM policy can still deny at spawn time):
-/// a false `None` surfaces later as the spawn error it always was, never as
-/// a loss of isolation.
+/// Returns the obstruction it finds, or `None` when none is visible. The sandbox child is forked
+/// from the calling process with no exec in between, so the caller's own privileges and AppArmor
+/// label are what the kernel checks at `unshare`/`uid_map` time: probe from the daemon, not from
+/// a helper. Seccomp or LSM policy can still deny at spawn time, which surfaces as a spawn error.
 ///
-/// A `Some` is not advisory: `minimald` gates every session create on it,
-/// refusing the create with this cause and its remedy, so a false
-/// `Some` — a host whose kernel would in fact allow the unshare — refuses
-/// every session on that host. Three facts are read, each live from `/proc`
-/// on every call, so a remedy applied to a running host takes effect at the
-/// next create without a restart; a daemon that must run anyway sets
-/// `MINIMALD_USERNS_GATE=off` to skip the gate.
+/// `minimald` refuses every session create while this returns `Some`, unless
+/// `MINIMALD_USERNS_GATE=off`, so a false `Some` refuses every session on the host. Each fact is read live from `/proc` on every call, so a remedy
+/// applied to a running host takes effect at the next create.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn user_namespaces_restriction() -> Option<UsernsRestriction> {
@@ -4230,13 +3505,9 @@ fn userns_restriction_from(
     (restricted && unconfined).then_some(UsernsRestriction::ApparmorUnconfined)
 }
 
-/// A launch between its plan and its attach, owing the plan's release.
-///
-/// A value rather than a closure, because the session path builds its
-/// environment asynchronously between the two steps. Every way out releases
-/// the plan exactly once: [`attach`](Self::attach) hands the obligation to the
-/// returned [`NetGuard`], [`abandon`](Self::abandon) releases it, and `Drop`
-/// releases it — which is what catches a cancelled launch.
+/// A launch between its plan and its attach, owing the plan's release exactly once:
+/// [`attach`](Self::attach) hands the obligation to the returned [`NetGuard`],
+/// [`abandon`](Self::abandon) releases it, and `Drop` releases it for a cancelled launch.
 pub struct PlannedLaunch {
     network: std::sync::Arc<dyn network::Network>,
     plan: network::NetPlan,
@@ -4254,9 +3525,7 @@ impl std::fmt::Debug for PlannedLaunch {
 }
 
 impl PlannedLaunch {
-    /// Step 1: ask the provider for its plan, and take on its release. Split
-    /// from [`Sandbox::plan_launch`] so the sequence is reachable without a
-    /// `Sandbox`.
+    /// Asks the provider for its plan, and takes on its release.
     ///
     /// # Errors
     ///
@@ -4271,14 +3540,12 @@ impl PlannedLaunch {
         })
     }
 
-    /// What the sandbox needs; the container is built from it.
     #[must_use]
     pub fn plan(&self) -> &network::NetPlan {
         &self.plan
     }
 
-    /// The process exists: wire its namespace. The returned guard owns the
-    /// release from here, so no abandon follows.
+    /// Wires the process's namespace. The returned guard owns the release, so no abandon follows.
     ///
     /// # Errors
     ///
@@ -4290,16 +3557,11 @@ impl PlannedLaunch {
         Ok(guard)
     }
 
-    /// [`attach`](Self::attach) for a process that runs while its namespace
-    /// is wired, as a short build step does: the process can end before the
-    /// wiring does, and its namespace goes with it. Nothing is left to wire
-    /// then, and the process's own exit status is the result, so `None`
-    /// stands for that outcome. The plan's release has run by then, because
-    /// a next step's plan can replace what the release gives back.
+    /// [`attach`](Self::attach) for a process that can end before the wiring does. `None` means
+    /// it ended, and the plan's release has run by then.
     ///
-    /// The check that the process ended reaps it, and `on_reaped` runs then,
-    /// before the release awaits: once reaped, its pid can belong to another
-    /// process.
+    /// The check that the process ended reaps it, and `on_reaped` runs then, before the release
+    /// awaits: once reaped, its pid can belong to another process.
     ///
     /// # Errors
     ///
@@ -4344,7 +3606,7 @@ impl PlannedLaunch {
         }
     }
 
-    /// Give up before the process exists, releasing the plan.
+    /// Releases the plan when the process never existed.
     pub async fn abandon(mut self) {
         self.owed = false;
         self.network.abandon().await;
@@ -4364,21 +3626,16 @@ impl Drop for PlannedLaunch {
     }
 }
 
-/// The network plan a sandbox's built-in configuration implies. See
-/// [`Sandbox::built_in_plan`].
 #[cfg(target_os = "linux")]
 fn plan_from_config(config: &config::Config) -> network::NetPlan {
-    // A resolver the plan names wins; `setup_dns_config` fills in the host's
-    // only where the plan is silent.
+    // A resolver the plan names wins over `setup_dns_config`.
     if config.setup_dns_config && *config.plan.resolver() == network::Resolver::None {
         return config.plan.clone().with_resolver(network::Resolver::Host);
     }
     config.plan.clone()
 }
 
-/// Whether to unshare the network namespace, or the error that says we will not
-/// hand back host networking instead. Takes what the probe found so 017-011 is
-/// provable on any host.
+/// Whether to unshare the network namespace, or an error rather than host networking.
 #[cfg(target_os = "linux")]
 fn isolation_decision(plan: &network::NetPlan, netns_available: bool) -> Result<bool, Error> {
     if plan.isolates_netns() && !netns_available {
@@ -4389,34 +3646,27 @@ fn isolation_decision(plan: &network::NetPlan, netns_available: bool) -> Result<
     Ok(plan.isolates_netns())
 }
 
-/// The audit-architecture identifier of the ABI this binary is built for.  A
-/// kernel ABI constant (`AUDIT_ARCH_*` in `linux/audit.h`) that the `libc`
-/// crate does not expose; chosen at compile time so an unsupported target
-/// fails to build rather than panicking at launch.
+/// The audit-architecture identifier of the ABI this binary is built for. `libc` does not expose
+/// it. It is chosen at compile time so an unsupported target fails to build rather than at launch.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
 
-/// The 32-bit compat ABI the kernel also answers to on this architecture.
-/// The filter admits it under the same family rules as the native ABI so
-/// 32-bit binaries (gcc -m32, wine, i386 toolchain helpers) run inside a
-/// box instead of dying with SIGSYS on their first syscall.
+/// The 32-bit compat ABI the kernel also answers to on this architecture. The filter admits it
+/// under the same family rules as the native ABI, or 32-bit binaries would die with SIGSYS.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const COMPAT_AUDIT_ARCH: u32 = 0x4000_0003; // AUDIT_ARCH_I386
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const COMPAT_AUDIT_ARCH: u32 = 0x4000_0028; // AUDIT_ARCH_ARM
 
-/// The x32 ABI shares `AUDIT_ARCH_X86_64` and marks its syscalls by setting
-/// this bit in `nr`, so a plain compare against `SYS_socket` would let an x32
-/// caller through.  The filter kills any such call instead.
+/// The x32 ABI shares `AUDIT_ARCH_X86_64` and marks its syscalls by setting this bit in `nr`, so
+/// a plain compare against `SYS_socket` would let an x32 caller through. The filter kills it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-/// The socket-family seccomp filter as a classic BPF program.  It is installed
-/// via `prctl(PR_SET_NO_NEW_PRIVS, 1)` and `seccomp(SECCOMP_SET_MODE_FILTER, 0,
-/// &prog)` by a pre-exec closure so it survives both the sandbox spawn and any
-/// later `nsenter` injection into the box.
+/// The socket-family seccomp filter as a classic BPF program, installed by a pre-exec closure so
+/// it survives both the sandbox spawn and any later `nsenter` injection into the box.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub struct SocketFamilyFilter {
@@ -4427,15 +3677,12 @@ pub struct SocketFamilyFilter {
     pub refused_families: &'static str,
 }
 
-/// Syscall numbers for the socket-family filters.  `libc` exposes these per-arch.
 #[cfg(target_os = "linux")]
 const SYS_SOCKET: i64 = libc::SYS_socket;
 #[cfg(target_os = "linux")]
 const SYS_SOCKETPAIR: i64 = libc::SYS_socketpair;
-/// The compat ABI numbers its syscalls from its own table, so the filter
-/// compares a compat caller against these, never against the native
-/// `SYS_socket`/`SYS_socketpair` (41 on x86_64 is `dup` on i386).  Kernel ABI
-/// constants the `libc` crate does not expose for the compat table.
+/// The compat ABI numbers its syscalls from its own table, so a compat caller is compared against
+/// these, never against the native `SYS_socket`/`SYS_socketpair` (41 on x86_64 is `dup` on i386).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const COMPAT_SYS_SOCKET: u32 = 359; // __NR_socket, i386
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -4444,59 +3691,30 @@ const COMPAT_SYS_SOCKETPAIR: u32 = 360; // __NR_socketpair, i386
 const COMPAT_SYS_SOCKET: u32 = 281; // __NR_socket, arm EABI
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const COMPAT_SYS_SOCKETPAIR: u32 = 288; // __NR_socketpair, arm EABI
-/// `io_uring_setup(2)`: since Linux 5.19 an `IORING_OP_SOCKET` on a ring
-/// creates a socket without passing through `socket(2)`, so seccomp never
-/// sees its family.  The filter refuses the ring itself with `ENOSYS` (the
-/// answer of a kernel built without io_uring, which libuv, tokio, and glibc
-/// users already fall back on), so no box can open a socket the seal would
-/// refuse through it.  425 on every architecture's table,
-/// the compat ones included (the unified numbering new syscalls share).
+/// `io_uring_setup(2)`: since Linux 5.19 an `IORING_OP_SOCKET` on a ring creates a socket without
+/// passing through `socket(2)`, so seccomp never sees its family. The filter refuses the ring
+/// itself with `ENOSYS`, the answer of a kernel built without io_uring. The number is 425 on
+/// every architecture's table, the compat ones included.
 #[cfg(target_os = "linux")]
 const SYS_IO_URING_SETUP: i64 = libc::SYS_io_uring_setup;
 #[cfg(target_os = "linux")]
 const COMPAT_SYS_IO_URING_SETUP: u32 = 425; // __NR_io_uring_setup, i386 and arm EABI
-/// The 32-bit multiplexed socket entry point.  The filter returns `ENOSYS`
-/// for its socket-creating sub-calls on the compat ABI because seccomp cannot
-/// read their address-family argument (it sits behind a pointer), so a compat
-/// caller creates sockets only through the direct `socket(2)`/`socketpair(2)`
-/// the filter judges.  Every other sub-call acts on an fd the seal already
-/// judged, so it stays allowed.  Nr 102 is `__NR_socketcall` on i386; on
-/// arm EABI (and so the aarch64 compat table) it is `sys_ni_syscall`, so the
-/// rule only bites on x86_64.
+/// The 32-bit multiplexed socket entry point. The filter returns `ENOSYS` for its
+/// socket-creating sub-calls on the compat ABI because seccomp cannot read their address-family
+/// argument (it sits behind a pointer). Every other sub-call acts on an fd the seal already
+/// judged, so it stays allowed. Nr 102 is `__NR_socketcall` on i386 and `sys_ni_syscall` on arm
+/// EABI, so the rule only bites on x86_64.
 #[cfg(target_os = "linux")]
 const COMPAT_SYS_SOCKETCALL: u32 = 102;
-/// The `socketcall(2)` sub-call numbers (`SYS_SOCKET`, `SYS_SOCKETPAIR` in
-/// `<linux/net.h>`) that create a socket from a caller-chosen family.
+/// The `socketcall(2)` sub-call numbers in `<linux/net.h>` that create a socket.
 #[cfg(target_os = "linux")]
 const SOCKETCALL_SOCKET: u32 = 1;
 #[cfg(target_os = "linux")]
 const SOCKETCALL_SOCKETPAIR: u32 = 8;
 
-/// Build the socket-family filter for a seal: a classic BPF seccomp program
-/// that admits the `socket()`/`socketpair()` calls whose address family the
-/// seal lists and refuses the rest with `EAFNOSUPPORT`.  Both seals are
-/// allowlists.  The `none` seal admits the families its own network
-/// namespace confines — `AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK` —
-/// so the box can use its own loopback; the confined-families seal adds
-/// `AF_PACKET` (refused by the missing `CAP_NET_RAW` no box holds, not by this filter).
-/// Within the netlink family only the
-/// `NETLINK_ROUTE` protocol is admitted — the protocols a box needs to
-/// configure its own namespace's interfaces — and every other netlink
-/// protocol is refused with `EPROTONOSUPPORT`, the kernel's own answer for
-/// a netlink protocol it does not provide, so a caller never reads the
-/// refusal as netlink itself missing.  `io_uring_setup(2)`, the one path
-/// that creates sockets without `socket(2)`, is refused with `ENOSYS` on
-/// both ABIs.  No family that reaches past the namespace survives either
-/// seal.
-///
-/// This program is the first instalment of the seccomp profile applied
-/// inside boxes (architecture.md AT9, open gap 2): the family list is
-/// published here, reviewable where the design promised it.
-/// The address families `seal` admits, in the order the verdict tail
-/// compares them. No seal lists `AF_VSOCK`: the family reaches the host
-/// whatever network namespace the caller sits in, so the VM host's vsock
-/// doors (the guest daemon's telemetry port among them)
-/// are the guest daemon's alone.
+/// The address families `seal` admits, in the order the verdict tail compares them. No seal lists
+/// `AF_VSOCK`: the family reaches the host whatever network namespace the caller sits in, so the
+/// VM host's vsock doors are the guest daemon's alone.
 #[cfg(target_os = "linux")]
 const fn admitted_families(seal: network::SocketSeal) -> &'static [u32] {
     match seal {
@@ -4517,44 +3735,30 @@ const fn admitted_families(seal: network::SocketSeal) -> &'static [u32] {
     }
 }
 
+/// Builds the classic BPF seccomp program that admits `socket()`/`socketpair()` for the families
+/// the seal lists and refuses the rest with `EAFNOSUPPORT`. Within netlink only `NETLINK_ROUTE`
+/// is admitted. `io_uring_setup(2)`, the one path that creates sockets without `socket(2)`, is
+/// refused with `ENOSYS` on both ABIs.
 #[cfg(target_os = "linux")]
 fn build_socket_family_filter(seal: network::SocketSeal) -> SocketFamilyFilter {
-    // Return EAFNOSUPPORT for a socket() or socketpair() the seal refuses.
     let refuse_action = libc::SECCOMP_RET_ERRNO | (libc::EAFNOSUPPORT as u32);
-    // Return EPROTONOSUPPORT for an admitted family's refused protocol: the
-    // netlink protocols other than NETLINK_ROUTE.  The kernel answers the
-    // same for a netlink protocol it does not provide, whereas EAFNOSUPPORT
-    // would tell the caller netlink as a whole is missing.
+    // The kernel answers the same for a netlink protocol it does not provide, whereas
+    // EAFNOSUPPORT would tell the caller netlink as a whole is missing.
     let proto_refuse_action = libc::SECCOMP_RET_ERRNO | (libc::EPROTONOSUPPORT as u32);
-    // Return the default allow action when the syscall is not one we restrict
-    // or when the address family is allowed.
     let allow_action = libc::SECCOMP_RET_ALLOW;
-    // Return ENOSYS for socketcall(2)'s socket and socketpair sub-calls on
-    // the compat ABI: seccomp cannot read their address-family argument (it
-    // sits behind a pointer), so a compat caller creates sockets only through
-    // the direct socket(2) and socketpair(2) the filter judges.  This fails
-    // closed: a 32-bit libc built to create sockets via socketcall(2) gets no
-    // new sockets rather than unsealed ones, while its connect/send/recv and
-    // the other sub-calls on already-judged fds keep working.
+    // For socketcall(2)'s socket and socketpair sub-calls on the compat ABI. Seccomp cannot read
+    // their address-family argument (it sits behind a pointer), so this fails closed: a 32-bit
+    // libc gets no new sockets through socketcall(2) rather than unsealed ones.
     let enosys_action = libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32);
-    // A caller on a truly foreign ABI (neither the native audit arch nor its
-    // 32-bit compat ABI), or on x32 on x86_64, dies with SIGSYS on its first
-    // syscall: the syscall numbers would not mean the same thing, so the
-    // filter kills rather than guessing.
+    // A foreign ABI or x32 has syscall numbers that mean something else, so the filter kills
+    // rather than guessing.
     let kill_action = libc::SECCOMP_RET_KILL_PROCESS;
 
-    // The families the seal admits, in the order the verdict tail compares
-    // them.  The `none` seal admits the families its own network namespace
-    // confines — unix, inet, inet6, netlink (route protocol only) — so the
-    // box can use its own loopback; the confined-families seal adds
-    // `AF_PACKET` (refused by the missing `CAP_NET_RAW` no box holds, not by this filter).
+    // `AF_PACKET` in the confined-families seal is refused by the missing `CAP_NET_RAW` no box
+    // holds, not by this filter.
     let admitted = admitted_families(seal);
 
-    // Offsets into struct seccomp_data in bytes:
-    //   int nr;                  // 0
-    //   __u32 arch;              // 4
-    //   __u64 instruction_pointer; // 8
-    //   __u64 args[6];           // 16
+    // Offsets into struct seccomp_data in bytes.
     const OFFSET_NR: u32 = 0;
     const OFFSET_ARCH: u32 = 4;
     const OFFSET_ARG0: u32 = 16;
@@ -4581,15 +3785,11 @@ fn build_socket_family_filter(seal: network::SocketSeal) -> SocketFamilyFilter {
         k: action,
     };
 
-    // The socket dispatch and verdict tail for one ABI, given that ABI's
-    // `socket` and `socketpair` numbers, with the syscall number already
-    // loaded.  Relative jumps keep it correct wherever it is placed.
+    // The dispatch and verdict tail for one ABI, with the syscall number already loaded. Relative
+    // jumps keep it correct wherever it is placed.
     let socket_verdict = |socket_nr: u32, socketpair_nr: u32| {
-        // Plain families cost one comparison and one allow return; the
-        // netlink entry costs four — family match, protocol load, protocol
-        // comparison, allow return.  The family refuse return follows the
-        // entries and the protocol refuse return follows it, so its index
-        // tells every refusal jump where to land.
+        // A plain family costs two instructions and the netlink entry four. The family refuse
+        // return follows the entries, so `refuse_index` tells every refusal jump where to land.
         let netlink_entry_extra = if admitted.contains(&(libc::AF_NETLINK as u32)) {
             2
         } else {
@@ -4600,9 +3800,8 @@ fn build_socket_family_filter(seal: network::SocketSeal) -> SocketFamilyFilter {
         let mut tail = vec![
             // socket() -> load arg0; else -> check socketpair.
             jeq(socket_nr, 1, 0),
-            // socketpair() -> load arg0; anything else jumps past the whole
-            // verdict tail to the default allow — one skip per verdict pair,
-            // four for the netlink entry, plus the two refuse returns.
+            // socketpair() -> load arg0; anything else jumps past the whole verdict tail to the
+            // default allow.
             jeq(
                 socketpair_nr,
                 0,
@@ -4611,63 +3810,38 @@ fn build_socket_family_filter(seal: network::SocketSeal) -> SocketFamilyFilter {
             // Load arg0 (the address family).
             load(OFFSET_ARG0),
         ];
-        // The verdict tail: both seals are allowlists, so each admitted family
-        // gets an allow return and whatever is left over is refused.
         for family in admitted {
             if *family == libc::AF_NETLINK as u32 {
-                // Netlink is admitted for NETLINK_ROUTE only: the family
-                // comparison admits the load of arg2 (the netlink protocol),
-                // and only the route protocol reaches the allow return.
                 let pos = tail.len();
-                // No match -> skip the entry's remaining three instructions;
-                // a one-instruction skip would compare the stale family
-                // against the route protocol.
+                // No match skips the entry's remaining three instructions: a one-instruction skip
+                // would compare the stale family against the route protocol.
                 tail.push(jeq(*family, 0, 3));
                 // Load arg2 (the netlink protocol).
                 tail.push(load(OFFSET_ARG2));
-                // route -> the allow return; other protocols -> the protocol
-                // refuse return, one past the family refuse return.
+                // route -> the allow return; other protocols -> the protocol refuse return, one
+                // past the family refuse return.
                 let jf =
                     u8::try_from(refuse_index + 1 - pos - 3).expect("seccomp jump offset fits u8");
                 tail.push(jeq(libc::NETLINK_ROUTE as u32, 0, jf));
             } else {
-                // family matches -> the allow return; anything else falls
-                // through to the next comparison, or to the refuse return.
+                // A mismatch falls through to the next comparison, or to the refuse return.
                 tail.push(jeq(*family, 0, 1));
             }
             tail.push(ret(allow_action));
         }
-        // The seal's verdict for every family it does not admit, EAFNOSUPPORT.
         tail.push(ret(refuse_action));
-        // The verdict for a netlink protocol other than the route protocol,
-        // EPROTONOSUPPORT.
         tail.push(ret(proto_refuse_action));
         // The default allow for every syscall that creates no socket.
         tail.push(ret(allow_action));
-        // The jump offsets above assume AF_NETLINK appears at most once in
-        // `admitted` and is the only protocol-gated family; a miscounted tail
-        // fails here instead of misjudging sockets at runtime.
+        // The jump offsets assume AF_NETLINK appears at most once in `admitted` and is the only
+        // protocol-gated family.
         debug_assert_eq!(tail.len(), total, "seccomp verdict tail length");
         tail
     };
 
-    // Classic BPF seccomp program.  `jt` and `jf` are the number of
-    // instructions to skip after the current one (0 means "fall through to the
-    // next instruction").
-    //
-    //   0: load arch
-    //   1: native ABI -> native block
-    //   2: compat ABI -> compat block
-    //   3: kill (a truly foreign ABI: its numbers would mean other syscalls)
-    //   native block: load nr, x32 guard (x86_64), io_uring_setup -> ENOSYS,
-    //                 native socket verdict
-    //   compat block: load nr, io_uring_setup -> ENOSYS,
-    //                 socketcall(SOCKET|SOCKETPAIR) -> ENOSYS,
-    //                 compat socket verdict
-    //
-    // Each ABI is judged against its own syscall table: the compat ABI's
-    // numbers differ from the native ones, so one shared dispatch would let a
-    // compat socket(AF_VSOCK) through as an unrelated native number.
+    // `jt` and `jf` are the number of instructions to skip after the current one. Each ABI is
+    // judged against its own syscall table, because one shared dispatch would let a compat
+    // socket(AF_VSOCK) through as an unrelated native number.
     let mut native: Vec<libc::sock_filter> = vec![load(OFFSET_NR)];
     #[cfg(target_arch = "x86_64")]
     {
@@ -4690,33 +3864,26 @@ fn build_socket_family_filter(seal: network::SocketSeal) -> SocketFamilyFilter {
         // io_uring_setup() -> ENOSYS; else -> the socketcall dispatch.
         jeq(COMPAT_SYS_IO_URING_SETUP, 0, 1),
         ret(enosys_action),
-        // socketcall(2) -> load its call number; else -> the compat socket
-        // verdict past the sub-call dispatch.
+        // socketcall(2) -> load its call number; else -> the compat socket verdict.
         jeq(COMPAT_SYS_SOCKETCALL, 0, 5),
-        // Load arg0 (the socketcall call number).
         load(OFFSET_ARG0),
-        // SYS_SOCKET -> ENOSYS; else -> check SYS_SOCKETPAIR.
         jeq(SOCKETCALL_SOCKET, 1, 0),
-        // SYS_SOCKETPAIR -> ENOSYS; any other sub-call -> allow.
         jeq(SOCKETCALL_SOCKETPAIR, 0, 1),
         ret(enosys_action),
-        // Every other sub-call acts on an fd the seal already judged.
         ret(allow_action),
     ];
     compat.extend(socket_verdict(COMPAT_SYS_SOCKET, COMPAT_SYS_SOCKETPAIR));
 
     let mut filter: Vec<libc::sock_filter> = vec![
-        // 0: load arch.
         load(OFFSET_ARCH),
-        // 1: native ABI -> native block (skip 2); else -> 2.
+        // native ABI -> native block (skip 2).
         jeq(AUDIT_ARCH, 2, 0),
-        // 2: compat ABI -> compat block (skip the kill and the native block).
+        // compat ABI -> compat block (skip the kill and the native block).
         jeq(
             COMPAT_AUDIT_ARCH,
             u8::try_from(1 + native.len()).expect("seccomp jump offset fits u8"),
             0,
         ),
-        // 3: kill: truly foreign ABI.
         ret(kill_action),
     ];
     filter.extend(native);
@@ -4735,11 +3902,7 @@ fn build_socket_family_filter(seal: network::SocketSeal) -> SocketFamilyFilter {
     }
 }
 
-/// Install a seccomp-BPF filter in this process by enabling
-/// `PR_SET_NO_NEW_PRIVS` and loading the filter with the kernel.  This must run
-/// after the namespace/credential setup and before the supervised program
-/// starts, and it must be async-signal-safe (it only calls `prctl(2)` and
-/// `syscall(2)`).
+/// Installs a seccomp-BPF filter in this process after setting `PR_SET_NO_NEW_PRIVS`.
 ///
 /// # Safety
 ///
@@ -4773,11 +3936,8 @@ pub unsafe fn install_socket_family_filter(filter: &SocketFamilyFilter) -> std::
     Ok(())
 }
 
-/// Returns a pointer to the built-in socket-family filter for a seal — the
-/// full `none` seal, or the confined-families seal every other box launches
-/// under.  Used both when launching a box and when re-installing the same
-/// filter during `nsenter` injection (the filter is inherited by children,
-/// not by processes that join the namespaces later).
+/// Returns the built-in filter for the full `none` seal. It is also re-installed during `nsenter`
+/// injection, because a process that joins the namespaces later does not inherit it.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn socket_family_filter_for_none_box() -> &'static SocketFamilyFilter {
@@ -4785,14 +3945,8 @@ pub fn socket_family_filter_for_none_box() -> &'static SocketFamilyFilter {
     FILTER.get_or_init(|| build_socket_family_filter(network::SocketSeal::Full))
 }
 
-/// Returns a pointer to the built-in confined-families socket-family filter:
-/// it admits the families the box's own network namespace confines — unix,
-/// inet, inet6, netlink (the `NETLINK_ROUTE` protocol only), packet — and
-/// refuses the other netlink protocols with `EPROTONOSUPPORT` and every
-/// other family with `EAFNOSUPPORT`, `AF_VSOCK` (the family that reaches the
-/// host whatever network namespace the caller sits in) included, so an
-/// own-address or host-address box keeps its inet sockets and cannot reach
-/// past its namespace.
+/// Returns the built-in confined-families filter: unix, inet, inet6, netlink (`NETLINK_ROUTE`
+/// only) and packet are admitted, and every other family, `AF_VSOCK` included, is refused.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn socket_family_filter_for_confined_families() -> &'static SocketFamilyFilter {
@@ -4800,10 +3954,8 @@ pub fn socket_family_filter_for_confined_families() -> &'static SocketFamilyFilt
     FILTER.get_or_init(|| build_socket_family_filter(network::SocketSeal::ConfinedFamilies))
 }
 
-/// Returns a pointer to the built-in unix-only socket-family filter: it
-/// admits `AF_UNIX` alone and refuses everything else with `EAFNOSUPPORT`.
-/// The fail-closed seal a `none` box runs under wherever it is not in a
-/// fresh network namespace of its own (see [`SocketSeal::in_netns`]).
+/// Returns the built-in unix-only filter, which admits `AF_UNIX` alone. A `none` box runs under
+/// it wherever it is not in a fresh network namespace (see [`SocketSeal::in_netns`]).
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn socket_family_filter_for_unix_only() -> &'static SocketFamilyFilter {
@@ -4811,7 +3963,7 @@ pub fn socket_family_filter_for_unix_only() -> &'static SocketFamilyFilter {
     FILTER.get_or_init(|| build_socket_family_filter(network::SocketSeal::UnixOnly))
 }
 
-/// Returns a pointer to the built-in socket-family filter for `seal`.
+/// Returns the built-in socket-family filter for `seal`.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn socket_family_filter_for_seal(seal: network::SocketSeal) -> &'static SocketFamilyFilter {
@@ -4822,11 +3974,6 @@ pub fn socket_family_filter_for_seal(seal: network::SocketSeal) -> &'static Sock
     }
 }
 
-/// The socket-family filter a box runs under, decided by its plan and by
-/// whether the launch unshares a fresh network namespace for it: the full
-/// `none` seal for [`NetPlan::none`] in that namespace, the unix-only seal
-/// for a `none` plan without one (fail closed, [`SocketSeal::in_netns`]),
-/// and the confined-families seal for every other plan.
 #[cfg(target_os = "linux")]
 fn socket_family_filter_for_plan(
     plan: &network::NetPlan,
@@ -4835,10 +3982,8 @@ fn socket_family_filter_for_plan(
     socket_family_filter_for_seal(plan.seal().in_netns(fresh_netns))
 }
 
-/// Puts the plan's resolver into `<rootfs>/etc/resolv.conf`. The host's is
-/// synthesized only if the rootfs has none; named servers replace whatever is
-/// there, unlinking first because the rootfs is a hardlink farm over the
-/// package cache.
+/// The host's resolver is synthesized only if the rootfs has none. Named servers replace whatever
+/// is there, unlinking first because the rootfs is a hardlink farm over the package cache.
 #[cfg(target_os = "linux")]
 fn write_resolv_conf(rootfs: &Path, resolver: &network::Resolver) -> Result<(), Error> {
     let etc_resolv = rootfs.join("etc").join("resolv.conf");
@@ -4871,30 +4016,17 @@ fn write_resolv_conf(rootfs: &Path, resolver: &network::Resolver) -> Result<(), 
     }
 }
 
-/// Appends the plan's static entries to `<rootfs>/etc/hosts`, preserving
-/// whatever the rootfs ships. The file is replaced rather than appended in
-/// place, unlinking first for the same reason [`write_resolv_conf`] does: the
-/// rootfs is a hardlink farm over the package cache, and an in-place append
-/// would write through the link into the cached package.
+/// Appends the plan's static entries to `<rootfs>/etc/hosts`, keeping what the rootfs ships. The
+/// file is replaced rather than appended to in place, because the rootfs is a hardlink farm over
+/// the package cache and an in-place append would write through the link.
 ///
-/// With `strip_ipv6` set (no IPv6 address in the daemon's namespace, see
-/// [`ipv6_disabled`]), the shipped IPv6 entries are dropped first, even when
-/// the plan carries no entries of its own: a VM guest boots with
-/// `ipv6.disable=1`, but its base image's `/etc/hosts` still maps `localhost`
-/// to `::1`, and a program that binds what the resolver hands back then fails
-/// with `EAFNOSUPPORT`.
+/// With `strip_ipv6` set (see [`ipv6_disabled`]), the shipped IPv6 entries are dropped even when
+/// the plan has no entries: a guest booted with `ipv6.disable=1` still has `localhost` mapped to
+/// `::1` in its base image, and a program that binds that address fails with `EAFNOSUPPORT`.
 ///
-/// Idempotent: `new_container` runs once per task invocation over the same
-/// rootfs, so an entry a previous invocation already wrote is skipped instead
-/// of growing the file a line per exec, and a file that needs no change is
-/// left alone.
-///
-/// The rewrite is atomic: the body is written to a temp file in the same
-/// directory and renamed over the target, so a concurrent writer or reader
-/// never sees a truncated or missing file. Writers within this process are
-/// serialized across the whole read-merge-rename, and each call stages under
-/// its own temp name, so concurrent calls neither collide on the temp nor
-/// drop an entry another call merged in.
+/// Idempotent, because `new_container` runs once per invocation over the same rootfs. The rewrite
+/// is atomic (temp file, then rename), and writers in this process are serialized across the whole
+/// read-merge-rename, each with its own temp name.
 #[cfg(target_os = "linux")]
 fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) -> Result<(), Error> {
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4903,8 +4035,7 @@ fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) ->
     if hosts.is_empty() && !strip_ipv6 {
         return Ok(());
     }
-    // A poisoned lock only means another writer panicked mid-call; the file
-    // on disk is still whole (the rename is atomic), so carry on.
+    // A poisoned lock leaves the file whole because the rename is atomic.
     let _guard = WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4946,13 +4077,10 @@ fn write_hosts(rootfs: &Path, hosts: &[network::HostEntry], strip_ipv6: bool) ->
     written
 }
 
-/// Whether the daemon's own network namespace has no IPv6 address configured.
-/// On Linux this is read from `/proc/net/if_inet6`: the file is absent when the
-/// kernel booted with `ipv6.disable=1`, and empty when IPv6 is compiled in but
-/// turned off by sysctl (`net.ipv6.conf.all.disable_ipv6=1`). An unreadable
-/// `/proc` also counts as disabled on purpose, since stripping only drops the
-/// `::1` lines and keeps the IPv4 `localhost` mapping. On other platforms IPv6
-/// is always assumed available (the caller is Linux-only in practice).
+/// Whether the daemon's own network namespace has no IPv6 address configured. The file
+/// `/proc/net/if_inet6` is absent when the kernel booted with `ipv6.disable=1` and empty when
+/// sysctl turned IPv6 off. An unreadable `/proc` counts as disabled, since stripping only drops the
+/// `::1` lines and keeps the IPv4 `localhost` mapping.
 #[cfg(target_os = "linux")]
 fn ipv6_disabled() -> bool {
     #[cfg(target_os = "linux")]
@@ -4968,10 +4096,8 @@ fn ipv6_disabled() -> bool {
     }
 }
 
-/// Strips the IPv6 entries from a hosts file `body`: a line whose address
-/// parses as IPv6 (`::1`, `ff02::1`, a zoned `fe80::1%eth0`) is dropped, and
-/// an `ip6-*` alias on an IPv4 line is removed while the line's other names
-/// are kept. Comments, blank lines, and every other IPv4 entry survive.
+/// Drops the lines of a hosts file `body` whose address is IPv6, zoned ones included, and the
+/// `ip6-*` aliases on IPv4 lines. Comments, blank lines and other entries survive.
 #[cfg(target_os = "linux")]
 fn strip_ipv6_hosts_entries(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
@@ -5016,9 +4142,7 @@ fn strip_ipv6_hosts_entries(body: &str) -> String {
     out
 }
 
-/// Whether `body` already answers `entry` — a line whose whitespace-separated
-/// fields carry both the address and the name, in tab- or space-separated
-/// form, and whether it was written by this function or shipped by the rootfs.
+/// Whether a line of `body` carries both the address and the name of `entry`.
 #[cfg(target_os = "linux")]
 fn hosts_entry_present(body: &str, entry: &network::HostEntry) -> bool {
     let address = entry.address.to_string();
@@ -5028,11 +4152,9 @@ fn hosts_entry_present(body: &str, entry: &network::HostEntry) -> bool {
     })
 }
 
-/// Test-only: true, with the reason printed, when the test suite runs inside a
-/// minimal box (the daemon seeds `MINIMAL_SESSION_NAME` in every box). A box is
-/// already a sandbox: it has no IPv6 and its seccomp filter and `NoNewPrivs`
-/// refuse the bind remounts, so tests that assert those host capabilities skip
-/// there rather than fail on a setup the box cannot give.
+/// True, with the reason printed, when the suite runs inside a minimal box. A box has no IPv6 and
+/// its seccomp filter and `NoNewPrivs` refuse the bind remounts, so tests of those host
+/// capabilities skip there.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn skip_in_minimal_box(test: &str) -> bool {
     if std::env::var_os("MINIMAL_SESSION_NAME").is_none() {
@@ -5047,12 +4169,6 @@ pub(crate) fn skip_in_minimal_box(test: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// A container's withheld variables leave the environment its commands
-    /// start with while they hold the daemon's default, and every other
-    /// variable stays. A value the person configured under the same name,
-    /// such as their own `PS1`, is not the default and stays too.
-    /// Negative control: matching on the name alone drops the configured
-    /// `PS1`.
     #[cfg(target_os = "linux")]
     #[test]
     fn withheld_names_leave_the_command_environment() {
@@ -5081,9 +4197,6 @@ mod tests {
         );
     }
 
-    /// Two layers ship one path with different bytes: the record names the
-    /// loser, and the winner is the layer whose inode the assembled path
-    /// carries, found in link order.
     #[test]
     fn collision_winner_is_the_layer_whose_inode_the_rootfs_carries() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5126,11 +4239,6 @@ mod tests {
         );
     }
 
-    /// With the cache and the rootfs on different filesystems the link pass
-    /// copies, and a copy has an inode of its own: the winner is then the
-    /// first layer, in link order, that ships the path, named when its file
-    /// is the placed one's bytes. A placed file that is not that layer's has
-    /// no winner among the layers.
     #[test]
     fn collision_winner_of_a_copied_file_is_the_first_layer_that_ships_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5140,7 +4248,6 @@ mod tests {
         for dir in [&b, &c, &rootfs] {
             std::fs::create_dir_all(dir.join(rel.parent().unwrap())).unwrap();
         }
-        // `a` does not ship the path; `b` ships it first, `c` after it
         std::fs::create_dir_all(a.join("usr")).unwrap();
         std::fs::write(b.join(rel), b".TH NODE 1 22").unwrap();
         std::fs::write(c.join(rel), b".TH NODE 1 20, another").unwrap();
@@ -5153,21 +4260,16 @@ mod tests {
             "the first layer to ship the path is the one whose copy stays"
         );
 
-        // the same bytes in a later layer do not make it the winner
         std::fs::write(c.join(rel), b".TH NODE 1 22").unwrap();
         assert_eq!(
             super::collision_winner(&rootfs, &layers, rel),
             Some(b.as_path())
         );
 
-        // what stands in the rootfs is not the first shipper's file
         std::fs::write(rootfs.join(rel), b"placed by something else").unwrap();
         assert_eq!(super::collision_winner(&rootfs, &layers, rel), None);
     }
 
-    /// A copied file above the compare limit, of the same size as the first
-    /// shipper's, is only `Unchecked` by the link pass's comparison: equal
-    /// sizes prove nothing about who placed it, so no layer is named.
     #[test]
     fn collision_winner_of_an_unchecked_copy_names_no_layer() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5177,9 +4279,7 @@ mod tests {
         for dir in [&a, &b, &rootfs] {
             std::fs::create_dir_all(dir.join(rel.parent().unwrap())).unwrap();
         }
-        // sparse files well above the compare limit, so the test writes no
-        // more than a few bytes: `a` ships zeros, `b` ships the path too, and
-        // the placed file is another source's, of equal size, other bytes
+        // Sparse files well above the compare limit, so the test writes only a few bytes.
         let size = 64 << 20;
         std::fs::write(rootfs.join(rel), b"another source").unwrap();
         for dir in [&a, &b, &rootfs] {
@@ -5201,10 +4301,6 @@ mod tests {
         assert_eq!(super::collision_winner(&rootfs, &layers, rel), None);
     }
 
-    /// Two layers ship one path as symlinks to different targets. The link
-    /// pass makes the rootfs symlink anew rather than linking it, so no
-    /// layer shares its inode: the winner is the layer whose link points
-    /// where the placed one does, in link order.
     #[test]
     fn collision_winner_of_a_symlink_is_the_layer_whose_target_the_rootfs_carries() {
         use std::os::unix::fs::symlink;
@@ -5235,12 +4331,8 @@ mod tests {
 
     use super::*;
 
-    /// A refused join of a box's leaf says why on the
-    /// line the launch fails with; any other failure keeps its plain line.
     #[test]
     fn a_refused_leaf_join_carries_a_hint_and_other_errors_do_not() {
-        // EACCES and EPERM (13 and 1, on Linux and macOS alike), as the
-        // join's write returns them.
         for errno in [13, 1] {
             let hint = classifier::join_refusal_hint(&std::io::Error::from_raw_os_error(errno))
                 .expect("a refusal is explained");
@@ -5249,7 +4341,6 @@ mod tests {
                 "the hint names the rule the kernel applied: {hint}"
             );
         }
-        // ENOENT, EBUSY, EINVAL.
         for errno in [2, 16, 22] {
             assert_eq!(
                 classifier::join_refusal_hint(&std::io::Error::from_raw_os_error(errno)),
@@ -5259,10 +4350,6 @@ mod tests {
         }
     }
 
-    /// A copied input is staged under the name it is given, not under the name
-    /// of the file its bytes come from. Without that, a package file declared
-    /// as `link.patch` and read from `files/a.patch` would be staged as
-    /// `a.patch`, and the build that names `link.patch` would not find it.
     #[test]
     fn stage_file_copy_uses_the_given_name_not_the_source_name() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5276,13 +4363,10 @@ mod tests {
             !build.join("a.patch").exists(),
             "staged under the source's name"
         );
-        // The control: a copy given the source's own name is staged under it.
         stage_file_copy(&build, &src, std::ffi::OsStr::new("a.patch")).unwrap();
         assert_eq!(fs::read(build.join("a.patch")).unwrap(), b"payload");
     }
 
-    /// A name that is not one file name is refused, and nothing is written: a
-    /// copy cannot be put outside the working directory.
     #[test]
     fn stage_file_copy_refuses_a_name_that_is_not_one_file_name() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5305,7 +4389,6 @@ mod tests {
         );
     }
 
-    /// A copied input is a new file with the source's bytes and mode.
     #[test]
     fn copy_input_file_copies_bytes_and_mode() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5321,8 +4404,6 @@ mod tests {
         );
     }
 
-    /// An existing destination is left alone, even one that is a hardlink to
-    /// another file: `fs::copy` would truncate it and so rewrite that file.
     #[test]
     fn copy_input_file_never_writes_through_an_existing_entry() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5338,9 +4419,6 @@ mod tests {
     }
     use config::{Config, SandboxMapped};
 
-    /// The daemon's AppArmor remedy names the install step for the
-    /// installed daemon and, on its own line, the loader with `--path` for
-    /// this daemon's own path, so a source-built daemon is covered too.
     #[test]
     fn daemon_apparmor_remedy_names_finalize_install_and_this_binary() {
         let remedy = UsernsRestriction::ApparmorUnconfined.remedy(RemedyTarget::Daemon {
@@ -5364,9 +4442,6 @@ mod tests {
         );
     }
 
-    /// The mip AppArmor remedy is a command the operator pastes, so a data
-    /// dir or binary path with a space stays one shell word, while a plain
-    /// path is shown bare.
     #[test]
     fn mip_apparmor_remedy_quotes_paths_with_spaces() {
         let remedy = UsernsRestriction::ApparmorUnconfined.remedy(RemedyTarget::Mip {
@@ -5391,8 +4466,6 @@ mod tests {
             "a plain path is not quoted: {plain}"
         );
 
-        // The loader's path is built from the data dir, so a space there
-        // (a custom XDG_DATA_HOME) is quoted the same way.
         let spaced_dir = UsernsRestriction::ApparmorUnconfined.remedy(RemedyTarget::Mip {
             bin: "/usr/local/bin/mip",
             data_dir: "/home/me/My Data/minimal",
@@ -5406,11 +4479,8 @@ mod tests {
         );
     }
 
-    // /proc is mounted with nosuid,nodev on essentially every Linux distro;
-    // if either stops showing up we've broken the FsFlags → MountOptions
-    // mapping and a nested sandbox would silently lose those locked flags
-    // again. NOEXEC is also common but skipped here since it's not
-    // universal.
+    // /proc is mounted nosuid,nodev on essentially every Linux distro. NOEXEC is not universal,
+    // so it is not asserted.
     #[cfg(target_os = "linux")]
     #[test]
     fn locked_mount_flags_reads_proc_flags() {
@@ -5426,13 +4496,9 @@ mod tests {
         assert!(opts.is_empty());
     }
 
-    /// A provider that records which operations ran, in order, so the sequence
-    /// itself can be asserted rather than its effects.
     #[derive(Debug, Default)]
     struct Recorder {
         events: std::sync::Mutex<Vec<&'static str>>,
-        /// When set, `attach` fails — the path that must still leave the plan's
-        /// release owed.
         attach_fails: bool,
     }
 
@@ -5474,9 +4540,6 @@ mod tests {
         }
     }
 
-    /// 017-001. A full launch records `plan` then `attach`, nothing between.
-    /// The order is structural: `new_container` takes a `&NetPlan` and `attach`
-    /// takes a [`network::Spawned`], which only a spawned process yields.
     #[tokio::test]
     async fn network_phases_run_in_order() {
         let rec = std::sync::Arc::new(Recorder::default());
@@ -5492,8 +4555,6 @@ mod tests {
         guard.teardown().await;
     }
 
-    /// 017-002. A launch that gives up between plan and attach releases the
-    /// plan exactly once, and a failed attach still leaves the release owed.
     #[tokio::test]
     async fn abandoned_launch_releases_the_plan() {
         let rec = std::sync::Arc::new(Recorder::default());
@@ -5520,10 +4581,6 @@ mod tests {
         );
     }
 
-    /// A process that ended while its namespace was being wired leaves its
-    /// own exit status as the result, and the plan's release has run when the
-    /// attach returns, so the next step's plan cannot overtake it. A failed
-    /// attach of a process that still runs stays a failure.
     #[tokio::test]
     async fn a_process_that_ended_during_attach_is_no_attach_failure() {
         let failing = || {
@@ -5554,8 +4611,6 @@ mod tests {
         assert!(matches!(attached, Ok(Some(_))));
     }
 
-    /// 017-002 sub-requirement: the launch future going away is the one exit a
-    /// caller cannot handle, so the release rides on `Drop`.
     #[tokio::test]
     async fn cancelled_launch_releases_the_plan() {
         let rec = std::sync::Arc::new(Recorder::default());
@@ -5565,12 +4620,9 @@ mod tests {
         assert_eq!(rec.events(), vec!["plan", "abandon"]);
     }
 
-    /// 017-010. The descriptor reaches the provider once: a second take yields
-    /// nothing rather than a second owner of the same fd.
     #[test]
     fn the_tap_descriptor_goes_to_the_provider_once() {
         use std::os::fd::AsRawFd as _;
-        // A pipe end stands in for the tap; any real fd proves ownership moved.
         let (read_end, _write_end) = std::io::pipe().expect("pipe");
         let fd = std::os::fd::OwnedFd::from(read_end);
         let raw = fd.as_raw_fd();
@@ -5584,10 +4636,6 @@ mod tests {
         assert!(network::Spawned::new(7).take_tap_fd().is_none());
     }
 
-    /// 017-004. Both ways a sandbox process starts — the invocation path
-    /// ([`Sandbox::plan_launch`]) and the caller-spawn path `minimald` uses
-    /// ([`PlannedLaunch::begin`]) — reach the same provider through one
-    /// sequence; with no provider, both plan from the sandbox's own config.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn both_spawn_paths_apply_the_network() {
@@ -5632,8 +4680,6 @@ mod tests {
         }
     }
 
-    /// 017-007. A plan with tap parameters isolates, however it was built:
-    /// `NetPlan` has no constructor that pairs a tap with a shared namespace.
     #[test]
     fn a_tap_plan_always_isolates() {
         assert!(network::NetPlan::isolated_with_tap(tap_spec()).isolates_netns());
@@ -5645,10 +4691,6 @@ mod tests {
         assert!(network::NetPlan::host().tap().is_none());
     }
 
-    /// 017-006, for the plans the sandbox layer handles by itself: a shared
-    /// namespace gets no tap and the host's resolver only when asked; an
-    /// isolated one gets no tap and no resolver; a resolver the plan names is
-    /// kept. The mode half is `minimald::net::provider`.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_mode_bounds_the_network_access() {
@@ -5675,7 +4717,6 @@ mod tests {
         assert_eq!(plan_for(own_ip, true).resolver(), &named);
     }
 
-    /// The plan's resolver is what reaches `/etc/resolv.conf`.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_plan_names_the_resolver_the_rootfs_gets() {
@@ -5707,10 +4748,6 @@ mod tests {
         );
     }
 
-    /// NET-003: a host-address box resolves `host.min.internal` through a
-    /// static `/etc/hosts` entry — the plan carries it and the container build
-    /// writes it, keeping whatever the rootfs ships and leaving the hardlinked
-    /// package cache untouched.
     #[cfg(target_os = "linux")]
     #[test]
     fn hosts_entry_names_host_min_internal() {
@@ -5732,7 +4769,6 @@ mod tests {
         let rootfs = tmp.path();
         let etc_hosts = rootfs.join("etc").join("hosts");
         fs::create_dir_all(rootfs.join("etc")).unwrap();
-        // The rootfs's hosts file is hardlinked from the package cache.
         let cache = tmp.path().join("package-etc-hosts");
         fs::write(&cache, "127.0.0.1\tlocalhost\n").unwrap();
         fs::hard_link(&cache, &etc_hosts).unwrap();
@@ -5743,8 +4779,6 @@ mod tests {
             "127.0.0.1\tlocalhost\n127.0.0.1\thost.min.internal\n",
             "shipped content kept, entry appended"
         );
-        // `new_container` runs once per task invocation on the same rootfs, so
-        // a second write over an already-present entry must not duplicate it.
         write_hosts(rootfs, hosts, false).unwrap();
         assert_eq!(
             fs::read_to_string(&etc_hosts).unwrap(),
@@ -5758,10 +4792,6 @@ mod tests {
         );
     }
 
-    /// A VM guest boots with `ipv6.disable=1`, but its base image's
-    /// `/etc/hosts` still ships IPv6 entries. Stripping them keeps resolvers
-    /// from handing out `::1` for `localhost`, which makes programs fail with
-    /// `EAFNOSUPPORT`. IPv4 entries, comments, and blank lines survive.
     #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_drops_only_ipv6() {
@@ -5781,8 +4811,6 @@ ff02::2\tip6-allrouters
         );
     }
 
-    /// A bare `::1 localhost` line carries no `ip6-*` alias, so only parsing
-    /// the address as IPv6 catches it; zoned link-local addresses go too.
     #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_drops_bare_v6_addresses() {
@@ -5794,8 +4822,6 @@ ff02::2\tip6-allrouters
         );
     }
 
-    /// An `ip6-*` alias on an IPv4 line goes, but the line's other names stay:
-    /// dropping the whole line would lose the IPv4 `localhost` mapping.
     #[cfg(target_os = "linux")]
     #[test]
     fn strip_ipv6_hosts_entries_keeps_ipv4_names_beside_ip6_aliases() {
@@ -5807,8 +4833,6 @@ ff02::2\tip6-allrouters
         );
     }
 
-    /// A plan with no entries of its own still has the shipped IPv6 entries
-    /// stripped, and an unchanged file is not rewritten.
     #[cfg(target_os = "linux")]
     #[test]
     fn write_hosts_strips_ipv6_without_plan_entries() {
@@ -5847,8 +4871,6 @@ ff02::2\tip6-allrouters
         );
     }
 
-    /// Concurrent `write_hosts` calls over one rootfs keep the shipped lines
-    /// and every call's entry, and none fails on a shared temp file.
     #[cfg(target_os = "linux")]
     #[test]
     fn write_hosts_concurrent_writers_lose_nothing() {
@@ -5890,8 +4912,6 @@ ff02::2\tip6-allrouters
         assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
     }
 
-    /// 017-011. A host that cannot make the namespace the plan needs fails the
-    /// launch rather than handing back the host's network.
     #[cfg(target_os = "linux")]
     #[test]
     fn no_namespace_support_fails_closed() {
@@ -5910,8 +4930,6 @@ ff02::2\tip6-allrouters
         assert!(!isolation_decision(&network::NetPlan::host(), false).unwrap());
     }
 
-    /// The Ubuntu 24.04+ default: restriction sysctl on, daemon unconfined —
-    /// the one case the AppArmor profile exists to fix.
     #[cfg(target_os = "linux")]
     #[test]
     fn userns_restricted_and_unconfined_is_diagnosed() {
@@ -5924,8 +4942,6 @@ ff02::2\tip6-allrouters
         assert_eq!(got, Some(UsernsRestriction::ApparmorUnconfined));
     }
 
-    /// With the minimald profile attached the label is no longer bare
-    /// `unconfined`, so the restriction does not bind — no warning.
     #[cfg(target_os = "linux")]
     #[test]
     fn userns_restricted_but_confined_is_clear() {
@@ -5938,8 +4954,6 @@ ff02::2\tip6-allrouters
         assert_eq!(got, None);
     }
 
-    /// Root is exempt from the AppArmor restriction (the in-guest microVM
-    /// daemon runs as root and must stay silent).
     #[cfg(target_os = "linux")]
     #[test]
     fn userns_restricted_but_root_is_clear() {
@@ -5952,8 +4966,6 @@ ff02::2\tip6-allrouters
         assert_eq!(got, None);
     }
 
-    /// Most distros: the restriction sysctl reads 0 (or does not exist on
-    /// non-AppArmor kernels) — unconfined is fine.
     #[cfg(target_os = "linux")]
     #[test]
     fn userns_unrestricted_is_clear() {
@@ -5968,8 +4980,6 @@ ff02::2\tip6-allrouters
         }
     }
 
-    /// A zero or missing user-namespace quota means no sandbox can start at
-    /// all, root or not, regardless of AppArmor.
     #[cfg(target_os = "linux")]
     #[test]
     fn userns_zero_or_missing_quota_is_disabled() {
@@ -5979,9 +4989,6 @@ ff02::2\tip6-allrouters
         }
     }
 
-    /// An unreadable label on a kernel that enforces the restriction means no
-    /// profile is attached: the kernel treats that as unconfined, so the probe
-    /// must as well.
     #[cfg(target_os = "linux")]
     #[test]
     fn userns_restricted_with_unreadable_label_is_diagnosed() {
@@ -5989,8 +4996,6 @@ ff02::2\tip6-allrouters
         assert_eq!(got, Some(UsernsRestriction::ApparmorUnconfined));
     }
 
-    /// A program that prints its working directory on one line, then copies
-    /// its stdin to its stdout when its one argument is `stdin`.
     #[cfg(target_os = "linux")]
     const CWD_PROBE_C: &str = r#"
 #include <stdio.h>
@@ -6036,11 +5041,6 @@ int main(int argc, char **argv) {
         })
     }
 
-    /// The options of `run_with_cancel` reach the command that each
-    /// invocation builds. Every command starts in the run's working
-    /// directory. Only the first command takes the stdin slot, and it is the
-    /// slot the caller gave. This test builds commands and spawns nothing, so
-    /// it needs no user namespace and runs on every Linux host.
     #[cfg(target_os = "linux")]
     #[test]
     fn run_with_cancel_starts_in_the_given_dir_on_each_built_command() {
@@ -6088,10 +5088,6 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// `run_with_cancel` starts every invocation in the run's working
-    /// directory, and gives the first one a stdin pipe through its slot. The
-    /// later invocation reads no stdin. An inherit_cwd task and a task that
-    /// forwards its stdin run through this one path.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_with_cancel_starts_in_the_given_dir() {
@@ -6172,7 +5168,6 @@ int main(int argc, char **argv) {
             String::from_utf8_lossy(&err),
         );
 
-        // Only a cancellation token: the sandbox's own working directory.
         let mut out = Vec::new();
         sandbox
             .run_with_cancel(
@@ -6189,14 +5184,11 @@ int main(int argc, char **argv) {
             String::from_utf8_lossy(&out),
         );
 
-        // The spawn hook is told each invocation's container, and what it
-        // returns is dropped once that invocation is done.
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u32, bool)>::new()));
         let (hook_seen, dropped) = (seen.clone(), std::sync::Arc::new(()));
         let held = dropped.clone();
         let options = RunOptions {
             on_spawn: Some(Box::new(move |pid| {
-                // A second strong count while the previous one is held.
                 let overlapping = std::sync::Arc::strong_count(&held) > 2;
                 hook_seen.lock().unwrap().push((pid, overlapping));
                 Ok(Box::new(held.clone()) as Box<dyn std::any::Any + Send>)
@@ -6225,8 +5217,6 @@ int main(int argc, char **argv) {
             "nothing the hook returned outlives the run"
         );
 
-        // A hook that refuses ends the run: the refused container is killed
-        // and no later invocation starts.
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = calls.clone();
         let options = RunOptions {
@@ -6253,8 +5243,6 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// A network whose teardown notes whether the spawn hook's value for that
-    /// invocation was already dropped: `live` counts the values held.
     #[cfg(target_os = "linux")]
     #[derive(Debug)]
     struct TeardownProbe {
@@ -6262,7 +5250,6 @@ int main(int argc, char **argv) {
         seen: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
     }
 
-    /// What the probe's spawn hook returns: counted in `live` while held.
     #[cfg(target_os = "linux")]
     struct LiveRecord(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
@@ -6302,10 +5289,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    /// Once an invocation's container is reaped its pid is free for another
-    /// process, so the run drops what the spawn hook returned before the
-    /// network teardown awaits. A stop that reads the record then never
-    /// signals a reaped pid.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reaped_invocation_leaves_no_record_before_its_teardown() {
@@ -6386,8 +5369,6 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// A program that writes one line, closes its stdout and stderr, and
-    /// then waits for a release that never comes: only a signal ends it.
     #[cfg(target_os = "linux")]
     const WRITE_CLOSE_LINGER_C: &str = r#"
 #include <stdio.h>
@@ -6402,7 +5383,6 @@ int main(void) {
 }
 "#;
 
-    /// A writer whose every write fails.
     #[cfg(target_os = "linux")]
     struct FailingWriter;
 
@@ -6431,8 +5411,6 @@ int main(void) {
         }
     }
 
-    /// What the spawn hook returns in the output-error test: when dropped,
-    /// it notes whether the invocation's process still existed.
     #[cfg(target_os = "linux")]
     struct PidRecord {
         pid: u32,
@@ -6447,10 +5425,6 @@ int main(void) {
         }
     }
 
-    /// A run whose output writer fails ends the invocation's process and
-    /// reaps it before it drops what the spawn hook returned, then returns
-    /// the writer's error. The hook's value is held while the process can be
-    /// signalled, and a process that closed its output can still run.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_output_error_reaps_the_invocation_before_it_drops_the_hook_value() {
@@ -6507,10 +5481,8 @@ int main(void) {
             })),
             ..RunOptions::default()
         };
-        // The program never exits on its own, so the run returns only if its
-        // cleanup ends it. The watchdog fails a stalled run instead of
-        // hanging: the dropped run never reaped the program, so its pid is
-        // still the program's, and the watchdog kills it.
+        // The program never exits on its own, so the run returns only if its cleanup ends it. The
+        // watchdog kills it, because a stalled run never reaped it and its pid is still its own.
         let run = sandbox.run_with_cancel(
             vec![Invocation {
                 executable: "/usr/bin/linger".to_string(),
@@ -6542,10 +5514,8 @@ int main(void) {
         );
     }
 
-    /// Creates a tempdir with the `synth/usr/` structure required by
-    /// `Sandbox::new`. The `synth/` dir is hardlinked into the rootfs;
-    /// `usr/` must be present so the subsequent `usr/lib64 → lib` symlink
-    /// step can succeed.
+    /// Creates a tempdir with the `synth/usr/` structure `Sandbox::new` requires: `usr/` must
+    /// exist for the `usr/lib64 → lib` symlink step.
     fn make_base_with_synth() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::TempDir::new().unwrap();
         let base = tmp.path().to_path_buf();
@@ -6553,8 +5523,6 @@ int main(void) {
         (tmp, base)
     }
 
-    /// NET-155: a sandbox with no rootfs of its own, as a build box's fetch
-    /// process has, starts: it has no `usr/` to link inside.
     #[test]
     fn sandbox_new_takes_a_rootfs_with_no_usr() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -6566,9 +5534,6 @@ int main(void) {
         assert!(!base.join("rootfs").join("usr").exists());
     }
 
-    /// `Sandbox::new` must reject a `SandboxMapped::File` entry in `config.rootfs`
-    /// with `Error::MappedFile`. Files cannot be hardlinked at the rootfs level —
-    /// only directories are valid rootfs entries.
     #[test]
     fn sandbox_new_rejects_mapped_file_in_rootfs() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -6583,9 +5548,6 @@ int main(void) {
         );
     }
 
-    /// A build that fails after its directory was created leaves nothing
-    /// behind: `Sandbox::new` rejecting a file in the rootfs comes after
-    /// `Config::build` made the directory and its synth config.
     #[tokio::test]
     async fn a_failed_build_removes_its_directory() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -6600,9 +5562,6 @@ int main(void) {
         assert!(left.is_empty(), "left behind: {left:?}");
     }
 
-    /// When no explicit `state_dir` is configured, `Sandbox::new` derives it
-    /// as `base_dir/state`. The caller relies on this to bind-mount `/state`
-    /// into the container at the correct host path.
     #[test]
     #[cfg(target_os = "linux")]
     fn sandbox_new_derives_state_dir_from_base() {
@@ -6616,9 +5575,6 @@ int main(void) {
         );
     }
 
-    /// When an explicit `state_dir` is supplied via `Config::with_state_dir`,
-    /// `Sandbox::new` must store that path verbatim so the container bind-mounts
-    /// the caller's chosen directory rather than an auto-generated one.
     #[test]
     #[cfg(target_os = "linux")]
     fn sandbox_new_honours_explicit_state_dir() {
@@ -6633,10 +5589,8 @@ int main(void) {
         );
     }
 
-    /// Runs a classic BPF seccomp program over one synthetic `seccomp_data`
-    /// and returns the action it terminates with.  Supports exactly the
-    /// opcodes [`build_socket_family_filter`] emits: `LD|W|ABS`, `JMP|JEQ|K`,
-    /// `JMP|JGE|K`, and `RET|K`.
+    /// Runs a classic BPF seccomp program over one synthetic `seccomp_data` and returns its action.
+    /// It supports only the opcodes [`build_socket_family_filter`] emits.
     #[cfg(target_os = "linux")]
     fn run_seccomp_program(
         program: &[libc::sock_filter],
@@ -6651,8 +5605,6 @@ int main(void) {
             pc += 1;
             let code = u32::from(insn.code);
             if code == libc::BPF_LD | libc::BPF_W | libc::BPF_ABS {
-                // Offsets into `struct seccomp_data`: nr, arch, and the low
-                // words of args[0] and args[2].
                 acc = match insn.k {
                     0 => nr,
                     4 => arch,
@@ -6672,12 +5624,8 @@ int main(void) {
         }
     }
 
-    /// The sockets the filter's live-kernel behaviour is probed for, in the
-    /// order the probe child reports them: one `socket()` per entry, with the
-    /// family, type, and protocol the probe passes, and whether the seals
-    /// under test admit it.  The netlink probes cover the seal's protocol
-    /// split — `NETLINK_ROUTE` is admitted, the host-global audit, connector,
-    /// and uevent protocols are not.
+    /// One `socket()` probe per entry, in the order the probe child reports them: name, family,
+    /// type, protocol, and whether the seals under test admit it.
     #[cfg(target_os = "linux")]
     const PROBED_SOCKETS: [(&str, i32, i32, i32, bool); 8] = [
         ("AF_UNIX", libc::AF_UNIX, libc::SOCK_STREAM, 0, true),
@@ -6714,10 +5662,6 @@ int main(void) {
         ),
     ];
 
-    /// Probes [`PROBED_SOCKETS`] in a forked child, installing the given
-    /// production filter first when one is supplied, and returns one errno
-    /// byte per probe: `0` when the child created that socket, the raw errno
-    /// otherwise.
     #[cfg(target_os = "linux")]
     fn probe_socket_families_in_child(
         filter: Option<&'static SocketFamilyFilter>,
@@ -6739,15 +5683,11 @@ int main(void) {
         })
     }
 
-    /// Runs `probe` in a forked child, installing the given production
-    /// filter first when one is supplied, and returns the report the child
-    /// wrote back.
+    /// Runs `probe` in a forked child, after installing the given filter if any, and returns the
+    /// report the child wrote back.
     ///
-    /// The child runs only async-signal-safe calls between the fork and its
-    /// `_exit` (`prctl`, the raw `seccomp` syscall, `socket`, `close`, `write`,
-    /// `_exit`), matching the pre-exec environment the production filter is
-    /// installed in; the parent owns every assertion, so a failure is reported
-    /// with the test's own messages rather than a bare child exit code.
+    /// The child runs only async-signal-safe calls between the fork and its `_exit`, matching the
+    /// pre-exec environment the filter is installed in. The parent owns every assertion.
     #[cfg(target_os = "linux")]
     fn probe_in_child<const N: usize>(
         filter: Option<&'static SocketFamilyFilter>,
@@ -6768,15 +5708,12 @@ int main(void) {
             return Err(std::io::Error::last_os_error());
         }
         if pid == 0 {
-            // Child: the production filter, then the probe's report.
             // SAFETY: the descriptors are the pipe's own ends.
             unsafe { libc::close(fds[0]) };
             if let Some(filter) = filter {
                 // SAFETY: the filter is the `&'static` the process-wide
                 // OnceLock owns, valid and immutable for the child's lifetime.
                 if unsafe { install_socket_family_filter(filter) }.is_err() {
-                    // Distinguishable in the parent's failure message: no
-                    // install, no probe. This host cannot install the seal.
                     unsafe { libc::_exit(127) };
                 }
             }
@@ -6788,7 +5725,6 @@ int main(void) {
                 libc::_exit(0);
             }
         }
-        // Parent: drain the report, then reap the child.
         // SAFETY: the write end is the parent's to close.
         unsafe { libc::close(fds[1]) };
         let mut filled = 0;
@@ -6828,27 +5764,6 @@ int main(void) {
         Ok(report)
     }
 
-    /// NET-038. The none-box filter refuses `AF_VSOCK` sockets (which bypass the
-    /// network namespace) while still allowing the local `AF_UNIX` sockets the
-    /// sandbox's own minenv socket depends on and the `AF_INET`/`AF_INET6`
-    /// sockets the box's own loopback needs, leaves every other syscall alone,
-    /// admits the 32-bit compat ABI under the same family rules as the native
-    /// ABI, and kills a caller on a truly foreign ABI rather than letting it
-    /// through.  The production runtime effect is proved by
-    /// `network_none_blocks_all_outside_sockets` in the minimald root integration
-    /// harness; this unit test evaluates the program
-    /// [`build_socket_family_filter`] produces and installs the production
-    /// filter against the live kernel this test runs on, so the shipped BPF is
-    /// exercised by real `socket(2)` calls on every host that runs the suite,
-    /// not only where the root harness can.
-    /// Every plan carries a seal, and only the none plan's refuses the
-    /// families it does not need: every other plan's box is sealed to the
-    /// families its own namespace confines, so it keeps the inet sockets an
-    /// own-address or host-address box exists to open (see
-    /// `every_box_refuses_namespace_bypass_families`). An isolated
-    /// plan without a tap is also what an own-address box starts from inside
-    /// a microVM, where the daemon moves the tap in after spawn; giving it
-    /// the none seal would refuse the `AF_INET` sockets that box needs.
     #[test]
     fn each_plan_carries_its_socket_seal() {
         assert!(network::NetPlan::none().blocks_outside_sockets());
@@ -6896,10 +5811,6 @@ int main(void) {
         );
     }
 
-    /// The fail-closed gate on the none seal: it admits inet and netlink only
-    /// because the box's own fresh network namespace confines them, so
-    /// wherever the box is not in one it falls back to `AF_UNIX` alone, and
-    /// no other seal moves.
     #[test]
     fn none_seal_relaxes_only_inside_a_fresh_netns() {
         use network::SocketSeal;
@@ -6919,9 +5830,6 @@ int main(void) {
         assert_eq!(SocketSeal::UnixOnly.to_string(), "unix-only");
     }
 
-    /// The gate as the launch applies it: the filter a none plan gets with
-    /// no fresh netns refuses inet, inet6 and netlink and admits unix alone;
-    /// inside one, the relaxed none seal admits them.
     #[cfg(target_os = "linux")]
     #[test]
     fn none_plan_without_fresh_netns_gets_the_unix_only_filter() {
@@ -6980,10 +5888,6 @@ int main(void) {
         assert_eq!(run(libc::AF_VSOCK), refuse);
     }
 
-    /// No seal admits `AF_VSOCK`: a box, in any network mode, cannot open
-    /// a vsock socket, so the VM host's guest-to-host doors (the guest
-    /// daemon's telemetry port) hear from the guest daemon
-    /// alone.
     #[cfg(target_os = "linux")]
     #[test]
     fn no_seal_admits_af_vsock() {
@@ -7001,11 +5905,8 @@ int main(void) {
         }
     }
 
-    /// The refusal itself, not only the family list: every seal's filter
-    /// answers `socket(AF_VSOCK, ..)` with `EAFNOSUPPORT`, the
-    /// `ConfinedFamilies` seal the isolated and host plans run under as well
-    /// as the `none` plan's. The guest telemetry door in `minvmd` trusts a
-    /// vsock connection as the guest daemon's on this.
+    /// Every seal's filter answers `socket(AF_VSOCK, ..)` with `EAFNOSUPPORT`, because `minvmd`
+    /// trusts a vsock connection as the guest daemon's.
     #[cfg(target_os = "linux")]
     #[test]
     fn every_seal_refuses_a_vsock_socket() {
@@ -7039,11 +5940,6 @@ int main(void) {
             "a none plan must block outside sockets"
         );
 
-        // The provider is the consumer-facing surface: `network_for` maps every
-        // no-net consumer — a `--network none` session's interactive box and a
-        // no-net task's sandbox alike (`task_network` goes through the same
-        // mapping) — to `NoNet`, so pinning that its plan seals is pinning the
-        // task path, not just the session path.
         let no_net = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("building a current-thread runtime for the provider pin")
@@ -7064,8 +5960,6 @@ int main(void) {
         let run = |nr: i64, arch: u32, arg0: u32| {
             run_seccomp_program(&filter.program, nr as u32, arch, arg0, 0)
         };
-        // The same program judged with the netlink protocol as arg2: the
-        // socket(2) protocol argument the live kernel passes.
         let run_proto = |nr: i64, arch: u32, family: i32, protocol: i32| {
             run_seccomp_program(
                 &filter.program,
@@ -7078,7 +5972,7 @@ int main(void) {
         let refuse = libc::SECCOMP_RET_ERRNO | (libc::EAFNOSUPPORT as u32);
         let proto_refuse = libc::SECCOMP_RET_ERRNO | (libc::EPROTONOSUPPORT as u32);
         let enosys = libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32);
-        // AUDIT_ARCH_S390: a truly foreign arch the filter must still kill.
+        // AUDIT_ARCH_S390: a foreign arch the filter must kill.
         const FOREIGN_ARCH: u32 = 0x8000_0016;
 
         assert_eq!(
@@ -7096,9 +5990,6 @@ int main(void) {
             libc::SECCOMP_RET_ALLOW,
             "socket(AF_UNIX) must stay allowed"
         );
-        // Netlink is admitted for the route protocol alone; the host-global
-        // audit, connector, and uevent protocols get the kernel's answer for
-        // a protocol it does not provide, not the refused-family errno.
         for protocol in [
             libc::NETLINK_AUDIT,
             libc::NETLINK_CONNECTOR,
@@ -7120,7 +6011,6 @@ int main(void) {
             libc::SECCOMP_RET_ALLOW,
             "socket(AF_NETLINK, NETLINK_ROUTE) must stay allowed"
         );
-        // The compat ABI judges the netlink protocol under the same rule.
         let compat_socket = i64::from(COMPAT_SYS_SOCKET);
         assert_eq!(
             run_proto(
@@ -7142,8 +6032,6 @@ int main(void) {
             libc::SECCOMP_RET_ALLOW,
             "the compat ABI must keep NETLINK_ROUTE allowed"
         );
-        // socketpair(2) carries its protocol in the same argument, so it is
-        // judged by the same netlink rule as socket(2).
         assert_eq!(
             run_proto(
                 libc::SYS_socketpair,
@@ -7164,8 +6052,6 @@ int main(void) {
             libc::SECCOMP_RET_ALLOW,
             "socketpair(AF_NETLINK, NETLINK_ROUTE) must reach the kernel"
         );
-        // Only the netlink entry reads the protocol: an inet socket with an
-        // explicit protocol stays allowed.
         assert_eq!(
             run_proto(
                 libc::SYS_socket,
@@ -7181,8 +6067,6 @@ int main(void) {
             libc::SECCOMP_RET_ALLOW,
             "a syscall that creates no socket must stay allowed"
         );
-        // The compat ABI is admitted under the same family rules as native,
-        // judged against its own syscall numbers.
         let compat_socketpair = i64::from(COMPAT_SYS_SOCKETPAIR);
         assert_eq!(
             run(compat_socket, COMPAT_AUDIT_ARCH, libc::AF_VSOCK as u32),
@@ -7231,7 +6115,6 @@ int main(void) {
             libc::SECCOMP_RET_ALLOW,
             "socketcall(SYS_CONNECT) must stay allowed on the compat ABI"
         );
-        // A truly foreign arch is still killed.
         assert_eq!(
             run(libc::SYS_socket, FOREIGN_ARCH, libc::AF_VSOCK as u32),
             libc::SECCOMP_RET_KILL_PROCESS,
@@ -7248,15 +6131,9 @@ int main(void) {
             "an x32 caller must be killed, not allowed"
         );
 
-        // The program above is what ships; these probes run the shipped
-        // filter against the kernel this test executes on, exactly the way a
-        // none-box child experiences it: install via `prctl` + `seccomp`,
-        // then call `socket(2)` for real.  A control child runs unfiltered,
-        // so a family the kernel itself cannot create (no AF_VSOCK driver,
-        // say) is told apart from one the filter refused.
-        //
-        // Everything above runs the program in a simulator, so it runs in a
-        // box too. Only the live probes skip there: the box has no IPv6.
+        // Live probes install the filter in a child and call `socket(2)`. An unfiltered control
+        // child tells a family the kernel cannot create (no AF_VSOCK driver) from one the filter
+        // refused. They skip in a box, which has no IPv6.
         if crate::skip_in_minimal_box("none_plan_refuses_vsock_family") {
             return;
         }
@@ -7298,10 +6175,6 @@ int main(void) {
                 "the filter must refuse {name} with EPROTONOSUPPORT"
             );
         }
-        // Where the control child could create the socket at all, the filter
-        // is what refused it; where the kernel never could, the refusal above
-        // matches what the kernel already answers and says so, so a missing
-        // driver on the host is never mistaken for the seal working.
         for (i, &(name, .., admitted)) in PROBED_SOCKETS.iter().enumerate() {
             if !admitted && unfiltered[i] != 0 {
                 eprintln!(
@@ -7313,26 +6186,9 @@ int main(void) {
         }
     }
 
-    /// Every box refuses the socket families its network namespace does not
-    /// confine, whatever its network mode.  The plan picks the seal — the
-    /// full `none` seal for [`NetPlan::none`], the confined-families seal for
-    /// every other plan — and the seal picks the filter.  Both are
-    /// allowlists: the none seal admits the families its own network
-    /// namespace confines (`AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK`
-    /// with `NETLINK_ROUTE` only);
-    /// the confined-families seal adds `AF_PACKET` (refused by the missing
-    /// `CAP_NET_RAW` no box holds, not by this filter).  Both
-    /// refuse `AF_VSOCK` — the family that reaches the host whatever
-    /// namespace the caller sits in — along with every other family outside
-    /// their lists, without needing any of them named: the simulated
-    /// families below include `AF_BLUETOOTH` and `AF_ALG`, refused because
-    /// the allowlist does not carry them.  The confined seal's program is
-    /// what ships; these probes run the shipped filter against the kernel
-    /// this test executes on, exactly the way a host-address or own-address
-    /// box experiences it: install via `prctl` + `seccomp`, then call
-    /// `socket(2)` for real.  A control child runs unfiltered, so a family
-    /// the kernel itself cannot create (no AF_VSOCK driver, say) is told
-    /// apart from one the filter refused.
+    /// Every plan's seal refuses `AF_VSOCK` and every family outside its allowlist, whatever the
+    /// network mode. The confined-families seal also admits `AF_PACKET`, which the missing
+    /// `CAP_NET_RAW` refuses instead of this filter.
     #[cfg(target_os = "linux")]
     #[test]
     fn every_box_refuses_namespace_bypass_families() {
@@ -7399,8 +6255,6 @@ int main(void) {
                 libc::SECCOMP_RET_ALLOW,
                 "{name}: a syscall that creates no socket must stay allowed"
             );
-            // The compat ABI runs under the same seal, judged against its
-            // own syscall numbers.
             let compat_socket = i64::from(COMPAT_SYS_SOCKET);
             let compat_socketpair = i64::from(COMPAT_SYS_SOCKETPAIR);
             assert_eq!(
@@ -7425,12 +6279,7 @@ int main(void) {
                 libc::SECCOMP_RET_ALLOW,
                 "{name}: a box must keep compat inet6 sockets"
             );
-            // The allowlist is what meets "every family the namespace does
-            // not confine" without enumerating it: a family outside the
-            // list is refused whatever it is, the bypass families the old
-            // denylist named beside AF_VSOCK included.  The family numbers
-            // are cast where they are known-positive constants, the same
-            // shape the seal's admitted list uses.
+            // A family outside the allowlist is refused whatever it is, without being named.
             const BYPASSED_FAMILIES: [u32; 2] = [libc::AF_BLUETOOTH as u32, libc::AF_ALG as u32];
             for bypassed in BYPASSED_FAMILIES {
                 assert_eq!(
@@ -7479,7 +6328,6 @@ int main(void) {
                      the namespace"
                 );
             }
-            // The compat ABI judges the netlink protocol under the same rule.
             assert_eq!(
                 run_proto(
                     compat_socket,
@@ -7517,14 +6365,8 @@ int main(void) {
             }
         }
 
-        // The confined-families seal, against the live kernel: the shipped
-        // filter is installed in a forked child and every probed family is
-        // asked for for real, with the unfiltered control child from above as
-        // the witness for what the kernel could do on its own.
-        //
-        // The per-plan loop above runs the programs in a simulator, so it
-        // runs in a box too. Only the live probes skip there: the box has no
-        // IPv6.
+        // Live probes of the confined-families filter, with an unfiltered control child as the
+        // witness. They skip in a box, which has no IPv6.
         if crate::skip_in_minimal_box("every_box_refuses_namespace_bypass_families") {
             return;
         }
@@ -7580,14 +6422,8 @@ int main(void) {
         }
     }
 
-    /// NET-137's io_uring clause.  Since Linux 5.19 an `IORING_OP_SOCKET`
-    /// creates a socket without passing through `socket(2)`, so the family
-    /// rule above never sees it; every seal therefore refuses the ring
-    /// itself — `io_uring_setup(2)` answers `ENOSYS`, as a kernel without
-    /// io_uring would — on the native and the compat ABI alike, while the
-    /// syscalls around it stay untouched.  The shipped filters are then
-    /// installed against the live kernel, with an unfiltered control child
-    /// as the witness for what the kernel answers on its own.
+    /// Since Linux 5.19 an `IORING_OP_SOCKET` creates a socket without `socket(2)`, so every seal
+    /// refuses `io_uring_setup(2)` with `ENOSYS`, on the native and the compat ABI alike.
     #[cfg(target_os = "linux")]
     #[test]
     fn box_io_uring_socket_refused() {
@@ -7618,10 +6454,8 @@ int main(void) {
             );
         }
 
-        // One io_uring_setup(2) per child, a single-entry ring with zeroed
-        // parameters: `0` when the kernel built the ring, the errno
-        // otherwise.  The parameter block is `struct io_uring_params`, 120
-        // bytes, which the kernel reads and writes back.
+        // One single-entry io_uring_setup(2) per child: `0` when the kernel built the ring, the
+        // errno otherwise.
         fn probe_io_uring() -> [u8; 1] {
             let mut params = [0u64; 15];
             // SAFETY: `io_uring_setup(2)` reads and writes the 120-byte
@@ -7659,9 +6493,7 @@ int main(void) {
         }
     }
 
-    /// After a successful `Sandbox::new`, the minenv Unix socket must be connectable.
-    /// This exercises the channel listener thread: if the thread failed to bind or
-    /// is not running, the connect call would fail.
+    /// The minenv Unix socket is connectable after `Sandbox::new`.
     #[test]
     fn sandbox_new_minenv_socket_is_connectable() {
         use std::os::unix::net::UnixStream;
@@ -7672,15 +6504,9 @@ int main(void) {
         UnixStream::connect(&sock).expect("minenv_sock should be connectable after Sandbox::new");
     }
 
-    /// A `BoundDir` (task) sandbox configured with a nested working directory
-    /// and a mix of file and directory mappings must construct successfully and
-    /// come up fully operational. This drives the `WdSetup::BoundDir` arm of
-    /// `Sandbox::new` — shadow-cwd creation and the fs-mapping target loop —
-    /// which every other constructor test (all `Isolated`) leaves unexercised.
-    /// The asserted contract mirrors the `Isolated` socket test: `new` returns
-    /// `Ok` and the minenv socket is connectable, proving the constructor ran to
-    /// completion for a bound-dir config rather than panicking or erroring in
-    /// the bound-dir branch.
+    /// A `BoundDir` sandbox with a nested working directory and file and directory mappings
+    /// constructs and comes up. It is the only constructor test that reaches the
+    /// `WdSetup::BoundDir` arm of `Sandbox::new`.
     #[test]
     fn sandbox_new_accepts_bound_dir_with_file_and_dir_mappings() {
         use std::os::unix::net::UnixStream;
@@ -7709,11 +6535,10 @@ int main(void) {
             .expect("minenv_sock should be connectable after a bound-dir Sandbox::new");
     }
 
-    /// inbox#1152's wiring: in a session layout, no mapping whose source or
-    /// mount point is in the home or the workbench reaches hakoniwa's mount
-    /// list by that path. The container carries them for the pre-exec
-    /// closure instead, and hakoniwa binds the one from outside the trees
-    /// only onto its stage.
+    /// In a session layout, no mapping whose source or mount point is in the home or the
+    /// workbench reaches hakoniwa's mount list by that path. The container carries them for the
+    /// pre-exec closure instead, and hakoniwa binds the one from outside the trees only onto its
+    /// stage.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_session_tree_patch_never_reaches_hakoniwas_mount_list() {
@@ -7778,12 +6603,10 @@ int main(void) {
         );
     }
 
-    /// inbox#1152, the daemon's side: a mapping it must create in the
-    /// session's home is made beneath the home, so a dangling link there that
-    /// leaves the home refuses the sandbox and makes nothing outside it. The
-    /// create is `Config::build`'s, before `Sandbox::new`, so the build is
-    /// what is refused here. A revert of that path to `fs::write` would
-    /// follow the link out, and this is the test that fails then.
+    /// A mapping the daemon must create in the session's home is made beneath the home, so a
+    /// dangling link that leaves the home refuses the sandbox and creates nothing outside it.
+    /// `Config::build` does the create, so the build is what is refused. `fs::write` would follow
+    /// the link out.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_created_mapping_never_follows_a_link_out_of_the_home() {
@@ -7823,13 +6646,8 @@ int main(void) {
         );
     }
 
-    // ---------------------------------------------------------------------
-    // NET-079: each host-address box in its own classifier leaf, kept there.
-    // ---------------------------------------------------------------------
-
-    /// NET-122: the hint is the installed CLI's own verb, spelled whole —
-    /// no placeholder a person cannot fill, and no fetch from the
-    /// repository's `main`, which is not the release they installed.
+    /// The hint is the installed CLI's own verb, spelled whole, with no placeholder and no fetch
+    /// from the repository's `main`.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_install_hint_names_the_installed_verb() {
@@ -7841,20 +6659,12 @@ int main(void) {
         }
     }
 
-    /// The mount-table half of the confinement: which cgroup2 mounts a host's
-    /// `mountinfo` names, which one a classifier tree lives on, and whether
-    /// it carries `nsdelegate` — the option that makes a cgroup namespace a
-    /// delegation boundary, without which a guest's pid 1 refuses to place
-    /// boxes at all (design §7.1). Pure over its input, so the reading a
-    /// real host's mount table gives can be asserted against a mount table
-    /// this test controls.
+    /// Which cgroup2 mounts a `mountinfo` names, which one a classifier tree lives on, and
+    /// whether it carries `nsdelegate`. Without `nsdelegate` a guest's pid 1 refuses to place
+    /// boxes.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_mount_table_names_the_cgroup2_mounts_and_their_nsdelegate() {
-        // A real mount table's shape, with the decoys: other filesystems,
-        // another cgroup2 mounted elsewhere, and one mounted without
-        // `nsdelegate` — the host a box's confinement silently rests on
-        // nothing (D3) must be told apart from one mounted with it.
         let mountinfo = concat!(
             "35 30 0:26 / /sys/fs/cgroup rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
             "32 22 0:25 / /run/other rw - tmpfs tmpfs rw\n",
@@ -7885,13 +6695,9 @@ int main(void) {
              native daemon and for the guest's pid 1 alike"
         );
 
-        // A tree on a cgroup2 without `nsdelegate`: natively still a tree —
-        // the privileged step refuses to install one there, so whatever is
-        // found under it is treated as one, the box's own read-only view
-        // being the barrier in front of it either way — but for a guest,
-        // whose own boot path is the only thing that could have mounted that
-        // cgroup2, it is a broken image, and the guest refuses boxes rather
-        // than run them unenforced (design §7.1).
+        // Without `nsdelegate` a tree still counts natively, because the privileged step refuses
+        // to install one there. A guest's cgroup2 comes from its own boot path, so the same mount
+        // is a broken image and the guest refuses boxes rather than run them unenforced.
         let undelegated = Path::new("/custom/cgroup/minimald.slice");
         assert_eq!(
             classifier::cgroup2_covering(undelegated, mountinfo),
@@ -7907,8 +6713,6 @@ int main(void) {
             "in a guest, a tree on a cgroup2 without nsdelegate decides nothing"
         );
 
-        // A deeper cgroup2 mount the tree could sit under is the one that
-        // decides — a nested mount changes where the tree's files live.
         let nested = concat!(
             "35 30 0:26 / /sys/fs/cgroup rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
             "37 35 0:26 /minimald.slice /sys/fs/cgroup/minimald.slice rw - cgroup2 cgroup2 rw\n",
@@ -7919,10 +6723,8 @@ int main(void) {
             "the deepest mount containing the tree wins over the shallower one"
         );
 
-        // And the states that decide nothing at all: a directory tree under
-        // no cgroup2 mount is plain directories — a box "placed" there would
-        // run unenforced while looking placed — and a mount table that cannot
-        // be read is a host nothing can be checked against.
+        // A tree under no cgroup2 mount is plain directories, so a box placed there would run
+        // unenforced while looking placed.
         let no_cgroup2 = "33 22 0:24 / / rw - ext4 /dev/root rw\n";
         assert!(
             !classifier::tree_is_real(tree, Some(no_cgroup2), false),
@@ -7934,20 +6736,11 @@ int main(void) {
         );
     }
 
-    /// The files the kernel makes when a cgroup is created, modelled over a
-    /// stand-in tree: `cgroup.procs` and `cgroup.threads` — the two migration
-    /// files, empty because a fresh cgroup holds no process — and
-    /// `cgroup.subtree_control`, which the kernel puts in every cgroup. A real
-    /// tree is never asked to have these made for it: the kernel makes them
-    /// at `mkdir` time, and their absence over a stand-in is the one gap in
-    /// the model.
+    /// The files the kernel creates in every new cgroup, modelled over a stand-in tree.
     #[cfg(target_os = "linux")]
     const CGROUP_KERNEL_FILES: [&str; 3] =
         ["cgroup.procs", "cgroup.threads", "cgroup.subtree_control"];
 
-    /// Stands in for the kernel over a stand-in tree: writes
-    /// [`CGROUP_KERNEL_FILES`] into `dir`, empty, as the kernel leaves them
-    /// when it makes a cgroup.
     #[cfg(target_os = "linux")]
     fn model_cgroup_files(dir: &Path) {
         for name in CGROUP_KERNEL_FILES {
@@ -7956,17 +6749,9 @@ int main(void) {
         }
     }
 
-    /// C source for the probe this proof runs inside a box. It reports its
-    /// own pid (the one that wrote itself into its leaf), the box's own
-    /// cgroup as the kernel names it, the cover its pre-exec closure took
-    /// (`MINIMAL_CLASSIFIER_COVER`: the design's `cgroup2` view of its own
-    /// namespace root, or the recorded `tmpfs-fallback`), and then whatever
-    /// its argv asks of the mountpoint — what filesystem sits there, what
-    /// the box can read there, which migration paths open for writing — and
-    /// can hold the box in its leaf until a release file appears, so the
-    /// test can read the host's side of the tree while the box is still in
-    /// it. The IPC namespace proof runs it too: it reports the box's
-    /// namespaces and creates or looks up System V and POSIX IPC objects.
+    /// C source for the probe run inside a box. It reports its pid, its cgroup and
+    /// `MINIMAL_CLASSIFIER_COVER`, performs the operations its argv names, and can hold the box in
+    /// its leaf until a release file appears. The IPC namespace proof runs it too.
     #[cfg(target_os = "linux")]
     const CGROUP_PROBE_C: &str = r#"
 #define _GNU_SOURCE
@@ -8175,17 +6960,10 @@ int main(int argc, char **argv) {
 }
 "#;
 
-    /// `CGROUP2_SUPER_MAGIC` — what the tree bound for the join reports on a
-    /// host with no classifier leaf: the box launched without a placement is
-    /// launched exactly as before, and the mountpoint still names the tree
-    /// the sandbox would have bound.
-    ///
-    /// `TMPFS_SUPER_MAGIC` — what the cover mounted over that bind reports
-    /// once the join has run: the box is left no cgroup path to resolve at
-    /// all, and the host's cgroup mount stays out of the box's mount
-    /// namespace.
+    /// What the tree bound for the join reports on a host with no classifier leaf.
     #[cfg(target_os = "linux")]
     const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+    /// What the cover mounted over that bind reports once the join has run.
     #[cfg(target_os = "linux")]
     const TMPFS_SUPER_MAGIC: u64 = 0x0102_1994;
 
@@ -8194,16 +6972,14 @@ int main(int argc, char **argv) {
     #[cfg(target_os = "linux")]
     const SUN_PATH_MAX: usize = 107;
 
-    /// Whether a box can be built under `candidate`, for a box named `name`.
+    /// Whether a box named `name` can be built under `candidate`.
     ///
-    /// The box's environment socket lives at
-    /// `<candidate>/sandbox/<name>-<timestamp>-<attempt>-<pid>/run/minenv_sock`,
-    /// and the bind is refused with `EINVAL` when that path does not fit the
-    /// 108 bytes `sun_path` holds. Hakoniwa also re-issues its read-only bind
-    /// flags with `MS_REMOUNT` inside the user namespace, which may not
-    /// *clear* a flag the underlying mount holds — so a `nodev` tmpfs (an
-    /// ordinary `/tmp`) refuses with `EPERM`, and a `noexec` filesystem could
-    /// not run the probe either.
+    /// The bind of the box's
+    /// `<candidate>/sandbox/<name>-<timestamp>-<attempt>-<pid>/run/minenv_sock` fails with
+    /// `EINVAL` when the path exceeds the 108 bytes of `sun_path`. Hakoniwa re-issues its
+    /// read-only bind flags with `MS_REMOUNT` inside the user namespace, which cannot clear a
+    /// flag the underlying mount holds, so a `nodev` tmpfs (an ordinary `/tmp`) fails with
+    /// `EPERM`. A `noexec` filesystem cannot run the probe.
     #[cfg(target_os = "linux")]
     fn hosts_a_box(candidate: &Path, name: &str) -> Result<(), String> {
         use nix::sys::statfs::statfs;
@@ -8220,8 +6996,7 @@ int main(int argc, char **argv) {
         if flags.contains(FsFlags::ST_NOEXEC) {
             return Err("the filesystem is mounted noexec".to_string());
         }
-        // The real name shape: `<name>-<timestamp>-<attempt>-<pid>`, with the
-        // timestamp and pid at the sizes they actually reach.
+        // The timestamp and pid are at the sizes they reach.
         let below = format!("/sandbox/{name}-1790441721-0-1048576/run/minenv_sock");
         let socket_len = probe.path().as_os_str().len() + below.len();
         if socket_len > SUN_PATH_MAX {
@@ -8233,10 +7008,8 @@ int main(int argc, char **argv) {
         Ok(())
     }
 
-    /// The first directory on this host that can host a box: the host's tmp
-    /// first, then the conventional scratch and runtime directories, then the
-    /// cargo target directory's tmp. A host with nowhere is told what every
-    /// candidate was refused for.
+    /// The first directory on this host that can host a box. Panics with each candidate's
+    /// refusal when none can.
     #[cfg(target_os = "linux")]
     fn box_base_dir(name: &str) -> PathBuf {
         let candidates = vec![
@@ -8276,11 +7049,9 @@ int main(int argc, char **argv) {
         chosen
     }
 
-    /// Compiles the cgroup probe statically, so it runs in the minimal rootfs
-    /// this proof builds for the box. Panics when no C compiler is on `PATH`
-    /// rather than skipping: the proof only reaches this on a host whose
-    /// user-namespace gate passed, so a missing compiler is a host that
-    /// promised to run it and cannot.
+    /// Compiles the cgroup probe statically, so it runs in the minimal rootfs. Panics without a C
+    /// compiler instead of skipping, because the proof only reaches this on a host whose
+    /// user-namespace gate passed.
     #[cfg(target_os = "linux")]
     fn compile_cgroup_probe(base: &Path) -> PathBuf {
         let src = base.join("cgroup_probe.c");
@@ -8313,51 +7084,36 @@ int main(int argc, char **argv) {
         std::fs::create_dir_all(dir.join("etc")).expect("creating the probe rootfs etc");
     }
 
-    /// A probe box this proof launched and is holding in its leaf: the
-    /// report is not read yet — the probe's `HOLD:` argument keeps the box
-    /// in its leaf until the release file appears — so the test can read the
-    /// host's side of the tree while the box is still in it.
+    /// A probe box held in its leaf by the probe's `HOLD:` argument until the release file
+    /// appears, so the test can read the host's side of the tree while the box is in it.
     ///
-    /// The release handshake and the closure's report both run through the
-    /// sandbox's `/run`: it is the one live directory the host and the box
-    /// share — the bind is of the same directory, not a copy — where the
-    /// rootfs is assembled by hardlink, so a file created in its source
-    /// directory after the build never appears inside the box at all.
+    /// The release handshake and the closure's report go through the sandbox's `/run`, the one
+    /// live directory the host and the box share. The rootfs is assembled by hardlink, so a file
+    /// created in its source directory after the build never appears in the box.
     #[cfg(target_os = "linux")]
     struct HeldProbe {
-        /// The probe's `key: value` report, read to EOF in the background:
-        /// the read finishes when the box exits, which the hold delays, and
-        /// the probe's stdout is unbuffered, so every line it prints is
-        /// already through the pipe while the box is held.
+        /// The probe's `key: value` report, read to EOF in the background. Its stdout is
+        /// unbuffered, so every line is through the pipe while the box is held.
         report: tokio::task::JoinHandle<Result<std::collections::BTreeMap<String, String>, String>>,
-        /// Creating this file releases the box's hold: the host-side twin of
-        /// the `HOLD:/run/<name>` path the probe polls.
+        /// Creating this file releases the box's hold: the host-side twin of the
+        /// `HOLD:/run/<name>` path the probe polls.
         release: PathBuf,
-        /// The box's sandbox base directory, whose `run` is the box's `/run`
-        /// — also where the pre-exec closure's cover report lands.
+        /// The sandbox base directory, whose `run` is the box's `/run`. The pre-exec closure's
+        /// cover report lands there.
         base: PathBuf,
-        /// Keeps the box's sandbox — and with it that base directory —
-        /// alive: the sandbox's own `Drop` removes the directory, and a held
-        /// probe reads the release and report files out of it. Dropped when
-        /// the probe's report is read.
+        /// Keeps the sandbox alive, because its `Drop` removes the base directory that the release
+        /// and report files live in. Dropped when the probe's report is read.
         keep_alive: Box<dyn Send>,
     }
 
     #[cfg(target_os = "linux")]
     impl HeldProbe {
-        /// Ends the box's hold: creates the file the box is polling for.
         fn release_hold(&self) {
             std::fs::write(&self.release, b"released\n")
                 .unwrap_or_else(|e| panic!("releasing the held box: {e}"));
         }
 
-        /// The probe's report, once the box has run to its end.
         async fn report(self) -> std::collections::BTreeMap<String, String> {
-            // The box's sandbox stays alive until the report is in: the
-            // report is read from the child's stdout, and the tests read the
-            // base directory's other files — the closure's report, the
-            // hold's release — while the box is still held, which is this
-            // value's whole purpose.
             let keep_alive = self.keep_alive;
             let report = self.report;
             let placed = report
@@ -8368,23 +7124,17 @@ int main(int argc, char **argv) {
             placed
         }
 
-        /// Releases the box and reads what it printed, in one step — for the
-        /// boxes held only to keep their launch alive for the assertions.
         async fn release_and_report(self) -> std::collections::BTreeMap<String, String> {
             self.release_hold();
             self.report().await
         }
     }
 
-    /// Launches a box — from the production launch path, the same
-    /// `Sandbox::new_container` every session runs — named `name`, placed in
-    /// `leaf` when there is one, running the probe with `probe_args` — and
-    /// hands the box back *held*: the probe holds (`HOLD:/run/<name>` among
-    /// its args) until [`HeldProbe::release_hold`] creates that file, and
-    /// [`HeldProbe::report`] reads what the probe printed. With
-    /// `force_cover_fallback` the box's cover is forced onto its tmpfs
-    /// fallback — the branch a host whose kernel allows the design's
-    /// cgroup2 mount would otherwise never take.
+    /// Launches a box through `Sandbox::new_container`, the production path, named `name`, placed
+    /// in `leaf` when given, running the probe with `probe_args`. The box is returned held until
+    /// [`HeldProbe::release_hold`] creates the `HOLD:/run/<name>` file among the args. With
+    /// `force_cover_fallback` the cover is forced onto its tmpfs fallback, a branch a host whose
+    /// kernel allows the cgroup2 mount never takes.
     #[cfg(target_os = "linux")]
     async fn launch_box_probe(
         name: &str,
@@ -8460,8 +7210,6 @@ int main(int argc, char **argv) {
         command.stdout(hakoniwa::Stdio::MakePipe);
         let mut child = command.spawn().expect("spawning the probe in the box");
 
-        // The box's own `/run`, host-side: the hold's release file lands
-        // here, and so does the report the box's pre-exec closure wrote.
         let run = sandbox.base_dir.join("run");
         let release = probe_args
             .iter()
@@ -8469,11 +7217,8 @@ int main(int argc, char **argv) {
             .map_or_else(|| run.join("probe-not-held"), |file| run.join(file));
 
         let stdout = child.stdout.take().expect("the probe's stdout pipe");
-        // The reader runs in the background: its EOF is the box's exit, which
-        // the hold delays — this is the handshake's point — and its deadline
-        // counts from the spawn. The box's 10s hold is the shorter of the
-        // two, so a lost release file is a box that leaves on its own, never
-        // a report that times out.
+        // The reader's deadline counts from the spawn. The box's 10s hold is shorter, so a lost
+        // release file ends the box instead of timing out the report.
         let report = tokio::task::spawn(async move {
             let report = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
@@ -8515,19 +7260,12 @@ int main(int argc, char **argv) {
             report,
             release,
             base: sandbox.base_dir.clone(),
-            // The box's sandbox stays alive for as long as the probe holds
-            // the box: its own `Drop` removes the base directory, and the
-            // two files this harness reads out of it — the closure's report
-            // and the hold's release — live in that directory's `/run`.
             keep_alive: Box::new((sandbox, sandbox_home)),
         }
     }
 
-    /// Launches a box — from the production launch path, the same
-    /// `Sandbox::new_container` every session runs — named `name`, placed in
-    /// `leaf` when there is one, running the probe with `probe_args`, and
-    /// returns its `key: value` report: released at once, for the probes
-    /// that hold nothing.
+    /// Launches a box as [`launch_box_probe`] does and returns its `key: value` report, released
+    /// at once, for probes that hold nothing.
     #[cfg(target_os = "linux")]
     async fn box_probe_report(
         name: &str,
@@ -8539,12 +7277,8 @@ int main(int argc, char **argv) {
         held.report().await
     }
 
-    /// The start gate: a command whose container holds its start
-    /// builds its box and then waits, before it execs its program, until the
-    /// gate is released. While the gate is held the box's process is alive
-    /// and the program has done nothing; released, the program runs to
-    /// completion. Two gates on one sandbox are independent: releasing the
-    /// second starts only its own box, and the first waits for its own.
+    /// A command whose container holds its start builds its box and waits, before it execs its
+    /// program, until the gate is released. Two gates on one sandbox are independent.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_held_start_runs_the_program_only_once_released() {
@@ -8614,7 +7348,6 @@ int main(int argc, char **argv) {
             );
         }
 
-        // Released in reverse: the second gate starts only the second box.
         let (first_mark, first_gate, mut first_child, _first_container) = held.remove(0);
         let (second_mark, second_gate, mut second_child, _second_container) = held.remove(0);
         second_gate.release();
@@ -8661,11 +7394,10 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// inbox#1152, end to end through the production launch: a session box
-    /// with a read-only patch in its home, one in its workbench, and one from
-    /// outside both that lands under `/home` has each of them mounted
-    /// read-only at its place by the pre-exec closure before the program
-    /// runs, and the stage the outside one came through is gone.
+    /// A session box with a read-only patch in its home, one in its workbench, and one from
+    /// outside both that lands under `/home` has each mounted read-only at its place by the
+    /// pre-exec closure before the program runs, and the stage the outside one came through is
+    /// gone.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_closure_binds_a_session_boxs_patches_at_their_place() {
@@ -8750,12 +7482,9 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// The devpts remount, in a real box launched from the production path:
-    /// the box's `/dev/pts` carries the per-instance `max=` cap, keeps the
-    /// `nosuid,noexec` it was mounted with, and keeps `ptmxmode=0666`, so the
-    /// box's own unprivileged user can still open a PTY pair. A remount that
-    /// restated only `max=` would reset `ptmxmode` to 0000 and break every
-    /// PTY in every box; this is the test that catches it.
+    /// The box's `/dev/pts` carries the per-instance `max=` cap and keeps `nosuid,noexec` and
+    /// `ptmxmode=0666`, so the box's unprivileged user can open a PTY pair. A remount that
+    /// restated only `max=` would reset `ptmxmode` to 0000 and break every PTY.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn box_devpts_is_capped_and_still_opens_a_pty() {
@@ -8818,14 +7547,10 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// Every box has its own IPC namespace, whatever its network plan: a
-    /// `host_ip` box, which shares the network namespace, and a `none` box
-    /// each sit in a namespace of their own, distinct from each other and
-    /// from this process's. Box A creates a System V message queue,
-    /// semaphore set and shared memory segment under one key, and a POSIX
-    /// message queue under one name, and finds all four again from inside;
-    /// box B, launched while A still holds them, finds none of them. Run in
-    /// both directions, so neither plan can reach the other's objects.
+    /// Every box has its own IPC namespace, whatever its network plan, distinct from the other
+    /// box's and from this process's. Box A creates System V and POSIX IPC objects and finds them
+    /// again, and box B, launched while A holds them, finds none. Run with the plans in both
+    /// roles.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_box_has_its_own_ipc_namespace() {
@@ -8956,19 +7681,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    /// The daemon-side probe: a throwaway child of this process migrates
-    /// into a throwaway leaf of the tree and back out, and the daemon's
-    /// placement decision rests on what it reports — the same migration the
-    /// box's own join makes, performed by a child that is gone before the
-    /// box is spawned.
-    ///
-    /// Over a stand-in tree the probe can only be caught failing, and that
-    /// failure is the one the design owes: nothing behind the stand-in makes
-    /// the kernel's files when the probe makes its leaf, so the child
-    /// reports the missing `cgroup.procs` rather than a placement — the probe
-    /// never makes what it is looking for, which is what keeps it honest on
-    /// a host whose tree is not a tree. The success half runs where the tree
-    /// is real: it is the gate of `host_address_box_placed_in_leaf`.
+    /// A throwaway child migrates into a throwaway leaf of the tree and back out, and the
+    /// daemon's placement decision rests on its report. Over a stand-in tree nothing makes the
+    /// kernel's files, so the child reports the missing `cgroup.procs` rather than a placement.
+    /// The success half runs where the tree is real, in `host_address_box_placed_in_leaf`.
     #[cfg(target_os = "linux")]
     #[test]
     fn probe_reports_a_leaf_it_cannot_place_a_child_in() {
@@ -8976,10 +7692,7 @@ int main(int argc, char **argv) {
         std::fs::create_dir_all(tree.path().join(classifier::BOXES_DIR))
             .expect("creating the cohort directory");
 
-        // The probe asks its question in the subtree the box it is about is
-        // declared into: a deny-all box is probed in `deny`, so that is the
-        // cohort the stand-in tree needs and the one the throwaway leaf
-        // lands in.
+        // A deny-all box is probed in `deny`, so the stand-in tree needs that subtree.
         let deny = tree
             .path()
             .join(classifier::BOXES_DIR)
@@ -8995,11 +7708,8 @@ int main(int argc, char **argv) {
              it: a missing one is a missing leaf, reported rather than made"
         );
 
-        // The leaf the probe made is not left behind by the failure either:
-        // the probe owes the throwaway its removal whatever the answer was.
-        // The leaf is named by pid and a per-process counter, so the exact
-        // name is not knowable here; what is knowable is that no
-        // `placement-probe-` leaf survives the probe.
+        // The leaf name carries a pid and a counter, so check only that no `placement-probe-`
+        // leaf survives.
         let leftover = std::fs::read_dir(&deny)
             .expect("reading the deny subtree")
             .filter_map(std::result::Result::ok)
@@ -9010,8 +7720,6 @@ int main(int argc, char **argv) {
             "the throwaway leaf the probe made is gone, failure or not"
         );
 
-        // A host with no cohort directory at all says the same thing one step
-        // earlier: the probe never made its leaf.
         let bare = classifier::probe_child_placement(
             tree.path().join("no-such-tree").as_path(),
             config::Verdict::Deny,
@@ -9024,10 +7732,8 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// Concurrent placement probes each get their own throwaway leaf, so
-    /// they never race on a shared name. N probes over a stand-in tree all
-    /// report the same answer (the tree has no cgroup.procs, so every probe
-    /// fails with `NotFound`), and no probe leaf is left behind.
+    /// Concurrent placement probes each get their own throwaway leaf, so they never race on a
+    /// shared name. Over a stand-in tree every probe fails with `NotFound` and no leaf is left.
     #[cfg(target_os = "linux")]
     #[test]
     fn concurrent_probes_each_get_their_own_leaf() {
@@ -9060,8 +7766,6 @@ int main(int argc, char **argv) {
             .map(|handle| handle.join().expect("probe thread panicked"))
             .collect();
 
-        // Every probe reports the same answer: the stand-in tree has no
-        // cgroup.procs, so every child's write fails with NotFound.
         for result in &results {
             let e = result
                 .as_ref()
@@ -9074,7 +7778,6 @@ int main(int argc, char **argv) {
             );
         }
 
-        // No probe leaf is left behind.
         let leftover = std::fs::read_dir(&deny)
             .expect("reading the deny subtree")
             .filter_map(std::result::Result::ok)
@@ -9086,43 +7789,13 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// NET-079. A box placed in its own classifier leaf can neither see nor
-    /// join another box's leaf: the leaf is the root of its cgroup namespace.
-    ///
-    /// Three parts, each asserting the layer it owns:
-    ///
-    /// * **placement**, over a stand-in tree: the daemon's half is plain
-    ///   filesystem work — the leaf created before the spawn, a process
-    ///   moved by writing its pid to the leaf's `cgroup.procs`, the leaf
-    ///   removed once the box is gone — asserted exactly, so the
-    ///   daemon-side flow that mirrors it cannot drift from the primitive it
-    ///   rests on.
-    /// * **join order**, in a real box: the box's own first process joins
-    ///   its leaf, through the tree the sandbox binds at the conventional
-    ///   mountpoint, and *then* unshares its cgroup namespace onto it — so
-    ///   the pid the box reports is the one in its leaf's `cgroup.procs`,
-    ///   written by itself, and `/proc/self/cgroup` reads `0::/`: the box
-    ///   stands at the root of its own cgroup namespace, which on a
-    ///   tree-bearing host is its own leaf.
-    /// * **visibility**, in the same box, asserted per branch: the box's
-    ///   cover over the tree it joined through is the design's read-only
-    ///   cgroup2 view of its own namespace root where the kernel allows
-    ///   that mount, and the empty read-only tmpfs recorded as a fallback
-    ///   where it refuses it — the branch the box reports it took, in its
-    ///   environment and in the one-line report its pre-exec closure leaves
-    ///   for the daemon in the sandbox's `/run`, is the one whose assertions
-    ///   run. On the design's branch the host's cgroup mount stays out of
-    ///   the box's mount namespace while the box's own hierarchy is there
-    ///   to read, a sibling leaf's path does not resolve, and the root's
-    ///   own `cgroup.procs` is readable but not writable (writing a pid
-    ///   there is leaving the leaf, which is what confinement forbids); on
-    ///   the fallback no cgroup file resolves at all, so no migration
-    ///   write has a file to open. The fallback branch is also forced for
-    ///   a second box, so it is exercised wherever the tests run rather
-    ///   than only on a host the design's mount refuses.
-    ///
-    /// A box *without* a leaf is launched exactly as before: the placement is
-    /// an opt-in per box, not a change to every sandbox (NET-079's exception).
+    /// A box placed in its own classifier leaf can neither see nor join another box's leaf,
+    /// because the leaf is the root of its cgroup namespace. The box's first process joins its
+    /// leaf through the tree bound at the conventional mountpoint and then unshares its cgroup
+    /// namespace onto it. The cover over that tree is a read-only cgroup2 view where the kernel
+    /// allows the mount and an empty read-only tmpfs where it refuses, and the assertions follow
+    /// the branch the box reports. The fallback is also forced for a second box. Placement in a
+    /// leaf is opt-in per box.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn box_cannot_see_or_join_a_sibling_leaf() {
@@ -9135,7 +7808,6 @@ int main(int argc, char **argv) {
             return;
         }
 
-        // --- placement: the daemon's half, over a stand-in tree -----------
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
         let boxes = tree.path().join(classifier::BOXES_DIR);
         std::fs::create_dir_all(&boxes).expect("creating the cohort directory");
@@ -9143,9 +7815,8 @@ int main(int argc, char **argv) {
             std::fs::create_dir(boxes.join(subtree)).expect("creating the cohort's two subtrees");
         }
 
-        // The box-id is derived from the session's name, which is user input.
-        // A deny-all session names a leaf in the deny subtree — the one
-        // subtree a session's declaration can land it in.
+        // The box id derives from the session's name, which is user input. A deny-all session
+        // names a leaf in the deny subtree.
         let hostile = "box ../../cannot --see=or join";
         let leaf = classifier::create_box_leaf(tree.path(), hostile, config::Verdict::Deny)
             .expect("creating the box's leaf before its first process exists");
@@ -9164,14 +7835,9 @@ int main(int argc, char **argv) {
             "the leaf exists before the box's first process does"
         );
 
-        // The kernel makes a cgroup's files when it makes the cgroup; over a
-        // stand-in tree nothing does, so the model stands in for the kernel
-        // before any placement writes into them.
+        // Over a stand-in tree nothing makes the cgroup's files, so the model does.
         model_cgroup_files(&leaf);
 
-        // A process is moved by writing its pid to the leaf's cgroup.procs —
-        // the one migration primitive the whole placement rests on, the same
-        // one the box's own first process and an injected process both use.
         for pid in [1_u32, 4242] {
             classifier::place_pid(&leaf.join("cgroup.procs"), pid)
                 .expect("moving a box process into its leaf");
@@ -9183,12 +7849,8 @@ int main(int argc, char **argv) {
              process that was moved into it"
         );
 
-        // The leaf is removed once the box is gone, and removal is owed once
-        // rather than exactly once. On a real tree the kernel holds the
-        // membership itself, so nothing but the directory is ever left to
-        // remove; over a stand-in tree the procs file the placements went
-        // into stands in for them, so the model is dropped to represent
-        // their departure.
+        // On a real tree the kernel holds the membership, so only the directory is left to
+        // remove. Over a stand-in tree the modelled files are dropped to represent the departure.
         for name in CGROUP_KERNEL_FILES {
             std::fs::remove_file(leaf.join(name))
                 .unwrap_or_else(|e| panic!("dropping the modelled {name}: {e}"));
@@ -9200,12 +7862,8 @@ int main(int argc, char **argv) {
         );
         classifier::remove_box_leaf(&leaf).expect("removing an already-removed leaf succeeds");
 
-        // A leaf that already exists is a collision, not a reuse: the leaf is
-        // named by the session that holds it, so a fresh launch finding one
-        // is told — and the sweep below has already taken what a daemon
-        // death left behind. The colliding session here is declared into
-        // the allow subtree, so the collision is pinned in the other half of
-        // the cohort too.
+        // A leaf that already exists is a collision, not a reuse. The colliding session is in the
+        // allow subtree, so the collision is pinned in both halves of the cohort.
         classifier::create_box_leaf(
             tree.path(),
             "held by another session",
@@ -9231,14 +7889,10 @@ int main(int argc, char **argv) {
         ))
         .expect("dropping the collision leaf now that it has done its work");
 
-        // The sweep at daemon start takes the empty leaves a daemon death
-        // leaves behind — and only those: a leaf that still holds a session
-        // is refused by its `rmdir`, over a real tree because the kernel
-        // will not remove a cgroup holding a process, and over this stand-in
-        // because the modelled procs file stands in for them. The held leaf
-        // and the abandoned one are deliberately in different subtrees, so
-        // the sweep is proved to walk both and to refuse the occupied one
-        // wherever it sits.
+        // The sweep removes only empty leaves: `rmdir` refuses a leaf that holds a session, on a
+        // real tree because the kernel will not remove a cgroup holding a process, and here
+        // because the modelled procs file stands in for them. The held and the abandoned leaf sit
+        // in different subtrees, so the sweep must walk both.
         let held =
             classifier::create_box_leaf(tree.path(), "a live session", config::Verdict::Deny)
                 .expect("creating the leaf a live session holds");
@@ -9265,10 +7919,9 @@ int main(int argc, char **argv) {
              sweep failure"
         );
 
-        // A host without the tree says so in the error, not in a refusal: the
-        // daemon reads this as "no per-box classifier on this host" and runs
-        // the box unenforced (NET-079's exception) — or, in the guest, refuses
-        // a host-address box rather than run it unenforced (design §7.1).
+        // A host without the tree reports it as `NotFound`. The daemon reads that as no per-box
+        // classifier on this host and runs the box unenforced, while a guest refuses a
+        // host-address box.
         let missing = classifier::create_box_leaf(
             tree.path().join("no-such-tree").as_path(),
             "b",
@@ -9281,12 +7934,8 @@ int main(int argc, char **argv) {
             "the missing tree is the one failure a launch must survive"
         );
 
-        // --- in a real box: the box's own half -----------------------------
-        // A tree with two leaves in it, standing in for the one the
-        // privileged step installs: the box's own, and a sibling's it must
-        // not be able to reach. Every path the box resolves below goes
-        // through the tree bound at the conventional mountpoint — the same
-        // spelling on a real tree and on a stand-in (see
+        // A stand-in tree with the box's own leaf and a sibling's it must not reach. Every path
+        // the box resolves goes through the tree bound at the conventional mountpoint (see
         // `ClassifierLeaf::relative_dir`).
         let box_tree = tempfile::tempdir().expect("a temp dir standing in for the box's tree");
         std::fs::create_dir_all(box_tree.path().join(classifier::BOXES_DIR))
@@ -9295,9 +7944,8 @@ int main(int argc, char **argv) {
             std::fs::create_dir(box_tree.path().join(classifier::BOXES_DIR).join(subtree))
                 .expect("creating the cohort's two subtrees");
         }
-        // The box is declared deny-all, so its leaf is in the deny subtree;
-        // the sibling it must not reach sits in the allow subtree, the
-        // farthest leaf from it the cohort offers.
+        // The box is deny-all, so its leaf is in the deny subtree. The sibling is in the allow
+        // subtree.
         let leaf = config::ClassifierLeaf::new(
             classifier::create_box_leaf(box_tree.path(), "cg-probe", config::Verdict::Deny)
                 .expect("creating the box's leaf before its first process exists"),
@@ -9305,10 +7953,7 @@ int main(int argc, char **argv) {
         let _sibling =
             classifier::create_box_leaf(box_tree.path(), "the-other-box", config::Verdict::Allow)
                 .expect("creating the sibling's leaf, for the box to fail to reach");
-        // The kernel made both leaves' files when it made the leaves; over a
-        // stand-in tree nothing did, and the box's own join — the write its
-        // pre-exec closure makes through the tree the sandbox bound — is
-        // into the modelled procs file.
+        // The box's join writes into the modelled procs file.
         model_cgroup_files(leaf.dir());
         model_cgroup_files(&classifier::box_leaf(
             box_tree.path(),
@@ -9335,13 +7980,8 @@ int main(int argc, char **argv) {
         ];
 
         let held = launch_box_probe("cg-probe", Some(leaf.clone()), &probe_args, false).await;
-        // The channel the daemon reads, proved end to end: the box's
-        // pre-exec closure leaves its one-line report in the sandbox's
-        // `/run`, spelled there from the join path and here from the leaf
-        // directory, so the daemon can say after the spawn which cover the
-        // box took — or why it never reached its program. The closure has
-        // written it before the probe it execs runs at all, so it is there
-        // while the box is held.
+        // The pre-exec closure leaves its one-line report in the sandbox's `/run` before the probe
+        // runs, so it is there while the box is held.
         let report_path = held
             .base
             .join("run")
@@ -9371,14 +8011,9 @@ int main(int argc, char **argv) {
                 .unwrap_or_else(|| "nothing".to_string())
         );
 
-        // The join, in the order the confinement rests on: the pid the box
-        // reports is the one pid in its leaf's `cgroup.procs`, written by
-        // the box's own first process through the tree the sandbox bound —
-        // the daemon no longer places the program, the box places itself,
-        // and it does so *before* it unshares its cgroup namespace onto the
-        // leaf. Nothing else writes the file: no daemon-side placement runs
-        // for this box, and a supervisor that never exec'd never reaches the
-        // closure that joins.
+        // The pid the box reports is the one pid in its leaf's `cgroup.procs`, written by the
+        // box's own first process through the bound tree before it unshares its cgroup namespace.
+        // No daemon-side placement runs for this box.
         let pid = placed
             .get("pid")
             .cloned()
@@ -9392,15 +8027,9 @@ int main(int argc, char **argv) {
              unshared its cgroup namespace onto it"
         );
 
-        // The box stands at the root of its own cgroup namespace — `0::/`.
-        // Over this stand-in tree that reading is what any process reports
-        // after `unshare(CLONE_NEWCGROUP)` and proves the namespace was
-        // taken, not where it is rooted: the root is the test runner's own
-        // cgroup here. The kernel-held half — the host-side leaf's
-        // `cgroup.procs` naming the box while the box reads `0::/` — is what
-        // `host_address_box_placed_in_leaf` asserts on a delegated tree, the
-        // only place the namespace root is pinned to the leaf by the kernel
-        // itself.
+        // Over this stand-in tree `0::/` only proves the namespace was taken, not where it is
+        // rooted, which here is the test runner's own cgroup. `host_address_box_placed_in_leaf`
+        // asserts the kernel-held half on a delegated tree.
         assert_eq!(
             placed.get("self_cgroup").map(String::as_str),
             Some("0::/"),
@@ -9409,10 +8038,7 @@ int main(int argc, char **argv) {
              the reading, is what `host_address_box_placed_in_leaf` proves"
         );
 
-        // The cover over the tree the box just joined through, asserted per
-        // branch: the branch the box reports it took — in its environment
-        // and in the closure's report — is the one whose assertions run, so
-        // neither branch is pinned by claims the other disproves.
+        // The assertions follow the cover branch the box reports it took.
         let cover = placed
             .get("cover")
             .cloned()
@@ -9426,11 +8052,8 @@ int main(int argc, char **argv) {
         );
         match cover.as_str() {
             "cgroup2" => {
-                // The design's cover: the host's cgroup mount stays out of
-                // the box's mount namespace — the design's own wording of
-                // the obligation — while the box keeps the view a
-                // cgroup-aware runtime expects of a box: its own hierarchy,
-                // rooted at its own leaf, there to read.
+                // The host's cgroup mount stays out of the box's mount namespace while the box
+                // keeps its own hierarchy, rooted at its own leaf, to read.
                 let what_sits_there = placed
                     .get(&format!("fstype {mountpoint}"))
                     .cloned()
@@ -9450,16 +8073,11 @@ int main(int argc, char **argv) {
                     "the box's own cgroup resolves: the controllers file a \
                      cgroup-aware runtime starts from is there to read"
                 );
-                // And the barrier, on this branch asked of a kernel that
-                // holds the memberships: the root's own cgroup.procs is
-                // there to read but not to write — writing a pid there is
-                // leaving the leaf — and which refusal answers depends on
-                // who owns the file: the read-only mount answers `EROFS`
-                // where the box's uid owns it (a systemd delegation chowns
-                // its subtree to the daemon's account, which the box's uid
-                // maps onto), and `EACCES` where it does not, the kernel
-                // checking permission before the mount's flag. Either way
-                // the migration is refused, not granted.
+                // Writing a pid to the root's `cgroup.procs` would leave the leaf. Which refusal
+                // answers depends on who owns the file: the read-only mount answers `EROFS` where
+                // the box's uid owns it (a systemd delegation chowns its subtree to the daemon's
+                // account, which the box's uid maps onto), and `EACCES` where it does not, because
+                // the kernel checks permission before the mount flag.
                 let wrote_root = placed
                     .get(&format!("open {root_procs}"))
                     .cloned()
@@ -9481,9 +8099,7 @@ int main(int argc, char **argv) {
                 );
             }
             "tmpfs-fallback" => {
-                // The recorded fallback: the box is left no cgroup hierarchy
-                // to see at all, which is why the branch is recorded rather
-                // than passed off as the design's cover.
+                // The box is left no cgroup hierarchy to see.
                 let what_sits_there = placed
                     .get(&format!("fstype {mountpoint}"))
                     .cloned()
@@ -9522,10 +8138,8 @@ int main(int argc, char **argv) {
             other => panic!("the box reported a cover this proof does not know: {other}"),
         }
 
-        // The fallback branch is exercised deterministically wherever the
-        // tests run, including on a host whose kernel allows the design's
-        // mount: forced there for a second box, so the recorded branch is
-        // never the one only a refusing host gets to see.
+        // Forced for a second box, so the fallback also runs on a host whose kernel allows the
+        // cgroup2 mount.
         let forced = launch_box_probe("cg-probe-fallback", Some(leaf), &probe_args, true)
             .await
             .release_and_report()
@@ -9543,10 +8157,7 @@ int main(int argc, char **argv) {
             "the recorded fallback is the empty read-only tmpfs, deterministically"
         );
 
-        // The placement is an opt-in per box: a box with no classifier leaf
-        // is launched exactly as it always was — no tree bound, no cover
-        // mounted, no join — so a host that cannot decide per box keeps
-        // launching boxes (NET-079's exception).
+        // A box with no classifier leaf has no tree bound, no cover mounted and no join.
         let unplaced = box_probe_report("cg-probe-plain", None, &probe_args).await;
         let still_there = unplaced
             .get(&format!("fstype {mountpoint}"))
@@ -9560,11 +8171,9 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// NET-079, the placement half of a run in a box's leaf, over a stand-in
-    /// leaf: the supervisor is written into the leaf's `cgroup.procs` and
-    /// read back from it. A leaf with no `cgroup.procs` is not a cgroup, and
-    /// a leaf that does not list the pid after the write has not taken it:
-    /// both are an `Err` that fails the run.
+    /// The supervisor is written into a stand-in leaf's `cgroup.procs` and read back. A leaf with
+    /// no `cgroup.procs` is not a cgroup, and a leaf that does not list the pid after the write
+    /// has not taken it. Both are an `Err` that fails the run.
     #[test]
     fn a_run_in_a_classifier_leaf_places_its_supervisor_over_a_stand_in() {
         let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
@@ -9604,17 +8213,13 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// NET-079 against the kernel's own bookkeeping: while a run in a box's
-    /// leaf is alive, the leaf's `cgroup.procs` lists the run's supervisor —
-    /// the child of this process that `spawn()` forked — beside the program.
+    /// While a run in a box's leaf is alive, the leaf's `cgroup.procs` lists the run's
+    /// supervisor, the child of this process that `spawn()` forked, beside the program.
     ///
-    /// Gated, with the reason printed, as `host_address_box_placed_in_leaf`
-    /// is: the tree installed, writable by this account, and a child of this
-    /// process able to migrate into a leaf of it. No lane holds that, so the
-    /// lane's measurement of this placement is the root proof
-    /// `a_box_launch_in_a_real_leaf_places_its_supervisor_before_its_program_runs`
-    /// in `crates/minimald/tests/classifier_root_integration.rs`, which
-    /// installs a scratch tree of its own.
+    /// Gated like `host_address_box_placed_in_leaf`: it needs the tree installed, writable by this
+    /// account, and a child able to migrate into a leaf of it. No lane holds that, so the root
+    /// proof `a_box_launch_in_a_real_leaf_places_its_supervisor_before_its_program_runs` in
+    /// `crates/minimald/tests/classifier_root_integration.rs` measures it.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_in_a_classifier_leaf_places_its_supervisor_in_the_real_tree() {
@@ -9715,28 +8320,18 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// NET-079 against the kernel's own bookkeeping: on a host whose
-    /// classifier tree is real and delegated to this account, and where this
-    /// process is inside it, the box's placement is a migration the kernel
-    /// performed — the host-side `cgroup.procs` of the leaf names the box's
-    /// process while the box reads `0::/` — which no stand-in tree can prove,
-    /// because a stand-in has no kernel to hold the membership.
+    /// On a host whose classifier tree is real and delegated to this account, the box's placement
+    /// is a migration the kernel performed: the host-side `cgroup.procs` of the leaf names the
+    /// box's process while the box reads `0::/`. A stand-in tree cannot prove this, because it has
+    /// no kernel to hold the membership.
     ///
-    /// The box is held in its leaf by a real release-file handshake through
-    /// its own `/run` while the kernel's half is read, and the cover it took
-    /// — the design's cgroup2 view of its own namespace root, or the recorded
-    /// tmpfs where the kernel refuses that mount — is asserted per branch,
-    /// against the branch the box itself reports: on the design's branch the
-    /// sibling's path does not resolve while the box's own `memory.max` is
-    /// readable, and on the fallback nothing cgroup-shaped is.
+    /// The box is held in its leaf by a release-file handshake through its `/run`. The cover
+    /// assertions follow the branch the box reports: on the cgroup2 cover the sibling's path does
+    /// not resolve while the box's own `memory.max` is readable, and on the fallback nothing
+    /// cgroup-shaped does.
     ///
-    /// Gated, with the reason printed, on the two halves the kernel needs:
-    /// the tree installed and writable by this account, and a child of this
-    /// process actually migrating into a leaf of it — the same probe the
-    /// daemon's placement decision runs. Any host that never prepared the
-    /// tree is told so, and a host that did not place its *daemon* in it is
-    /// told that too, so the skip is the deployment's own state, not a
-    /// silent pass.
+    /// Skips with the reason printed when the tree is not installed and writable by this account,
+    /// or when a child of this process cannot migrate into a leaf of it.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn host_address_box_placed_in_leaf() {
@@ -9782,10 +8377,8 @@ int main(int argc, char **argv) {
             return;
         }
 
-        // Two leaves of the real cohort, this test's own: the box's, and a
-        // sibling's the box must not reach. The box is declared deny-all, so
-        // its leaf is in the deny subtree; the sibling sits in the allow
-        // subtree, the farthest leaf from it the cohort offers.
+        // Two leaves of the real cohort: the box's in the deny subtree, and a sibling's it must not
+        // reach in the allow subtree.
         let box_id = format!("host-address-{}", std::process::id());
         let sibling_id = format!("sibling-of-{box_id}");
         let leaf = classifier::create_box_leaf(root, &box_id, config::Verdict::Deny)
@@ -9802,13 +8395,9 @@ int main(int argc, char **argv) {
                 .to_string_lossy()
                 .into_owned();
 
-        // The memory controller on the cohort and on both of its subtrees,
-        // the same enabling a running daemon performs at its start
-        // (`enter_daemon_leaf`): without it a leaf carries no `memory.max` at
-        // all, and this proof reads the box's own limit under the design's
-        // cover — the assertion that the box's verdict is where a runtime
-        // looks. Best-effort and warned, as in the daemon; a host without the
-        // controller is one the design's own diagnostics already tell.
+        // Enables the memory controller on the cohort and both subtrees, as the daemon does at
+        // start (`enter_daemon_leaf`). Without it a leaf has no `memory.max`, which this proof
+        // reads under the cgroup2 cover. Best-effort, as in the daemon.
         for dir in [&boxes, &deny, &allow] {
             if let Err(e) = std::fs::write(dir.join("cgroup.subtree_control"), "+memory\n")
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -9818,14 +8407,9 @@ int main(int argc, char **argv) {
             }
         }
 
-        // The probe holds the box in its leaf for a while — the kernel drops
-        // the membership the moment the box's last process exits, so the
-        // host's side of the tree has to be read while the box is still in
-        // it, and the box's build takes its own time to get there. The hold
-        // is a real handshake: the probe polls for a release file in its own
-        // `/run` — the one live directory the box and the host share — and
-        // ends on its own after 10s if no file appears, so a lost handshake
-        // costs a slow run, not a hung one.
+        // The kernel drops the membership when the box's last process exits, so the host's side
+        // must be read while the box is held. The probe polls for a release file in its `/run`
+        // and ends on its own after 10s, so a lost handshake costs a slow run, not a hung one.
         let release_name = format!("probe-release-{}", std::process::id());
         let probe_args = vec![
             format!("STATFS:{mountpoint}"),
@@ -9843,11 +8427,8 @@ int main(int argc, char **argv) {
         )
         .await;
 
-        // The kernel's own half of the placement: the leaf's `cgroup.procs`
-        // on the host side, holding the box's own first process. The box
-        // names its pid as it reads it — inside its own PID namespace, which
-        // is not the pid the host side holds — so the member is not matched
-        // against the report but asserted to be the leaf's one and only.
+        // The box reports its pid inside its own PID namespace, which is not the pid the host side
+        // holds, so the member is asserted to be the leaf's only one instead of matched.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
         let members = loop {
             let members = std::fs::read_to_string(leaf.join("cgroup.procs")).unwrap_or_default();
@@ -9877,10 +8458,6 @@ int main(int argc, char **argv) {
             "the member is the box's process, not this test's"
         );
 
-        // The closure's one-line report, read on the host side while the box
-        // is still held: the channel the daemon reads after every launch, on
-        // the real tree too — the cover the box took is not something the
-        // daemon has to guess from the absence of a 127.
         let report_path = held
             .base
             .join("run")
@@ -9909,11 +8486,8 @@ int main(int argc, char **argv) {
              kernel holds that process in the leaf, so the root is the leaf"
         );
 
-        // The cover, per branch — the branch the box reports it took, in its
-        // environment and in the closure's report, is the one asserted, so a
-        // host whose kernel refuses the design's cgroup2 mount proves the
-        // recorded fallback here rather than failing a claim it was never in
-        // a position to make.
+        // The assertions follow the cover branch the box reports, so a host whose kernel refuses
+        // the cgroup2 mount proves the fallback instead of failing a claim it cannot make.
         let cover = placed
             .get("cover")
             .cloned()
@@ -10019,8 +8593,6 @@ int main(int argc, char **argv) {
             other => panic!("the box reported a cover this proof does not know: {other}"),
         }
 
-        // The box is out, so its leaf is empty and removable — and this test
-        // owes the real tree both of the leaves it made in it.
         classifier::remove_box_leaf(&leaf).expect("removing the box's leaf");
         classifier::remove_box_leaf(&sibling).expect("removing the sibling's leaf");
     }
@@ -10303,11 +8875,9 @@ mod inherited_fd_tests {
         }
     }
 
-    /// A seccomp filter that refuses `close_range(2)` with `EPERM`, as an
-    /// older container runtime's default profile does: the mark falls back to
-    /// the walk, so the box still starts and still holds only its standard
-    /// streams, even with its open-file limit lowered below a descriptor it
-    /// holds.
+    /// A seccomp filter that refuses `close_range(2)` with `EPERM`, as an older container
+    /// runtime's default profile does, makes the mark fall back to the walk. The box still holds
+    /// only its standard streams, even with its open-file limit lowered below a held descriptor.
     #[test]
     fn close_range_refused_by_seccomp_falls_back_to_the_walk() {
         let program = eperm_filter(&[(libc::SYS_close_range, None)]);
@@ -10436,10 +9006,9 @@ mod inherited_fd_tests {
         );
     }
 
-    /// The walk's refusal reaches the person with what it means and what to
-    /// do: the hard limit, the bound, how to stop the daemon that runs now,
-    /// and how to lower the limit it starts with next. Any other failure of
-    /// the mark keeps its plain line.
+    /// The walk's refusal tells the person the hard limit, the bound, how to stop the running
+    /// daemon and how to lower the limit it starts with. Any other failure of the mark keeps its
+    /// plain line.
     #[test]
     fn the_walk_refusal_carries_a_hint_and_other_errors_do_not() {
         let hint = cloexec_walk_refusal_hint(&std::io::Error::from_raw_os_error(libc::EOVERFLOW))

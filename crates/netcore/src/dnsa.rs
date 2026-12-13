@@ -1,26 +1,13 @@
-//! Which addresses a DNS answer gives for the name that was asked.
+//! The addresses a DNS answer gives for the name that was asked, read from one UDP payload.
 //!
 //! Layer 2 of the crate, a reader of bytes a guest chose. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! A box that declares a DNS host may reach the addresses that host
-//! resolves to. The addresses come from the answer the resolver sent the
-//! box, so what is read as "an address of that name" decides what the box
-//! may reach. This module is that reading: the payload of one UDP datagram
-//! in, the asked name and its addresses out.
-//!
-//! It reads the header, the one question and the answer section, and
-//! nothing after it. A name is plain labels with compression pointers, and
-//! a pointer is followed only to a place strictly before the start of the
-//! run of labels it is read in, so a name has one decoding and the walk
-//! ends. Names are compared as their bytes on the wire with ASCII letters
-//! lowered; nothing is converted for display.
-//!
-//! The answer section is walked once, in order, with a set of names that
-//! starts as the asked name: an address record owned by a name in the set
-//! gives its address; an alias record owned by a name in the set adds its
-//! target. A record owned by any other name, of any other type or of any
-//! class but IN is read past.
+//! It reads the header, the one question and the answer section, and nothing after it. A pointer
+//! in a name is followed only to a place strictly before the start of the run of labels it is
+//! read in, so a name has one decoding and the walk ends. Names are compared as wire bytes with
+//! ASCII letters lowered. The answer section is walked once, in order, so an alias reaches only
+//! the records after it. The time-to-live is not read.
 //!
 //! THEOREM DA1: `answer_addresses` returns for every byte string, reads no
 //! byte outside it, and takes a number of steps bounded by its length.
@@ -39,18 +26,8 @@
 //! [`MAX_CHAIN`] names are reached; `more` and `chain_cut` say when the
 //! answer held more of either, and nothing is returned in their place.
 //!
-//! Read as "nothing to admit" ([`Unread`]), each for its reason: fewer than
-//! twelve bytes; not a response; an operation other than a standard query;
-//! a response code other than "no error"; a question count other than one;
-//! a question or a counted record that does not decode; a question of a
-//! class other than IN; an address record whose data is not four bytes; an
-//! alias record whose data is not exactly one name.
-//!
-//! Not read: the authority and additional sections, the time-to-live, and
-//! the truncation flag's meaning (it is reported; what was carried is
-//! read). Not here: that the datagram is whole (the caller reads the
-//! frame's facts), that it came from the resolver, and that the asked name
-//! is one the box declared. Those are the caller's, with registry rows.
+//! The caller checks that the datagram is whole, that it came from the resolver, and that the
+//! asked name is one the box declared.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -101,14 +78,12 @@ pub enum Unread {
 /// What an answer gives.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct Given {
-    /// The message id.
     pub id: u16,
     /// The asked name: its labels on the wire, each behind its length,
     /// letters lowered, ending in the root.
     pub asked: Vec<u8>,
-    /// The asked type.
     pub qtype: u16,
-    /// The truncation flag.
+    /// The truncation flag. It is only reported: the records that were carried are read.
     pub truncated: bool,
     /// The addresses, in the answer's order.
     pub addrs: Vec<u32>,
@@ -1476,12 +1451,10 @@ mod tests {
     fn an_alias_is_followed_only_forward_and_only_from_a_name_reached() {
         let cdn: &[u8] = b"\x03cdn\x07example\x00";
         let other: &[u8] = b"\x05other\x07example\x00";
-        // The target's address before the alias that reaches it is not given.
         let early = reply(OK, WEB, &[(cdn, 1, 1, &[10, 0, 0, 9]), (ASKED, 5, 1, cdn)]);
         assert!(given(&early).addrs.is_empty());
         let late = reply(OK, WEB, &[(ASKED, 5, 1, cdn), (cdn, 1, 1, &[10, 0, 0, 9])]);
         assert_eq!(given(&late).addrs, vec![0x0a00_0009]);
-        // An alias owned by a name that was not reached reaches nothing.
         let off = reply(OK, WEB, &[(other, 5, 1, cdn), (cdn, 1, 1, &[10, 0, 0, 9])]);
         assert!(given(&off).addrs.is_empty());
     }
@@ -1545,25 +1518,20 @@ mod tests {
         assert!(g.more);
     }
 
-    /// The domain pre-check of the Kani harnesses in `mod proofs`, and of the
-    /// checks of a name, a record and the opening, which have no harness and
-    /// are kept here written as one: each one's inputs drawn under its own
-    /// assumptions, in its own order, and the turns of every loop it reaches
-    /// counted. Kani's `#[kani::unwind(N)]` passes a loop that goes round at
-    /// most N - 1 times in one call: above that a check FAILS, and at N - 2 or
-    /// above it prints a WARN. The loops are counted in COPIES kept here, each
-    /// checked against the code on every draw (the lines marked `counted` are
-    /// the only additions to a copy); that each copy is still of the text it
-    /// was copied from is checked outside the crate. A failure here is a
-    /// finding about a harness, never a reason to change the code.
+    /// The domain pre-check of the Kani harnesses in `mod proofs`, and of the checks of a name, a
+    /// record and the opening, which have no harness. Each check draws its inputs under its own
+    /// assumptions and counts the turns of every loop it reaches. Kani's `#[kani::unwind(N)]`
+    /// passes a loop that goes round at most N - 1 times in one call: above that a check FAILS,
+    /// and at N - 2 or above it prints a WARN. The loops are counted in COPIES of the code, each
+    /// checked against the code on every draw. The lines marked `counted` are the only additions
+    /// to a copy, and that each copy still matches its source text is checked outside the crate.
+    /// A failure here is a finding about a harness, never a reason to change the code.
     mod domain_check {
         use super::super::*;
 
         /// Random draws per harness, beside the exhaustive ones and the
         /// inputs from the prediction table.
         const DRAWS: usize = 100_000;
-
-        // The generator.
 
         /// SplitMix64 with a fixed seed: every run draws the same inputs.
         /// The crate has no dependencies.
@@ -1670,8 +1638,6 @@ mod tests {
             }
         }
 
-        // The counts.
-
         /// The most turns that went round in one call, for each loop a
         /// harness reaches; `own` is the harness's own loop.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1747,9 +1713,6 @@ mod tests {
                 "{harness}: the maxima are not the predicted ones"
             );
         }
-
-        // Copies of the code's loops, and of the functions between a
-        // harness and them.
 
         /// COPY of `copy_label`, proof blocks left out.
         fn copy_label_c(d: &[u8], p: usize, len: usize, out: &mut Vec<u8>, most: &mut Most) {
@@ -2019,10 +1982,6 @@ mod tests {
             }
         }
 
-        // The second reading, written apart from the code. `piece2_c` and
-        // `written_c` are copies of the harnesses' helpers in `mod proofs`,
-        // which is built only under Kani; the rest stands here alone.
-
         /// The longest run of bytes a name is read from here. Five holds a
         /// root, a label of up to three bytes with its root, and a pointer
         /// behind a one-label name.
@@ -2160,12 +2119,10 @@ mod tests {
             ]
         }
 
-        // The bodies of the checks, written as a harness's and in its
-        // statement order: the free inputs come as arguments, an assumption is
-        // a return where it stands (so what ran before it is counted), each
-        // call to the code goes to a counted copy whose result is checked
-        // against the code, and `kani::cover!` is left out. Four are copies of
-        // harness bodies in `mod proofs`.
+        // Each body follows its harness's statement order. The free inputs are arguments, an
+        // assumption is a return where it stands so that what ran before it is counted, each call
+        // to the code goes to a counted copy whose result is checked against the code, and
+        // `kani::cover!` is left out.
 
         /// COPY of the body of `kani_same_is_equality` in `mod proofs`.
         fn same_is_equality_c(a: [u8; 4], b: [u8; 4], n: usize, m: usize, most: &mut Most) {
@@ -2250,9 +2207,8 @@ mod tests {
             }
         }
 
-        /// The record check with a past fault, RECONSTRUCTED, not copied: the
-        /// owner is settled after the call, so the assumption that follows
-        /// cuts nothing already counted.
+        /// A faulty record check, RECONSTRUCTED, not copied: the owner is settled after the call,
+        /// so the assumption that follows cuts nothing already counted.
         fn old_record_c(d: [u8; N + 10], p: usize, most: &mut Most) {
             let got = read_record_c(&d, p, most);
             assert_eq!(got, read_record(&d, p));
@@ -2278,8 +2234,8 @@ mod tests {
         /// class. A pointer in the question reaches back into the header, so
         /// the header's bytes that the opening does not read (the id and the
         /// three later counts) are kept from standing as a label of more than
-        /// three bytes. With `quiet_header` false it is the check with a past
-        /// fault (RECONSTRUCTED): the header's free bytes not kept quiet.
+        /// three bytes. With `quiet_header` false it is a faulty check (RECONSTRUCTED): the
+        /// header's free bytes are not kept quiet.
         #[expect(
             clippy::manual_unwrap_or_default,
             reason = "the text of the opening check, kept as it is"
@@ -2380,8 +2336,6 @@ mod tests {
             }
         }
 
-        // The draws.
-
         /// The record harness's free inputs: fifteen bytes, half the time a
         /// name laid from `p` in the first `width`; and `p` up to 2.
         fn record_draw(g: &mut Gen, width: usize) -> ([u8; N + 10], usize) {
@@ -2433,8 +2387,6 @@ mod tests {
             [0, 3, 128, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 97, 192, 1, 0],
             [0, 0, 128, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0],
         ];
-
-        // The twelve counted checks.
 
         #[test]
         fn kani_same_is_equality() {
@@ -2657,10 +2609,8 @@ mod tests {
             );
         }
 
-        // The three past faults: each check must flag its harness.
-
-        /// `kani_no_counted_record_reads_nothing_more` under its old
-        /// unwind(8): its own loop goes round 16 times.
+        /// `kani_no_counted_record_reads_nothing_more` under unwind(8): its own loop goes round 16
+        /// times.
         #[test]
         fn old_no_counted_record_under_unwind_8_is_flagged() {
             let mut g = seed("old_no_counted_record");
@@ -2710,8 +2660,6 @@ mod tests {
             );
         }
 
-        // What the draws reach.
-
         /// The directed draws reach what the checks above need, and
         /// `kani_a_piece_agrees`'s statement holds on drawn bytes, which keeps
         /// the copy of `piece2` in use.
@@ -2755,12 +2703,9 @@ mod tests {
             assert!(owner >= DRAWS / 100, "an owner name in {owner} draws");
         }
 
-        // The comparisons themselves, as plain tests: what the harnesses
-        // state, over every byte string of a length or over byte classes,
-        // with each harness's assumptions where they stand. The real code
-        // is called; nothing is counted.
-        // A name, a record and the opening have no Kani harness: the
-        // comparison with the second reading does not complete there.
+        // The comparisons as plain tests over every byte string of a length or over byte classes.
+        // The real code is called and nothing is counted. A name, a record and the opening have
+        // no Kani harness because the comparison with the second reading does not complete there.
 
         /// What a comparison saw. `pairs`: inputs run (a string and a start,
         /// or one record or opening input); `checks`: the places `want`

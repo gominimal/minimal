@@ -1,9 +1,5 @@
-//! The diagnostic bundle's self-description.
-//!
-//! `manifest.json` is the first thing a bundle reader opens: it records what
-//! was collected (and how it was transformed), what was deliberately
-//! withheld, and which collectors failed — so an absent file is always
-//! explainable.
+//! The bundle's `manifest.json`: what was collected and how it was transformed, what was
+//! skipped, and which collectors failed.
 
 use serde::Serialize;
 
@@ -20,16 +16,11 @@ pub enum Redaction {
     ListingOnly,
     /// Only the trailing portion of a large file was captured.
     TailCapped,
-    /// A streamed source exceeded its cap; only the leading portion was
-    /// captured and the rest was discarded mid-stream.
+    /// A streamed source exceeded its cap; only the leading portion was captured.
     Truncated,
-    /// Free-text credential scrubbing was applied; the content may differ
-    /// from the original.
+    /// Free-text credential scrubbing was applied.
     Scrubbed,
-    /// Only the trailing portion of a large file was captured, and
-    /// free-text credential scrubbing changed it: both [`Self::TailCapped`]
-    /// and [`Self::Scrubbed`] hold, so a reader still sees the file is
-    /// partial.
+    /// Both [`Self::TailCapped`] and [`Self::Scrubbed`] hold.
     TailCappedScrubbed,
 }
 
@@ -54,16 +45,6 @@ pub struct Manifest {
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// What project a bundle was collected from.
-///
-/// Without it a bundle is a pile of host state: two bundles taken on one
-/// machine from two checkouts read identically, so a report gets filed
-/// against whichever project the reader guesses. Scope is what makes
-/// a bundle attributable, which is why it sits in the manifest — the first
-/// file a reader opens — rather than only in a collector's output.
-///
-/// The manifest's contract holds here too: absence is explainable.
-/// [`ProjectScope::Unknown`] carries the reason there is no project, so
-/// "collected outside a project" is a finding rather than a missing field.
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -75,9 +56,7 @@ pub enum ProjectScope {
 }
 
 impl ProjectScope {
-    /// The scope a bundle carries until a producer records one. A producer
-    /// with no notion of a project leaves this in place, which still answers
-    /// a reader's "which project?" — with "this producer cannot say".
+    /// The scope a bundle carries until a producer records one.
     pub fn unrecorded() -> Self {
         Self::Unknown {
             reason: "no project scope was recorded by the producer".to_string(),
@@ -87,29 +66,21 @@ impl ProjectScope {
 
 /// The identity of the project a bundle came from.
 ///
-/// Identity only. What the project *contains* — its packages, its tasks, its
-/// environment — is the business of the collectors, which redact on their own
-/// terms; nothing that could carry a configuration value belongs in the
-/// manifest header.
+/// It holds no configuration values, because the manifest header is not redacted.
 #[derive(Debug, Serialize)]
 #[non_exhaustive]
 pub struct ProjectIdentity {
-    /// The project's directory name — what its owner calls it.
+    /// The project's directory name.
     pub name: String,
     /// Absolute path of the project root on the producing host.
     pub root: String,
-    /// The config file that makes the directory a project, relative to
-    /// `root`: `minimal.toml` or `.minimal/minimal.toml`. Which of the two
-    /// layouts is in play is worth knowing when a report says minimal never
-    /// saw the config.
+    /// The config file that makes the directory a project, relative to `root`: `minimal.toml` or
+    /// `.minimal/minimal.toml`.
     pub config: String,
 }
 
 impl ProjectIdentity {
     /// Records a project by name, root, and the config file that defines it.
-    /// A constructor rather than a struct literal because the type is
-    /// `#[non_exhaustive]`: identity may grow a field, and producers should
-    /// not have to be edited when it does.
     pub fn new(
         name: impl Into<String>,
         root: impl Into<String>,
@@ -127,7 +98,7 @@ impl ProjectIdentity {
 #[derive(Debug, Serialize)]
 #[non_exhaustive]
 pub struct CollectedEntry {
-    /// Path inside the bundle (relative to the bundle root).
+    /// Path relative to the bundle root.
     pub path: String,
     pub redaction: Redaction,
     pub bytes: u64,

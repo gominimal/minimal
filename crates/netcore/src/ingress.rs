@@ -1,20 +1,10 @@
-//! What a frame toward a box does to that box's tables, and the two cases in
-//! which it is not delivered.
-//!
-//! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
-//!
-//! The host gate delivers almost everything the switch sends toward a guest:
-//! the port gate is the in-VM relay's. What the host gate does on the way is
-//! record. A frame to a published port opens or refreshes a reply record; a
-//! connect to a port nothing publishes is noted so its refusal can be
-//! answered. Two frames are dropped: an opening packet from the egress
-//! proxy's address toward a published port, and a new flow the reply table
-//! has no room for.
+//! Records what a frame toward a box does to that box's tables. A frame to a published port opens or
+//! refreshes a reply record, and a connect to a port nothing publishes is noted. The caller says
+//! whether the port is published.
 //!
 //! THEOREM IG1, for every box's tables and every frame toward it:
 //!   (a) a frame is dropped only as a proxy opening toward a published port,
-//!       as a flow refused at the reply table's capacity (G6 (e)), or as a
+//!       as a flow refused at the reply table's capacity, or as a
 //!       frame for another box given to these tables (which does not happen
 //!       when the reply table's and the notes' owner is the frame's
 //!       destination, `lemma_seen_post_this_box`); a dropped frame changes
@@ -38,9 +28,6 @@
 //! dropped and nothing is recorded ([`Heard::ShortHeader`]), and so are
 //! bytes that claim a header and do not carry it ([`Heard::Malformed`]);
 //! every other frame is delivered and nothing is recorded.
-//!
-//! Whether the port is published is an input here: the caller says. Reading
-//! DNS replies on the way in stays in the shell and feeds [`crate::pins`].
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -480,7 +467,6 @@ mod tests {
         }
     }
 
-    /// Rules through the one road: a declaration, enforced whole.
     fn made(r: RowRules) -> Rules {
         let net = |c: &Cidr| Net::V4(*c);
         let d = Declared {
@@ -578,7 +564,6 @@ mod tests {
         );
         let third = observe(PROXY, &mut t, rcv(GW, TCP, 3, SYN), true, Instant { ms: 0 });
         assert!(matches!(third, Seen::Flow(Inbound::TableFull)));
-        // An established flow keeps refreshing at the cap.
         assert_eq!(
             observe(PROXY, &mut t, rcv(GW, TCP, 1, ACK), true, Instant { ms: 1 }),
             Seen::Flow(Inbound::Refreshed { replied: false })
@@ -706,13 +691,10 @@ mod tests {
             received_of(&parse_frame(&datagram(1, 0, &udp))),
             Heard::NoPorts
         );
-        // Bytes too short for a header are no frame and are dropped.
         assert_eq!(
             received_of(&parse_frame(&[0u8; 10])),
             Heard::Malformed(Reason::Short)
         );
-        // Another kind of frame is delivered, and nothing is recorded: IPv6,
-        // and an EtherType the reader does not know.
         let mut v6 = vec![0u8; 54];
         v6[12] = 0x86;
         v6[13] = 0xdd;

@@ -1,25 +1,17 @@
 //! The part of a frame's decision that reads no table.
 //!
-//! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
-//!
-//! This module is the part of a frame's
-//! decision that reads the configuration and writes nothing: which box the
-//! frame belongs to, and what its judge needs besides that box's tables. A
-//! caller keeps the configuration and each box's tables under its own locks,
-//! calls [`Config::egress_first`] or [`Config::ingress_first`] with the
-//! configuration shared, and then hands what that returned, with that one
-//! box's tables, to the call of [`crate::finish`] for the kind it names.
-//! [`Config::egress_for`] and [`Config::ingress_for`] are the routing step
-//! of the two, for a frame's facts already read.
+//! It reads the configuration and writes nothing: which box the frame belongs to, and what its
+//! judge needs besides that box's tables. The caller hands the result, with that one box's tables,
+//! to [`crate::finish`]. [`Config::egress_for`] and [`Config::ingress_for`] are the routing step,
+//! for a frame's facts already read.
 //!
 //! THEOREM SP1, for every configuration and frame:
 //!   (a) `egress_for` and `ingress_for` take the configuration shared and
 //!       change nothing;
 //!   (b) for a sound configuration (`cinv`: one declaration for each
-//!       registered row) `egress_for` returns `egress_for_post`: the route
-//!       (RT1); for a row, the lifts its declaration gives, the box-name
-//!       rule `box_name_of` and the alias state for that row (AO1); for the
+//!       registered row) `egress_for` returns `egress_for_post`: the route;
+//!       for a row, the lifts its declaration gives, the box-name
+//!       rule `box_name_of` and the alias state for that row; for the
 //!       node, the alias state and whether a registered row holds the
 //!       destination; for the cohort, the alias state. The box-name rule is
 //!       the one computed for that frame
@@ -32,11 +24,9 @@
 //!       while the baseline is in force and the cohort sends from its own
 //!       address; otherwise the first row holding the destination, or none.
 //!
-//! [`Config::egress_first`] and [`Config::ingress_first`] take the frame's
-//! bytes and do the whole of that part in one call: read the frame, refuse
-//! what is no frame or has a short transport header, route it, and for a
-//! frame a guest sent give the arm its rules give. A caller that uses them
-//! reads no byte of the frame to decide and orders no step itself.
+//! [`Config::egress_first`] and [`Config::ingress_first`] take the frame's bytes and do the whole
+//! of that part in one call: read the frame, refuse what is no frame or has a short transport
+//! header, route it, and for a frame a guest sent give the arm its rules give.
 //!
 //! THEOREM EP1, for every configuration and byte string: `egress_first`
 //! returns what [`crate::frame::parse_frame`], [`crate::route::frame_of`],
@@ -48,12 +38,11 @@
 //!
 //! THEOREM EP3: a row that declares no subnet and no DNS host is given the
 //! resolver's arm only for a whole query that asks only about names in the
-//! zone ([`crate::dnsq`], DQ2), and so is a cohort none of whose members
+//! zone ([`crate::dnsq`]), and so is a cohort none of whose members
 //! declares either. The node is not narrowed, and nothing but a UDP datagram
 //! to the resolver at port 53 is: TCP to the resolver, a fragment and every
-//! other destination are decided by the tables as for any row. That a
-//! zone-only query is not handed on by the resolver, whatever its type, is
-//! registry row NC39 (probed on the pinned switch), not a theorem.
+//! other destination are decided by the tables as for any row. That the resolver does not hand
+//! on a zone-only query, whatever its type, is probed on the pinned switch, not proved.
 //!
 //! THEOREM EP2, for a row, the node and the cohort: whatever the judge
 //! returns for the frame, a stateless result is the arm of the routed
@@ -68,17 +57,15 @@
 //! they take a frame, not its bytes, and for a frame `egress_first` gave
 //! `RowDns` or `CohortDns` they answer the resolver's arm or a member's
 //! admit. The calls of [`crate::finish`] return `RowDns` and `CohortDns` as
-//! drops and ask no judge (FN1 (b)). A caller that calls a judge itself acts
-//! on them as drops and does not ask it about that frame; nothing here makes
-//! it (registry row NC42).
+//! drops and ask no judge. A caller that calls a judge itself must act on them as drops and not
+//! ask it about that frame. Nothing here enforces that.
 //!
 //! The configuration's fields are public, and a caller may make one by hand.
 //! Its operations ([`Config::register`], [`Config::retire_at`],
 //! [`Config::restate_at`], [`Config::rename_at`], [`Config::set_members`],
 //! [`Config::set_alias`], [`Config::adopt_baseline`]) each keep a sound one
-//! sound. That a caller keeps it in step with its registry by calling the
-//! one that matches each change, and changes it in no other way, is the
-//! caller's (registry row NC32).
+//! sound. Keeping it in step with the caller's registry, by calling the operation that matches
+//! each change and changing it in no other way, is the caller's duty.
 //!
 //! THEOREM CF1, for every configuration and every operation: a sound
 //! configuration stays sound (one declaration a registered row, in row
@@ -89,17 +76,17 @@
 //! in place, so no other row's index moves; `rename_at` changes one name.
 //!
 //! A routed row is named by its index at the moment of the call. The
-//! address it holds is the frame's source address (RT1), which no later
+//! address it holds is the frame's source address, which no later
 //! operation changes for that frame: a caller that keeps a box's tables
 //! under a lock of its own finds them by that address, not by the index.
 //!
 //! What it does not say: that the configuration the decision is finished
 //! with is the one the frame was routed with (a row retired and its address
 //! registered again in between), that the tables handed over are the named
-//! box's beyond their owner's address (FN1 (c)), that `published` is true of
+//! box's beyond their owner's address, that `published` is true of
 //! the caller's own record of forwards
 //! (the configuration holds none), or anything about two frames decided at
-//! once. Those are the caller's (registry rows NC20, NC21, NC44 and NC45).
+//! once. Those are the caller's.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -1244,7 +1231,6 @@ mod tests {
     const INSIDE: &[u8] = b"\x03web\x03min\x08internal\x00";
     const OUTSIDE: &[u8] = b"\x07example\x03org\x00";
 
-    /// Rules through the one road: these allowed subnets, nothing denied.
     fn rules(allow: Vec<Cidr>) -> Rules {
         let d = Declared {
             allow_subnets: Section::Listed(allow.into_iter().map(Net::V4).collect()),
@@ -1277,7 +1263,6 @@ mod tests {
         Plan::new(NET, 24).unwrap()
     }
 
-    /// A configuration with one row at `BOX`.
     fn config(d: RowDecl) -> Config {
         Config {
             sources: Sources::new(plan(), vec![BOX], true, CohortSpelling::NodeWithMark).unwrap(),
@@ -1292,7 +1277,6 @@ mod tests {
         }
     }
 
-    /// A DNS query for `name`, of this type, class IN.
     fn query(name: &[u8], kind: u16) -> Vec<u8> {
         let mut d = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         d.extend_from_slice(name);
@@ -1301,7 +1285,6 @@ mod tests {
         d
     }
 
-    /// An Ethernet frame carrying a whole UDP datagram to port 53.
     fn to_port_53(src: u32, dst: u32, payload: &[u8]) -> Vec<u8> {
         let mut f = vec![0u8; 12];
         f.extend_from_slice(&[0x08, 0x00]);
@@ -1385,7 +1368,6 @@ mod tests {
         assert!(!c.register(other, decl(Vec::new(), true)));
         assert!(!c.register(NET + 1, decl(Vec::new(), true)));
         assert_eq!(c.decls.len(), 2);
-        // A restate replaces in place: the other row keeps its index.
         assert!(c.restate_at(BOX, decl(Vec::new(), true)).is_some());
         assert!(c.decls[0].resolves_names);
         assert_eq!(c.sources.index_of(other), Some(1));
@@ -1394,7 +1376,6 @@ mod tests {
         assert_eq!(c.decls[1].name_id, 42);
         assert_eq!(c.decls[0].name_id, 1);
         assert!(!c.rename_at(NET + 11, 7));
-        // A retire moves later rows down by one, with their declarations.
         assert!(c.retire_at(BOX).is_some());
         assert_eq!(c.sources.index_of(other), Some(0));
         assert_eq!(c.decls.len(), 1);

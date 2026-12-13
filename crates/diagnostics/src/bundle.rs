@@ -1,13 +1,8 @@
 //! Tar+zstd writer for diagnostic bundles.
 //!
-//! One writer, two modes. File-backed mode (`create`) is for a CLI writing a
-//! local artifact: entries land under a single top-level directory (the
-//! bundle name) so extraction is tidy, and the file is created owner-only.
-//! Stream mode (`stream`) is for a daemon writing through a pipe: entries sit
-//! at the archive top level (rootless — nested-bundle consumers do exact-key
-//! lookups). Both modes append the manifest last from the accumulated record,
-//! so even a run whose collectors all failed produces a valid archive with a
-//! complete error report.
+//! File mode (`create`) writes an owner-only file with entries under one top-level directory.
+//! Stream mode (`stream`) writes entries at the archive top level. Both modes append the manifest
+//! last, so a run whose collectors all failed still produces a valid archive.
 
 use std::path::Path;
 
@@ -22,35 +17,20 @@ use crate::manifest::{
 
 /// Default per-file tail cap for bundled logs.
 ///
-/// Sized against the shipping file format (`mlog`'s JSON-lines, measured at
-/// ~214 B/record on a real capture), so this holds order 157k records per
-/// file — about 6x what 5 MiB held. The wire cost of the increase is close to
-/// nothing: log text compresses ~70x inside the bundle's zstd stream, so five
-/// rotated files go from ~0.3 MiB to ~2.2 MiB of archive.
-///
-/// The real cost is uncompressed: `add_file_tail` buffers a whole tail in
-/// memory, and a bundle collects up to ~16 log files, so this value also sets
-/// peak allocation per file and bounds extraction at ~512 MiB. That is what
-/// keeps it here rather than higher — at `RUST_LOG=debug` no cap "holds the
-/// incident" anyway (a measured burst produced 36 MB of records in eight
-/// seconds, nearly all of it dependency chatter), so a larger default buys
-/// linear history for linear extraction cost, not a categorical win.
+/// `add_file_tail` buffers a whole tail in memory and a bundle collects up to about 16 log files,
+/// so this value sets peak allocation per file and bounds extraction at about 512 MiB.
 pub const LOG_TAIL_CAP: u64 = 32 * 1024 * 1024;
 
 /// Largest per-file tail cap [`BundleWriter::add_file_tail`] can honor.
 ///
-/// The ceiling is structural, not politeness: `add_file_tail` seeks
-/// `-(cap as i64)` from the end, so a cap past `i64::MAX` is a nonsense seek,
-/// and any very large cap is an unbounded read into memory. A caller that
-/// takes this value from a user must *reject* anything above it rather than
-/// clamp — a silently clamped cap reports success while capturing less than
-/// was asked for, and the short log then reads as evidence.
+/// `add_file_tail` seeks `-(cap as i64)` from the end, so a cap past `i64::MAX` is a nonsense
+/// seek, and any very large cap is an unbounded read into memory. A caller that takes this value
+/// from a user must reject anything above it rather than clamp, because a clamped cap reports
+/// success while capturing less than was asked for.
 pub const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The default has to leave room to ask for more, or a caller-facing knob
-/// validated against [`MAX_LOG_TAIL_BYTES`] becomes downward-only. Enforced at
-/// compile time so raising [`LOG_TAIL_CAP`] past the halfway mark cannot land
-/// silently.
+/// The default must leave room to ask for more, or a knob validated against
+/// [`MAX_LOG_TAIL_BYTES`] can only go down.
 const _: () = assert!(LOG_TAIL_CAP * 2 <= MAX_LOG_TAIL_BYTES);
 
 mod sealed {
@@ -61,10 +41,8 @@ mod sealed {
 
 /// A writer a [`BundleWriter`] can finalize.
 ///
-/// Sealed: the finalize semantics are mode decisions owned by this crate.
-/// `Sync` is load-bearing — `async_tar::Builder` requires it, which is why a
-/// bundle can never wrap a non-`Sync` transport writer directly (daemons pump
-/// through a [`tokio::io::DuplexStream`] instead).
+/// Sealed. `async_tar::Builder` requires `Sync`, so a bundle cannot wrap a non-`Sync` transport
+/// writer directly. Daemons pump through a [`tokio::io::DuplexStream`] instead.
 pub trait BundleSink: AsyncWrite + Unpin + Send + Sync + sealed::Sealed {
     #[doc(hidden)]
     fn finalize(self) -> impl Future<Output = std::io::Result<()>> + Send
@@ -93,12 +71,9 @@ pub struct BundleWriter<W: BundleSink = tokio::fs::File> {
     tar: Builder<ZstdEncoder<W>>,
     /// Top-level directory for every entry; `None` in stream mode (rootless).
     root: Option<String>,
-    /// Producer version recorded in the manifest — the crate is app-agnostic,
-    /// so the caller supplies it.
+    /// Producer version recorded in the manifest.
     version: String,
-    /// The project the bundle is attributable to; [`ProjectScope::unrecorded`]
-    /// until a producer says otherwise, so the manifest never has to fall
-    /// silent on the question.
+    /// The project the bundle is attributable to; [`ProjectScope::unrecorded`] until set.
     project: ProjectScope,
     collected: Vec<CollectedEntry>,
     skipped: Vec<SkippedEntry>,
@@ -110,12 +85,11 @@ pub struct BundleWriter<W: BundleSink = tokio::fs::File> {
 }
 
 impl BundleWriter<tokio::fs::File> {
-    /// Creates the output file at `out_path`; `root` becomes the single
-    /// top-level directory inside the archive, and `version` is recorded
-    /// in the manifest.
+    /// Creates the output file at `out_path`, with `root` as the single top-level directory inside
+    /// the archive.
     pub async fn create(out_path: &Path, root: &str, version: &str) -> Result<Self, anyhow::Error> {
-        // 0600: the bundle carries unredacted log tails, session records, and
-        // process state, and lands in the cwd by default — not world-readable.
+        // 0600: the bundle carries session records and process state, and lands in the cwd by
+        // default.
         let mut opts = tokio::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -138,9 +112,8 @@ impl BundleWriter<tokio::fs::File> {
 }
 
 impl<W: BundleSink> BundleWriter<W> {
-    /// Streams the archive through `writer` with entries at the top level
-    /// (no root directory) — the daemon-side mode, where the nested bundle's
-    /// consumers do exact-key lookups like `meta.json`.
+    /// Streams the archive through `writer` with entries at the top level and no root directory.
+    /// Consumers of a nested bundle do exact-key lookups like `meta.json`.
     pub fn stream(writer: W, version: &str) -> Self {
         Self::new(writer, None, version)
     }
@@ -175,16 +148,11 @@ impl<W: BundleSink> BundleWriter<W> {
         Ok(())
     }
 
-    /// Copies up to the last `cap` bytes of `src` to `path`. Files over the
-    /// cap are recorded as tail-capped; smaller ones as unredacted copies.
+    /// Copies up to the last `cap` bytes of `src` to `path`, scrubbed line by line through
+    /// [`crate::redact::scrub_secrets`] and [`crate::redact::mask_exec_record_line`].
     ///
-    /// Content is scrubbed line-wise through
-    /// [`crate::redact::scrub_secrets`] (and the daemon's exec record masked
-    /// by the argv rule, [`crate::redact::mask_exec_record_line`]) before
-    /// writing, so credentials that
-    /// landed in log tails before this fix are cleaned too. When any line
-    /// was changed the manifest records [`Redaction::Scrubbed`] rather than
-    /// `None`, or [`Redaction::TailCappedScrubbed`] rather than `TailCapped`.
+    /// The manifest records [`Redaction::TailCapped`] for a file over the cap, and
+    /// [`Redaction::Scrubbed`] or [`Redaction::TailCappedScrubbed`] when any line changed.
     pub async fn add_file_tail(
         &mut self,
         path: &str,
@@ -234,8 +202,6 @@ impl<W: BundleSink> BundleWriter<W> {
             .await
             .with_context(|| format!("reading {}", src.display()))?;
 
-        // Scrub line-wise so a credential in a log tail is cleaned even when
-        // it was logged before this fix.
         let scrubbed = scrub(&contents);
         let was_scrubbed = scrubbed != contents;
         let redaction = match (capped, was_scrubbed) {
@@ -247,7 +213,7 @@ impl<W: BundleSink> BundleWriter<W> {
         self.add_bytes(path, &scrubbed, redaction).await
     }
 
-    /// Records something deliberately withheld from the bundle.
+    /// Records something withheld from the bundle.
     pub fn skip(&mut self, what: impl Into<String>, reason: impl Into<String>) {
         self.skipped.push(SkippedEntry {
             what: what.into(),
@@ -269,10 +235,8 @@ impl<W: BundleSink> BundleWriter<W> {
         });
     }
 
-    /// Records the project this bundle was collected from. Both outcomes are
-    /// recordable — an [unknown][ProjectScope::Unknown] scope carries the
-    /// reason — so a producer that looked and found nothing says so rather
-    /// than leaving the default in place.
+    /// Records the project this bundle was collected from, or an
+    /// [unknown][ProjectScope::Unknown] scope that carries the reason.
     pub fn set_project(&mut self, project: ProjectScope) {
         self.project = project;
     }
@@ -302,11 +266,9 @@ impl<W: BundleSink> BundleWriter<W> {
             skipped: std::mem::take(&mut self.skipped),
             errors: std::mem::take(&mut self.errors),
         };
-        // No `?` until the Builder has been consumed. `async_tar`'s Drop panics
-        // on a Builder that was never finalized, so an early return here — a
-        // full disk, a broken pipe, an abandoned stream — would abort the
-        // process instead of surfacing the error. Record the outcome, close the
-        // archive either way, and report afterwards.
+        // No `?` until the Builder has been consumed. `async_tar`'s Drop panics on a Builder that
+        // was never finalized, so an early return would abort the process instead of surfacing the
+        // error.
         let recorded = match serde_json_lenient::to_vec_pretty(&manifest) {
             Ok(json) => self.append("manifest.json", &json).await,
             Err(e) => Err(anyhow::Error::new(e).context("serializing manifest")),
@@ -334,19 +296,15 @@ impl<W: BundleSink> BundleWriter<W> {
 
     /// Appends one tar record.
     ///
-    /// `append_data` writes the header and the body in a single `await`. When
-    /// the sink is a bounded pipe — the daemon streams into one — a client that
-    /// stops reading fills it and parks this write mid-record. If the caller is
-    /// racing a deadline (`collect_step!` is) the future is then dropped with a
-    /// header, and possibly part of a body, already on the wire; appending the
-    /// next entry after that splices a second record into the first one's
-    /// declared body and the archive silently stops being readable.
+    /// `append_data` writes the header and the body in a single `await`. A bounded pipe whose
+    /// client stopped reading parks the write mid-record, and a caller racing a deadline
+    /// (`collect_step!` does) then drops the future with a partial record already on the wire. The
+    /// next entry would splice into that record's declared body and the archive would be
+    /// unreadable.
     ///
-    /// A dropped future runs no code, so the guard is inverted: `writing` is
-    /// raised before the await and lowered after it, and a raised flag on entry
-    /// means the previous write never returned. That converts silent corruption
-    /// into a refusal — the bundle ends short and says why, instead of arriving
-    /// intact-looking and unparseable.
+    /// A dropped future runs no code, so `writing` is raised before the await and lowered after
+    /// it, and a raised flag on entry means the previous write never returned. The bundle then
+    /// ends short with an error instead of arriving unparseable.
     async fn append(&mut self, path: &str, bytes: &[u8]) -> Result<(), anyhow::Error> {
         anyhow::ensure!(
             !self.writing,
@@ -371,15 +329,12 @@ impl<W: BundleSink> BundleWriter<W> {
 }
 
 /// Runs [`crate::redact::scrub_secrets`] on each line of `input`,
-/// preserving line endings byte for byte. A line left unchanged is copied
-/// verbatim. Before it, the daemon's exec record in a JSON log record is
-/// masked by the argv rule ([`crate::redact::mask_exec_record_line`], spec 10
-/// R5.9); the rest of the line is free text.
+/// preserving line endings byte for byte. A line left unchanged is copied verbatim. The daemon's
+/// exec record in a JSON log record is first masked by [`crate::redact::mask_exec_record_line`].
 ///
-/// A line that is not valid UTF-8 (a tail cut mid-character, a binary
-/// write) is still scrubbed, through a lossy decoding: if that finds a
-/// credential the lossy, scrubbed line is written, so one bad byte cannot
-/// carry a secret through.
+/// A line that is not valid UTF-8 (a tail cut mid-character, a binary write) is scrubbed through a
+/// lossy decoding, and if that finds a credential the lossy, scrubbed line is written, so one bad
+/// byte cannot carry a secret through.
 fn scrub_lines(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     for line in input.split_inclusive(|&b| b == b'\n') {
@@ -415,10 +370,8 @@ fn scrub_spool_lines(input: &[u8], header_values: &[String]) -> Vec<u8> {
 
 /// Joins a caller-supplied group with a collector's fixed relative path.
 ///
-/// Collectors are parameterized by a `dest` group so the same mechanic can
-/// serve a CLI bundle (`"host"`) and a daemon one. An **empty** group means
-/// the entry sits at the bundle root, which the daemon's rootless stream uses
-/// — joining it blindly would emit an absolute `/net/routes.txt` tar path.
+/// An empty group means the entry sits at the bundle root, as in the daemon's rootless stream.
+/// Joining it blindly would emit an absolute `/net/routes.txt` tar path.
 pub(crate) fn scoped(dest: &str, rel: &str) -> String {
     if dest.is_empty() {
         rel.to_string()
@@ -428,16 +381,12 @@ pub(crate) fn scoped(dest: &str, rel: &str) -> String {
 }
 
 /// Opens `src` for reading without following symlinks and verifies on the
-/// descriptor that it is a regular file — the shared no-follow discipline
-/// for every content read that ends up in a bundle.
+/// descriptor that it is a regular file.
 ///
-/// A symlink planted in a tool-owned dir must not steer an unrelated target
-/// (a host key, another user's log) into a bundle the user then shares.
-/// O_NOFOLLOW refuses the link at open time — no check-then-open window to
-/// race — and the fstat rejects directories and devices, doubling as the
-/// symlink guard where O_NOFOLLOW is unavailable. (It guards the final
-/// component only; intermediate directories are the tool's own, per the
-/// threat model.)
+/// A symlink planted in a tool-owned dir must not steer an unrelated target (a host key, another
+/// user's log) into a bundle the user then shares. `O_NOFOLLOW` refuses the link at open time with
+/// no check-then-open race, and the fstat rejects directories and devices. It guards the final
+/// path component only, because the intermediate directories are the tool's own.
 pub async fn open_regular_nofollow(
     src: &Path,
 ) -> Result<(tokio::fs::File, std::fs::Metadata), anyhow::Error> {
@@ -464,8 +413,6 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    /// Decodes a bundle and returns its entries in archive order as
-    /// `(archive path, contents)`.
     pub(crate) async fn bundle_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
         use tokio_stream::StreamExt as _;
         let decoder = async_compression::tokio::bufread::ZstdDecoder::new(bytes);
@@ -542,7 +489,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stream_mode_is_rootless_and_matches_file_mode() {
-        // File mode.
         let tmp = tempfile::TempDir::new().unwrap();
         let out = tmp.path().join("f.tar.zst");
         let mut w = BundleWriter::create(&out, "r", "v").await.unwrap();
@@ -553,7 +499,6 @@ pub(crate) mod tests {
         w.finish(created, std::time::Duration::ZERO).await.unwrap();
         let file_entries = bundle_entries(&tokio::fs::read(&out).await.unwrap()).await;
 
-        // Stream mode through a duplex pipe (the daemon shape).
         let (tx, mut rx) = tokio::io::duplex(64 * 1024);
         let reader = tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -567,10 +512,8 @@ pub(crate) mod tests {
         w.finish(created, std::time::Duration::ZERO).await.unwrap();
         let stream_entries = bundle_entries(&reader.await.unwrap()).await;
 
-        // Rootless: exact top-level keys, manifest last.
         assert_eq!(stream_entries[0].0, "meta.json");
         assert_eq!(stream_entries.last().unwrap().0, "manifest.json");
-        // Identical modulo the root prefix.
         let stripped: Vec<_> = file_entries
             .iter()
             .map(|(p, c)| (p.strip_prefix("r/").unwrap().to_string(), c.clone()))
@@ -635,8 +578,6 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// Clean lines keep their line endings around a scrubbed one, and a line
-    /// that is not valid UTF-8 is still scrubbed.
     #[test]
     fn scrub_lines_keeps_lines_apart_and_scrubs_invalid_utf8() {
         let input = b"first\r\nsecond\ntoken=abc\nlast";
@@ -702,11 +643,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A write cancelled part-way through its tar record must not be followed
-    /// by another one: the second record would be spliced into the first's
-    /// declared body and the archive would decode as garbage rather than
-    /// failing. Reproduces the daemon's shape — a bounded pipe whose reader
-    /// has stopped — instead of asserting on the flag directly.
     #[tokio::test]
     async fn a_cancelled_write_refuses_further_entries() {
         // Held, never read: writes fill the pipe and park rather than erroring.
@@ -738,14 +674,9 @@ pub(crate) mod tests {
             "error should name the abandoned stream: {err:#}"
         );
 
-        // `finish` writes the manifest through the same path, so it refuses too
-        // rather than emitting a manifest that describes a corrupt archive.
-        //
-        // The reader is dropped first, exactly as the daemon's pump does when
-        // its deadline expires: `finish` must still consume the tar Builder on
-        // this error path, and consuming it writes the trailer. Against a live
-        // but unread pipe that write would park forever — dropping the reader
-        // turns it into `BrokenPipe` and lets the error surface.
+        // The reader is dropped first, as the daemon's pump does on a deadline: `finish` must still
+        // consume the tar Builder, and its trailer write would park forever against a live unread
+        // pipe. Dropping the reader turns that into `BrokenPipe`.
         drop(rx);
         let err = w
             .finish(chrono::Utc::now(), std::time::Duration::ZERO)

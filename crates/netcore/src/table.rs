@@ -1,14 +1,9 @@
 //! What a table with a hard capacity and a quota per row holds: the words
 //! every table's guarantees are written in.
 //!
-//! Layer 1 of the crate, a bounded table. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
-//!
-//! A table's contents are a sequence of [`Entry`]s. This module says what it
-//! is for such a sequence to hold a row and key, how many entries a row has,
-//! what the bounds are (`within_caps`), what adding or refreshing an entry
-//! leaves, and what an insert and an expiry pass answer ([`Inserted`],
-//! [`Swept`], [`Throttle`]). The table kept in memory is
+//! A table's contents are a sequence of [`Entry`]s. This module defines what it is for such a
+//! sequence to hold a row and key, the bounds (`within_caps`), and what an insert and an expiry
+//! pass answer ([`Inserted`], [`Swept`], [`Throttle`]). The table kept in memory is
 //! [`crate::slab::Slab`].
 //!
 //! THEOREM G7, for every table whose contents satisfy `within_caps`:
@@ -29,9 +24,8 @@ use vstd::prelude::*;
 use crate::sweep::due;
 use crate::time::Instant;
 
-/// One entry: which row holds it, the row's own key, when it expires, and a
-/// value its table keeps with it. The value is not part of the entry's
-/// identity: a row holds a key once, whatever its value.
+/// One entry: its row, the row's own key, its expiry and a value. The value is not part of the
+/// entry's identity: a row holds a key once, whatever its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct Entry {
@@ -45,7 +39,6 @@ pub struct Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub enum Inserted {
-    /// A new entry was added.
     New,
     /// The row already held this key; its deadline and value were replaced.
     Refreshed,
@@ -722,7 +715,6 @@ mod tests {
         assert!(throttle(1000, None).due(Instant { ms: 0 }));
         assert!(!throttle(1000, Some(5000)).due(Instant { ms: 5999 }));
         assert!(throttle(1000, Some(5000)).due(Instant { ms: 6000 }));
-        // Time behind the last sweep: not due, unless the interval is zero.
         assert!(!throttle(1000, Some(5000)).due(Instant { ms: 4000 }));
         assert!(throttle(0, Some(5000)).due(Instant { ms: 4000 }));
         assert!(throttle(0, Some(5000)).due(Instant { ms: 5000 }));

@@ -1,23 +1,12 @@
-//! A body for an exported log record that has none.
+//! Gives an exported `error`-only event a log body.
 //!
-//! `#[tracing::instrument(err)]` logs a failure as an event whose only field
-//! is `error`: no `message`, so the bridge exports the record with an empty
-//! body and a search of log bodies never finds it.
-//! [`BodyFromError`] wraps the bridge and notes, for an event with an `error`
-//! field and no `message` field, its target (the module, such as
-//! `op::materialize`) and the span it was emitted in; [`FillBody`], the
-//! logger's first processor, then gives the record the body
-//! `<target>::<span name> failed: <error>`, or `<target>: <error>` when there
-//! is no span or the span is from another target. For a contextual event the
-//! span is the subscriber's current one, so it is the span the event was
-//! emitted in even when the export filter hides it, provided another layer
-//! admitted that span; when none did, the span was never created, and a
-//! current span the caller entered is named in its place if it has the
-//! event's target. An explicit `parent:` is named only when the export filter
-//! admits it; a parent it hides names no span. The rule is structural, so it
-//! applies at every level (`err(level = "warn")` makes the same record at
-//! WARN). The `error` attribute is kept as it is; a record with a message, or
-//! with no string `error` attribute, is not touched.
+//! `#[tracing::instrument(err)]` logs a failure with `error` as its only field, which the bridge
+//! exports with an empty body that a search of log bodies never finds.
+//!
+//! [`BodyFromError`] marks an event with an `error` field and no `message` field, and
+//! [`FillBody`] gives its record the body `<target>::<span name> failed: <error>`, or
+//! `<target>: <error>` when no span of the same target applies. Records with a message or with
+//! no string `error` attribute are not touched.
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -33,10 +22,8 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
 thread_local! {
-    /// Set by [`BodyFromError`] while the bridge handles an event that has an
-    /// `error` field and no `message` field: the event's target and the name
-    /// of the span it was emitted in, if any. The bridge emits synchronously,
-    /// so [`FillBody`] reads it on the same thread.
+    /// The target and span name of the event the bridge is handling. The bridge emits
+    /// synchronously, so [`FillBody`] reads it on the same thread.
     static PENDING: Cell<Option<(&'static str, Option<&'static str>)>> = const { Cell::new(None) };
 }
 
@@ -54,9 +41,8 @@ impl Drop for Reset {
     }
 }
 
-/// The log export layer's wrapper: forwards everything to the bridge, and
-/// around an event with an `error` field and no `message` field records its
-/// target and span name for [`FillBody`]. Other events cost two field-name lookups.
+/// Wraps the log export layer and records the target and span name of an `error` event with
+/// no `message` for [`FillBody`].
 pub struct BodyFromError<L>(pub(crate) L);
 
 impl<S, L> Layer<S> for BodyFromError<L>
@@ -71,12 +57,10 @@ where
             self.0.on_event(event, ctx);
             return;
         }
-        // Not `ctx.event_span`: this layer sits behind the export filter, so
-        // `ctx` looks spans up through it, and a span the filter hides (an
-        // `#[instrument(level = "debug", err)]` function's under the default
-        // `info`) gives way to the nearest ancestor it admits, a caller's span.
-        // The subscriber's current span ignores per-layer filters. An explicit
-        // parent can only be looked up through `ctx`; hidden, it names nothing.
+        // Not `ctx.event_span`: `ctx` looks spans up through the export filter, so a hidden span
+        // (a debug `#[instrument(err)]` function's under `info`) gives way to a caller's span.
+        // The subscriber's current span ignores per-layer filters. An explicit parent can only
+        // be looked up through `ctx`, and when hidden it names nothing.
         let span = if event.is_root() {
             None
         } else if event.is_contextual() {
@@ -87,9 +71,8 @@ where
                 .and_then(|id| ctx.span(id))
                 .map(|s| s.metadata())
         };
-        // `#[instrument]` gives its span and its `err` event the same target.
-        // A span from another module is a caller's (the function's own span
-        // was never created), so the body names no span rather than that one.
+        // `#[instrument]` gives its span and its `err` event the same target, so a span from
+        // another target is a caller's and is not named.
         let span = span
             .filter(|s| s.target() == metadata.target())
             .map(|s| s.name());
@@ -139,9 +122,7 @@ where
     }
 }
 
-/// The logger's first processor: gives a record [`BodyFromError`] marked, and
-/// that still has no body, the body built from its target, span and `error`
-/// attribute. Changes made here reach every later processor.
+/// The logger's first processor, so later processors see the body it sets.
 #[derive(Debug)]
 pub(crate) struct FillBody;
 
@@ -174,8 +155,7 @@ impl LogProcessor for FillBody {
         Ok(())
     }
 
-    /// Never the reason a record is created: the logger asks whether any
-    /// processor wants it, and this one only edits what others take.
+    /// This processor only edits records that others take.
     fn event_enabled(&self, _level: Severity, _target: &str, _name: Option<&str>) -> bool {
         false
     }
@@ -190,17 +170,14 @@ mod tests {
     use tracing_subscriber::layer::Identity;
     use tracing_subscriber::prelude::*;
 
-    /// Runs `f` under the export stack as `log_layer` builds it (the wrapper
-    /// in front of the bridge behind a per-layer filter, `info` as
-    /// `MINIMAL_OTEL_FILTER` defaults to, and [`super::FillBody`] first) and
-    /// returns each exported record's body and `error` attribute.
+    /// Runs `f` under the export stack as `log_layer` builds it and returns each exported
+    /// record's body and `error` attribute.
     fn exported(f: impl FnOnce()) -> Vec<(Option<String>, Option<String>)> {
         exported_with(false, f)
     }
 
-    /// [`exported`], and with `debug_elsewhere` another layer that admits
-    /// every level (a console at `RUST_LOG=debug`), so debug spans exist in
-    /// the registry while the export filter still hides them.
+    /// [`exported`], and with `debug_elsewhere` another layer admits every level, so debug
+    /// spans exist while the export filter hides them.
     fn exported_with(
         debug_elsewhere: bool,
         f: impl FnOnce(),
@@ -210,8 +187,7 @@ mod tests {
             .with_log_processor(super::FillBody)
             .with_simple_exporter(exporter.clone())
             .build();
-        // The export layer is built in each branch: a `Filtered` layer is
-        // typed by the subscriber below it, and the branches differ there.
+        // A `Filtered` layer is typed by the subscriber below it, so each branch builds its own.
         let bridge = || super::BodyFromError(OpenTelemetryTracingBridge::new(&provider));
         if debug_elsewhere {
             let subscriber = tracing_subscriber::registry()
@@ -247,9 +223,6 @@ mod tests {
         Err("disk full".to_owned())
     }
 
-    /// The #3223 shape: a failing `#[instrument(err)]` function's record gets
-    /// `<target>::<span> failed: <error>`, and the `error` attribute is
-    /// unchanged; with no span the body is `<target>: <error>`.
     #[test]
     fn an_instrumented_failure_gets_a_body_from_its_span_and_error() {
         let got = exported(|| {
@@ -276,10 +249,6 @@ mod tests {
         Err("bad graph".to_owned())
     }
 
-    /// A debug-level instrumented function's `err` event is ERROR, so it is
-    /// exported while its span is hidden by the `info` export filter; the
-    /// body still names that function's span, inside an `info` span of the
-    /// caller or under no span at all.
     #[test]
     fn a_span_the_export_filter_hides_is_still_the_one_named() {
         let got = exported_with(true, || {
@@ -294,8 +263,6 @@ mod tests {
         assert_eq!((got, alone), (vec![want.clone()], vec![want]));
     }
 
-    /// Control: an info-level function's span passes the export filter and
-    /// is named, inside a caller's span as well, under the same two-layer stack.
     #[test]
     fn a_span_the_export_filter_admits_names_itself() {
         let got = exported_with(true, || {
@@ -311,9 +278,6 @@ mod tests {
         );
     }
 
-    /// With no layer admitting debug the function's span is never created,
-    /// so the current span is the caller's. One from another module is not
-    /// named as the failing function; the body falls back to `<target>: <error>`.
     #[test]
     fn a_callers_span_from_another_module_is_not_named() {
         let got = exported_with(false, || {
@@ -329,8 +293,6 @@ mod tests {
         );
     }
 
-    /// Control: an explicit parent is named when the export filter admits
-    /// it, and names nothing (not some other span) when the filter hides it.
     #[test]
     fn an_explicit_parent_is_named_only_when_admitted() {
         let got = exported_with(true, || {
@@ -355,8 +317,6 @@ mod tests {
         );
     }
 
-    /// A record with its own message keeps it; one with no `error` field keeps
-    /// an empty body (no text is invented).
     #[test]
     fn a_message_or_a_missing_error_is_left_alone() {
         let got = exported(|| {

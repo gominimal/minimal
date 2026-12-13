@@ -75,11 +75,9 @@ pub type StoreRules = BTreeMap<String, StoreRuleConfig>;
 pub struct StoreDenySet<'a> {
     /// The hosts of every configured deep module, such as the GitHub set.
     pub module_hosts: &'a [&'a str],
-    /// The domains of Minimal's own infrastructure: the infrastructure deny
-    /// set. A rule's authorities can name neither a domain here nor a name
-    /// under it. The caller passes `bep::ca::DENY_SET`, the one definition
-    /// of the set, so one list feeds the root's name constraints and this
-    /// check.
+    /// The domains of Minimal's own infrastructure. A rule's authorities can name neither a
+    /// domain here nor a name under it. The caller passes `bep::ca::DENY_SET`, which also feeds the
+    /// root's name constraints.
     pub infrastructure: &'a [&'a str],
     /// The identifiers of the GitHub sign-in item, which only the GitHub
     /// module can use.
@@ -99,12 +97,12 @@ impl StoreDenySet<'_> {
 /// Why a store rule was refused when the configuration was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreRuleRefusal {
-    /// BEP-034: an authority is a deep module's host or a name under it.
+    /// An authority is a deep module's host or a name under it.
     ModuleHost {
         /// The host, as the rule writes it.
         host: String,
     },
-    /// BEP-034: an authority is Minimal's own infrastructure.
+    /// An authority is Minimal's own infrastructure.
     MinimalInfrastructure {
         /// The host, as the rule writes it.
         host: String,
@@ -112,14 +110,14 @@ pub enum StoreRuleRefusal {
         /// `minimal.dev`.
         entry: String,
     },
-    /// BEP-034: the injection header is in the deny set.
+    /// The injection header is in the deny set.
     DeniedHeader {
         /// The header, as the rule writes it.
         header: String,
     },
-    /// BEP-034: the rule names the GitHub sign-in item.
+    /// The rule names the GitHub sign-in item.
     SignInItem,
-    /// BEP-034: a field is not in the shape the deny set can judge: an
+    /// A field is not in the shape the deny set can judge: an
     /// authority that is not a plain `host` or `host:port`, a header that is
     /// not an HTTP token, a prefix with a control character, or a
     /// `basic_auth` other than `user` or `password`.
@@ -212,7 +210,6 @@ impl fmt::Display for StoreRuleRefused {
                 );
             }
         };
-        // The task fixes this wording.
         write!(
             f,
             "The secret-store rule {rule} in {file} names {named}, which a secret can never \

@@ -1,8 +1,5 @@
 //! The decision for a frame from the host-address cohort.
 //!
-//! Layer 4 of the crate, a decision. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
-//!
 //! Host-address boxes share one source address, so a frame cannot be tied to
 //! one box. The gate therefore admits a cohort frame when some resident
 //! box's own rules would admit it, and otherwise refuses it. The members are
@@ -36,8 +33,8 @@
 //! stateless arm, and, for [`CohortArm::NeedsPin`] only, an admission in the
 //! DNS tables it is handed, whose owner must be the frame's source.
 //! [`crate::split::Config::finish_cohort`] asks it only with tables owned by
-//! the address the cohort sends from (FN1 (c)); which tables of that address
-//! they are is the caller's (registry row NC44).
+//! the address the cohort sends from (FN1 (c)). Which tables of that address
+//! they are is the caller's.
 //!
 //! THEOREM CJ2, for a frame without ports (a fragment that is not the first,
 //! or a protocol that has none): it is never a reply or a refusal and never
@@ -49,8 +46,8 @@
 //! it reads the address and the protocol only: a member's rules, a DNS
 //! admission's window.
 //!
-//! Reproduced as it is: the cohort has no alias-by-name lift and no box-name
-//! lift, and the proxy is tested before the infrastructure ranges.
+//! The cohort has no alias-by-name lift and no box-name lift, and the proxy is tested before the
+//! infrastructure ranges.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -695,7 +692,6 @@ mod tests {
         Plan::new(NET, 24).unwrap()
     }
 
-    /// Rules through the one road: a declaration, enforced whole.
     fn made(r: RowRules) -> Rules {
         let net = |c: &Cidr| Net::V4(*c);
         let d = Declared {

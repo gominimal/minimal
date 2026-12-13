@@ -3,14 +3,6 @@
 //! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! [`Stray`] says why a frame was refused before any decision. [`Decision`]
-//! is the form [`crate::report`] names a rule for. [`DnsTable`] names a table
-//! in the theorems below.
-//!
-//! The theorems here are statements about specifications. Each clause says
-//! which function's guarantee is stated with its specification, or that none
-//! is.
-//!
 //! THEOREM GR1, for every box's tables: tables that hold nothing (`fresh`)
 //! admit nothing (`theorem_fresh_admits_nothing`): no reply, no refusal of a
 //! noted connect and no DNS lift, by the three conditions the judges'
@@ -42,7 +34,7 @@
 //!       in force, by the definitions and by no theorem; while it is not,
 //!       `origin` names no cohort and the two differ for a marked query from
 //!       the node's address. In force is the phase every build of the
-//!       daemon uses (registry rows NC16 and NC17);
+//!       daemon uses;
 //!   (d) a table given a name and addresses changes as
 //!       [`crate::pins::Pins::resolve`] promises of them, which is that
 //!       function's own guarantee, so an entry its admitted addresses did
@@ -58,7 +50,7 @@
 //!       [`crate::answer::answer`] reaches `resolve` with the addresses of
 //!       its list that pass the rebinding check, and no theorem states (a)
 //!       of its guarantee; that a list is floored before it is handed over
-//!       is the caller's (registry row NC40);
+//!       is the caller's;
 //!   (b) an address that passes the floor is no address of the plan's block
 //!       (`theorem_gd2_b_the_floor_excludes_the_block`).
 

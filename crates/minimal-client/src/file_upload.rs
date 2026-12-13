@@ -1,21 +1,7 @@
 //! Streaming tar+zstd uploads from client to daemon.
 //!
-//! Two public entrypoints share one underlying pipeline:
-//!
-//! - [`stream_tar_zstd`] walks a directory (skipping `target/` and
-//!   `node_modules/`) and archives it — used by the workspace
-//!   upload path.
-//! - [`TarZstArchive`] is a lower-level builder taking one entry at
-//!   a time (via [`TarZstArchive::add_file`]) so callers with a
-//!   disjoint set of source paths — the composition-patches
-//!   uploader — can drive the same pipe/encoder plumbing without
-//!   going through a directory walk. Parent directories are
-//!   materialized by the unpacker as needed; no explicit
-//!   `add_dir`/`add_symlink` shape is exposed yet.
-//!
-//! The tar builder writes directly into a zstd encoder which writes
-//! to the SSH channel stream — nothing is buffered in memory beyond
-//! the encoder's internal buffer.
+//! [`stream_tar_zstd`] archives a directory, skipping `target/` and `node_modules/`.
+//! [`TarZstArchive`] archives individual files. Neither buffers the archive in memory.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -26,16 +12,10 @@ use async_tar::Builder;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 
-/// Directories always skipped during upload. A proper .gitignore
-/// implementation is tracked as a follow-up on #263.
 const DEFAULT_EXCLUDED_DIRS: &[&str] = &["target", "node_modules"];
 
-/// Marker entries whose presence at a directory root indicates it is a
-/// version-control repository root. Used to decide whether the recursive
-/// upload is obviously intentional or needs a confirmation prompt (#770).
-///
-/// Git worktrees/submodules use a `.git` *file* rather than a directory, so
-/// the check must accept either — `Path::exists` does.
+/// Git worktrees and submodules use a `.git` file rather than a directory, so the check must
+/// accept either. `Path::exists` does.
 const VCS_MARKERS: &[&str] = &[".git", ".hg", ".svn", "CVS", ".jj"];
 
 /// Returns `true` if `dir` is the root of a recognized VCS repository
@@ -44,25 +24,19 @@ pub fn is_vcs_root(dir: &Path) -> bool {
     VCS_MARKERS.iter().any(|marker| dir.join(marker).exists())
 }
 
-/// The repository path a `.git` *file* at the root of `dir` points at
-/// (`gitdir: <path>`: a linked worktree's, absolute, or a submodule checked
-/// out on its own, relative and above the root), or `None` when `dir` has
-/// no such file or the file holds no pointer: a plain checkout keeps a
-/// `.git` directory, and a directory with no `.git` is not a worktree.
-/// That path is outside what the box receives, so the upload leaves the
-/// file out ([`stream_tar_zstd`]) and the caller says so, by this one
-/// test, so the two never disagree. The pointer is
-/// returned as the file holds it: a caller that prints it escapes it.
+/// The `gitdir:` path in a `.git` file at the root of `dir`, or `None` when `dir` has no such
+/// file or the file holds no pointer.
+///
+/// The upload leaves that file out ([`stream_tar_zstd`]) because the path is outside what the
+/// box receives. The caller uses this same test to tell the user, so the two never disagree.
+/// The pointer is returned as the file holds it, so a caller that prints it must escape it.
 pub fn linked_worktree_gitdir(dir: &Path) -> Option<String> {
     let marker = dir.join(".git");
-    // the walk's own test (`DirEntry::file_type`, which follows no symlink):
-    // a `.git` that is a symlink travels as the symlink it is
+    // Same test as the directory walk: a `.git` symlink is archived as a symlink.
     if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
         return None;
     }
-    // git writes the pointer as bytes: a host path need not be UTF-8, and
-    // the file is left out either way; a byte that is not UTF-8 shows as
-    // U+FFFD where the pointer is printed
+    // A host path need not be UTF-8. Invalid bytes become U+FFFD.
     let bytes = std::fs::read(&marker).ok()?;
     let line = bytes.split(|b| *b == b'\n').next()?;
     let pointer = String::from_utf8_lossy(line);
@@ -73,13 +47,11 @@ pub fn linked_worktree_gitdir(dir: &Path) -> Option<String> {
         .filter(|path| !path.is_empty())
 }
 
-/// Returns `true` when activating from `dir` should skip the workspace
-/// upload without prompting: either `dir` is empty (nothing to sync) or
-/// it is the user's home directory (`home`). An empty box has nothing
-/// worth a confirmation, and `$HOME` — even when non-empty or itself a
-/// VCS root — is far too much to bulk-upload on a stray keystroke, so
-/// the home check ignores contents entirely. `home` is `None` when the
-/// caller can't resolve one, leaving only the emptiness check.
+/// Returns `true` when activating from `dir` should skip the workspace upload without
+/// prompting, because `dir` is empty or is `home`.
+///
+/// The home check ignores contents, so `$HOME` is skipped even when it is a VCS root.
+/// `home` is `None` when the caller cannot resolve one.
 pub fn is_empty_or_home(dir: &Path, home: Option<&Path>) -> bool {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if home.is_some_and(|home| canon(dir) == canon(home)) {
@@ -88,9 +60,7 @@ pub fn is_empty_or_home(dir: &Path, home: Option<&Path>) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-/// The non-VCS-root upload gate's decision from inputs that need no TTY.
-/// Split out so the three-way choice is unit-testable; the interactive
-/// `Prompt` case is resolved by the caller (#441).
+/// The upload gate's decision. The caller resolves `Prompt` interactively.
 #[derive(Debug, PartialEq, Eq)]
 pub enum UploadGate {
     /// Upload without asking: a VCS root or a directory carrying a
@@ -102,15 +72,12 @@ pub enum UploadGate {
     Prompt,
 }
 
-/// Decide the non-empty, non-`$HOME` upload gate. `headless` means no
-/// interactive confirm is possible (`--no-prompt`, `--no-input`, or a
-/// non-TTY). A directory carrying a `minimal.toml` (`has_blueprint` — `min init` declared it,
-/// so its config should reach the session), or a VCS root each force the
-/// upload; otherwise a headless caller skips rather than upload a
-/// directory nobody confirmed, and an interactive one is asked. The
-/// `$HOME` and empty-directory carve-outs are decided by the caller via
-/// [`is_empty_or_home`] before this runs, so `$HOME` never syncs on a
-/// blueprint alone.
+/// Decide the upload gate for a non-empty, non-`$HOME` directory.
+///
+/// `headless` means no interactive confirmation is possible. A VCS root or a directory with a
+/// `minimal.toml` (`has_blueprint`) uploads. Otherwise a headless caller skips and an
+/// interactive one is asked. The caller runs [`is_empty_or_home`] first, so `$HOME` never
+/// uploads on a blueprint alone.
 pub fn upload_gate(is_vcs_root: bool, has_blueprint: bool, headless: bool) -> UploadGate {
     if has_blueprint || is_vcs_root {
         UploadGate::Upload
@@ -121,12 +88,8 @@ pub fn upload_gate(is_vcs_root: bool, has_blueprint: bool, headless: bool) -> Up
     }
 }
 
-/// The warning shown when an implicit upload is skipped because
-/// `upload_root` is neither a VCS root nor carries a `minimal.toml`.
-/// Names what the session gets — an empty workspace on a default
-/// blueprint — not only what was skipped, and points at `min init`, which
-/// declares the directory a project so the next start uploads it. Shared by both upload callers (session
-/// activate and task run) so the wording cannot drift between them.
+/// The warning shown when an implicit upload is skipped because `upload_root` is neither a VCS
+/// root nor carries a `minimal.toml`. Both upload callers share it.
 pub fn skipped_upload_warning(upload_root: &Path) -> String {
     format!(
         "warning: {} is not a version control repository root and has no \
@@ -141,34 +104,20 @@ fn is_default_excluded(name: &str) -> bool {
     DEFAULT_EXCLUDED_DIRS.contains(&name)
 }
 
-/// Streams a zstd-compressed tar archive of `dir` into `writer`.
+/// Streams a zstd-compressed tar archive of `dir` into `writer`, which need not be `Sync`.
 ///
-/// Works with non-Sync writers (SSH channels aren't Sync) by routing the
-/// tar output through an in-memory pipe: the pipe read side pumps into
-/// `writer` while the tar builder — which needs a Sync writer — writes
-/// into the pipe's Sync tx half.
+/// # Errors
 ///
-/// The archive is never fully buffered in memory beyond the pipe buffer
-/// and the encoder's internal state.
-///
-/// An idle-progress timeout bounds both the pipe read and the channel
-/// write. Without it, russh's `ChannelTx` blocks on window availability
-/// and a peer that dies without a window adjustment leaves the writer
-/// parked with no waker — the client hangs indefinitely (#886).
+/// Fails when the walk, the encoder or the writer fails, or when either side stalls for 30
+/// seconds.
 pub async fn stream_tar_zstd<W: AsyncWrite + Unpin + Send>(
     dir: &Path,
     writer: W,
 ) -> Result<(), anyhow::Error> {
-    // Route through `stream_via_pipe` (shared with the patches
-    // uploader): the SSH channel writer isn't Sync but the tar
-    // builder requires Sync, so the build side writes into the
-    // pipe's Sync tx half while the pipe's rx pumps into `writer`.
     stream_via_pipe(writer, async |tx| {
         let mut archive = TarZstArchive::new(tx);
-        // Failure-safe finalize: propagating an entry-walk error via
-        // `?` would drop the archive with an unfinalized async_tar
-        // builder inside, which panics from Drop. `finish` on every
-        // path — success or error — ends the builder cleanly.
+        // Propagating a walk error with `?` would drop an unfinalized `async_tar` builder,
+        // which panics in `Drop`. Finish on every path.
         let entries_result = add_dir_entries(archive.builder(), dir, "").await;
         let finish_result = archive.finish().await;
         entries_result?;
@@ -178,44 +127,37 @@ pub async fn stream_tar_zstd<W: AsyncWrite + Unpin + Send>(
     .context("workspace upload failed")
 }
 
-/// Run `build` against the Sync tx half of an in-memory pipe while
-/// draining the rx half into `writer`. Used by both directory and
-/// per-patch uploaders to bridge a non-Sync writer (SSH channel,
-/// or a test `&mut Vec<u8>`) to the Sync-requiring
-/// [`TarZstArchive`].
+/// Runs `build` against the tx half of an in-memory pipe while draining the rx half into
+/// `writer`.
 ///
-/// The pipe capacity is 256 KiB — big enough that the encoder can
-/// flush a full block without stalling, small enough that a stuck
-/// reader surfaces backpressure quickly.
+/// `async_tar::Builder` needs a `Sync` writer and SSH channels are not `Sync`, so the pipe
+/// bridges the two.
+///
+/// # Errors
+///
+/// Fails when `build` or the copy fails, or when the pipe read, the writer, a flush or a
+/// shutdown makes no progress for 30 seconds.
 pub async fn stream_via_pipe<W, F>(mut writer: W, build: F) -> Result<(), anyhow::Error>
 where
     W: AsyncWrite + Unpin,
     F: AsyncFnOnce(tokio::io::DuplexStream) -> Result<(), anyhow::Error>,
 {
+    // Big enough for the encoder to flush a full block without stalling, small enough that a
+    // stuck reader surfaces backpressure quickly.
     const PIPE_BUF: usize = 256 * 1024;
     let (tx, mut rx) = tokio::io::duplex(PIPE_BUF);
 
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-    // Drive build and copy concurrently with `try_join!`. On error
-    // either side cancels the other: if the writer stalls, the build
-    // future is dropped — `TarZstArchive`'s `Drop` mem::forgets the
-    // inner `async_tar::Builder`, so no panic; if the build errors, the
-    // copy is dropped — the pipe and writer are cleaned up. Whichever
-    // side errors first surfaces, giving the root cause, not a
-    // secondary "broken pipe" from the other (#886).
+    // Whichever side errors first cancels the other and surfaces, so the caller sees the root
+    // cause and not a secondary "broken pipe".
     let build_fut = build(tx);
     let copy_fut = async {
-        // Buffer the wire writes (#923): the encoder can emit many
-        // small blocks, so a 4 KiB `BufWriter` coalesces them into
-        // fewer, larger writes to the underlying SSH channel.
+        // The encoder emits many small blocks. Coalesce them into fewer SSH channel writes.
         let mut w = BufWriter::with_capacity(4 * 1024, &mut writer);
 
-        // Manual copy with an idle-progress deadline instead of
-        // tokio::io::copy. Each direction gets its own timeout: a
-        // stall on either the pipe read (tar builder stuck) or the
-        // channel write (peer gone, window frozen) surfaces as an
-        // error instead of an indefinite hang (#886).
+        // Not `tokio::io::copy`: it has no timeout. russh's `ChannelTx` waits for window space
+        // with no waker, so a peer that dies without a window adjustment would hang the client.
         let mut buf = [0u8; 8 * 1024];
         loop {
             match tokio::time::timeout(IDLE_TIMEOUT, rx.read(&mut buf)).await {
@@ -261,10 +203,8 @@ where
     Ok(())
 }
 
-/// AsyncWrite adapter that increments an [`indicatif::ProgressBar`] by the
-/// number of bytes flowing through it. Wrap the SSH channel writer with this
-/// so the bar reflects wire-bytes actually delivered (post-compression,
-/// post-SSH framing), not the uncompressed input.
+/// `AsyncWrite` adapter that advances an [`indicatif::ProgressBar`] by the bytes written through
+/// it. Wrapped around the channel writer, the bar counts compressed bytes delivered.
 pub struct ProgressWriter<W> {
     inner: W,
     bar: indicatif::ProgressBar,
@@ -308,51 +248,21 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ProgressWriter<
     }
 }
 
-/// Options controlling how a single file is added to a
-/// [`TarZstArchive`].
-///
-/// `add_file` always follows symlinks (`tokio::fs::File::open` has no
-/// no-follow variant), so there's no `follow_symlinks` knob to lie
-/// about — the callers with archive-the-link-itself semantics go
-/// through `add_dir_entries`, which handles symlinks explicitly.
+/// Options for [`TarZstArchive::add_file`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AddFileOptions {
-    /// Override the archive-entry mode. `None` copies the source
-    /// file's mode (masked to the standard permission bits) as-is —
-    /// what both the workspace walker and the patches uploader want,
-    /// since flattening a mode strips the exec bit off whatever it is
-    /// applied to. `Some(m)` forces `m`: the hook-script uploader
-    /// stamps `0o644` because the executor runs `bash <script>`, so a
-    /// script is read rather than exec'd and never needs the bit.
+    /// The archive entry mode. `None` copies the source file's permission bits.
     pub mode_override: Option<u32>,
 }
 
-/// Low-level tar+zstd archive builder over a Sync async writer.
+/// A tar+zstd archive builder over a `Sync` writer. Feed it through [`stream_via_pipe`] when
+/// the destination is not `Sync`.
 ///
-/// Wraps `async_tar::Builder` inside a zstd encoder. `async_tar::Builder`
-/// requires `W: Sync`, so callers wanting to stream into a non-Sync
-/// writer (SSH channels aren't Sync) route through the [`stream_via_pipe`]
-/// helper first — the pipe's Sync `DuplexStream` tx half feeds this
-/// type, and the rx half drains into the non-Sync writer on the
-/// same task.
-///
-/// Callers should call [`Self::finish`] to produce a valid archive.
-/// If the archive is dropped before `finish` (typically because the
-/// caller's future was cancelled — a timeout, a Ctrl-C, an outer
-/// `select!` losing the race), the wrapped `async_tar::Builder` would
-/// otherwise panic from its `Drop` impl. We hold the builder inside a
-/// `ManuallyDrop`; on drop we call `mem::forget` on the taken builder
-/// instead, so no panic ever fires. The resulting archive on the wire
-/// is truncated — missing tar's trailing two 512-byte zero blocks —
-/// but a cancelled outer future has already torn down its writer
-/// (SSH channel closed, or the test `Vec` about to be discarded), so
-/// nothing downstream ever reads those bytes.
+/// Call [`Self::finish`] to produce a valid archive. Dropping it earlier, as a cancelled
+/// future does, leaves a truncated archive and does not panic.
 pub struct TarZstArchive<W: AsyncWrite + Unpin + Send + Sync> {
-    /// `ManuallyDrop` because our `Drop` impl below has to prevent
-    /// the inner Builder's `Drop` from running when we get cancelled
-    /// before `finish` — that Drop panics on Tokio, and the panic
-    /// would be untriggerable-from-userland: it would come out of an
-    /// aborted task and crash the whole runtime.
+    /// `async_tar::Builder` panics in `Drop` when it was not finalized. That would abort the
+    /// runtime when a task is cancelled before `finish`, so our `Drop` forgets the builder.
     tar: std::mem::ManuallyDrop<Builder<async_compression::tokio::write::ZstdEncoder<W>>>,
 }
 
@@ -372,15 +282,10 @@ impl<W: AsyncWrite + Unpin + Send + Sync> Drop for TarZstArchive<W> {
 }
 
 impl<W: AsyncWrite + Unpin + Send + Sync> TarZstArchive<W> {
-    /// Create a new archive that streams into `writer` as entries
-    /// are added.
+    /// Creates an archive that streams into `writer` as entries are added.
     ///
-    /// Zstd is configured for interactive activate throughput —
-    /// **level 1** (2-3× compress throughput vs. the codec's default
-    /// 3, only modest ratio loss on text-y payloads) with **N-1
-    /// worker threads** where N = `available_parallelism`, so the
-    /// compressor pipelines across cores instead of running on the
-    /// caller thread.
+    /// Zstd runs at level 1, which compresses 2-3x faster than the default level 3 at a modest
+    /// ratio cost, with `available_parallelism() - 1` worker threads.
     pub fn new(writer: W) -> Self {
         let workers = std::thread::available_parallelism()
             .map(|n| u32::try_from(n.get().saturating_sub(1)).unwrap_or(0))
@@ -396,17 +301,17 @@ impl<W: AsyncWrite + Unpin + Send + Sync> TarZstArchive<W> {
         }
     }
 
-    /// Escape hatch for the directory-walker path that needs to
-    /// recurse over an owned mutable builder.
     fn builder(&mut self) -> &mut Builder<async_compression::tokio::write::ZstdEncoder<W>> {
         &mut self.tar
     }
 
-    /// Add a file entry at `archive_path`, reading its contents
-    /// from `host_path`. Always follows symlinks (via
-    /// `tokio::fs::File::open`). The [`AddFileOptions::mode_override`]
-    /// value, if set, is stamped on the tar header in place of the
-    /// source file's mode.
+    /// Adds a file entry at `archive_path` with the contents of `host_path`. Symlinks are
+    /// followed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be opened or read, or when it shrinks after it was
+    /// measured.
     pub async fn add_file(
         &mut self,
         host_path: &Path,
@@ -420,18 +325,8 @@ impl<W: AsyncWrite + Unpin + Send + Sync> TarZstArchive<W> {
             .metadata()
             .await
             .with_context(|| format!("statting {}", host_path.display()))?;
-        // Default mode: the source's own permission bits, masked to the
-        // standard nine. Matches the `mode_override = None` docstring;
-        // otherwise an executable dropped in through `default()` would
-        // archive as 0o644 and silently lose its exec bit on unpack.
-        //
-        // setuid/setgid/sticky are not emitted, because nothing on the
-        // other end honours them: the daemon's unpacker masks them off,
-        // and so does `async_tar::Archive::unpack` for the workspace
-        // stream. Sending a bit that is always discarded only makes the
-        // archive claim something the session will never have. The
-        // daemon still masks — it has to, since a peer writing raw tar
-        // bytes never runs this code.
+        // setuid, setgid and sticky are not sent. The daemon's unpacker and
+        // `async_tar::Archive::unpack` both mask them off.
         let default_mode = {
             use std::os::unix::fs::PermissionsExt as _;
             metadata.permissions().mode() & 0o777
@@ -440,26 +335,11 @@ impl<W: AsyncWrite + Unpin + Send + Sync> TarZstArchive<W> {
         header.set_size(metadata.len());
         header.set_mode(opts.mode_override.unwrap_or(default_mode));
         header.set_entry_type(async_tar::EntryType::Regular);
-        // 1 MiB BufReader on the file: without it every 8 KiB chunk
-        // `tokio::io::copy(_buf)` moves is a separate blocking-pool
-        // round-trip through `tokio::fs`, and 1.3 GiB of patches
-        // means 168k of them. With the BufReader the file's read
-        // syscalls collapse to `size / 1 MiB` — a ~130× reduction
-        // that closes the throughput gap between the tar builder
-        // and the downstream SSH channel.
+        // A 1 MiB reader avoids one `tokio::fs` blocking-pool round trip per 8 KiB chunk.
         let mut buffered = tokio::io::BufReader::with_capacity(1024 * 1024, file);
-        // Fast path: bypass `append_data` so we can drive
-        // `fill_buf`/`consume` against the BufReader directly,
-        // sending up to the BufReader's full slice per `poll_write`
-        // into the zstd encoder. `append_data` internally calls
-        // `tokio::io::copy`, which uses an 8 KiB working buffer,
-        // producing an order of magnitude more async poll pairs for
-        // no wire-format benefit.
-        //
-        // `set_path` errors when the archive path doesn't fit in the
-        // standard 100-byte tar name field. Longer paths need
-        // async_tar's private GNULongName preamble helper, so those
-        // fall through to `append_data`.
+        // Write the body with `fill_buf` and `consume` because `append_data` copies through an
+        // 8 KiB buffer. `set_path` fails for paths over the 100-byte tar name field. Those
+        // need async_tar's private GNULongName helper, so they take `append_data`.
         if header.set_path(archive_path).is_ok() {
             header.set_cksum();
             let dst = self.tar.get_mut();
@@ -467,23 +347,10 @@ impl<W: AsyncWrite + Unpin + Send + Sync> TarZstArchive<W> {
                 .await
                 .with_context(|| format!("writing tar header for {archive_path}"))?;
 
-            // Bound the copy to the size we declared in the header.
-            // A source that grew between the `stat` above and this
-            // read would otherwise push extra bytes into the stream
-            // and desync every following entry (the reader would
-            // parse those bytes as the next header). A source that
-            // *shrank* — file truncated after our stat call — is a
-            // hard error: silently zero-padding to make the tar
-            // frame line up would deliver a valid archive whose
-            // last entry's contents are the surviving prefix plus
-            // trailing NULs, and the client would report success
-            // for a corrupted upload. Better to fail loudly here;
-            // the outer future is dropped either way, so tar
-            // framing beyond this entry doesn't need to survive.
-            // Uses `fill_buf`/`consume` (not `tokio::io::copy_buf`)
-            // so we can cap the write at `declared - written` per
-            // iteration; still gets the full BufReader capacity per
-            // poll_write.
+            // Write at most the declared size. A source that grew after the stat would push
+            // extra bytes into the stream and the reader would parse them as the next header.
+            // A source that shrank is an error below, because zero-padding would report success
+            // for a corrupted entry.
             use tokio::io::AsyncBufReadExt as _;
             let declared = metadata.len();
             let mut written: u64 = 0;
@@ -520,9 +387,7 @@ impl<W: AsyncWrite + Unpin + Send + Sync> TarZstArchive<W> {
             }
             Ok(())
         } else {
-            // `append_data` sets the header checksum internally
-            // (async_tar 0.6 builder.rs:201-203), so no manual
-            // `set_cksum()` here.
+            // `append_data` sets the header checksum itself.
             self.tar
                 .append_data(&mut header, archive_path, &mut buffered)
                 .await
@@ -530,8 +395,11 @@ impl<W: AsyncWrite + Unpin + Send + Sync> TarZstArchive<W> {
         }
     }
 
-    /// Finalize the tar archive and flush the zstd encoder.
-    /// Consuming self guarantees no more entries can be added.
+    /// Finalizes the tar archive and flushes the zstd encoder.
+    ///
+    /// # Errors
+    ///
+    /// Fails when finalizing the tar archive or shutting down the encoder fails.
     pub async fn finish(mut self) -> Result<(), anyhow::Error> {
         // SAFETY: `self.tar` is initialized by `new` and no other
         // code path takes it. We take it here, then `mem::forget`
@@ -546,19 +414,12 @@ impl<W: AsyncWrite + Unpin + Send + Sync> TarZstArchive<W> {
     }
 }
 
-/// The directory-walk uploader. Kept as a free function so
-/// `stream_tar_zstd` can pin down a single `&mut Builder` reference
-/// through the recursion (`TarZstArchive::builder()` returns one).
 async fn add_dir_entries<W: AsyncWrite + Unpin + Send + Sync>(
     tar: &mut Builder<W>,
     root: &Path,
     prefix: &str,
 ) -> Result<(), anyhow::Error> {
-    // Maps `(dev, ino)` of a file whose link count is above 1 to the
-    // archive path of the first name written. A later name for the same
-    // inode is archived as an `EntryType::Link` entry pointing at that
-    // first path instead of a second full copy, so hard links survive
-    // the upload as links rather than independent files.
+    // `(dev, ino)` of each multi-link file to the archive path of the first name written.
     let mut hardlinks: HashMap<(u64, u64), String> = HashMap::new();
     add_dir_entries_inner(tar, root, prefix, &mut hardlinks).await
 }
@@ -576,11 +437,8 @@ fn add_dir_entries_inner<'a, W: AsyncWrite + Unpin + Send + Sync + 'a>(
                 tracing::warn!("skipping unreadable directory: {}", root.display());
                 return Ok(());
             }
-            // A subdirectory can vanish between the readdir that listed
-            // it and the recursion into it (a pruned build cache, a
-            // concurrent `git gc`). Only the upload root itself is the
-            // caller's to guarantee: an empty prefix is that root, and
-            // a missing root stays a hard error.
+            // A subdirectory can vanish after the readdir that listed it. An empty prefix is the
+            // upload root, and a missing root stays an error.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !prefix.is_empty() => {
                 tracing::debug!("skipping vanished directory: {}", root.display());
                 return Ok(());
@@ -611,7 +469,6 @@ fn add_dir_entries_inner<'a, W: AsyncWrite + Unpin + Send + Sync + 'a>(
             let name_str = name.to_string_lossy();
             let entry_path = entry.path();
 
-            // Skip common heavy/irrelevant directories.
             if is_default_excluded(&name_str) {
                 let ft = match entry.file_type().await {
                     Ok(t) => t,
@@ -649,16 +506,10 @@ fn add_dir_entries_inner<'a, W: AsyncWrite + Unpin + Send + Sync + 'a>(
                 }
             };
 
-            // A linked worktree's `.git` is a file holding a host path the
-            // box cannot reach; uploaded, it makes every git command in the
-            // box fail, `git config --global` included, since git resolves
-            // the repository first. Left out, the box holds the files and no
-            // repository, which git says plainly. The
-            // test is [`linked_worktree_gitdir`]'s, the one the caller's
-            // notice reads, so a file is left out exactly when the person is
-            // told; a root `.git` file with no `gitdir:` pointer travels as
-            // it is, and so do a `.git` directory and a `.git` file below the
-            // root (a submodule's).
+            // A linked worktree's `.git` file holds a host path the box cannot reach. Uploaded,
+            // it makes every git command in the box fail, `git config --global` included,
+            // because git resolves the repository first. A `.git` directory, a `.git` file below
+            // the root and a root `.git` file with no `gitdir:` pointer are uploaded.
             if prefix.is_empty()
                 && name_str == ".git"
                 && file_type.is_file()
@@ -683,9 +534,7 @@ fn add_dir_entries_inner<'a, W: AsyncWrite + Unpin + Send + Sync + 'a>(
 
                 add_dir_entries_inner(tar, &entry_path, &archive_path, hardlinks).await?;
             } else if file_type.is_symlink() {
-                // A symlink can vanish between the readdir that listed
-                // it and the readlink (a concurrent checkout pruning a
-                // stale link). Skip it rather than aborting the upload.
+                // A symlink can vanish after the readdir that listed it.
                 let target = match fs::read_link(&entry_path).await {
                     Ok(t) => t,
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -732,39 +581,24 @@ fn add_dir_entries_inner<'a, W: AsyncWrite + Unpin + Send + Sync + 'a>(
                     .metadata()
                     .await
                     .with_context(|| format!("statting {}", entry_path.display()))?;
-                // Preserve the source's permission bits, masked to the
-                // standard nine — same rule, and same reason for the
-                // mask, as `TarZstArchive::add_file`'s default.
-                // Hardcoding 0o644 here silently strips the exec bit off
-                // scripts and binaries in every workspace upload.
                 let mode = {
                     use std::os::unix::fs::PermissionsExt as _;
                     metadata.permissions().mode() & 0o777
                 };
-                // Preserve the mtime too: leaving the header's zero
-                // stamp unpacks every file at the epoch, which breaks
-                // mtime-keyed (make-style) builds inside the session.
-                // Pre-epoch mtimes (nonsensical but legal) clamp to 0.
+                // A zero mtime unpacks every file at the epoch, which breaks mtime-keyed
+                // builds in the session. Pre-epoch mtimes clamp to 0.
                 let mtime = metadata
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs());
 
-                // A file with more than one link is a hard link: archive
-                // the first name as a regular entry and every later name
-                // as an `EntryType::Link` pointing at the first, so the
-                // session sees one inode with a link count of N rather
-                // than N independent copies.
                 let (dev, ino, nlink) = {
                     use std::os::unix::fs::MetadataExt as _;
                     (metadata.dev(), metadata.ino(), metadata.nlink())
                 };
-                // Emit a link entry when this is a later name for an
-                // inode we already archived under a path that fits the
-                // header's link-name field. Otherwise fall through to a
-                // regular entry: the upload must never fail because of a
-                // link.
+                // A link that cannot be recorded falls back to a regular entry, so a link
+                // never fails the upload.
                 if let Some(target) = hard_link_target(hardlinks, (dev, ino), nlink, &archive_path)
                 {
                     let mut header = async_tar::Header::new_gnu();
@@ -791,20 +625,17 @@ fn add_dir_entries_inner<'a, W: AsyncWrite + Unpin + Send + Sync + 'a>(
                         .with_context(|| format!("adding file {archive_path}"))?;
                 }
             }
-            // Skip sockets, FIFOs, block/char devices, etc.
         }
 
         Ok(())
     })
 }
 
-/// The earlier archived name a later name of a hard-linked inode links to,
-/// or `None` to archive this name as a regular entry.
+/// The earlier archived name that a later name of a hard-linked inode links to, or `None` to
+/// archive this name as a regular entry.
 ///
-/// A name is linked only when an earlier name for its inode was archived
-/// under a path that fits the tar header's link-name field. Every regular
-/// entry for a multi-link inode becomes the target for the names after it,
-/// so a first path too long to link to is replaced by the next one written.
+/// Every regular entry for a multi-link inode becomes the target for later names, so a first
+/// path too long for the link-name field is replaced by the next one written.
 fn hard_link_target(
     hardlinks: &mut HashMap<(u64, u64), String>,
     key: (u64, u64),
@@ -834,9 +665,7 @@ mod tests {
     use std::task::{Context, Poll};
     use tokio::io::AsyncRead;
 
-    /// A writer that accepts `remaining` bytes and then fails every write,
-    /// simulating the upload channel closing while the tar stream is still
-    /// being written.
+    /// A writer that accepts `remaining` bytes and then fails every write.
     struct FailingWriter {
         remaining: usize,
     }
@@ -867,8 +696,7 @@ mod tests {
         }
     }
 
-    /// Fills `len` bytes with an incompressible LCG sequence so the zstd
-    /// encoder is forced to flush to the underlying writer mid-stream.
+    /// Fills `len` bytes with incompressible data so zstd flushes to the writer mid-stream.
     fn incompressible(seed: u64, len: usize) -> Vec<u8> {
         let mut s = seed;
         (0..len)
@@ -881,9 +709,6 @@ mod tests {
             .collect()
     }
 
-    /// Regression test for the async-tar "Builder dropped without finalizing"
-    /// panic: when the writer fails mid-stream, building must surface an error
-    /// rather than dropping the un-finalized builder and panicking.
     #[tokio::test]
     async fn build_surfaces_error_when_writer_fails_mid_stream() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -903,11 +728,7 @@ mod tests {
         );
     }
 
-    /// Writer that accepts all writes/flushes but errors on `poll_shutdown`.
-    /// Wired to prove `TarZstArchive::finish`'s `encoder.shutdown().await?`
-    /// path actually surfaces its error — the earlier
-    /// `stream_via_pipe(dir, FailingWriter)` test can't cover it because
-    /// its drain half absorbs everything the tar builder writes.
+    /// Accepts all writes and flushes but fails `poll_shutdown`.
     struct ShutdownFailingWriter;
 
     impl AsyncWrite for ShutdownFailingWriter {
@@ -931,19 +752,10 @@ mod tests {
         }
     }
 
-    /// Regression test: `TarZstArchive::finish` must propagate errors from
-    /// the zstd encoder's `shutdown` call. A silently-dropped `?` on
-    /// `encoder.shutdown().await` would let the underlying writer's
-    /// shutdown failure disappear, and the returned archive bytes would
-    /// look valid to the caller even though the daemon-side reader would
-    /// see truncated / corrupt zstd framing.
     #[tokio::test]
     async fn finish_surfaces_encoder_shutdown_error() {
         let mut archive = TarZstArchive::new(ShutdownFailingWriter);
-        // A no-body entry avoids relying on any body-copy internals —
-        // the tar bytes we do write all succeed under this writer, so
-        // the only path to an error is the encoder-shutdown call
-        // inside `finish`.
+        // A no-body entry leaves the encoder shutdown in `finish` as the only possible error.
         let src = tempfile::NamedTempFile::new().unwrap();
         archive
             .add_file(
@@ -966,9 +778,7 @@ mod tests {
         );
     }
 
-    /// Streams a tar+zstd archive into a buffer, decompresses it, unpacks
-    /// it into a tempdir, and returns the list of all file/symlink paths
-    /// (relative) found by walking the unpacked tree.
+    /// Round-trips `dir` through the archive and returns the relative file and symlink paths.
     async fn stream_and_list(dir: &Path) -> Vec<String> {
         let mut buf = Vec::new();
         stream_tar_zstd(dir, &mut buf).await.unwrap();
@@ -1040,16 +850,9 @@ mod tests {
         );
     }
 
-    /// Writer that deletes the given paths on its first `poll_write`,
-    /// then accepts everything. `stream_tar_zstd` streams through a
-    /// bounded (256 KiB) pipe, so once enough incompressible data has
-    /// flowed the first `poll_write` runs while the walk is still in
-    /// progress: deleting there stages the vanish race — names
-    /// already listed by the walk's `readdir`, gone by the time it
-    /// opens them — with no threads and no timing dependence. The
-    /// buffer and deletion flag live in an `Arc<Mutex>` because
-    /// `stream_tar_zstd` consumes the writer, so the test reads the
-    /// buffered archive back out through the shared handle.
+    /// Deletes the given paths on its first `poll_write`, then accepts everything. The pipe is
+    /// bounded, so that write runs while the walk is still in progress. This stages the vanish
+    /// race without threads. The buffer is shared because `stream_tar_zstd` consumes the writer.
     struct DeletingWriter {
         targets: Vec<std::path::PathBuf>,
         state: Arc<std::sync::Mutex<DeletingWriterState>>,
@@ -1090,26 +893,9 @@ mod tests {
         }
     }
 
-    /// Regression test: entries that vanish between the `readdir` that
-    /// listed them and the walk's own `read_dir` / `File::open` /
-    /// `read_link` (a concurrent `git gc` pruning object files, a build
-    /// cache being cleaned) must be skipped, not abort the whole
-    /// workspace upload with "No such file or directory".
-    ///
-    /// The race is staged without threads: the walk streams through a
-    /// bounded pipe, and the first `poll_write` deletes `sub/` while
-    /// the first large file the walk reaches is still streaming.
-    /// Where that lands depends on readdir order. If the root yields
-    /// `r1.bin` or `r2.bin` before `sub`, the deletion lands before
-    /// the walk recurses into `sub/`, which then hits the
-    /// subdirectory `read_dir` `NotFound` arm and contributes no
-    /// entries. If `sub` comes first, the deletion lands while `sub/`'s
-    /// already-listed names are being processed, and the names after
-    /// the deletion point hit the `File::open` (and, depending on the
-    /// order inside `sub/`, the `read_link`) `NotFound` arms. Either
-    /// way at most three of `sub/`'s six entries precede the deletion
-    /// point, so the `< 4` assertion holds on any order. No order
-    /// pins one particular per-site arm.
+    /// Entries that vanish after the walk listed them are skipped. Which `NotFound` arm runs
+    /// depends on readdir order. At most three of `sub/`'s six entries precede the deletion, so
+    /// the `< 4` assertion holds on any order.
     #[tokio::test]
     async fn stream_skips_entries_vanishing_mid_walk() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1154,11 +940,7 @@ mod tests {
         );
     }
 
-    /// The vanish-tolerance above stops at the upload root: a missing
-    /// root directory is the caller's mistake (the workspace it
-    /// promised to upload does not exist), and must stay a hard
-    /// error rather than a silent empty archive. Pins the boundary;
-    /// passes both before and after the NotFound-skip fix.
+    /// A missing upload root stays an error and does not produce an empty archive.
     #[tokio::test]
     async fn stream_errors_on_missing_upload_root() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1217,10 +999,6 @@ mod tests {
         assert!(out.path().join("safe.txt").is_file());
     }
 
-    /// The dir-walk uploader must preserve file permission bits: a
-    /// workspace upload that flattens everything to 0o644 strips the
-    /// exec bit off scripts (e.g. `scripts/setup-dev.sh`), so they
-    /// arrive in the session un-runnable.
     #[tokio::test]
     async fn stream_preserves_file_modes() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1299,11 +1077,7 @@ mod tests {
         );
     }
 
-    /// Unpacks a tar+zstd stream into a tempdir and returns the
-    /// `(dev, ino, nlink)` triple for each regular file, keyed by its
-    /// archive-relative path. Used to assert hard-link preservation:
-    /// two names for one host inode must arrive as one inode with a
-    /// link count of 2, not two independent copies.
+    /// Unpacks the stream and returns `(dev, ino, nlink)` for each regular file by archive path.
     async fn unpack_and_stat(
         archive_bytes: &[u8],
     ) -> std::collections::HashMap<String, (u64, u64, u64)> {
@@ -1342,10 +1116,6 @@ mod tests {
         stats
     }
 
-    /// A hard-linked pair must survive the upload as a link: the two
-    /// names share one inode on the host, and after the round-trip they
-    /// must still share one inode with a link count of 2 — not arrive
-    /// as two independent copies.
     #[tokio::test]
     async fn stream_preserves_hard_links() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1368,8 +1138,6 @@ mod tests {
         assert_eq!(b.2, 2, "the shared inode must have a link count of 2");
     }
 
-    /// A file with a single link is archived as a regular entry, not a
-    /// link entry — the hard-link path must not change the common case.
     #[tokio::test]
     async fn stream_archives_single_link_files_as_regular() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1383,10 +1151,6 @@ mod tests {
         assert_eq!(solo.2, 1, "a single-link file must unpack with nlink 1");
     }
 
-    /// A hard link whose first name lives inside an excluded directory
-    /// is still archived as a regular entry: the excluded name is never
-    /// walked, so the surviving name is the first one seen and must
-    /// carry the file body rather than a dangling link.
     #[tokio::test]
     async fn stream_archives_hard_link_into_excluded_dir_as_regular() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1413,11 +1177,6 @@ mod tests {
         );
     }
 
-    /// When the first name for a hard-linked inode is too long to fit
-    /// the tar header's link-name field, the upload must fall back to a
-    /// regular entry for the later name rather than failing. Both names are
-    /// too long, so whichever the walk reads first, the second cannot link
-    /// to it and the fallback runs.
     #[tokio::test]
     async fn stream_falls_back_to_regular_entry_when_link_name_too_long() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1442,10 +1201,6 @@ mod tests {
         }
     }
 
-    /// The link-target bookkeeping in a fixed order: a first name too long
-    /// to link to is replaced by the next regular entry, so a third name
-    /// links to the second instead of being copied again. A single-link file
-    /// is never recorded.
     #[test]
     fn hard_link_target_replaces_an_unusable_first_name() {
         let key = (1, 42);
@@ -1478,8 +1233,6 @@ mod tests {
         assert!(is_vcs_root(dir.path()));
     }
 
-    /// The pointer a linked worktree's `.git` file
-    /// holds is read; a `.git` directory and no `.git` at all read as none.
     #[test]
     fn linked_worktree_gitdir_reads_the_pointer() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1498,11 +1251,6 @@ mod tests {
         assert_eq!(linked_worktree_gitdir(dir.path()), None);
     }
 
-    /// The pointer is read as the bytes git wrote: a host path that is not
-    /// UTF-8 is still a pointer, shown with U+FFFD for the byte, and the file
-    /// is still left out; and a `.git` that is a symlink to a pointer file is
-    /// no pointer here, as it is none to the walk, which follows no symlink,
-    /// so it travels as the symlink it is and the person is told nothing.
     #[tokio::test]
     async fn linked_worktree_gitdir_reads_bytes_and_follows_no_symlink() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1528,9 +1276,6 @@ mod tests {
         assert!(paths.iter().any(|p| p == ".git"), "{paths:?}");
     }
 
-    /// A linked worktree's `.git` file is left out of
-    /// the upload, the files beside it are not, and a `.git` file below the
-    /// root (a submodule's) still travels.
     #[tokio::test]
     async fn a_linked_worktrees_git_file_is_left_out() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1556,9 +1301,6 @@ mod tests {
         assert!(paths.iter().any(|p| p == "vendored/.git"), "{paths:?}");
     }
 
-    /// The upload and the notice share one test: a root `.git` file that
-    /// holds no `gitdir:` pointer is not a worktree's, so it travels as it
-    /// is, where the person would be told nothing.
     #[tokio::test]
     async fn a_root_git_file_without_a_pointer_travels() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1570,9 +1312,8 @@ mod tests {
         assert!(paths.iter().any(|p| p == "hello.txt"), "{paths:?}");
     }
 
-    /// A writer that accepts a small amount of data then parks forever,
-    /// simulating russh's `ChannelTx` blocking on a window adjustment that
-    /// never arrives because the peer died (#886).
+    /// Accepts a little data, then parks forever, as russh's `ChannelTx` does when the peer dies
+    /// without a window adjustment.
     struct StallingWriter {
         accepted: usize,
     }
@@ -1600,8 +1341,6 @@ mod tests {
         }
     }
 
-    /// `stream_tar_zstd` must bail with an idle-progress timeout when the
-    /// writer stalls, rather than hanging indefinitely (#886).
     #[tokio::test(start_paused = true)]
     async fn stream_tar_zstd_bails_when_writer_stalls() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1626,12 +1365,6 @@ mod tests {
         );
     }
 
-    /// `stream_via_pipe` must bail with an idle-progress timeout when the
-    /// build side never produces data, rather than hanging indefinitely
-    /// (#886). Exercises the read-stall branch: a build closure that holds
-    /// `tx` open but never writes, simulating a stuck builder (e.g. a
-    /// filesystem hang). `try_join!` cancels the build future on the read
-    /// timeout, so the test completes instead of deadlocking on `join!`.
     #[tokio::test(start_paused = true)]
     async fn stream_via_pipe_bails_when_builder_stalls() {
         let result = stream_via_pipe(tokio::io::sink(), async |_tx| {
@@ -1649,9 +1382,7 @@ mod tests {
         );
     }
 
-    /// A `CountingWriter` that tracks bytes written through it, used by
-    /// the upload path to report compressed byte count on success or
-    /// failure (#869).
+    /// Counts the bytes read through it.
     struct CountingReader<R> {
         inner: R,
         count: Arc<AtomicU64>,
@@ -1675,9 +1406,6 @@ mod tests {
         }
     }
 
-    /// The upload's `bytes_received` field is only worth logging if it is
-    /// exact, so pull a payload through in many small polls and check the
-    /// tally accumulates across them rather than recording the last read.
     #[tokio::test]
     async fn counting_reader_tallies_every_byte_pulled_through() {
         let payload: Vec<u8> = (0..8192u32).map(|i| i as u8).collect();
@@ -1749,15 +1477,9 @@ mod tests {
 
     #[test]
     fn upload_gate_covers_three_lanes() {
-        // A VCS root always uploads — headless or not.
         assert_eq!(upload_gate(true, false, true), UploadGate::Upload);
         assert_eq!(upload_gate(true, false, false), UploadGate::Upload);
-        // A declared project (a `minimal.toml` is present) uploads even
-        // when it is not a VCS root — the `min init && min session start`
-        // case (rule 3 beats rule 6).
         assert_eq!(upload_gate(false, true, true), UploadGate::Upload);
-        // Neither blueprint nor VCS root: a headless caller skips and
-        // warns, an interactive one confirms first.
         assert_eq!(upload_gate(false, false, true), UploadGate::SkipHeadless);
         assert_eq!(upload_gate(false, false, false), UploadGate::Prompt);
     }
@@ -1775,21 +1497,12 @@ mod tests {
         assert!(!warning.contains("--sync"), "{warning}");
     }
 
-    // ---- TarZstArchive per-entry API ----
-
-    /// Build an archive against an owned `Vec<u8>` writer and
-    /// return the finished bytes. Test helper wrapping the
-    /// `TarZstArchive` API — an owned `Vec` is `AsyncWrite + Sync`
-    /// out of the box, which the archive requires.
+    /// Builds an archive into a `Vec<u8>` and returns the finished bytes.
     async fn build_via_archive(
         f: impl AsyncFnOnce(&mut TarZstArchive<Vec<u8>>) -> Result<(), anyhow::Error>,
     ) -> Vec<u8> {
         let mut archive = TarZstArchive::new(Vec::new());
         f(&mut archive).await.unwrap();
-        // Take the builder past our `ManuallyDrop` and forget the
-        // wrapper (matching what `finish` does) — needed to reach
-        // into the encoder to reclaim the `Vec` without triggering
-        // our `Drop::forget` behavior twice.
         // SAFETY: `archive.tar` is initialized and we `mem::forget`
         // the archive on the next line so `Drop` never runs.
         let tar = unsafe { std::mem::ManuallyDrop::take(&mut archive.tar) };
@@ -1799,9 +1512,6 @@ mod tests {
         encoder.into_inner()
     }
 
-    /// Adding files entry-at-a-time from arbitrary host paths (the
-    /// patches-upload shape) yields a valid archive with each entry
-    /// at the caller-supplied archive path.
     #[tokio::test]
     async fn tar_zst_archive_adds_files_at_specified_archive_paths() {
         let src = tempfile::TempDir::new().unwrap();
@@ -1811,8 +1521,6 @@ mod tests {
         std::fs::write(&b_path, "contents-b").unwrap();
 
         let buf = build_via_archive(async |archive| {
-            // No explicit `add_dir` — the unpacker creates parent
-            // dirs from the file paths (`unpack_in` handles it).
             archive
                 .add_file(
                     &a_path,
@@ -1843,9 +1551,6 @@ mod tests {
         );
     }
 
-    /// `add_file` follows symlinks — copies the target's contents.
-    /// The patches uploader relies on this so a `/nix/store/…` link
-    /// lands as a real file inside the sandbox.
     #[tokio::test]
     async fn tar_zst_archive_add_file_follows_symlinks() {
         let src = tempfile::TempDir::new().unwrap();
@@ -1876,11 +1581,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&copied).unwrap(), "target-contents");
     }
 
-    /// With the default options — what the patches uploader passes —
-    /// the entry carries the source file's own permission bits. A
-    /// script patched into a session has to arrive executable, and a
-    /// `0600` source has to arrive private; both are decided here, on
-    /// the header.
     #[tokio::test]
     async fn tar_zst_archive_add_file_defaults_to_the_source_mode() {
         let src = tempfile::TempDir::new().unwrap();
@@ -1918,12 +1618,6 @@ mod tests {
         }
     }
 
-    /// `add_file` with `mode_override` honours the requested mode over
-    /// the source's own. Verifies the hook-script uploader's
-    /// flatten-to-0o644 story: those are read by `bash <script>`, never
-    /// exec'd, so their source mode is deliberately not carried. The
-    /// patches uploader takes the `None` branch instead — see
-    /// [`tar_zst_archive_add_file_defaults_to_the_source_mode`].
     #[tokio::test]
     async fn tar_zst_archive_add_file_honours_mode_override() {
         let src = tempfile::TempDir::new().unwrap();
@@ -1958,9 +1652,6 @@ mod tests {
         );
     }
 
-    /// An archive with no entries still produces a valid empty
-    /// tar+zstd stream. The patches uploader takes this path when
-    /// the composition has no patches.
     #[tokio::test]
     async fn tar_zst_archive_empty_finish_produces_valid_stream() {
         let buf = build_via_archive(async |_| Ok(())).await;
@@ -1968,41 +1659,13 @@ mod tests {
         assert!(paths.is_empty(), "empty archive should unpack to nothing");
     }
 
-    /// Regression: a source file truncated between `stat` and the
-    /// body copy must fail loudly, not silently zero-pad to match
-    /// the header's declared size. Otherwise the archive is valid
-    /// tar+zstd but its last entry's contents are wrong, and the
-    /// client reports a successful upload for corrupt bytes.
     #[tokio::test]
     async fn add_file_errors_when_source_shrinks_during_read() {
         let src = tempfile::TempDir::new().unwrap();
         let path = src.path().join("shrinker.bin");
-        // Write a moderately-sized file so `add_file` will `stat`
-        // it at N bytes.
         std::fs::write(&path, vec![0xAAu8; 128 * 1024]).unwrap();
 
-        // Take the stat picture, then truncate. This is the exact
-        // shape of a concurrent editor truncating a file that
-        // stream_tar_zstd/add_file already stat'd.
         let mut archive = TarZstArchive::new(Vec::new());
-        // Force the stat-truncate race: `add_file` will `open`,
-        // then `metadata`, then start reading. Truncate *after*
-        // `add_file` starts by racing with a `spawn_blocking`.
-        // Simpler shape: shrink the file to zero before `add_file`
-        // reads it, but `add_file` re-`stat`s inside — so instead
-        // we shrink between `add_file`'s `stat` and its read by
-        // truncating from another task once `add_file` has entered
-        // the fill_buf loop. That's fiddly to synchronize; the
-        // easier test is a purely-behavioral one: pre-truncate to
-        // half the length after opening the file for read outside
-        // add_file. But add_file owns its own open, so we can't
-        // interpose there.
-        //
-        // The cleanest way is a targeted test: pre-populate a
-        // large file, then in a background task truncate it after
-        // a short sleep. Add_file's read loop uses `tokio::fs`,
-        // whose blocking-pool round-trips give the truncate task
-        // time to land.
         let truncate_path = path.clone();
         let truncate = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -2017,17 +1680,9 @@ mod tests {
             .await;
         let _ = truncate.await;
 
-        // Either the read races the truncate and succeeds (the
-        // truncate landed after add_file's read), or the read
-        // sees the truncated file and errors — but on the error
-        // path the error must name the shrink, not surface as
-        // a silent success with padded zeros.
+        // The truncate can land after the read, so only the error case is asserted.
         match result {
-            Ok(()) => {
-                // Race lost — the truncate landed too late.
-                // Nothing to assert; the point is that the test
-                // doesn't panic and doesn't silently corrupt.
-            }
+            Ok(()) => {}
             Err(e) => {
                 let msg = format!("{e:#}");
                 assert!(
@@ -2038,14 +1693,8 @@ mod tests {
         }
     }
 
-    /// Regression: an outer future dropping a `TarZstArchive` before
-    /// `finish` (Ctrl-C, deadline elapsed, `select!` racing loss)
-    /// must not panic. `async_tar::Builder`'s own `Drop` would panic
-    /// on Tokio; our `ManuallyDrop`+`forget` wrapper suppresses it.
     #[tokio::test]
     async fn tar_zst_archive_survives_drop_without_finish() {
-        // Build enough to force the encoder to start committing to
-        // the writer, so we're not just dropping a fresh builder.
         let src = tempfile::TempDir::new().unwrap();
         std::fs::write(src.path().join("f.txt"), "abc").unwrap();
 
@@ -2059,12 +1708,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Drop the archive after `add_file` succeeds and before
-        // `finish` — this is the exact shape a cancelled outer
-        // future exposes. Wrap the drop in `catch_unwind` so an
-        // async-tar Drop panic escapes as an `Err` we can assert
-        // on, rather than aborting the test task and confusing the
-        // outer harness.
+        // `catch_unwind` turns a `Drop` panic into an assertable error.
         let drop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(archive)));
         assert!(
             drop_result.is_ok(),

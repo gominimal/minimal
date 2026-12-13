@@ -1,16 +1,5 @@
-//! Per-sandbox network configuration.
-//!
-//! [`Network`] decouples network setup from sandbox consumers: any sandbox —
-//! build, task, or session — configures networking the same way, via
-//! [`Config::with_network`](crate::Config::with_network). The built-in
-//! [`HostNet`]/[`NoNet`] cover the consumer-agnostic modes; richer modes (e.g.
-//! an own-IP gvproxy switch attach) are supplied by consumers as out-of-crate
-//! `impl Network`, keeping switch/tap/relay logic out of `sandbox`.
-//!
-//! This respects the deployment-model ownership rule (spec R1.4): the gvproxy
-//! **process** is owned by `minimald` (DM2) or `minvmd` (DM1/3/4), never by
-//! `sandbox`. `sandbox` only decides netns isolation (pre-spawn) and invokes
-//! the consumer-provided wiring against an already-running switch (post-spawn).
+//! Per-sandbox network configuration: the [`Network`] trait, its [`NetPlan`], and the built-in
+//! [`HostNet`] and [`NoNet`] providers. Richer providers live outside this crate.
 
 use std::future::Future;
 use std::net::Ipv4Addr;
@@ -26,11 +15,8 @@ pub type AttachFuture<'a> =
 /// The future returned by [`Network::abandon`].
 pub type AbandonFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-/// Parameters for a tap device the sandbox layer builds *inside* the sandbox's
-/// own user+network namespace (rootless, via hakoniwa's RustSlirp), surfacing
-/// its descriptor as [`hakoniwa::Child::rustslirp_tapfd`] for the provider to
-/// relay to a switch. A provider that builds the tap itself asks for an
-/// isolated namespace and no tap instead.
+/// Parameters for a tap device built inside the sandbox's own user+network namespace (rootless,
+/// via hakoniwa's RustSlirp), surfaced as [`hakoniwa::Child::rustslirp_tapfd`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TapSpec {
     /// The PTask's switch address, assigned to the tap in-namespace.
@@ -43,8 +29,7 @@ pub struct TapSpec {
     pub mtu: u16,
 }
 
-/// What `/etc/resolv.conf` should say inside the sandbox. The container build
-/// is the one place that acts on it.
+/// What `/etc/resolv.conf` should say inside the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Resolver {
     /// Leave the rootfs's `/etc/resolv.conf` alone.
@@ -58,52 +43,34 @@ pub enum Resolver {
     Nameservers(Vec<Ipv4Addr>),
 }
 
-/// How far a plan's socket-family seal refuses.
+/// The socket families a box's seal admits. Every other family is refused.
 ///
-/// Every seal is an allowlist of the socket families it admits, and what
-/// varies is the list: a network namespace confines the families it exists
-/// to confine — the internet families (`AF_INET`, `AF_INET6`), netlink,
-/// packet, unix — but not every family a process can ask for, and
-/// `AF_VSOCK` reaches the host whatever namespace the caller sits in. What
-/// each seal admits is therefore decided with the plan, not read from its
-/// shape: an own-address box starts as an isolated plan with no tap — the
-/// daemon moves the tap in after the process exists — so it cannot be read
-/// back from `isolate_netns` and `tap`.
+/// A network namespace does not confine every family: `AF_VSOCK` reaches the host whatever
+/// namespace the box sits in. The seal is decided with the plan. It cannot be read back from
+/// `isolate_netns` and `tap`, because an own-address box starts as an isolated plan with no tap and
+/// gets its tap after the process exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketSeal {
-    /// Admits the families the box's own network namespace confines — unix,
-    /// inet, inet6, netlink (the `NETLINK_ROUTE` protocol only), packet — and
-    /// refuses every other family with `EAFNOSUPPORT`, the namespace-bypass
-    /// families (`AF_VSOCK`) included, and every other netlink protocol with
-    /// `EPROTONOSUPPORT`, so no socket reaches past the namespace. The seal every plan but
-    /// [`NetPlan::none`] runs under, so an own-address or host-address box
-    /// keeps its inet sockets; `AF_PACKET` is admitted here and refused by
-    /// the missing `CAP_NET_RAW` no box holds, as NET-083 binds.
+    /// Admits unix, inet, inet6, netlink (the `NETLINK_ROUTE` protocol only) and packet. Other
+    /// families fail with `EAFNOSUPPORT` and other netlink protocols with `EPROTONOSUPPORT`.
+    /// Every plan but [`NetPlan::none`] uses it. `AF_PACKET` is admitted here and refused by the
+    /// missing `CAP_NET_RAW`, which no box holds.
     ConfinedFamilies,
-    /// Admits the families the box's own network namespace confines — unix,
-    /// inet, inet6, netlink (the `NETLINK_ROUTE` protocol only) — so the box
-    /// can use its own loopback, and refuses every other family with
-    /// `EAFNOSUPPORT`, the namespace-bypass families (`AF_VSOCK`) included,
-    /// and every other netlink protocol with `EPROTONOSUPPORT`.  The `none`
-    /// plan's
-    /// seal: the namespace already holds only `lo`, so admitting inet
-    /// blocks nothing the namespace does not already block.  It applies
-    /// only inside that namespace; see [`SocketSeal::in_netns`].
+    /// Admits unix, inet, inet6 and netlink (the `NETLINK_ROUTE` protocol only), so the box can use
+    /// its own loopback. Refuses the rest as [`SocketSeal::ConfinedFamilies`] does. The seal of
+    /// [`NetPlan::none`]: the namespace holds only `lo`, so admitting inet blocks nothing the
+    /// namespace does not already block. It applies only inside that namespace, see
+    /// [`SocketSeal::in_netns`].
     Full,
-    /// Admits `AF_UNIX` alone and refuses every other family.  No plan
-    /// carries it: it is what [`SocketSeal::Full`] falls back to wherever
-    /// the box is not in a fresh network namespace of its own, so a `none`
-    /// box whose namespace was never entered keeps no reach outside it.
+    /// Admits `AF_UNIX` alone. No plan carries it: [`SocketSeal::in_netns`] falls back to it
+    /// when the box is not in a fresh network namespace of its own.
     UnixOnly,
 }
 
 impl SocketSeal {
-    /// The seal a box actually runs under, given whether it sits in a fresh
-    /// network namespace of its own.  [`SocketSeal::Full`] admits inet and
-    /// netlink only because that namespace confines them; on any path where
-    /// the box is not in one (a fallback, an error, a future mode) the same
-    /// families would reach the host's network, so it fails closed to
-    /// [`SocketSeal::UnixOnly`].  Every other seal is returned unchanged.
+    /// The seal a box runs under, given whether it sits in a fresh network namespace of its own.
+    /// [`SocketSeal::Full`] admits inet and netlink only because that namespace confines them, so
+    /// it fails closed to [`SocketSeal::UnixOnly`] anywhere else. Other seals are unchanged.
     #[must_use]
     pub fn in_netns(self, fresh_netns: bool) -> Self {
         match self {
@@ -125,28 +92,21 @@ impl std::fmt::Display for SocketSeal {
 
 /// What a sandbox needs from its network, decided before the process starts.
 ///
-/// Data, not behaviour: it says *what* the sandbox needs and not how a provider
-/// obtains it, so the sandbox layer never depends on a switch client
-/// (03-spec-networking R1.4). Built through constructors so the one invariant
-/// cannot be broken: a plan carrying tap parameters always isolates the
-/// network namespace — hakoniwa skips the tap setup entirely, leaving no
-/// descriptor, if that namespace was never unshared.
+/// A plan carrying tap parameters always isolates the network namespace, because hakoniwa skips
+/// the tap setup, leaving no descriptor, if that namespace was never unshared. The constructors
+/// keep that invariant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetPlan {
     isolate_netns: bool,
     tap: Option<TapSpec>,
-    /// How far the box's socket-family seal refuses. [`NetPlan::none`] seals
-    /// [`SocketSeal::Full`] — no reach outside the sandbox at all; every other
-    /// plan seals [`SocketSeal::ConfinedFamilies`] — the families the
-    /// namespace confines admitted, everything else refused.
     seal: SocketSeal,
     resolver: Resolver,
     hosts: Vec<HostEntry>,
 }
 
-/// A static `name → address` line the container build writes into the
-/// sandbox's `/etc/hosts`, so a name the box's resolver does not know still
-/// answers (NSS consults `/etc/hosts` before DNS).
+/// A static `name → address` line the container build writes into the sandbox's `/etc/hosts`.
+/// NSS consults `/etc/hosts` before DNS, so the name answers even when the box's resolver does not
+/// know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostEntry {
     /// The name to answer, as written — `/etc/hosts` needs no zone suffix.
@@ -195,14 +155,9 @@ impl NetPlan {
         }
     }
 
-    /// A none box: an unshared network namespace that will never get a tap,
-    /// with every socket family but the ones its own namespace confines
-    /// (`AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK` with `NETLINK_ROUTE`
-    /// only) refused on top
-    /// (`AF_VSOCK` reaches the host regardless of the namespace). Unlike
-    /// [`NetPlan::isolated`], which an own-address box also starts from when
-    /// its tap is moved in after spawn, this plan is the promise of no reach
-    /// outside the box — its own loopback stays usable.
+    /// A fresh network namespace that never gets a tap, sealed with [`SocketSeal::Full`]. Its own
+    /// loopback stays usable. Unlike [`NetPlan::isolated`], which an own-address box also starts
+    /// from, this plan promises no reach outside the box.
     #[must_use]
     pub fn none() -> Self {
         Self {
@@ -249,18 +204,15 @@ impl NetPlan {
         self.isolate_netns
     }
 
-    /// Whether this plan promises no network reach outside the sandbox and
-    /// therefore refuses the socket families the network namespace does not
-    /// confine, plus every family it does. Only [`NetPlan::none`] does: the
-    /// shape of the plan cannot say, because an own-address box whose tap is
-    /// moved in after spawn is also isolated with no tap at build time.
+    /// Whether this plan seals with [`SocketSeal::Full`]. Only [`NetPlan::none`] does. The shape of
+    /// the plan cannot say, because an own-address box whose tap is moved in after spawn is also
+    /// isolated with no tap at build time.
     #[must_use]
     pub fn blocks_outside_sockets(&self) -> bool {
         self.seal == SocketSeal::Full
     }
 
-    /// The socket-family seal this plan's box runs under — the families it
-    /// admits, decided with the plan rather than read from its shape.
+    /// The socket-family seal this plan's box runs under.
     #[must_use]
     pub fn seal(&self) -> SocketSeal {
         self.seal
@@ -285,16 +237,14 @@ impl NetPlan {
     }
 }
 
-/// A plan is its own provider, reserving nothing: what a sandbox with no
-/// provider of its own launches through, so there is one launch sequence.
+/// A plan is its own provider and reserves nothing.
 impl Network for NetPlan {
     fn plan(&self) -> PlanFuture<'_> {
         Box::pin(std::future::ready(Ok(self.clone())))
     }
 }
 
-/// An error from [`Network::attach`]. Wraps a consumer error so `sandbox` need
-/// not know the concrete failure type.
+/// An error from [`Network::attach`], wrapping the consumer's error.
 #[derive(Debug)]
 pub struct NetworkError(pub Box<dyn std::error::Error + Send + Sync>);
 
@@ -320,10 +270,9 @@ impl std::error::Error for NetworkError {
 
 /// Per-sandbox network configuration, in three operations around the spawn.
 ///
-/// `plan` runs before the container is built, `attach` after the process
-/// starts, and `abandon` releases what `plan` reserved when no `attach`
-/// follows. The sandbox layer runs `abandon` on every path out of a launch
-/// that does not reach `attach`, including a cancelled one.
+/// `plan` runs before the container is built, `attach` after the process starts, and `abandon`
+/// releases what `plan` reserved when no `attach` follows. The sandbox layer runs `abandon` on
+/// every path out of a launch that does not reach `attach`, including a cancelled one.
 pub trait Network: Send + Sync + std::fmt::Debug {
     /// Before the process starts: reserve what the sandbox needs (a lease, a
     /// switch), and describe it.
@@ -349,8 +298,8 @@ pub trait Network: Send + Sync + std::fmt::Debug {
 
 /// What a launched sandbox process hands to [`Network::attach`].
 ///
-/// Carries the tap descriptor by value: taken from the child once, moved here,
-/// and closed by the provider's guard at teardown (017-010).
+/// The tap descriptor is moved here from the child and closed by the provider's guard at
+/// teardown.
 #[derive(Debug)]
 pub struct Spawned {
     netns_pid: u32,
@@ -414,10 +363,8 @@ pub trait NetGuard: Send {
     fn teardown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
-/// The static name the host answers by, for boxes that share its network
-/// namespace. The host's own resolver has no `min.internal.` zone, so
-/// a native host-address box resolves the host by name through this
-/// `/etc/hosts` entry at the host's loopback.
+/// The name a host-address box uses for the host. The host's resolver has no `min.internal.`
+/// zone, so the box resolves it through an `/etc/hosts` entry at the host's loopback.
 pub const HOST_MIN_INTERNAL: &str = "host.min.internal";
 
 /// Shares the host/VM network namespace (the default), and the host's
@@ -433,9 +380,8 @@ impl Network for HostNet {
     }
 }
 
-/// A fresh, empty network namespace: only `lo`, which the box's pre-exec
-/// closure brings up, so every egress attempt past loopback fails (UC1). No
-/// post-spawn wiring.
+/// A fresh, empty network namespace: only `lo`, which the box's pre-exec closure brings up, so
+/// every egress attempt past loopback fails. No post-spawn wiring.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoNet;
 

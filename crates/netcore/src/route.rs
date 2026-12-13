@@ -3,13 +3,6 @@
 //! Layer 4 of the crate, a decision. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! The host gate decides a guest's frame in two steps: its source picks the
-//! decision, then the decision reads the rest. This is the first step. A
-//! frame from the cohort, the node or a registered row goes to that
-//! decision ([`crate::cohort`], [`crate::node`], [`crate::judge`]). A frame
-//! from any other source is refused here, and the refusal has one of three
-//! names.
-//!
 //! THEOREM RT1, for every set of sources and every frame:
 //!   (a) `route` returns exactly one route, determined by the frame's source
 //!       address, its family and mark, the plan, the rows, and for a refused
@@ -19,14 +12,11 @@
 //!       gets one of the three refusals: there is no route from an
 //!       unregistered or unknown source to a decision that can admit.
 //!
-//! The control surface is named first for a refused source because the gate
-//! tests it before it looks the source up: a stray source probing the gateway
-//! is logged as that, not as an unregistered lease.
+//! The control surface is named first for a refused source, so a stray source probing the
+//! gateway is reported as that, not as an unregistered lease.
 //!
-//! Before either step the frame's facts become a [`Frame`], or do not
-//! ([`frame_of`]). TCP or UDP on a first fragment without a whole header is
-//! never a `Frame`: it is refused for what it is, whatever its source, and
-//! no decision and no table sees it.
+//! TCP or UDP on a first fragment without a whole header is never a [`Frame`] ([`frame_of`]): no
+//! decision and no table sees it.
 //!
 //! THEOREM RT2, for every byte string and the facts read from it:
 //!   (a) a frame that carries ports took them from a whole TCP or UDP header
@@ -413,7 +403,6 @@ mod tests {
 
     #[test]
     fn an_arp_packet_is_routed_by_its_sender() {
-        // Ethernet/IPv4 ARP request from 100.64.0.7.
         let mut f = vec![0u8; 42];
         f[12] = 0x08;
         f[13] = 0x06;
@@ -446,7 +435,6 @@ mod tests {
 
     #[test]
     fn a_short_header_is_no_frame() {
-        // Four bytes where a UDP header needs eight, and where TCP needs twenty.
         assert_eq!(
             frame_of(&parse_frame(&datagram(17, 0, &[0, 53, 0, 53]))),
             Said::ShortHeader

@@ -6,12 +6,9 @@ use std::path::PathBuf;
 pub enum Error {
     IO(&'static str, PathBuf, std::io::Error),
     Format(toml::de::Error),
-    /// An `[upstream]` or sideload table does not deserialize into the
-    /// untagged `LinkConfig` enum — a missing key, but also a wrong
-    /// field type — so serde's error names neither the file nor the
-    /// offending field. Carries the file (when it is known), the 1-based
-    /// line the bad table starts on, and that table's header (when one
-    /// precedes it), so the message can point at the table to fix.
+    /// An `[upstream]` or sideload table does not deserialize into the untagged `LinkConfig` enum.
+    /// serde's error names neither the file nor the field, so this carries the 1-based line the
+    /// table starts on and its header.
     LinkConfig {
         path: Option<PathBuf>,
         line: Option<usize>,
@@ -23,22 +20,16 @@ pub enum Error {
     MissingParamDefault(String),
     /// A task sets more than one action key: the task name, then the keys.
     MultipleTaskActions(String, Vec<String>),
-    /// The file names the pre-v0.5.0 `harness` key, which sets no
-    /// stack: the named stack is silently absent, and the missing
-    /// toolchain surfaces much later as a bare linker error. Carries
-    /// the path of the offending file when it is known.
+    /// The file sets the `harness` key, which sets no stack. The named stack is silently absent,
+    /// and the missing toolchain surfaces later as a bare linker error.
     HarnessTable(Option<PathBuf>),
     /// An entry breaks a naming rule or a `type` rule.
-    /// Carries the table key (`sessions`), the entry name and the rule.
-    /// Exits 3.
     InvalidEntryName {
         table: &'static str,
         name: String,
         rule: EntryNameRule,
     },
-    /// An expanded box spec carries a key it cannot carry, or a value of
-    /// the wrong shape. Carries the key, the layer that set it,
-    /// as the message names it, and the problem. Exits 3.
+    /// An expanded box spec carries a key it cannot carry, or a value of the wrong shape.
     InvalidSpecKey {
         key: String,
         layer: String,
@@ -47,60 +38,45 @@ pub enum Error {
         /// `false` for a selected loadout or a built-in box type.
         in_project_file: bool,
     },
-    /// The file carries a legacy table, and this release is past the one
-    /// release that read it. Carries the file, when it is known,
-    /// and the table. Exits 3.
+    /// The file carries a legacy table that this release refuses.
     LegacyTable {
         path: Option<PathBuf>,
         legacy: crate::legacy::LegacyTable,
     },
-    /// A task entry sets `interactive = true`. Carries the table
-    /// that declares it, `tasks` or `boxes`, and the task name. Exits 3.
+    /// A task entry sets `interactive = true`.
     InteractiveTask {
         table: &'static str,
         name: String,
     },
-    /// A `[boxes.<name>]` entry whose type's built-in root is `task` does
-    /// not read as a task, and a run names it. Carries the entry
-    /// name, and the reader's error, or `None` when the entry sets no
-    /// action key. Exits 3.
+    /// A `[boxes.<name>]` entry whose type's built-in root is `task` does not read as a task, and
+    /// a run names it. `source` is the reader's error, or `None` when the entry sets no action key.
     BoxTaskEntry {
         name: String,
         source: Option<String>,
     },
-    /// A task, `[defaults]` or `[defaults.task]` sets a non-empty
-    /// `state_key` that is not one directory name. Carries the table header, the value, and why
-    /// [`crate::File::validate_state_component`] refused it. Exits 3.
+    /// A task, `[defaults]` or `[defaults.task]` sets a non-empty `state_key` that is not one
+    /// directory name. `reason` is why [`crate::File::validate_state_component`] refused it.
     InvalidStateKey {
         entry: String,
         value: String,
         reason: String,
     },
-    /// A selected loadout sets `loadout_mode`, which only the layers up to
-    /// and including the entry can set. Carries the loadout's
-    /// name, when the caller knows it. Exits 3.
+    /// A selected loadout sets `loadout_mode`, which only the layers up to and including the entry
+    /// can set.
     LoadoutSetsLoadoutMode {
         loadout: Option<String>,
     },
-    /// A `--loadout` flag names a loadout for a box whose `loadout_mode` is
-    /// `sealed`. Carries the named loadouts, the layer that set
-    /// the mode (`None` when no layer sets it), the entry's table header,
-    /// and the type whose constraint holds the mode, if one does. Exits 3.
+    /// A `--loadout` flag names a loadout for a box whose `loadout_mode` is `sealed`. `layer` is
+    /// `None` when no layer sets the mode, and `held_by` is the type whose constraint holds it.
     NamedLoadoutOnSealedBox {
         loadouts: Vec<String>,
         layer: Option<String>,
         entry: String,
         held_by: Option<String>,
     },
-    /// A Box Type constraint holds a key at a value other than the one the
-    /// layers set. Carries the key, the layer that set
-    /// the value, the value, the type as the message names it, and the
-    /// values the constraint admits. Exits 3.
+    /// A Box Type constraint holds a key at a value other than the one the layers set.
     ///
-    /// This check duplicates `check_constraints` and
-    /// `BoxTypeError::ConstraintBroken`. When #3292 merges, the two become
-    /// one check and this variant goes:
-    /// <https://github.com/gominimal/minimal/issues/3304>.
+    /// This check duplicates `check_constraints` and `BoxTypeError::ConstraintBroken`.
     ConstraintViolated {
         key: String,
         layer: String,
@@ -108,31 +84,23 @@ pub enum Error {
         box_type: String,
         admitted: Vec<String>,
     },
-    /// A layer sets `pty_enabled` to the value that the entry's built-in
-    /// root excludes: `false` for `session`, `true` for
-    /// `task`. Carries the key as the layer wrote it, the layer as the
-    /// message names it, the root, and whether the layer is a table of the
-    /// project's `minimal.toml`. Exits 3.
+    /// A layer sets `pty_enabled` to the value that the entry's built-in root excludes: `false`
+    /// for `session`, `true` for `task`.
     TerminalExcluded {
         key: String,
         layer: String,
         root: &'static str,
         in_project_file: bool,
     },
-    /// A `github:*` grant sets no `mode` on an entry whose built-in root
-    /// is `box`, which gives a grant no token mode. Carries the
-    /// grant, the layer that declares it as the message names it, and
-    /// whether that layer is a table of the project's `minimal.toml`.
-    /// Exits 3.
+    /// A `github:*` grant sets no `mode` on an entry whose built-in root is `box`, which gives a
+    /// grant no token mode.
     GitHubGrantWithoutMode {
         grant: String,
         layer: String,
         in_project_file: bool,
     },
-    /// A spec sets the box's name twice, as a flat `name` and as
-    /// `box.name`, to two different values. Carries each layer as
-    /// the message names it, each value, and whether the flat key's layer
-    /// is a table of the project's `minimal.toml`. Exits 3.
+    /// A spec sets the box's name twice, as a flat `name` and as `box.name`, to two different
+    /// values. `in_project_file` describes the flat key's layer.
     NameSetTwice {
         flat_layer: String,
         nested_layer: String,
@@ -141,49 +109,40 @@ pub enum Error {
         in_project_file: bool,
     },
     /// The entry's Box Type does not resolve, or the entry cannot use it.
-    /// Exits 3.
     BoxType(Box<crate::box_types::BoxTypeError>),
-    /// A selected loadout sets a variable to a resolved value other than
-    /// the one the layers up to and including the entry, or another
-    /// selected loadout, give it. Carries the variable and the
-    /// two sources, as the message names them. Exits 3.
+    /// A selected loadout sets a variable to a resolved value other than the one the layers up to
+    /// and including the entry, or another selected loadout, give it.
     LoadoutVarConflict {
         name: String,
         first: String,
         second: String,
     },
-    /// A loadout's `[network]` table holds a key other than `uses` and the
-    /// two egress lists. Carries the loadout's file, as a message
-    /// names it, and the key. Exits 3.
+    /// A loadout's `[network]` table holds a key other than `uses` and the two egress lists.
     LoadoutNetworkKey {
         loadout_file: String,
         key: String,
     },
-    /// A loadout names a service that the Service Library does not hold.
-    /// Carries the loadout's file and the name, and the names the
-    /// library holds. Exits 3.
+    /// A loadout names a service that the Service Library does not hold. `known` lists the names
+    /// it holds.
     LoadoutUnknownService {
         loadout_file: String,
         name: String,
         known: String,
     },
-    /// A grant that a service in `network.uses` derives has the variable
-    /// name of a `client_env` entry of `[secrets]`. Carries the
-    /// variable and the service. Exits 3.
+    /// A grant that a service in `network.uses` derives has the variable name of a `client_env`
+    /// entry of `[secrets]`.
     DerivedGrantConflictsWithClientEnv {
         variable: String,
         service: String,
     },
     /// One variable name is delivered as a plain value and as a sealed grant.
-    /// Carries the name, and what delivers each. Exits 3.
     OneNameTwoDeliveries {
         name: String,
         plain: String,
         sealed: String,
     },
-    /// A layer sets `vars` or `vars_lenient` as one of its own keys.
-    /// Carries the key, the table that sets it (`None` for the
-    /// top level of a loadout file) and the file. Exits 3.
+    /// A layer sets `vars` or `vars_lenient` as one of its own keys. `table` is `None` for the top
+    /// level of a loadout file.
     RetiredVarKey {
         key: String,
         table: Option<String>,
@@ -191,11 +150,9 @@ pub enum Error {
         /// Whether `file` is the project's `minimal.toml`.
         in_project_file: bool,
     },
-    /// One layer sets one variable in two of its variable tables, one of
-    /// them a 0.7 key that this release reads as `env_vars`, with two
-    /// different values. Carries the variable, the layer's table
-    /// (`None` for the top level of a loadout file), the file, and the two
-    /// keys. Exits 3.
+    /// One layer sets one variable in two of its variable tables, one of them a 0.7 key that this
+    /// release reads as `env_vars`, with two different values. `table` is `None` for the top level
+    /// of a loadout file.
     VarSetTwice {
         name: String,
         table: Option<String>,
@@ -203,56 +160,48 @@ pub enum Error {
         first: &'static str,
         second: &'static str,
     },
-    /// An `env_vars` table sets a variable whose name is not POSIX-shaped.
-    /// Carries the name, the table (`None` for the top level of
-    /// a loadout file) and the file. Exits 3.
+    /// An `env_vars` table sets a variable whose name is not POSIX-shaped. `table` is `None` for
+    /// the top level of a loadout file.
     InvalidVarName {
         name: String,
         table: Option<String>,
         file: String,
-        /// The key that sets it: `env_vars`, or a 0.7 `vars` or
-        /// `vars_lenient` that a release in the grace window reads (N186).
+        /// The key that sets it: `env_vars`, or a 0.7 `vars` or `vars_lenient` that this release
+        /// reads.
         key: &'static str,
         /// Whether `file` is the project's `minimal.toml`.
         in_project_file: bool,
     },
-    /// A `[[file_exports]]` path is absolute, has a `..` component, or
-    /// names the project root itself. Carries the path and the
-    /// layer that set it, as the message names it. Exits 3.
+    /// A `[[file_exports]]` path is absolute, has a `..` component, or names the project root
+    /// itself.
     ExportOutsideProject {
         path: String,
         layer: String,
     },
-    /// A `[[file_exports]]` path has a component named `.git`, in any
-    /// letter case. Carries the path and the layer that set it,
-    /// as the message names it. Exits 3.
+    /// A `[[file_exports]]` path has a component named `.git`, in any letter case.
     ExportIntoGitDir {
         path: String,
         layer: String,
     },
-    /// `[project] name` is not a DNS label. Carries the value as
-    /// written. The name is never converted. Exits 3.
+    /// `[project] name` is not a DNS label. `value` is the name as written, which is never
+    /// converted.
     InvalidProjectName {
         value: String,
     },
-    /// A layer sets `infrastructure_cas`, which only the box's provider
-    /// adds. Carries the layer, as the message names it. Exits 3.
+    /// A layer sets `infrastructure_cas`, which only the box's provider adds.
     InfrastructureCasSet {
         layer: String,
         /// Whether `layer` is a table of the project's `minimal.toml`.
         in_project_file: bool,
     },
-    /// A Box Type's defaults or the command line sets `trusted_cas`, which
-    /// only minimal.toml, a loadout and config.toml add to. Carries the
-    /// layer, as the message names it. Exits 3.
+    /// A Box Type's defaults or the command line sets `trusted_cas`, which only minimal.toml, a
+    /// loadout and config.toml add to.
     TrustedCasNotHere {
         layer: String,
         /// Whether `layer` is a table of the project's `minimal.toml`.
         in_project_file: bool,
     },
-    /// An item of a layer's `trusted_cas` is refused. Carries the layer, as
-    /// the message names it, the item's 1-based position in the layer's
-    /// list and the problem. Exits 3.
+    /// An item of a layer's `trusted_cas` is refused. `item` is its 1-based position in the list.
     TrustedCaRefused {
         layer: String,
         item: usize,
@@ -265,14 +214,12 @@ pub enum Error {
 /// What is wrong with one item of a layer's `trusted_cas`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustedCaProblem {
-    /// The item is not a table with exactly one of `keychain`, `file` or
-    /// `pem`, set to a string. Carries what it is instead.
+    /// The item is not a table with exactly one of `keychain`, `file` or `pem`, set to a string.
+    /// Carries what it is instead.
     Item(String),
-    /// The item's source cannot be read. Carries the source, as the message
-    /// names it, and why.
+    /// The item's source cannot be read.
     Unread { source: String, why: String },
-    /// The source holds something that is not a CA certificate within its
-    /// validity. Carries the source, as the message names it.
+    /// The source holds something that is not a CA certificate within its validity.
     Invalid {
         source: String,
         problem: crate::trusted_ca::CaProblem,
@@ -284,32 +231,26 @@ pub enum TrustedCaProblem {
 pub enum SpecKeyProblem {
     /// No box setting has this name.
     Unknown,
-    /// No box setting has this name, and the key was in use: a release
-    /// or a committed `minimal.toml` set it. Carries the sentences
-    /// that name what to do instead.
+    /// No box setting has this name, and a release or a committed `minimal.toml` once set it.
+    /// `hint` names what to do instead.
     Removed { hint: &'static str },
-    /// The architecture's `box.toml` specifies the key, and this release
-    /// does not implement it yet
+    /// The key is a box setting that this release does not implement yet
     /// ([`crate::expand::NOT_SUPPORTED_YET`]).
     NotSupportedYet,
     /// The key is inside an `[upstream]` table, and is not one of the
     /// registry pin's keys.
     UnknownUpstream,
-    /// The value has the wrong shape. Carries what the key takes and what
-    /// the layer wrote, each as the message names it.
+    /// The value has the wrong shape.
     WrongShape {
         expected: &'static str,
         found: &'static str,
     },
-    /// The value is a string, but not one the key accepts. Carries the
-    /// value the layer wrote and the values the key accepts, in order.
+    /// The value is a string, but not one the key accepts.
     UnknownValue {
         found: String,
         accepted: &'static [&'static str],
     },
-    /// A project lifecycle hook sets `declared_by`, which only the
-    /// expansion writes. Carries the hook as the message names
-    /// it.
+    /// A project lifecycle hook sets `declared_by`, which only the expansion writes.
     DeclarerSet { hook: String },
 }
 
@@ -324,8 +265,7 @@ pub enum EntryNameRule {
     Duplicate { other_table: &'static str },
     /// The entry's `type` key is not a string.
     TypeNotString,
-    /// A type-noun table sets a `type` other than its noun's type. Carries
-    /// the noun's type and the `type` the entry wrote.
+    /// A type-noun table sets a `type` other than its noun's type.
     TypeMismatch {
         expected: &'static str,
         found: String,
@@ -351,10 +291,8 @@ impl fmt::Display for EntryHeader<'_> {
     }
 }
 
-/// `words` with its first letter in upper case, to open a sentence. A
-/// label that starts with a backtick, such as "`[sessions.dev]` in
-/// minimal.toml", is unchanged. The label builders keep labels lower case
-/// because most messages use them mid-sentence.
+/// `words` with its first letter in upper case, to open a sentence. A label that starts with a
+/// backtick, such as "`[sessions.dev]` in minimal.toml", is unchanged.
 pub(crate) fn sentence_start(words: &str) -> String {
     let mut chars = words.chars();
     match chars.next() {
@@ -364,9 +302,7 @@ pub(crate) fn sentence_start(words: &str) -> String {
 }
 
 impl Error {
-    /// The exit code a command ends with on this error, when the
-    /// architecture's exit-code table fixes one. An invalid entry name is a
-    /// configuration error: exit 3.
+    /// The exit code a command ends with on this error, or `None` when no code is fixed for it.
     #[must_use]
     pub fn exit_code(&self) -> Option<u8> {
         match self {
@@ -401,20 +337,16 @@ impl Error {
         }
     }
 
-    /// Whether the error refuses one entry of a file that loads: an entry
-    /// of a type this release creates no box of. The file's other
-    /// entries stay usable, so a caller does not say that it does not load.
+    /// Whether the error refuses one entry of a file that loads: an entry of a type this release
+    /// creates no box of. The file's other entries stay usable.
     #[must_use]
     pub fn refuses_one_entry(&self) -> bool {
         matches!(self, Error::BoxType(e) if matches!(**e, crate::box_types::BoxTypeError::Unsupported { .. }))
     }
 
-    /// Whether the error is in the project's `minimal.toml`. A refusal
-    /// that a loadout or a `--loadout` flag causes is not: its message
-    /// names the loadout or the flag, so a caller does not add that the
-    /// project's file does not load. Nor is a variable or spec-key refusal
-    /// whose layer is a built-in box type or a command-line flag. Every
-    /// other error is in the project's file.
+    /// Whether the error is in the project's `minimal.toml`. A refusal that a loadout or a
+    /// `--loadout` flag causes is not, and neither is a variable or spec-key refusal whose layer is
+    /// a built-in box type or a command-line flag.
     #[must_use]
     pub fn is_in_project_file(&self) -> bool {
         match self {
@@ -463,8 +395,7 @@ impl fmt::Display for Error {
             Error::IO(ctx, path, e) => {
                 write!(f, "{} I/O error at path {}: {}", ctx, path.display(), e)
             }
-            // `Display` carries the parse error and `source()` returns none,
-            // so `{}` and `{:#}` each print its snippet once.
+            // `source()` returns none, so `{}` and `{:#}` each print the snippet once.
             Error::Format(e) => write!(f, "invalid TOML: {}", e),
             Error::LinkConfig {
                 path, line, table, ..
@@ -608,9 +539,8 @@ impl fmt::Display for Error {
                     (None, Some(file)) => write!(f, "{}: ", sentence_start(file))?,
                     (None, None) => write!(f, "minimal.toml: ")?,
                 }
-                // The refusal's own sentence says the release does not read
-                // the old spelling, so the hint gives only the change to
-                // make (BOX-050).
+                // The refusal's own sentence says the release does not read the old spelling, so
+                // the hint gives only the change to make.
                 write!(
                     f,
                     "this release no longer reads {}.\nhint: {}",
@@ -734,7 +664,6 @@ impl fmt::Display for Error {
                  `box.name` to {nested:?}. Both set the box's name. Remove one of \
                  them, or give them the same value."
             ),
-            // The type error's own message is the whole message.
             Error::BoxType(error) => write!(f, "{error}"),
             Error::ConstraintViolated {
                 key,
@@ -927,11 +856,10 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::IO(_, _, e) => Some(e),
-            // `Display` carries the parse error, so a chain printer such as
-            // `{:#}` prints it once.
+            // `Display` carries the parse error, so a chain printer prints it once.
             Error::Format(_) => None,
-            // The serde error only restates serde's internal enum name,
-            // which the Display above replaces; it stays for Debug.
+            // The serde error restates serde's internal enum name, which `Display` replaces. It
+            // stays for `Debug`.
             Error::LinkConfig { .. } => None,
             Error::NotFound => None,
             Error::ConflictingLayouts(_) => None,
@@ -942,7 +870,6 @@ impl std::error::Error for Error {
             Error::InvalidSpecKey { .. } => None,
             Error::LegacyTable { .. } => None,
             Error::InteractiveTask { .. } => None,
-            // `Display` prints the reader's error.
             Error::BoxTaskEntry { .. } => None,
             Error::InvalidStateKey { .. } => None,
             Error::LoadoutSetsLoadoutMode { .. } => None,
@@ -951,8 +878,7 @@ impl std::error::Error for Error {
             Error::TerminalExcluded { .. } => None,
             Error::GitHubGrantWithoutMode { .. } => None,
             Error::NameSetTwice { .. } => None,
-            // `Display` prints the type error, so a chain printer prints it
-            // once.
+            // `Display` prints the type error, so a chain printer prints it once.
             Error::BoxType(_) => None,
             Error::LoadoutVarConflict { .. } => None,
             Error::DerivedGrantConflictsWithClientEnv { .. } => None,

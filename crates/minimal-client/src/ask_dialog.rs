@@ -1,22 +1,9 @@
-//! The host-side ask dialog: a small raw-mode Allow/Deny selector
-//! drawn on the real terminal while the attach's relay is suspended.
+//! A raw-mode Allow/Deny selector drawn on the real terminal while the attach's relay is
+//! suspended.
 //!
-//! The dialog is offered to every interactive attach on a box's row, and the
-//! first answer wins: the VM host daemon then dismisses the ask in every
-//! other attach. A prompt library that owns its read loop cannot be torn
-//! down from outside, so each overtaken dialog would stay on screen, and its
-//! suspended relay would hold that session, until someone pressed a key.
-//! This selector instead waits on the terminal and on the subscription at
-//! once: a dismissal clears the dialog's lines and hands the terminal back,
-//! with nothing recorded.
-//!
-//! The selector is a state machine ([`AskSelector`]) driven by
-//! [`run_selector`] over a [`DialogIo`]: the real one ([`TtyDialogIo`]) puts
-//! the terminal in raw mode and restores it when dropped, so the termios the
-//! relay handed over is back on every exit path (an answer, a dismissal, an
-//! error, an unwind). Its reader joins an escape sequence split across
-//! reads, so an arrow key arrives whole even when the terminal delivers its
-//! bytes one at a time, and a lone Escape is still read as a deny.
+//! The selector waits on the terminal and the subscription at once, because a prompt library that
+//! owns its read loop cannot be torn down when another attach answers first. [`TtyDialogIo`]
+//! restores the termios when dropped, on every exit path.
 
 use std::io::{IsTerminal as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -26,59 +13,42 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::stat::Mode;
 use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
 
-/// The ask dialog's question: the native dialog's own frame
-/// (`minimald::box_runtime::ASK_PROMPT`), so a human, and the e2e's pty
-/// driver, meet one dialog wherever the box runs.
+/// The ask dialog's question. It must match `minimald::box_runtime::ASK_PROMPT`, which the e2e pty
+/// driver looks for.
 pub const ASK_DIALOG_PROMPT: &str = "Allow the publish to the host?";
 
-/// The line under the choices.
 const ASK_DIALOG_HELP: &str = "[Enter picks; Esc or Ctrl-C denies]";
 
-/// How long the reader waits for the rest of a split escape sequence. A
-/// raw-mode read returns as soon as any byte is queued (`cfmakeraw` clears
-/// `ICANON`), so an arrow key's `\x1b[B` can arrive as a lone ESC and then
-/// its tail — and the lone ESC is what a denied Escape press looks like.
-/// Terminals send one keypress as one burst, so a real Escape press has
-/// nothing behind it: this window is what tells the two apart. Terminal
-/// programs make the same wait for the same reason (vim's `ttimeoutlen`).
+/// How long the reader waits for the rest of a split escape sequence. A raw-mode read returns as
+/// soon as any byte is queued, so an arrow key's `\x1b[B` can arrive as a lone ESC and then its
+/// tail. A real Escape press has nothing behind it, so this window tells the two apart.
 const ESCAPE_BURST_WINDOW_MS: u16 = 100;
-/// The most bytes the reader will join into one event while it waits out an
-/// escape sequence's tail. A sequence a human's keypress produced is a
-/// handful of bytes; one still growing past this is not a key, and the wait
-/// stops rather than follow it.
+/// The most bytes joined into one event while waiting out an escape sequence's tail. A longer
+/// sequence is not a key.
 const ESCAPE_BURST_WINDOW_BYTES: usize = 64;
 
 /// How a dialog ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AskDialogEnd {
-    /// The human answered here; the answer is recorded through the host
-    /// door, and a late one is told how the ask had already ended.
     Answered(minimald_rpc::AskAnswer),
-    /// The host took the ask away (another attach answered first, or the
-    /// ask was cancelled) before this dialog was answered: its lines are
-    /// cleared and nothing is recorded.
+    /// The host took the ask away first, so nothing is recorded.
     Dismissed,
 }
 
 /// One thing the dialog waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogEvent {
-    /// Bytes typed at the terminal: one read's burst, with the tail of an
-    /// escape sequence the read split it from joined on when it arrived
-    /// inside [`ESCAPE_BURST_WINDOW_MS`].
+    /// One read's bytes, with the tail of a split escape sequence joined on when it arrived inside
+    /// [`ESCAPE_BURST_WINDOW_MS`].
     Keys(Vec<u8>),
-    /// The host dismissed the ask, or the subscription carrying it ended.
     Dismissed,
-    /// The terminal's input closed.
     InputClosed,
 }
 
-/// The dialog's terminal and its dismissal source, abstracted so the
-/// selector's loop is testable without a tty.
+/// The dialog's terminal and dismissal source.
 pub trait DialogIo {
-    /// Block until the next event. When keys and a dismissal are ready
-    /// together the keys come first: a human who pressed Enter answered,
-    /// and the host says how a late answer ended.
+    /// Block until the next event. Keys come before a dismissal that is ready at the same time,
+    /// because an Enter already pressed is an answer.
     ///
     /// # Errors
     ///
@@ -93,8 +63,7 @@ pub trait DialogIo {
     fn draw(&mut self, bytes: &[u8]) -> std::io::Result<()>;
 }
 
-/// The two choices, the refusal first and highlighted, as the native dialog
-/// orders them.
+/// Deny is listed first and highlighted initially, in the native dialog's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Choice {
     #[default]
@@ -127,28 +96,24 @@ impl Choice {
     }
 }
 
-/// The selector's state: which choice is highlighted.
+/// Tracks which choice is highlighted.
 #[derive(Debug, Default)]
 pub struct AskSelector {
     highlighted: Choice,
 }
 
 impl AskSelector {
-    /// Feed the bytes of one terminal read. `Some` is the answer the keys
-    /// end the dialog with: a yes only for Enter on Allow; a no for Enter
-    /// on Deny, Ctrl-C, Ctrl-D and an Escape that stands alone — the reader
-    /// joins a sequence split across reads, so an ESC reaching here alone is
-    /// a pressed Escape and not an arrow key's first byte. An arrow key
-    /// moves the highlight; anything else is ignored.
+    /// Feed the bytes of one terminal read. `Some` is the answer the keys end the dialog with:
+    /// Enter picks the highlighted choice, and Ctrl-C, Ctrl-D and a lone Escape deny. The reader
+    /// joins split sequences, so an ESC alone here is a pressed Escape. Arrow keys move the
+    /// highlight and other keys are ignored.
     #[must_use]
     pub fn feed(&mut self, keys: &[u8]) -> Option<minimald_rpc::AskAnswer> {
         match keys {
             [] => None,
             [b'\r' | b'\n', ..] => Some(self.highlighted.answer()),
-            // Ctrl-C, Ctrl-D, and an Escape with nothing after it.
             [0x03 | 0x04, ..] | [0x1b] => Some(minimald_rpc::AskAnswer::No),
-            // An arrow key, CSI or SS3 form: with two choices every
-            // direction moves to the other one.
+            // An arrow key, CSI or SS3 form: with two choices every direction toggles.
             [0x1b, b'[' | b'O', b'A'..=b'D', rest @ ..] => {
                 self.highlighted = self.highlighted.other();
                 self.feed(rest)
@@ -157,9 +122,6 @@ impl AskSelector {
         }
     }
 
-    /// The dialog's frame: the lead-in, the question, the choices and the
-    /// help line, `\r\n`-separated with the cursor left at the end of the
-    /// last line.
     fn frame(&self, lead_in: &str) -> String {
         let choices = Choice::ALL.map(|choice| {
             let marker = if choice == self.highlighted { ">" } else { " " };
@@ -175,8 +137,8 @@ impl AskSelector {
     }
 }
 
-/// Erase a frame of `lines` lines drawn with the cursor at the end of its
-/// last line, leaving the cursor at the start of the frame's first line.
+/// Erase a frame with `lines` line breaks, drawn with the cursor at the end of its last line,
+/// leaving the cursor at the start of its first line.
 fn erase(lines: usize) -> String {
     match lines {
         0 => "\r\x1b[J".to_string(),
@@ -184,21 +146,15 @@ fn erase(lines: usize) -> String {
     }
 }
 
-/// The number of line breaks in `frame`: how far up its first line is.
 fn breaks(frame: &str) -> usize {
     frame.matches('\n').count()
 }
 
-/// Run the selector over `io` until it is answered or dismissed.
-///
-/// The frame is drawn on a fresh line and redrawn in place on every move.
-/// An answer replaces it with the lead-in and the chosen line; a dismissal
-/// erases it, lead-in included. A closed input is a no.
+/// Run the selector over `io` until it is answered or dismissed. A closed input is a no.
 ///
 /// # Errors
 ///
-/// The terminal or the subscription failed; the frame is erased on a
-/// best-effort basis first.
+/// The terminal or the subscription failed. The frame is erased on a best-effort basis first.
 pub fn run_selector(io: &mut impl DialogIo, lead_in: &str) -> std::io::Result<AskDialogEnd> {
     let mut selector = AskSelector::default();
     let mut frame = selector.frame(lead_in);
@@ -239,8 +195,7 @@ pub fn run_selector(io: &mut impl DialogIo, lead_in: &str) -> std::io::Result<As
     }
 }
 
-/// A dialog's view of the subscription while it is up: whether the host
-/// has taken its ask away. Every other line read here is held, in order,
+/// Watches the subscription for the dismissal of one ask. Every other line read is held, in order,
 /// for the serving loop.
 pub struct AskWatch<'a> {
     ask_id: minimald_rpc::AskId,
@@ -261,21 +216,19 @@ impl<'a> AskWatch<'a> {
         }
     }
 
-    /// The subscription's socket, for a poll beside the terminal.
     pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
         use std::os::fd::AsFd as _;
         self.subscription.get_ref().as_fd()
     }
 
-    /// Whether bytes already read off the socket are waiting: a poll of
-    /// the socket would not see them.
+    /// Whether bytes already read off the socket are waiting. A poll of the socket would not see
+    /// them.
     pub(crate) fn has_buffered(&self) -> bool {
         !self.subscription.buffer().is_empty()
     }
 
-    /// Read one line. `true` when it ends this dialog: the dismissal of
-    /// this ask, or the subscription ending, after which nothing this
-    /// attach records could count. Any other line is held.
+    /// Read one line. `true` when it ends this dialog: the dismissal of this ask, or the
+    /// subscription ending. Any other line is held.
     pub(crate) fn take_line(&mut self) -> bool {
         use std::io::BufRead as _;
         let mut line = String::new();
@@ -290,14 +243,12 @@ impl<'a> AskWatch<'a> {
         false
     }
 
-    /// Block until the host dismisses this ask or the subscription ends:
-    /// a dialog that never answers.
+    /// Block until the host dismisses this ask or the subscription ends.
     pub fn wait_dismissed(&mut self) {
         while !self.take_line() {}
     }
 }
 
-/// Whether `line` is the host's dismissal of `ask_id`.
 pub(crate) fn is_dismissal_of(line: &str, ask_id: minimald_rpc::AskId) -> bool {
     matches!(
         serde_json_lenient::from_str(line.trim()),
@@ -305,9 +256,8 @@ pub(crate) fn is_dismissal_of(line: &str, ask_id: minimald_rpc::AskId) -> bool {
     )
 }
 
-/// The real dialog terminal: the tty the suspended relay handed back, in
-/// raw mode for the dialog's life, and the ask's subscription for its
-/// dismissal. Dropping it puts back the termios it found.
+/// The real terminal in raw mode, plus the ask's subscription. Dropping it restores the termios
+/// it found.
 pub struct TtyDialogIo<'w, 'a> {
     input: OwnedFd,
     output: std::fs::File,
@@ -316,8 +266,7 @@ pub struct TtyDialogIo<'w, 'a> {
 }
 
 impl<'w, 'a> TtyDialogIo<'w, 'a> {
-    /// Take `input` (the terminal keys are read from) into raw mode, drawing
-    /// on `output`, watching `watch` for the ask's dismissal.
+    /// Put `input` into raw mode, draw on `output`, and watch `watch` for the ask's dismissal.
     ///
     /// # Errors
     ///
@@ -339,10 +288,7 @@ impl<'w, 'a> TtyDialogIo<'w, 'a> {
         })
     }
 
-    /// The real terminal by crossterm's (and the relay's) rule: stdin when
-    /// it is a terminal, `/dev/tty` otherwise; drawn on stderr when that is
-    /// a terminal, on the input terminal otherwise. `None` when there is no
-    /// terminal at all.
+    /// Picks the terminal by the same rule as crossterm and the relay.
     fn real_fds() -> Option<(OwnedFd, OwnedFd)> {
         let input = if std::io::stdin().is_terminal() {
             std::io::stdin().as_fd().try_clone_to_owned().ok()?
@@ -362,19 +308,14 @@ impl<'w, 'a> TtyDialogIo<'w, 'a> {
         Some((input, output))
     }
 
-    /// Wait out [`ESCAPE_BURST_WINDOW_MS`] for the tail of an escape
-    /// sequence a read split. `true` when the terminal has bytes by the
-    /// window's end. A dismissal that lands inside the window is left
-    /// queued: the keys were read first, and an answer they hold is still
-    /// recorded — the same order as the unsplit case.
+    /// Wait out [`ESCAPE_BURST_WINDOW_MS`] for the tail of a split escape sequence. `true` when
+    /// the terminal has bytes by the window's end. A dismissal that lands inside the window stays
+    /// queued, so an answer in the keys already read is still recorded.
     fn wait_out_escape_burst(&mut self) -> bool {
         let mut fds = [PollFd::new(self.input.as_fd(), PollFlags::POLLIN)];
-        // `u16` converts into the poll timeout as milliseconds, which is
-        // what the constant's name carries.
         match poll(&mut fds, ESCAPE_BURST_WINDOW_MS) {
             Ok(_) | Err(nix::Error::EINTR) => {}
-            // The window is a grace period, not a promise: a failed poll
-            // leaves the bytes read as the event.
+            // A failed poll leaves the bytes already read as the event.
             Err(_) => return false,
         }
         fds[0]
@@ -382,19 +323,12 @@ impl<'w, 'a> TtyDialogIo<'w, 'a> {
             .is_some_and(|r| r.intersects(PollFlags::POLLIN))
     }
 
-    /// Finish a read that ended inside an escape sequence: wait the burst
-    /// window for the rest of the key, and return the joined bytes when it
-    /// arrives. A tail that never comes leaves the bytes read as the event,
-    /// which the selector reads — a lone ESC among them as a deny.
+    /// Finish a read that ended inside an escape sequence by waiting the burst window for the
+    /// rest. A tail that never comes leaves the bytes read as the event, so a lone ESC is a deny.
     fn finish_escape_head(&mut self, mut keys: Vec<u8>) -> std::io::Result<DialogEvent> {
-        // A key a human pressed is a handful of bytes; anything still
-        // growing past this is not one, and the wait stops rather than
-        // follow it.
         while keys.len() < ESCAPE_BURST_WINDOW_BYTES && self.wait_out_escape_burst() {
             let mut tail = [0u8; 64];
             match nix::unistd::read(&self.input, &mut tail) {
-                // More of the key: join it, and wait again when it is
-                // itself still missing a final byte.
                 Ok(m) if m > 0 => {
                     keys.extend(keep(&tail, m));
                     if !ends_in_escape_sequence(&keys) {
@@ -413,30 +347,23 @@ impl<'w, 'a> TtyDialogIo<'w, 'a> {
     }
 }
 
-/// The first `n` bytes of `buf`, as a Vec: the part of a raw-mode read the
-/// terminal actually filled. The panic-free form of `&buf[..n]`.
+/// The first `n` bytes of `buf`, without the panic of `&buf[..n]`.
 fn keep(buf: &[u8], n: usize) -> Vec<u8> {
     buf.iter().take(n).copied().collect()
 }
 
-/// Whether a read ended inside an escape sequence: it holds an ESC whose
-/// final byte has not arrived. Arrow keys go out as one burst but are not
-/// always delivered as one read, so this is where a split key is caught and
-/// rejoined — and where a lone ESC is held back long enough to tell it from
-/// the same first byte of an arrow key.
+/// Whether a read ended inside an escape sequence: it holds an ESC whose final byte has not
+/// arrived.
 fn ends_in_escape_sequence(keys: &[u8]) -> bool {
-    // The ESC that matters is the last one: a key before it is already
-    // complete.
+    // The ESC that matters is the last one: a key before it is already complete.
     let Some(esc) = keys.iter().rposition(|&byte| byte == 0x1b) else {
         return false;
     };
     let mut after = keys.iter().skip(esc + 1);
     match after.next() {
-        // A lone ESC: the sequence's head, waiting for the rest.
         None => true,
-        // CSI or SS3: collecting while every byte after the introducer is a
-        // parameter or intermediate one (0x20..=0x3f). The final byte
-        // (0x40..=0x7e) is what ends the sequence.
+        // CSI or SS3: collecting while every byte after the introducer is a parameter or
+        // intermediate one (0x20..=0x3f). The final byte (0x40..=0x7e) ends the sequence.
         Some(b'[' | b'O') => after.all(|byte| matches!(byte, 0x20..=0x3f)),
         // Any other ESC is complete the moment it is read.
         Some(_) => false,
@@ -504,9 +431,8 @@ impl DialogIo for TtyDialogIo<'_, '_> {
     }
 }
 
-/// The dialog's lead-in, built from the offer's host-row fields alone: the
-/// box's name as the host row holds it, the port and the protocol. Control
-/// characters are dropped so nothing in a name can drive the terminal.
+/// The dialog's lead-in line. Control characters are dropped from the box name so it cannot drive
+/// the terminal.
 #[must_use]
 pub fn ask_dialog_lead_in(offer: &minimald_rpc::PendingAskOffer) -> String {
     let name: String = offer.name.chars().filter(|c| !c.is_control()).collect();
@@ -516,10 +442,9 @@ pub fn ask_dialog_lead_in(offer: &minimald_rpc::PendingAskOffer) -> String {
     )
 }
 
-/// Render the ask dialog on the real terminal, in the attach-start termios
-/// the suspended relay put back, until it is answered or `watch` sees the
-/// ask dismissed. No terminal at all is recorded as no-tty; a terminal that
-/// fails mid-dialog is a no.
+/// Render the ask dialog on the real terminal until it is answered or `watch` sees the ask
+/// dismissed. No terminal at all is recorded as no-tty, and a terminal that fails mid-dialog is a
+/// no.
 #[must_use]
 pub fn render_ask_dialog(
     offer: &minimald_rpc::PendingAskOffer,
@@ -548,8 +473,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::Read as _;
 
-    /// A scripted terminal: events handed out in order, everything drawn
-    /// kept.
     struct Scripted {
         events: VecDeque<DialogEvent>,
         screen: Vec<u8>,
@@ -602,9 +525,6 @@ mod tests {
         assert_eq!(answer(b"yx"), None, "other keys are ignored");
     }
 
-    /// A read ends inside an escape sequence when the tail a split delivery
-    /// withheld has not arrived, and only then. Complete keys and lone
-    /// non-ESC tails never wait.
     #[test]
     fn reads_ending_inside_an_escape_sequence() {
         let ends = |keys: &[u8]| ends_in_escape_sequence(keys);
@@ -648,8 +568,6 @@ mod tests {
         );
     }
 
-    /// Enter is read before the dismissal behind it: the answer stands,
-    /// and the serving loop records it as a late answer.
     #[test]
     fn answer_read_before_a_dismissal_stands() {
         let mut io = Scripted::new([DialogEvent::Keys(b"\r".to_vec()), DialogEvent::Dismissed]);
@@ -690,8 +608,7 @@ mod tests {
         assert!(io.screen().ends_with("\r\x1b[4A\x1b[J"));
     }
 
-    /// A pty pair standing in for the user's terminal: the dialog takes the
-    /// slave; the test types into the master and drains what is drawn.
+    /// A pty pair standing in for the user's terminal.
     struct Pty {
         master: std::fs::File,
         slave: OwnedFd,
@@ -728,7 +645,6 @@ mod tests {
             tcgetattr(&self.slave).unwrap()
         }
 
-        /// Run the real dialog on the slave, against `subscription`.
         fn dialog(
             &self,
             ask_id: minimald_rpc::AskId,
@@ -762,15 +678,12 @@ mod tests {
         serde_json_lenient::from_str("\"9f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e\"").unwrap()
     }
 
-    /// The local modes the dialog sets and restores. `PENDIN` is left out:
-    /// the kernel raises it by itself when input typed in one mode is still
-    /// queued at a mode change.
+    /// The local modes the dialog sets and restores. `PENDIN` is left out because the kernel
+    /// raises it when input typed in one mode is still queued at a mode change.
     fn lflags(t: &Termios) -> nix::sys::termios::LocalFlags {
         t.local_flags - nix::sys::termios::LocalFlags::PENDIN
     }
 
-    /// The real terminal answered: the keys decide, and the termios the
-    /// dialog found is back afterwards.
     #[test]
     fn tty_answer_restores_termios() {
         let pty = Pty::new();
@@ -782,8 +695,6 @@ mod tests {
         assert_eq!(lflags(&pty.termios()), lflags(&before), "termios restored");
     }
 
-    /// The host's dismissal arrives with the dialog up and unanswered: the
-    /// dialog comes down by itself, erased, with the termios restored.
     #[test]
     fn tty_dismissal_before_answer_tears_down() {
         let pty = Pty::new();
@@ -809,8 +720,6 @@ mod tests {
         }
     }
 
-    /// An answer and the dismissal are ready together: the answer wins
-    /// here, and is recorded so the host can say how the ask already ended.
     #[test]
     fn tty_answer_racing_dismissal_is_kept() {
         let pty = Pty::new();
@@ -824,10 +733,6 @@ mod tests {
         assert_eq!(end, AskDialogEnd::Answered(AskAnswer::Yes));
     }
 
-    /// A raw-mode read returns as soon as any byte is queued, so an arrow
-    /// key can arrive as a lone ESC and then its tail. The tail is joined
-    /// within the burst window: the arrow moves the highlight instead of
-    /// being read as a denied Escape.
     #[test]
     fn tty_arrow_key_split_across_reads_still_moves() {
         let pty = std::sync::Arc::new(Pty::new());
@@ -849,10 +754,6 @@ mod tests {
         drop(typist.join());
     }
 
-    /// A lone ESC with nothing behind it is a denied Escape, not an arrow
-    /// key's head: the window closes, and the deny stands. The dialog must
-    /// take the window rather than answer on the byte alone, so this also
-    /// bounds the wait — the answer comes back within a few windows.
     #[test]
     fn tty_lone_escape_denies_after_the_burst_window() {
         let pty = Pty::new();
@@ -872,8 +773,6 @@ mod tests {
         );
     }
 
-    /// A dismissal for another ask does not take this dialog down; it is
-    /// held for the serving loop.
     #[test]
     fn other_asks_dismissal_is_held() {
         let other: minimald_rpc::AskId =

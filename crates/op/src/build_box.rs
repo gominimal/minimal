@@ -1,17 +1,10 @@
-//! Build boxes: where a box's package builds run, and what `min`
+//! Build boxes: where a package's build and its source fetch run, and the grant table `min`
 //! derives for them from the pinned commits.
 //!
-//! A build for a box runs in a [`BuildBox`], a box of the `build` type. It has
-//! a network of its own, or none, and never the host's. The build's source
-//! fetch runs inside it, so the build box's egress decides the fetch, its
-//! name lookups and its redirects. A build box opens its network only when it
-//! needs one, and the [`BuildReach`] decides what that network is.
-//!
-//! [`build_grant_table`] is the trust root's half that reads the package
-//! graph. Only `min`, outside the box host, calls it, on a graph it evaluated
-//! itself. A host-side mirror, where one exists, serves sources at
-//! [`BuildBox::fetch`]: that is the one place a source enters a build, so the
-//! fetch through a mirror replaces the fetch process there.
+//! A [`BuildBox`] has a network of its own, or none, and never the host's. It opens the network
+//! only when it needs one, and its [`BuildReach`] decides what that network is. The source fetch
+//! runs inside the build box, so its egress decides the fetch, its name lookups and its redirects.
+//! Only `min`, outside the box host, calls [`build_grant_table`], on a graph it evaluated itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -27,26 +20,23 @@ use crate::Error;
 /// The hidden `minimald` subcommand that runs a build box's source fetch.
 pub const BUILD_FETCH_SUBCOMMAND: &str = "__build-fetch";
 
-/// The variable the fetch process reads its URL from. The URL stays out of
-/// the process's argv, which any process on the host can read, because a
-/// source URL can carry credentials or a signed query.
+/// The variable the fetch process reads its URL from. The URL stays out of argv, which any process
+/// on the host can read, because it can carry credentials or a signed query.
 pub const BUILD_FETCH_URL_ENV: &str = "MINIMAL_BUILD_FETCH_URL";
 
-/// The fetch process's output file, in the sandbox's output directory.
 const FETCHED_FILE: &str = "fetched";
 
-/// Where the fetch process writes [`FETCHED_FILE`], from its working directory:
-/// the one directory the daemon reads a sandbox's outputs from.
+/// Where the fetch process writes [`FETCHED_FILE`], from its working directory. The daemon reads a
+/// sandbox's outputs only from `output/`.
 const FETCH_TO: &str = "output/fetched";
 
-/// Where the fetch process's program sits in the build box.
 const FETCH_PROGRAM_PATH: &str = "/fetcher";
 
 #[cfg(target_os = "linux")]
 const FETCH_PROGRAM: &str = FETCH_PROGRAM_PATH;
 
-/// What the fetch process reads from the host: its program's libraries and
-/// the trust roots. It reads no box's data.
+/// The host paths the fetch process reads: its program's libraries and the trust roots. None holds
+/// a box's data.
 #[cfg(target_os = "linux")]
 const FETCH_HOST_PATHS: [&str; 6] = [
     "/usr",
@@ -111,8 +101,7 @@ impl std::fmt::Debug for BuildNetwork {
 /// A future a [`BuildReach`] answers with.
 pub type ReachFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// What one build box may reach. The host side decides it when the build box
-/// asks, and a build box asks only when it needs the network.
+/// What one build box may reach.
 pub trait BuildReach: Send + Sync + std::fmt::Debug {
     /// The build box's network, or `None` when its rules admit no
     /// destination.
@@ -125,8 +114,7 @@ pub trait BuildReach: Send + Sync + std::fmt::Debug {
     fn has_no_network(&self) -> bool {
         false
     }
-    /// Ends the build box's network, opened or not. A grant stops here when
-    /// the fetch stops or the build ends, whichever comes first for it.
+    /// Ends the build box's network, opened or not.
     fn close(&self) -> ReachFuture<'_, ()>;
 }
 
@@ -158,21 +146,17 @@ pub struct BuildBox {
     opened: Arc<tokio::sync::OnceCell<Option<BuildNetwork>>>,
     /// The build's cancellation, which stops a fetch in flight too.
     cancel: tokio_util::sync::CancellationToken,
-    /// The build's own entry in the box's listing, from
-    /// [`Self::listed_as`]: two builds of one package at one spec hash keep
-    /// two entries. 0 when no listing set one.
+    /// The build's entry in the box's listing, from [`Self::listed_as`], so two builds of one
+    /// package at one spec hash keep two entries. 0 when none was set.
     listing: u64,
 }
 
 /// The build boxes of one box.
 pub trait BuildBoxes: Send + Sync + std::fmt::Debug {
-    /// The build box for the build of `package` at `spec_hash`, whose
-    /// declared dependencies are `packages`. With `look_up`, the host side
-    /// looks `spec_hash` up. Without it, nothing is looked up: a patched
-    /// build's spec is one the box can change, so the box's own rules decide
-    /// it. Either way `spec_hash` names the build in the box's listing, as
-    /// [`Self::note_running`] does, beside the build box's
-    /// [`BuildBox::listing`].
+    /// The build box for the build of `package` at `spec_hash`, whose declared dependencies are
+    /// `packages`. With `look_up`, the host side looks `spec_hash` up. Without it nothing is looked
+    /// up, because a patched build's spec is one the box can change, so the box's own rules decide.
+    /// Either way `spec_hash` names the build in the box's listing.
     fn build_box(
         &self,
         package: &str,
@@ -329,8 +313,7 @@ impl BuildBox {
         self.reach.close().await;
     }
 
-    /// The error of a build that needs the network this build box does not
-    /// reach. The daemon names the package, the box and the next step.
+    /// The error of a build that needs the network this build box does not reach.
     #[must_use]
     pub fn needs_network(&self) -> Error {
         Error::Other(anyhow::anyhow!(if self.reach.has_no_network() {
@@ -397,8 +380,6 @@ impl BuildBox {
         adopt_fetched(fetcher, filename, sha256, dir.path(), op)
     }
 
-    /// The fetch process's sandbox: an empty working directory, the daemon's
-    /// program and what it reads from the host.
     #[cfg(target_os = "linux")]
     fn fetch_config(&self, package: &str, network: &BuildNetwork) -> sandbox::config::Config {
         sandbox::config::Config::new(format!("fetch-{package}"))
@@ -506,11 +487,8 @@ fn adopt_fetched<SF: crate::SourceFetcher>(
     Ok(adopted)
 }
 
-/// What a failed source fetch says: the fetch process's own last line, as
-/// the download wrote it. A download that could not connect names the host
-/// and the port there. A process that wrote nothing, because it died before
-/// it could, says the sandbox's `error` instead. Any URL either quotes loses
-/// its credentials and its query.
+/// What a failed source fetch says: the fetch process's last line, or the sandbox's `error` when
+/// it wrote nothing. Any URL either quotes loses its credentials and its query.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn fetch_failure(said: &str, error: &str) -> String {
     let said = crate::specs::strip_urls(said.trim());
@@ -544,17 +522,16 @@ pub fn declared_needs(graph: &Graph, spec: &BuildSpecRef) -> (bool, bool) {
     needs
 }
 
-/// Whether a spec's origin earns build grants: the one test of which
-/// packages the table holds. An upstream or a sideload earns them, at the pin a
-/// person set outside the box: `min` reads that pin from its own file, at the
-/// box's creation, and nothing the box changes later reaches this test. A
-/// Packages Directory package and an inline spec are ones a box can write.
+/// Whether a spec's origin earns build grants. An upstream or a sideload does, at the pin a person
+/// set outside the box: `min` reads that pin from its own file at the box's creation, and nothing
+/// the box changes later reaches this test. A Packages Directory package and an inline spec are
+/// ones a box can write.
 #[must_use]
 pub fn earns_grants(origin: &SpecOrigin) -> bool {
     matches!(origin, SpecOrigin::Repo(_))
 }
 
-/// The classes of [NET-166]: who wrote the package.
+/// Who wrote a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageClass {
     /// It and its whole closure come from pinned upstream commits.
@@ -614,8 +591,7 @@ fn source_host(url: &str) -> Option<String> {
     }
 }
 
-/// What the table holds for one spec: the mechanical transform of its
-/// Package Build Spec into its build box's reach.
+/// What the table holds for one spec: its build box's reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableGrant {
     /// The declared source URLs, each in the form it is fetched in.
@@ -724,7 +700,6 @@ mod tests {
             })
     }
 
-    /// The registry's packages, all at the pinned commit.
     fn registry_graph() -> Graph {
         let web = source("https://downloads.example.org/a.tar.gz");
         let bucket = source("gs://minimal-staging-archives/b.tar.gz");
@@ -752,8 +727,6 @@ mod tests {
         graph.spec_hash(&top(graph, name)).0.to_hex().to_string()
     }
 
-    /// NET-167: a registry package with no `needs` has its declared sources
-    /// alone, a `gs://` source in the form it is fetched in, and no internet.
     #[test]
     fn registry_build_box_reaches_only_its_declared_hosts() {
         let graph = registry_graph();
@@ -776,8 +749,6 @@ mod tests {
         );
     }
 
-    /// NET-168: `needs.internet` and `needs.dns` each give the build steps
-    /// the internet, and so does a `needs` in the build closure.
     #[test]
     fn registry_needs_internet_build_box_gets_internet() {
         let graph = graph_of(vec![
@@ -800,7 +771,6 @@ mod tests {
         }
     }
 
-    /// NET-165: a package with no source and no network has no entry.
     #[test]
     fn package_with_nothing_to_reach_has_no_entry() {
         let graph = registry_graph();
@@ -808,10 +778,8 @@ mod tests {
         assert!(!table.contains_key(&hash_of(&graph, "plain")));
     }
 
-    /// NET-165: the table holds every package at the pinned commits, not only
-    /// what a box declares, because `min add` in a running box looks up a
-    /// package nothing declared. Each entry is keyed by spec hash alone, so a
-    /// lookup carries no name, host or rule.
+    /// The table holds every package at the pinned commits, not only what a box declares, because
+    /// `min add` in a running box looks up a package nothing declared.
     #[test]
     fn build_table_reads_the_pinned_commit_only() {
         let graph = registry_graph();
@@ -821,9 +789,6 @@ mod tests {
         assert!(!table.contains_key(&"0".repeat(64)));
     }
 
-    /// NET-166: a package a project writes under a registry's name is not
-    /// the registry's. The origin decides, so it has no entry, and its hash
-    /// is not the registry's either.
     #[test]
     fn workspace_shadow_of_a_registry_name_is_workspace() {
         let planted = source("https://elsewhere.example/data");
@@ -838,8 +803,6 @@ mod tests {
         assert!(!pinned.contains_key(&hash_of(&graph, "fetched")));
     }
 
-    /// NET-166: which origins earn grants is decided in one place. Any
-    /// upstream or sideload does. A spec a box can write does not.
     #[test]
     fn an_origin_earns_grants_only_as_the_predicate_says() {
         assert!(earns_grants(&registry(1)));
@@ -851,10 +814,6 @@ mod tests {
         assert!(!earns_grants(&SpecOrigin::Inline));
     }
 
-    /// NET-166: `min` makes the table once, from the pin a person set outside
-    /// the box. A box that edits `[upstream]` or its pin evaluates other specs,
-    /// and their hashes are not in the table, however that edit reaches the
-    /// build. Only a person's own creation of a box reads a new pin.
     #[test]
     fn a_box_editing_its_upstream_gets_no_grant() {
         let table = build_grant_table(&registry_graph());
@@ -876,8 +835,6 @@ mod tests {
         assert!(table.contains_key(&hash_of(&unchanged, "fetched")));
     }
 
-    /// NET-166: a package over a dependency a box can write is a workspace
-    /// package, because that dependency's code runs in its build.
     #[test]
     fn registry_package_over_a_workspace_dep_is_workspace() {
         let graph = graph_of(vec![
@@ -894,8 +851,6 @@ mod tests {
         assert!(build_grant_table(&graph).is_empty());
     }
 
-    /// NET-155: the fetch process writes where the daemon reads outputs, and
-    /// the output selection then finds that one file.
     #[test]
     fn the_fetched_file_is_a_sandbox_output() {
         let to = Path::new(FETCH_TO);
@@ -906,9 +861,6 @@ mod tests {
         );
     }
 
-    /// NET-170: the fetch process's sandbox holds the daemon's program, the
-    /// host's libraries and trust roots, and nothing of a box: no
-    /// `/workbench`, no session home, no session secret.
     #[cfg(target_os = "linux")]
     #[test]
     fn build_box_carries_no_session_data() {
@@ -933,8 +885,6 @@ mod tests {
         );
     }
 
-    /// NET-155: the fetch process gets its URL in its environment. Its argv,
-    /// which any process on the host can read, holds no part of the URL.
     #[test]
     fn the_fetch_argv_holds_no_part_of_the_url() {
         let url = "https://user:secret@downloads.example.org/a.tar.gz?sig=abc";
@@ -988,9 +938,6 @@ mod tests {
         }
     }
 
-    /// NET-155: a fetch that ended well hands the file it wrote to the cache,
-    /// whose hash check decides it. A file the check refuses fails the
-    /// fetch, and a fetch that wrote nothing says so.
     #[test]
     fn a_fetched_file_reaches_the_cache_only_through_its_hash_check() {
         let op = OpTracker::new_root();
@@ -1061,9 +1008,6 @@ mod tests {
         }
     }
 
-    /// NET-171: a build whose task is aborted still ends: it leaves the
-    /// box's listing at once, and its build box's network closes on a task
-    /// of its own.
     #[tokio::test]
     async fn an_aborted_build_leaves_the_listing_and_closes_its_network() {
         let recorded = Arc::new(Recorded::default());
@@ -1097,8 +1041,6 @@ mod tests {
         assert_eq!(recorded.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// NET-155: a failed fetch's message keeps the error but strips the
-    /// credentials and the query from any URL the error quotes.
     #[test]
     fn source_fetch_failure_strips_url_credentials() {
         assert_eq!(
@@ -1110,8 +1052,6 @@ mod tests {
         );
     }
 
-    /// NET-155: a fetch process that wrote nothing fails with the sandbox's
-    /// error, its URLs stripped too, never with an empty message.
     #[test]
     fn source_fetch_failure_with_no_output_keeps_the_sandbox_error() {
         assert_eq!(
@@ -1124,8 +1064,6 @@ mod tests {
         assert_eq!(fetch_failure("  \n", "killed"), "killed");
     }
 
-    /// NET-155: a build's own `needs` decide its network, and a `needs` in
-    /// its build closure counts, until the registry lists its hosts.
     #[test]
     fn declared_needs_reads_the_spec_and_its_runtime_deps() {
         let graph = graph_of(vec![

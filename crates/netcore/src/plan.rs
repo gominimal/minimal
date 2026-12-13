@@ -11,15 +11,11 @@
 //!   (b) the lease run is not empty;
 //!   (c) every leasable address is inside the block and is not reserved.
 //!
-//! Layout: the first host address
-//! is the gateway; below broadcast, descending, the host alias, the node
-//! address, the proxy peer and the host-address cohort.
+//! Layout: the first host address is the gateway. Below broadcast, descending, come the host
+//! alias, the node address, the proxy peer and the host-address cohort.
 //!
-//! The cohort's address is reserved here, and `is_leasable` says no for it.
-//! Whether a box may nevertheless hold it is not this module's to say: where
-//! the cohort sends from the node's address, its own address is free and is
-//! the last lease. The module that registers rows decides that, by how the
-//! cohort is spelled.
+//! `is_leasable` says no for the cohort address. Where the cohort sends from the node's address,
+//! its own address is free and is the last lease, which is decided where rows are registered.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -304,8 +300,6 @@ mod tests {
         assert_eq!(p.last_lease(), ip(100, 64, 255, 250));
     }
 
-    // The plan reserves the cohort address. Whether a row may hold it is
-    // decided where rows are registered, by the cohort's spelling.
     #[test]
     fn the_cohort_address_is_not_leasable() {
         let p = Plan::new(ip(100, 64, 0, 0), 16).unwrap();

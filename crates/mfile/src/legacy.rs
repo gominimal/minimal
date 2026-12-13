@@ -1,31 +1,8 @@
-//! The legacy tables of `minimal.toml`, read for one release with a hint.
+//! The legacy `[session]`, `[params]`, `vars` and `vars_lenient` keys of `minimal.toml` and
+//! loadouts.
 //!
-//! Before Box Specs, a file wrote two things in places that the Box Spec
-//! layout moves:
-//!
-//! - a top-level `[session]` table, now `[defaults.session]`;
-//! - a top-level `[params]` parameter schema, now `[args]`.
-//!
-//! `state_key` under top-level `[defaults]` is not one of them: it is the
-//! project-wide key that every box takes.
-//!
-//! Releases before [`REFUSING_RELEASE`] read each one as its new location and
-//! give one hint each time they read it. From [`REFUSING_RELEASE`] on, each one
-//! fails with [`Error::LegacyTable`], which exits 3 and carries the same
-//! hint.
-//!
-//! Two readers use this module. [`canonicalize`] rewrites a raw document to
-//! the Box Spec layout, for the entry expansion. [`settle`] does the same
-//! for a loaded [`File`], whose fields keep the old layout, so the new
-//! spellings that the hints name work on this release too.
-//!
-//! 0.7 set variables with a `vars` table and a `vars_lenient` array, in a
-//! layer of `minimal.toml` and at the top level of a loadout file. 0.8 sets
-//! them in one `env_vars` table. In the same window, 0.8 reads
-//! each of the old keys as `env_vars` and gives one hint each time it reads
-//! one, which names the file and the table (BOX-206, owner ruling
-//! 2026-12-03, gominimal/minimal#3971). [`fold_var_keys`] does that for a
-//! raw `minimal.toml` document, and [`settle_loadout`] for a loadout.
+//! Releases before [`REFUSING_RELEASE`] read each one as its new spelling and return a hint. From
+//! [`REFUSING_RELEASE`] on, each one fails with [`Error::LegacyTable`], which exits 3.
 
 use std::fmt;
 use std::path::Path;
@@ -34,9 +11,7 @@ use boxes::core::loadout::{LegacyVarKey, Loadout};
 
 use crate::{Error, File, Session};
 
-/// The first release that refuses the legacy tables. The release before
-/// it, 0.8, is the one release that reads them, with a hint. Its
-/// development builds report `0.8.0-dev.<n>.g<commit>`.
+/// The first release that refuses the legacy tables.
 pub const REFUSING_RELEASE: (u64, u64, u64) = (0, 9, 0);
 
 /// The release this build reports.
@@ -52,10 +27,8 @@ pub enum LegacyTable {
     Session,
     /// A top-level `[params]` parameter schema.
     Params,
-    /// `vars` or `vars_lenient`, the variable keys of 0.7, in a layer of
-    /// `minimal.toml` or at the top level of a loadout file.
-    /// Carries the key, the table that sets it (`None` for a loadout file)
-    /// and the file, as a message names them.
+    /// `vars` or `vars_lenient` in a layer of `minimal.toml` or at the top level of a loadout file.
+    /// `table` is `None` for a loadout file.
     VarKey {
         key: LegacyVarKey,
         table: Option<String>,
@@ -100,9 +73,7 @@ impl LegacyTable {
         }
     }
 
-    /// The change to make, alone. The exit-3 refusal past the grace window
-    /// carries this, because its own sentence already says the release
-    /// does not read the old spelling (BOX-050).
+    /// The change to make, without the release sentence that [`LegacyTable::hint`] adds.
     #[must_use]
     pub fn change(&self) -> String {
         match self {
@@ -149,10 +120,9 @@ impl fmt::Display for LegacyTable {
     }
 }
 
-/// Whether `release` is [`REFUSING_RELEASE`] or later. The numbers before any
-/// `-` or `+` decide, so a pre-release of [`REFUSING_RELEASE`] refuses too and
-/// its builds show the break before the release does. A release that does
-/// not start with three numbers is inside the grace window.
+/// Whether `release` is [`REFUSING_RELEASE`] or later. Only the numbers before any `-` or `+`
+/// count, so a pre-release of [`REFUSING_RELEASE`] refuses too. A release that does not start
+/// with three numbers is inside the grace window.
 #[must_use]
 pub fn past_grace(release: &str) -> bool {
     let core = release
@@ -180,12 +150,9 @@ fn admit(found: &[LegacyTable], release: &str, path: Option<&Path>) -> Result<()
     }
 }
 
-/// Merges `old` under `new` with the defaults merge rule: a list
-/// in both is `old`'s items then `new`'s, each item once, any other value
-/// of `new` replaces `old`'s, and `old` supplies the keys `new` does not
-/// set. A file can carry both spellings: one from 0.7, or from a release
-/// whose `min add` wrote `[session]` (before #3393), with a
-/// `[defaults.session]` added later. The packages in either must not be lost.
+/// Merges `old` under `new`: a list in both is `old`'s items then `new`'s, each item once, any
+/// other value of `new` wins, and `old` supplies the keys `new` lacks. A file can carry both
+/// `[session]` and `[defaults.session]`, and the packages in either must be kept.
 fn merge_under(old: toml::Table, new: &mut toml::Table) {
     for (key, value) in old {
         match (value, new.get_mut(&key)) {
@@ -205,15 +172,11 @@ fn merge_under(old: toml::Table, new: &mut toml::Table) {
     }
 }
 
-/// Rewrites a raw `minimal.toml` document to the Box Spec layout, for the
-/// entry expansion: `[session]` becomes `[defaults.session]`, and `[params]`
-/// becomes `[args]`. A `state_key` under `[defaults]` stays there, the
-/// broadest layer of every entry. A `profile` under `[defaults]`
-/// stays there too, where the expansion refuses it with a hint. A
-/// task entry's own `args` is not touched.
+/// Rewrites a raw `minimal.toml` document to the Box Spec layout: `[session]` becomes
+/// `[defaults.session]` and `[params]` becomes `[args]`. A `state_key` or `profile` under
+/// `[defaults]` stays there. A task entry's own `args` is not touched.
 ///
-/// Returns one [`LegacyTable`] for each legacy table it read. The caller
-/// prints each one, on every read.
+/// Returns one [`LegacyTable`] for each legacy table it read.
 ///
 /// # Errors
 ///
@@ -230,8 +193,7 @@ pub fn canonicalize(doc: &mut toml::Table, release: &str) -> Result<Vec<LegacyTa
         found.push(LegacyTable::Params);
     }
     admit(&found, release, None)?;
-    // BOX-206: each layer's `vars` and `vars_lenient` read as its
-    // `env_vars`, a legacy `[session]`'s before it moves.
+    // A legacy `[session]` folds its variable keys before it moves.
     found.extend(fold_var_keys(doc, release, None)?.hints);
 
     if session && let Some(toml::Value::Table(old)) = doc.remove("session") {
@@ -258,17 +220,13 @@ pub fn canonicalize(doc: &mut toml::Table, release: &str) -> Result<Vec<LegacyTa
     Ok(found)
 }
 
-/// Reads the legacy tables of a loaded [`File`], whose fields keep the old
-/// layout, and reads the new spellings into those fields: `[defaults.session]`
-/// into [`File::session`], `state_key` and `profile` under `[defaults.task]`
-/// into [`File::defaults`], and `[args]` into [`File::params`]. A
-/// `[defaults.task]` `state_key` goes to [`crate::Defaults::task_state_key`], and a
-/// `state_key` under `[defaults]` stays in [`crate::Defaults::state_key`]. Where a file
-/// writes both `[session]` and `[defaults.session]`, they merge as
-/// `merge_under` says.
+/// Reads the legacy tables of a loaded [`File`], whose fields keep the old layout, and reads the
+/// new spellings into those fields: `[defaults.session]` into [`File::session`], `[defaults.task]`
+/// into [`File::defaults`] and `[args]` into [`File::params`]. A `[defaults.task]` `state_key`
+/// goes to [`crate::Defaults::task_state_key`], and one under `[defaults]` stays in
+/// [`crate::Defaults::state_key`].
 ///
-/// Returns one [`LegacyTable`] for each legacy table the file carries. The
-/// caller prints each one, on every read.
+/// Returns one [`LegacyTable`] for each legacy table the file carries.
 ///
 /// # Errors
 ///
@@ -284,9 +242,8 @@ pub(crate) fn settle(
     if file.session.is_some() {
         found.push(LegacyTable::Session);
     }
-    // A `profile` under `[defaults]` is not a legacy spelling: the
-    // expansion refuses it with a hint, and a load warns of it.
-    // Nor is a `state_key` there: it is the project-wide key.
+    // A `profile` or `state_key` under `[defaults]` is not a legacy spelling. The expansion refuses
+    // a `profile` there with its own hint.
     if file.params.is_some() {
         found.push(LegacyTable::Params);
     }
@@ -334,12 +291,9 @@ pub(crate) fn settle(
     Ok(found)
 }
 
-/// Reads the 0.7 variable keys of a loaded loadout, `vars` and
-/// `vars_lenient`, into its `env_vars`, as [`fold_var_keys`] reads them in
-/// `minimal.toml`.
+/// Reads the 0.7 variable keys of a loaded loadout into its `env_vars`.
 ///
-/// Returns one [`LegacyTable`] for each key it read. Each one's hint names
-/// the loadout file. The caller prints each one, on every read.
+/// Returns one [`LegacyTable`] for each key it read.
 ///
 /// # Errors
 ///
@@ -393,11 +347,9 @@ fn set_twice(
     }
 }
 
-/// The 0.7 variable keys that `layer` sets, in key order. A key that names
-/// one of `types`, the project Box Types declared in the file, with a table
-/// is not one: under `[defaults]` it is that type's `[defaults.<type>]`
-/// table, as the expansion reads it. 0.7 had no project Box Types and no
-/// variables under `[defaults]`, so no 0.7 file means the legacy key there.
+/// The 0.7 variable keys that `layer` sets, in key order. A key that names one of `types`, the
+/// project Box Types, with a table is that type's `[defaults.<type>]` table, not a legacy key.
+/// No 0.7 file means the legacy key there, because 0.7 had no project Box Types.
 fn layer_var_keys(layer: &toml::Table, types: &[String]) -> Vec<LegacyVarKey> {
     [LegacyVarKey::Vars, LegacyVarKey::VarsLenient]
         .into_iter()
@@ -418,11 +370,8 @@ fn project_types(doc: &toml::Table) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The tables of a raw `minimal.toml` that are layers of an expansion and
-/// can carry `vars` or `vars_lenient`: a legacy `[session]`,
-/// `[defaults]`, `[defaults.<type>]`, the `defaults` of each
-/// `[box_types.<name>]`, and each entry. Each comes with its path in the
-/// document and its label, as a message names it.
+/// The tables of a raw `minimal.toml` that can carry `vars` or `vars_lenient`, each with its path
+/// in the document and its label as a message names it.
 fn layer_tables(doc: &toml::Table) -> Vec<(Vec<String>, String)> {
     let path = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
     let is_table = |v: &toml::Value| v.is_table();
@@ -481,14 +430,11 @@ fn table_at_mut<'a>(doc: &'a mut toml::Table, path: &[String]) -> Option<&'a mut
         .try_fold(doc, |table, key| table.get_mut(key)?.as_table_mut())
 }
 
-/// Reads `vars` and `vars_lenient` in each layer of a raw `minimal.toml`
-/// document as that layer's `env_vars`.
-/// `path` is the file's path, when the caller knows it, for a refusal.
+/// Reads `vars` and `vars_lenient` in each layer of a raw `minimal.toml` document as that layer's
+/// `env_vars`. `path` names the file in a refusal.
 ///
-/// Returns one [`LegacyTable`] for each key it read whose hint prints,
-/// and whether it folded any key, so changed the document. A key that sets
-/// a name no release takes is folded and gets no hint. The caller prints
-/// each hint, on every read.
+/// Returns the hints to print and whether the document changed. A key that sets a name no release
+/// takes is folded and gets no hint.
 ///
 /// # Errors
 ///
@@ -501,9 +447,8 @@ pub fn fold_var_keys(
     path: Option<&Path>,
 ) -> Result<FoldedVarKeys, Error> {
     let mut found = Vec::new();
-    // The hints to print: a key that sets a name no release takes is
-    // refused by this run's expansion, so its hint, which says a later
-    // release refuses the key, is left out (N145, N167).
+    // A key that sets a name no release takes gets no hint, because this run's expansion
+    // refuses it.
     let mut hints = Vec::new();
     let mut layers = Vec::new();
     let project_types = project_types(doc);
@@ -560,8 +505,7 @@ pub struct FoldedVarKeys {
     pub folded: bool,
 }
 
-/// Whether the 0.7 variable key `key` of `layer` sets a variable whose
-/// name is not POSIX-shaped, which the expansion refuses (BOX-207).
+/// Whether the 0.7 variable key `key` of `layer` sets a variable whose name is not POSIX-shaped.
 fn sets_invalid_name(layer: &toml::Table, key: LegacyVarKey) -> bool {
     layer
         .get(key.key())
@@ -596,12 +540,10 @@ pub(crate) fn fold_entry_var_keys(
     fold_layer(body, label, &[])
 }
 
-/// Moves the variables of `vars`, a table by name, and of `vars_lenient`,
-/// an array of `{ name, value }` tables, into `layer`'s `env_vars`. A name
-/// that a table before it sets to the same value is read once. A key whose
-/// shape 0.7 did not read, or an `env_vars` that is not a table, stays as
-/// it is, so the expansion refuses it. A key that names one of `types` is
-/// that type's table, and stays ([`layer_var_keys`]).
+/// Moves the variables of `vars` and `vars_lenient` into `layer`'s `env_vars`. A name that an
+/// earlier table sets to the same value is read once. A key of a shape 0.7 did not read, or an
+/// `env_vars` that is not a table, stays so the expansion refuses it. A key that names one of
+/// `types` is that type's table and stays.
 fn fold_layer(layer: &mut toml::Table, label: &str, types: &[String]) -> Result<(), Error> {
     let env_vars = crate::expand::ENV_VARS_KEY;
     if layer.get(env_vars).is_some_and(|v| !v.is_table()) {
@@ -624,8 +566,8 @@ fn fold_layer(layer: &mut toml::Table, label: &str, types: &[String]) -> Result<
         let Some(vars) = layer.get(key.key()).and_then(|v| legacy_vars(key, v)) else {
             continue;
         };
-        // N186: a name no release takes stays under the key that set it,
-        // so the expansion's refusal names that key. The valid names move.
+        // A name no release takes stays under the key that set it, so the expansion's refusal
+        // names that key.
         let (vars, invalid): (Vec<_>, Vec<_>) = vars
             .into_iter()
             .partition(|(name, _)| crate::expand::is_posix_var_name(name));
@@ -668,8 +610,8 @@ fn legacy_value(key: LegacyVarKey, vars: Vec<(String, toml::Value)>) -> toml::Va
     }
 }
 
-/// The first 0.7 key of `layer`, `vars` before `vars_lenient`, that sets a
-/// name that is not POSIX-shaped, with that name (N186).
+/// The first 0.7 key of `layer`, `vars` before `vars_lenient`, that sets a name that is not
+/// POSIX-shaped, with that name.
 pub(crate) fn invalid_legacy_var(layer: &toml::Table) -> Option<(&'static str, String)> {
     [LegacyVarKey::Vars, LegacyVarKey::VarsLenient]
         .into_iter()
@@ -702,7 +644,6 @@ fn legacy_vars(key: LegacyVarKey, value: &toml::Value) -> Option<Vec<(String, to
 }
 
 impl Session {
-    /// Reads a `[defaults.session]` table as a [`Session`].
     fn deserialize_table(table: toml::Table) -> Result<Self, Error> {
         toml::Value::Table(table).try_into().map_err(Error::Format)
     }
@@ -716,16 +657,8 @@ mod tests {
     use crate::entry::read_entries;
     use crate::expand::{Layers, expand};
 
-    /// A release inside the grace window.
     const IN_GRACE: &str = "0.8.0-dev.412.gd9915d40";
 
-    // #4006 (N145, N167): a `vars_lenient` that sets a name no release
-    // takes is refused by this run's expansion, so the hint that a later
-    // release refuses the key is not printed beside that refusal. A valid
-    // name keeps its hint.
-    // N186 (Karl, #4006): a name no release takes stays under the 0.7 key
-    // that set it, and the refusal names that key, not `env_vars`. The
-    // valid names move to `env_vars`.
     #[test]
     fn an_invalid_name_is_reported_against_the_key_that_set_it() {
         let mut doc = doc(
@@ -776,7 +709,6 @@ mod tests {
         toml::from_str(src).expect("test TOML parses")
     }
 
-    /// Canonicalizes `src`, then expands its entry `name`.
     fn expand_canonical(src: &str, name: &str) -> (toml::Table, Vec<LegacyTable>) {
         let mut doc = doc(src);
         let hints = canonicalize(&mut doc, IN_GRACE).expect("inside the grace window");
@@ -799,17 +731,12 @@ mod tests {
         (expand(entry, &layers).expect("expands").spec, hints)
     }
 
-    /// Settles a loaded file at `release`.
     fn settled(src: &str, release: &str) -> Result<(File, Vec<LegacyTable>), Error> {
         let mut file: File = toml::from_str(src).expect("test TOML parses");
         let hints = settle(&mut file, release, None)?;
         Ok((file, hints))
     }
 
-    // BOX-049: the per-entry keys are accepted written flat, and `packages`,
-    // `patches`, `env_vars` and `lifecycle_hooks` keep their meaning, whether a
-    // file writes them in an entry, in `[defaults.session]`, or in the
-    // legacy `[session]`.
     #[test]
     fn flat_per_entry_keys_and_legacy_keys_keep_meaning() {
         let (spec, hints) = expand_canonical(
@@ -839,8 +766,6 @@ mod tests {
             Some("true")
         );
 
-        // The four legacy keys mean the same in `[session]` and in
-        // `[defaults.session]`: both load to one session contribution.
         let body = r#"
             packages = ["git", "ripgrep"]
             env_vars = { EDITOR = "hx" }
@@ -860,8 +785,6 @@ mod tests {
         assert!(new.defaults.extra.is_empty(), "{:?}", new.defaults.extra);
     }
 
-    // BOX-050: a top-level `[session]` reads as `[defaults.session]` and
-    // gives one hint on every read.
     #[test]
     fn legacy_session_table_reads_as_defaults_session_with_hint() {
         let src = r#"
@@ -895,15 +818,12 @@ mod tests {
             Some(1)
         );
 
-        // A `[session]`-only project still loads, with one hint on each load.
         for _ in 0..2 {
             let (file, hints) = settled("[session]\npackages = [\"git\"]\n", IN_GRACE)
                 .expect("inside the grace window");
             assert_eq!(hints.len(), 1);
             assert_eq!(file.session.expect("reads").packages, ["git"]);
         }
-        // This release reads `[session]` inside the grace window, and
-        // refuses it past it.
         let loaded = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n");
         if past_grace(this_release()) {
             assert!(
@@ -921,8 +841,6 @@ mod tests {
             assert_eq!(file.session.expect("reads").packages, ["git"]);
         }
 
-        // Where a file carries both spellings, lists union and the new
-        // spelling's other values win.
         let (file, _) = settled(
             "[session]\npackages = [\"git\"]\nenv_vars = { A = \"1\" }\n\
              [defaults.session]\npackages = [\"helix\"]\n",
@@ -941,10 +859,6 @@ mod tests {
         );
     }
 
-    // BOX-050: from the grace release on, each legacy table fails with exit
-    // 3, carrying the change to make. The refusal says the release does
-    // not read the table, so the hint's release sentence is left out
-    // (mba-host's gap 11 on #4203, Karl 2026-12-10).
     #[test]
     fn legacy_tables_exit3_after_grace_release() {
         let cases = [
@@ -989,7 +903,6 @@ mod tests {
             "minimal.toml: this release no longer reads the `[session]` table.\n\
              hint: Rename `[session]` to `[defaults.session]` in minimal.toml."
         );
-        // The new spellings, and `state_key` under `[defaults]`, never fail.
         let new = "[defaults]\nstate_key = \"dev\"\n\
                    [defaults.session]\npackages = [\"git\"]\n\
                    [defaults.task]\nstate_key = \"dev\"\n\
@@ -1002,10 +915,6 @@ mod tests {
         assert!(settled(new, "9.0.0").expect("reads").1.is_empty());
     }
 
-    // BOX-051: `state_key` under `[defaults]` is the project-wide key, not a
-    // legacy spelling. It stays in `[defaults]`, gives no hint, and every
-    // entry takes it: a session, a task and a `[boxes]` entry. A key of the
-    // entry's own wins, and so does one of `[defaults.<type>]`.
     #[test]
     fn defaults_state_key_reaches_every_entry_with_no_hint() {
         let src = r#"
@@ -1047,17 +956,12 @@ mod tests {
         assert_eq!(canonical["defaults"]["state_key"].as_str(), Some("dev"));
         assert!(canonical["defaults"].get("task").is_none(), "{canonical:?}");
 
-        // A `profile` under `[defaults]` is no legacy spelling either: the
-        // legacy pass leaves it in place, so the expansion's "Profiles were
-        // removed" hint is the one the user reads.
         let only_profile = "[defaults]\nprofile = \"old\"\n";
         let mut at_refusal = doc(only_profile);
         let found = canonicalize(&mut at_refusal, "0.9.0").expect("not refused at 0.9.0");
         assert!(found.is_empty(), "{found:?}");
         assert_eq!(at_refusal["defaults"]["profile"].as_str(), Some("old"));
 
-        // The loaded file gives a task `[defaults.task]`'s key over
-        // `[defaults]`'s, and `[defaults]`'s when that is the only one.
         let (file, hints) = settled(src, "9.0.0").expect("never refused");
         assert!(hints.is_empty(), "{hints:?}");
         assert_eq!(file.defaults.state_key.as_deref(), Some("dev"));
@@ -1083,10 +987,6 @@ mod tests {
         assert_eq!(task.state_key.as_deref(), Some("tasks"));
     }
 
-    /// The repository's own `minimal.toml` files, which people copy from,
-    /// carry no legacy table, so reading them prints no hint and a release
-    /// past the grace window still reads them. Each one also loads with its
-    /// entry tables read: the session packages and the task state key.
     #[test]
     fn repository_minimal_toml_files_carry_no_legacy_table() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -1103,8 +1003,6 @@ mod tests {
             let (file, hints) =
                 settled(&src, "9.0.0").unwrap_or_else(|e| panic!("{path} loads past grace: {e}"));
             assert!(hints.is_empty(), "{path}: {hints:?}");
-            // A file carries its session packages in `[defaults.session]` or in
-            // a `[sessions.default]` entry.
             let packages: Vec<String> = match file.session {
                 Some(session) => session.packages,
                 None => {
@@ -1130,8 +1028,6 @@ mod tests {
         }
     }
 
-    // BOX-052: a top-level `[params]` reads as `[args]`, with one hint, and
-    // a task's own `args` is unchanged.
     #[test]
     fn legacy_params_reads_as_args_with_hint() {
         let src = r#"
@@ -1171,7 +1067,6 @@ mod tests {
         assert!(new.params.expect("reads").0.contains_key("mode"));
     }
 
-    /// A loadout read from `path`, written as `src`.
     fn loadout(src: &str, path: &str) -> Loadout {
         toml::from_str::<boxes::core::loadout::LoadoutFile>(src)
             .expect("test loadout parses")
@@ -1179,9 +1074,6 @@ mod tests {
             .with_path(path)
     }
 
-    /// A 0.7 loadout file, as 0.7 wrote it: a `[vars]` table, the shape of
-    /// the loadouts that broke on upgrade, and a `[[vars_lenient]]`
-    /// entry.
     const SEVEN: &str = "description = \"my models\"\n\n\
                          [vars]\n\
                          OPENROUTER_API_KEY_NAME = \"openrouter\"\n\
@@ -1190,7 +1082,6 @@ mod tests {
                          name = \"PAGER\"\n\
                          value = \"less\"\n";
 
-    /// The hint for `key` in the loadout file at `path`.
     fn loadout_hint(key: &str, path: &str) -> String {
         match key {
             "vars" => format!(
@@ -1205,9 +1096,6 @@ mod tests {
         }
     }
 
-    // BOX-206, #3971: a 0.7 loadout's `[vars]` and `[[vars_lenient]]` read
-    // as `[env_vars]` inside the grace window, with one hint each that names
-    // the loadout file and the change to make.
     #[test]
     fn legacy_loadout_var_keys_read_as_env_vars_with_hint() {
         let path = "/home/u/.config/minimal/loadouts/ed.toml";
@@ -1229,8 +1117,6 @@ mod tests {
                 .is_empty()
         );
 
-        // One name in `[env_vars]` and `[vars]` with two values is refused,
-        // naming the file, the name and both keys.
         let mut l = loadout(
             "[env_vars]\nEDITOR = \"hx\"\n[vars]\nEDITOR = \"vi\"\n",
             path,
@@ -1245,7 +1131,6 @@ mod tests {
                  in `vars`, with two different values. Remove `EDITOR` from `vars`."
             )
         );
-        // With one value it reads once.
         let mut l = loadout(
             "[env_vars]\nEDITOR = \"vi\"\n[vars]\nEDITOR = \"vi\"\n",
             path,
@@ -1256,14 +1141,10 @@ mod tests {
         );
         assert_eq!(l.vars().len(), 1);
 
-        // A loadout in the 0.8 spelling has nothing to read.
         let mut l = loadout("[env_vars]\nEDITOR = \"vi\"\n", path);
         assert!(settle_loadout(&mut l, "9.0.0").expect("reads").is_empty());
     }
 
-    // BOX-206, #3971: from 0.9 a 0.7 loadout key fails with exit 3 and the
-    // same hint, as a legacy table of minimal.toml does. The
-    // refusal is not in the project's minimal.toml.
     #[test]
     fn legacy_loadout_var_keys_exit3_after_grace_release() {
         let path = "/home/u/.config/minimal/loadouts/ed.toml";
@@ -1288,8 +1169,6 @@ mod tests {
         );
     }
 
-    /// The hint an exit-3 refusal carries for the grace-window `hint`: the
-    /// change to make, without the release sentence (BOX-050).
     fn refused_hint(hint: &str) -> String {
         let (change, _release) = hint
             .split_once(" Release 0.9.0 and later refuse ")
@@ -1297,7 +1176,6 @@ mod tests {
         change.to_owned()
     }
 
-    /// The hint for `key` in `table` of minimal.toml.
     fn project_hint(key: &str, table: &str) -> String {
         match key {
             "vars" => format!(
@@ -1312,8 +1190,6 @@ mod tests {
         }
     }
 
-    /// A 0.7 minimal.toml, as 0.7 wrote it, with 0.8's layers that a 0.7
-    /// spelling would have set.
     const SEVEN_PROJECT: &str = "[session]\n\
                                  packages = [\"git\"]\n\
                                  [session.vars]\n\
@@ -1330,9 +1206,6 @@ mod tests {
                                  [sessions.dev.vars]\n\
                                  HOST = \"dev\"\n";
 
-    // BOX-206, #3971: every layer of minimal.toml reads its 0.7 `vars` and
-    // `vars_lenient` as its `env_vars`, with one hint each that names the
-    // table and the change. A loaded file keeps the hints and the variables.
     #[test]
     fn legacy_project_var_keys_read_as_env_vars_with_hint() {
         let mut d = doc(SEVEN_PROJECT);
@@ -1362,8 +1235,6 @@ mod tests {
             Some("debug")
         );
 
-        // The entry reads with its variable, from the raw bytes too, inside
-        // the grace window. Past it, the raw read and the load refuse.
         let past = past_grace(this_release());
         if past {
             assert!(read_entries(SEVEN_PROJECT.as_bytes()).is_err());
@@ -1379,7 +1250,6 @@ mod tests {
         assert_eq!(spec["env_vars"]["EDITOR"].as_str(), Some("hx"));
         assert_eq!(spec["env_vars"]["LANG"].as_str(), Some("C"));
 
-        // A loaded file keeps one line for each, and its session the vars.
         if !past {
             let file = File::from_toml_bytes(SEVEN_PROJECT.as_bytes()).expect("loads");
             assert!(
@@ -1392,9 +1262,6 @@ mod tests {
             assert_eq!(file.tasks["lint"].vars.len(), 1);
         }
 
-        // A project Box Type named `vars` keeps its `[defaults.vars]` table:
-        // it is that type's defaults, not the legacy key of `[defaults]`.
-        // Its own `vars` key is a legacy key of that table.
         let typed = "[box_types.vars]\nextends = \"session\"\n\
                      [defaults.vars]\npackages = [\"git\"]\n\
                      [defaults.vars.vars]\nB = \"2\"\n\
@@ -1419,7 +1286,6 @@ mod tests {
                 [&project_hint("vars", "`[defaults.vars]`")]
             );
         }
-        // Without the type, `[defaults.vars]` is the legacy key.
         let mut d = doc("[defaults.vars]\nB = \"2\"\n");
         assert_eq!(
             canonicalize(&mut d, IN_GRACE).expect("inside grace").len(),
@@ -1427,7 +1293,6 @@ mod tests {
         );
         assert_eq!(d["defaults"]["env_vars"]["B"].as_str(), Some("2"));
 
-        // Two values for one name in one layer are refused.
         let twice = "[sessions.dev]\nenv_vars = { A = \"1\" }\nvars = { A = \"2\" }\n";
         let err = canonicalize(&mut doc(twice), IN_GRACE).expect_err("two values");
         assert_eq!(err.exit_code(), Some(3));
@@ -1440,8 +1305,6 @@ mod tests {
         let err = read_entries(twice.as_bytes()).expect_err("two values");
         assert_eq!(err.exit_code(), Some(3));
 
-        // One `vars_lenient` list that names a variable twice, with two
-        // values, says so in its own words.
         let in_one_list = "[sessions.dev]\nvars_lenient = [{ name = \"A\", value = \"1\" }, \
                            { name = \"A\", value = \"2\" }]\n";
         let err = canonicalize(&mut doc(in_one_list), IN_GRACE).expect_err("two values");
@@ -1452,7 +1315,6 @@ mod tests {
              `vars_lenient`, with two different values. Keep one of them."
         );
 
-        // From 0.9 each is refused with exit 3 and the same hint.
         let err = canonicalize(&mut doc("[sessions.dev.vars]\nA = \"1\"\n"), "0.9.0")
             .expect_err("past grace");
         assert_eq!(err.exit_code(), Some(3));

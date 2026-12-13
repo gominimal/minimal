@@ -1,13 +1,6 @@
-//! User-level configuration for the minimal client, read from
-//! `<config>/minimal/config.toml`.
+//! User-level configuration for the minimal client, read from `<config>/minimal/config.toml`.
 //!
-//! Small on purpose: today it carries the default loadouts the
-//! client applies when the user activates a session without naming
-//! any explicit ones, and the configurable session leader/subcommand
-//! keys (`[session-keys]`). Additional keys can be added as sections
-//! grow, but every new field should start with a
-//! `#[serde(default)]` so an old config keeps parsing after an
-//! upgrade.
+//! A new field needs `#[serde(default)]` so an older config keeps parsing.
 
 use std::path::{Path, PathBuf};
 
@@ -21,69 +14,43 @@ use crate::store_rules::{
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
-    /// `provider`: the box host `min` uses on Linux when a command has no
-    /// `--provider` and `MIN_PROVIDER` is unset, as `--provider` names
-    /// it (`local` or `local-minvmd`). The client checks the value. A top-level
-    /// key, so it goes before the first table in the file.
+    /// The box host `min` uses on Linux when neither `--provider` nor `MIN_PROVIDER` is set
+    /// (`local` or `local-minvmd`). A top-level key, so it goes before the first table in the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// `[loadouts]` section: preferences that apply across the
-    /// loadout subsystem.
     #[serde(default)]
     pub loadouts: LoadoutsConfig,
-    /// `[session-keys]` section: the configurable session leader chord
-    /// and its command-mode subcommand keys. Negotiated with the
-    /// daemon per attach channel; see [`keys`] and
-    /// [`SessionKeysConfig::to_session_keys`]. Renamed to the kebab
-    /// table form (`[session-keys]`) the on-disk config uses; fields
-    /// within stay `snake_case` to match the rest of the config.
     #[serde(default, rename = "session-keys")]
     pub session_keys: SessionKeysConfig,
-    /// `[secrets]` section: the operator's choices about broker
-    /// secrets.
     #[serde(default)]
     pub secrets: SecretsConfig,
-    /// `[secret-store-rules]` section: the operator's store rules, by item
-    /// identifier. A reader that does not use them still parses the file.
-    /// The client checks them against the deny set before use.
     #[serde(
         default,
         rename = "secret-store-rules",
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub secret_store_rules: StoreRules,
-    /// `[credential-rules]` section: the approval of a credential for a
-    /// project. Only the organization configuration's table is
-    /// read from here. A user's is in the user policy file.
+    /// Read only from the organization configuration. A user's rules are in the user policy file.
     #[serde(
         default,
         rename = "credential-rules",
         skip_serializing_if = "Option::is_none"
     )]
     pub credential_rules: Option<crate::credential_rules::CredentialRules>,
-    /// `[telemetry]` section: the daily update check's switch,
-    /// `enabled` alone. The export keys of spec 25
-    /// get a typed table when gominimal/arch#101 defines them; until then
-    /// any other key is refused, as everywhere in this file. Read from the
-    /// user file and from the organization's, either turning the check off.
+    /// Read from the user file and the organization file. Either can turn the update check off.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
-    /// `[host-exposures]` section: the host ports `minvmd` opens at
-    /// `host.min.internal`. `minvmd` reads and checks the entries. The
-    /// client keeps them as written, so a file that has the table parses.
+    /// Kept as written. `minvmd` reads and checks the entries.
     #[serde(
         default,
         rename = "host-exposures",
         skip_serializing_if = "HostExposuresTable::is_empty"
     )]
     pub host_exposures: HostExposuresTable,
-    /// `trusted_cas`: the CAs every box this client creates trusts beside
-    /// the roots its packages install, whatever the box's `loadout_mode`.
-    /// A top-level list, so it goes before the first table in the file, or
-    /// is written as `[[trusted_cas]]` tables. Kept here as written:
-    /// [`read_trusted_cas`] alone reads and checks it, so a fault in it
-    /// fails only a create, with the exit code for invalid configuration,
-    /// and never a command that does not use it.
+    /// The CAs every box this client creates trusts beside its packages' roots, whatever the box's
+    /// `loadout_mode`. A top-level list, so it goes before the first table in the file, or is
+    /// written as `[[trusted_cas]]` tables. Kept as written: [`read_trusted_cas`] alone reads and
+    /// checks it, so a fault in it fails only a create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_cas: Option<toml::Value>,
 }
@@ -100,7 +67,6 @@ pub struct TrustedCaItem {
     /// the directory of the `config.toml` that names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// The certificates themselves, as PEM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pem: Option<String>,
 }
@@ -137,11 +103,9 @@ impl TrustedCaItem {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ValidationError {
-    /// A `[session-keys]` binding is unsafe or shadows another.
     #[error(transparent)]
     Keys(#[from] keys::KeyError),
-    /// An item of `trusted_cas` does not set exactly one source. Carries
-    /// the item's 1-based position.
+    /// `item` is the 1-based position of the item.
     #[error("item {item} of `trusted_cas` must set exactly one of `keychain`, `file` or `pem`")]
     TrustedCaSources { item: usize },
 }
@@ -150,8 +114,8 @@ pub enum ValidationError {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryConfig {
-    /// The daily update check and the install count it carries. On by
-    /// default until 1.0; `false` makes no request and prints no notice.
+    /// The daily update check and the install count it carries. `false` makes no request and
+    /// prints no notice.
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -177,7 +141,6 @@ pub struct HostExposuresTable(pub toml::Table);
 impl Eq for HostExposuresTable {}
 
 impl HostExposuresTable {
-    /// Whether the table has no entry.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -189,10 +152,8 @@ impl HostExposuresTable {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SecretsConfig {
-    /// When true, a GitHub grant that declares scopes narrower than
-    /// `full` is accepted on an un-enrolled host, which mints it
-    /// `full`. Read from the user and organization
-    /// configuration only, never from a project.
+    /// Accepts a GitHub grant whose scopes are narrower than `full` on an un-enrolled host, and
+    /// mints it `full`. Read from the user and organization configuration only, never a project.
     #[serde(default)]
     pub acknowledge_full_breadth_unenrolled: bool,
 }
@@ -206,17 +167,12 @@ pub struct LoadoutsConfig {
     /// new session unless the client overrides them.
     #[serde(default)]
     pub default_loadouts: Vec<String>,
-    /// When true, the patch walker follows symlinks while
-    /// enumerating loadout patch sources. Off by default — most
-    /// walks want the on-disk file, not a symlink target. Turn on
-    /// when your dotfile tree is a symlink farm (stow / chezmoi /
-    /// hand-linked) and you actually want the walk to descend
-    /// through the links.
+    /// When true, the patch walker follows symlinks while enumerating loadout patch sources.
+    /// Needed when a dotfile tree is a symlink farm (stow, chezmoi).
     #[serde(default)]
     pub follow_symlinks: bool,
-    /// When true, `min` writes the shipped `default` loadout to the
-    /// loadouts directory when that directory holds no loadout. On by
-    /// default.
+    /// When true, `min` writes the shipped `default` loadout to the loadouts directory when that
+    /// directory holds no loadout.
     #[serde(default = "write_default_on")]
     pub write_default: bool,
 }
@@ -235,37 +191,24 @@ fn write_default_on() -> bool {
     true
 }
 
-/// The `[session-keys]` section: the configurable session leader
-/// chord, its command-mode subcommand keys, and the bell flag. Every
-/// field defaults (omitted means the shipped default), so an old
-/// config keeps parsing; [`SessionKeysConfig::to_session_keys`]
-/// resolves the defaults and validates the leader loudly at load.
-///
-/// See the [`keys`] module for why the leader must not be
-/// termios-special, and how the daemon re-runs the same check as a
-/// silent backstop.
+/// The `[session-keys]` section: the session leader chord, its command-mode subcommand keys, and
+/// the bell flag. An omitted field takes the shipped default.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SessionKeysConfig {
-    /// The chord that enters command mode, as a logical key name
-    /// (e.g. `"ctrl-]"`). Omitted means the default `ctrl-]`.
-    /// Validated loudly at load against the termios-special and
-    /// wrapping-ambiguous reject sets.
+    /// The chord that enters command mode, as a logical key name (e.g. `"ctrl-]"`). Omitted means
+    /// `ctrl-]`. It is checked at load against the termios-special and wrapping-ambiguous sets.
     #[serde(default)]
     pub leader: Option<keys::Key>,
-    /// The command-mode subcommand keys (`[session-keys.subcommands]`).
     #[serde(default)]
     pub subcommands: SubcommandsConfig,
-    /// Whether entering command mode rings the terminal bell
-    /// (BEL `0x07`). Off by default.
+    /// Whether entering command mode rings the terminal bell (BEL `0x07`).
     #[serde(default)]
     pub bell_on_leader: bool,
 }
 
-/// The `[session-keys.subcommands]` table: the keys bound in command
-/// mode. Named fields (not a free-form map) so a typo fails loudly via
-/// `deny_unknown_fields`, and so each key is typed as a [`keys::Key`].
+/// The `[session-keys.subcommands]` table: the keys bound in command mode.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -273,8 +216,7 @@ pub struct SubcommandsConfig {
     /// The command-mode key that detaches the channel. Omitted means `d`.
     #[serde(default)]
     pub detach: Option<keys::Key>,
-    /// The command-mode key that verbatim-forwards a leader byte down
-    /// the PTY (for nested sessions). Omitted means the resolved
+    /// Forwards a leader byte down the PTY, for nested sessions. Omitted means the resolved
     /// leader, so a double-press forwards.
     #[serde(default)]
     pub forward: Option<keys::Key>,
@@ -284,25 +226,18 @@ pub struct SubcommandsConfig {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigError {
-    /// The file couldn't be read.
     #[error("read `{path}`: {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    /// The file wasn't valid TOML or didn't match the [`Config`]
-    /// schema.
     #[error("parse `{path}`: {source}")]
     Parse {
         path: PathBuf,
         #[source]
         source: toml::de::Error,
     },
-    /// The file parsed but a section failed validation — e.g. an
-    /// unsafe session-key leader (termios-special or
-    /// wrapping-ambiguous). Surfaced loudly at load rather than
-    /// acting on the chord later.
     #[error("invalid config `{path}`: {source}")]
     Validation {
         path: PathBuf,
@@ -313,11 +248,8 @@ pub enum ConfigError {
     /// organization configuration supports.
     #[error("{}", user_action_text(.path, .item, *.action))]
     UserAction {
-        /// The user configuration file.
         path: PathBuf,
-        /// The item whose rule sets the key.
         item: String,
-        /// The consent the rule sets.
         action: StoreAction,
     },
 }
@@ -326,10 +258,8 @@ pub enum ConfigError {
 ///
 /// # Errors
 ///
-/// See [`ConfigError`]. A missing file returns [`ConfigError::Io`] —
-/// use [`read_config_or_default`] if you want the default config in
-/// that case. A file that parses but fails section validation (e.g.
-/// an unsafe session-key leader) returns [`ConfigError::Validation`].
+/// See [`ConfigError`]. A missing file returns [`ConfigError::Io`], and a file that fails section
+/// validation returns [`ConfigError::Validation`].
 pub fn read_config_file(path: &Path) -> Result<Config, ConfigError> {
     let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
@@ -600,10 +530,7 @@ fn deny_refused_items(reads: &[&StoreRules], mut merged: StoreRules) -> StoreRul
 }
 
 impl Config {
-    /// Validate every section, failing loudly. Validates the session-key
-    /// leader against the termios-special and wrapping-ambiguous reject
-    /// sets (the UX gate; the daemon re-runs the same check as a silent
-    /// backstop). `trusted_cas` is checked by [`read_trusted_cas`].
+    /// Validate every section. `trusted_cas` is checked by [`read_trusted_cas`] instead.
     ///
     /// # Errors
     ///
@@ -623,11 +550,8 @@ fn check_trusted_cas(items: &[TrustedCaItem]) -> Result<(), ValidationError> {
 }
 
 impl SessionKeysConfig {
-    /// Resolve this config into the negotiated [`keys::SessionKeys`],
-    /// filling omitted fields with the shipped defaults (`forward`
-    /// falls back to the resolved leader, so a double-press
-    /// forwards), rejecting an unsafe leader or a detach key that
-    /// shadows another binding loudly.
+    /// Resolve this config into the negotiated [`keys::SessionKeys`]. An omitted `forward` falls
+    /// back to the resolved leader, so a double-press forwards.
     ///
     /// # Errors
     ///
@@ -664,9 +588,6 @@ mod tests {
         path
     }
 
-    /// `[telemetry]` is on by default and switches off with `enabled = false`;
-    /// a key it does not know is refused like any other (the export settings
-    /// of spec 25 get their typed section when gominimal/arch#101 defines them).
     #[test]
     fn telemetry_section_defaults_on_and_switches_off() {
         let dir = TempDir::new().unwrap();
@@ -681,8 +602,6 @@ mod tests {
         );
     }
 
-    /// A well-formed config with a populated `default_loadouts`
-    /// list round-trips through the parser.
     #[test]
     fn read_config_file_ok() {
         let dir = TempDir::new().unwrap();
@@ -696,11 +615,9 @@ mod tests {
         );
         let cfg = read_config_file(&path).unwrap();
         assert_eq!(cfg.loadouts.default_loadouts, vec!["helix", "fish"]);
-        // `follow_symlinks` defaults to false when omitted.
         assert!(!cfg.loadouts.follow_symlinks);
     }
 
-    /// `write_default` is on when omitted, and off when set false.
     #[test]
     fn read_config_file_write_default() {
         let on: Config = toml::from_str("[loadouts]\n").unwrap();
@@ -710,7 +627,6 @@ mod tests {
         assert!(!off.loadouts.write_default);
     }
 
-    /// `follow_symlinks` round-trips when explicitly set.
     #[test]
     fn read_config_file_follow_symlinks_opt_in() {
         let dir = TempDir::new().unwrap();
@@ -726,8 +642,6 @@ mod tests {
         assert!(cfg.loadouts.follow_symlinks);
     }
 
-    /// A top-level `provider` key reads as written, and a file without it
-    /// names no provider.
     #[test]
     fn read_config_file_keeps_provider() {
         let dir = TempDir::new().unwrap();
@@ -742,7 +656,6 @@ mod tests {
         assert_eq!(read_config_file(&empty).unwrap().provider, None);
     }
 
-    /// An empty config file parses to `Config::default()`.
     #[test]
     fn read_config_file_empty_is_default() {
         let dir = TempDir::new().unwrap();
@@ -751,9 +664,6 @@ mod tests {
         assert_eq!(cfg, Config::default());
     }
 
-    /// A `[host-exposures]` table parses, so the client still reads a file
-    /// that opens a host port for `minvmd`. The client keeps an entry it
-    /// does not accept as well, because `minvmd` decides each entry.
     #[test]
     fn read_config_file_keeps_host_exposures() {
         let dir = TempDir::new().unwrap();
@@ -771,9 +681,6 @@ mod tests {
         assert!(cfg.host_exposures.0.contains_key("postgres"));
     }
 
-    /// A missing `[loadouts]` section deserializes to the default
-    /// `LoadoutsConfig` (empty default list) — every subsection is
-    /// optional.
     #[test]
     fn read_config_file_missing_section_uses_default() {
         let dir = TempDir::new().unwrap();
@@ -786,9 +693,6 @@ mod tests {
         );
     }
 
-    /// Unknown top-level keys are rejected so a typo (`loadout`
-    /// vs `loadouts`) fails loudly instead of silently doing
-    /// nothing.
     #[test]
     fn read_config_file_unknown_key_errors() {
         let dir = TempDir::new().unwrap();
@@ -797,8 +701,6 @@ mod tests {
         assert!(matches!(err, ConfigError::Parse { .. }));
     }
 
-    /// A missing config file folds into `Config::default()` via
-    /// `read_config_or_default`.
     #[test]
     fn read_config_or_default_missing_returns_default() {
         let dir = TempDir::new().unwrap();
@@ -807,8 +709,6 @@ mod tests {
         assert_eq!(cfg, Config::default());
     }
 
-    /// A malformed config file still errors under
-    /// `read_config_or_default` — only `NotFound` is silenced.
     #[test]
     fn read_config_or_default_malformed_still_errors() {
         let dir = TempDir::new().unwrap();
@@ -817,8 +717,6 @@ mod tests {
         assert!(matches!(err, ConfigError::Parse { .. }));
     }
 
-    /// A file with both `[loadouts]` and `[secrets]` parses, and the
-    /// full-breadth acknowledgement round-trips.
     #[test]
     fn read_config_file_loadouts_and_secrets() {
         let dir = TempDir::new().unwrap();
@@ -836,7 +734,6 @@ mod tests {
         let cfg = read_config_file(&path).unwrap();
         assert_eq!(cfg.loadouts.default_loadouts, vec!["helix"]);
         assert!(cfg.secrets.acknowledge_full_breadth_unenrolled);
-        // Omitted, the acknowledgement is off.
         assert!(
             !Config::default()
                 .secrets
@@ -844,7 +741,6 @@ mod tests {
         );
     }
 
-    /// An unknown key in `[secrets]` is a parse error.
     #[test]
     fn secrets_unknown_field_errors() {
         let dir = TempDir::new().unwrap();
@@ -855,11 +751,6 @@ mod tests {
         ));
     }
 
-    // --- trusted_cas -----------------------------------------------------
-
-    /// The `trusted_cas` read leaves every other section unread: a file
-    /// whose `[session-keys]` fails validation still gives its CAs, and a
-    /// file with an item that sets two sources is refused.
     #[test]
     fn trusted_cas_read_ignores_other_sections() {
         let dir = TempDir::new().unwrap();
@@ -891,8 +782,6 @@ mod tests {
         );
     }
 
-    /// `trusted_cas` reads as a top-level list or as `[[trusted_cas]]`
-    /// tables, each item with its one source, and writes back the same.
     #[test]
     fn trusted_cas_read_in_both_forms_and_round_trip() {
         let dir = TempDir::new().unwrap();
@@ -926,12 +815,10 @@ mod tests {
             a[1].to_value(),
             toml::Value::Table(toml::from_str("file = \"ca.pem\"").unwrap())
         );
-        // The whole config keeps the key as written, and writes it back.
         let whole = read_config_file(&inline).unwrap();
         let written = toml::to_string(&whole).unwrap();
         let back: Config = toml::from_str(&written).unwrap();
         assert_eq!(back.trusted_cas, whole.trusted_cas);
-        // A config with none writes no key.
         assert!(
             !toml::to_string(&Config::default())
                 .unwrap()
@@ -939,9 +826,6 @@ mod tests {
         );
     }
 
-    /// An item with two sources, with none, or with a key that is not a
-    /// source is refused by the `trusted_cas` read. The whole config's read
-    /// takes the file, since only a create uses the list.
     #[test]
     fn trusted_cas_item_must_set_exactly_one_known_source() {
         let dir = TempDir::new().unwrap();
@@ -998,10 +882,6 @@ mod tests {
         }
     }
 
-    // --- [session-keys] ------------------------------------------------
-
-    /// A populated `[session-keys]` section round-trips through the
-    /// parser and resolves to the configured keys.
     #[test]
     fn session_keys_round_trip() {
         let dir = TempDir::new().unwrap();
@@ -1026,8 +906,6 @@ mod tests {
         assert!(keys.bell_on_leader);
     }
 
-    /// An omitted `[session-keys]` section resolves to the shipped
-    /// defaults.
     #[test]
     fn session_keys_omitted_resolves_to_default() {
         let dir = TempDir::new().unwrap();
@@ -1039,9 +917,6 @@ mod tests {
         );
     }
 
-    /// `forward` omitted falls back to the *resolved* leader, not a
-    /// hardcoded key: a custom leader with no forward gets forward =
-    /// leader.
     #[test]
     fn session_keys_forward_defaults_to_leader() {
         let dir = TempDir::new().unwrap();
@@ -1057,11 +932,9 @@ mod tests {
         let keys = cfg.session_keys.to_session_keys().unwrap();
         assert_eq!(keys.leader, keys::Key::parse("ctrl-^").unwrap());
         assert_eq!(keys.forward_key, keys.leader);
-        // detach still defaults to `d`.
         assert_eq!(keys.detach_key, keys::Key::parse("d").unwrap());
     }
 
-    /// A termios-special leader is rejected loudly at load.
     #[test]
     fn session_keys_rejects_termios_special_leader() {
         let dir = TempDir::new().unwrap();
@@ -1080,7 +953,6 @@ mod tests {
         );
     }
 
-    /// A wrapping-ambiguous leader is rejected loudly at load.
     #[test]
     fn session_keys_rejects_ambiguous_leader() {
         let dir = TempDir::new().unwrap();
@@ -1098,8 +970,6 @@ mod tests {
         ));
     }
 
-    /// The old default `ctrl-w` (`VWERASE`) is now rejected — the
-    /// hard-cut retires it as a latent termios footgun.
     #[test]
     fn session_keys_rejects_old_ctrl_w_default() {
         let dir = TempDir::new().unwrap();
@@ -1117,7 +987,6 @@ mod tests {
         ));
     }
 
-    /// A safe custom leader parses and validates.
     #[test]
     fn session_keys_accepts_safe_custom_leader() {
         let dir = TempDir::new().unwrap();
@@ -1133,8 +1002,6 @@ mod tests {
         assert!(cfg.validate().is_ok());
     }
 
-    /// An unknown key in `[session-keys]` is a parse error
-    /// (`deny_unknown_fields`), not a silent no-op.
     #[test]
     fn session_keys_unknown_field_errors() {
         let dir = TempDir::new().unwrap();
@@ -1152,8 +1019,6 @@ mod tests {
         ));
     }
 
-    /// An unknown subcommand name is a parse error, not silently
-    /// ignored.
     #[test]
     fn session_keys_unknown_subcommand_errors() {
         let dir = TempDir::new().unwrap();
@@ -1172,8 +1037,6 @@ mod tests {
         ));
     }
 
-    /// Validation also surfaces through `read_config_or_default` (the
-    /// path `min` uses): only `NotFound` is silenced, not a bad leader.
     #[test]
     fn read_config_or_default_surfaces_validation_error() {
         let dir = TempDir::new().unwrap();
@@ -1211,13 +1074,10 @@ mod tests {
         }
     }
 
-    /// The rules of `rules` that [`deny`] accepts.
     fn accepted(rules: StoreRules) -> StoreRules {
         check_store_rules(rules, "config.toml", deny()).0
     }
 
-    /// A user rule replaces an organization rule's fields, but never
-    /// loosens the organization's `deny` or `ask`.
     #[test]
     fn user_store_rule_keeps_stricter_org_action() {
         let org: StoreRules = [
@@ -1245,8 +1105,6 @@ mod tests {
         assert_eq!(merged["user-only"].action, None);
     }
 
-    /// An organization `deny` rule that the deny set refuses still keeps a
-    /// user rule for the same item from loosening it.
     #[test]
     fn refused_org_rule_keeps_its_action_over_user_rule() {
         let mut refused = rule(Some(StoreAction::Deny));
@@ -1260,9 +1118,6 @@ mod tests {
         assert_eq!(merged["item"].authorities, ["api.example.com"]);
     }
 
-    /// An item whose only rules the deny set refuses gets a `deny` rule with
-    /// no authorities, so a store reference to it is denied. A refused user
-    /// `deny` rule also keeps its action over an organization rule.
     #[test]
     fn refused_only_item_is_denied() {
         let mut refused = rule(None);
@@ -1299,10 +1154,6 @@ mod tests {
         );
     }
 
-    /// The one reader merges both files: an organization `deny` holds
-    /// against a user `allow`, refusals name their file, and an
-    /// organization file that does not parse is reported, with its rules
-    /// left out.
     #[test]
     fn read_client_store_rules_keeps_the_organization_deny() {
         let dir = TempDir::new().unwrap();
@@ -1351,10 +1202,8 @@ mod tests {
         assert!(text.contains(&user.display().to_string()), "{text}");
         assert!(text.contains("`action = \"allow\"`"), "{text}");
         assert!(text.contains("does not support the key"), "{text}");
-        // An allow has one remedy, and it is not a rule that would be refused.
         assert!(text.contains("remove the key"), "{text}");
         assert!(!text.contains("[credential-rules]"), "{text}");
-        // An ask or a deny moves to the user policy file, and applies at creation.
         let ask = write_file(
             dir.path(),
             "ask.toml",
@@ -1365,10 +1214,8 @@ mod tests {
         assert!(text.contains("user policy file first"), "{text}");
         assert!(text.contains("then remove the key"), "{text}");
         assert!(text.contains("applies when a box is created"), "{text}");
-        // Every reader of the user configuration refuses it.
         read_config_parts(&user).unwrap_err();
         read_client_store_rules(&user, &dir.path().join("none.toml"), deny()).unwrap_err();
-        // The organization configuration keeps the key.
         let (_, rules) = read_organization_config_parts(&user).unwrap();
         assert_eq!(rules["item"].action, Some(StoreAction::Allow));
     }

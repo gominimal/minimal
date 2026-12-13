@@ -4,13 +4,8 @@
 //! Layer 1 of the crate, a bounded table. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! A box that declares names may reach the addresses its own lookups returned
-//! for those names, for a window. This module is the three tables behind
-//! that and the one decision that reads them. Reading a DNS message is
-//! `dnsa`'s and `dnsq`'s, and refusing an answer's address is `rebind`'s;
-//! matching a question to a declared name is the caller's: by the time this
-//! module is called, a name is its index in the box's declaration and an
-//! address has passed those checks.
+//! A name is its index in the box's declaration, and an address has already passed the rebind
+//! check.
 //!
 //! THEOREM G5, for every sequence of operations on a [`Pins`]:
 //!   (a) `answer` succeeds exactly when the box has an unexpired outstanding
@@ -2636,10 +2631,6 @@ mod tests {
         assert_eq!(p.egress(1, None, Instant { ms: 300_001 }), Egress::Refused);
     }
 
-    // Names: 0 is N1, 1 is N2. The window is 300 s and the quota 2.
-
-    // A second name's answer extends the first owner's entry and is
-    // charged nothing.
     #[test]
     fn a_second_name_extends_the_first_owners_entry() {
         let mut p = Pins::new(OWNER, L).unwrap();
@@ -2651,15 +2642,12 @@ mod tests {
         assert_eq!(p.admit(&n2, 10), Admitted::Refreshed { holder: 0 });
         assert_eq!(p.egress(10, None, Instant { ms: 309_999 }), Egress::Window);
         assert_eq!(p.egress(10, None, Instant { ms: 310_000 }), Egress::Refused);
-        // N2 still has its whole quota; N1 has one place left.
         assert_eq!(p.admit(&n2, 20), Admitted::New);
         assert_eq!(p.admit(&n2, 21), Admitted::New);
         assert_eq!(p.admit(&n1, 30), Admitted::New);
         assert_eq!(p.admit(&n1, 31), Admitted::NameAtQuota);
     }
 
-    // An expired entry is revived under its first owner by another
-    // name's answer.
     #[test]
     fn an_expired_entry_is_revived_under_its_first_owner() {
         let mut p = Pins::new(OWNER, L).unwrap();
@@ -2676,8 +2664,6 @@ mod tests {
         assert_eq!(p.admit(&n2, 21), Admitted::New);
     }
 
-    // The first owner's own later answer releases its expired entry;
-    // another name at its quota is then refused the address.
     #[test]
     fn a_released_address_is_refused_to_a_name_at_its_quota() {
         let mut p = Pins::new(OWNER, L).unwrap();
@@ -2717,11 +2703,9 @@ mod tests {
         assert_eq!(p.egress(1, None, Instant { ms: 1 }), Egress::Window);
         assert_eq!(p.egress(2, None, Instant { ms: 1 }), Egress::Window);
         assert_eq!(p.egress(3, None, Instant { ms: 1 }), Egress::Refused);
-        // The question was consumed: the same answer again does nothing.
         assert_eq!(p.resolve(0, 7, 5000, &[3], Instant { ms: 1 }), None);
     }
 
-    // Through `resolve`: the release is part of the answer.
     #[test]
     fn an_answer_releases_its_names_expired_addresses_first() {
         let mut p = Pins::new(OWNER, L).unwrap();
@@ -2745,7 +2729,6 @@ mod tests {
         assert_eq!(p.egress(10, None, Instant { ms: 302_000 }), Egress::Refused);
     }
 
-    // An answer with no address consumes its question and releases nothing.
     #[test]
     fn an_empty_answer_releases_nothing() {
         let mut p = Pins::new(OWNER, L).unwrap();
@@ -2754,7 +2737,6 @@ mod tests {
         assert_eq!(p.ask(0, 2, 5000, Instant { ms: 301_000 }), Asked::Recorded);
         let c = p.resolve(0, 2, 5000, &[], Instant { ms: 301_000 }).unwrap();
         assert_eq!((c.admitted, c.refused), (0, 0));
-        // The expired entry is still there for another name to revive.
         assert_eq!(p.ask(1, 3, 5000, Instant { ms: 301_000 }), Asked::Recorded);
         let c = p
             .resolve(1, 3, 5000, &[10], Instant { ms: 301_000 })

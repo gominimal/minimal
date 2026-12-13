@@ -1,20 +1,14 @@
-//! The name a front-end puts on a create. A front-end invents no
-//! name: the daemon names the box with its spec's `[box] name`, else its
-//! entry's name. The request carries a name only when the person typed one
-//! (`min session activate --name`, or the `min dash` form). Shared by the
-//! `min` CLI and `min dash`, so either side names a box the same way.
+//! The name a create request carries. Shared by the `min` CLI and `min dash`.
 
 use minimald_rpc::HeldNameRefusal;
 
-/// The name a create request carries: the one the person typed, or none.
-/// With none, the daemon names the box from its spec. A front-end never
-/// mints a `<dir>-<hex>` name in its place.
+/// The name a create request carries: the one the person typed, or none. With none, the daemon
+/// names the box from its spec, so a front-end never invents one.
 pub fn request_name(typed: Option<&str>) -> Option<String> {
     typed.map(str::to_string)
 }
 
 /// The refusal of a create whose name another box has, in any state.
-/// It names the holder only when the daemon showed it.
 pub fn held_name_refusal(error: &str) -> Option<HeldNameRefusal> {
     HeldNameRefusal::from_error(error)
 }
@@ -35,16 +29,11 @@ mod tests {
         .to_string()
     }
 
-    /// BOX-163: a create with no typed name carries no name, so the daemon
-    /// names the box from its entry. Nothing mints `<dir>-<hex>`.
     #[test]
     fn no_invented_directory_hex_name() {
         assert_eq!(request_name(None), None, "no typed name, no name sent");
         assert_eq!(request_name(Some("dev")).as_deref(), Some("dev"));
 
-        // A create under a held name with no typed name is refused, and is
-        // never turned into a fresh instance. Only an interactive task, which
-        // sends no spec, asks for one.
         let mut request = minimald_rpc::CreateSessionRequest::new(
             String::new(),
             paths::HostAbsPath::try_new("/home/u/code/foo").unwrap(),

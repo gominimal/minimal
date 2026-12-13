@@ -30,7 +30,6 @@ struct EnvChannel<'a> {
 }
 
 impl EnvChannel<'_> {
-    /// Helper for installing packages into the environment.
     fn install(
         &mut self,
         pkgs: &Vec<(&str, BuildSpecRef)>,
@@ -41,7 +40,7 @@ impl EnvChannel<'_> {
             .iter()
             .all(|(_n, bsr)| self.graph.top_levels.contains(bsr))
         {
-            return; // Already installed.
+            return;
         }
 
         let mut new_graph = self.graph.clone();
@@ -130,7 +129,6 @@ impl EnvChannel<'_> {
             .collect()
     }
 
-    /// Helper for writing an [Error] back to the user
     fn write_error(e: Error, stream: &mut UnixStream) {
         let mut buf = codespan_reporting::term::termcolor::NoColor::new(Vec::with_capacity(512));
         e.report_to(&mut buf);
@@ -142,7 +140,6 @@ impl EnvChannel<'_> {
         writeln!(stream, "error: sandbox command failed.").ok();
     }
 
-    /// Implementation of `min check`
     fn run_check(&mut self, stream: &mut UnixStream, _rootfs: &Path, args: &str) {
         let mut flag_packages = false;
         let mut flag_stacks = false;
@@ -158,7 +155,6 @@ impl EnvChannel<'_> {
             }
         }
 
-        // If no kind flags specified, check everything (same as cmd_check default).
         let check_all = !flag_packages && !flag_stacks;
 
         let mut check_ctx = match self.ctx.cloned_reinit() {
@@ -219,7 +215,6 @@ impl EnvChannel<'_> {
         }
     }
 
-    /// Implementation of `min patched-pkg <pkgname>`
     fn run_patched_pkg(&mut self, stream: &mut UnixStream, _rootfs: &Path, pkg_name: &str) {
         let mut build_ctx = match self.ctx.cloned_reinit() {
             Err(e) => return EnvChannel::write_error(e, stream),
@@ -231,10 +226,9 @@ impl EnvChannel<'_> {
         };
 
         let bsr = graph.top_levels[0];
-        // NET-155: in a box, a patched build's spec is one the box can
-        // change, so it runs in a build box on the box's own rules and looks
-        // up nothing, as the daemon's patched build does. With no
-        // build boxes, as on the client, it stays the caller's own traffic.
+        // In a box, a patched build's spec is one the box can change, so it runs in a build box
+        // on the box's own rules and looks up nothing, as the daemon's patched build does. With
+        // no build boxes, as on the client, it stays the caller's own traffic.
         let spec_hash = graph.spec_hash(&bsr);
         let build_box = build_ctx.build_boxes().map(|boxes| {
             boxes.build_box(
@@ -256,9 +250,7 @@ impl EnvChannel<'_> {
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             let remote_cache = if build_ctx.use_remote_cache() {
-                // No flag to name: the in-sandbox `min` helper takes none, and
-                // only a sandbox started by `mip --no-fetch run` has no_fetch
-                // set (a daemon-launched task has no switch at all).
+                // The error names no flag, because the in-sandbox `min` helper takes none.
                 Some(
                     build_ctx
                         .remote_cache(false, false)
@@ -309,17 +301,15 @@ impl EnvChannel<'_> {
         .ok();
     }
 
-    /// Implementation of `min run <task>`
     fn run_task(&mut self, stream: &mut UnixStream, _rootfs: &Path, task_name: &str, args: &str) {
         let mut build_ctx = match self.ctx.cloned_reinit() {
             Err(e) => return EnvChannel::write_error(e, stream),
             Ok(ctx) => ctx,
         };
 
-        // An `echo` task carries its whole output in its declaration, so it
-        // needs no package graph or sandbox — service it straight from the
-        // mfile. Only mfile-local tasks are matched here; a stack-provided
-        // echo task falls through to the normal (sandboxed) path below.
+        // An `echo` task carries its whole output in its declaration, so it needs no package
+        // graph or sandbox. Only mfile-local tasks are matched here. A stack-provided echo task
+        // takes the sandboxed path below.
         if let Some(task) = build_ctx.minimal_file().task(task_name)
             && task.action.as_echo().is_some()
         {
@@ -360,10 +350,9 @@ impl EnvChannel<'_> {
             }
             Some((t, g)) => (t, g),
         };
-        // The same `[patches]` gate `mip run <task>` applies, before the
-        // task's patches reach `make_env`: a nested `run` is
-        // another way to run a project task by name, and without the gate a
-        // task with no patches could run one that has them, past the policy.
+        // The same `[patches]` gate `mip run <task>` applies, before the task's patches reach
+        // `make_env`. A nested `run` is another way to run a project task by name, so without
+        // the gate it would get past the policy.
         let task = match crate::gate_task_patches(&build_ctx, task_name, task) {
             Err(e) => return EnvChannel::write_error(e, stream),
             Ok(gated) => {
@@ -406,10 +395,9 @@ impl EnvChannel<'_> {
                     Some(&task.patch),
                     Some(&task.vars),
                     task.packages.clone(),
-                    // A nested `min task` inside a bound-dir sandbox: paths
-                    // are mirrored one-for-one and `sandbox` gave this process
-                    // the outer environment's `HOME`, so the ambient home is
-                    // the outer home, which is the one `~/` meant all along.
+                    // A nested `min task` inside a bound-dir sandbox: paths are mirrored
+                    // one-for-one and `sandbox` gave this process the outer environment's
+                    // `HOME`, so the ambient home is the outer home.
                     PatchHome::Ambient,
                 )
                 .await?;
@@ -548,16 +536,6 @@ impl sandbox::Channel for EnvChannel<'_> {
 }
 
 /// How the sandbox's working directory is laid out.
-///
-/// The default mirrors host paths one-for-one ([`WdSetup::BoundDir`]): the
-/// working directory is the host directory named by [`EnvArgs::cwd`], and
-/// `~/`-rooted patch paths expand against [`EnvArgs::home`]. A session
-/// instead owns its layout outright ([`WdSetup::Session`]): the working
-/// directory is mounted at `/workbench` and the home at `/home`, so a task
-/// run by the daemon sees the same paths the interactive session does rather
-/// than the daemon's internal tree.
-///
-/// [`WdSetup`]: sandbox::config::WdSetup
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum WdLayout {
     /// Mirror host paths one-for-one; the working directory is [`EnvArgs::cwd`].
@@ -572,15 +550,6 @@ pub enum WdLayout {
     },
 }
 
-/// Applies the working-directory layout to a fresh sandbox config.
-///
-/// [`WdLayout::BoundDir`] mirrors host paths one-for-one: the working
-/// directory is `cwd` and `home` (when present) is the `$HOME` the sandbox
-/// reports. [`WdLayout::Session`] owns its layout outright, mounting `home`
-/// at `/home` and `working` at `/workbench`. The `fs_mappings` apply under
-/// both layouts with their declared modes; under the session layout a mapping
-/// whose host path lies inside `home` or `working` is retargeted to the same
-/// place under `/home` or `/workbench` (see [`session_mapping`]).
 fn apply_wd_layout(
     config: sandbox::config::Config,
     layout: &WdLayout,
@@ -602,13 +571,8 @@ fn apply_wd_layout(
     }
 }
 
-/// Retargets one file mapping for the session layout.
-///
-/// The session home is mounted at `/home` and the working directory at
-/// `/workbench`, so a mapping whose host path is inside either one lands at
-/// the matching path under that mount; the more specific of the two wins
-/// when one directory is nested in the other. Any other mapping keeps the
-/// sandbox path it already had.
+/// Retargets a mapping inside `home` or `working` to the matching path under its mount. The
+/// longer of the two bases wins when one is nested in the other.
 fn session_mapping(mut m: common::FsMapping, home: &Path, working: &Path) -> common::FsMapping {
     if m.sandbox_path.is_some() {
         return m;
@@ -669,10 +633,9 @@ pub struct EnvArgs<'a> {
     pub ot: Option<OpTracker>,
 }
 
-/// Places the sandbox `config` in `leaf`, the classifier leaf of the box a
-/// task runs for. The sandbox's pre-exec closure joins every invocation to
-/// the leaf, so the task gets its box's egress. No leaf leaves `config` as
-/// it is.
+/// Places the sandbox `config` in `leaf`, the classifier leaf of the box a task runs for. The
+/// sandbox's pre-exec closure joins every invocation to the leaf, so the task gets its box's
+/// egress. With no leaf, `config` is unchanged.
 pub(crate) fn place_in_classifier_leaf(
     config: sandbox::config::Config,
     leaf: Option<sandbox::config::ClassifierLeaf>,
@@ -683,34 +646,25 @@ pub(crate) fn place_in_classifier_leaf(
     }
 }
 
-/// Returns a clone of `task` with every action string interpolated against
-/// the task's parameters — `task_packages` plus any `parsed_args` — so that
-/// `%{name}`-style placeholders are resolved.
+/// Returns a clone of `task` with every action string interpolated against its parameters,
+/// `task_packages` plus any `parsed_args`.
 ///
-/// Argument values are data, never code, so how a value reaches the
-/// program depends on the action:
+/// Argument values are data, never code:
 ///
-/// - An `exec` single string is split into argv words first, with every
-///   string value standing in as an opaque token, and each value then fills
-///   in the one word its reference sits in. The result is a list-form
-///   `exec`: no shell runs, and a value never adds, removes or splits a
-///   word, whatever it holds and however the reference is quoted.
-/// - A `bash` script never has a value spliced into it: a string reference
-///   expands to the shell variable `${MIN_ARG_<NAME>}`, and the value is
-///   bound in the action's environment by [`task_arg_env`].
-/// - `echo`, list-form `exec` and `cmdcmd` actions take values verbatim;
-///   their runners start no shell.
+/// - An `exec` single string is split into argv words first, with every string value standing
+///   in as an opaque token, and each value then fills in the one word its reference sits in. A
+///   value never adds, removes or splits a word, however the reference is quoted. The result is
+///   a list-form `exec`, so no shell runs.
+/// - A `bash` script never has a value spliced into it. A string reference expands to the shell
+///   variable `${MIN_ARG_<NAME>}`, which [`task_arg_env`] binds in the action's environment.
+/// - `echo`, list-form `exec` and `cmdcmd` actions take values verbatim, because their runners
+///   start no shell.
 ///
-/// Numbers, booleans and enum values keep their real values in every
-/// action: number and boolean text cannot carry shell syntax, and an enum
-/// value is one of the author's own permitted values. Only string values
-/// stand in as a token or a variable reference while the Nickel expression
-/// evaluates, so an expression that compares, measures or parses a string
-/// argument does not see its value.
-///
-/// Shared by the invocation path ([`Env::task_invocations`]) and the
-/// sandbox-free `echo` short-circuits, so an echoed string is interpolated
-/// the same way an `exec`/`bash` action would be.
+/// Numbers, booleans and enum values keep their real values in every action, because number and
+/// boolean text cannot carry shell syntax and an enum value is one the author permits. Only
+/// string values stand in as a token or a variable reference while the Nickel expression
+/// evaluates, so an expression that compares, measures or parses a string argument does not see
+/// its value.
 pub fn interpolate_task_strings(
     task: &mfile::Task,
     parsed_args: Option<&args::ArgsSet>,
@@ -894,8 +848,6 @@ fn run_command_parsed(
     let Some((program, args)) = mapped.exec_and_args() else {
         return Ok(None);
     };
-    // A `bash` script reads its arguments from these variables; see
-    // [`interpolate_task_strings`].
     let env = if matches!(task.action, mfile::TaskAction::Bash(_)) {
         task_arg_env(parsed_args)?
     } else {
@@ -946,7 +898,6 @@ fn check_arg_env_names(args: &[(&String, &args::Arg)]) -> Result<(), anyhow::Err
     Ok(())
 }
 
-/// The text a scalar value takes in an environment variable.
 fn scalar_text(s: &args::ScalarArg) -> String {
     match s {
         args::ScalarArg::String(s) => s.clone(),
@@ -1039,8 +990,6 @@ fn fill_sentinels(word: &str, values: &[String]) -> String {
     out
 }
 
-/// The Nickel context a task's strings evaluate in: `task_packages` plus
-/// the arguments as `bound`.
 fn task_var_ctx(task: &mfile::Task, bound: Vec<(&str, args::Arg)>) -> common::ncl_eval::VarCtx {
     let base = (
         "task_packages",
@@ -1071,9 +1020,8 @@ fn eval_task_string(var_ctx: &common::ncl_eval::VarCtx, s: &str) -> Result<Strin
     })
 }
 
-/// Names whoever put a patch path into the environment: the package that
-/// declared it, or — for a path that arrived through the task's own `patch`
-/// table rather than a package attribute — the task itself.
+/// Names the package that declared a patch path, or the task when the path came from the task's
+/// own `patch` table.
 fn declared_by(packages: &BTreeMap<String, String>, declared: &str, task: &str) -> String {
     match packages.get(declared) {
         Some(p) => format!("package `{p}`"),
@@ -1093,9 +1041,7 @@ pub(crate) struct SymlinkedPatch {
 /// Why a patch path in the session home is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UnsafePatch {
-    /// The path has a `..` component.
     ParentDir,
-    /// The path passes through a symbolic link.
     Symlink(SymlinkedPatch),
 }
 
@@ -1116,22 +1062,18 @@ pub(crate) fn find_unsafe_patch(home: &Path, path: &Path) -> std::io::Result<Opt
     Ok(find_symlinked_patch(home, path)?.map(UnsafePatch::Symlink))
 }
 
-/// Finds the first symbolic link on `path` below `home`, walking one
-/// component at a time without following any link. `path` has
-/// no `..` component; [`find_unsafe_patch`] refuses one first.
+/// Finds the first symbolic link on `path` below `home`, walking one component at a time
+/// without following any link. `path` has no `..` component, because [`find_unsafe_patch`]
+/// refuses one first.
 ///
-/// The rule is no links at all, not no escapes: a link that stays inside the
-/// home is refused too, because the sandbox resolves the mount point through
-/// it against a different root than the bind source. A path outside `home`
-/// is not the box's to change and is not checked. The walk stops at the first
-/// component that does not exist: a read-write patch creates the rest, and
-/// nothing below a missing directory can be a link yet. It stops too at a
-/// component below a regular file, which cannot be a link either; the sandbox
-/// then fails that patch with an error that names who declared it.
+/// A link that stays inside the home is refused too, because the sandbox resolves the mount
+/// point through it against a different root than the bind source. A path outside `home` is not
+/// the box's to change and is not checked. The walk stops at the first component that does not
+/// exist, since a read-write patch creates the rest. It stops too at a component below a regular
+/// file, and the sandbox then fails that patch with an error that names who declared it.
 ///
-/// The check runs before the sandbox mounts, so it catches a link that is in
-/// place when the task is set up, and not one that the box makes between this
-/// walk and the mount.
+/// The check runs before the sandbox mounts, so it does not catch a link the box makes between
+/// this walk and the mount.
 pub(crate) fn find_symlinked_patch(
     home: &Path,
     path: &Path,
@@ -1166,9 +1108,8 @@ pub(crate) fn find_symlinked_patch(
     Ok(None)
 }
 
-/// The refusal for a patch through a symbolic link: the patch as declared,
-/// who declared it, the link and its target, and the one way out. The box
-/// chose the target, so its control characters are escaped.
+/// The refusal for a patch through a symbolic link. The box chose the link target, so its
+/// control characters are escaped.
 pub(crate) fn symlinked_patch_refusal(found: &SymlinkedPatch, declared: &str, by: &str) -> String {
     let link = found.link.display();
     let target = found
@@ -1183,8 +1124,6 @@ pub(crate) fn symlinked_patch_refusal(found: &SymlinkedPatch, declared: &str, by
     )
 }
 
-/// The refusal for a patch path with a `..` component: the patch as
-/// declared, who declared it, and the one way out.
 pub(crate) fn parent_dir_patch_refusal(declared: &str, by: &str) -> String {
     format!(
         "refused the patch `{declared}` from {by}: the path contains `..`. A patch path \
@@ -1254,14 +1193,12 @@ fn refuse_unsafe_patches(
     Ok(())
 }
 
-/// One declared patch entry that shares an expanded host path with
-/// possibly other entries. A directory mapping and a file mapping can
-/// expand to the same path — `Config::validate` processes directories
-/// first, so a missing read-write directory is created there and a
-/// later file mapping at the same path then fails as "directory mapped
-/// as a file". Carrying `is_file`/`read_only` alongside the declaration
-/// lets [`attribute_fs_mapping_error`] pick the entry that actually
-/// caused a given failure instead of an arbitrary one sharing its path.
+/// One declared patch entry, among possibly several that expand to the same host path.
+///
+/// A directory mapping and a file mapping can expand to the same path. `Config::validate`
+/// processes directories first, so a missing read-write directory is created there and a later
+/// file mapping at the same path fails as "directory mapped as a file". `is_file` and
+/// `read_only` let [`attribute_fs_mapping_error`] pick the entry that caused a given failure.
 struct DeclaredMapping<'a> {
     declared: &'a String,
     is_file: bool,
@@ -1344,16 +1281,12 @@ pub fn session_patch_error(
     attribute_fs_mapping_error(e, &declarations, &BTreeMap::new(), task)
 }
 
-/// Attributes a sandbox fs-mapping failure to the declaration behind the
-/// expanded path it names, so "create mapped file /.claude.json: EROFS" on
-/// its own sends nobody anywhere useful. A read-only mapping is never
-/// created, so a missing source surfaces as `"fs mapping"` and gets a distinct
-/// message; creation failures keep the existing wording.
+/// Attributes a sandbox fs-mapping failure to the declaration behind the expanded path it
+/// names. A read-only mapping is never created, so a missing source surfaces as `"fs mapping"`
+/// and gets its own message.
 ///
-/// When several declarations expand to the same path, the match is narrowed
-/// by mirroring the check in `Config::validate` that produced `op`, falling
-/// back to the first declaration when nothing narrows it (the common case:
-/// exactly one declaration at that path).
+/// When several declarations expand to the same path, the match is narrowed by mirroring the
+/// check in `Config::validate` that produced `op`, falling back to the first declaration.
 fn attribute_fs_mapping_error(
     e: &sandbox::Error,
     declarations: &BTreeMap<String, Vec<DeclaredMapping<'_>>>,
@@ -1389,37 +1322,24 @@ fn attribute_fs_mapping_error(
     Some(Error::Other(anyhow::anyhow!(msg)))
 }
 
-/// The home directory this environment's `~/`-rooted patch paths expand
-/// against, and that its sandbox reports as `$HOME`.
+/// The home directory this environment's `~/`-rooted patch paths expand against, and that its
+/// sandbox reports as `$HOME`.
 ///
-/// A patch path such as `~/.claude.json` has to name a real directory on the
-/// filesystem the sandbox is assembled on. Reading the *ambient* home is
-/// right in exactly one of the two situations this type distinguishes, so the
-/// choice is made at the call site rather than silently deep in the
-/// conversion: `minimald` is pid 1 inside the guest with `HOME=/`, and
-/// expanding against that put package-declared files at the root of a
-/// read-only rootfs, failing with `EROFS`.
+/// The ambient home is wrong inside the guest, where `minimald` is pid 1 with `HOME=/`.
+/// Expanding against it puts package-declared files at the root of a read-only rootfs, failing
+/// with `EROFS`. So the caller names the home.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PatchHome {
     /// The home of the process building the environment (`$HOME`).
     ///
-    /// The right answer for `mip` run by a developer: the sandbox mirrors
-    /// host paths one-for-one (`WdSetup::BoundDir`), so the home a package
-    /// means by `~` *is* the invoking user's, and `sandbox` synthesizes the
-    /// same home into the sandbox's passwd. An unset `HOME` leaves no home at
-    /// all, which is an error for a `~/`-rooted mapping and fine for anything
-    /// else.
+    /// The sandbox mirrors host paths one-for-one (`WdSetup::BoundDir`), so the home a package
+    /// means by `~` is the invoking user's, and `sandbox` synthesizes the same home into the
+    /// sandbox's passwd. An unset `HOME` leaves no home at all, which is an error for a
+    /// `~/`-rooted mapping and fine for anything else.
     #[default]
     Ambient,
-    /// The home directory of the `minimald` session this environment belongs
-    /// to, in the daemon's filesystem view.
-    ///
-    /// [`Daemon`]-realm because that is the filesystem the daemon assembles
-    /// the sandbox on, and because it is the realm the session already tracks
-    /// its home in (`BoxPaths::home`, `minimald::env::EnvArgs::home`) —
-    /// so it arrives here without a conversion that could launder the realm.
-    ///
-    /// [`Daemon`]: paths::Daemon
+    /// The home directory of the `minimald` session this environment belongs to, in the
+    /// daemon's filesystem view.
     Session(paths::DaemonAbsPath),
 }
 
@@ -1443,10 +1363,6 @@ pub struct Env<'a> {
 
 impl<'a> Env<'a> {
     /// Builds a runtime environment from the given parameters.
-    ///
-    /// This collects the wiring needed by packages (fs mappings, DNS, env vars),
-    /// merges any caller-supplied patches and env vars, then constructs and
-    /// returns the sandbox.
     pub async fn build(
         ctx: &'a mut Context,
         graph: &'a mut Graph,
@@ -1486,13 +1402,11 @@ impl<'a> Env<'a> {
             );
         }
 
-        // `~/`-rooted patch paths expand against the home the caller named
-        // (see [`PatchHome`]), and the same home goes on to the sandbox as
-        // `$HOME` so a mapped-in `~/.claude.json` lands where the process
-        // will look for it. A home that can't hold the file — notably `/`,
-        // which is what `minimald` sees as pid 1 in the guest with no session
-        // to borrow a home from — is refused with the package named, rather
-        // than landing the file at the root of a read-only rootfs.
+        // `~/`-rooted patch paths expand against the home the caller named (see [`PatchHome`]),
+        // and the same home goes on to the sandbox as `$HOME` so a mapped-in `~/.claude.json`
+        // lands where the process will look for it. A home that cannot hold the file, notably
+        // `/` for `minimald` as pid 1 in the guest, is refused with the package named instead of
+        // landing the file at the root of a read-only rootfs.
         let home = args.home.resolve();
         let fs_mappings = patch.to_fs_mappings(home.as_deref()).map_err(|e| {
             Error::Other(anyhow::anyhow!(
@@ -1500,24 +1414,18 @@ impl<'a> Env<'a> {
                 declared_by(&fs_mapping_packages, &e.declared, args.name)
             ))
         })?;
-        // Expanded path → the declaration(s) behind it. `sandbox` only ever
-        // sees the expanded form, so its fs-mapping failures name a path
-        // nobody wrote down; this puts the `~/`-rooted declaration back
-        // into the message. A path can carry more than one declaration (a
-        // dir mapping and a file mapping can expand to the same path), so
-        // every declaration at a path is kept, for
-        // [`attribute_fs_mapping_error`] to pick among. Built from the
-        // merged patch set so the task's own `patch` table is covered
-        // alongside package-declared mappings.
+        // `sandbox` sees only the expanded path, so its fs-mapping failures name a path nobody
+        // wrote down. Every declaration at a path is kept, from the merged patch set including
+        // the task's own `patch` table, for [`attribute_fs_mapping_error`] to name the declared
+        // form.
         let declarations = patch_declarations(&patch, home.as_deref());
 
-        // A box owns its home, so code it runs can turn any path there into a
-        // symbolic link. The sandbox follows such a link for the bind source
-        // and resolves the mount point through it as well, so a patch through
-        // a link is mounted somewhere other than where it was declared, or the
-        // task fails to start with nothing said. A `..` in a
-        // patch path is refused too, since the walk cannot see past it. Only a
-        // session home is the box's; an ambient home is the invoking user's own.
+        // A box owns its home, so code it runs can turn any path there into a symbolic link. The
+        // sandbox follows such a link for the bind source and resolves the mount point through it
+        // as well, so a patch through a link is mounted somewhere other than where it was
+        // declared, or the task fails to start with nothing said. A `..` in a patch path is
+        // refused too, since the walk cannot see past it. Only a session home is the box's. An
+        // ambient home is the invoking user's own.
         if matches!(args.home, PatchHome::Session(_))
             && let Some(home) = home.as_deref()
         {
@@ -1598,18 +1506,13 @@ impl<'a> Env<'a> {
         })
     }
 
-    /// Gives temporary directories into the ownership of this env. Use this
-    /// if you created a temporary directory for `state_base_dir` and want it to be
-    /// cleaned up along with this environment.
+    /// Ties `dirs` to this env, so they are removed along with it.
     pub(crate) fn associate_tempdirs<I: IntoIterator<Item = TempDir>>(&mut self, dirs: I) {
         self.temp_dirs.extend(dirs);
     }
 
     /// Resolves the invocations to run for the given task using [`op::TaskEnv`], as well
     /// as whether they need to be in an interactive environment or not.
-    ///
-    /// The environment is used to resolve any meta commands (i.e. `TaskAction::CmdCmd`),
-    /// and any string interpolations declared in the task are resolved.
     pub async fn task_invocations(
         &mut self,
         task: &mfile::Task,
@@ -1754,8 +1657,7 @@ const MIN_SCRIPT: &str = include_str!("min_helper.sh");
 /// An [`tokio::io::AsyncWrite`] implementation that writes complete lines
 /// as `msg:` prefixed messages to a [`UnixStream`].
 ///
-/// Multiple `StreamWriter` instances can share the same underlying stream
-/// via an `Arc<Mutex<_>>`, preventing interleaved writes from stdout/stderr.
+/// A pair shares one stream behind a mutex, so stdout and stderr lines do not interleave.
 struct StreamWriter {
     stream: std::sync::Arc<std::sync::Mutex<UnixStream>>,
     buf: Vec<u8>,
@@ -1819,13 +1721,8 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use tempfile::tempdir;
 
-    /// The guest case. A task running in a `minimald` session
-    /// expands `~/` against the session's own home — a real, writable
-    /// directory — where the daemon's ambient home is `/` (it is pid 1 in the
-    /// guest) and expanding against that produced `/.claude.json` on a
-    /// read-only rootfs. Both halves are asserted here: the session home
-    /// resolves and expands, and `/` is still refused for the case where
-    /// there is no session home to borrow.
+    /// The daemon's ambient home is `/` in the guest, where `~/.claude.json` would land on a
+    /// read-only rootfs. A session home expands, and `/` is still refused.
     #[test]
     fn a_session_home_expands_where_the_ambient_one_is_refused() {
         let patches = EnvPatches {
@@ -1997,10 +1894,6 @@ mod tests {
         );
     }
 
-    // A task box's first process gets its task's own `~/` patch at the
-    // matching path under `/home`, from the box's home, in its declared
-    // mode; a read-write one is created when it is missing. A patch through
-    // a symbolic link in the home is refused, naming the task.
     #[test]
     fn session_patch_mappings_land_under_the_box_home() {
         let home = linked_home();
@@ -2090,10 +1983,6 @@ mod tests {
         assert!(!h.join("new810").exists(), "the refusal creates nothing");
     }
 
-    /// A patch path a package declared is attributed to that package; one
-    /// that only the task's own `patch` table names falls back to the task.
-    /// The attribution is what makes a failure to map `~/.claude.json`
-    /// actionable — the path alone doesn't say who asked for it.
     #[test]
     fn declared_by_names_the_package_then_the_task() {
         let packages =
@@ -2109,11 +1998,6 @@ mod tests {
         );
     }
 
-    /// The working-directory layout choice is what routes a task into the
-    /// session layout (`/workbench` + `/home`) instead of the bound-dir
-    /// layout that mirrors the daemon's internal tree path. `apply_wd_layout`
-    /// is the single branch both callers go through, so asserting its two
-    /// outcomes pins the fix without needing a full sandbox launch.
     #[test]
     fn wd_layout_selects_session_or_bound_dir() {
         let session = apply_wd_layout(
@@ -2143,10 +2027,6 @@ mod tests {
         assert_eq!(bound.sandbox_home(), "/home/dev");
     }
 
-    /// A task's `patch` table still applies under the session layout: every
-    /// mapping reaches `sandbox` with its declared mode, a mapping inside the
-    /// session home or tree is retargeted under `/home` or `/workbench`, and
-    /// any other absolute path (a host socket) keeps its own path.
     #[test]
     fn session_layout_keeps_and_retargets_fs_mappings() {
         let mapping = |host_path: &str, read_only: bool, is_file: bool| common::FsMapping {
@@ -2192,10 +2072,6 @@ mod tests {
         assert_eq!(fs_mappings[0].host_path, format!("{home}/.config/railway"));
     }
 
-    /// A missing read-only patch source surfaces as `"fs mapping"` and must
-    /// name the declaration and its owner; a creation failure keeps the
-    /// existing wording. The task's own `patch` table is attributed to the
-    /// task, not a package.
     #[test]
     fn attribute_fs_mapping_error_names_the_declaration() {
         let declared = "~/.aws".to_string();
@@ -2244,11 +2120,8 @@ mod tests {
         );
     }
 
-    /// A directory mapping and a file mapping that expand to the same path
-    /// collide when the directory is created first: `Config::validate`
-    /// reports "directory mapped as a file" against the *file* mapping. The
-    /// message must name the file declaration, not the directory one, even
-    /// though both share the same host path.
+    /// `Config::validate` reports "directory mapped as a file" against the *file* mapping, so
+    /// the message must name the file declaration, not the directory one.
     #[test]
     fn attribute_fs_mapping_error_disambiguates_dir_file_collision() {
         let dir_declared = "~/shared".to_string();
@@ -2289,10 +2162,6 @@ mod tests {
         );
     }
 
-    /// A command string carrying a shell format specifier such as curl's
-    /// `%{http_code}` is Nickel-interpolated; with no matching arg defined the
-    /// eval fails, and the error must point at the literal-`%{` escape rather
-    /// than reporting a bare eval failure.
     #[test]
     fn interpolate_surfaces_percent_brace_escape() {
         let task = mfile::Task {
@@ -2309,11 +2178,6 @@ mod tests {
         );
     }
 
-    /// The companion of the failure case above: the escape the error suggests
-    /// must actually work. Applying `%{"%"}{http_code}` to curl's `-w` yields
-    /// the literal `%{http_code}` in the resolved command — proving the escape
-    /// documented in the error and `docs/reference/tasks.md` is correct, not
-    /// just that a matching typo appears in both the code and the message.
     #[test]
     fn interpolate_escaped_percent_brace_yields_literal() {
         let task = mfile::Task {
@@ -2340,9 +2204,6 @@ mod tests {
         );
     }
 
-    /// A repo-wide `[params]` entry resolves in a task command: its default
-    /// applies when the task is invoked without arguments, and `--<name>`
-    /// overrides it.
     #[test]
     fn interpolate_resolves_hydrated_repo_param() {
         let mf: mfile::File = toml::from_str(indoc::indoc! {
@@ -2368,10 +2229,8 @@ mod tests {
         }
     }
 
-    /// Argument values a hostile caller might pass: words, shell control
-    /// operators, command substitutions, both quote characters, and nothing.
-    /// `./victim` and `pwned` are relative, so a value that did run as code
-    /// would act inside the test's own temporary directory.
+    /// `./victim` and `pwned` are relative, so a value that ran as code would act inside the
+    /// test's own temporary directory.
     const HOSTILE: &[&str] = &[
         "harmless",
         "two words",
@@ -2382,17 +2241,12 @@ mod tests {
         "",
     ];
 
-    /// Parses `--name <value>` against a one-string-arg schema.
     fn name_arg(task: &mfile::Task, value: &str) -> args::ArgsSet {
         task.args
             .parse_argv_named("task", vec!["--name", value])
             .unwrap()
     }
 
-    /// A single `exec` string is split into words before any value is
-    /// filled in, so each `%{name}` lands in exactly the one argv entry it
-    /// sits in — unquoted, single-quoted or double-quoted, alone or joined
-    /// to other text — whatever the value holds.
     #[test]
     fn interpolate_exec_value_fills_exactly_one_argv_entry() {
         let schema: args::ArgsSpec = toml::from_str("name = \"string\"").unwrap();
@@ -2421,8 +2275,6 @@ mod tests {
         }
     }
 
-    /// An array joined into a single `exec` string yields one argv entry
-    /// per element, each element intact.
     #[test]
     fn interpolate_exec_array_elements_stay_whole() {
         let schema: args::ArgsSpec = toml::from_str("files = \"Array string\"").unwrap();
@@ -2445,10 +2297,9 @@ mod tests {
         );
     }
 
-    /// Runs `script` the way a `bash` action runs — `bash -c` with the
-    /// task's argument environment — in a fresh directory holding a
-    /// `victim` file, and returns its stdout. Fails if the script created
-    /// `pwned` or removed `victim`, which only a value run as code would do.
+    /// Runs `script` as a `bash` action runs, in a fresh directory holding a `victim` file, and
+    /// returns its stdout. Fails if the script created `pwned` or removed `victim`, which only
+    /// a value run as code would do.
     fn run_bash_action(task: &mfile::Task, parsed: &args::ArgsSet) -> String {
         let resolved = interpolate_task_strings(task, Some(parsed)).unwrap();
         let mfile::TaskAction::Bash(script) = &resolved.action else {
@@ -2475,11 +2326,6 @@ mod tests {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    /// A `bash` script never carries a value, only a reference to the
-    /// variable holding it, so no value runs as code in any quoting
-    /// context. Double-quoted, the value arrives whole; unquoted, it is
-    /// word-split like any unquoted variable; single-quoted, the reference
-    /// itself is printed.
     #[test]
     fn interpolate_bash_value_never_runs_as_code() {
         let schema: args::ArgsSpec = toml::from_str("name = \"string\"").unwrap();
@@ -2515,8 +2361,6 @@ mod tests {
         }
     }
 
-    /// Array arguments bind one variable per element plus a count, and an
-    /// element reference expands to its own variable.
     #[test]
     fn interpolate_bash_array_elements_bind_one_variable_each() {
         let schema: args::ArgsSpec = toml::from_str("files = \"Array string\"").unwrap();
@@ -2540,8 +2384,6 @@ mod tests {
         );
     }
 
-    /// Two argument names that map to the same variable are refused rather
-    /// than letting one value shadow the other.
     #[test]
     fn interpolate_bash_refuses_colliding_arg_variables() {
         let schema: args::ArgsSpec = toml::from_str("a-b = \"string\"\na_b = \"string\"").unwrap();
@@ -2562,9 +2404,6 @@ mod tests {
         assert!(task_arg_env(Some(&parsed)).is_err());
     }
 
-    /// An enum value is one of the author's permitted values, so a Nickel
-    /// expression sees the real value and takes the branch it selects, in
-    /// `exec` and in `bash`; `bash` still binds `MIN_ARG_<NAME>` for it.
     #[test]
     fn interpolate_enum_value_reaches_nickel_expressions() {
         let schema: args::ArgsSpec = toml::from_str("profile = \"[debug, release]\"").unwrap();
@@ -2604,7 +2443,6 @@ mod tests {
         }
     }
 
-    /// `echo` runs no shell, so the value is printed verbatim.
     #[test]
     fn interpolate_echo_value_is_verbatim() {
         let schema: args::ArgsSpec = toml::from_str("name = \"string\"").unwrap();
@@ -2644,8 +2482,6 @@ mod tests {
         words.iter().map(|w| w.to_string()).collect()
     }
 
-    /// Every action form resolves without a sandbox to the argv and
-    /// variables the sandbox lane ran, with and without arguments.
     #[test]
     fn a_run_command_is_the_invocation_the_sandbox_resolved() {
         let schema: args::ArgsSpec = toml::from_str("name = \"string\"").unwrap();
@@ -2748,8 +2584,6 @@ mod tests {
         }
     }
 
-    /// A list-form `exec` keeps each element as one argv word, its control
-    /// characters and spaces included, in the author's text and in a value.
     #[test]
     fn a_run_command_keeps_control_characters_and_spaces_in_a_list_exec() {
         let schema: args::ArgsSpec =
@@ -2781,8 +2615,6 @@ mod tests {
         );
     }
 
-    /// A reserved character in an `exec` string is refused, as the sandbox
-    /// lane refused it.
     #[test]
     fn a_run_command_refuses_a_reserved_character() {
         let task = mfile::Task {
@@ -2799,7 +2631,6 @@ mod tests {
         );
     }
 
-    /// Words given to a task with no `args` schema are ignored.
     #[test]
     fn a_run_command_ignores_words_for_a_task_with_no_args() {
         let task = mfile::Task {
@@ -2812,9 +2643,6 @@ mod tests {
         assert!(command.env.is_empty());
     }
 
-    /// An argument that does not match the schema gives the usage error in
-    /// both renders, named after the verb and task, each followed by the
-    /// refusal line.
     #[test]
     fn a_run_command_usage_error_has_a_plain_and_a_styled_render() {
         let schema: args::ArgsSpec = toml::from_str("name = \"string\"").unwrap();
@@ -2878,8 +2706,6 @@ mod tests {
         }
     }
 
-    /// Helper: build a Context and Graph from the fakerepo test data,
-    /// matching the pattern used in lib.rs tests.
     fn setup_ctx_and_graph() -> (TempDir, Context, Graph) {
         let state = tempdir().unwrap();
         let manifest_dir =
@@ -2898,7 +2724,6 @@ mod tests {
         (state, ctx, graph)
     }
 
-    /// Helper: read all available lines from a UnixStream reader.
     fn read_lines(stream: &std::os::unix::net::UnixStream) -> Vec<String> {
         stream
             .set_nonblocking(true)
@@ -2907,9 +2732,8 @@ mod tests {
         reader.lines().map_while(|l| l.ok()).collect()
     }
 
-    /// A stand-in for `mip`'s user-policy gate (which lives in `mip`, behind
-    /// the [`crate::TaskPatchGate`] hook): it refuses a task that declares
-    /// the entry `deny`, drops the entry `ignore`, and lets the rest through.
+    /// A stand-in for `mip`'s user-policy gate: it refuses a task that declares the entry
+    /// `deny`, drops the entry `ignore`, and lets the rest through.
     #[derive(Debug)]
     struct TestGate {
         deny: &'static str,
@@ -2944,15 +2768,12 @@ mod tests {
     /// The fixture's denied entry, which task `peek-denied` declares.
     const DENIED: &str = "/min-test-1128-denied";
 
-    /// A [`TestGate`] that denies `deny` and ignores `ignore`.
     fn test_gate(deny: &'static str, ignore: &'static str) -> TaskPatchPolicy {
         TaskPatchPolicy::Gated(std::sync::Arc::new(TestGate { deny, ignore }))
     }
 
-    /// Helper: a Context over the `patchrepo` fixture, whose task
-    /// `peek-denied` declares `patch.dir."/min-test-1128-denied"`, built with
-    /// `policy`. Returns the state dir, which must outlive the
-    /// context.
+    /// A Context over the `patchrepo` fixture built with `policy`. Returns the state dir, which
+    /// must outlive the context.
     fn setup_patchrepo_ctx(policy: TaskPatchPolicy) -> (TempDir, Context) {
         let state = tempdir().unwrap();
         let manifest_dir =
@@ -2968,11 +2789,6 @@ mod tests {
         (state, Context::new(config).unwrap())
     }
 
-    /// The nested-run path to inbox#1128: a sandbox sends `run%<task>` over
-    /// `/run/minenv_sock` for a project task whose patch the context's gate
-    /// refuses. The channel passes the task through the same hook `mip run
-    /// <task>` does and reports the refusal, before any environment is built
-    /// for it. `mip`'s tests cover the user-policy gate itself.
     #[test]
     fn env_channel_nested_run_refuses_a_denied_patch() {
         let (state_dir, mut ctx) = setup_patchrepo_ctx(test_gate(DENIED, ""));
@@ -3006,11 +2822,6 @@ mod tests {
         );
     }
 
-    /// The hook both paths call: under the daemon's default, `Ungated`, the
-    /// task comes back with its patches as declared (inbox#602 is the
-    /// daemon's); under `Gated` the context's gate decides, refusing an entry
-    /// or dropping one as ignored. A task without patches passes either way,
-    /// without reaching the gate.
     #[test]
     fn the_task_patch_gate_follows_the_context_policy() {
         for (policy, refused) in [
@@ -3037,7 +2848,6 @@ mod tests {
             assert!(gated.task.patch.dir.is_empty() && gated.task.patch.file.is_empty());
         }
 
-        // An entry the gate ignores is dropped from the task and reported.
         let (_state, mut ctx) = setup_patchrepo_ctx(test_gate("", DENIED));
         let graph = ctx.graph_from_all_packages().unwrap();
         let (task, _) = ctx.task(graph, "peek-denied").unwrap().unwrap();
@@ -3163,13 +2973,10 @@ mod tests {
         assert!(std::fs::exists(rootfs.path().join("bin")).unwrap());
     }
 
-    /// A `set_env:` line hands the helper a variable name that began as
-    /// package metadata. Bash evaluates the name of a `declare`d variable
-    /// for array subscripts, so a crafted one — `X[$(touch /tmp/pwned)]` —
-    /// runs the command in the user's live shell. The helper must refuse
-    /// such a name without evaluating it, while still exporting the valid
-    /// names around it. The minimald helper has the same guard with the
-    /// same test; this is mctx's copy.
+    /// A `set_env:` variable name began as package metadata. Bash evaluates the name of a
+    /// `declare`d variable for array subscripts, so a crafted one such as
+    /// `X[$(touch /tmp/pwned)]` would run in the user's live shell. `minimald`'s
+    /// `env_min_helper.sh` has the same guard and the same test.
     #[cfg(unix)]
     #[test]
     fn a_set_env_line_with_a_crafted_name_is_refused_not_evaluated() {
@@ -3179,12 +2986,9 @@ mod tests {
         let helper = tmp.path().join("min_helper.sh");
         std::fs::write(&helper, MIN_SCRIPT).unwrap();
 
-        // The payload's marker: the crafted name would `touch` it if bash
-        // evaluated the subscript. It must not exist after the helper runs.
+        // The crafted name would `touch` this if bash evaluated the subscript.
         let marker = tmp.path().join("pwned");
 
-        // A socat stand-in that answers a request with three `set_env:`
-        // lines — a crafted name, a valid one after it, then `done:`.
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let socat = bin.join("socat");
@@ -3234,14 +3038,10 @@ mod tests {
         );
     }
 
-    /// A valid name can still match a local of `__min_rpc` or of its
-    /// caller, and an assignment by name writes that local, not the shell's
-    /// variable. The helper must write and export the global whatever the
-    /// name. And since `declare` reads a value opening with `(` as an array
-    /// list when the global is an array, such a value is refused, not run.
-    /// The protocol reader's own `line` is one such local: were it the
-    /// global, the next read would overwrite a `set_env:line:` assignment.
-    /// The minimald helper has the same test.
+    /// A valid name can still match a local of `__min_rpc` or of its caller, and an assignment
+    /// by name writes that local, not the shell's variable. `declare` also reads a value opening
+    /// with `(` as an array list when the global is an array. The protocol reader's own `line`
+    /// is one such local.
     #[cfg(unix)]
     #[test]
     fn a_set_env_line_writes_the_global_even_when_a_local_shares_its_name() {
@@ -3254,9 +3054,6 @@ mod tests {
         // Created only if the parenthesised value were expanded.
         let marker = tmp.path().join("ran");
 
-        // A socat stand-in that answers with a name the helper also uses
-        // for a local, a parenthesised value for an array global, then
-        // `done:`.
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let socat = bin.join("socat");

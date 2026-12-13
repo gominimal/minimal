@@ -1,31 +1,10 @@
-//! The bind probe over the reserved local range: one TCP `bind` with port 0
-//! per address of [`RESERVED_LOCAL_RANGE`], answering whether the host this
-//! runs on carries the range on its loopback.
+//! A bind probe over the reserved local range: one TCP `bind` with port 0 per address of
+//! [`RESERVED_LOCAL_RANGE`], answering whether this host's loopback carries the range.
 //!
-//! One definition, next to the range it probes, for both sides that need
-//! the verdict: the daemon's session-start probe (`minimald::net::loopback`)
-//! and the CLI's naming-surface record for `min bug`. Two copies of the walk
-//! could disagree on which addresses count, and then the daemon's interim
-//! verdict and the bundle's could differ for one host.
-//!
-//! A bind with port 0 cannot collide with a live listener, and it answers in
-//! microseconds either way: where the address exists it succeeds, where it
-//! does not it fails with `EADDRNOTAVAIL` — the "range absent" verdict. A
-//! /24 takes a few milliseconds (2.53 ms over 256 addresses, measured in the
-//! macOS loopback-alias spike, `docs/spikes/2026-09-22-macos-loopback-alias.md`).
-//! A *connect* to an absent address would instead hang to timeout, never
-//! refuse, which is why the interim exists: until the aliases are installed,
-//! a box must not be handed out at an address its fetches would time out on
-//! rather than fail.
-//!
-//! The probe is deliberately whole-range: a partial alias set — some
-//! addresses aliased on `lo0`, some not — must read as absent, since the
-//! allocator could otherwise hand out exactly the address that hangs.
-//!
-//! The probe measures the loopback of the host it runs on, and only that
-//! host. On Linux the whole `127/8` is local to `lo`, so it always reads the
-//! range present there; the absent verdict is a fact about a macOS `lo0`
-//! before the aliases are installed.
+//! Port 0 cannot collide with a live listener. A missing address fails with `EADDRNOTAVAIL`,
+//! where a *connect* to it would hang until timeout. A partly aliased range reads as absent,
+//! since the allocator could hand out a missing address. Linux carries all of `127/8` on `lo`,
+//! so there the range always reads present.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
@@ -35,23 +14,17 @@ use crate::RESERVED_LOCAL_RANGE;
 /// What the probe found, over the whole reserved local range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeProbe {
-    /// How many addresses bound — the loopback aliases present on this host.
+    /// How many addresses bound.
     pub bound: usize,
-    /// How many addresses the probe covered. Equal to [`Self::bound`] when
-    /// the range is present; the difference is the alias count a host
-    /// (or its diagnostics reader) compares against the range size.
+    /// How many addresses the probe covered.
     pub probed: usize,
-    /// The first address that refused the bind, and the refusal. `None` when
-    /// every address bound. The first is what a diagnostics reader wants: on
-    /// a partially-aliased host it names where the range stops.
+    /// The first address that refused the bind, and the refusal. `None` when every address bound.
     pub first_failure: Option<(Ipv4Addr, io::ErrorKind)>,
 }
 
 impl RangeProbe {
-    /// The verdict for a probe that never ran (a panicking or lost blocking
-    /// task): conservative on purpose. A probe without an answer must not
-    /// let a host report the range present, so it reads as absent — the
-    /// interim.
+    /// The verdict for a probe that never ran. Reads as absent, so a lost probe cannot report the
+    /// range present.
     pub fn failed_to_run() -> Self {
         RangeProbe {
             bound: 0,
@@ -60,16 +33,12 @@ impl RangeProbe {
         }
     }
 
-    /// Whether the whole reserved range is present: every probed address
-    /// bound, and at least one was probed.
+    /// Whether every probed address bound, and at least one was probed.
     pub fn present(&self) -> bool {
         self.bound == self.probed && self.probed > 0
     }
 
-    /// Whether the reserved range read absent — the interim verdict:
-    /// a host whose loopback carries none of the range, or not
-    /// all of it, the per-host state the step that installs the range
-    /// supersedes.
+    /// Whether the range reads absent, wholly or partly.
     pub fn interim(&self) -> bool {
         !self.present()
     }
@@ -83,9 +52,7 @@ impl RangeProbe {
         }
     }
 
-    /// What the probe found, one line for a log and the diagnostics bundle:
-    /// the range, the bound count out of the probed count, and the first
-    /// refusal when there was one.
+    /// One line for a log and the diagnostics bundle.
     pub fn summary(&self) -> String {
         let (base, prefix_bits) = RESERVED_LOCAL_RANGE;
         match self.first_failure {
@@ -98,22 +65,16 @@ impl RangeProbe {
     }
 }
 
-/// The host port the forwarder-conducted range probe binds at each address
-/// of the reserved local range: fixed and deliberately obscure, so
-/// no box's declaration is likely to name it. Shared by the guest daemon that
-/// walks the range and the host-side egress gate that admits each round.
+/// The host port the forwarder-conducted range probe binds at each address of the reserved
+/// local range. It is fixed and obscure so that no box's declaration is likely to name it.
 pub const RANGE_PROBE_PORT: u16 = 21064;
 
-/// The `remote` every round of the forwarder-conducted range probe names: a
-/// placeholder, never dialed, since the probe accepts no connection. The
+/// The `remote` every round of the forwarder-conducted range probe names. Never dialed. The
 /// host-side egress gate admits a round by this exact spelling.
 pub const RANGE_PROBE_REMOTE: &str = "127.0.0.1:1";
 
-/// Every usable address in the reserved local range: host part 1..=254. The
-/// `.0` and `.255` spellings of a /24 are the network and broadcast forms,
-/// and the step that installs the range installs exactly these 254 aliases —
-/// so these are the addresses publication would hand out and the ones the
-/// probe has to speak for.
+/// Every usable address in the reserved local range: host part 1..=254, without the network
+/// and broadcast forms. These are exactly the aliases the range install step creates.
 pub fn range_hosts() -> impl Iterator<Item = Ipv4Addr> {
     let (base, prefix_bits) = RESERVED_LOCAL_RANGE;
     let hosts = 1u32 << (32 - u32::from(prefix_bits));
@@ -121,9 +82,7 @@ pub fn range_hosts() -> impl Iterator<Item = Ipv4Addr> {
     (1..hosts - 1).map(move |host| Ipv4Addr::from(base + host))
 }
 
-/// The real probe: one `bind((addr, 0))` per address in the reserved local
-/// range. Cheap enough to run at every session start — microseconds per
-/// address — and side-effect-free: port 0 binds nothing that stays bound.
+/// The real probe: one `bind((addr, 0))` per address in the reserved local range.
 /// Blocking, so an async caller runs it on a blocking thread.
 pub fn probe() -> RangeProbe {
     probe_over(range_hosts(), |addr| {
@@ -131,10 +90,8 @@ pub fn probe() -> RangeProbe {
     })
 }
 
-/// The probe over an injected bind, so a test can stand in for a host whose
-/// loopback lacks the range. Linux carries the whole `127/8` on `lo`, so no
-/// real bind on a Linux host can produce the absent arm — the injection is
-/// the only way to exercise it there.
+/// The probe over an injected bind. Linux carries all of `127/8` on `lo`, so only injection
+/// can produce the absent arm there.
 pub fn probe_over(
     hosts: impl Iterator<Item = Ipv4Addr>,
     bind: impl Fn(Ipv4Addr) -> io::Result<()>,
@@ -156,8 +113,7 @@ pub fn probe_over(
 mod tests {
     use super::*;
 
-    /// A binder that always refuses, the shape of a host whose `lo0` carries
-    /// no range alias at all (the stock macOS measured in the spike).
+    /// A binder that always refuses, like a host whose `lo0` has no range alias.
     fn absent(_: Ipv4Addr) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::AddrNotAvailable))
     }
@@ -199,10 +155,7 @@ mod tests {
         assert_eq!(probe.first_failure, None);
     }
 
-    /// A *partial* alias set must read as absent: the addresses the
-    /// allocator could still hand out are exactly the missing ones, and a
-    /// connect to one of them hangs rather than refusing (NET-123's
-    /// rationale — one refused bind is enough to fall back).
+    /// One missing alias fails the whole range: a connect to it would hang, not refuse.
     #[test]
     fn a_partial_alias_set_reads_absent() {
         let probe = probe_over(range_hosts(), |addr| {
@@ -225,8 +178,7 @@ mod tests {
         );
     }
 
-    /// A probe that never ran reads as absent, never as present: without a
-    /// verdict a host may not publish at range addresses.
+    /// A probe that never ran reads as absent, never as present.
     #[test]
     fn a_probe_that_never_ran_reads_absent() {
         let probe = RangeProbe::failed_to_run();
@@ -234,10 +186,8 @@ mod tests {
         assert!(probe.interim());
     }
 
-    /// The real probe on this host covers the whole range. Whether it finds
-    /// the range present is a fact about this host — Linux always does, a
-    /// macOS host only once its aliases are installed — so only the
-    /// coverage and the internal consistency are pinned.
+    /// Whether the range reads present depends on the host, so only coverage and consistency are
+    /// pinned.
     // Binds real TCP sockets, which Miri's isolation refuses.
     #[cfg_attr(miri, ignore)]
     #[test]

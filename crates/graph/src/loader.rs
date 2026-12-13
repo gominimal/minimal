@@ -1,13 +1,7 @@
-//! Construction of a [Graph] from decoded [Layer]s.
+//! Construction of a [Graph] from decoded [Layer]s: the [SourceProvider] and [LayerCache] traits,
+//! the [ChainLoader], and the [`Graph::ingest`] and [`Graph::new_from_chain`] entry points.
 //!
-//! This module owns the "how do I turn nickel output into a graph" half of the crate:
-//! the [SourceProvider] / [LayerCache] abstractions that feed layers in, the
-//! [ChainLoader] that walks an upstream chain, the internal `Loader` that hydrates
-//! a single layer's build declarations into [`BuildSpec`]s, and the [`Graph::ingest`]
-//! / [`Graph::new_from_chain`] entry points on [Graph] itself.
-//!
-//! [Graph]'s query / mutation surface lives in `graph.rs`; this file only adds
-//! construction methods.
+//! [Graph]'s query and mutation surface lives in `graph.rs`.
 
 #![allow(clippy::result_large_err)]
 #![allow(clippy::single_match)]
@@ -34,9 +28,7 @@ struct Loader {
     origin: Arc<SpecOrigin>,
     into_graph: RefCell<Graph>,
     resolved: RefCell<HashMap<generational_arena::Index, BuildSpecRef>>,
-    /// The target the containing graph is being constructed for. Used to hydrate
-    /// any [`decode::builds::BuildDecl::target`] that was left `None` by the
-    /// decoder (i.e. no explicit target in the NCL).
+    /// The target the graph is built for, used for any build declaration that sets none.
     for_target: Target,
 }
 
@@ -58,7 +50,6 @@ impl Loader {
     /// upserts the specified layer idx, returning the new or already-existing BSR.
     #[tracing::instrument(level = "debug", skip_all, err(Debug))]
     fn load_idx(&self, idx: &generational_arena::Index) -> Result<BuildSpecRef, Error> {
-        // Fast path: already loaded.
         if let Some(bsr) = self.resolved.borrow().get(idx) {
             return Ok(*bsr);
         }
@@ -74,7 +65,6 @@ impl Loader {
         );
         self.resolved.borrow_mut().insert(*idx, bsr);
 
-        // Decode the build-spec and write it back to the allocated position.
         let build = BuildSpec::from_decoded(decl, self)?;
         *self.into_graph.borrow_mut().builds.get_mut(bsr.0).unwrap() = build;
 
@@ -172,10 +162,8 @@ impl BuildSpec {
     fn from_decoded(bd: &builds::BuildDecl, loader: &Loader) -> Result<Self, Error> {
         Ok(Self {
             name: bd.name.clone(),
-            // If the NCL didn't explicitly set a target, inherit from the
-            // graph's target. This is how a graph constructed on amd64 for
-            // arm64 execution (e.g. buildbot dispatching to res-server-arm64)
-            // produces specs that match the destination host.
+            // A spec with no explicit target takes the graph's, so a graph built on one
+            // architecture for another yields specs that match the destination host.
             target: bd
                 .target
                 .clone()
@@ -282,8 +270,6 @@ impl LayerCache for () {
 /// Schema version of the on-disk layer-cache entries. Bump this for any change to
 /// the serialized shape of [Layer], so entries written by one build are never
 /// handed to another build's deserializer.
-//
-// Version 1: `Layer` as of the removal of profiles support.
 const CACHE_FORMAT_VERSION: u32 = 1;
 
 /// A layer cache which serializes layers in the given directory.
@@ -302,9 +288,9 @@ impl LayerCacheDir {
 /// deleting it.
 const ENTRY_HEAD_BYTES: usize = 200;
 
-/// Renders the head of a layer-cache entry for a diagnostic, escaped so it stays on one
-/// log line. Truncated to [ENTRY_HEAD_BYTES], which is plenty: an entry we cannot parse
-/// is almost always JSON from another build's schema, and its first field names say so.
+/// Renders the head of a layer-cache entry for a diagnostic, escaped so it stays on one log line.
+/// Truncated to [ENTRY_HEAD_BYTES]: an unparseable entry is usually JSON from another build's
+/// schema, and its first field names show which.
 fn entry_head(bytes: &[u8]) -> String {
     let head = &bytes[..bytes.len().min(ENTRY_HEAD_BYTES)];
     match std::str::from_utf8(head) {
@@ -365,10 +351,8 @@ impl LayerCache for LayerCacheDir {
             let layer: Layer = match serde_json_lenient::from_slice(&bytes) {
                 Ok(layer) => layer,
                 Err(e) => {
-                    // The entry is about to be unlinked, so this warning is the only
-                    // record that will survive it. Say which file, which cache key, how
-                    // big it was, and what it actually held -- the head of the JSON is
-                    // what tells you which build's schema wrote it.
+                    // The entry is about to be unlinked, so this warning is the only record of what
+                    // it held.
                     tracing::warn!(
                         "LayerCacheDir::get failed to deserialize {} (input_hash {}, {} bytes): {}; \
                          discarding the entry, the layer will be re-evaluated from source. Head: {}",
@@ -425,11 +409,6 @@ impl LayerCache for LayerCacheDir {
 }
 
 /// Loads layers from source with caching, and assembles them into a [Graph].
-///
-/// This struct encapsulates the infrastructure needed for chain loading: source resolution
-/// via [SourceProvider] and parsed-layer caching via [LayerCache]. The traversal logic
-/// (following upstream links, loading sideloads) is implemented as methods, making it
-/// easy to reuse `load_layer` for both upstream and sideload loading.
 pub struct ChainLoader<'lc, SP: SourceProvider, LC: LayerCache> {
     sp: SP,
     lc: &'lc mut LC,
@@ -544,8 +523,8 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
         let mut cursor = Some(Upstream::from_link(leaf));
 
         while let Some(upstream) = cursor.take() {
-            // Load sideloads declared by this layer. They are pushed before
-            // the declaring layer so they can depend on packages from the upstream.
+            // Layers are ingested in reverse push order, so pushing the sideloads before the layer
+            // they hang off ingests them after it and lets them depend on its packages.
             for sideload in upstream.sideloads().iter().rev() {
                 layers.push(self.load_layer(
                     &Upstream::from_link(sideload.link().clone()),
@@ -567,16 +546,9 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
     }
 }
 
-// =============================================================================
-// Graph construction entry points.
-// =============================================================================
-
 impl Graph {
-    /// Constructs a dependency graph using the given origin to load the leaf layer,
-    /// and resolving the files for upstream layers using the given implementation of [SourceProvider].
-    ///
-    /// This is a convenience wrapper around [ChainLoader]. For more control over the
-    /// loading process (e.g. loading individual layers), construct a [ChainLoader] directly.
+    /// Constructs a dependency graph from the layer chain starting at `leaf`, resolving upstream
+    /// layers' files with the given [SourceProvider].
     pub fn new_from_chain<SP: SourceProvider, LC: LayerCache>(
         sp: SP,
         lc: &mut LC,
@@ -589,8 +561,7 @@ impl Graph {
 
     /// Loads build declarations in from the given layer.
     pub fn ingest(self, layer: Layer) -> Result<Self, Error> {
-        // Capture the target before self moves into the Loader. Set by
-        // `new_from_chain` (`out.target = for_target`) prior to ingesting layers.
+        // The target is set by `new_from_chain` before any layer is ingested.
         let for_target = self.target.clone();
         let mut loader = Loader {
             origin: Arc::new(layer.origin.clone()),
@@ -605,7 +576,6 @@ impl Graph {
         slf.top_levels.extend(new_toplevels);
         slf.supply_chain.push(loader.origin.as_ref().clone());
 
-        // Iterate all the builds that were just added.
         for (bsr, b) in slf
             .builds
             .iter()
@@ -652,9 +622,7 @@ impl Graph {
             }
         }
 
-        // Load stacks
         for (name, stack) in loader.from.stacks {
-            // Verify all packages exist
             for pkg in &stack.build_packages {
                 if slf.by_name(pkg).is_none() {
                     return Err(Error::NoSuchPkg { name: pkg.clone() });
@@ -673,9 +641,7 @@ impl Graph {
             slf.stacks.insert(name, stack);
         }
 
-        // Load containers
         for (name, container) in loader.from.containers {
-            // Verify all packages exist
             for pkg in &container.packages {
                 if slf.by_name(pkg).is_none() {
                     return Err(Error::NoSuchPkg { name: pkg.clone() });
@@ -765,7 +731,6 @@ mod tests {
         });
 
         let dp = Graph::new().ingest(layer).unwrap();
-        // We expect two buildspecs
         assert_eq!(
             vec!["build 1".to_string(), "build 2".to_string(),],
             dp.builds
@@ -1017,7 +982,6 @@ mod tests {
         )
         .unwrap();
 
-        // Make sure the build from both layers is present
         assert_eq!(
             graph
                 .builds
@@ -1026,14 +990,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["top", "middle"]
         );
-        // Make sure the middle reference to the upstream package is well formed
         let m = graph.get(graph.by_name("middle").unwrap()).unwrap();
         assert_eq!(
             m.build_deps[0].as_build().unwrap(),
             graph.by_name("top").unwrap()
         );
 
-        // Make sure the supply chain was tracked in the correct order
         assert_eq!(
             graph.software_supply_chain(),
             &vec![
@@ -1095,7 +1057,6 @@ mod tests {
             )
         };
 
-        // Warm the cache.
         let graph = load(&mut sp, &mut lc).unwrap();
         assert_eq!(
             graph
@@ -1106,7 +1067,6 @@ mod tests {
             vec!["top"]
         );
 
-        // Poison every entry, as a build whose `Layer` schema no longer matches would.
         let entries = files_under(cache_dir.path());
         assert!(
             !entries.is_empty(),
@@ -1116,8 +1076,6 @@ mod tests {
             std::fs::write(e, "{\"not\": \"a layer\"}").unwrap();
         }
 
-        // The poisoned entries are a miss, not an error: the layers are re-evaluated
-        // from source and the graph comes out whole.
         let graph = load(&mut sp, &mut lc).unwrap();
         assert_eq!(
             graph
@@ -1128,7 +1086,6 @@ mod tests {
             vec!["top"]
         );
 
-        // ...and the broken entries were dropped and rewritten, so the next load hits.
         for e in files_under(cache_dir.path()) {
             let f = std::fs::File::open(&e).unwrap();
             serde_json_lenient::from_reader::<_, Layer>(f)
@@ -1136,10 +1093,8 @@ mod tests {
         }
     }
 
-    /// A poisoned entry is deleted, not set aside: a `.corrupt` sidecar would grow the
-    /// cache by one file per poisoned key with nothing to ever collect it, and the
-    /// schema-change failure this guards against poisons every key at once. The warning
-    /// carries the evidence instead, which [entry_head] is the interesting half of.
+    /// A poisoned entry is deleted, not set aside: a sidecar would grow the cache by one file per
+    /// poisoned key with nothing to collect it.
     #[test]
     fn poisoned_layer_cache_entry_is_deleted_leaving_nothing_behind() {
         let cache_dir = TempDir::new().unwrap();
@@ -1159,11 +1114,8 @@ mod tests {
         std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
         std::fs::write(&entry, "{\"not\": \"a layer\"}").unwrap();
 
-        // Unparseable is a miss, not an error.
         assert!(lc.get(&lo).unwrap().is_none());
 
-        // The entry is gone, and nothing was left in its place -- no sidecar, no
-        // rename-aside -- so a repeatedly poisoned cache cannot grow without bound.
         assert!(!entry.exists(), "poisoned entry should have been deleted");
         assert_eq!(
             files_under(cache_dir.path()),
@@ -1171,24 +1123,19 @@ mod tests {
             "nothing should be left behind for the poisoned entry"
         );
 
-        // A missing entry is still just a miss.
         assert!(lc.get(&lo).unwrap().is_none());
     }
 
     #[test]
     fn entry_head_quotes_content_for_the_warning() {
-        // The common case: JSON from another build's schema, quoted and escaped so a
-        // newline in the entry cannot break the log line.
         assert_eq!(
             entry_head(b"{\"profiles\": {},\n \"builds\": {}}"),
             r#""{\"profiles\": {},\n \"builds\": {}}""#
         );
 
-        // Long entries are truncated to the head.
         let long = vec![b'a'; ENTRY_HEAD_BYTES * 2];
         assert_eq!(entry_head(&long).len(), ENTRY_HEAD_BYTES + 2); // + the quotes
 
-        // Truncation landing mid-char keeps the valid prefix rather than giving up.
         let mut split = vec![b'a'; ENTRY_HEAD_BYTES - 1];
         split.extend_from_slice("\u{00e9}".as_bytes());
         assert_eq!(
@@ -1196,7 +1143,6 @@ mod tests {
             format!("{:?}", "a".repeat(ENTRY_HEAD_BYTES - 1))
         );
 
-        // Genuinely binary content is reported as such, not mangled.
         assert_eq!(entry_head(&[0xff, 0xfe, 0xfd]), "<not valid UTF-8>");
     }
 
@@ -1372,7 +1318,6 @@ mod tests {
         )
         .unwrap();
 
-        // Make sure the build from both apex, middle, & sideloads are present
         assert_eq!(
             graph
                 .builds
@@ -1382,8 +1327,6 @@ mod tests {
             vec!["top", "sideload-noparams", "sideload-params", "root"]
         );
 
-        // Check the parameterization that set on sideload-params
-        // Param 'cmd' should have gotten default 'tar'.
         assert_eq!(
             graph
                 .get(graph.by_name("sideload-params").unwrap())
@@ -1391,8 +1334,6 @@ mod tests {
                 .cmds,
             vec![vec!["tar".to_string()]]
         );
-        // Param 'enum' should have gotten defined value (not default) 'a'.
-        // We stuffed it into upstream_version.
         assert_eq!(
             graph
                 .get(graph.by_name("sideload-params").unwrap())
@@ -1401,7 +1342,6 @@ mod tests {
             Some(&"a".to_string()),
         );
 
-        // Make sure the supply chain was tracked in the correct order
         assert_eq!(
             graph.software_supply_chain(),
             &vec![
@@ -1487,8 +1427,7 @@ mod tests {
         });
 
         let dp = Graph::new().ingest(layer).unwrap();
-        // We expect the singular buildspec to have a command 'good', because
-        // the default target (used in tests) is amd64/linux.
+        // The default target used in tests is amd64/linux.
         assert_eq!(
             Some(vec![vec!["good".to_string()]]),
             dp.builds.into_iter().map(|b| b.cmds).next()

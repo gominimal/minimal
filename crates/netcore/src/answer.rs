@@ -4,12 +4,6 @@
 //! Layer 4 of the crate, a decision. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! [`crate::pins::Pins::resolve`] admits the addresses it is given. Which
-//! addresses an answer may admit is [`crate::rebind::rebind`]'s to say. This
-//! module is the one place the two meet: the caller hands over every address
-//! the answer carried for the name, in order, and learns what became of
-//! each.
-//!
 //! THEOREM TA1: with no live question `(name, txid, port)` in the box's
 //! tables the result is `NoQuestion` and nothing changed.
 //!
@@ -31,11 +25,10 @@
 //! the answer's that passed the check
 //! (`theorem_ta5_a_new_admission_passed_the_check`).
 //!
-//! Not here: that the addresses are those of the answer to that question
-//! and were put through [`crate::rebind::floor`] first (GD2), that the rules
-//! are this box's, that `own` are the switch's addresses, and
-//! that `box_zone` is true exactly for a name inside the box zone. Those are
-//! the caller's (registry).
+//! Not here: that the addresses are those of the answer to that question and were put through
+//! [`crate::rebind::floor`] first, that the rules are this box's, that `own` are the switch's
+//! addresses, and that `box_zone` is true exactly for a name inside the box zone. Those are the
+//! caller's.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -516,7 +509,6 @@ mod tests {
                 until_ms: 300_010
             }
         );
-        // The name's quota is two.
         assert_eq!(f[4], Fate::NoRoom);
         assert_eq!(f[5], Fate::Refused(Rebind::Infrastructure));
         assert_eq!((c.admitted, c.refused), (2, 1));

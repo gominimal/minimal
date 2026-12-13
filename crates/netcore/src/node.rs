@@ -31,8 +31,8 @@
 //! [`NodeArm::Unpinned`] only, a DNS admission, which is tried only for TCP
 //! to port 443 and only through the DNS tables it is handed, whose owner must
 //! be the frame's source. [`crate::split::Config::finish_node`] asks it only
-//! with tables owned by the node's address (FN1 (c)); which tables of that
-//! address they are is the caller's (registry row NC44).
+//! with tables owned by the node's address; which tables of that
+//! address they are is the caller's.
 //!
 //! THEOREM NJ3: a DNS admission lifts a frame of the node only when the arm
 //! is `Unpinned` and the frame is TCP to port 443 (`fetch_shaped`).
@@ -42,13 +42,8 @@
 //! the resolver and never lifted by a DNS admission; to the gateway and to
 //! the proxy's address it is refused; to the host alias it is refused unless
 //! the alias is open, which [`crate::alias`] never says of a frame without
-//! ports (AO2); no table changes. What still admits it reads the address
+//! ports; no table changes. What still admits it reads the address
 //! only: a registered row's address, a baseline subnet.
-//!
-//! Two things differ from a row's decision: the proxy's address is tested
-//! before the infrastructure arms here and after them for a row;
-//! and a registered row's address is open to the node on every protocol and
-//! port.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

@@ -1,24 +1,12 @@
-//! Convention-discovered gate that no Rust source carries a placeholder or
-//! a remote fetch where a remedy is spelled.
+//! Fails when any Rust or shell source under `crates/` or `scripts/` spells a remedy with a
+//! placeholder or a remote fetch instead of `min finalize-install`.
 //!
-//! The classifier's advisories once told a person to `curl` the privileged
-//! step from `raw.githubusercontent.com` and fill in `<cohort address>` and
-//! `<node-plane address>` by hand. Every remedy now names the
-//! installed CLI's own verb, `min finalize-install`, which carries the step
-//! itself. This test keeps it that way: it reads every `.rs` file under
-//! `crates/` and every `.sh` file under `scripts/` and fails on any of the
-//! retired spellings, wherever they are — a remedy string, a fixture that
-//! pins one, or a doc comment that recommends one. The one file spared is
-//! the installer rehearsal, `scripts/install_test.sh`, which names the
-//! spellings to assert their absence from the step's output.
-//!
-//! The `common` crate is outside the darwin-native scope `just test` runs,
-//! so on macOS this gate runs only through `just test-cross`; the Linux
-//! lanes run it natively.
+//! `scripts/install_test.sh` is exempt because it names the retired spellings to assert their
+//! absence. The `common` crate is outside the darwin-native scope `just test` runs, so on macOS
+//! this runs only through `just test-cross`.
 
 use std::path::{Path, PathBuf};
 
-/// The spellings a remedy must never carry again.
 const RETIRED: &[&str] = &[
     "<cohort address>",
     "<node-plane address>",
@@ -27,7 +15,6 @@ const RETIRED: &[&str] = &[
 ];
 
 fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR is crates/common; the workspace root is two up.
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())

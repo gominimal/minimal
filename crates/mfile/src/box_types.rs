@@ -1,25 +1,8 @@
-//! Box Types: the built-in types and the project's `[box_types.<name>]`.
+//! Box Types: the built-in types and the project's `[box_types.<name>]` tables. Each project type
+//! resolves through its chain of `extends` to one built-in root.
 //!
-//! A project type names its parent with `extends`, and can carry
-//! `defaults` and `constraints` tables and a `description` string. Any
-//! other key of `[box_types.<name>]` fails with exit 3 and names the type,
-//! the key and the keys the table takes. Every project type resolves,
-//! through its chain of `extends`, to one built-in type: its built-in root.
-//! [`BoxTypes::from_file`] resolves every project type of a file
-//! at once, so a file with a broken type fails as a whole.
-//!
-//! A project type fails with [`BoxTypeError`], which exits 3 and names the
-//! type, when it has no `extends`, when its chain forms a cycle, when its
-//! chain names a type that does not exist, or when it takes a built-in
-//! name. A redefinition names both definitions.
-//!
-//! A type's `constraints` only narrow. Each key of the table holds a value
-//! the spec's key must take: a list admits each of its items, a table
-//! constrains each of its own keys, and any other value admits itself. A
-//! derived type whose constraint admits a value that its parent type's
-//! constraint excludes fails with exit 3. A constraint is a
-//! check, never a layer: it sets nothing in a spec, so it never adds a
-//! package, a port or an egress entry.
+//! A `constraints` table only narrows the constraints of its parent type, and only checks a spec.
+//! It never sets a value, so it adds no package, port or egress entry.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -68,12 +51,9 @@ pub fn builtin(name: &str) -> Option<&'static str> {
         .find(|b| *b == name)
 }
 
-/// The defaults that the built-in type `root` supplies as the first layer
-/// of a type chain. `session` and `box` are `open` to loadouts
-/// and `task` is `sealed`. gominimal/inbox#678 owns the
-/// defaults of the `agent`, `service`, `build` and `container-build`
-/// types. Until then they supply nothing, and the expansion gate seals
-/// those roots.
+/// The defaults that the built-in type `root` supplies as the first layer of a type chain.
+/// `session` and `box` are `open` to loadouts and `task` is `sealed`. The other roots supply
+/// nothing, so a box of one is sealed unless a later layer sets `loadout_mode`.
 #[must_use]
 pub fn builtin_defaults(root: &str) -> toml::Table {
     let loadout_mode = match root {
@@ -92,26 +72,20 @@ pub fn builtin_defaults(root: &str) -> toml::Table {
 pub struct ProjectType {
     /// The type this one extends: a built-in or another project type.
     pub extends: String,
-    /// The type's `defaults` table. Empty when the file sets none.
     pub defaults: toml::Table,
-    /// The type's `constraints` table. Empty when the file sets none.
     pub constraints: toml::Table,
 }
 
 /// A Box Type resolved to its built-in root.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedType {
-    /// The type's name.
     pub name: String,
-    /// The built-in type at the end of the type's `extends` chain.
     pub root: &'static str,
-    /// Every type of the chain, the built-in root first and the type last,
-    /// each with its `defaults`. The built-in root's are
-    /// [`builtin_defaults`].
-    /// This is the order of [`crate::expand::Layers::type_defaults`].
+    /// Every type of the chain, the built-in root first and the type last, each with its
+    /// `defaults`. This is the order of [`crate::expand::Layers::type_defaults`].
     pub defaults: Vec<(String, toml::Table)>,
-    /// Every type of the chain, the built-in root first and the type last,
-    /// each with its `constraints`.
+    /// Every type of the chain, the built-in root first and the type last, each with its
+    /// `constraints`.
     pub constraints: Vec<(String, toml::Table)>,
 }
 
@@ -297,8 +271,7 @@ impl BoxTypeError {
                 if box_type != root {
                     write!(f, ", which extends `{root}`")?;
                 }
-                // A build box is never written by hand: `min` makes one for
-                // each package build, so no epic tracks the entry.
+                // A build box is never written by hand: `min` makes one for each package build.
                 if *root == "build" {
                     return write!(
                         f,
@@ -578,10 +551,8 @@ fn check_narrowing(chain: &[(String, toml::Table)]) -> Result<(), BoxTypeError> 
     Ok(())
 }
 
-/// The constraints each built-in type ships with, from the shipped-types
-/// table of the architecture. A project type that extends a built-in can
-/// only narrow these, and an entry of the type is checked
-/// against them.
+/// The constraints each built-in type ships with. A project type that extends a built-in can only
+/// narrow these, and an entry of the type is checked against them.
 #[must_use]
 pub fn builtin_constraints(root: &str) -> toml::Table {
     let mut table = toml::Table::new();
@@ -670,13 +641,11 @@ fn loosening(
 /// The part of a spec value that a constraint excludes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Excluded {
-    /// The key path of the excluded value.
     pub key: String,
     /// The excluded value, or the excluded item of a list.
     pub value: toml::Value,
     /// For a list item, its index in the list.
     pub item: Option<usize>,
-    /// The constraint that excludes it.
     pub constraint: toml::Value,
 }
 
@@ -791,14 +760,11 @@ fn read_type(name: &str, value: &toml::Value) -> Result<ProjectType, BoxTypeErro
 
 #[cfg(test)]
 mod tests {
-    /// The refusal of a `[box_types.box]`.
     const RESERVED_BOX_TYPE_REFUSAL: &str = "`[box_types.box]` uses the reserved name `box`. `box` is the type of every \
          `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`. Set `type` to \
          the new name in each entry that has `type = \"box\"`, and `extends` to the new name \
          in each type that has `extends = \"box\"`.";
 
-    /// A control character in a type name is printed escaped, so a hostile
-    /// name in minimal.toml cannot rewrite the refusal it is printed in.
     #[test]
     fn a_type_name_with_a_control_character_prints_escaped() {
         let error = BoxTypeError::UnknownExtends {
@@ -825,8 +791,6 @@ mod tests {
         BoxTypes::from_file(&toml::from_str(src).expect("TOML"))
     }
 
-    // BOX-059: a project type resolves through `extends` to a built-in
-    // root, with the defaults and constraints of its chain, root first.
     #[test]
     fn box_type_resolves_to_builtin_root() {
         let t = types(
@@ -860,18 +824,13 @@ mod tests {
         assert_eq!(t.root("ci"), Some("task"));
         assert_eq!(t.root("dev"), Some("session"));
         assert_eq!(t.root("nope"), None);
-        // Each built-in type is its own root, with or without a project file.
         for b in BUILTIN_BOX_TYPES {
             assert_eq!(t.root(b), Some(b));
             assert_eq!(BoxTypes::default().root(b), Some(b));
         }
-        // A file with no `[box_types]` has only the built-in types.
         assert!(types("").expect("resolves").project().is_empty());
     }
 
-    // BOX-168, BOX-169: the session and box roots supply
-    // `loadout_mode = "open"` and the task root `loadout_mode = "sealed"`,
-    // as the first type defaults of every chain that ends at them.
     #[test]
     fn builtin_roots_default_loadout_mode() {
         let t = types(
@@ -900,7 +859,6 @@ mod tests {
         for other in ["agent", "service", "build", "container-build"] {
             assert!(builtin_defaults(other).is_empty(), "{other}");
         }
-        // BOX-046: `box` is its own root.
         assert_eq!(t.resolve("box").expect("resolves").root, "box");
     }
 
@@ -915,7 +873,6 @@ mod tests {
             raw.into_iter()
                 .enumerate()
                 .map(|(i, (b, pick))| {
-                    // About half the types extend an earlier type.
                     let parent = (i > 0 && pick.index(2) == 0).then(|| pick.index(i));
                     (b, parent)
                 })
@@ -933,8 +890,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-059 property: for every type graph whose chains end at a
-        // built-in, resolution yields that built-in as the root.
         #[test]
         fn box_type_resolves_to_builtin_root_property(graph in acyclic_graph()) {
             let t = types(&graph_toml(&graph)).expect("the types resolve");
@@ -952,9 +907,6 @@ mod tests {
         }
     }
 
-    // BOX-059: a type without `extends`, a cycle, or a built-in name fails
-    // with exit 3 naming the type, and a redefinition names both
-    // definitions.
     #[test]
     fn box_type_missing_extends_cycle_or_redefinition_exit3() {
         let err = types("[box_types.ci]\ndefaults = { timeout = \"1m\" }\n").expect_err("fails");
@@ -985,7 +937,6 @@ mod tests {
                 types(&format!("[box_types.{b}]\nextends = \"session\"\n")).expect_err("fails");
             assert_eq!(err.exit_code(), 3);
             let msg = err.to_string();
-            // Both definitions: the project's table and the built-in type.
             assert!(msg.contains(&format!("`[box_types.{b}]`")), "{msg}");
             assert!(msg.contains(&format!("the built-in type `{b}`")), "{msg}");
         }
@@ -997,8 +948,6 @@ mod tests {
              A project type cannot replace a built-in type. \
              Rename `[box_types.task]` and set `extends = \"task\"` in it."
         );
-        // BOX-046: `box`, the type of an entry with no type, is a reserved
-        // name.
         let err = types("[box_types.box]\nextends = \"session\"\n").expect_err("fails");
         assert_eq!(err, BoxTypeError::Redefinition("box".to_owned()));
         assert_eq!(err.exit_code(), 3);
@@ -1036,9 +985,6 @@ mod tests {
         }
     }
 
-    // A key that a type does not take fails with
-    // exit 3, naming the type, the key and the four keys a type takes, as
-    // an unknown key of an entry does. A type with all four keys resolves.
     #[test]
     fn box_type_unknown_key_exit3_names_type_key_and_keys() {
         let t = types(
@@ -1056,7 +1002,6 @@ mod tests {
         assert_eq!(ci.defaults[1].1["timeout"].as_str(), Some("10m"));
         assert_eq!(ci.constraints[1].1["pty_enabled"].as_bool(), Some(false));
 
-        // The issue's mistyped `defaults`: refused, not passed over.
         let err = types("[box_types.ci]\nextends = \"task\"\ndefault = { timeout = \"10m\" }\n")
             .expect_err("an unknown key fails");
         assert_eq!(
@@ -1075,8 +1020,6 @@ mod tests {
              Remove the key or correct its name."
         );
 
-        // A mistyped `extends` is named as the unknown key, and the first
-        // unknown key in name order is the one named.
         let err = types("[box_types.ci]\nextend = \"task\"\nzzz = 1\n").expect_err("fails");
         assert_eq!(
             err,
@@ -1095,8 +1038,6 @@ mod tests {
         assert_eq!(err.exit_code(), 3);
     }
 
-    /// The refusal of an unknown key names every key of [`TYPE_KEYS`], so a
-    /// key added there is named in the message too, and names no other.
     #[test]
     fn unknown_key_message_names_every_type_key() {
         let msg = BoxTypeError::UnknownKey {
@@ -1149,8 +1090,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-059 property: a type graph with a missing extends, a cycle or
-        // a built-in name fails, naming the type.
         #[test]
         fn box_type_missing_extends_cycle_or_redefinition_exit3_property(
             (src, name) in broken_graph()
@@ -1162,9 +1101,6 @@ mod tests {
         }
     }
 
-    // BOX-156: a derived type whose constraint admits a value that its
-    // parent type's constraint on the same key excludes fails with exit 3
-    // naming the type, the key and the parent.
     #[test]
     fn derived_type_loosening_constraint_exit3_names_type_key_parent() {
         let base = r#"
@@ -1172,7 +1108,6 @@ mod tests {
             extends = "task"
             constraints = { pty_enabled = false, restart = ["never", "on-failure"], network = { mode = "none" } }
         "#;
-        // Narrowing, repeating, or constraining a new key resolves.
         types(&format!(
             "{base}[box_types.ci-small]\nextends = \"ci\"\n\
              constraints = {{ pty_enabled = false, restart = \"never\", \
@@ -1222,8 +1157,6 @@ mod tests {
             );
         }
 
-        // A built-in parent ships its own constraints: a task has no PTY,
-        // in either form of the key.
         for constraints in ["pty_enabled = true", "io = { pty_enabled = [true, false] }"] {
             let err = types(&format!(
                 "[box_types.ci-pty]\nextends = \"task\"\nconstraints = {{ {constraints} }}\n"
@@ -1247,7 +1180,6 @@ mod tests {
                  Change `pty_enabled` in the `constraints` of `[box_types.ci-pty]`."
             );
         }
-        // A session keeps its PTY, and a build stays sealed.
         types("[box_types.dev]\nextends = \"session\"\nconstraints = { pty_enabled = true }\n")
             .expect("repeats the session constraint");
         let err = types(
@@ -1260,8 +1192,6 @@ mod tests {
             "{err:?}"
         );
 
-        // A type that sets a key in both forms is not checked against
-        // itself, and each form constrains the type that extends it.
         let both = "[box_types.dev]\nextends = \"session\"\n\
                     constraints = { lifetime = [\"until_complete\", \"until_stopped\"], \
                     box = { lifetime = \"until_complete\" } }\n";
@@ -1280,8 +1210,6 @@ mod tests {
             }
         );
 
-        // The parent's resolved constraint holds through a type that does
-        // not repeat it: the parent named is the type extended.
         let err = types(&format!(
             "{base}[box_types.mid]\nextends = \"ci\"\n\
              [box_types.leaf]\nextends = \"mid\"\nconstraints = {{ pty_enabled = true }}\n"
@@ -1303,10 +1231,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-156 property: a chain resolves iff no derived type's
-        // constraint admits a value its parent's resolved constraint
-        // excludes, so every resolved constraint is a subset of its
-        // parent's.
         #[test]
         fn derived_type_loosening_constraint_exit3_names_type_key_parent_property(
             chain in prop::collection::vec(small_constraint(), 1..5),

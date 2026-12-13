@@ -1,17 +1,6 @@
-//! The decision for a frame from a registered row, as far as it can be made
-//! without any table: the switch's own addresses, the infrastructure ranges,
-//! the proxy lane, and the row's declared rules.
-//!
-//! Layer 3 of the crate, from policy to rules. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
-//!
-//! The decision is a table. [`row_spec`] is that table, written as a
-//! specification: the arms in the order they are tried, each with its
-//! condition. [`decide_row`] is proved to return exactly what the table says,
-//! so the properties below are proved once, of the table.
-//!
-//! THEOREM V2: `decide_row` returns `row_spec`: the first arm whose condition
-//! holds.
+//! The decision for a frame from a registered row, as far as it can be made without any table: the
+//! switch's own addresses, the infrastructure ranges, the proxy lane, and the row's declared rules.
+//! [`decide_row`] returns what [`row_spec`] says: the first arm whose condition holds.
 //!
 //! THEOREMS about the table, for every plan, row and frame:
 //!   V3  a frame to 169.254.0.0/16 or 127.0.0.0/8 is never admitted;
@@ -27,11 +16,9 @@
 //!       that does not read the row's subnet lists: ARP, the lane or the
 //!       resolver.
 //!
-//! Not here: replies to inbound flows, refusals, DNS admissions and box
-//! names. Those read tables. A reply or a refusal is tried before this table
-//! (J1); a DNS admission or a box name can only turn
-//! [`RowArm::UndeclaredSubnet`] into an admit.
-//! Whether the alias is open is an input: it depends on host exposures.
+//! Replies to inbound flows, refusals, DNS admissions and box names read tables and are not decided
+//! here. A DNS admission or a box name can only turn [`RowArm::UndeclaredSubnet`] into an admit.
+//! Whether the host alias is open is an input.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

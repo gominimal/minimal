@@ -1,8 +1,5 @@
-//! Decodes a layer in the software supply chain.
-//!
-//! Concretely, this means walking the codebase which declares the layer to enumerate
-//! packages/profiles/stacks, then evaluating the resulting Nickel to decode them
-//! into in-memory structures.
+//! Decodes a layer by walking its codebase and evaluating the Nickel packages, profiles and stacks
+//! it declares into in-memory structures.
 
 use common::{SpecOrigin, Target, repo_spec::Repo};
 use generational_arena::Arena;
@@ -38,16 +35,9 @@ pub use stacks::{PackageMatcherPredicate, Stack, StackMatcher};
 mod container;
 pub use container::{Container, ExposedPort, ExposedPortProto};
 
-// Increment for any big change to the format of build specs / stacks, so that hash
-// keys get invalidated.
-//
-// Also increment it when evaluating the same inputs can give a different result, since
-// the layer cache serves a layer by this hash and never evaluates it again.
-//
-// Version 1: Switch from harnesses/ to stacks/.
-// Version 2: BuildSpec's `attrs` and `needs` contracts are applied.
-// Version 3: Package reads and imports confined to the package and its layer, so a layer
-//            cached before the confinement is evaluated again under it.
+// Increment when the format of build specs or stacks changes, or when evaluating the same inputs
+// can give a different result. The layer cache serves a layer by this hash and never evaluates it
+// again.
 const FORMAT_VERSION: u8 = 3;
 
 /// The start and end bytes where a string was defined.
@@ -86,9 +76,8 @@ pub struct Layer {
     read_ids: HashMap<u64, generational_arena::Index>,
 }
 
-/// Drops the userinfo (`user:token@`), query string and fragment from a
-/// repository URL, so an error that names the repository does not repeat
-/// credentials carried in any of them.
+/// Drops the userinfo, query string and fragment from a repository URL, so errors do not repeat
+/// credentials.
 fn without_credentials(url: &str) -> String {
     let url = &url[..url.find(['?', '#']).unwrap_or(url.len())];
     if let Some((scheme, rest)) = url.split_once("://") {
@@ -148,7 +137,6 @@ impl Layer {
 
     /// Loads all objects in the given directory following the standard directory layout.
     pub fn new<P: AsRef<Path>>(layer_dir: P, opts: &LoadOptions) -> Result<Self, Error> {
-        // As the graph reads a layer: its tasks never run here.
         let loaded = mfile::File::from_dir_for_graph(layer_dir.as_ref());
         let (upstream, params, config_dir) = match loaded {
             Ok(mfile) => {
@@ -174,11 +162,8 @@ impl Layer {
             Err(mfile::Error::NotFound) => (None, None, None),
             Err(mfile::Error::IO(_, _, e)) => return Err(Error::IO(e)),
             Err(e @ mfile::Error::HarnessTable(_)) => {
-                // The mfile error already names the offending file. When
-                // the layer was fetched from a repository, that file is not
-                // on the user's disk by that name — name its source too,
-                // and what to do about it, instead of leaving the user to
-                // hunt through candidate local paths.
+                // A file from a fetched layer is not on the user's disk under the name the mfile
+                // error gives, so also name the repository and the remedy.
                 let mut msg = e.to_string();
                 if let SpecOrigin::Repo(Repo::Git { url, rev, .. }) = &opts.from {
                     let url = without_credentials(url);
@@ -222,11 +207,6 @@ impl Layer {
             stacks: BTreeMap::new(),
             containers: BTreeMap::new(),
         };
-
-        // The top-level of the nickel tree can either evaluate to:
-        //  - A build-spec to ingest
-        //  - An array of build-specs to ingest
-        //  - A Layer object, containing arrays of all the objects to ingest
 
         let ncl_tree = eval_if_closure(&ncl_tree, &mut program)?;
         layer.top_levels = if let Some(a) = ncl_tree.as_array() {
@@ -345,7 +325,6 @@ impl DeclAccumulator for Layer {
             return Ok(());
         }
 
-        // Allocate a ref
         let build_ref = self.builds.insert(BuildDecl::default());
         self.read_ids.insert(*spec_id, build_ref);
 
@@ -356,7 +335,6 @@ impl DeclAccumulator for Layer {
     }
 }
 
-// Types which can learn about and store build declarations through recursion.
 trait DeclAccumulator {
     fn maybe_decode(
         &mut self,
@@ -430,10 +408,8 @@ pub(crate) fn eval_if_closure(
     }
 }
 
-/// Word-splits the shell form of a command field into exec form.
-///
-/// There is no shell downstream to hand an unbalanced quote to, so a string
-/// that does not lex is an error rather than a silently dropped word.
+/// Word-splits shell form into exec form. A string that does not lex is an error, because no shell
+/// downstream could take an unbalanced quote.
 pub(crate) fn shell_split(what: &str, s: &str) -> Result<Vec<String>, Error> {
     shlex::split(s)
         .ok_or_else(|| Error::Other(format!("{what} is not a valid shell word list: {s:?}")))
@@ -441,12 +417,8 @@ pub(crate) fn shell_split(what: &str, s: &str) -> Result<Vec<String>, Error> {
 
 /// Evaluates a field's value and deserializes it into `T`.
 ///
-/// The shape of most fields is pinned by a contract in `minimal.ncl`, but not
-/// all of them are: `Dyn`-annotated fields, elements under an `any_of`, and
-/// fields read before their contract is applied all arrive here unchecked. So
-/// a failure is a wrong-shaped value rather than a decoder bug, and it is
-/// reported as one — `what` names the field and `want` its shape, as in
-/// [Error::unexpected_type].
+/// `Dyn` fields, `any_of` elements and fields read before their contract applies arrive
+/// unchecked, so a failure here is a wrong-shaped value, reported through [Error::unexpected_type].
 pub(crate) fn deserialize_field<T: serde::de::DeserializeOwned, S: Into<String>>(
     what: S,
     want: &'static str,
@@ -463,7 +435,7 @@ pub(crate) fn record_data_from_val(
     val.as_record().and_then(|c| c.into_opt())
 }
 
-/// Returns true if the value is a record (including an empty one).
+/// Returns true for an empty record too, for which [record_data_from_val] returns `None`.
 pub(crate) fn is_record(val: &NickelValue) -> bool {
     val.as_record().is_some()
 }
@@ -526,9 +498,7 @@ pub(crate) fn packages_array_from_term(
     }
 }
 
-/// Parses a nickel tree representing a single command, in shell or exec form.
-///
-/// `what` names the field being read, for the error when it is neither.
+/// Parses a single command in shell or exec form.
 pub(crate) fn cmds_from_cmd_term(
     what: &str,
     rt: &NickelValue,
@@ -553,10 +523,7 @@ pub(crate) fn cmds_from_cmd_term(
     }
 }
 
-/// Parses a nickel tree representing a list of commands, each in shell or exec
-/// form.
-///
-/// `what` names the field being read, for the errors when it is not.
+/// Parses a list of commands, each in shell or exec form.
 pub(crate) fn cmds_from_cmds_term(
     what: &str,
     rt: &NickelValue,
@@ -610,13 +577,8 @@ mod tests {
     use mfile::EnvVarValue;
     use nickel_lang_core::term::IndexMap;
 
-    /// A field whose value is the wrong shape must decode to an error, not
-    /// abort the process. Nickel's contracts catch most of these first, but
-    /// the fields below are annotated loosely enough that the value reaches
-    /// the decoder as-is — where it used to hit a `todo!()`.
     #[test]
     fn wrong_shaped_field_errors_rather_than_panicking() {
-        // (offending field, what the diagnostic must name it, wanted shape)
         let cases = [
             (
                 "build_deps = 1",
@@ -640,8 +602,6 @@ mod tests {
                 "builder `cmds` entry",
                 "a string or an array of strings",
             ),
-            // Values the contracts let through, which used to reach a
-            // `deserialize(..).unwrap()`.
             (
                 "build_args = { a = 1 }",
                 "builder `build_args.a`",
@@ -653,8 +613,7 @@ mod tests {
         ];
 
         for (body, what, want) in cases {
-            // `build_deps` is required, so it is in the fixture unless the
-            // case is the one supplying it.
+            // `build_deps` is required, so the fixture has it unless the case supplies it.
             let base = if body.starts_with("build_deps") {
                 "name = \"n\", cmd = \"x\""
             } else {
@@ -684,8 +643,6 @@ mod tests {
         }
     }
 
-    /// An unbalanced quote in a shell-form command has no shell downstream to
-    /// receive it, and used to panic in `shlex::split(..).unwrap()`.
     #[test]
     fn unbalanced_quote_in_cmd_errors_rather_than_panicking() {
         let src = "let {BuildSpec, ..} = import \"minimal.ncl\" in\n\
@@ -730,7 +687,6 @@ mod tests {
         });
 
         let l = Layer::from_loader(l, Default::default()).unwrap();
-        // We expect a single buildspec with a known name
         assert_eq!(
             vec!["single buildspec".to_string()],
             l.builds
@@ -738,7 +694,6 @@ mod tests {
                 .map(|b| b.1.name.clone())
                 .collect::<Vec<String>>()
         );
-        // We expect that buildspec to have one Source input
         assert!(matches!(
             l.builds.iter().next().unwrap().1.build_deps[0],
             builds::BuildDep::Source(_)
@@ -800,7 +755,7 @@ mod tests {
         });
 
         let l = Layer::from_loader(l, Default::default()).unwrap();
-        // We expect three buildspecs - four buildspecs would mean that `shared` (referenced twice) was duplicated
+        // Four buildspecs would mean `shared`, referenced twice, was duplicated.
         assert_eq!(
             vec![
                 "top build".to_string(),
@@ -842,7 +797,6 @@ mod tests {
         });
 
         let l = Layer::from_loader(l, Default::default()).unwrap();
-        // We expect two buildspecs - shallow first
         assert_eq!(
             vec!["top build".to_string(), "nested build".to_string(),],
             l.builds
@@ -891,7 +845,6 @@ mod tests {
             })
             .unwrap();
 
-        // We expect two buildspecs - shallow first
         assert_eq!(
             vec!["top build".to_string(), "runtime dep".to_string()],
             l.builds
@@ -900,7 +853,6 @@ mod tests {
                 .collect::<Vec<String>>()
         );
 
-        // We expect the runtime_dep to be the same as the input
         assert_eq!(
             l.builds
                 .iter()
@@ -916,7 +868,6 @@ mod tests {
                 .runtime_deps[0]
                 .bsr()
         );
-        // Lets check the subset
         assert!(matches!(
             &l.get(l.by_name("top build").next().unwrap()).unwrap().runtime_deps[1].clone(),
             builds::RuntimeDep::Subset(builds::SubsetInput {
@@ -1041,10 +992,6 @@ mod tests {
         );
     }
 
-    /// A layer whose `minimal.toml` still names the pre-v0.5.0 `harness` key
-    /// is refused at load; when that layer was fetched from a repository,
-    /// the refusal must say which file, which repo, which rev — not just a
-    /// bare key name that gives nothing to go re-pin.
     #[test]
     fn harness_key_in_repo_layer_names_file_and_source() {
         let dir = tempfile::tempdir().unwrap();
@@ -1075,8 +1022,6 @@ mod tests {
         assert!(msg.contains("update or re-pin this layer"), "{msg}");
     }
 
-    /// A layer URL may carry credentials (`https://user:token@host/…`); the
-    /// refusal names the repository without repeating them.
     #[test]
     fn harness_key_in_repo_layer_omits_url_credentials() {
         let dir = tempfile::tempdir().unwrap();
@@ -1105,8 +1050,6 @@ mod tests {
         assert!(!msg.contains("robot:"), "{msg}");
     }
 
-    /// Userinfo, query string and fragment are all dropped, wherever the
-    /// authority ends; a URL carrying none of them passes through unchanged.
     #[test]
     fn without_credentials_drops_userinfo_query_and_fragment() {
         for (url, want) in [
@@ -1128,8 +1071,6 @@ mod tests {
         }
     }
 
-    /// The same refusal for a layer loaded from a local directory stays
-    /// path-only: no repo URL, since there is none to name.
     #[test]
     fn harness_key_in_local_layer_names_file_only() {
         let dir = tempfile::tempdir().unwrap();

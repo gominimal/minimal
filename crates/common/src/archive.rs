@@ -8,21 +8,11 @@ use std::path::{Path, PathBuf, StripPrefixError};
 const ZSTD_LEVEL: i32 = 5;
 
 /// Cap on how many bytes an xz stream may decompress to before extraction.
-///
-/// Only the xz path needs this: it is the one compression arm that buffers the
-/// entire decompressed tar to disk up front (see `extract_compressed_tar`).
-/// Sized to clear real upstream source tarballs — the largest in common use
-/// (LLVM, the kernel) land in the low single-digit GB uncompressed — while
-/// still bounding a hostile stream. Matches the order of magnitude of
-/// `MAX_PATCH_ENTRY_BYTES` / `MAX_UNPACK_INFLIGHT_BYTES` in `minimald::rpc`.
 const MAX_XZ_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// A [`Write`] wrapper that stops accepting bytes past a cap.
-///
-/// Reports the overflow via [`Self::overflowed`] rather than only through the
-/// `io::Error`, because `lzma_rs` wraps write errors in its own error type and
-/// the distinction between "the stream was malformed" and "the stream was too
-/// big" is worth keeping in the message the caller sees.
+/// `lzma_rs` wraps write errors in its own error type, so overflow is reported through
+/// [`Self::overflowed`] instead of only the `io::Error`.
 struct LimitedWriter<W> {
     inner: W,
     written: u64,
@@ -72,9 +62,7 @@ pub enum ArchiveError {
     IO(std::io::Error),
     StripPrefix(StripPrefixError),
     CompressionError(String),
-    /// A tar entry's path resolved outside the destination directory. Carries
-    /// the offending archive-relative path. (A symlink/hardlink whose *target*
-    /// escapes is skipped with a warning instead — see `extract_tar_impl`.)
+    /// A tar entry's path resolved outside the destination directory.
     PathTraversal(PathBuf),
     /// An xz stream decompressed past [`MAX_XZ_DECOMPRESSED_BYTES`].
     DecompressedTooLarge {
@@ -197,8 +185,6 @@ pub fn add_dir_to_tar<W: Write>(
             tar.append_dir(&tar_path, &path)?;
             add_dir_to_tar(tar, &path, &tar_path.to_string_lossy(), match_globs)?;
         } else {
-            // For files, only include them if there were no specified matchers,
-            // or something matched.
             let matched = match_globs
                 .as_ref()
                 .map(|gs| gs.is_match(&tar_path))
@@ -240,8 +226,8 @@ impl Compression {
     }
 }
 
-/// Extracts the given compressed tarball to the given destination directory, given
-/// decompression settings and any path to strip.
+/// Extracts the given compressed tarball to the given destination directory, stripping
+/// `strip_prefix` from entry paths.
 pub fn extract_compressed_tar<R: Read>(
     reader: R,
     compression: Compression,
@@ -259,22 +245,14 @@ pub fn extract_compressed_tar<R: Read>(
             extract_tar_impl(decoder, dest_dir, strip_prefix)
         }
         Compression::Xz => {
-            // The gzip/zstd/bz2 arms hand a streaming decoder straight to the
-            // tar reader, so their disk use is bounded by what the tar
-            // actually unpacks. `lzma_rs` exposes only a one-shot
-            // `xz_decompress(reader, writer)`, so this arm has to materialize
-            // the whole decompressed tar to a tempfile *before* extraction —
-            // and before any entry has been validated. Uncapped, that makes a
-            // few KB of hostile `.tar.xz` a disk-fill primitive. The cap turns
-            // it into a clean error.
+            // `lzma_rs` only offers a one-shot decompress, so this arm writes the whole tar to a
+            // tempfile before any entry is validated. The cap stops a small hostile archive from
+            // filling the disk.
             let mut decomp_buf =
                 LimitedWriter::new(tempfile::tempfile()?, MAX_XZ_DECOMPRESSED_BYTES);
-            // `lzma_rs` panics on some malformed streams: `backward_size + 1`
-            // in its xz footer check overflows at `u32::MAX` (decode/xz.rs).
-            // Release wraps it (overflow-checks off), but overflow-checked
-            // builds abort, violating this fn's never-panic contract. xz is the
-            // only pure-Rust arm; contain it rather than trust every lzma_rs
-            // edge case.
+            // `lzma_rs` panics on some malformed streams: `backward_size + 1` in its xz footer
+            // check overflows at `u32::MAX`, which aborts in overflow-checked builds. The panic is
+            // caught so this function never panics.
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 lzma_rs::xz_decompress(&mut std::io::BufReader::new(reader), &mut decomp_buf)
             }))
@@ -283,9 +261,8 @@ pub fn extract_compressed_tar<R: Read>(
                     "xz decoder panicked on malformed input".to_string(),
                 ))
             });
-            // Check the cap before the result: lzma_rs wraps our write error in
-            // its own type, and were it ever to swallow one, proceeding would
-            // extract a silently truncated tar.
+            // Check the cap first: `lzma_rs` wraps our write error and may swallow it, which would
+            // extract a truncated tar.
             if decomp_buf.overflowed {
                 return Err(ArchiveError::DecompressedTooLarge {
                     max: MAX_XZ_DECOMPRESSED_BYTES,
@@ -303,20 +280,14 @@ pub fn extract_compressed_tar<R: Read>(
     }
 }
 
-/// Lexically resolves `.` and `..` in a relative path without touching the
-/// filesystem, returning `None` if the path is absolute or escapes its own
-/// root (a `..` that would climb above the starting directory).
+/// Lexically resolves `.` and `..` in a relative path without touching the filesystem.
 ///
-/// This is the containment gate for prefix-stripped tar extraction: unlike
-/// [`Path::join`], it refuses entries and link targets that would resolve
-/// outside `dest_dir`.
-/// Public because more than one crate joins an untrusted relative path onto a
-/// root it must not escape. A second implementation is how this class of bug
-/// gets reintroduced — see the tar `strip_prefix` traversal (#651).
+/// Returns `None` if the path is absolute or a `..` would climb above the starting directory.
+/// Unlike [`Path::join`], this refuses entries and link targets that resolve outside `dest_dir`.
 ///
-/// Lexical only: it cannot see symlinks, so a caller that then touches the
-/// filesystem must *also* check the resolved path. This is necessary, not
-/// sufficient.
+/// Lexical only: it cannot see symlinks, so a caller that touches the filesystem must also check
+/// the resolved path. It is public so that crates joining an untrusted relative path onto a root
+/// share one check.
 pub fn normalize_within_root(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -335,8 +306,6 @@ pub fn normalize_within_root(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Extracts the tarball encoded in the given reader to the given directory,
-/// stripping the given prefix.
 fn extract_tar_impl<R: Read>(
     reader: R,
     dest_dir: &Path,
@@ -344,15 +313,8 @@ fn extract_tar_impl<R: Read>(
 ) -> Result<(), ArchiveError> {
     let mut archive = tar::Archive::new(reader);
 
-    // Every archive goes through this loop, with or without a prefix to strip.
-    // It used to be the `strip_prefix.is_some()` branch, with `None` handled by
-    // a bare `Archive::unpack` — but that delegated link handling to `tar`,
-    // which writes link targets verbatim, so an escaping symlink was rejected
-    // with a prefix set and created without one. Same bytes, same threat,
-    // opposite outcome; found by the `archive_extract` fuzz target. Callers
-    // reach the `None` path with untrusted input (a package source that
-    // declares no `strip_prefix`, remote-cache artifacts), so the checks below
-    // have to cover it too.
+    // Every archive goes through this loop, with or without a prefix to strip, because
+    // `Archive::unpack` writes link targets verbatim and the input is untrusted either way.
     for entry in archive.entries()? {
         let mut entry = entry?;
         let p = entry.path()?;
@@ -364,34 +326,19 @@ fn extract_tar_impl<R: Read>(
             None => p.into_owned(),
         };
 
-        // `Path::join` lets an entry named `../../x` (or an absolute path)
-        // escape `dest_dir`, and `Entry::unpack` does not contain the write.
-        // Reject any entry that resolves outside the destination tree before
-        // touching the filesystem.
+        // `Path::join` lets `../../x` or an absolute path escape `dest_dir`, and `Entry::unpack`
+        // does not contain the write.
         let safe_path = normalize_within_root(&stripped)
             .ok_or_else(|| ArchiveError::PathTraversal(stripped.clone()))?;
 
-        // A symlink/hardlink whose target escapes the tree would let a
-        // subsequent entry be written through it to an arbitrary location
-        // (target is relative to the link's own directory for a symlink,
-        // to the destination root for a hardlink). SKIP such a link rather
-        // than abort: never creating it defeats the write-through vector (a
-        // later entry resolves to a contained regular path instead), while
-        // legitimate upstream tarballs that ship escaping symlinks in test
-        // fixtures (next.js, syft) still extract. The entry-path escape
-        // above stays a hard error — a file writing to `../x` has no benign
-        // form.
+        // A link whose target escapes the tree would let a later entry be written through it.
+        // Such links are skipped instead of failing, because upstream tarballs ship them in test
+        // fixtures. The target is relative to the link's directory for a symlink and to `dest_dir`
+        // for a hardlink.
         let entry_type = entry.header().entry_type();
-        // For a hardlink we must ALSO create the link ourselves (below): the
-        // check here is necessary but not sufficient, because `Entry::unpack`
-        // calls `fields.unpack(None, ..)`, and tar's `target_base: None` arm
-        // uses the link name verbatim — resolving it against the **process
-        // CWD**, not `dest_dir`. (`Archive::unpack` avoids this by routing
-        // through `unpack_in`, which passes `Some(dst)` and validates.) So a
-        // target like `etc/shadow` passes this check and then hardlinks the
-        // real `/etc/shadow` into the destination, sharing the inode — an
-        // escape no path-based containment can see. tar's own source comments
-        // on exactly this asymmetry between symlinks and hardlinks.
+        // A hardlink also needs the explicit creation below. `Entry::unpack` passes `target_base:
+        // None` to tar, which resolves the link name against the process CWD, so `etc/shadow` would
+        // link the real `/etc/shadow` into the destination. No path check can see that.
         let mut hardlink_src: Option<PathBuf> = None;
         if (entry_type.is_symlink() || entry_type.is_hard_link())
             && let Some(target) = entry.link_name()?
@@ -417,8 +364,7 @@ fn extract_tar_impl<R: Read>(
             }
         }
 
-        // Ensure any containing directory exists - most tarballs are good about ordering directory entries
-        // ahead of files within them, but not all.
+        // Not every tarball lists a directory entry before the files in it.
         if let Some(dirs) = safe_path.parent()
             && !dirs.as_os_str().is_empty()
         {
@@ -428,18 +374,13 @@ fn extract_tar_impl<R: Read>(
             }
         }
 
-        // Hardlinks: create explicitly, anchored to `dest_dir`, so the target
-        // is the one we validated rather than a CWD-relative path. Mirrors
-        // what `unpack_in`'s `target_base: Some(dst)` arm does.
         if let Some(rel_src) = hardlink_src {
             let link_src = dest_dir.join(&rel_src);
             match std::fs::hard_link(&link_src, dest_dir.join(&safe_path)) {
                 Ok(()) => {}
                 Err(e) => {
-                    // Most often the target has not been extracted yet (or is
-                    // absent from the archive). Skip, consistent with the
-                    // escaping-link policy above: a missing link is benign,
-                    // and aborting would reject tarballs that extract fine.
+                    // The target is often not extracted yet or absent from the archive. Like an
+                    // escaping link, this is skipped instead of aborting.
                     tracing::warn!(
                         entry = %stripped.display(),
                         target = %rel_src.display(),
@@ -451,11 +392,9 @@ fn extract_tar_impl<R: Read>(
             continue;
         }
 
-        // `Entry::unpack` is disallowed workspace-wide because it resolves
-        // hardlink targets against the process CWD; here it is only reached
-        // after the hardlink interception above, so every entry that survives
-        // to this call is a regular file, a directory, or a symlink whose
-        // target was checked.
+        // `Entry::unpack` is disallowed workspace-wide because it resolves hardlink targets against
+        // the process CWD. Hardlinks were handled above, so only files, directories and checked
+        // symlinks reach it.
         #[expect(clippy::disallowed_methods)]
         if let tar::Unpacked::File(f) = entry.unpack(dest_dir.join(&safe_path))? {
             f.sync_all()?;
@@ -496,12 +435,10 @@ mod tests {
     fn extract_uncompressed_tar() -> Result<(), ArchiveError> {
         let extract_dir = tempfile::tempdir().unwrap();
 
-        // Create a simple tar archive in memory
         let mut tar_data = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_data);
 
-            // Add a file
             let content = b"Hello, World!";
             let mut header = tar::Header::new_gnu();
             header.set_path("test.txt").unwrap();
@@ -512,10 +449,8 @@ mod tests {
             builder.finish().unwrap();
         }
 
-        // Extract the tar
         extract_compressed_tar(&tar_data[..], Compression::None, extract_dir.path(), None)?;
 
-        // Verify the extracted file
         let extracted_path = extract_dir.path().join("test.txt");
         assert!(extracted_path.exists());
         let contents = std::fs::read_to_string(extracted_path).unwrap();
@@ -528,12 +463,10 @@ mod tests {
     fn extract_with_prefix() -> Result<(), ArchiveError> {
         let extract_dir = tempfile::tempdir().unwrap();
 
-        // Create a tar archive with a prefix directory
         let mut tar_data = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_data);
 
-            // Add directory entries
             let mut dir_header = tar::Header::new_gnu();
             dir_header.set_path("prefix/").unwrap();
             dir_header.set_size(0);
@@ -550,7 +483,6 @@ mod tests {
             subdir_header.set_cksum();
             builder.append(&subdir_header, &[][..]).unwrap();
 
-            // Add file
             let content = b"Test content";
             let mut header = tar::Header::new_gnu();
             header.set_path("prefix/subdir/file.txt").unwrap();
@@ -562,7 +494,6 @@ mod tests {
             builder.finish().unwrap();
         }
 
-        // Extract with prefix stripping
         extract_compressed_tar(
             &tar_data[..],
             Compression::None,
@@ -570,13 +501,11 @@ mod tests {
             Some(&"prefix".to_string()),
         )?;
 
-        // Verify the file was extracted without the prefix
         let extracted_path = extract_dir.path().join("subdir/file.txt");
         assert!(extracted_path.exists());
         let contents = std::fs::read_to_string(extracted_path).unwrap();
         assert_eq!(contents, "Test content");
 
-        // Verify the prefix directory doesn't exist
         assert!(!extract_dir.path().join("prefix").exists());
 
         Ok(())
@@ -586,10 +515,8 @@ mod tests {
     fn extract_rejects_parent_dir_traversal() {
         let extract_dir = tempfile::tempdir().unwrap();
 
-        // A malicious upstream tarball whose entry escapes the strip prefix.
-        // The tar *writer* refuses a `..` path via `set_path`, so write the
-        // header name field directly — exactly what a hand-crafted archive
-        // (e.g. GNU tar `--absolute-names`) produces.
+        // The tar writer refuses a `..` path via `set_path`, so write the header name field
+        // directly.
         let mut tar_data = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_data);
@@ -616,7 +543,6 @@ mod tests {
             matches!(err, ArchiveError::PathTraversal(_)),
             "expected PathTraversal, got {err:?}"
         );
-        // Nothing was written outside the destination.
         assert!(
             !extract_dir
                 .path()
@@ -631,9 +557,6 @@ mod tests {
     fn extract_skips_escaping_symlink() -> Result<(), ArchiveError> {
         let extract_dir = tempfile::tempdir().unwrap();
 
-        // A symlink pointing outside the tree (as legit upstream test fixtures
-        // ship). We SKIP it rather than abort the extraction, and the other
-        // entries still land.
         let mut tar_data = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_data);
@@ -663,10 +586,8 @@ mod tests {
             Some(&"prefix".to_string()),
         )?;
 
-        // The escaping symlink was skipped, not created (symlink_metadata sees
-        // even a dangling link, so this is a real "does not exist" check).
+        // `symlink_metadata` sees even a dangling link.
         assert!(extract_dir.path().join("link").symlink_metadata().is_err());
-        // The rest of the archive extracted fine.
         assert_eq!(
             std::fs::read_to_string(extract_dir.path().join("keep.txt")).unwrap(),
             "ok"
@@ -678,9 +599,6 @@ mod tests {
     fn skipping_escaping_symlink_still_contains_write_through() -> Result<(), ArchiveError> {
         let extract_dir = tempfile::tempdir().unwrap();
 
-        // The tar-slip vector: an escaping symlink followed by a write *through*
-        // it. Because the link is skipped (never created), the follow-up write
-        // resolves to a contained regular path under dest_dir — not `/etc`.
         let mut tar_data = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_data);
@@ -710,8 +628,6 @@ mod tests {
             Some(&"prefix".to_string()),
         )?;
 
-        // The write landed contained (dest/link/passwd), NOT through an escaping
-        // symlink to some /etc/passwd outside the tree.
         assert_eq!(
             std::fs::read_to_string(extract_dir.path().join("link/passwd")).unwrap(),
             "pwned"
@@ -720,9 +636,8 @@ mod tests {
         Ok(())
     }
 
-    /// Builds a tarball carrying an escaping symlink, and optionally a write
-    /// *through* it. Entry paths are prefixed so the same bytes can be
-    /// extracted with `strip_prefix: Some("prefix")` or with `None`.
+    /// Builds a tarball with an escaping symlink and optionally a write through it, under
+    /// `prefix/`.
     fn escaping_symlink_tar(write_through: bool) -> Vec<u8> {
         let mut tar_data = Vec::new();
         let mut builder = tar::Builder::new(&mut tar_data);
@@ -749,32 +664,17 @@ mod tests {
         tar_data
     }
 
-    /// Regression: a hardlink entry must resolve against `dest_dir`, never the
-    /// process CWD.
+    /// A hardlink entry must resolve against `dest_dir`, never the process CWD.
     ///
-    /// `Entry::unpack` calls `fields.unpack(None, ..)`, and tar's
-    /// `target_base: None` arm uses the link name verbatim — so a target like
-    /// `etc/passwd` hardlinks the *real* file (relative to CWD) into the
-    /// destination, sharing its inode. That is an escape no path-based
-    /// containment can detect, because the resulting path really is inside the
-    /// root. `Archive::unpack` never had this hole (it routes through
-    /// `unpack_in`, which passes `Some(dst)`), so unifying both branches onto
-    /// the per-entry loop is what exposed it.
-    ///
-    /// The fuzz oracle is structurally blind here too: it asserts *path*
-    /// containment, and this escape has a contained path.
+    /// The fuzz oracle cannot see this escape, because it checks path containment and the resulting
+    /// path is contained.
     #[test]
     fn extract_hardlink_does_not_escape_via_cwd() -> Result<(), ArchiveError> {
         use std::os::unix::fs::MetadataExt;
 
-        // Deliberately does NOT touch the process CWD: `set_current_dir` is
-        // global, and cargo runs tests on parallel threads in one process, so
-        // mutating it would race every other test that uses a relative path.
-        //
-        // Instead use the CWD cargo already provides — the crate root — where
-        // `Cargo.toml` is a real file reachable by a *relative* name. That is
-        // precisely the daemon's situation: its CWD is `/`, so `etc/shadow` is
-        // a live relative path from there.
+        // Do not change the process CWD: `set_current_dir` is global and tests run on parallel
+        // threads. Cargo runs tests in the crate root, where `Cargo.toml` is reachable by a
+        // relative name, as `etc/shadow` is from the daemon's CWD of `/`.
         let victim = Path::new("Cargo.toml");
         assert!(
             victim.exists(),
@@ -788,8 +688,6 @@ mod tests {
             let mut link = tar::Header::new_gnu();
             link.set_entry_type(tar::EntryType::Link);
             link.set_path("loot").unwrap();
-            // Normalizes cleanly, so the containment check passes it. The
-            // danger is entirely in what it gets resolved *against*.
             link.set_link_name("Cargo.toml").unwrap();
             link.set_size(0);
             link.set_cksum();
@@ -800,9 +698,7 @@ mod tests {
         let extract_dir = tempfile::tempdir().unwrap();
         extract_compressed_tar(&tar_data[..], Compression::None, extract_dir.path(), None)?;
 
-        // Assert through the INODE, not the contents: a hardlink escape has a
-        // perfectly contained path, so only identity distinguishes it. No
-        // `unwrap_or_default()` — a read failure must not read as success.
+        // Compare inodes: a hardlink escape has a contained path, so only identity shows it.
         let loot = extract_dir.path().join("loot");
         if let Ok(loot_meta) = std::fs::metadata(&loot) {
             assert!(
@@ -815,15 +711,7 @@ mod tests {
         Ok(())
     }
 
-    /// Regression: the escaping-symlink defense must not depend on
-    /// `strip_prefix` being set.
-    ///
-    /// Found by the `archive_extract` fuzz target. `extract_skips_escaping_symlink`
-    /// covers `strip_prefix: Some(..)`, which runs the per-entry loop with its
-    /// `link_name` check. `None` took the `else` branch — a bare
-    /// `tar::Archive::unpack`, which writes link targets verbatim — so the
-    /// identical tarball produced an escaping symlink on disk. Same bytes,
-    /// same threat, opposite outcome.
+    /// The escaping-symlink defense must not depend on `strip_prefix` being set.
     #[test]
     fn extract_without_strip_prefix_skips_escaping_symlink() -> Result<(), ArchiveError> {
         let extract_dir = tempfile::tempdir().unwrap();
@@ -835,8 +723,6 @@ mod tests {
             None,
         )?;
 
-        // symlink_metadata sees even a dangling link, so this is a real
-        // "was never created" check.
         assert!(
             extract_dir
                 .path()
@@ -854,8 +740,6 @@ mod tests {
     fn extract_without_strip_prefix_contains_write_through() -> Result<(), ArchiveError> {
         let extract_dir = tempfile::tempdir().unwrap();
 
-        // Extraction may legitimately fail here; what must never happen is a
-        // write escaping the tree.
         let _ = extract_compressed_tar(
             &escaping_symlink_tar(true)[..],
             Compression::None,
@@ -863,11 +747,8 @@ mod tests {
             None,
         );
 
-        // The defence is that the escaping link is never created: with no link
-        // present, the follow-up entry writes into a real directory inside the
-        // tree. Assert that directly — it is deterministic, unlike probing for
-        // the escaped file, which may resolve to a system path we could not
-        // have written to anyway (so its absence would prove nothing).
+        // Assert the link was never created. Probing for the escaped file proves nothing, because
+        // it may resolve to a path we could not have written anyway.
         let link = extract_dir.path().join("prefix/link");
         assert!(
             link.symlink_metadata()
@@ -876,11 +757,6 @@ mod tests {
             "escaping symlink was created; a later entry could write through it",
         );
 
-        // Belt and braces: nothing landed where the link *would* have resolved
-        // to. The link lives at `prefix/link`, so its target is relative to
-        // `prefix/` — the previous version of this check was one level too
-        // high. A read error is the expected, good case and is spelled out
-        // rather than coerced to "" by `unwrap_or_default`.
         let escaped = extract_dir
             .path()
             .join("prefix")
@@ -891,10 +767,8 @@ mod tests {
         Ok(())
     }
 
-    /// The xz arm's disk bound. Driving the real
-    /// [`MAX_XZ_DECOMPRESSED_BYTES`] through `xz_decompress` would mean
-    /// generating gigabytes, so the cap is tested where it actually lives —
-    /// the writer — and wired into the xz arm by construction.
+    /// The cap is tested on the writer, because driving the real cap through `xz_decompress` would
+    /// need gigabytes.
     #[test]
     fn limited_writer_stops_at_cap() {
         use std::io::Write as _;
@@ -907,13 +781,10 @@ mod tests {
         let err = w.write(b"9").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(w.overflowed);
-        // Nothing past the cap reached the inner writer.
         assert_eq!(w.into_inner(), b"12345678");
     }
 
-    /// A single write larger than the whole cap is rejected outright rather
-    /// than partially accepted — decompressors hand over big buffers, and a
-    /// short write would let the stream continue past the bound.
+    /// A single write larger than the whole cap is rejected outright, not partially accepted.
     #[test]
     fn limited_writer_rejects_oversized_single_write() {
         use std::io::Write as _;
@@ -924,11 +795,8 @@ mod tests {
         assert!(w.into_inner().is_empty());
     }
 
-    /// A malformed xz stream must yield an `ArchiveError`, not a panic (the
-    /// `catch_unwind` guard in `extract_compressed_tar`). Fixture is the
-    /// fuzz-produced overflow stream, minus its two control bytes. The fuzz
-    /// target can't assert this — `libfuzzer-sys`'s panic hook aborts before
-    /// `catch_unwind` runs — so it's proved here.
+    /// A malformed xz stream must yield an `ArchiveError`, not a panic. The fuzz target cannot
+    /// assert this, because the `libfuzzer-sys` panic hook aborts before `catch_unwind` runs.
     #[test]
     fn extract_xz_panic_is_contained() {
         let stream = include_bytes!("../tests/data/xz_backward_size_overflow.tar.xz");
@@ -946,7 +814,6 @@ mod tests {
     fn extract_allows_in_tree_symlink() -> Result<(), ArchiveError> {
         let extract_dir = tempfile::tempdir().unwrap();
 
-        // A relative symlink that stays within the extracted tree is fine.
         let mut tar_data = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_data);
@@ -975,7 +842,6 @@ mod tests {
     fn extract_gzip_tar() -> Result<(), ArchiveError> {
         let extract_dir = tempfile::tempdir().unwrap();
 
-        // Create a gzipped tar archive
         let mut compressed_data = Vec::new();
         {
             let encoder =
@@ -992,7 +858,6 @@ mod tests {
             builder.into_inner().unwrap().finish().unwrap();
         }
 
-        // Extract the gzipped tar
         extract_compressed_tar(
             &compressed_data[..],
             Compression::Gzip,
@@ -1000,7 +865,6 @@ mod tests {
             None,
         )?;
 
-        // Verify extraction
         let extracted_path = extract_dir.path().join("compressed.txt");
         assert!(extracted_path.exists());
         let contents = std::fs::read_to_string(extracted_path).unwrap();
@@ -1013,18 +877,14 @@ mod tests {
     fn compress_dir() -> std::io::Result<()> {
         let temp_dir = tempfile::tempdir()?;
 
-        // Create some test files
         std::fs::write(temp_dir.path().join("file1.txt"), b"Content 1")?;
         std::fs::create_dir(temp_dir.path().join("subdir"))?;
         std::fs::write(temp_dir.path().join("subdir/file2.txt"), b"Content 2")?;
 
-        // Compress the directory
         let (mut compressed_file, hash) = super::compress_dir(temp_dir.path(), None, &None)?;
 
-        // Verify we got a hash
         assert_eq!(hash.len(), 32);
 
-        // Verify we can read the compressed data
         let mut buffer = Vec::new();
         compressed_file.read_to_end(&mut buffer)?;
         assert!(!buffer.is_empty());

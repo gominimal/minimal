@@ -289,7 +289,6 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         shared_hnd: &mut SharedHandle<Self>,
         _state_hnd: &mut StateHandle<Self>,
     ) -> Result<Self::Artifact, Error> {
-        // Check local cache
         {
             let s = shared_hnd.inner().read().await;
             let cache_res = s.cache.read_dir(&spec_hash);
@@ -332,12 +331,9 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                             ..Default::default()
                         },
                     ))),
-                    // A dangling index hit: the index lists an artifact the
-                    // store no longer has. rcache has logged it
-                    // (`kind = "dangling_hit"`); it is a miss, not a failure,
-                    // but this deliverable is a cache fill with no build to
-                    // fall back on, so the orchestrator hands the spec back
-                    // for a re-plan that treats it as uncached.
+                    // The index lists an artifact the store no longer has, and rcache has already
+                    // logged it. This deliverable is a cache fill with no build to fall back on,
+                    // so the spec goes back for a re-plan that treats it as uncached.
                     Err(rcache::Error::NotFound { .. }) => Err(Error::DanglingCacheHit(vec![bsr])),
                     Err(e) => Err(Error::Other(anyhow::anyhow!("{}: {e}", build.name))),
                 }
@@ -417,8 +413,6 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
 
 impl<SF: SourceFetcher> LocalBackend<SF> {
     /// Creates a new orchestrator for local builds.
-    // Left positional: one call site (mctx), so a params struct would be
-    // single-use ceremony.
     #[allow(clippy::too_many_arguments)]
     pub fn new_orchestrator(
         output_base: PathBuf,

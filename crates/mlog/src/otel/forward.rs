@@ -1,15 +1,9 @@
-//! The guest daemon's forward path: inside a microVM the
-//! daemon has no network for telemetry, so each finished span and log record
-//! is handed, as the spool's OTLP-JSON line, to a sender the daemon runs
-//! (`minimald::telemetry_forward`), which ships it to the VM host over vsock. The host's
-//! `minvmd` receives the lines and exports them under the host's switches
-//! ([`super::forward_request`]). `MINIMAL_OTEL_FORWARD=vsock:<port>` on the
-//! boot line turns the path on; no OTLP exporter is built beside it.
+//! Hands each finished span and log record, as the spool's OTLP-JSON line, to a bounded queue
+//! that the daemon's sender ships to the VM host over vsock.
 //!
-//! Bounded and lossy by design: the queue holds at most [`QUEUE_LINES`]
-//! lines, a full queue drops the newest record and counts it, and nothing on
-//! the daemon's request paths waits on the host. The spool is written by its
-//! own processors first and is never affected.
+//! The queue holds at most [`QUEUE_LINES`] lines. A full queue drops the newest record and counts
+//! it, and nothing on the daemon's request paths waits on the host. The spool is written by its
+//! own processors and is unaffected by the queue.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,15 +21,12 @@ use super::spool::{log_line, resource_json, span_line};
 /// The variable that turns the forward path on: `vsock:<port>`.
 pub const FORWARD_ENV: &str = "MINIMAL_OTEL_FORWARD";
 
-/// Lines the queue holds before it drops. At ~1 KiB a line that is about
-/// a megabyte of records in flight while the host is slow.
+/// Lines the queue holds before it drops. At about 1 KiB a line, that is about a megabyte.
 pub const QUEUE_LINES: usize = 1024;
 
-/// The longest line one frame carries, on both ends of the channel: the
-/// host's receiver (`minvmd::guest_telemetry`) ends a connection on a longer
-/// frame, so the guest's sender (`minimald::telemetry_forward`) drops and
-/// counts a longer record instead of sending it. A spool line is a few
-/// hundred bytes; a record this big is not one worth a reconnect.
+/// The longest line one frame carries. The host's receiver (`minvmd::guest_telemetry`) ends the
+/// connection on a longer frame, so the guest's sender (`minimald::telemetry_forward`) drops and
+/// counts a longer record instead.
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 
 /// Where `MINIMAL_OTEL_FORWARD` sends the records.
@@ -49,8 +40,8 @@ pub enum Destination {
 }
 
 impl Destination {
-    /// The destination `value` spells (`vsock:<port>`, the port a decimal
-    /// `u32` other than 0 and the kernel's "any" value), or `None`.
+    /// The destination `value` spells, `vsock:<port>` with a decimal port other than 0 and
+    /// `u32::MAX` (the kernel's "any" value), or `None`.
     pub fn parse(value: &str) -> Option<Self> {
         let port = value.strip_prefix("vsock:")?;
         if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
@@ -78,8 +69,6 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    /// Queue `line`, or drop it and count the drop when the queue is full
-    /// or nobody reads it any more.
     fn push(&self, line: String) {
         match self.tx.try_send(line) {
             Ok(()) => {
@@ -92,15 +81,13 @@ impl Queue {
     }
 }
 
-/// This process's queue, once [`install`] made one; `None` after an `init`
-/// that forwards nothing.
+/// `None` after an `init` that forwards nothing.
 static QUEUE: OnceLock<Option<Arc<Queue>>> = OnceLock::new();
 
 /// The reading end, held until the daemon's sender takes it.
 static RECEIVER: Mutex<Option<Receiver<String>>> = Mutex::new(None);
 
-/// Make this process's queue (once). The processors write into it; the
-/// daemon takes the reading end with [`take_receiver`].
+/// Makes this process's queue once. The daemon takes the reading end with [`take_receiver`].
 pub(crate) fn install() -> Arc<Queue> {
     let q = QUEUE.get_or_init(|| {
         let (tx, rx) = sync_channel(QUEUE_LINES);
@@ -113,9 +100,7 @@ pub(crate) fn install() -> Arc<Queue> {
             dropped: AtomicU64::new(0),
         }))
     });
-    // `install` is the one writer and always stores `Some`; a `None` here
-    // means `mark_absent` ran first, which `init` never does after an
-    // install. Either way a fresh queue nobody reads is a safe answer.
+    // `None` means `mark_absent` ran first. A fresh queue nobody reads is a safe answer.
     q.clone().unwrap_or_else(|| {
         let (tx, _rx) = sync_channel(QUEUE_LINES);
         Arc::new(Queue {
@@ -126,8 +111,7 @@ pub(crate) fn install() -> Arc<Queue> {
     })
 }
 
-/// Record that this process forwards nothing, so [`take_receiver`] answers
-/// `None` at once.
+/// Records that this process forwards nothing, so [`take_receiver`] answers `None`.
 pub(crate) fn mark_absent() {
     #[expect(
         clippy::let_underscore_must_use,
@@ -136,15 +120,13 @@ pub(crate) fn mark_absent() {
     let _ = QUEUE.set(None);
 }
 
-/// The reading end of the forward queue, once per process: `Some` for the
-/// first caller after an `init` that forwards, `None` otherwise. The caller
-/// owns the delivery from here (the vsock sender in `minimald::telemetry_forward`).
+/// The reading end of the forward queue: `Some` for the first caller after an `init` that
+/// forwards, `None` otherwise.
 pub fn take_receiver() -> Option<Receiver<String>> {
     RECEIVER.lock().ok().and_then(|mut slot| slot.take())
 }
 
-/// Records accepted into the queue so far; with the sender's own count of
-/// what it took, a shutdown can wait for the queue to drain.
+/// Records accepted into the queue so far.
 pub fn queued() -> u64 {
     QUEUE
         .get()
@@ -232,10 +214,8 @@ impl LogProcessor for ForwardLogs {
     }
 }
 
-/// The OTLP request a forwarded line is: which signal, by its one top-level
-/// key. The spool writes exactly these two shapes ([`span_line`],
-/// [`log_line`]), so a reader that classifies by prefix and suffix reads
-/// what the writer wrote and nothing else.
+/// The signal of a forwarded line, named by its one top-level key. The spool writes exactly
+/// these two shapes ([`span_line`], [`log_line`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Signal {
     /// An `ExportTraceServiceRequest`.
@@ -262,8 +242,7 @@ impl Signal {
     }
 }
 
-/// The signal `line` is a request for, by the shape the spool writes
-/// (`{"<key>":[` ... `]}`), or `None` for anything else. Shape only: the
+/// The signal `line` is a request for, by the shape `{"<key>":[` ... `]}`, or `None`. The
 /// receiver runs a strict JSON parse before this.
 pub fn classify_line(line: &str) -> Option<Signal> {
     [Signal::Traces, Signal::Logs]
@@ -271,8 +250,6 @@ pub fn classify_line(line: &str) -> Option<Signal> {
         .find(|s| strip_request(line, *s).is_some())
 }
 
-/// The elements of `line`'s top-level array, as text, when `line` has the
-/// spool's shape for `signal`.
 fn strip_request(line: &str, signal: Signal) -> Option<&str> {
     let line = line.trim_end_matches(['\n', '\r']);
     let inner = line

@@ -1,33 +1,14 @@
 //! The exec-channel command vocabulary.
 //!
-//! SSH's `exec` request carries exactly one string (RFC 4254 §5.2), so every
-//! form a client can ask for has to fit in it. This module is that encoding,
-//! defined once and shared: clients build the string here, the daemon parses it
-//! here, and neither can drift from the other.
+//! SSH's `exec` request carries exactly one string (RFC 4254 §5.2), so every form a client can ask
+//! for is encoded in it. Clients build the string here and the daemon parses it here.
 //!
-//! # Why the requests are tagged
+//! A request reaches the daemon only by naming a form explicitly. Anything untagged belongs to the
+//! session, so a session command such as `min --version` is never claimed by the daemon. ssh joins
+//! its trailing arguments with single spaces and the far side re-splits them, so
+//! [`ExecRequest::Argv`] carries its words as JSON data.
 //!
-//! The daemon used to decide what a request meant by *looking at* the string —
-//! anything starting with `min ` was one of its own commands, everything else
-//! was a shell command for the session. That conflated three different things
-//! in one untagged string, and both failure modes were real:
-//!
-//! * A session command was stolen. `min --version` names the session's own
-//!   `min` binary, but the daemon claimed the prefix and refused it, so the
-//!   binary was simply unreachable through exec.
-//! * An argv could not be sent at all. ssh has no argv on the wire — it joins
-//!   its trailing arguments with single spaces and the far side reshells the
-//!   result — so `sh -c 'echo A B C'` arrived as `sh -c echo A B C` and `A`
-//!   became `sh`'s `$0`. Quoting the words on the client
-//!   fixed the splitting but broke the `min ` sniffing, because both read the
-//!   same bytes.
-//!
-//! Tagging separates them. A request reaches the daemon only by naming a form
-//! explicitly, [`ExecRequest::Argv`] carries its words as data rather than as a
-//! line for some shell to re-split, and — the rule that makes the hijack
-//! impossible — **anything untagged belongs to the session**.
-//!
-//! # The forms
+//! The forms:
 //!
 //! ```text
 //! min://shell <command>          run <command> with the session's shell
@@ -60,30 +41,24 @@ use serde::{Deserialize, Serialize};
 /// not start with it is a shell command for the session, never a daemon one.
 pub const EXEC_SCHEME: &str = "min://";
 
-/// The exit code a command the daemon injects into a box ends with when the
-/// box stopped before the command started: the box's classifier leaf was
-/// gone when the injection tried to join it. The architecture's exit code
-/// for a box that is not running.
+/// The exit code a command the daemon injects into a box ends with when the box stopped before the
+/// command started: the box's classifier leaf was gone when the injection tried to join it.
 pub const INJECTION_BOX_STOPPED_EXIT: u8 = 2;
 
 /// The line an injection prints on its stderr when it ends with
 /// [`INJECTION_BOX_STOPPED_EXIT`]. `min box exec` reads it as a refusal.
 pub const INJECTION_BOX_STOPPED_TEXT: &str = "The box stopped before the command started.\n";
 
-/// The exit code of an exec whose box was removed before the command
-/// started: the daemon no longer has the box when it takes the request.
-/// The architecture's exit code for a box that is not found, as for a box
-/// that `min box rm` removed.
+/// The exit code of an exec whose box was removed before the command started.
 pub const BOX_REMOVED_EXIT: u8 = 4;
 
 /// The line the daemon answers an exec with when it ends with
 /// [`BOX_REMOVED_EXIT`]. `min box exec` reads it as a refusal.
 pub const BOX_REMOVED_TEXT: &str = "The box was removed before the command started.\n";
 
-/// The exit code a command the daemon injects into a box ends with when it
-/// cannot join the box's classifier leaf for any other reason: the box's
-/// network rules would not apply to it, so it never runs. The
-/// architecture's exit code for a refusal.
+/// The exit code a command the daemon injects into a box ends with when it cannot join the box's
+/// classifier leaf for any other reason. The box's network rules would not apply to it, so it
+/// never runs.
 pub const INJECTION_UNPLACED_EXIT: u8 = 5;
 
 /// The start of the line an injection prints on its stderr when it ends
@@ -93,35 +68,25 @@ pub const INJECTION_UNPLACED_TEXT: &str =
     "Did not run the command: the host could not apply the box's network rules to it";
 
 /// What a client asked the daemon to run on an exec channel.
-///
-/// Build one with the constructors below and render it with
-/// [`ExecRequest::encode`]; recover it with [`ExecRequest::parse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecRequest {
-    /// A command line for the session's shell, with its pipes, globs and
-    /// `$VAR` intact. The `ssh host '<cmd>'` form.
+    /// A command line for the session's shell, with its pipes, globs and `$VAR` intact.
     Shell(String),
-    /// An argv to exec directly in the session. No shell stands between these
-    /// words and the process, so nothing can re-split them.
+    /// An argv to exec directly in the session. No shell stands between these words and the
+    /// process, so nothing can re-split them.
     ///
-    /// Never empty — [`ExecRequest::parse`] rejects an empty argv rather than
-    /// handing the daemon a program-less request.
+    /// Never empty: [`ExecRequest::parse`] rejects an empty argv.
     Argv(Vec<String>),
-    /// Relay the run of a task box's command: the box's spec names
-    /// this task as its entry and the task's command as its entrypoint. The
-    /// daemon starts the entrypoint, relays its output and returns its exit
-    /// code. The task's arguments ride the entrypoint's argv. The
-    /// entrypoint starts in `cwd`. The box ends when its entrypoint returns
-    /// and keeps its record.
+    /// Relay the run of a task box's command. The daemon starts the box's entrypoint in `cwd`,
+    /// relays its output and returns its exit code. The box ends when the entrypoint returns and
+    /// keeps its record.
     TaskRun {
         /// The task name, as the client typed it; the daemon trims it.
         task: String,
-        /// Where the client was invoked, relative to the uploaded tree's
-        /// root: `sub/inner` for a run started in that subdirectory. A task
-        /// that declares `inherit_cwd` starts there. Empty when the client
-        /// ran from the root, or sent none — an older `min` — in which case
-        /// the task starts at the root, as before. Never absolute and never
-        /// holding a `..` component: [`ExecRequest::parse`] refuses both.
+        /// Where the client was invoked, relative to the uploaded tree's root, such as
+        /// `sub/inner`. A task that declares `inherit_cwd` starts there. Empty when the client ran
+        /// from the root or sent none. Never absolute and never holding a `..` component:
+        /// [`ExecRequest::parse`] refuses both.
         cwd: String,
     },
     /// Build packages against the session.
@@ -143,8 +108,7 @@ pub enum ExecRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecMode {
-    /// Stdio on the channel's pipes, for as long as the client stays. The
-    /// mode the older `min://argv` form always has.
+    /// Stdio on the channel's pipes, for as long as the client stays.
     #[default]
     Attached,
     /// A terminal the daemon allocates. The request returns the exec id at
@@ -170,8 +134,7 @@ impl ExecMode {
 /// The payload of [`ExecRequest::Exec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecSpec {
-    /// The argv to exec. Never empty: [`ExecRequest::parse`] refuses an
-    /// empty one.
+    /// The argv to exec. Never empty: [`ExecRequest::parse`] refuses an empty one.
     pub argv: Vec<String>,
     /// How the process meets its client. Attached when the payload names
     /// none.
@@ -226,28 +189,18 @@ impl fmt::Display for ExecId {
     }
 }
 
-/// Tag for [`ExecRequest::Shell`].
 const SHELL: &str = "shell";
-/// Tag for [`ExecRequest::Argv`].
 const ARGV: &str = "argv";
-/// Tag for [`ExecRequest::TaskRun`].
 const TASK_RUN: &str = "task/run";
-/// The payload marker a `min` from before T43 put in front of a task run's
-/// task name, asking the daemon to end the box with the run. Read
-/// only to refuse it ([`ExecParseError::OlderClient`]).
+/// The payload marker an older `min` put in front of a task run's task name. Read only to refuse
+/// it ([`ExecParseError::OlderClient`]).
 const TASK_RUN_OWNS_BOX: &str = "--owns-box ";
-/// Tag for [`ExecRequest::PackageBuild`].
 const PACKAGE_BUILD: &str = "package/build";
-/// Tag for [`ExecRequest::Check`].
 const CHECK: &str = "check";
 
-/// Tag for [`ExecRequest::Exec`].
 const EXEC: &str = "exec";
-/// Tag for [`ExecRequest::ExecAttach`].
 const EXEC_ATTACH: &str = "exec/attach";
-/// Tag for [`ExecRequest::ExecOutput`].
 const EXEC_OUTPUT: &str = "exec/output";
-/// Tag for [`ExecRequest::ExecWait`].
 const EXEC_WAIT: &str = "exec/wait";
 
 /// Every tag, for the error message that lists what the daemon accepts.
@@ -269,19 +222,16 @@ impl ExecRequest {
         match self {
             Self::Shell(cmd) => format!("{EXEC_SCHEME}{SHELL} {cmd}"),
             Self::Argv(words) => {
-                // JSON rather than a separator byte: argv strings reach `ssh`
-                // as process arguments, so the one delimiter that could never
-                // collide with the payload — NUL — is exactly the one that
-                // cannot survive `execve`. JSON has no such hole, and it keeps
-                // the daemon's `exec request` log line readable.
+                // JSON rather than a separator byte: argv strings reach `ssh` as process arguments,
+                // so NUL, the one delimiter that cannot collide with the payload, cannot survive
+                // `execve`.
                 let json = serde_json_lenient::to_string(words)
                     .expect("a Vec<String> always serializes to JSON");
                 format!("{EXEC_SCHEME}{ARGV} {json}")
             }
             Self::TaskRun { task, cwd } => {
-                // A non-empty cwd rides framed as `[task, [], cwd]`. The
-                // empty array is the slot where a `min` from before T43
-                // sent the task's arguments.
+                // A non-empty cwd rides framed as `[task, [], cwd]`. The empty array is the slot
+                // where older clients sent the task's arguments.
                 if cwd.is_empty() {
                     format!("{EXEC_SCHEME}{TASK_RUN} {task}")
                 } else {
@@ -304,26 +254,19 @@ impl ExecRequest {
         }
     }
 
-    /// Recover a request from its wire string.
-    ///
-    /// An untagged command is a [`ExecRequest::Shell`] for the session: the
-    /// daemon's own forms are reachable only by naming them, so no session
-    /// command can be mistaken for one.
+    /// Recovers a request from its wire string. An untagged command is a [`ExecRequest::Shell`]
+    /// for the session.
     ///
     /// # Errors
     ///
-    /// [`ExecParseError`] when the scheme is present but the tag is unknown,
-    /// or when an `argv` payload is not a JSON array of strings — both are a
-    /// client asking for something this daemon does not serve, which is worth
-    /// refusing rather than silently running in a shell.
+    /// [`ExecParseError`] when the scheme is present but the tag is unknown, or the payload is
+    /// malformed or in an older client's form.
     pub fn parse(command: &str) -> Result<Self, ExecParseError> {
         let Some(rest) = command.strip_prefix(EXEC_SCHEME) else {
             return Ok(Self::Shell(command.to_string()));
         };
 
-        // The tag runs to the first space; everything after it is the payload,
-        // verbatim. Splitting once (not on every space) is what lets a task
-        // name or a shell command keep its own spaces.
+        // Split once, not on every space, so a task name or shell command keeps its own spaces.
         let (tag, payload) = match rest.split_once(' ') {
             Some((tag, payload)) => (tag, payload),
             None => (rest, ""),
@@ -340,9 +283,7 @@ impl ExecRequest {
                 Ok(Self::Argv(words))
             }
             TASK_RUN => {
-                // A `min` from before T43 asked the daemon to run the task
-                // beside the box: it marked the run as owning its box, or
-                // sent the task's arguments on the request.
+                // An older `min` marked the run as owning its box or sent the task's arguments.
                 if payload.starts_with(TASK_RUN_OWNS_BOX) {
                     return Err(ExecParseError::OlderClient);
                 }
@@ -411,8 +352,7 @@ fn validate_task_cwd(cwd: &str) -> Result<(), ExecParseError> {
 /// Why an exec request naming the [`EXEC_SCHEME`] could not be understood.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecParseError {
-    /// The scheme was present but the tag after it is not one this daemon
-    /// serves — typically a newer client against an older daemon.
+    /// The tag after the scheme is not one this daemon serves, typically from a newer client.
     UnknownTag(String),
     /// The `argv` payload was not a JSON array of strings.
     Argv(String),
@@ -421,8 +361,7 @@ pub enum ExecParseError {
     /// The `task/run` cwd is absolute or has a `..` component, so it does
     /// not name a directory inside the uploaded tree.
     TaskCwd(String),
-    /// The `argv` payload was a well-formed but empty array, which names no
-    /// program to run.
+    /// The `argv` payload was an empty array, which names no program.
     EmptyArgv,
     /// The `exec` payload was not a JSON object with an `argv` array.
     ExecSpec(String),
@@ -430,9 +369,8 @@ pub enum ExecParseError {
     ZeroTimeout,
     /// The text that names an exec is not an exec id.
     ExecId(String),
-    /// A `task/run` request in the form a `min` from before T43 sent: it
-    /// marks the run as owning its box, or carries the task's arguments.
-    /// The daemon answers it with [`crate::older_client_skew_message`].
+    /// A `task/run` request that marks the run as owning its box or carries the task's arguments,
+    /// as an older `min` sent. The daemon answers it with [`crate::older_client_skew_message`].
     OlderClient,
 }
 
@@ -480,7 +418,6 @@ impl std::error::Error for ExecParseError {}
 mod tests {
     use super::*;
 
-    /// Every form survives the round trip it exists for.
     #[test]
     fn each_form_round_trips() {
         for req in [
@@ -499,9 +436,6 @@ mod tests {
 
     const AN_EXEC_ID: &str = "01928a3b-4c5d-7e6f-8a9b-0c1d2e3f4a5b";
 
-    /// BOX-149: the exec form carries its argv as words, its mode and its
-    /// own timeout, and each survives the round trip. A payload that names
-    /// no mode is attached with no timeout. The id forms carry a UUIDv7.
     #[test]
     fn exec_request_carries_mode_and_timeout() {
         for mode in [ExecMode::Attached, ExecMode::Tty, ExecMode::Detached] {
@@ -548,7 +482,6 @@ mod tests {
         ] {
             assert_eq!(ExecRequest::parse(&req.encode()), Ok(req));
         }
-        // A v4 UUID is not an exec id, and neither is a box name.
         for text in ["01928a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b", "my-box", ""] {
             assert_eq!(
                 ExecRequest::parse(&format!("min://exec/wait {text}")),
@@ -557,9 +490,6 @@ mod tests {
         }
     }
 
-    /// The bug this vocabulary exists for: the words arrive as data, so the
-    /// spaces inside `echo A B C` are part of one argument and no shell gets a
-    /// chance to re-split them.
     #[test]
     fn an_argv_keeps_words_that_contain_spaces_whole() {
         let req = ExecRequest::Argv(vec!["sh".into(), "-c".into(), "echo A B C".into()]);
@@ -569,8 +499,6 @@ mod tests {
         assert_eq!(back[2], "echo A B C");
     }
 
-    /// The hijack that used to make a session's own `min` unreachable: an
-    /// untagged command belongs to the session, however it happens to start.
     #[test]
     fn an_untagged_command_is_always_the_sessions() {
         for cmd in [
@@ -588,8 +516,6 @@ mod tests {
         }
     }
 
-    /// A payload keeps its own spaces: the tag is split off once, not on every
-    /// space, so a shell command and a multi-word arg list arrive intact.
     #[test]
     fn the_payload_keeps_its_spaces() {
         assert_eq!(
@@ -602,8 +528,6 @@ mod tests {
         );
     }
 
-    /// A tag with no payload at all — `min://check` — is the no-args form, not
-    /// a parse error.
     #[test]
     fn a_bare_tag_is_the_empty_payload() {
         assert_eq!(
@@ -612,10 +536,6 @@ mod tests {
         );
     }
 
-    /// The forms a `min` from before T43 sent, a run marked as owning its
-    /// box and a run that carries the task's arguments, are refused as an
-    /// older client. The bare form stays a task name, so a task named like
-    /// the marker, sent with no arguments, is still a task name.
     #[test]
     fn a_task_run_of_an_older_client_is_refused() {
         for wire in [
@@ -650,18 +570,14 @@ mod tests {
         ));
     }
 
-    /// A newer client's form against an older daemon is refused by name, so the
-    /// error can say which form was asked for.
     #[test]
     fn an_unknown_tag_is_refused_rather_than_shelled() {
         let err = ExecRequest::parse("min://teleport now").unwrap_err();
         assert_eq!(err, ExecParseError::UnknownTag("teleport".to_string()));
         assert!(err.to_string().contains("min://teleport"), "{err}");
-        // The message lists what this daemon does serve.
         assert!(err.to_string().contains("min://task/run"), "{err}");
     }
 
-    /// A malformed or program-less argv is refused rather than guessed at.
     #[test]
     fn a_broken_argv_payload_is_refused() {
         assert!(matches!(
@@ -674,8 +590,6 @@ mod tests {
         );
     }
 
-    /// Quotes, backslashes and newlines in an argument are payload, not syntax:
-    /// JSON carries them and the daemon gets the byte-exact word back.
     #[test]
     fn awkward_characters_survive_an_argv() {
         let nasty = vec![
@@ -690,10 +604,6 @@ mod tests {
         );
     }
 
-    /// A task run carries the invocation directory relative to the uploaded
-    /// tree, so a task declaring `inherit_cwd` can start there. A request
-    /// without one parses as the empty cwd, and a cwd that would leave the
-    /// tree is refused rather than run.
     #[test]
     fn a_task_run_round_trips_its_cwd() {
         let req = ExecRequest::TaskRun {
@@ -715,7 +625,6 @@ mod tests {
         };
         assert_eq!(cwd, "");
 
-        // A cwd that escapes the tree is refused.
         for bad in ["/etc", "..", "sub/../..", "sub/.."] {
             let wire = format!("min://task/run [\"ic\",[],\"{bad}\"]");
             assert_eq!(

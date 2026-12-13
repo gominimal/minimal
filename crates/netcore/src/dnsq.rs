@@ -1,14 +1,9 @@
 //! Whether a DNS query asks only about names in one zone.
 //!
-//! Layer 2 of the crate, a reader of bytes a guest chose. It uses modules of its own
-//! layer and of the layers below, and no other ([`crate`] lists them).
-//!
-//! A box that may reach nothing may still ask the resolver about a name in
-//! the box zone, which the resolver answers by itself whatever the type
-//! asked. A question for any other name is handed on to resolvers outside,
-//! and a question carries data in its name. So for such a box a datagram to
-//! the resolver is forwarded only when every question in it is for a name
-//! in the zone, and this module is the reading of the datagram that says so.
+//! The resolver answers a question for a name in the box zone by itself, whatever the type. A
+//! question for any other name is handed on to resolvers outside, and a question carries data in
+//! its name. So a datagram to the resolver from a box that may reach nothing is forwarded only
+//! when every question in it is for a name in the zone.
 //!
 //! It reads the header and the questions and nothing after them, and it reads
 //! them one way: a name is a run of plain labels ending in the root, with no
@@ -41,7 +36,7 @@
 //!
 //! Not here: that the resolver reads a question the way the wire format
 //! says, and that it answers every question for a name in the zone by
-//! itself, of any type. Both are assumptions with a probe (registry).
+//! itself, of any type. Both are assumptions with a probe.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

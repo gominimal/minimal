@@ -1,13 +1,4 @@
-//! Host power-state capture: sleep/wake history, shutdown cause, and kernel
-//! panic reports, so a bundle's timeline can interleave power transitions with
-//! connection events. A silently-dying long-lived stream (#788) has
-//! suspend/resume as its most plausible mundane explanation, and ruling that
-//! in or out previously meant asking the user to run `pmset -g log` by hand.
-//!
-//! The same question one step harder is "my Mac rebooted under it":
-//! that needs the shutdown cause and the panic report, not the sleep/wake
-//! lines, which is why the pmset capture keeps the restart events in their own
-//! bucket rather than letting a laptop's daily sleeps evict them.
+//! Host power-state capture: sleep/wake history, shutdown cause and kernel panic reports.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -23,39 +14,30 @@ use crate::manifest::Redaction;
 const POWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sleep/wake transitions kept from the (potentially huge) power log.
 const POWER_EVENTS_MAX: usize = 100;
-/// Journal lines read before filtering. The capture buffers the command's
-/// whole stdout, so the read is bounded at the source rather than after the
-/// fact; suspend/resume lines are sparse enough that the newest few thousand
-/// comfortably cover [`POWER_EVENTS_MAX`] transitions.
+/// Journal lines read before filtering. The capture buffers the command's whole stdout, so the
+/// read is bounded at the source. The newest few thousand lines cover [`POWER_EVENTS_MAX`]
+/// transitions.
 #[cfg(not(target_os = "macos"))]
 const JOURNAL_LINES_MAX: &str = "5000";
 
-/// Panic reports named in the capture. Only the newest is excerpted; the rest
-/// are listed so a reader can see whether this host panics repeatedly.
+/// Panic reports named in the capture. Only the newest is excerpted.
 const PANIC_REPORTS_LISTED: usize = 10;
 
-/// Bytes of the newest report's head searched for the panic string. A report
-/// carries it either as its opening line or as a field of the JSON header
-/// that precedes the backtrace, so the sentence always sits inside the first
-/// few KiB; the cap is what keeps a report written as one enormous line from
-/// being pulled into memory whole.
+/// Bytes of the newest report's head searched for the panic string, which a report always carries
+/// in its first few KiB. The cap keeps a report written as one enormous line from being read into
+/// memory whole.
 const PANIC_EXCERPT_BYTES: u64 = 8 * 1024;
 
-/// Bytes kept of the panic string itself. The `panic(cpu N caller …): …`
-/// sentence names the failing subsystem in far less than this; the cap bounds
-/// a report whose string runs on.
+/// Bytes kept of the panic string itself.
 const PANIC_STRING_MAX_BYTES: usize = 512;
 
-/// The last [`POWER_EVENTS_MAX`] of `events` — the whole slice when it is
-/// shorter. The full pmset/journal log runs to megabytes; only the tail of the
-/// state transitions carries current signal.
+/// The last [`POWER_EVENTS_MAX`] of `events`, or the whole slice when it is shorter.
 fn last_events<'a>(events: &'a [&'a str]) -> &'a [&'a str] {
     &events[events.len().saturating_sub(POWER_EVENTS_MAX)..]
 }
 
-/// `<dest>/power.txt`: recent sleep/wake transitions and, on macOS, the
-/// shutdown-cause and boot events that date a restart. Best-effort — a host
-/// without the tooling records why instead of failing the collector.
+/// Writes `<dest>/power.txt`: recent sleep/wake transitions and, on macOS, the shutdown-cause and
+/// boot events. A host without the tooling records why instead of failing.
 pub async fn power<W: BundleSink>(
     w: &mut BundleWriter<W>,
     dest: &str,
@@ -79,11 +61,6 @@ pub async fn power<W: BundleSink>(
                 let _ = writeln!(text, "(sysctl unavailable: {e})");
             }
         }
-        // The full pmset log is mostly assertion chatter; only the state-
-        // transition and restart lines carry signal. The two get independent
-        // caps: a laptop sleeps many times a day, so a shared cap would evict
-        // the restart lines — the ones a "my Mac rebooted" report turns on —
-        // while they were still the newest thing that mattered.
         match command_stdout("pmset", &["-g", "log"], POWER_TIMEOUT).await {
             Ok(out) => {
                 text.push_str(&pmset::sections(&out));
@@ -94,15 +71,10 @@ pub async fn power<W: BundleSink>(
         }
     }
 
-    // Linux (and any other unix): the journal's kernel messages are the only
-    // common source, and "PM: suspend entry/exit" avoids grepping the whole
-    // journal.
     #[cfg(not(target_os = "macos"))]
     {
-        // `-n` bounds the read at the source: `command_stdout` buffers all of
-        // stdout before returning, and a whole boot's kernel journal can run to
-        // many megabytes of which we keep 100 lines. `-n` yields the *newest*
-        // lines, which is the end we filter for anyway.
+        // `-n` bounds the read at the source because `command_stdout` buffers all of stdout. It
+        // yields the newest lines, which is the end that is filtered for.
         match command_stdout(
             "journalctl",
             &["-b", "-k", "--no-pager", "-q", "-n", JOURNAL_LINES_MAX],
@@ -143,10 +115,8 @@ pub async fn power<W: BundleSink>(
 
 /// Pure text handling for `pmset -g log` output.
 ///
-/// Deliberately not `cfg`-gated to macOS even though only the macOS arm runs
-/// `pmset`: these filters are the #1222 regression surface, and the tests that
-/// pin them have to run on the lane that actually runs this crate's suite. The
-/// unused-on-Linux allow is the price of that coverage.
+/// Not `cfg`-gated to macOS, so the tests for these filters run on the lane that runs this
+/// crate's suite. Only the macOS arm calls it, hence the dead-code allow.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod pmset {
     use std::fmt::Write as _;
@@ -156,24 +126,18 @@ mod pmset {
     /// Detail substrings marking a sleep/wake transition.
     const SLEEP_WAKE: &[&str] = &["Entering Sleep", "Wake from", "DarkWake from"];
 
-    /// Detail substring of the line naming why the machine last went down. A
-    /// negative cause is the kernel's own verdict — panic, watchdog, power
-    /// loss — which is the fact that separates "minimal wedged the box" from
-    /// "the box died under it".
+    /// Detail substring of the line naming why the machine last went down.
     const SHUTDOWN_CAUSE: &str = "Shutdown Cause";
 
-    /// Event-type columns kept whole. `Boot` carries no detail substring
-    /// distinctive enough to match on, and it is the line that dates the
-    /// restart a shutdown cause explains.
+    /// Event-type columns kept whole. `Boot` carries no detail substring distinctive enough to
+    /// match on.
     const RESTART_EVENT_TYPES: &[&str] = &["Boot"];
 
     /// The kept sections of a `pmset -g log` dump: restart events, then
     /// sleep/wake transitions.
     ///
-    /// The two are capped independently. A laptop sleeps many times a day, so
-    /// one shared cap would evict the restart lines — the ones a "my Mac
-    /// rebooted" report turns on — while they were still the newest thing that
-    /// mattered.
+    /// The two are capped independently. A laptop sleeps many times a day, so one shared cap
+    /// would evict the restart lines.
     pub(super) fn sections(out: &str) -> String {
         let restarts: Vec<&str> = out.lines().filter(|l| is_restart(l)).collect();
         let sleep_wake: Vec<&str> = out
@@ -206,10 +170,9 @@ mod pmset {
             || event_type(line).is_some_and(|t| RESTART_EVENT_TYPES.contains(&t))
     }
 
-    /// The event-type column of a log line — the field after the
-    /// `YYYY-MM-DD HH:MM:SS ±ZZZZ` timestamp. `None` for anything that does
-    /// not open a record (headers, blanks, wrapped detail lines), which is
-    /// what keeps `BootCache` assertion chatter out of the restart bucket.
+    /// The event-type column of a log line, the field after the `YYYY-MM-DD HH:MM:SS ±ZZZZ`
+    /// timestamp. `None` for anything that does not open a record, which keeps `BootCache`
+    /// assertion chatter out of the restart bucket.
     fn event_type(line: &str) -> Option<&str> {
         let mut fields = line.split_whitespace();
         let date = fields.next()?;
@@ -221,9 +184,8 @@ mod pmset {
     }
 }
 
-/// Where the OS writes kernel panic reports; `None` on a platform with no such
-/// facility — the honest answer for Linux, whose panics go to the kernel ring
-/// buffer the [`kmsg`](crate::kmsg) collector already carries.
+/// Where the OS writes kernel panic reports, or `None` where there is no such facility. Linux
+/// panics go to the kernel ring buffer that the [`kmsg`](crate::kmsg) collector carries.
 const fn panic_report_dir() -> Option<&'static str> {
     #[cfg(target_os = "macos")]
     {
@@ -235,19 +197,8 @@ const fn panic_report_dir() -> Option<&'static str> {
     }
 }
 
-/// `<dest>/panic.txt`: the newest kernel panic reports by name, plus the
-/// panic string of the newest.
-///
-/// A hard reboot leaves the *why* in a panic report, and "was it us?" is
-/// answered by the subsystem the panic string names. The capture carries that
-/// sentence and no more — see [`report_panic_string`] for why the rest of a
-/// crash log does not travel.
-///
-/// Best-effort throughout, and every outcome is accounted for: an empty
-/// directory is recorded as data ("no panic reports"), an absent or unlistable
-/// one as a manifest skip naming the reason, and a platform with no panic
-/// reports at all as a skip too. Nothing here reports *not having looked* as
-/// an answer.
+/// Writes `<dest>/panic.txt`: the newest kernel panic reports by name, plus the panic string of
+/// the newest.
 pub async fn panic_report<W: BundleSink>(
     w: &mut BundleWriter<W>,
     dest: &str,
@@ -263,12 +214,9 @@ pub async fn panic_report<W: BundleSink>(
             w.skip(path, format!("no {dir} — this host keeps no panic reports"));
             Ok(())
         }
-        // "Nothing panicked" and "we were not allowed to look" are opposite
-        // answers to the one question this collector exists to settle, so the
-        // errno travels rather than collapsing into "(no panic reports)".
-        // Not hypothetical: `/Library/Logs/DiagnosticReports` is
-        // TCC-protected, so `min bug` from a terminal without Full Disk
-        // Access is denied here on a Mac that panicked minutes ago.
+        // "Nothing panicked" and "not allowed to look" are opposite answers, so the errno travels
+        // instead of collapsing into "(no panic reports)". `/Library/Logs/DiagnosticReports` is
+        // TCC-protected, so `min bug` from a terminal without Full Disk Access is denied here.
         Err(e) => {
             w.skip(
                 path,
@@ -279,10 +227,8 @@ pub async fn panic_report<W: BundleSink>(
     }
 }
 
-/// The panic-report capture for `dir`, or the error that made the directory
-/// unlistable — which the caller must be able to tell from an empty one.
-/// Parameterized by directory so the mechanic is exercisable without the real
-/// system location.
+/// The panic-report capture for `dir`, or the error that made the directory unlistable, which
+/// the caller must be able to tell from an empty one.
 async fn panic_report_text(dir: &Path) -> std::io::Result<String> {
     let reports = crate::logs::try_newest_matching(dir, PANIC_REPORTS_LISTED, |name| {
         name.ends_with(".panic")
@@ -298,8 +244,7 @@ async fn panic_report_text(dir: &Path) -> std::io::Result<String> {
         let _ = writeln!(text, "{}", report.display());
     }
     let Some(newest) = reports.first() else {
-        // Reached only when the directory *was* read: absence of reports is a
-        // fact about the host, not the shrug of a failed read.
+        // Reached only when the directory was read.
         let _ = writeln!(text, "(no panic reports)");
         return Ok(text);
     };
@@ -325,20 +270,13 @@ async fn panic_report_text(dir: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// The panic string of the report at `path`: the one sentence naming the
-/// failing subsystem, read no-follow out of the first [`PANIC_EXCERPT_BYTES`]
-/// and capped at [`PANIC_STRING_MAX_BYTES`].
+/// The panic string of the report at `path`, read no-follow out of the first
+/// [`PANIC_EXCERPT_BYTES`] and capped at [`PANIC_STRING_MAX_BYTES`].
 ///
-/// Deliberately *not* the head of the file. A `.panic` report is OS- and
-/// third-party-authored text whose contents this project does not control,
-/// and the parts around the panic string are the parts we have no business
-/// shipping: the metadata header carries a device-stable identifier
-/// (`crashReporterKey`, the incident id) and the hardware model, and the
-/// backtrace names every kext loaded at the time — an inventory of the user's
-/// security, VPN, and virtualization software. None of that answers "was it
-/// us?"; the panic string does. So the string alone travels, and it travels
-/// through the same fail-closed sensitive-token scrub every other flattened
-/// free-text line in a bundle goes through.
+/// Only the panic string is shipped. The report's metadata header carries a device-stable
+/// identifier and the hardware model, and the backtrace names every loaded kext, which inventories
+/// the user's security and VPN software. The string goes through the same fail-closed
+/// sensitive-token scrub as every other flattened free-text line in a bundle.
 async fn report_panic_string(path: &Path) -> Result<Option<String>, anyhow::Error> {
     use tokio::io::AsyncReadExt as _;
 
@@ -351,12 +289,9 @@ async fn report_panic_string(path: &Path) -> Result<Option<String>, anyhow::Erro
     Ok(panic_string(&String::from_utf8_lossy(&head)))
 }
 
-/// The panic string carried by a report's head, in either shape the OS
-/// writes it: a plain-text report opens with the `panic(cpu N caller …)`
-/// sentence itself, while a modern one carries it as the `panicString` field
-/// of a JSON header, where an escaped newline separates the sentence from the
-/// backtrace that follows it. Everything else in the head is dropped on the
-/// floor; what survives is truncated and scrubbed.
+/// The panic string carried by a report's head, in either shape the OS writes it: a plain-text
+/// report opens with the `panic(cpu N caller …)` sentence, while a modern one carries it as the
+/// `panicString` field of a JSON header, where an escaped newline ends the sentence.
 fn panic_string(head: &str) -> Option<String> {
     let raw = head.lines().find_map(|line| {
         let line = line.trim_start();
@@ -413,9 +348,6 @@ mod tests {
         assert_eq!(last_events(&few).len(), 3, "fewer than the cap: all kept");
     }
 
-    /// A `pmset -g log` dump shaped like the real thing: a restart (shutdown
-    /// cause plus the boot that followed), sleep/wake transitions around it,
-    /// and the assertion chatter that dominates the file.
     fn pmset_dump(sleeps: usize) -> String {
         let mut dump = String::from(
             "2026-08-11 03:14:07 -0700 Assertions      \tPID 148(powerd) Summary BootCache\n\
@@ -438,9 +370,6 @@ mod tests {
         dump
     }
 
-    /// A bundle has to be able to answer "why did my Mac reboot".
-    /// The shutdown cause and the boot line that follows it are what pin
-    /// hardware-or-panic against a minimal-side hang.
     #[test]
     fn pmset_capture_keeps_the_shutdown_cause_and_boot() {
         let text = pmset::sections(&pmset_dump(2));
@@ -457,8 +386,6 @@ mod tests {
         assert!(text.contains("Wake from Standby"), "{text}");
     }
 
-    /// The restart lines get their own cap: a laptop that sleeps all day must
-    /// not push the reboot record out of the capture.
     #[test]
     fn frequent_sleeps_do_not_evict_the_restart_lines() {
         let text = pmset::sections(&pmset_dump(POWER_EVENTS_MAX * 2));
@@ -469,9 +396,6 @@ mod tests {
         );
     }
 
-    /// A `.panic` report shaped like a modern one: a JSON metadata header
-    /// carrying the device-stable identifiers, the panic string, and then the
-    /// backtrace with its kext inventory.
     fn panic_report_file(tag: &str) -> String {
         format!(
             "{{\"bug_type\":\"210\",\"os_version\":\"macOS 26.1\",\
@@ -517,11 +441,6 @@ mod tests {
         );
     }
 
-    /// The panic string is the *only* part of a third-party crash report the
-    /// bundle is entitled to. The report's metadata header identifies the
-    /// device (`crashReporterKey`, incident id) and its model, and the
-    /// backtrace is an inventory of the user's installed kexts — neither
-    /// answers "was it us?", so neither may ride along.
     #[tokio::test]
     async fn panic_capture_withholds_the_report_header_and_backtrace() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -566,7 +485,6 @@ mod tests {
             "sensitive tokens are scrubbed fail-closed: {secret}"
         );
 
-        // A plain-text (pre-JSON) report opens with the sentence itself.
         assert_eq!(
             panic_string("panic(cpu 1 caller 0x2): Kernel trap\nbacktrace 0x0\n").as_deref(),
             Some("panic(cpu 1 caller 0x2): Kernel trap"),
@@ -584,11 +502,6 @@ mod tests {
         );
     }
 
-    /// #1222 turns on this distinction: on a TCC-restricted Mac the panic
-    /// directory is unreadable, and answering "(no panic reports)" there would
-    /// tell a triager the machine did not panic when nobody looked. The
-    /// unlistable directory must come back as an error so the collector can
-    /// record a skip instead.
     #[tokio::test]
     async fn an_unreadable_panic_directory_is_never_reported_as_no_panics() {
         let missing = panic_report_text(Path::new("/nonexistent/diag-panics"))
@@ -596,9 +509,8 @@ mod tests {
             .expect_err("a missing directory is not an answer");
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
 
-        // A non-directory stands in for the permission-denied case: the read
-        // fails with something other than `NotFound`, which is the shape a
-        // TCC-protected directory has.
+        // A non-directory stands in for permission denied: the read fails with something other
+        // than `NotFound`.
         let tmp = tempfile::TempDir::new().unwrap();
         let not_a_dir = tmp.path().join("DiagnosticReports");
         std::fs::write(&not_a_dir, "").unwrap();

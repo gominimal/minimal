@@ -1,5 +1,4 @@
-//! Implements `minimal check` logic - for linting Minimal configuration including
-//! `minimal.toml`, packages, profiles, and harnesses.
+//! Lints a layer's packages and stacks.
 //!
 //! Run checkers using [`run_checks`].
 
@@ -25,8 +24,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::{RwLock, RwLockReadGuard, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-/// A shared buffer that implements [`tokio::io::AsyncWrite`], allowing captured
-/// output to be retrieved after the writer is consumed.
+/// An `AsyncWrite` buffer whose contents can be read after the writer is consumed.
 #[derive(Clone)]
 struct SharedBuf(Arc<Mutex<Vec<u8>>>);
 
@@ -82,8 +80,7 @@ use outputs::{MissingRuntimeDeps, OutputTypesValid, OutputsFreeOfDetbuild};
 pub enum Error {
     IO(&'static str, PathBuf, std::io::Error),
     Graph(Box<graph::Error>),
-    /// The caller cancelled the run via [`CheckCtx`]'s token; the check stopped
-    /// at its last cancellation point and its results are incomplete.
+    /// The caller cancelled the run via [`CheckCtx`]'s token. Its results are incomplete.
     Cancelled,
     Other(anyhow::Error),
 }
@@ -238,9 +235,7 @@ pub type CheckFuture =
 /// Shared, single-flighted cache for expensive computations during checks.
 #[derive(Clone)]
 pub struct CheckCache {
-    /// Cache for [`common::match_files_for_glob_no_follow`] results, keyed by `(dir, glob)`.
     glob_cache: moka::sync::Cache<(PathBuf, String), Arc<Vec<PathBuf>>>,
-    /// Cache for library symbol sets, keyed by `(BuildSpecRef, lib_path)`.
     symbols_cache: moka::sync::Cache<(BuildSpecRef, PathBuf), Arc<HashSet<String>>>,
 }
 
@@ -252,12 +247,9 @@ impl CheckCache {
         }
     }
 
-    /// Single-flighted, cached wrapper around [`common::match_files_for_glob_no_follow`].
-    /// The walk does not descend into a symlinked directory, so a loop in a
-    /// build's output (`a -> .`) ends and each file is matched once. Collecting
-    /// a build's outputs copies files by their real paths and a symlinked
-    /// directory as a link, so every file in a cached build is at a path this
-    /// walk reaches.
+    /// Single-flighted, cached wrapper around [`common::match_files_for_glob_no_follow`]. The walk
+    /// does not descend into symlinked directories, which ends loops such as `a -> .`. No file is
+    /// missed, because collecting a build's outputs copies a symlinked directory as a link.
     pub fn match_files_for_glob(&self, dir: &Path, glob: &str) -> Result<Arc<Vec<PathBuf>>, Error> {
         self.glob_cache
             .try_get_with((dir.to_path_buf(), glob.to_string()), || {
@@ -282,18 +274,16 @@ impl CheckCache {
                 let elf = object::File::parse(&data)
                     .map_err(|e| anyhow!("parsing {}: {e}", full_path.display()))?;
 
-                // `exports()` is a lazy iterator that reports per-export parse
-                // errors as items, and it re-parses the export tables on every
-                // call, so collect once. A dropped export would surface as a
-                // bogus "missing symbol" against every dependent of this
-                // library, so a bad entry fails the whole lookup instead.
+                // `exports()` re-parses the export tables on every call and reports per-export
+                // parse errors as items, so collect once. A dropped export would surface as a bogus
+                // "missing symbol" against every dependent of this library, so a bad entry fails
+                // the lookup.
                 let exports = elf
                     .exports()
                     .and_then(|exports| exports.collect::<Result<Vec<_>, _>>())
                     .map_err(|e| anyhow!("reading exports of {}: {e}", full_path.display()))?;
-                // `name()` is a name-or-ordinal: exporting by ordinal is a PE
-                // concept, and such an export carries no name for a dependent
-                // to link against, so it is not a symbol we can record.
+                // `name()` is a name-or-ordinal. A PE ordinal export carries no name for a
+                // dependent to link against, so it is not a symbol we can record.
                 let export_names: Vec<&[u8]> = exports
                     .iter()
                     .filter_map(|e| e.name().into_name())
@@ -340,25 +330,16 @@ impl CheckCache {
     }
 }
 
-/// Open an artifact file for `object`'s parsers, which read only the ranges
-/// they need (the header and the tables they walk) through the cache.
-/// `fs::read` pulled in every byte: a full-catalog check sweep reads every
-/// artifact of every package on both arches, which on a host with a cold page
-/// cache made the sweep disk-bound (build-servers#210: 4x slower per package
-/// than warm, and >90% of check time spent waiting).
+/// Opens an artifact file for `object`'s parsers, which read only the ranges they need through the
+/// cache. Reading the whole file would make a full-catalog sweep disk-bound on a cold page cache.
 ///
-/// Not `mmap`: these files are hardlinked into build sandboxes, and a build
-/// writing through such a link (`cp` or `>` onto it) truncates the shared
-/// inode, which turns a mapped read past the new end into SIGBUS for the whole
-/// process. A read past the end here is a short read and a parse error for
-/// that one file. On a cold sweep of 39 GiB of artifacts (20 threads): read
-/// whole 112–123 s / 19 GiB from disk; mmap with MADV_RANDOM 25–26 s /
-/// 1.8 GiB; this 24–27 s / 2.0 GiB, and warm 0.6 s against mmap's 3 s.
+/// Not `mmap`: these files are hardlinked into build sandboxes, and a build writing through such a
+/// link truncates the shared inode, which turns a mapped read past the new end into SIGBUS for the
+/// whole process. Here it is a short read and a parse error for that one file.
 pub(crate) fn open_output(path: &Path) -> std::io::Result<object::read::ReadCache<std::fs::File>> {
     let f = std::fs::File::open(path)?;
-    // The parsers jump between the header and a few tables; default readahead
-    // pulls in a window behind every read (cold: 39 s / 2.4 GiB without this).
-    // Advisory, so a refusal is ignored.
+    // The parsers jump between the header and a few tables, and default readahead pulls in a window
+    // behind every read. Advisory, so a refusal is ignored.
     #[cfg(target_os = "linux")]
     let _ = nix::fcntl::posix_fadvise(&f, 0, 0, nix::fcntl::PosixFadviseAdvice::POSIX_FADV_RANDOM);
     Ok(object::read::ReadCache::new(f))
@@ -378,24 +359,18 @@ pub struct CheckCtx {
     pub ot: Option<OpTracker>,
     pub daemon_id: Option<String>,
 
-    /// Fires when the caller wants the run to stop.
-    ///
-    /// Checkers observe this at coarse-grained points - between checkers, per
-    /// output file, per test - and give up with [`Error::Cancelled`] rather
-    /// than running to completion. It also reaches the sandbox running
-    /// standalone tests, so a cancelled run doesn't leave test processes
-    /// behind. Individual blocking steps (a Nickel typecheck, an ELF parse)
-    /// are not interruptible, so cancellation is prompt, not instant.
+    /// Fires when the caller wants the run to stop. Checkers observe it between checkers, per
+    /// output file and per test, and give up with [`Error::Cancelled`]. It also reaches the sandbox
+    /// running standalone tests. Blocking steps (a Nickel typecheck, an ELF parse) are not
+    /// interruptible, so cancellation is prompt, not instant.
     pub cancel: CancellationToken,
 
-    /// Limits the number of concurrent package/harness/profile checks.
+    /// Limits the number of concurrent package and stack checks.
     semaphore: Arc<Semaphore>,
     pub check_cache: Arc<CheckCache>,
 }
 
 impl CheckCtx {
-    // Left positional: a params type would exist only to feed this constructor
-    // (each field is copied straight into `Self`), so it is pure ceremony.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         filter_names: Vec<String>,
@@ -422,23 +397,18 @@ impl CheckCtx {
         }
     }
 
-    /// Returns this context with `cancel` as its cancellation token, replacing
-    /// the never-cancelled one [`CheckCtx::new`] installs.
+    /// Returns this context with `cancel` as its cancellation token.
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
         self.cancel = cancel;
         self
     }
 
-    /// `Err(Error::Cancelled)` once the caller has cancelled the run.
     fn bail_if_cancelled(&self) -> Result<(), Error> {
         bail_if_cancelled(&self.cancel)
     }
 }
 
 /// `Err(Error::Cancelled)` once `cancel` has fired.
-///
-/// For the checkers that hand their token to a blocking closure rather than
-/// carrying the whole [`CheckCtx`] in.
 pub(crate) fn bail_if_cancelled(cancel: &CancellationToken) -> Result<(), Error> {
     match cancel.is_cancelled() {
         true => Err(Error::Cancelled),
@@ -448,8 +418,7 @@ pub(crate) fn bail_if_cancelled(cancel: &CancellationToken) -> Result<(), Error>
 
 /// Runs checkers, returning a [`FuturesUnordered`] that yields results as each check completes.
 ///
-/// If `None` is given for a `packages_dir`, `profiles_dir`, or `stacks_dir`, the corresponding
-/// class of checkers are skipped.
+/// If `packages_dir` or `stacks_dir` is `None`, the corresponding class of checkers is skipped.
 #[tracing::instrument(skip_all, err)]
 pub fn run_checks(
     packages_dir: Option<PathBuf>,
@@ -474,9 +443,7 @@ pub fn run_checks(
         .collect::<FuturesUnordered<_>>())
 }
 
-/// The layer directory holding `dir`, a layer's `packages` or `stacks`
-/// directory. Checks that evaluate Nickel themselves confine it to this
-/// layer, as [decode] does when it loads the layer.
+/// The layer directory holding `dir`, a layer's `packages` or `stacks` directory.
 pub(crate) fn layer_dir_of(dir: &Path) -> PathBuf {
     match dir.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
@@ -513,7 +480,6 @@ fn package_check_futures(packages_dir: PathBuf, ctx: CheckCtx) -> Result<Vec<Che
         Ok((pkg, dir.to_path_buf()))
     })
     .collect::<Result<Vec<_>, Error>>()?
-    // Filter based on any given filter names
     .into_iter()
     .filter(|(pkg, _)| ctx.filter_names.is_empty() || ctx.filter_names.contains(pkg))
     .collect();
@@ -563,7 +529,6 @@ fn stack_check_futures(stacks_dir: PathBuf, ctx: CheckCtx) -> Result<Vec<CheckFu
                 })
             })
             .collect::<Result<Vec<String>, Error>>()?
-            // Filter based on any given filter names
             .into_iter()
             .filter(|n| ctx.filter_names.is_empty() || ctx.filter_names.contains(n))
             .collect(),
@@ -595,14 +560,10 @@ fn stack_check_futures(stacks_dir: PathBuf, ctx: CheckCtx) -> Result<Vec<CheckFu
 
 /// Runs every checker over one package, under a `check_package` span.
 ///
-/// That span carries, besides `pkg`, fields saying which checker took the
-/// time and whether it was computing or blocked; [`poll_timing`] says what
-/// each number means. They are recorded here, after
-/// [`check_package_measured`] has returned and after the error event of a
-/// failing package. A fmt layer (`mip`'s) prints a span's fields as they
-/// stand when an event is written, so that error line still reads
-/// `check_package{pkg=..}: check: error=..`; an exporter that reads the span
-/// when it closes (tracing-opentelemetry) gets every field.
+/// The timing fields are recorded after the error event of a failing package. A fmt layer prints a
+/// span's fields as they stand when an event is written, so the error line still reads
+/// `check_package{pkg=..}: check: error=..`, while an exporter that reads the span on close gets
+/// every field.
 async fn check_package(
     pkg: String,
     package_dir: PathBuf,
@@ -661,10 +622,7 @@ async fn check_package_measured(
 
     if let Some(ref graph) = ctx.graph {
         let graph = graph.clone();
-        // Run all graph-based checkers concurrently. Errors are converted
-        // to String at the boundary so the results are Send. Each checker is
-        // wrapped in `poll_timed`, which forwards its polls and output
-        // unchanged and, when this span is recorded, measures them.
+        // Errors are converted to String at the boundary so the results are Send.
         macro_rules! run_checker {
             ($checker:expr) => {
                 async {
@@ -688,19 +646,12 @@ async fn check_package_measured(
             };
         }
 
-        // These all run on one thread: `join!` polls them in turn, and a
-        // caller that drives `run_checks`' stream from one task (as
-        // build-servers' res-server does) polls every in-flight package's
-        // checkers on that same thread. So while one checker is inside a poll,
-        // no checker of any in-flight package makes progress. A checker that
-        // does synchronous work inline (file I/O, ELF parsing, a lock it may
-        // wait on) stalls them all for as long as that work takes;
-        // `block_in_place` stalls them too. Hand such work to
-        // `poll_timing::spawn_blocking`, as `OutputTypesValid`,
-        // `MissingRuntimeDeps` and `OutputsFreeOfDetbuild` do, which also
-        // times it. The `checkers` and `offloaded` fields of this span show
-        // which checker held the thread, whether it was computing or blocked,
-        // and what it handed away (see [`poll_timing`]).
+        // These all run on one thread: `join!` polls them in turn, and a caller driving
+        // `run_checks`' stream from one task polls every in-flight package's checkers on that same
+        // thread. A checker doing synchronous work inline (file I/O, ELF parsing, a lock it may
+        // wait on) or calling `block_in_place` stalls them all. Hand such work to
+        // `poll_timing::spawn_blocking`, as `OutputTypesValid`, `MissingRuntimeDeps` and
+        // `OutputsFreeOfDetbuild` do.
 
         let (r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12) = tokio::join!(
             run_checker!(naming::SpecNameMatchesDir),
@@ -821,12 +772,9 @@ pub(crate) trait GraphBasedChecker {
     ) -> Result<CheckResult, Error>;
 }
 
-/// A [FileBasedChecker] that check the build.ncl file parses.
-///
-/// It evaluates the package with a Nickel program of its own, confined to
-/// `layer_dir` and the minimal library the way [decode] confines a layer it
-/// loads: no file outside them is read, and a refusal names the file, never
-/// its content.
+/// A [FileBasedChecker] that checks the build.ncl file parses. It evaluates the package confined to
+/// `layer_dir` and the minimal library, as [decode] confines a layer it loads: no file outside them
+/// is read, and a refusal names the file, never its content.
 struct ParseCheck {
     layer_dir: PathBuf,
 }
@@ -1028,14 +976,12 @@ impl FileBasedChecker for ImportLineCheck {
                 let overall = captures.get(0).unwrap();
                 let identifiers_str = captures.get(1).unwrap().as_str();
 
-                // Split by comma and clean up whitespace, filter out ".."
                 let identifiers: Vec<&str> = identifiers_str
                     .split(',')
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty() && *s != "..")
                     .collect();
 
-                // Filter identifiers which arent used, if not in fix mode then report
                 let rest = &file_contents[overall.end()..];
                 let used_identifiers = identifiers
                     .iter()
@@ -1059,11 +1005,8 @@ impl FileBasedChecker for ImportLineCheck {
                     let b_is_lower = b.chars().next().unwrap_or('\0').is_ascii_lowercase();
 
                     match (a_is_lower, b_is_lower) {
-                        // Both lowercase or both uppercase - use normal string comparison
                         (true, true) | (false, false) => a.cmp(b),
-                        // a is lowercase, b is uppercase - a comes first
                         (true, false) => Ordering::Less,
-                        // a is uppercase, b is lowercase - b comes first
                         (false, true) => Ordering::Greater,
                     }
                 });
@@ -1204,14 +1147,13 @@ impl GraphBasedChecker for StandaloneTestCheck {
             let cancel = ctx.cancel.clone();
             let daemon_id = ctx.daemon_id.clone();
             drop(graph);
-            // The task outlives the check stream it was spawned from, so it
-            // gets a root of its own, linked to the request's span
-            // (`follows_from`) rather than parented under it: it must never
-            // record children under a span that has already closed.
+            // The task outlives the check stream it was spawned from, so it gets a root of its own,
+            // linked to the request's span (`follows_from`), so it never records children under a
+            // span that has already closed.
             let span = tracing::info_span!(parent: None, "check.standalone_tests", pkg = %pkg);
             span.follows_from(tracing::Span::current().id());
-            // A root takes its own sampling decision: under an opted-out
-            // request it must record nothing, as the request does.
+            // A root takes its own sampling decision: under an opted-out request it must record
+            // nothing.
             mlog::otel::inherit_opt_out(&span);
             result = tokio::task::spawn(tracing::Instrument::instrument(
                 async move {
@@ -1443,7 +1385,6 @@ impl GraphBasedChecker for BuildScriptDisallowedPatterns {
         let build = graph.get(bsr).unwrap();
         result.verdict = CheckVerdict::Pass;
 
-        // Check inline build commands.
         for cmd in &build.cmds {
             let cmd_str = cmd.join(" ");
             for (regex, msg) in BUILD_SCRIPT_AUDIT_REGEXES.iter() {
@@ -1454,7 +1395,6 @@ impl GraphBasedChecker for BuildScriptDisallowedPatterns {
             }
         }
 
-        // Check contents of local build script files.
         for dep in &build.build_deps {
             if let graph::BuildDep::Local {
                 full_path,
@@ -1585,8 +1525,6 @@ mod tests {
     /// that span disabled for it.
     static CHECK_PACKAGE_SPAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// Lays out a project tree with one package, one profile, and one stack,
-    /// so `run_checks` produces a future of every kind.
     fn make_project(suffix: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("check_cancel_test_{}_{suffix}", std::process::id()));
@@ -1611,8 +1549,6 @@ mod tests {
         )
     }
 
-    /// The token `CheckCtx::new` installs must never fire on its own, otherwise
-    /// every caller that doesn't opt in to cancellation gets a run that bails.
     #[test]
     fn new_ctx_is_not_cancelled() {
         let dir = make_project("default_token");
@@ -1620,8 +1556,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleanup test tmp dir");
     }
 
-    /// A token that is already cancelled when `run_checks` is called must make
-    /// every check give up rather than run: none of them reach a checker.
     #[tokio::test]
     async fn run_checks_bails_on_cancelled_token() {
         let dir = make_project("upfront");
@@ -1651,10 +1585,9 @@ mod tests {
 
     const SECRET: &str = "secret-marker-xyz";
 
-    /// A layer at `<dir>/layer` with package `p` (`build.ncl` = `build`) and
-    /// stack `s` (`stack.ncl` = `stack`), a minimal library directory of its
-    /// own at `<dir>/stdlib`, and a file outside both holding [SECRET] at
-    /// `<dir>/secret.ncl`. Returns the layer directory and a context for it.
+    /// A layer with package `p` (`build.ncl` = `build`), stack `s` (`stack.ncl` = `stack`), a
+    /// separate minimal library directory, and a file outside both holding [SECRET] at
+    /// `<dir>/secret.ncl`. Returns the layer directory and a context.
     fn confined_layer(dir: &Path, build: &str, stack: &str) -> (PathBuf, CheckCtx) {
         let layer = dir.join("layer");
         let pkg = layer.join("packages").join("p");
@@ -1685,10 +1618,9 @@ mod tests {
         (layer, ctx)
     }
 
-    /// Runs `mip check`'s package and stack checks over `layer` (without a
-    /// graph, so each evaluates its own Nickel program) and returns the
-    /// `parse` results of package `p` and of stack `s`, each with every
-    /// message from all of that object's results.
+    /// Runs the package and stack checks over `layer` without a graph, so each evaluates its own
+    /// Nickel program. Returns the `parse` results of package `p` and stack `s`, each with every
+    /// message from that object's results.
     async fn parse_results(
         layer: &Path,
         ctx: CheckCtx,
@@ -1770,9 +1702,8 @@ mod tests {
         )
     }
 
-    /// Lays out [confined_layer] with `src` as both the package and the stack
-    /// source, and asserts that the scan before loading lets both through, so
-    /// only the check after loading can refuse them.
+    /// Asserts that the scan before loading lets `src` through as both package and stack, so only
+    /// the check after loading can refuse it.
     fn layer_the_scan_misses(dir: &Path, src: &str) -> (PathBuf, CheckCtx) {
         let (layer, ctx) = confined_layer(dir, src, src);
         for entry in ["packages/p/build.ncl", "stacks/s/stack.ncl"] {
@@ -1782,8 +1713,6 @@ mod tests {
         (layer, ctx)
     }
 
-    /// The package and the stack typecheck and compile; the check after
-    /// loading refuses the outside file they read.
     #[tokio::test]
     async fn check_refuses_an_import_the_scan_misses() {
         let dir = tempfile::tempdir().unwrap();
@@ -1795,8 +1724,6 @@ mod tests {
         assert_refused(&stk, &stk_text);
     }
 
-    /// The package and the stack read the outside file, then fail to
-    /// typecheck: the refusal comes before the type error is reported.
     #[tokio::test]
     async fn check_refuses_an_import_the_scan_misses_when_typechecking_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -1811,9 +1738,7 @@ mod tests {
         assert_refused(&stk, &stk_text);
     }
 
-    /// The outside file is JSON that does not parse. Typechecking skips it;
-    /// compiling parses it and fails with an error that would quote it. The
-    /// refusal comes before that error is reported.
+    /// The refusal must come before the compile error, which would quote the outside file.
     #[tokio::test]
     async fn check_refuses_an_import_the_scan_misses_when_compiling_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -1827,8 +1752,6 @@ mod tests {
         assert_refused(&stk, &stk_text);
     }
 
-    /// A helper inside the package and a sibling package reached with `..`
-    /// still evaluate.
     #[tokio::test]
     async fn check_still_evaluates_imports_inside_the_layer() {
         let dir = tempfile::tempdir().unwrap();
@@ -1867,12 +1790,6 @@ mod tests {
         assert!(stream.next().await.is_none(), "only package p is checked");
     }
 
-    /// A package checked against a graph says on its `check_package` span
-    /// where the time went: every file-based checker in run order, the
-    /// graph-based checkers' totals, and any `checkers` and `offloaded`
-    /// lists in the documented shape, each bounded by its total. Measuring
-    /// changes nothing the check returns: its results are those of the same
-    /// check run with the span disabled.
     #[test]
     fn check_package_records_where_its_time_went() {
         let _span_lock = CHECK_PACKAGE_SPAN_LOCK.blocking_lock();
@@ -1917,8 +1834,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        // Checks the package under `subscriber`, returning its results as
-        // text: the error is not `Send`, so can't leave the task.
+        // Results are returned as text because the error is not `Send`.
         let check_under = |subscriber: tracing::Dispatch| {
             let packages = dir.path().join("layer/packages");
             let ctx = ctx.clone();
@@ -1963,8 +1879,6 @@ mod tests {
                 .parse()
                 .unwrap_or_else(|e| panic!("{name}: {e} in {fields:?}"))
         };
-        // The entries of list field `name` as (checker, first number), each
-        // well formed and naming a checker at most once; none if it is absent.
         let entry = Regex::new(r"^([A-Za-z]+)=(\d+)/(\d+)$").unwrap();
         let entries = |name: &str| -> Vec<(String, u64)> {
             let Some(list) = fields.get(name) else {
@@ -2014,10 +1928,8 @@ mod tests {
         number("checkers_cpu_ms");
         number("offloaded_cpu_ms");
 
-        // The fixture's build is not in the cache, so the graph-based checkers
-        // skip quickly: their totals are there, but no checker may have held
-        // the thread long enough to be named. That a slow checker is named,
-        // with its time, is `poll_timing`'s
+        // The fixture's build is not in the cache, so the graph-based checkers skip quickly and
+        // none is slow enough to be named. Naming a slow checker is covered by `poll_timing`'s
         // `a_join_of_checkers_charges_each_its_own_time`.
         if let Some(top) = fields.get("checker_top") {
             assert!(
@@ -2032,7 +1944,6 @@ mod tests {
         }
     }
 
-    /// Writes what a fmt layer prints into a shared buffer.
     struct PrintedTo(Arc<Mutex<Vec<u8>>>);
 
     impl std::io::Write for PrintedTo {
@@ -2045,10 +1956,6 @@ mod tests {
         }
     }
 
-    /// What `mip`'s fmt layer prints for a package whose check fails is the
-    /// error under the package's name alone, as before the timing fields
-    /// existed, while the span still carries those fields for an exporter
-    /// that reads it when it closes.
     #[tokio::test]
     async fn a_failing_package_prints_its_error_without_the_timing_fields() {
         let dir = tempfile::tempdir().unwrap();
@@ -2113,10 +2020,9 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod open_output_tests {
-    /// An artifact truncated while a check holds it open (a build writing
-    /// through a hardlink can do that) is a parse error for that file. With a
-    /// shared mapping, the read past the new end was SIGBUS for the process,
-    /// and this test would kill the test runner.
+    /// An artifact truncated while a check holds it open (a build writing through a hardlink can do
+    /// that) is a parse error for that file. With a shared mapping it would be SIGBUS for the
+    /// process.
     #[test]
     fn a_file_truncated_under_the_reader_is_an_error_not_a_crash() {
         let dir = tempfile::tempdir().unwrap();

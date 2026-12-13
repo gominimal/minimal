@@ -693,7 +693,6 @@ mod tests {
         );
     }
 
-    // Four frames in which no port may be read.
     #[test]
     fn padding_after_the_datagram_is_not_a_port() {
         assert_eq!(l4_of(&ipv4(17, 20, 0, &[0, 53, 0, 53])), L4::ShortHeader);
