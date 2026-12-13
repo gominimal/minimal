@@ -1,4 +1,4 @@
-==== functions of the crate in the account (286: 124 spec, 36 proof, 119 exec, 7 const)
+==== functions of the crate in the account (291: 125 spec, 37 proof, 120 exec, 9 const)
 # path, kind, marks, requirements, guarantees, digest of the statement
   creds::after  exec  -  0 1  325dfd189f440e50
   creds::apply  exec  -  0 1  615f73cb2b819450
@@ -114,6 +114,8 @@
   fds::supervisor_closes_launch_ends  exec  -  0 1  6c0549218cde3419
   fds::supervisor_closes_strays  exec  -  0 1  9148e6981e2b348f
   fds::wait  exec  -  0 1  822b5b29fe8f8d6e
+  ids::RANGE_LEN  const  -  0 0  aade527c6700815d
+  ids::RANGE_SLOTS  const  -  0 0  a438e52996caf198
   ids::extent_holds  spec  -  0 0  265af8ed8e734a7b
   ids::holds_root  exec  -  0 1  528e7a87d840e6b5
   ids::identity_box_gid  spec  -  0 0  15d0152a298c492e
@@ -129,6 +131,7 @@
   ids::impl 3::clone  exec  -  0 1  b1694ad1d8b3f45d
   ids::impl 8::kernel_id_of  exec  -  0 1  d9e79d699b75b7e4
   ids::impl 8::maps_onto  exec  -  0 1  b5f8d67b4ae641f7
+  ids::lemma_the_ranges_of_two_slots_share_no_id  proof  -  1 1  b83b311d02470541
   ids::lies_in_one_extent  exec  -  0 1  a4b5b188a3036bad
   ids::line_kernel_id_of  spec  -  0 0  93219e4d1a59e4d0
   ids::line_maps_onto  spec  -  0 0  e121d8400ba07414
@@ -138,6 +141,8 @@
   ids::one_extent_holds  spec  -  0 0  fdc97beabee595f0
   ids::plan_ids  exec  -  0 2  bae47a38cc2b0dcd
   ids::plan_sound  spec  -  0 0  33d0b811e0c870ca
+  ids::range_of_slot  exec  -  0 2  ee4a6ae176f06526
+  ids::slot_range_base  spec  -  0 0  690275ccf7050787
   mounts::MAX_LINKS  const  -  0 0  20265172ab8eb726
   mounts::MAX_LINK_TEXT  const  -  0 0  17e5189a0a9f308a
   mounts::MAX_MOUNTS  const  -  0 0  e93638b0a2dcbe97
@@ -287,7 +292,7 @@
   status::stage_following  spec  -  0 0  5bbc074254369edb
   status::stage_tag  spec  -  0 0  81147d371d423e4d
 
-==== seen by the verifier and not checked (155)
+==== seen by the verifier and not checked (157)
   creds::impl 13::eq
   creds::impl 14::assert_fields_are_eq
   creds::impl 15::fmt
@@ -338,6 +343,8 @@
   fds::impl 6::eq
   fds::impl 7::assert_fields_are_eq
   fds::impl 9::fmt
+  ids::RANGE_LEN
+  ids::RANGE_SLOTS
   ids::impl 14::eq
   ids::impl 15::assert_fields_are_eq
   ids::impl 16::fmt

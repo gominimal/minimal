@@ -1,5 +1,5 @@
 ==== the plan the crate is read by
-plan a2ee58e402221ec5d6f35ea62f9dc0fd4fab173e52e885fae197233d3dc4db0b
+plan edf5e0943b86bc37f28fda524ea2080543c6755248c96d0e66dee995c87d4f2a
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
@@ -3427,6 +3427,16 @@ source src/status.rs
       | }
       | &&&(line_maps_onto(plan.uid_map,0)==>authority.may_set_file_capabilities)
       | }
+=   pub open spec fn slot_range_base(slot:int)->int{
+      | (slot+1)*65536
+      | }
+=   pub proof fn lemma_the_ranges_of_two_slots_share_no_id(a:int,b:int)
+      | requires
+      | a!=b,
+      | ensures
+      | slot_range_base(a)+65536<=slot_range_base(b)||slot_range_base(b)+65536
+      | <=slot_range_base(a),
+      | { proof }
 = pub struct MapLine{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
     | pub inside:u32,
     | pub outside:u32,
@@ -3690,8 +3700,32 @@ source src/status.rs
     | },
     | },
     | ))]
+= pub const RANGE_LEN:u32=65_536;  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
+= pub const RANGE_SLOTS:u32=65_534;  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
+= pub fn range_of_slot(slot:u32)->Option<(u32,u32)>{  @ #[must_use]
+    | if slot>=RANGE_SLOTS{
+    | return None;
+    | }
+    | Some(((slot+1)*RANGE_LEN,RANGE_LEN))
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | result is Some<==>slot<RANGE_SLOTS,
+    | match result{
+    | Some((base,len))=>{
+    | &&&base==slot_range_base(slot as int)
+    | &&&len==RANGE_LEN
+    | &&&base!=0
+    | &&&base+len<=u32::MAX
+    | },
+    | None=>true,
+    | },
+    | ))]
   mod tests{  @ #[cfg(test)]
-    | use super::{Authority,Extent,IdError,Identity,MapLine,plan_ids};
+    | use super::{
+    | Authority,Extent,IdError,Identity,MapLine,RANGE_LEN,RANGE_SLOTS,plan_ids,
+    | range_of_slot,
+    | };
     | const EVERY_ID:[Extent;1]=[Extent{
     | first:0,
     | count:u32::MAX,
@@ -4023,9 +4057,33 @@ source src/status.rs
     | }
     | );
     | }
+    | #[test]
+    | fn each_slot_has_a_range_of_its_own(){
+    | assert_eq!(range_of_slot(0),Some((65_536,RANGE_LEN)));
+    | assert_eq!(range_of_slot(1),Some((131_072,RANGE_LEN)));
+    | let(last,len)=range_of_slot(RANGE_SLOTS-1).unwrap();
+    | assert_eq!(
+    | u64::from(last)+u64::from(len),
+    | u64::from(u32::MAX)-65_535
+    | );
+    | assert_eq!(range_of_slot(RANGE_SLOTS),None);
+    | assert_eq!(range_of_slot(u32::MAX),None);
+    | for slot in[0,1,1000,RANGE_SLOTS-1]{
+    | let(base,len)=range_of_slot(slot).unwrap();
+    | let range=Identity::Range{
+    | box_uid:1000,
+    | box_gid:1000,
+    | base,
+    | len,
+    | };
+    | assert_eq!(plan_ids(range,ROOT).unwrap().box_kernel_uid,base+1000);
+    | }
+    | }
     | }
   mod kani_proofs{  @ #[cfg(kani)]
-    | use super::{Authority,Extent,Identity,MapLine,plan_ids};
+    | use super::{
+    | Authority,Extent,Identity,MapLine,RANGE_LEN,RANGE_SLOTS,plan_ids,range_of_slot,
+    | };
     | fn assert_well_formed(line:MapLine){
     | assert!(line.count>0);
     | assert!(line.outside.checked_add(line.count).is_some());
@@ -4192,6 +4250,23 @@ source src/status.rs
     | "a range in the second extent of a namespace's root is planned"
     | );
     | }
+    | }
+    | #[kani::proof]
+    | fn the_ranges_of_two_slots_share_no_id(){
+    | let(a,b):(u32,u32)=(kani::any(),kani::any());
+    | kani::assume(a!=b);
+    | assert!(range_of_slot(a).is_some()==(a<RANGE_SLOTS));
+    | if let(Some((first,len)),Some((second,other)))=(range_of_slot(a),range_of_slot(b)){
+    | let(first,second)=(u64::from(first),u64::from(second));
+    | assert!(len==RANGE_LEN&&other==RANGE_LEN);
+    | assert!(first!=0&&second!=0);
+    | assert!(first+u64::from(len)<=u64::from(u32::MAX));
+    | assert!(first+u64::from(len)<=second||second+u64::from(other)<=first);
+    | }
+    | kani::cover!(
+    | a==RANGE_SLOTS-1&&range_of_slot(a).is_some(),
+    | "the last slot has a range"
+    | );
     | }
     | }
 
@@ -7176,7 +7251,7 @@ source src/status.rs
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-22"]
+  runs = ["run-23"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -8696,6 +8771,33 @@ tables ../boxplan-lock/controls.toml
     state = "live"
     edit = [{file = "ids.rs", text = "            if daemon_uid == 0 && !authority.may_set_file_capabilities {", replacement = "            if (daemon_uid == 0 || daemon_gid == 0) && !authority.may_set_file_capabilities {", within = "plan_ids"}]
   [[control]]
+    id = "ids:32"
+    module = "ids"
+    clause = "I7"
+    what = "I7: the slot past the last has a range"
+    fail_in = ["ids::range_of_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    if slot >= RANGE_SLOTS {", replacement = "    if slot > RANGE_SLOTS {", within = "range_of_slot"}]
+  [[control]]
+    id = "ids:33"
+    module = "ids"
+    clause = "I7"
+    what = "I7: the first slot's range starts at id 0"
+    fail_in = ["ids::range_of_slot"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "    Some(((slot + 1) * RANGE_LEN, RANGE_LEN))", replacement = "    Some((slot * RANGE_LEN, RANGE_LEN))", within = "range_of_slot"}]
+  [[control]]
+    id = "ids:34"
+    module = "ids"
+    clause = "I7"
+    what = "I7: a slot's range shares no id with itself"
+    fail_in = ["ids::lemma_the_ranges_of_two_slots_share_no_id"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "        a != b,\n    ensures\n        slot_range_base(a) + 65536", replacement = "        true,\n    ensures\n        slot_range_base(a) + 65536", within = "lemma_the_ranges_of_two_slots_share_no_id"}]
+  [[control]]
     id = "ids:4"
     module = "ids"
     clause = "I1"
@@ -9799,8 +9901,8 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["Stage::from_tag"]
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
-whole 976728d6cc2c79b3ca846d285b28692d3c27db266a0f5da03596c44d5b1a84b5 ../boxplan-lock/results/run-22.tsv
-whole 3ee467e84dd81e13958f45f6d491dc3347626ae749ff29ab8e6686be08cbf102 ../boxplan-lock/refusals.toml
+whole 4e02ee04756ae7d86b5f6f591013a77ec772b1c3029077cdee01e82b7cfa07d0 ../boxplan-lock/results/run-23.tsv
+whole 2bcbd109c96c936d3b808c0b1c449748f407c7638db75cfaf7cb8fc6a9553e5d ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
@@ -9931,6 +10033,7 @@ row ../../scripts/kani-harnesses.txt: boxplan cover fds::kani_proofs::no_order_o
 row ../../scripts/kani-harnesses.txt: boxplan cover fds::kani_proofs::the_planned_order_leaves_the_planned_table
 row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::a_range_plan_never_reaches_kernel_root
 row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::a_self_mapped_plan_never_reaches_kernel_root
+row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::the_ranges_of_two_slots_share_no_id
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::every_planned_order_reaches_the_report
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_record_decodes_from_its_bytes
@@ -9962,4 +10065,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 810813a26b8a1afb55e57d6d4176d84b153317ae2b5937d77aaf908bc34a8553 ../../scripts/verus.sh
+whole 73276b8e5de7bfae6f0e2b339bcc3dffaf8b4af08022800f274adcdec09f100b ../../scripts/verus.sh

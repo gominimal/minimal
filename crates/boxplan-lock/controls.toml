@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-22"]
+runs = ["run-23"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -2622,3 +2622,30 @@ fail_in = ["ids::plan_ids"]
 also_in = []
 state = "live"
 edit = [{file = "ids.rs", text = "            if daemon_uid == 0 && !authority.may_set_file_capabilities {", replacement = "            if (daemon_uid == 0 || daemon_gid == 0) && !authority.may_set_file_capabilities {", within = "plan_ids"}]
+[[control]]
+id = "ids:32"
+module = "ids"
+clause = "I7"
+what = "I7: the slot past the last has a range"
+fail_in = ["ids::range_of_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    if slot >= RANGE_SLOTS {", replacement = "    if slot > RANGE_SLOTS {", within = "range_of_slot"}]
+[[control]]
+id = "ids:33"
+module = "ids"
+clause = "I7"
+what = "I7: the first slot's range starts at id 0"
+fail_in = ["ids::range_of_slot"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "    Some(((slot + 1) * RANGE_LEN, RANGE_LEN))", replacement = "    Some((slot * RANGE_LEN, RANGE_LEN))", within = "range_of_slot"}]
+[[control]]
+id = "ids:34"
+module = "ids"
+clause = "I7"
+what = "I7: a slot's range shares no id with itself"
+fail_in = ["ids::lemma_the_ranges_of_two_slots_share_no_id"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "        a != b,\n    ensures\n        slot_range_base(a) + 65536", replacement = "        true,\n    ensures\n        slot_range_base(a) + 65536", within = "lemma_the_ranges_of_two_slots_share_no_id"}]
