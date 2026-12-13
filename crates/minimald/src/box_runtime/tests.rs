@@ -9799,15 +9799,11 @@ fn on_pipes_launcher(script: &str) -> MockLauncher {
 #[tokio::test(start_paused = true)]
 async fn a_slow_launch_leaves_the_run_its_hold_from_the_program_s_release() {
     let stored = StoredBox::new();
-    let mark = stored._tmp.path().join("done");
-    let script = format!(
-        "echo late-out; echo late-err >&2; : > '{}'; exit 3",
-        mark.display()
-    );
-    let (host, handle) = Host::build(on_pipes_launcher(&script), stored.params())
+    let script = "echo late-out; echo late-err >&2; exit 3";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
         .await
         .expect("failed to build host");
-    await_entrypoint_gone(&mark);
+    await_entrypoint_gone(host.process.container_pid());
     let task = crate::traced::spawn(host.run());
 
     // The launch is still at its records and its cohort.
@@ -9858,15 +9854,11 @@ async fn a_slow_launch_leaves_the_run_its_hold_from_the_program_s_release() {
 #[tokio::test(start_paused = true)]
 async fn the_run_s_ask_holds_the_output_past_the_launch_s_last_writes() {
     let stored = StoredBox::new();
-    let mark = stored._tmp.path().join("done");
-    let script = format!(
-        "echo ask-out; echo ask-err >&2; : > '{}'; exit 4",
-        mark.display()
-    );
-    let (host, handle) = Host::build(on_pipes_launcher(&script), stored.params())
+    let script = "echo ask-out; echo ask-err >&2; exit 4";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
         .await
         .expect("failed to build host");
-    await_entrypoint_gone(&mark);
+    await_entrypoint_gone(host.process.container_pid());
     let task = crate::traced::spawn(host.run());
 
     handle
@@ -9963,21 +9955,45 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for LogCapture {
     }
 }
 
-/// Blocks, in real time, until the entrypoint touched `mark` as its last
-/// step before it exits, and a little longer, so a test on the paused clock
-/// starts the host loop with the entrypoint already gone: the clock jumps
-/// ahead while the loop waits, and must not jump past a process still
-/// running.
-fn await_entrypoint_gone(mark: &std::path::Path) {
-    let give_up = std::time::Instant::now() + Duration::from_secs(10);
-    while !mark.exists() {
-        assert!(
-            std::time::Instant::now() < give_up,
-            "the entrypoint never ran"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+/// Blocks, in real time, until the entrypoint `pid` has exited, so a test on
+/// the paused clock starts the host loop with the entrypoint already gone:
+/// the clock jumps ahead while the loop waits, and must not jump past a
+/// process still running. The wait reads the exit without reaping it
+/// (`WNOWAIT`), so the host's own reap still gets the exit code.
+fn await_entrypoint_gone(pid: u32) {
+    let pid = libc::id_t::try_from(pid).expect("pid fits in id_t");
+    let (exited, gone) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let waited = loop {
+            // SAFETY: `siginfo_t` is a plain C struct, valid when all zeros.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is a live `siginfo_t` the call writes through,
+            // and `pid` is the host's child, which only the host reaps.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &raw mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                break Err(error);
+            }
+        };
+        let _ = exited.send(waited);
+    });
+    // A bound in real time: on a loaded machine the shell can take a while to
+    // be scheduled, and the test only goes on once it has exited.
+    match gone.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => panic!("failed to wait for the entrypoint's exit: {error}"),
+        Err(_) => panic!("the entrypoint did not exit within 30 s"),
     }
-    std::thread::sleep(Duration::from_millis(200));
 }
 
 /// T43: a host whose program no launch releases does not hold its output
@@ -9987,13 +10003,12 @@ fn await_entrypoint_gone(mark: &std::path::Path) {
 async fn a_host_no_launch_releases_lets_go_of_its_output_at_the_release_bound() {
     let stored = StoredBox::new();
     let (log, _guard) = capture_log();
-    let mark = stored._tmp.path().join("done");
-    let script = format!("echo unclaimed; : > '{}'; exit 0", mark.display());
+    let script = "echo unclaimed; exit 0";
     let built = tokio::time::Instant::now();
-    let (host, handle) = Host::build(on_pipes_launcher(&script), stored.params())
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
         .await
         .expect("failed to build host");
-    await_entrypoint_gone(&mark);
+    await_entrypoint_gone(host.process.container_pid());
     let task = crate::traced::spawn(host.run());
 
     let exit = tokio::time::timeout(pipes::RELEASE_WAIT * 10, task)
@@ -10032,13 +10047,12 @@ async fn a_host_no_launch_releases_lets_go_of_its_output_at_the_release_bound() 
 async fn a_released_host_no_run_takes_lets_go_after_the_first_relay_wait() {
     let stored = StoredBox::new();
     let (log, _guard) = capture_log();
-    let mark = stored._tmp.path().join("done");
-    let script = format!("echo untaken; : > '{}'; exit 0", mark.display());
+    let script = "echo untaken; exit 0";
     let built = tokio::time::Instant::now();
-    let (host, handle) = Host::build(on_pipes_launcher(&script), stored.params())
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
         .await
         .expect("failed to build host");
-    await_entrypoint_gone(&mark);
+    await_entrypoint_gone(host.process.container_pid());
     let task = crate::traced::spawn(host.run());
 
     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -10087,12 +10101,11 @@ async fn a_released_host_no_run_takes_lets_go_after_the_first_relay_wait() {
 async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
     let stored = StoredBox::new();
     let (log, _guard) = capture_log();
-    let mark = stored._tmp.path().join("done");
-    let script = format!("echo unrun; : > '{}'; exit 0", mark.display());
-    let (host, handle) = Host::build(on_pipes_launcher(&script), stored.params())
+    let script = "echo unrun; exit 0";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
         .await
         .expect("failed to build host");
-    await_entrypoint_gone(&mark);
+    await_entrypoint_gone(host.process.container_pid());
     let task = crate::traced::spawn(host.run());
 
     handle
