@@ -265,8 +265,8 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   `mode`, `egress`, `ingress` and [`uses`](#uses), and gives them to every
   session entry. Each key merges on its own: an entry that sets a key, such
   as `egress`, replaces the whole value of that key and keeps the others.
-  An entry that sets `mode = "none"` drops the `egress`, `ingress` and
-  `uses` it would take from here.
+  An entry that sets `mode = "none"` clears the `egress` and `ingress` it
+  would take from here.
 
 The field shapes and composition semantics (conflicts, policy gating) are the
 same as loadouts; see the [loadout reference](./loadouts.md) for the exact
