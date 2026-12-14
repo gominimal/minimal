@@ -88,6 +88,15 @@ pub(crate) struct DeltaSource {
 }
 
 impl DeltaSource {
+    /// What removing the box would lose, read as `min box rm` reads a box
+    /// that is not running (#4309): the files that changed since the box
+    /// started, and the commits made in it that no remote has, through
+    /// [`assess_baseline_first`]. Every answer but a clean one is work that
+    /// a removal deletes, an answer that could not be read included.
+    pub(crate) async fn at_risk(self: &Arc<Self>) -> minimald_rpc::SessionDeltaResponse {
+        assess_baseline_first(self.root.clone(), Some(Arc::clone(self))).await
+    }
+
     /// Takes the baseline snapshot of `root` on the blocking pool, bounded by
     /// [`WALK_TIMEOUT`]. Returns `None` when the workspace cannot be walked
     /// in time — change detection is then disabled for the session's lifetime
@@ -137,15 +146,9 @@ impl DeltaSource {
 
     /// Re-walks the workspace and renders one row per changed file, sorted by
     /// path: `A <path>` added, `M <path>` modified, `D <path>` deleted. An
-    /// empty vec means nothing changed; `None` means the delta could not be
-    /// computed — including a re-walk that overruns [`WALK_TIMEOUT`] — and
-    /// the caller should not claim anything about the workspace.
-    pub(crate) async fn changed_files(self: &Arc<Self>) -> Option<Vec<String>> {
-        self.changed_rows().await.ok()
-    }
-
-    /// [`Self::changed_files`], with what failed when the delta could not
-    /// be computed.
+    /// empty vec means nothing changed. An error says what failed when the
+    /// delta could not be computed, including a re-walk that overruns
+    /// [`WALK_TIMEOUT`].
     async fn changed_rows(self: &Arc<Self>) -> Result<Vec<String>, Unread> {
         let src = Arc::clone(self);
         let walk = crate::traced::spawn_blocking(move || {

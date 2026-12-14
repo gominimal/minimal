@@ -198,6 +198,24 @@ async fn manager() -> (TempDir, TempDir, BoxManagerHandle) {
 /// test can stand a second one up over the first's store — the way
 /// a daemon restart sees a session it never started.
 async fn manager_over(state: &std::path::Path, cache: &std::path::Path) -> BoxManagerHandle {
+    manager_over_with(state, cache, graph::LocalLinks::Refuse).await
+}
+
+/// A manager whose boxes follow a link to a repository on this machine,
+/// as no daemon does today (inbox#1258): for a test whose upstream must
+/// resolve offline.
+async fn manager_following_local_links() -> (TempDir, TempDir, BoxManagerHandle) {
+    let state = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let mngr = manager_over_with(state.path(), cache.path(), graph::LocalLinks::Follow).await;
+    (state, cache, mngr)
+}
+
+async fn manager_over_with(
+    state: &std::path::Path,
+    cache: &std::path::Path,
+    local_links: graph::LocalLinks,
+) -> BoxManagerHandle {
     let state = state.to_path_buf();
     let cache = cache.to_path_buf();
     // These tests never start an `OwnIp` launch (they use the mock
@@ -213,6 +231,7 @@ async fn manager_over(state: &std::path::Path, cache: &std::path::Path) -> BoxMa
         .with_cache_dir(&cache)
         .with_state_dir(&state)
         .with_daemon_id("test".to_string())
+        .with_box_local_links(local_links)
         .build()
         .unwrap();
     let daemon_ctx = Arc::new(mctx::DaemonContext::init(mctx_config).unwrap());
@@ -2101,7 +2120,7 @@ async fn finalize_refusal_names_the_upstream_pin() {
     let (upstream, commit) = local_upstream_repo();
     let repo = upstream.path().to_str().unwrap().to_owned();
     for fallback in [false, true] {
-        let (_state, _cache, mngr) = manager().await;
+        let (_state, _cache, mngr) = manager_following_local_links().await;
         let id = mngr.create_session(sample_config(), None).await.unwrap();
         seed_workspace_package(&mngr, id, "pkg-ok").await;
         seed_workspace_mfile(
@@ -2146,6 +2165,99 @@ async fn finalize_refusal_names_the_upstream_pin() {
         );
         assert_ne!(status_of(&mngr, id).await, boxes::BoxState::Active);
     }
+}
+
+/// inbox#1258: a box whose `[upstream]` names a repository on this
+/// machine is refused at compose, before anything clones it, and the
+/// refusal says why; nothing is cloned into the daemon's checkouts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_refuses_an_upstream_repository_on_this_machine() {
+    let (upstream, commit) = local_upstream_repo();
+    let repo = upstream.path().to_str().unwrap().to_owned();
+    let (state, cache, mngr) = manager().await;
+    let id = mngr.create_session(sample_config(), None).await.unwrap();
+    seed_workspace_package(&mngr, id, "pkg-ok").await;
+    seed_workspace_mfile(
+        &mngr,
+        id,
+        &format!(
+            "[upstream]\nrepo = \"{repo}\"\nlocked_commit = \"{commit}\"\n\n\
+             [defaults.session]\npackages = [\"pkg-ok\"]\n"
+        ),
+    )
+    .await;
+    let handle = session(&mngr, id).await;
+
+    let Err(err) = handle.configure_loadout(WireContribution::default()).await else {
+        panic!("a repository on this machine must not be cloned for a box");
+    };
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&repo) && msg.contains("only from an https, http, ssh or git URL"),
+        "the refusal names the link and why, got {msg:?}"
+    );
+    // The daemon's checkouts live under its state or cache directory.
+    let mut names = walk_names(state.path());
+    names.extend(walk_names(cache.path()));
+    assert!(
+        !names.iter().any(|n| n == "HEAD"),
+        "nothing was cloned for the box: {names:?}"
+    );
+}
+
+/// A `minimal.toml` the confined read refuses is not scaffolded over: a
+/// link to nothing and a link out of the workspace are each left as they
+/// are, no default file is written, and the compose fails with the refusal,
+/// naming the file and nothing of what a link leads to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_refuses_a_minimal_toml_the_read_refuses_and_scaffolds_nothing() {
+    let outside_dir = TempDir::new().unwrap();
+    let outside = outside_dir.path().join("outside.toml");
+    std::fs::write(&outside, "outside-secret = = 1\n").unwrap();
+    for target in [std::path::PathBuf::from("missing.toml"), outside.clone()] {
+        let (_state, _cache, mngr) = manager().await;
+        let id = mngr.create_session(sample_config(), None).await.unwrap();
+        let handle = session(&mngr, id).await;
+        let ws = handle.paths().await.unwrap().working;
+        let ws = ws.as_utf8_path().as_std_path().to_path_buf();
+        let link = ws.join(mfile::MFILE_NAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let Err(err) = handle.configure_loadout(WireContribution::default()).await else {
+            panic!("a refused minimal.toml ({target:?}) must fail the compose");
+        };
+
+        let msg = err.to_string();
+        assert!(msg.contains(mfile::MFILE_NAME), "{target:?}: {msg}");
+        assert!(!msg.contains("outside-secret"), "{target:?}: {msg}");
+        assert_eq!(
+            std::fs::read_link(&link).expect("the link is left as it was"),
+            target
+        );
+        assert!(
+            !ws.join(".minimal").exists() && !ws.join("missing.toml").exists(),
+            "{target:?}: nothing was scaffolded"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "outside-secret = = 1\n"
+    );
+}
+
+/// Every file and directory name under `dir`, recursively.
+fn walk_names(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                out.extend(walk_names(&entry.path()));
+            }
+        }
+    }
+    out
 }
 
 async fn status_of(mngr: &BoxManagerHandle, id: SessionId) -> boxes::BoxState {
@@ -5705,11 +5817,17 @@ async fn prune_selectors_reap_and_print() {
     write_exited_event(state.path(), recent_exit, now + day + day / 2).await;
 
     // No box ended a day ago.
-    let reply = mngr.prune_boxes_at(Some(day), None, now).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(Some(day), None, true, now)
+        .await
+        .unwrap();
     assert_eq!(reply, minimald_rpc::PruneBoxesResponse::default());
 
     // Only the ended children of `running`.
-    let reply = mngr.prune_boxes_at(None, Some(running), now).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(None, Some(running), true, now)
+        .await
+        .unwrap();
     let mut expected = vec![child_stopped, child_exited];
     expected.sort();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
@@ -5739,7 +5857,10 @@ async fn prune_selectors_reap_and_print() {
     // id is two days old. `no_exit` has no exit to count from, so it stays.
     // The boxes that are running or still being created stay, however old.
     let later = now + 2 * day;
-    let reply = mngr.prune_boxes_at(Some(day), None, later).await.unwrap();
+    let reply = mngr
+        .prune_boxes_at(Some(day), None, true, later)
+        .await
+        .unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(reaped, vec![orphan]);
     assert!(reply.failed.is_empty(), "{:?}", reply.failed);
@@ -6054,7 +6175,7 @@ async fn reap_returns_after_teardown_under_contention() {
     let now = std::time::SystemTime::now();
     let hour = std::time::Duration::from_secs(3600);
     write_exited_event(state.path(), pruned, now - 2 * hour).await;
-    let reply = mngr.prune_boxes(Some(hour), None).await.unwrap();
+    let reply = mngr.prune_boxes(Some(hour), None, true).await.unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(
         reaped,
@@ -6126,6 +6247,58 @@ async fn claim_name_refuses_a_box_being_removed() {
             .unwrap()
             .is_none(),
         "the record is gone"
+    );
+}
+
+/// #4291: a stop of a box that already exited is answered from its record,
+/// not refused: it already exited, so `min box stop` prints that it was
+/// already stopped and exits 0. The stop writes no second ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_of_an_exited_box_answers_that_it_already_exited() {
+    use boxes::core::record::{ExitEnding, RecordState};
+
+    let (_state, _cache, mngr) = manager().await;
+    let id = create_active_session_with(&mngr, sample_config()).await;
+    let host = session(&mngr, id)
+        .await
+        .ensure_host("tester".to_string())
+        .await
+        .expect("an Active session launches a headless host");
+    host.feed_stdin(format!("{}\n", crate::box_runtime::MOCK_EXIT_LINE).into_bytes())
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let record = mngr
+                .get_record(BoxKeyPredicate::Id(id))
+                .await
+                .unwrap()
+                .expect("an ended box keeps its record");
+            if record.status == boxes::BoxState::Exited && mngr.running_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the daemon ends the box when its entrypoint returns");
+
+    let answer = mngr
+        .stop_box(id, false)
+        .await
+        .expect("a stop of an exited box is answered, not refused");
+    assert_eq!(
+        answer,
+        StopAnswer::AlreadyExited(ExitEnding::Exit { exit_code: 0 })
+    );
+    assert!(crate::rpc::stop_box_response(answer).already_exited);
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("an exited box keeps its record");
+    assert_eq!(
+        record.state().unwrap(),
+        RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
 }
 
@@ -6721,7 +6894,7 @@ async fn prune_preview_and_reap_report_a_project_types_root() {
     )
     .await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let entry = preview
         .matched
         .iter()
@@ -6765,7 +6938,7 @@ async fn prune_dry_run_lists_matches_with_disk() {
     write_box_file(state.path(), stopped, "big.bin", 4 * mib).await;
     write_box_file(state.path(), exited, "small.bin", 64 * 1024).await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let mut expected = vec![stopped, exited];
     expected.sort();
     let listed: Vec<_> = preview
@@ -6807,7 +6980,7 @@ async fn prune_dry_run_lists_matches_with_disk() {
     assert_eq!(state_of(exited).as_deref(), Some("exited"));
 
     // The parent selector narrows the preview as it narrows a prune.
-    let preview = mngr.preview_prune(None, Some(running)).await.unwrap();
+    let preview = mngr.preview_prune(None, Some(running), true).await.unwrap();
     assert!(preview.matched.is_empty(), "{preview:?}");
 
     let logged = log.contents();
@@ -6846,7 +7019,7 @@ async fn prune_dry_run_reaps_none() {
         .collect();
     listed_before.sort();
     for _ in 0..2 {
-        let preview = mngr.preview_prune(None, None).await.unwrap();
+        let preview = mngr.preview_prune(None, None, true).await.unwrap();
         assert_eq!(preview.matched.len(), 1, "{preview:?}");
     }
     let mut listed_after: Vec<_> = mngr
@@ -6869,7 +7042,7 @@ async fn prune_dry_run_reaps_none() {
         "no reap ran:\n{logged}"
     );
 
-    let reply = mngr.prune_boxes(None, None).await.unwrap();
+    let reply = mngr.prune_boxes(None, None, true).await.unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(reaped, vec![stopped]);
     assert!(!dir.is_retained());
@@ -6927,13 +7100,19 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     ];
     let mut reaped_any = 0;
     for (older_than, parent, at) in steps {
-        let preview = mngr.preview_prune_at(older_than, parent, at).await.unwrap();
+        let preview = mngr
+            .preview_prune_at(older_than, parent, true, at)
+            .await
+            .unwrap();
         let listed: Vec<_> = preview
             .matched
             .iter()
             .map(|entry| entry.record.clone())
             .collect();
-        let reply = mngr.prune_boxes_at(older_than, parent, at).await.unwrap();
+        let reply = mngr
+            .prune_boxes_at(older_than, parent, true, at)
+            .await
+            .unwrap();
         assert!(reply.failed.is_empty(), "{:?}", reply.failed);
         assert_eq!(
             listed, reply.reaped,
@@ -6943,7 +7122,7 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     }
     assert_eq!(reaped_any, 3, "the steps reap child-a, child-b and orphan");
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     let mut listed: Vec<_> = preview
         .matched
         .iter()
@@ -6953,7 +7132,7 @@ async fn prune_dry_run_matches_what_prune_reaps() {
     let mut expected = vec![recent, no_exit];
     expected.sort();
     assert_eq!(listed, expected);
-    let reply = mngr.prune_boxes(None, None).await.unwrap();
+    let reply = mngr.prune_boxes(None, None, true).await.unwrap();
     let mut reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     reaped.sort();
     assert_eq!(reaped, expected);
@@ -6991,7 +7170,7 @@ async fn show_reports_disk_a_reap_frees() {
     write_box_file(state.path(), stopped, "data.bin", 1024 * 1024).await;
     let mngr = manager_over(state.path(), cache.path()).await;
 
-    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let preview = mngr.preview_prune(None, None, true).await.unwrap();
     for id in [stopped, exited] {
         let shown = mngr.show_box(id).await.unwrap().unwrap();
         let (dir, _) = box_dir_and_tree(state.path(), id).await;
@@ -9681,4 +9860,99 @@ async fn box_process_cannot_write_name_origin_project_name_or_entry() {
     assert_eq!(record.name_origin, boxes::NameOrigin::Written);
     assert_eq!(record.project_name.as_deref(), Some(project_name.as_str()));
     assert_eq!(record.entry.as_deref(), Some("lint"));
+}
+
+/// #4279: a stop of a box whose create is still in flight is refused at
+/// each stage of the create, and leaves the create to finish: while the
+/// record is `pending`, while it is `materializing`, and while its
+/// finalize is queued on the box. The refusal says the box is still being
+/// created. The box then comes up `running` with no ending recorded, and a
+/// stop after the create stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_create_is_refused_and_leaves_the_create_to_finish() {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let (_state, _cache, mngr) = manager().await;
+    let state_of = |mngr: BoxManagerHandle, id: SessionId| async move {
+        mngr.get_record(BoxKeyPredicate::Id(id))
+            .await
+            .unwrap()
+            .expect("the box keeps its record")
+            .state()
+            .unwrap()
+    };
+    let refused_stop = |mngr: BoxManagerHandle, id: SessionId| async move {
+        let refused = mngr
+            .stop_box(id, false)
+            .await
+            .expect_err("a box still being created is not stopped");
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Box `{id}` is still being created, so it was not stopped. \
+                 Run `min box stop {id}` again once `min ls` shows it running."
+            )
+        );
+    };
+
+    // Pending: created, its loadout not configured yet.
+    let id = mngr.create_session(sample_config(), None).await.unwrap();
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Pending);
+    refused_stop(mngr.clone(), id).await;
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Pending);
+
+    // Materializing: composed, its uploads and finalize still to come.
+    let handle = session(&mngr, id).await;
+    assert!(
+        handle
+            .configure_loadout(WireContribution::default())
+            .await
+            .expect("an empty loadout configures")
+            .is_none()
+    );
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Materializing);
+    refused_stop(mngr.clone(), id).await;
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Materializing);
+
+    // The finalize is queued on the box: the stop does not wait for it,
+    // and does not take the box from under it.
+    let release = handle.hold_for_test().await;
+    let finalize = crate::traced::spawn({
+        let handle = handle.clone();
+        async move { handle.finalize().await }
+    });
+    handle.until_queued(1).await;
+    refused_stop(mngr.clone(), id).await;
+    release.send(()).expect("the actor is held");
+    finalize
+        .await
+        .unwrap()
+        .expect("the finalize the stops were refused around succeeds");
+
+    // The create finished: the box runs, and no refused stop ended it.
+    assert_eq!(state_of(mngr.clone(), id).await, RecordState::Running);
+    let mut reader = mngr.box_events(id).await.unwrap();
+    let kinds: Vec<_> = reader
+        .read_new()
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert!(
+        !kinds.contains(&BoxEventType::Exited),
+        "a refused stop records no ending: {kinds:?}"
+    );
+
+    // A stop once the create has finished stops the box.
+    let answer = mngr.stop_box(id, false).await.expect("a running box stops");
+    assert_eq!(answer, StopAnswer::Stopped(StopEnding::AtDaemonStart));
+    assert!(matches!(
+        state_of(mngr.clone(), id).await,
+        RecordState::Stopped(_)
+    ));
+    // Nothing of the box is left busy, so the host stops without --force.
+    mngr.shutdown(false)
+        .await
+        .expect("a stopped box does not block an unforced shutdown");
 }

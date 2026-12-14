@@ -258,6 +258,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald prune_dry_run_lists_matches_with_disk
     verify: cargo nextest run -p minimald prune_dry_run_reaps_none
     verify: cargo nextest run -p minimald prune_dry_run_matches_what_prune_reaps
+  - IF a box that a prune or its preview matches holds work that reaping it deletes, or its work cannot be checked, by the check that `min box rm` makes, and the prune is not forced THEN THE SYSTEM SHALL keep that box and answer it with the work the check found.
+    <!-- unwanted; gominimal/minimal#4276: a prune reaped boxes that `min box rm` refuses, so a box holding commits no remote has lost them. The prune and its preview keep the same boxes -->
+    tier:   T0
+    verify: cargo nextest run -p minimald prune_keeps_a_box_holding_work_unless_forced
 
 - **BOX-024** THE SYSTEM SHALL run no automatic reaper of stopped or exited boxes.
   tier:     T0
@@ -779,7 +783,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p minimald a_task_launch_mounts_its_tasks_own_patch_table
     verify: cargo nextest run -p minimald a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does
-    <!-- event-driven; interim, beside BCLI's refusal of a type's `env_vars` and `patches` for a task: a task takes both from its own entry table, and the stored spec does not carry the task's patches, so the box host reads the table from the box's copy of the file. Anything in the box can edit that copy, and no policy judged it, so the host mounts only paths under the box's home. The launch decides from the run entrypoint, never from the Box Type -->
+    <!-- event-driven; interim, beside BCLI-090's refusal of a type's `patch` table for a run: the stored spec does not carry a run command's mounts, so the box host reads the table from the box's copy of the file. Anything in the box can edit that copy, and no policy judged it, so the host mounts only paths under the box's home. The launch decides from the run entrypoint, never from the Box Type -->
   - WHEN a process in a box asks the box host to run a task of the box's copy of `minimal.toml`, and the box provides everything the task declares, THE SYSTEM SHALL run the task's command as a process of that box, in the box's namespaces, cgroup and network, with the box's variables under the task's `env_vars`. It SHALL give the command the asker's stdin when the asker forwards one, and an empty stdin otherwise. It SHALL relay the command's output and exit code to the asker, and the run SHALL end when the command exits, whether or not a process that the command left running still holds its output open. It SHALL NOT build a sandbox for the task, and it SHALL NOT install a package, mount a path, attach an address or grant a secret for it. The box host SHALL answer the box's other requests while the task runs.
     tier:   T0
     verify: cargo nextest run -p minimald an_in_box_task_runs_as_a_process_of_its_box_and_relays_its_exit_code

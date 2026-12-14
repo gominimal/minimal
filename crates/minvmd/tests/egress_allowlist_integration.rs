@@ -615,7 +615,7 @@ async fn create_toolchain_session(
     };
     // The box's row, filed with the VM host the way `min session activate`
     // files it: a box with no row is an unregistered source the gate drops
-    // unconditionally (NET-085), its resolver queries included.
+    // unconditionally, its resolver queries included.
     let (addresses, box_id) = common::register_box(control_sock, &name, Some(egress.clone()))?;
 
     let mut req = CreateSessionRequest::new(

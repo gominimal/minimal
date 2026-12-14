@@ -1,4 +1,4 @@
-//! The VM host daemon's zone-table dump (NET-138): the table the host
+//! The VM host daemon's zone-table dump: the table the host
 //! answerer answers the box zone from, written as a file a person — or a
 //! diagnostic bundle — can read: one row per published namespace, its name
 //! under the zone, the address an A lookup may be told, and whether the

@@ -72,8 +72,6 @@ zizmor                     | re .github/workflows/ci.yml ^ *tool: [a-z0-9,-]*ziz
 actionlint                 | re .github/workflows/ci.yml ^ *run: docker run .*rhysd/actionlint:([0-9.]+) | gh-release rhysd/actionlint
 protoc (cross image)       | re Cross.toml ^ *"wget https://github.com/protocolbuffers/protobuf/releases/download/v([0-9.]+)/protoc- | gh-release protocolbuffers/protobuf
 shellcheck                 | re .tool-versions ^shellcheck ([0-9.]+) *$              | gh-release koalaman/shellcheck
-vale ai-tells              | re .vale.ini ^Packages = .*/vale-ai-tells/releases/download/v([0-9.]+)/ | gh-release tbhb/vale-ai-tells
-vale ste                   | re .vale.ini ^Packages = .*/vale-ste/releases/download/v([0-9.]+)/ | gh-release amoslives/vale-ste
 '
 
 # Pins written down twice. Both sides must resolve to the same version.

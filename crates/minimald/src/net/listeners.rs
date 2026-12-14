@@ -1,8 +1,8 @@
-//! Listen-published ingress (NET-016, NET-017): the ports a box publishes
+//! Listen-published ingress: the ports a box publishes
 //! because its processes listen on them.
 //!
 //! A declaration's forwards are static — bound at publish, held until the
-//! box stops (NET-121) — but a port a permit range names has no forward to
+//! box stops — but a port a permit range names has no forward to
 //! hold: it exists to the processes inside the box alone, so the story's
 //! shape is the kernel's socket table's. This module reads the box's
 //! listening sockets through its leader's `/proc` entry — one table per
@@ -14,15 +14,15 @@
 //!   `boxes::core::egress` the Kani harness exhausts): a forward bound at
 //!   the box's own address, at the port the process listens on — no
 //!   translation, the same number on both sides, exactly as a declaration's
-//!   mapping publishes its external port (NET-010) — and the port admitted
+//!   mapping publishes its external port — and the port admitted
 //!   at the box's ingress gate for as long as the listener holds it;
 //! * **leaves unpublished** every listening port the rules do not permit,
-//!   so a connection to it is refused at the box's address (NET-014) and
+//!   so a connection to it is refused at the box's address and
 //!   never forwarded by a listener nobody declared;
 //! * **withdraws** each published port whose listener closed: the gate
 //!   refuses it first — terminating the connections the publication held at
 //!   both ends, the same end a revoked declared forwarder's connections come
-//!   to — and the forward comes down after (NET-017).
+//!   to — and the forward comes down after.
 //!
 //! The watcher owns only the runtime-published set. A declared port is
 //! never its to publish — its forward was bound before the box's name was
@@ -31,7 +31,7 @@
 //! two halves are tracked apart all the way down to the gate.
 //!
 //! But the runtime-published set has two publishers. The runtime
-//! `min net expose` (NET-044) publishes a port on the user's own request,
+//! `min net expose` publishes a port on the user's own request,
 //! and the watcher publishes one because the box's process listens on it —
 //! and both bind at the box's published address, on whatever port they were
 //! each asked for, so a port both surfaces reached unguarded would be asked
@@ -57,7 +57,7 @@
 //! port only once its reservation is recorded.
 //!
 //! On a VM-backed host neither surface may bind until the VM host daemon
-//! has admitted the port (T94, NET-138): with the reservation held, the
+//! has admitted the port: with the reservation held, the
 //! publish reports the port over the guest report door — the channel
 //! [`box_report_channel`] derives off the same control channel the
 //! forwarder verbs ride — and the grant the box's host-side registration
@@ -181,7 +181,7 @@ const BUILD_GRANT_DEADLINE: Duration = minimald_rpc::BUILD_GRANT_ASK_DEADLINE;
 pub(crate) const WITHDRAW_REPORT_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How many attempts one *admitted*-port report makes when its reply does
-/// not arrive (T94): the host's admit is idempotent per port and protocol —
+/// not arrive: the host's admit is idempotent per port and protocol —
 /// a reply lost on the shuttle costs nothing but a rate-window entry — so a
 /// lost answer is retried, never re-decided, and the attempts bound how long
 /// a publish whose reply keeps getting lost holds the caller. A report the
@@ -203,8 +203,8 @@ const REPORT_BACKOFF: Duration = Duration::from_millis(100);
 /// leaves a stale row entry behind, never a live forward.
 const WITHDRAW_REPORT_ATTEMPTS: usize = 3;
 
-/// Where a runtime port report goes when the daemon runs inside a VM (T94,
-/// NET-138): the VM host daemon's report door, over the same host CID the
+/// Where a runtime port report goes when the daemon runs inside a VM:
+/// the VM host daemon's report door, over the same host CID the
 /// switch's control channel rides — the two vsock paths reach one host, so
 /// they share one CID, at ports of their own. A native host's control
 /// channel is a local UDS and no VM host daemon sits behind it, so its
@@ -235,7 +235,7 @@ static VM_REPORT_SEAM: LazyLock<Mutex<HashMap<std::path::PathBuf, std::path::Pat
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Seed a stand-in report door for the session whose switch control socket
-/// is `control_socket` (tests only, T94): the door at `door` answers every
+/// is `control_socket` (tests only): the door at `door` answers every
 /// port report that session makes, speaking the VM host daemon's own wire —
 /// one JSON request line in, one JSON reply line back.
 #[cfg(test)]
@@ -260,7 +260,7 @@ pub(crate) fn clear_vm_report_door_for_tests(control_socket: &Path) {
 }
 
 /// The report channel a runtime port report rides for the switch at
-/// `control` (T94): the VM host daemon's door over the shuttle a VM host's
+/// `control`: the VM host daemon's door over the shuttle a VM host's
 /// control channel carries, or `None` on a native host, whose runtime
 /// publishes were admitted by the switch alone before this channel existed
 /// and still are. Derived per call, so the watcher's every poll and the
@@ -373,15 +373,15 @@ async fn report_exchange(
     })?
 }
 
-/// Whether a publish over `control` answers to a VM host daemon (T94,
-/// NET-138): the control channel is the VM's host shuttle, so the box's
+/// Whether a publish over `control` answers to a VM host daemon:
+/// the control channel is the VM's host shuttle, so the box's
 /// row and its grant are held outside the VM. A native host answers `false`
 /// and keeps every decision in this daemon, its ask dialog included.
 pub(crate) fn reports_to_vm_host(control: &ControlChannel) -> bool {
     box_report_channel(control).is_some()
 }
 
-/// What the host side answered a build's ask with (NET-165).
+/// What the host side answered a build's ask with.
 pub(crate) enum BuildGrantAnswer {
     /// A grant opened.
     Opened(minimald_rpc::OpenedBuildGrant),
@@ -444,7 +444,7 @@ pub(crate) async fn drop_build_table(control: &ControlChannel, session_id: boxes
 }
 
 /// Tells the VM host daemon that the box `box_id`, which runs to
-/// completion, ended (BEP-043), so the host revokes its credentialed lane
+/// completion, ended, so the host revokes its credentialed lane
 /// at the Box Egress Proxy as a destroy does. A native host runs no proxy,
 /// so nothing is sent there. A report the host does not answer is logged:
 /// the box's destroy revokes the lane later.
@@ -484,7 +484,7 @@ async fn signal_build_grants(control: &ControlChannel, request: &minimald_rpc::B
     }
 }
 
-/// Whether the VM host daemon holds a row at `switch_address` (NET-138):
+/// Whether the VM host daemon holds a row at `switch_address`:
 /// the host's own table, read over the report door before this daemon
 /// relaunches a registered box whose host ended, so the box rejoins the
 /// switch only while the host's row stands for it — through its detach
@@ -510,7 +510,7 @@ pub(crate) async fn host_row_standing(
 }
 
 /// Asks the VM host daemon whether the build row of the host-address box
-/// `session_id` (NET-169) still stands, with `task_address` among its task
+/// `session_id` still stands, with `task_address` among its task
 /// rows. `None` when the host cannot be asked.
 pub(crate) async fn build_row_standing(
     control: &ControlChannel,
@@ -566,7 +566,7 @@ async fn row_standing_read(
 }
 
 /// The id the VM host daemon mints for a box this daemon is about to
-/// create (BOX-002), asked over the report door. `switch_address` is the
+/// create, asked over the report door. `switch_address` is the
 /// address the box's registration handed it, when it has one: the host
 /// answers with the id it minted for that row, so the record and the row
 /// name one id. `None` on a native host, which has no VM host, and where
@@ -579,7 +579,7 @@ async fn row_standing_read(
 /// asks for a claimed row is refused, and that create fails closed.
 /// `host_ip_name` is the creation name of a `host_ip` box, which has no
 /// row: the host answers with the id the box's registration minted under
-/// that name (BEP-082), and a fresh id when no registration used it.
+/// that name, and a fresh id when no registration used it.
 pub(crate) async fn mint_box_id(
     control: &ControlChannel,
     switch_address: Option<Ipv4Addr>,
@@ -637,7 +637,7 @@ pub(crate) async fn mint_box_id(
     )))
 }
 
-/// Whether the Box Egress Proxy's listener is live on the host (BEP-062):
+/// Whether the Box Egress Proxy's listener is live on the host:
 /// asked over the report door the way [`host_row_standing`] asks, because
 /// the proxy runs on the host and its listener state lives in the VM host
 /// daemon. `None` when the host could not be asked: a native host, which
@@ -676,7 +676,7 @@ pub(crate) async fn proxy_listening(control: &ControlChannel) -> Option<bool> {
     None
 }
 
-/// Raise one ask with the VM host daemon (NET-045): an expose decided `ask`
+/// Raise one ask with the VM host daemon: an expose decided `ask`
 /// on a VM-backed host is answered by the human attached on the host, not
 /// by a dialog this daemon renders, so the ask crosses the report door as
 /// the row key, the port and the protocol — nothing else, because the guest
@@ -751,8 +751,8 @@ pub(crate) async fn report_ask(
     }
 }
 
-/// Report one runtime-published port as admitted to the VM host daemon
-/// (T94, NET-138): the publish's host-side half — the grant the box's
+/// Report one runtime-published port as admitted to the VM host daemon:
+/// the publish's host-side half — the grant the box's
 /// registration holds decides the report, and a report it refuses comes
 /// back as [`io::Error`] carrying the grant's own reason, so the publish
 /// that asked it unwinds on the refusal that refused it, with nothing left
@@ -850,8 +850,8 @@ pub(crate) async fn report_admitted_port(
     Err(unanswered)
 }
 
-/// Report one runtime-published port as withdrawn to the VM host daemon
-/// (T94): the teardown half of the report channel, answering whether the
+/// Report one runtime-published port as withdrawn to the VM host daemon:
+/// the teardown half of the report channel, answering whether the
 /// host's row heard it. The withdrawal itself never fails the caller that
 /// owes it — the forward it reports about is already down and the gate
 /// already refuses the port; what the report carries is the *host's* row,
@@ -895,7 +895,7 @@ pub(crate) async fn unreport_port(
     }
 }
 
-/// Where one box's audit reports go (NET-046): the VM host daemon's door,
+/// Where one box's audit reports go: the VM host daemon's door,
 /// and the row key the host names the box by. Registered while the box's
 /// listen watcher runs on a VM host ([`register_host_audit_route`]), so a
 /// box with no switch, or a box on a native host, has none and reports
@@ -1022,7 +1022,7 @@ fn send_host_audit(channel: BoxReportChannel, request: minimald_rpc::BoxControlR
     });
 }
 
-/// Reports one dynamic ingress decision to the VM host daemon (NET-046), so
+/// Reports one dynamic ingress decision to the VM host daemon, so
 /// the host keeps its own copy outside the VM. A box with an audit route is
 /// named by its switch address. A box with no route, such as a box with no
 /// switch, is named by `box_id`, and the report goes over the VM host door
@@ -1106,12 +1106,12 @@ pub(crate) fn report_refused_egress(
 }
 
 /// The rule a refused name's report names: the box's `allow_dns_hosts`
-/// did not match the name (NET-141).
+/// did not match the name.
 pub(crate) const REFUSED_NAME_RULE: &str = "allow_dns_hosts";
 
-/// Reports one name a box's resolver refused (NET-141) to the VM host
-/// daemon, which appends it to its own audit log beside the refused flows
-/// (NET-172). The DNS gate calls this when its rate-limited refusal line
+/// Reports one name a box's resolver refused to the VM host
+/// daemon, which appends it to its own audit log beside the refused flows.
+/// The DNS gate calls this when its rate-limited refusal line
 /// fires, so the report shares that line's limit and is never sent once per
 /// query. `query_type` rides as the report's protocol. Nothing is sent for
 /// a box with no audit route, which is every box on a native host.
@@ -1183,7 +1183,7 @@ async fn withdraw_report(
 /// Everything a box's listener watcher needs, gathered by the launch that
 /// attached the box: its name (each publication's line names the box), its
 /// switch lease (the address a publication's forward delivers to), the
-/// published address the forward binds — the box's own address (NET-010),
+/// published address the forward binds — the box's own address,
 /// wherever it was granted, read back the same way the attach path reads
 /// it — the gvproxy control channel the forwarder verbs ride, the box's
 /// session gate, which holds the shared permit decision
@@ -1191,14 +1191,14 @@ async fn withdraw_report(
 /// given through, the box's publication set, shared with the runtime
 /// expose surface so neither binds a port the other already holds, and the
 /// daemon's state directory, under which each publication's decision record
-/// is appended (NET-046).
+/// is appended.
 pub struct ListenPlan {
     /// The box's name, as the daemon's own session lines name it.
     box_name: String,
     /// The box's address on the switch — where a publication's forward
     /// delivers.
     lease: Ipv4Addr,
-    /// The box's published address (NET-010) — where a publication binds.
+    /// The box's published address — where a publication binds.
     published: Ipv4Addr,
     /// The gvproxy control channel: `expose` to publish, `unexpose` to
     /// withdraw.
@@ -1212,13 +1212,13 @@ pub struct ListenPlan {
     /// The daemon's state directory: the audit log the publication's
     /// decision record is appended to lives under it ([`crate::audit`]).
     state_dir: PathBuf,
-    /// The hostname registry (NET-129), where each published port is
+    /// The hostname registry, where each published port is
     /// recorded as held by this box's stable session id — so a declared
     /// publish of the same port elsewhere sees the holder and yields,
     /// and the close hands the port over. `None` when the launch carried
     /// no reporter: a box with no registry behind it records nothing.
     hostnames: Option<Arc<RwLock<crate::net::dns::HostnameRegistry>>>,
-    /// The stable id the holds are recorded under (NET-129): the box's
+    /// The stable id the holds are recorded under: the box's
     /// own id, keying the registry's holder table exactly as its declared
     /// publish does.
     session_id: boxes::SessionId,
@@ -1264,7 +1264,7 @@ impl ListenPlan {
     }
 
     /// Records `port` as held by this box at `address`, where its forward
-    /// is bound (NET-129): the dynamic port's one holder of record, read by
+    /// is bound: the dynamic port's one holder of record, read by
     /// every declared publish of the port — so another box's declaration
     /// collides with the box that is serving and yields its forward, instead
     /// of failing on a bind the forwarder refuses. A port another box already
@@ -1285,8 +1285,7 @@ impl ListenPlan {
     /// registry's. A port the box still declares keeps its record: the
     /// declaration is the claim now. `address` is where the forward was
     /// bound, which is where the hold was recorded: after the box's address
-    /// moved, a forward whose move failed is still bound at the old one
-    /// (#2748).
+    /// moved, a forward whose move failed is still bound at the old one.
     fn release_dynamic_hold(
         &self,
         address: Ipv4Addr,
@@ -1301,8 +1300,8 @@ impl ListenPlan {
             .release_dynamic_hold(self.session_id, address, port)
     }
 
-    /// The address the hostname registry publishes the box at now
-    /// (NET-010), the source the plan's own `published` was read from at
+    /// The address the hostname registry publishes the box at now,
+    /// the source the plan's own `published` was read from at
     /// the launch. `None` when the launch carried no registry, or the box
     /// publishes nowhere any more.
     fn registry_published(&self) -> Option<Ipv4Addr> {
@@ -1314,8 +1313,8 @@ impl ListenPlan {
         })
     }
 
-    /// The box holding `port` at the plan's published address of record
-    /// (NET-129), declared or dynamic. `None` when nobody holds it, or the
+    /// The box holding `port` at the plan's published address of record,
+    /// declared or dynamic. `None` when nobody holds it, or the
     /// launch carried no registry.
     fn holder_at_published(&self, port: u16) -> Option<boxes::SessionId> {
         self.hostnames.as_ref().and_then(|registry| {
@@ -1327,7 +1326,7 @@ impl ListenPlan {
     }
 
     /// Moves the hold [`Self::record_dynamic_hold`] recorded at `from` to
-    /// the box's published address (#2748): the forward moved there, so the
+    /// the box's published address: the forward moved there, so the
     /// port is released at `from`, where another box may take it over, and
     /// held where the box serves it now. Returns the hand-overs the release
     /// elected, as [`Self::release_dynamic_hold`] does.
@@ -1343,8 +1342,8 @@ impl ListenPlan {
 }
 
 /// Which of the box's two runtime ingress surfaces owns a publication: the
-/// runtime `min net expose` (NET-044), or the listen watcher this module
-/// runs (NET-016). Ownership decides who may withdraw — a publication comes
+/// runtime `min net expose`, or the listen watcher this module
+/// runs. Ownership decides who may withdraw — a publication comes
 /// down with whoever published it, never with the other surface that
 /// declined to bind it — and it is the field the publication and refusal
 /// lines carry, so a daemon log's tail reads whose publication every port
@@ -1399,8 +1398,8 @@ struct PublicationEntry {
     /// mapping stands and none is listed anywhere.
     published: bool,
     /// The row the publication is listed as in `min session policy`, when
-    /// its owner lists it from this set: the listen watcher's publications
-    /// (NET-044), committed with [`Reservation::record_listed`]. `None` for
+    /// its owner lists it from this set: the listen watcher's publications,
+    /// committed with [`Reservation::record_listed`]. `None` for
     /// a pending entry, and for the expose path's publications, whose rows
     /// the session's runtime-ingress table holds beside their forwarders.
     listed: Option<minimald_rpc::LiveMapping>,
@@ -1441,7 +1440,7 @@ struct PublicationSet {
     ports: BTreeMap<u16, PublicationEntry>,
     next_token: u64,
     /// The permitted listening ports the watcher could not publish because
-    /// their allow's `Published` record could not be written (NET-046):
+    /// their allow's `Published` record could not be written:
     /// the box listens, the rules permit, and nothing is published until
     /// the audit log takes the record. Kept here, beside the rows, so
     /// `min session policy` reads the failure from the same set it reads
@@ -1504,7 +1503,7 @@ impl BoxPublications {
     }
 
     /// The rows the listen watcher's standing publications are listed as in
-    /// `min session policy` (NET-044), in port order: one per port the
+    /// `min session policy`, in port order: one per port the
     /// watcher published and has not withdrawn. A pending reservation lists
     /// nothing, and neither does a publication of the expose path — its row
     /// is the session's runtime-ingress table's — so a port is never listed
@@ -1568,7 +1567,7 @@ impl BoxPublications {
     }
 
     /// Lists the listen watcher's committed publication of `port` as `row`
-    /// in `min session policy` (NET-044): the row a publication committed
+    /// in `min session policy`: the row a publication committed
     /// unadmitted — its allow's record refused — carries only once its gate
     /// admits the port, so a policy read never lists a port the gate
     /// refuses. `owner`'s own published entry only.
@@ -1585,7 +1584,7 @@ impl BoxPublications {
 
     /// Re-points the row `owner`'s listed publication of `port` carries at
     /// `local`, the forward's new `host:port` after the box's published
-    /// address moved (#2748). A publication with no row stays unlisted:
+    /// address moved. A publication with no row stays unlisted:
     /// the move never lists a port its gate refuses.
     pub fn relist_local(&self, port: u16, owner: PublicationOwner, local: &str) {
         let mut set = self.set.lock().expect("box publications lock poisoned");
@@ -1677,7 +1676,7 @@ impl Reservation {
     }
 
     /// [`Self::record`], with the row the publication is listed as in
-    /// `min session policy` (NET-044) kept on its entry, for a surface that
+    /// `min session policy` kept on its entry, for a surface that
     /// lists its publications from this set — the listen watcher, whose
     /// forwards no other table holds. The row stands exactly as long as the
     /// entry does.
@@ -1708,7 +1707,7 @@ impl Reservation {
 
 /// Commits a bound listen publication in the order its row's claim needs:
 /// `admit` lets the port through the box's gate first, and only then does
-/// the reservation commit with the row it lists as (NET-044). The row reads
+/// the reservation commit with the row it lists as. The row reads
 /// reachable, so it is the last thing made visible: a policy read never
 /// lists a port its gate does not yet admit, and a publish that ends before
 /// the admission lists nothing. The design's own order for a publication —
@@ -1838,7 +1837,7 @@ impl ListenWatcher {
             lease = %plan.lease,
         );
         // The box's audit reports reach the VM host daemon while the
-        // watcher runs (NET-046), and stop when it ends.
+        // watcher runs, and stop when it ends.
         register_host_audit_route(&plan.box_name, plan.lease, &plan.control);
         let route = (plan.box_name.clone(), plan.lease);
         let task = crate::traced::spawn_detached(root, async move {
@@ -1862,7 +1861,7 @@ impl ListenWatcher {
     /// gate refusing each first, the switch's forward second — so that when
     /// this returns, no port the box's processes published by listening is
     /// published any more. The declared forwards are not this call's:
-    /// they come down with the attachment's own teardown (NET-121).
+    /// they come down with the attachment's own teardown.
     pub async fn stop(mut self) {
         #[expect(
             clippy::let_underscore_must_use,
@@ -1975,7 +1974,7 @@ struct WatchState {
     /// twice. The entry goes when the forward comes down, recorded or not.
     unrecorded: HashSet<u16>,
     /// Forwards left at the box's old published address after a move
-    /// (#2748) because their unexpose failed. Each poll asks again, and the
+    /// because their unexpose failed. Each poll asks again, and the
     /// stop's withdrawal passes do too.
     retired: Vec<ExposedMapping>,
     /// The ports whose failed move has been said once already: a bind at
@@ -2062,7 +2061,7 @@ impl WatchState {
 
     /// The address the forward of `port` is bound at, where its hold of
     /// record is: the plan's published address, unless the box's address
-    /// moved and the forward's move has not stood yet (#2748).
+    /// moved and the forward's move has not stood yet.
     fn bound_address(&self, port: u16) -> Ipv4Addr {
         self.forwards
             .get(&port)
@@ -2070,7 +2069,7 @@ impl WatchState {
             .unwrap_or(self.plan.published)
     }
 
-    /// Follows the box's published address when it moved (#2748): the
+    /// Follows the box's published address when it moved: the
     /// present landing moves a box off the `127.0.0.1` interim while it
     /// runs, and the registry is the one source of the address the box's
     /// name answers at. The plan takes the new address, so every publish
@@ -2118,7 +2117,7 @@ impl WatchState {
         };
         let from = bound_address(&old);
         // Another box holding the port at the new address keeps it, as a
-        // declared publish there would (NET-129, first-come): the forward
+        // declared publish there would (first-come): the forward
         // stays where it is, and a later poll moves it once that box gives
         // the port up. The `127.0.0.1` interim an absent landing moves the
         // box to is shared, and a stopped box's hold stands there with no
@@ -2170,7 +2169,7 @@ impl WatchState {
             .publications
             .relist_local(port, PublicationOwner::Listen, moved.local());
         self.forwards.insert(port, moved);
-        // The hold of record follows the forward (NET-129).
+        // The hold of record follows the forward.
         if let Some(from) = from {
             for hand_over in self.plan.move_dynamic_hold(from, port) {
                 tracing::info!(
@@ -2477,7 +2476,7 @@ impl WatchState {
                 if self.forwards.contains_key(&port) {
                     if self.unrecorded.contains(&port) {
                         // The forward never came down after its allow could
-                        // not be recorded (NET-046): the gate stays refusing
+                        // not be recorded: the gate stays refusing
                         // until the record is written, and the backoff the
                         // failure earned paces this retry. When the log
                         // takes the record the forward it already holds is
@@ -2519,10 +2518,10 @@ impl WatchState {
                         // Admitted first, listed after: the entry was
                         // committed unlisted when its record was refused,
                         // so the row that reads reachable appears only
-                        // once the gate admits (NET-044).
+                        // once the gate admits.
                         self.plan.gate.admit_published(port);
                         // The standing forward serves from here on, so the
-                        // box holds its port of record (NET-129), exactly
+                        // box holds its port of record, exactly
                         // as the fresh publish below records it.
                         self.plan
                             .record_dynamic_hold(self.bound_address(port), port);
@@ -2570,7 +2569,7 @@ impl WatchState {
                 }
                 // Reserve the port before asking the switch for anything:
                 // the reservation is the check-then-bind's atomic half —
-                // the box's other runtime surface (NET-044) can be binding
+                // the box's other runtime surface can be binding
                 // this very port across this await, and whichever surface
                 // reserves second is answered here, before it holds
                 // anything of the switch's, so the port is bound once,
@@ -2595,7 +2594,7 @@ impl WatchState {
                         // for a publish that failed, not for a
                         // publication that already stands. Nor is the
                         // port admitted here: the expose admitted it at the
-                        // gate when it published (NET-044), and that
+                        // gate when it published, and that
                         // admission is the expose's to withdraw, not this
                         // listener's.
                         self.reported_contention.remove(&port);
@@ -2636,7 +2635,7 @@ impl WatchState {
                         Appearance::Contended
                     }
                     Ok(reservation) => {
-                        // The host-held grant's own say comes first (T94):
+                        // The host-held grant's own say comes first:
                         // on a VM host the egress gate in front of the
                         // switch admits a forward only for a port the
                         // box's host-side row holds, and the report is what
@@ -2675,7 +2674,7 @@ impl WatchState {
                             }
                             drop(reservation);
                             if refusals == 0 {
-                                // The streak's one decision record (NET-046),
+                                // The streak's one decision record,
                                 // once the port is free again: the allow
                                 // stood, the publish did not.
                                 self.audit_listen(
@@ -2688,8 +2687,8 @@ impl WatchState {
                             return Appearance::Owing;
                         }
                         // The forward binds before the gate admits — the
-                        // order the declaration's own apply holds
-                        // (NET-121), so a port is never admitted while
+                        // order the declaration's own apply holds,
+                        // so a port is never admitted while
                         // nothing answers for it, and a bind that fails
                         // admits nothing: the failure is said below, once
                         // per streak, and the poll keeps the port out of
@@ -2776,8 +2775,8 @@ impl WatchState {
                                 // the gate admits the port, and only then
                                 // does the reservation commit as this
                                 // watcher's publication — listed in
-                                // `min session policy` as the row it carries
-                                // (NET-044), withdrawable by its publisher.
+                                // `min session policy` as the row it carries,
+                                // withdrawable by its publisher.
                                 // The row reads reachable, so it is the last
                                 // thing made visible ([`admit_then_list`]).
                                 if !admit_then_list(reservation, row, || {
@@ -2806,7 +2805,7 @@ impl WatchState {
                                     // already written, but the publish never
                                     // stood: the log says so, so it never
                                     // claims a publication that did not
-                                    // happen (NET-046). Best-effort, like
+                                    // happen. Best-effort, like
                                     // every refusal's record.
                                     self.audit_listen(
                                         port,
@@ -2822,7 +2821,7 @@ impl WatchState {
                                 self.forwards.insert(port, mapping);
                                 // The publication stands at the box's
                                 // published address, so the box is the
-                                // port's one holder of record (NET-129):
+                                // port's one holder of record:
                                 // recorded here, at the moment the forward
                                 // is bound and admitted, so a declared
                                 // publish of the same port elsewhere sees
@@ -2875,8 +2874,8 @@ impl WatchState {
                                 )
                                 .await;
                                 if refusals == 0 {
-                                    // The streak's one decision record
-                                    // (NET-046): the allow stood and the bind
+                                    // The streak's one decision record:
+                                    // the allow stood and the bind
                                     // failed. The retries are the same
                                     // decision, waited out, and write none;
                                     // the publish that ends the streak
@@ -2895,7 +2894,7 @@ impl WatchState {
                 }
             }
             // A declaration names the port: its forward was bound at
-            // publish and is held until the box stops (NET-121), so there
+            // publish and is held until the box stops, so there
             // is nothing to publish — and when the listener closes, nothing
             // to withdraw (NET-081's sub-requirement). The declaration's
             // own bind lines already name the port.
@@ -2976,7 +2975,7 @@ impl WatchState {
 
     /// The record [`Self::audit_listen`] appends, kept apart for the publish
     /// itself: its `Published` record is the one an allow stands or falls
-    /// on (NET-046), so the publish appends it through
+    /// on, so the publish appends it through
     /// [`crate::audit::try_append`] and fails closed on a record that could
     /// not be written — the same line every other outcome writes best-effort.
     fn listen_record(
@@ -3031,7 +3030,7 @@ impl WatchState {
         if self.forwards.contains_key(&port) {
             self.unrecorded.insert(port);
             // The forward still occupies the box's published address:port
-            // on the switch, so the box holds the port of record (NET-129)
+            // on the switch, so the box holds the port of record
             // while it stands — another box's declared publish yields to it
             // rather than binding onto the forward this one still holds.
             // The re-admit records it again, idempotently, and the close
@@ -3045,7 +3044,7 @@ impl WatchState {
         // reads it.
         self.plan.publications.mark_audit_refused(port, true);
         if refusals == 0 {
-            // The streak's one decision record (NET-046): the allow stood,
+            // The streak's one decision record: the allow stood,
             // the publish did not. Best-effort, like every refusal's — a
             // log that refused the allow's record says so itself if it
             // refuses this one too.
@@ -3092,7 +3091,7 @@ impl WatchState {
     /// terminating the connections the publication held at both ends, so no
     /// new connection crosses the gap between a listener already gone and a
     /// forward still bound; the forward comes down after. The order a
-    /// revoked declared forwarder's own `revoke` holds (NET-121).
+    /// revoked declared forwarder's own `revoke` holds.
     ///
     /// `reason` names what ended the publication: the listener closing under
     /// the box's own life, the box's stop taking every publication with it,
@@ -3105,7 +3104,7 @@ impl WatchState {
         let was_unrecorded = self.unrecorded.remove(&port);
         let Some(mapping) = self.forwards.remove(&port) else {
             // Never published by the watcher: a declared port, whose
-            // forward is the declaration's (NET-121), one the rules did
+            // forward is the declaration's, one the rules did
             // not permit, whose publication never existed — or one the
             // runtime expose holds, whose forward is the expose path's and
             // whose withdrawal is the expose path's alone.
@@ -3116,8 +3115,8 @@ impl WatchState {
         // forward still bound, so a connection arriving in that gap would be
         // accepted by the box's own address and delivered to nothing. With
         // the gate first, that connection is refused at the address instead
-        // — the same order a revoked declared forwarder's `revoke` holds
-        // (NET-121), so both ingress surfaces end a publication the same
+        // — the same order a revoked declared forwarder's `revoke` holds,
+        // so both ingress surfaces end a publication the same
         // way.
         let terminated = self.plan.gate.withdraw_published(port);
         match unexpose_mapping(&self.plan.control, &mapping).await {
@@ -3134,7 +3133,7 @@ impl WatchState {
                     .publications
                     .withdraw(port, PublicationOwner::Listen);
                 // The forward is down, so the box's hold of record ends with
-                // it (NET-129): the port passes to the box created earliest
+                // it: the port passes to the box created earliest
                 // among those still publishing it — a declared yielder's
                 // forward binds at its next hand-over or attach, so a port
                 // the closing listener held is never left unheld while
@@ -3152,7 +3151,7 @@ impl WatchState {
                         "a shared-address port passes to the earliest-created box still publishing it"
                     );
                 }
-                // The host-held grant's row comes down with it (T94): the
+                // The host-held grant's row comes down with it: the
                 // runtime port this publication recorded at the VM host
                 // daemon stops being named by a row whose port nothing
                 // publishes any more. Best-effort, like the unexpose
@@ -3194,7 +3193,7 @@ impl WatchState {
                 );
                 if was_unrecorded {
                     // The allow's `Published` record could not be written
-                    // and now never can be (NET-046): say the one the
+                    // and now never can be: say the one the
                     // forward's whole life owed. Best-effort, like the
                     // refusal's own — the forward is down and the gate
                     // already refuses the port either way.
@@ -3241,7 +3240,7 @@ impl WatchState {
                 self.forwards.insert(port, mapping);
                 if was_unrecorded {
                     // The forward this close took down outlives its own
-                    // unwind: its allow was never recorded (NET-046), and
+                    // unwind: its allow was never recorded, and
                     // the mark close took must return with the forward —
                     // the next poll's re-admit retries the record, and
                     // never admits an allow nobody can read.
@@ -3525,7 +3524,7 @@ pub(crate) fn in_boxes_subtree(cgroup: &str) -> bool {
 /// The TCP ports of the node's own network namespace that a process in the
 /// boxes subtree listens on, read from `proc_root` (`/proc` in the guest):
 /// the listeners of the host-address boxes, which share the node's
-/// namespace (NET-129). A listener counts only when a dial to `lease`, the
+/// namespace. A listener counts only when a dial to `lease`, the
 /// node's own address, can reach it ([`binds_for_the_lease`]). A socket
 /// that `own_pid` or any process outside the boxes subtree also holds is
 /// never counted: the in-VM daemon sends no notice for a listener of its
@@ -3586,7 +3585,7 @@ pub(crate) fn host_address_listening_ports(
 const LISTEN_NOTICE_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// The listen notices the in-VM daemon owes the VM host daemon for the
-/// host-address boxes (NET-138): the diff of one read of
+/// host-address boxes: the diff of one read of
 /// [`host_address_listening_ports`] against the ports the host holds as
 /// listening. A port moves into or out of that set only on a holding
 /// answer from the host ([`Self::answered`]). A notice the host refused or
@@ -3970,12 +3969,12 @@ mod tests {
 
     /// The box's lease on the test switch.
     const LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
-    /// The box's published address (NET-010).
+    /// The box's published address.
     const PUBLISHED: Ipv4Addr = Ipv4Addr::new(127, 64, 0, 9);
 
     /// The box's ingress declaration: nothing statically mapped, a permit
     /// range covering exactly `port`, and the stance that lets listening
-    /// publish (NET-016).
+    /// publish.
     fn permit_policy(port: u16) -> boxes::BoxPolicy {
         permit_range_policy(port, port)
     }
@@ -3991,7 +3990,7 @@ mod tests {
                 dynamic_ingress: Some(boxes::DynamicIngress::Allow),
             }),
             egress: None,
-            // No credentialed upstream (NET-134): these tests hold no lane,
+            // No credentialed upstream: these tests hold no lane,
             // so the compiled egress they observe is the rules' alone.
             credentialed_upstream: None,
             quic443: None,
@@ -4854,7 +4853,7 @@ mod tests {
 
     /// A watcher publishing `port` under `holder` into `registry`, against
     /// a forwarder that accepts everything and an audit log that takes
-    /// every record — the fresh publish's whole happy path (NET-129).
+    /// every record — the fresh publish's whole happy path.
     fn watcher_recording_into(
         dir: &tempfile::TempDir,
         port: u16,
@@ -6057,7 +6056,7 @@ mod tests {
                 assert!(reservation.record(), "nothing revoked the reservation");
             },
         );
-        // The expose's own admission at the gate (NET-044), made when it
+        // The expose's own admission at the gate, made when it
         // published: the watcher must leave it alone.
         gate.admit_exposed(port);
         let (lines, _guard) = captured_lines();
@@ -6435,7 +6434,7 @@ mod tests {
         // The stand-in box's lease: this process's own loopback, so a dial
         // the real forwarder makes to the lease reaches the listener the
         // test binds — the reachability a real box's own address is its
-        // published address for (NET-010).
+        // published address for.
         const STANDIN_LEASE: Ipv4Addr = Ipv4Addr::LOCALHOST;
         // The box's listener is bound at its lease, not the any address: in
         // the stand-in's own namespace a wildcard bind answers at every
@@ -6620,7 +6619,7 @@ mod tests {
         (task, seen)
     }
 
-    /// T94: an admit whose reply never arrives fails the publish closed, and
+    /// An admit whose reply never arrives fails the publish closed, and
     /// before it answers it withdraws the same port at the host — the lost
     /// reply may have followed a recorded port, and the unwound publish must
     /// not leave the host's row naming it.
@@ -6762,7 +6761,7 @@ mod tests {
         );
     }
 
-    /// T94: an admit the grant refused is the host's answer that it
+    /// An admit the grant refused is the host's answer that it
     /// recorded nothing, so the failed publish withdraws nothing.
     #[tokio::test]
     async fn refused_admit_report_withdraws_nothing() {
@@ -6800,7 +6799,7 @@ mod tests {
         );
     }
 
-    /// T94: on a VM-backed host the watcher reports a listening port before
+    /// On a VM-backed host the watcher reports a listening port before
     /// it asks the switch to bind it — the host's egress gate admits a bind
     /// only for a port the box's row holds — so a report the grant refuses
     /// asks the switch nothing and admits nothing at the gate.

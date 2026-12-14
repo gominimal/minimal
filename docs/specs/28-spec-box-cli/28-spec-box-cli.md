@@ -18,7 +18,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 **Success:** every verb BCLI-026 and BCLI-030 name exists with its flags. The `-o json` output has the versioned schemas, and exit codes follow the architecture's table. The old session verbs, `min task run --path` and bare `min stop` are gone, and fail as unknown commands (BCLI-042).
 
-**First slice:** `min box list|show|stop|rm` over the existing daemon, before the old session verbs are removed. It renders id, name, type, state, provider and host (BCLI-001, BCLI-003, BCLI-004, BCLI-051, BCLI-059, BCLI-060).
+**First slice:** `min box list|show|stop|rm` over the existing daemon, before the old session verbs are removed. It renders id, name, state, type, provider and host (BCLI-001, BCLI-003, BCLI-004, BCLI-051, BCLI-059, BCLI-060).
 
 ## Users and stories
 
@@ -34,7 +34,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 ### Verbs that read and drive the box record and spec
 
-- **BCLI-001** WHEN `min box list` runs THE SYSTEM SHALL print the boxes BOX-158 lists in one table, the current project's boxes first and each project's boxes together in the order they were created, with the name, type, entry, state and project of each box, in that order, the project as its name and its root. With `-o wide` it SHALL print each box's id first, and also its egress posture, address, parent, provider, host and last activity. It SHALL scope the list to the current project unless the caller passes `--all`. Under `-o json` it SHALL write exactly the `"schema": "min/v1/box"` objects to stdout, and nothing else.
+- **BCLI-001** WHEN `min box list` runs THE SYSTEM SHALL print the boxes BOX-158 lists in one table, the current project's boxes first and each project's boxes together in the order they were created, with the name, state, type, entry and project of each box, in that order, the project as its name and its root. With `-o wide` it SHALL print each box's id first, and also its egress posture, address, parent, provider, host and last activity. It SHALL scope the list to the current project unless the caller passes `--all`. Under `-o json` it SHALL write exactly the `"schema": "min/v1/box"` objects to stdout, and nothing else.
   <!-- the architecture's "The project name": a listing shows the project name as the box's project, and every row shows the box's project and entry (architecture.md, line 519). Karl's ruling 2026-12-02 (gominimal/minimal#3937): `min ls` delegates to `min box list --all`. Karl's rulings on gominimal/minimal#4211 (RC3 output pass, gominimal/minimal#4006): one header row and no project groups, the project the last column as `<name> (<root>)`, the root written from `~` under the home directory and dim on a terminal, so a long root widens no other column and the default table fits 80 columns otherwise. The other projects follow in the order of their oldest box, and the boxes whose record names no project come last. The network, the id, the address, the parent, the provider, the host and the last activity, when the box's terminal last wrote output or else read input (ruling E), are `-o wide`'s, with the id first and every box's egress posture as the network. The last activity comes from the live attributes `min ls` read, not from the record. The address and the posture are NET-147's and NET-146's. The list shows no name origin, for space. The wide view keeps the provider before the host, as the first slice renders it. A footer counts the boxes and names the resources each host's boxes share. -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_list_prints_columns_and_schema
@@ -483,6 +483,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 - **BCLI-029** WHEN `min box start [<entry>]` or `min session start [<entry>]` runs THE SYSTEM SHALL create the box. Unless the caller passes `--detach`, it SHALL attach the caller's terminal to the box.
   tier:     T0
   verify:   cargo nextest run -p minimal start_attaches_pty_box_unless_detached
+  verify:   cargo nextest run -p minimal a_start_s_attach_sees_a_box_of_any_type
   - IF `min box start` or `min session start` runs off a TTY without `--detach` for an entry whose spec sets `pty_enabled` THEN THE SYSTEM SHALL fail with exit 2 naming `--detach`. It SHALL fail before it creates the box, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal start_off_tty_exit2_names_detach
@@ -600,20 +601,29 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose project Box Type's defaults set `packages` THE SYSTEM SHALL send those packages with the box's entry, as BOX-064 unions them.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_takes_its_type_network
-  - IF `min task run` or `min box run` names an entry that sets an action key, and its own table, `[defaults.<type>]`, `[defaults]` or the defaults of a project Box Type in its type chain set a `network` key other than `mode`, `egress`, `vpn_network_names` and `uses`, THEN THE SYSTEM SHALL fail with exit 3, name the key and the first such table, most specific first, and create nothing.
+  - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose expansion (BOX-064) sets a `network` key THE SYSTEM SHALL apply that key to the box as a start of a session entry applies it. The key SHALL apply from each layer: the entry's own table, `[defaults.<type>]`, `[defaults]` and the defaults of each Box Type in its type chain. This SHALL hold for `ingress`, `quic443` and `bep`. The run SHALL accept `network.dynamic_ingress`, as a start does. The key sets no stance on a run or a start: only `--dynamic-ingress` sets one.
     tier:   T0
-    verify: cargo nextest run -p minimal task_type_entry_run_refuses_an_unapplied_type_network_key
-    verify: cargo nextest run -p minimal task_box_network_refuses_a_network_key_a_task_does_not_apply
-    <!-- unwanted; architecture.md line 1443 and gominimal/minimal#3671: a task box applies only those keys today, so another key the entry expands from is refused rather than dropped. `[defaults]` is a layer of every entry (architecture.md line 1408), and a key meant for sessions only belongs in `[defaults.session]` (line 1409). The refusal stays until a task box applies every network key -->
-    - IF that key is `ingress`, and a more specific table sets `mode = "none"` or the command runs with `--network none`, THEN THE SYSTEM SHALL not fail for it, since that mode clears the `ingress` of every earlier layer.
-      tier:   T0
-      verify: cargo nextest run -p minimal box_spec_keeps_earlier_network_egress_until_mode_none
-      verify: cargo nextest run -p minimal network_none_flag_drops_file_egress_and_ingress_on_task_run
-      <!-- unwanted; architecture.md lines 1464 and 1466 (gominimal/arch#188, BCLI-024): `mode = "none"` in a more specific layer, and `--network none` as the last layer, clear the `ingress` that earlier layers set, so it never reaches the box -->
-  - IF `min task run` or `min box run` names an entry whose type is a project Box Type with the built-in root `task`, and `[defaults.<type>]` or the defaults of a project Box Type in its type chain set `env_vars` or `patches`, THEN THE SYSTEM SHALL fail with exit 3, name the key, the table and the entry to set it in, and create nothing.
+    verify: cargo nextest run -p minimal a_run_takes_every_network_key_of_its_layers
+    verify: cargo nextest run -p minimal a_run_takes_own_ip_on_a_vm_host
+    verify: cargo nextest run -p minimal network_none_flag_drops_file_egress_and_ingress_on_task_run
+    verify: cargo nextest run -p minimal box_spec_task_entry_preview_applies_network_bep
+    <!-- event-driven; architecture.md Box Types: a Box Type is a named bundle of defaults and constraints, and a box's behaviour follows the settings of its spec. A run and a start build the spec from one expansion, so a run's box gets every key that the expansion gives it. `[defaults]` is a layer of every entry (architecture.md line 1408), and a key meant for sessions only belongs in `[defaults.session]` (line 1409). `mode = "none"` in a more specific layer, and `--network none` as the last layer, clear the `ingress` that earlier layers set (gominimal/arch#188, BCLI-024) -->
+  - IF `min task run` or `min box run` runs an entry whose box takes the `own_ip` network mode on a host that runs boxes in a VM, and neither `--name` nor the entry's `[box] name` names the box, THEN THE SYSTEM SHALL fail and create nothing. The refusal SHALL say that the mode needs a written box name on that host, and SHALL name the command that runs the entry with `--name` and the entry's `[box] name`.
     tier:   T0
-    verify: cargo nextest run -p minimal task_type_entry_run_refuses_its_type_env_vars_and_patches
-    <!-- unwanted; a task box takes its variables and patches from its own entry table, so a type's values would be dropped in silence. `[defaults]` and `[defaults.task]` stay the open gap of gominimal/minimal#3266 -->
+    verify: cargo nextest run -p minimal an_unnamed_run_refuses_own_ip_on_a_vm_host
+    <!-- unwanted; on such a host an own-address box registers its host row before its create, under the name the client derives (BOX-163). The host gives a box with a derived name `<name>-<n>` when a retained record has `<name>` (BOX-211), and a run keeps its box, so a repeat run's box would not carry the name of its row. A written name is refused when another box has it, so the row and the box carry one name. The refusal goes when such a box registers under the name the host gives it -->
+  - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose expansion sets `env_vars`, rows of `patches` or `lifecycle_hooks` THE SYSTEM SHALL send them with the box's entry, as a start sends them. The entry's own `env_vars` SHALL reach the run's command, and SHALL win by name over the value of another layer.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_run_takes_the_variables_and_hooks_of_its_layers
+    <!-- event-driven; the same expansion as the sub-requirement above. The run resolves and gates the entry's own variables for its command, so the entry it sends leaves those names out and no variable is gated twice -->
+  - WHEN `min task run <entry>` or `min box run <entry>` creates a box whose expansion takes `env_vars` from a layer other than the entry's own table THE SYSTEM SHALL resolve and gate those variables as a start does. IF one of them inherits its value and the invoking shell does not set it, THEN THE SYSTEM SHALL fail the run and name the variable. IF the user policy decides nothing for one of them and the run cannot ask, THEN THE SYSTEM SHALL fail the run and print the rule that allows it.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_run_resolves_and_gates_the_variables_of_its_defaults
+    <!-- event-driven; the variables of `[defaults]`, `[defaults.<type>]` and a type's defaults reach a run's box through the composition that a start uses, so the same resolution and the same user policy apply. A project that sets a variable for sessions only writes it in `[defaults.session]` -->
+  - IF `min task run` or `min box run` names an entry that sets an action key, and a table of its project Box Type sets a `patch` table, or `patches` written as a table, THEN THE SYSTEM SHALL fail with exit 3 and create nothing. It SHALL name the key, the table and the entry to move it to. The tables of the type are `[defaults.<type>]` and the defaults of each project Box Type in the entry's type chain.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_run_refuses_the_mount_table_of_its_type
+    <!-- unwanted; the box host mounts the `patch` table that the entry's own table declares (BOX-245), so a type's table would mount nothing. `[defaults]` and `[defaults.task]` stay the open gap of gominimal/minimal#3266 -->
   - IF `min task run` or `min box run` names an entry of a `[box_types]` type, and a `[box_types]` type does not resolve, THEN THE SYSTEM SHALL fail with exit 3 and the first such error, as BCLI-089 states for a start, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
@@ -753,6 +763,12 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     <!-- event-driven; this covers `min box attach` and `min session attach`, with or without `--exec` -->
     tier:   T0
     verify: cargo nextest run -p minimal attach_detach_or_entrypoint_exit_returns_0
+  - WHEN the box's entrypoint exits on its own during an attach and so ends the box THE SYSTEM SHALL say after the shell that the box exited, with the exit code its record keeps, and name `min box attach` to start it again. It SHALL say so whether the attach came from `min box start`, `min session start`, `min box attach` or a bare `min`, and SHALL NOT say that the box still runs.
+    <!-- event-driven; gominimal/minimal#4278, #4282. The attach still exits 0, as the requirement above states; the line carries the code -->
+    tier:   T0
+    verify: cargo nextest run -p minimal attach_ended_from_other_side_notice_exit254
+    verify: cargo nextest run -p minimald an_entrypoint_that_ends_its_box_tells_the_attached_client
+    verify: cargo nextest run -p minimal an_attach_whose_box_exited_names_the_exit_on_every_path
   - IF the daemon ends an attach from the other side THEN THE SYSTEM SHALL exit with 254 after one stderr line that names the cause. The other side is a stop or removal of the box, or another client that takes its PTY. A stop or removal gives 254 although it also ends the entrypoint.
     tier:   T0
     verify: cargo nextest run -p minimal attach_ended_from_other_side_notice_exit254
@@ -794,6 +810,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 - **BCLI-061** WHEN `min box prune` runs THE SYSTEM SHALL prune as BOX-021 defines, narrowed by the `older-than <d>` or `parent <box>` selector for `--older-than <d>` or `--parent <box>`.
   tier:     T0
   verify:   cargo nextest run -p minimal box_prune_flags_map_to_box_021_selectors
+  - WHEN `min box prune` keeps a box that holds work, as BOX-021 keeps it, THE SYSTEM SHALL name the box with the work that `min box rm` names for it, in the prune and in `--dry-run`, and name `--force`, which reaps such a box too.
+    <!-- gominimal/minimal#4276 -->
+    tier:   T0
+    verify: cargo nextest run -p minimal prune_names_the_boxes_it_keeps_with_their_work
 
 - **BCLI-062** WHEN `min box cp <box>:<path> <local>` targets a stopped or exited box THE SYSTEM SHALL copy the file from the retained filesystem as BOX-017 serves it.
   tier:     T0
@@ -837,7 +857,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal host_show_socket_and_version
   - WHEN `min host show <host> -o json` runs THE SYSTEM SHALL write one `"schema": "min/v1/host"` object with the host's name, provider, state, socket and daemon version, and `hostname_proxy_port`, the port the host's daemon reports for its hostname proxy, or `null` when the daemon is not running or reports none.
-    <!-- event-driven; Karl's ruling on gominimal/minimal#3937: `min ls --json` carried the port until `min ls` became the shortcut for `min box list --all`, and a script, the session e2e among them, reads the port the host's boxes dial (NET-026) here. On a VM host the `HOSTNAME PROXY:` row of `min ls` names the host ports the VM host serves on, which can differ -->
+    <!-- event-driven; Karl's ruling on gominimal/minimal#3937: `min ls --json` carried the port until `min ls` became the shortcut for `min box list --all`, and a script, the session e2e among them, reads the port the host's boxes dial (NET-026) here. On a VM host the box-names line at the end of `min ls -o wide` names the host ports the VM host serves on, which can differ -->
     tier:   T0
     verify: cargo nextest run -p minimal host_show_socket_and_version
 

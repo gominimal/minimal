@@ -16,13 +16,13 @@
 //! 5. Registers the marker socket for `VSOCK_MARKER_PORT` (guest→host): the
 //!    guest workload connects to that vsock port and writes `READY\n`, which
 //!    libkrun bridges to the host UNIX socket where the parent listens.
-//!    When the parent also bound the guest report door (T94), its path
+//!    When the parent also bound the guest report door, its path
 //!    arrives as `MINVMD_GUEST_REPORT_SOCK` and is registered for
 //!    `VM_HOST_BOX_REPORT_PORT` the same way, so the in-VM daemon's port
 //!    reports reach the VM host daemon's host-held grant. Likewise the
 //!    guest telemetry door (`MINVMD_GUEST_TELEMETRY_SOCK`, registered for
 //!    `VSOCK_TELEMETRY_PORT`), over which the in-VM daemon's telemetry
-//!    records reach the host's exporter (TEL-034).
+//!    records reach the host's exporter.
 //! 6. On macOS, registers the timekeep socket for `VSOCK_TIMEKEEP_PORT`
 //!    (host→guest) and starts the thread that sends the host wall clock to the
 //!    guest, so a host suspend does not leave the guest clock frozen
@@ -133,7 +133,7 @@ fn run_vmm() -> Result<()> {
     ctx.add_vsock_port(VSOCK_MARKER_PORT, &marker_sock)
         .context("registering READY-marker vsock port")?;
 
-    // The guest report door's vsock port (T94, NET-138): the parent binds
+    // The guest report door's vsock port: the parent binds
     // the door and hands its path here, and this registration is what
     // bridges the in-VM daemon's port reports to it — so it is made only
     // when the parent bound a door, which is what the env names. A
@@ -147,7 +147,7 @@ fn run_vmm() -> Result<()> {
             .context("registering the guest report door's vsock port")?;
     }
 
-    // The guest telemetry door's vsock port (TEL-034): registered only when
+    // The guest telemetry door's vsock port: registered only when
     // the supervisor bound the door, which is what the env names; the
     // in-VM daemon's telemetry records then reach the host over it.
     if let Some(guest_telemetry_sock) =
@@ -294,7 +294,7 @@ fn create_boot_log(path: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// Formerly BEP-047 (gominimal/inbox#1184): the boot log is 0640, also
+    /// Formerly BEP-047: the boot log is 0640, also
     /// when a log from an earlier boot had another mode.
     #[test]
     fn boot_log_is_created_0640() {

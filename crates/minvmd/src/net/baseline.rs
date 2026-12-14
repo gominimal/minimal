@@ -1,10 +1,10 @@
 //! The node-plane baseline set: the helper's built-in enumeration of the
 //! categories the node plane's own traffic may reach, for the host that is
-//! un-enrolled (NET-130).
+//! un-enrolled.
 //!
 //! A box's egress is decided by the rules its own declaration compiled into
 //! its row. The in-VM daemon's own traffic — its registry and cache fetches
-//! (NET-080) — is not a box's: it wears the daemon's own address on the
+//! — is not a box's: it wears the daemon's own address on the
 //! fabric, the address the plan reserves for it, and the row the run path
 //! registers for it is an allow-all interim. On a host un-enrolled, the node
 //! plane's allowance is this enumeration instead: the design's categories,
@@ -17,7 +17,7 @@
 //! this set beside the boxes' rows: a deny-all box cannot clip the daemon's
 //! own fetches, because the set is decided before the box's row is
 //! consulted, and a frame wearing the daemon's address to reach somewhere
-//! else is bounded by the enumeration, not by the interim row (NET-085).
+//! else is bounded by the enumeration, not by the interim row.
 //! The gate decides by the set from VM start ([`NODE_BASELINE_PHASE`] is
 //! [`NodeBaselinePhase::InForce`]).
 //!
@@ -160,8 +160,8 @@ impl NodeBaselinePhase {
 /// The phase this build ships: in force. The registry and cache entries name
 /// the hosts the daemon's own fetches go to, and the node plane's own lookups
 /// pin their addresses, so the gate deciding by the set keeps those fetches
-/// passing (NET-080) and bounds everything else the node's address sends
-/// (NET-085). The gate's decision reads the phase off the baseline it was
+/// passing and bounds everything else the node's address sends.
+/// The gate's decision reads the phase off the baseline it was
 /// built with ([`NodePlaneBaseline::phase`]), and the start-up line logs it.
 pub(crate) const NODE_BASELINE_PHASE: NodeBaselinePhase = NodeBaselinePhase::InForce;
 
@@ -416,8 +416,7 @@ impl NodePlaneBaseline {
     /// The host exposures the current table opens at the alias while the
     /// listeners in `held` hold their ports, each a protocol and a port:
     /// empty unless the client `config.toml` names entries in
-    /// `[host-exposures]`. The gate reads them at each flow (NET-161,
-    /// NET-162).
+    /// `[host-exposures]`. The gate reads them at each flow.
     #[must_use]
     pub(crate) fn host_exposure_ports(&self, held: &[Holder]) -> Arc<[HostExposure]> {
         self.host_exposure.current(held)
@@ -458,7 +457,7 @@ impl NodePlaneBaseline {
         self.host_exposure.render()
     }
 
-    /// One entry's endpoints as the policy display spells them (NET-061):
+    /// One entry's endpoints as the policy display spells them:
     /// each host name and each subnet as the entry holds it.
     #[must_use]
     pub fn display_endpoints(&self, entry: &BaselineEntry) -> Vec<String> {
@@ -488,7 +487,7 @@ impl NodePlaneBaseline {
     /// Points the registry category at `endpoints`, replacing the built-in:
     /// which registry the node plane uses is the host's to configure, within
     /// the category. The category stays carried — an empty list is a
-    /// registry that admits nothing, not an absent one (NET-130) — the
+    /// registry that admits nothing, not an absent one — the
     /// compiled set is rebuilt from every category's endpoints, and the
     /// change is logged.
     #[must_use]
@@ -821,7 +820,7 @@ mod tests {
     /// is the undeclared drop here and the pins decide it at the gate. A
     /// frame wearing another source is rejected by the lease the set is
     /// keyed to. The set opens the host alias only when an entry names it,
-    /// and then at the fetch ports alone (NET-156).
+    /// and then at the fetch ports alone.
     #[test]
     fn baseline_rules_admit_the_enumerated_categories_alone() {
         let baseline = NodePlaneBaseline::built_in(SUBNET);

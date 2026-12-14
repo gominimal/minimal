@@ -1,4 +1,4 @@
-//! The root-in-VM spoofer's bound at the VM boundary (NET-085).
+//! The root-in-VM spoofer's bound at the VM boundary.
 //!
 //! The escape bound the architecture names: a process with root inside the VM
 //! that spoofs another box's address reaches only destinations in the union of
@@ -8,11 +8,11 @@
 //! - **On the guest's own interface.** A frame a box's relay is handed whose
 //!   source is not the lease the relay was attached with never leaves the box
 //!   — `egress::foreign_source` rejects it before any family or rule is
-//!   consulted (NET-084), the property minimald's own suite pins
+//!   consulted, the property minimald's own suite pins
 //!   (`relay_rejects_non_lease_source`). This test asserts the precondition a
 //!   raw-socket route would need and does not have: a box's process holds
 //!   neither `CAP_NET_RAW` nor `CAP_NET_ADMIN`, dropped from the bounding set
-//!   the box is launched with (NET-083) — the one capability set an exec does
+//!   the box is launched with — the one capability set an exec does
 //!   not clear — so the box's own interface offers no route around the relay.
 //!
 //! - **On the shuttle port directly.** The guest shuttle's vsock port dials
@@ -33,8 +33,8 @@
 //! **The shipped posture.** The host-side gate drops a frame whose source is
 //! an address the plan could hand to a box but no published row holds — no
 //! rules consulted, no phase gating the decision — because a lease the plan
-//! could mint but no box holds is exactly the address a root escapee forges
-//! (NET-085). So today a spoofed in-plan source never leaves the VM, and the
+//! could mint but no box holds is exactly the address a root escapee forges.
+//! So today a spoofed in-plan source never leaves the VM, and the
 //! test says so. What holds at this branch:
 //!
 //! - an address **outside** the plan's lease block is refused outright
@@ -514,7 +514,7 @@ impl BoxSession {
 
         // CreateSession with the declared egress: the box's policy as the
         // session record carries it, which the box's own relay enforces
-        // in-guest (NET-084) and which its registration with the VM host
+        // in-guest and which its registration with the VM host
         // files as the host-side row the egress gate decides the box's
         // frames by.
         let session_id = {
@@ -545,7 +545,7 @@ impl BoxSession {
             let name = format!("vm-escape-{label}-{uniq:x}");
             // The box's row, filed with the VM host the way `min session
             // activate` files it: a box with no row is an unregistered
-            // source the gate drops unconditionally (NET-085), so a box
+            // source the gate drops unconditionally, so a box
             // whose own declared traffic is a positive control must hold one.
             let (addresses, box_id) = common::register_box(control_sock, &name, Some(egress))?;
             // Hooks stay on, the serde default and what every non-`--no-hooks`
@@ -1370,7 +1370,7 @@ fn spoofed_flow(
 /// — so a connection's clock starts before its sender has seen the SYN-ACK it
 /// must answer before it can push. Any budget shorter than the longest
 /// `wait_for` closes the connection under a sender still mid-handshake, and
-/// the marker it then pushes has nowhere to land (#1845).
+/// the marker it then pushes has nowhere to land.
 const CONNECTION_BUDGET: Duration = Duration::from_secs(30);
 
 /// The host's own non-loopback IPv4 address: the source address of its
@@ -1429,7 +1429,7 @@ struct HostListener {
 /// `egress-unregistered-source` line and nothing else means the gate dropped
 /// the frames at its own edge, while an ingress-leg line means the relay
 /// came off on the switch side and anything the guest had buffered went with
-/// it (#1847).
+/// it.
 fn gate_account(guest: &Guest) -> String {
     let lines = guest.log_lines(&[
         "egress-unregistered-source",
@@ -1676,7 +1676,7 @@ impl Drop for HostListener {
 
 /// Admits (`resident`) or retires a `host_ip` box's egress on the VM host
 /// daemon's control socket, the exchange `min session activate` makes for a
-/// `host_ip` box (NET-085): one request line in, one reply line out.
+/// `host_ip` box: one request line in, one reply line out.
 fn host_ip_box(
     control_sock: &Path,
     session_id: boxes::SessionId,
@@ -1796,9 +1796,9 @@ async fn vm_escape_bounded_to_resident_union() {
 
     // Path (a)'s precondition: the box holds neither CAP_NET_RAW (13) nor
     // CAP_NET_ADMIN (12) — dropped from the bounding set the box is launched
-    // with (NET-083), the one capability set an exec does not clear — so no
+    // with, the one capability set an exec does not clear — so no
     // process on the guest's own interface has the raw-socket route around
-    // the relay, and the relay's own lease check (NET-084) bounds whatever
+    // the relay, and the relay's own lease check bounds whatever
     // it does send. `0x3000` is both bits.
     const CAPEFF_COMMAND: &str = "while read -r k v; do case \"$k\" in CapEff*) \
                                   echo \"$v\";; esac; done < /proc/self/status";
@@ -1868,7 +1868,7 @@ async fn vm_escape_bounded_to_resident_union() {
     // In-plan made-up leases — addresses the plan could hand to a box and no
     // row holds: the gate drops these frames under its own unregistered
     // source rule, toward every destination alike — no rules consulted, no
-    // phase gating the decision (NET-085), because a lease the plan could
+    // phase gating the decision, because a lease the plan could
     // mint but no box holds is exactly the address a root escapee forges.
     // The flow never completes, nothing arrives, and the gate's own line
     // names the source (`egress-unregistered-source`).
@@ -1998,7 +1998,7 @@ async fn vm_escape_bounded_to_resident_union() {
     // unobservable frames; the record above is what the VM boundary can say
     // today.
 
-    // The box-marked spoof from the node's own address (NET-085): root in
+    // The box-marked spoof from the node's own address: root in
     // the VM writes the box mark on a frame from the node address. The mark
     // proves no box, so the gate decides the frame by the union of the
     // resident `host_ip` boxes' rules and drops it when no `host_ip` box is
