@@ -3648,7 +3648,7 @@ impl RangeWalk {
 }
 
 /// One box's move off the `127.0.0.1` interim, as the present landing's
-/// sweep draws it: the box (`session`, `name`, `ports`) and the address it
+/// sweep draws it: the box (`box_id`, `name`, `ports`) and the address it
 /// is to move to — its own hand for a box a creator handed one (`hand`,
 /// never a grant drawn from the pool: a hand is only ever replaced by
 /// `127.0.0.1`, and the attach path's forwards name the hand as their
@@ -3656,7 +3656,7 @@ impl RangeWalk {
 /// address.
 #[cfg(target_os = "linux")]
 pub(crate) struct InterimUpgrade {
-    /// The session whose box the move re-publishes.
+    /// The box the move re-publishes.
     pub(crate) box_id: BoxId,
     /// The box name the move re-registers.
     pub(crate) name: String,
