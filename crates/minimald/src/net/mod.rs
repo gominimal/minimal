@@ -1020,7 +1020,7 @@ impl SwitchClient {
     }
 
     /// Attaches a box whose creator handed it no switch address. The lease
-    /// a native finalize drew for `session` is taken when one stands
+    /// a native finalize drew for `box_id` is taken when one stands
     /// ([`Self::draw_for_activation`]). Otherwise this draws, as
     /// [`Self::attach`] does.
     ///
@@ -1077,7 +1077,7 @@ impl SwitchClient {
         Ok(AttachResult { lease, exit_signal })
     }
 
-    /// The lease a finalize drew for `session` before any attach, while
+    /// The lease a finalize drew for `box_id` before any attach, while
     /// one stands.
     #[must_use]
     pub fn activation_lease(&self, box_id: boxes::BoxId) -> Option<PtaskLease> {

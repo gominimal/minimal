@@ -758,10 +758,8 @@ pub struct BoxConfig {
     /// names none. A daemon that predates the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_trusted_cas: Vec<String>,
-    /// Not read by this daemon, which takes a box's type and settings from
-    /// its spec. A daemon of an older build admits a spec only when its
-    /// terminal fits this value, so a client still sends it: `session` for
-    /// a spec that sets `io.pty_enabled`, `task` for one that does not.
+    /// Not read by the daemon, which takes a box's type and settings from
+    /// its spec. No client sets it.
     #[serde(default)]
     pub creating_verb: CreatingVerb,
     /// The root of the project the box comes from: the directory that
@@ -821,9 +819,8 @@ impl BoxConfig {
     }
 }
 
-/// The value of [`BoxConfig::creating_verb`], which only a daemon of an
-/// older build reads. A closed set: a value outside it does not
-/// deserialize, so a new one would break an older daemon's decode.
+/// The value of [`BoxConfig::creating_verb`], which the daemon does not
+/// read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CreatingVerb {

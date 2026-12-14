@@ -1634,6 +1634,16 @@ pub(crate) fn box_has_pty(stored_spec: Option<&[u8]>) -> bool {
     stored_spec.is_none_or(crate::box_runtime::stored_spec_sets_pty)
 }
 
+/// Whether a listing shows a box with a terminal: [`box_has_pty`], and
+/// also a box whose stored spec is not JSON. An attach to that box then
+/// reaches the launch, which refuses with the read error.
+fn listed_box_has_pty(stored_spec: Option<&[u8]>) -> bool {
+    stored_spec.is_none_or(|bytes| {
+        serde_json_lenient::from_slice::<serde_json_lenient::Value>(bytes).is_err()
+            || crate::box_runtime::stored_spec_sets_pty(bytes)
+    })
+}
+
 /// What a listing reads from a box's stored spec beside its record.
 #[derive(Debug, Clone)]
 pub(crate) struct ListedTraits {
@@ -3648,7 +3658,7 @@ impl RangeWalk {
 }
 
 /// One box's move off the `127.0.0.1` interim, as the present landing's
-/// sweep draws it: the box (`session`, `name`, `ports`) and the address it
+/// sweep draws it: the box (`box_id`, `name`, `ports`) and the address it
 /// is to move to — its own hand for a box a creator handed one (`hand`,
 /// never a grant drawn from the pool: a hand is only ever replaced by
 /// `127.0.0.1`, and the attach path's forwards name the hand as their
@@ -3656,7 +3666,7 @@ impl RangeWalk {
 /// address.
 #[cfg(target_os = "linux")]
 pub(crate) struct InterimUpgrade {
-    /// The session whose box the move re-publishes.
+    /// The box the move re-publishes.
     pub(crate) box_id: BoxId,
     /// The box name the move re-registers.
     pub(crate) name: String,
@@ -6046,10 +6056,10 @@ impl BoxManager {
                             continue;
                         }
                         let record = handle.record().await?;
-                        // A spec that cannot be read lists as a box with
-                        // a terminal, as a box filed with no spec does. An
-                        // attach then reaches the launch, which refuses
-                        // with the read error.
+                        // A spec that cannot be read from the store lists
+                        // as a box with a terminal, as a box filed with no
+                        // spec does. An attach then reaches the launch,
+                        // which refuses with the read error.
                         let stored = match handle.object().await.and_then(|o| o.load_spec()) {
                             Ok(stored) => stored,
                             Err(error) => {
@@ -6062,7 +6072,7 @@ impl BoxManager {
                             }
                         };
                         let traits = ListedTraits {
-                            pty: box_has_pty(stored.as_deref()),
+                            pty: listed_box_has_pty(stored.as_deref()),
                             lifetime: stored_spec_lifetime(stored.as_deref()),
                             type_root: listed_type_root(&record, stored.as_deref()),
                         };

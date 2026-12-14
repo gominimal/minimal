@@ -5593,14 +5593,6 @@ pub(crate) fn put_spec(
     spec: &mfile::spec::BoxSpec,
 ) -> Result<(), anyhow::Error> {
     request.spec = Some(serde_json_lenient::to_value(spec).context("Cannot encode the box spec")?);
-    // A daemon of an older build admits a spec with a terminal only from a
-    // session start, and one with none only from a task run. This build's
-    // daemon ignores the field.
-    request.config.creating_verb = if spec.pty_enabled {
-        minimald_rpc::CreatingVerb::Session
-    } else {
-        minimald_rpc::CreatingVerb::Task
-    };
     // The daemon destroys a box with this mark at its restart until the
     // box's entrypoint starts (NET-131), so a box that only its creator
     // starts does not outlive a creator that is gone.
