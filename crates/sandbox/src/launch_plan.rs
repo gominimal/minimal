@@ -108,9 +108,8 @@
 //! ([`Sandbox::init_end_report_path`]), as on the hakoniwa path. The init
 //! is a copy of the launch after its whole drop: it has the box's ids, no
 //! capability and the box's filter, and holds no descriptor but that
-//! report. A stop then finds a first process that handles its signal, and
-//! sends it the signal (`boxplan::stop`); the program takes the signal the
-//! stop sends every other process of the box.
+//! report. A stop sends every process of the box its signal: the init
+//! handles it, and the program takes it as a process that is not first.
 //!
 //! A program with no init is its box's first process, and the kernel drops
 //! a signal that process has no handler for, whoever sent it: a stop,

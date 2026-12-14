@@ -72,12 +72,6 @@ pub(crate) trait BoxProcess: Send + 'static {
     fn box_init(&self) -> Option<(u32, u32)> {
         None
     }
-    /// Where a stop notes the signal it sent a kill in the place of, for a
-    /// box of the box launcher whose first process is a program its spec
-    /// names ([`BoxProcesses::standing_in`]). `None` for every other box.
-    fn stood_for(&self) -> Option<StoodFor> {
-        None
-    }
     /// Lets the box's program start, for a box whose launcher holds the
     /// program at a gate of the launch's own (the box launcher's held gate,
     /// for a program the spec names). The host calls it where it opens
@@ -117,10 +111,6 @@ pub(crate) trait ProcessBackend: Send + 'static {
     fn log_exit(&self, _reason: &ExitReason, _killed: bool) {}
     /// See [`BoxProcess::box_init`]; `None` unless the backend says.
     fn box_init(&self) -> Option<(u32, u32)> {
-        None
-    }
-    /// See [`BoxProcess::stood_for`]; `None` unless the backend says.
-    fn stood_for(&self) -> Option<StoodFor> {
         None
     }
     /// See [`BoxProcess::release_program`]; nothing unless the backend holds
@@ -233,10 +223,6 @@ impl<B: ProcessBackend> BoxProcess for HostProcess<B> {
 
     fn box_init(&self) -> Option<(u32, u32)> {
         self.backend.box_init()
-    }
-
-    fn stood_for(&self) -> Option<StoodFor> {
-        self.backend.stood_for()
     }
 
     fn release_program(&mut self) {
@@ -548,13 +534,6 @@ impl ProcessBackend for LaunchBackend {
         match self {
             Self::Hakoniwa(b) => b.box_init(),
             Self::Boxlaunch(b) => b.box_init(),
-        }
-    }
-
-    fn stood_for(&self) -> Option<StoodFor> {
-        match self {
-            Self::Hakoniwa(b) => b.stood_for(),
-            Self::Boxlaunch(b) => b.stood_for(),
         }
     }
 

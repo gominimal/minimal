@@ -1,10 +1,10 @@
 ==== the plan the crate is read by
-plan 85c5ee0b32b56662599ebba3c6f696d230cd5711d37bda120179ca89a86376b4
+plan 329a2b0f949dfc68a8cb06b269c60e3b7fc6f5f8fb6749a32c32101617c7b730
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
 whole 6dce1c16f3228cea05cd93898c64ad8b1561151fb65971046df1722b9dc345dd README.md
-whole cdb28671277a8bfe2ac71e53f11a9e201e74b66375f6496282c1073f5adc33ed axioms/AXIOMS.md
+whole 867734d04e3460d91d7762e4610b81e2bd68a267f9f042f8461af2985b80cbe8 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -48,7 +48,6 @@ source src/mounts.rs
 source src/net.rs
 source src/path.rs
 source src/status.rs
-source src/stop.rs
 
 ==== src/creds.rs
   use vstd::prelude::*;  @ #[cfg(verus_keep_ghost)]
@@ -4455,7 +4454,6 @@ source src/stop.rs
   pub mod net;
   pub mod path;
   pub mod status;
-  pub mod stop;
 
 ==== src/mounts.rs
   use core::cmp::Ordering;
@@ -7423,164 +7421,9 @@ source src/stop.rs
     | }
     | }
 
-==== src/stop.rs
-  use vstd::prelude::*;  @ #[cfg(verus_keep_ghost)]
-= verus! { ... }  @ #[cfg(verus_keep_ghost)]
-=   pub open spec fn ends_another(ends_by_default:bool,standing:Standing)->bool{
-      | ends_by_default&&standing.disposition==Disposition::Default&&!standing.blocked
-      | }
-=   pub open spec fn ends_the_first(sent:Sent)->bool{
-      | sent==Sent::AKillInItsPlace
-      | }
-=   pub open spec fn recorded(ended_by:i32,in_place_of:Option<i32>)->i32{
-      | match in_place_of{
-      | Some(signal)=>if ended_by==KILL{signal}else{ended_by},
-      | None=>ended_by,
-      | }
-      | }
-= pub const KILL:i32=9;  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
-= pub enum Disposition{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
-    | Default,
-    | Ignored,
-    | Handled,
-    | }
-= pub struct Standing{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
-    | pub disposition:Disposition,
-    | pub blocked:bool,
-    | }
-= pub enum Sent{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
-    | TheSignal,
-    | AKillInItsPlace,
-    | }
-= pub fn send_the_first(ends_by_default:bool,standing:Standing)->Sent{  @ #[must_use]
-    | match standing.disposition{
-    | Disposition::Default=>{
-    | if ends_by_default&&!standing.blocked{
-    | Sent::AKillInItsPlace
-    | }else{
-    | Sent::TheSignal
-    | }
-    | }
-    | Disposition::Ignored=>Sent::TheSignal,
-    | Disposition::Handled=>Sent::TheSignal,
-    | }
-    | }
-    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
-    | ensures
-    | ends_the_first(result)==ends_another(ends_by_default,standing),
-    | standing.disposition==Disposition::Handled==>result==Sent::TheSignal,
-    | ))]
-= pub fn recorded_signal(ended_by:i32,in_place_of:Option<i32>)->i32{  @ #[must_use]
-    | match in_place_of{
-    | Some(signal)=>{
-    | if ended_by==KILL{
-    | signal
-    | }else{
-    | ended_by
-    | }
-    | }
-    | None=>ended_by,
-    | }
-    | }
-    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
-    | ensures
-    | result==recorded(ended_by,in_place_of),
-    | in_place_of is None==>result==ended_by,
-    | ended_by!=KILL==>result==ended_by,
-    | ))]
-  mod tests{  @ #[cfg(test)]
-    | use super::{Disposition,KILL,Sent,Standing,recorded_signal,send_the_first};
-    | const DISPOSITIONS:[Disposition;3]=[
-    | Disposition::Default,
-    | Disposition::Ignored,
-    | Disposition::Handled,
-    | ];
-    | #[test]
-    | fn the_kill_stands_only_for_a_signal_that_would_have_ended_the_process(){
-    | for disposition in DISPOSITIONS{
-    | for blocked in[false,true]{
-    | for ends_by_default in[false,true]{
-    | let sent=send_the_first(
-    | ends_by_default,
-    | Standing{
-    | disposition,
-    | blocked,
-    | },
-    | );
-    | let ends=ends_by_default&&disposition==Disposition::Default&&!blocked;
-    | assert_eq!(
-    | sent==Sent::AKillInItsPlace,
-    | ends,
-    | "{disposition:?} blocked={blocked} ends_by_default={ends_by_default}"
-    | );
-    | }
-    | }
-    | }
-    | }
-    | #[test]
-    | fn a_stand_in_is_recorded_as_the_signal_it_stood_for(){
-    | assert_eq!(recorded_signal(KILL,Some(15)),15);
-    | assert_eq!(recorded_signal(KILL,None),KILL);
-    | assert_eq!(recorded_signal(11,Some(15)),11);
-    | assert_eq!(recorded_signal(15,Some(1)),15);
-    | }
-    | }
-  mod kani_proofs{  @ #[cfg(kani)]
-    | use super::{Disposition,KILL,Sent,Standing,recorded_signal,send_the_first};
-    | fn any_standing()->Standing{
-    | let kind:u8=kani::any();
-    | kani::assume(kind<3);
-    | let disposition=if kind==0{
-    | Disposition::Default
-    | }else if kind==1{
-    | Disposition::Ignored
-    | }else{
-    | Disposition::Handled
-    | };
-    | Standing{
-    | disposition,
-    | blocked:kani::any(),
-    | }
-    | }
-    | #[kani::proof]
-    | fn the_kill_stands_exactly_where_the_signal_would_have_ended(){
-    | let ends_by_default:bool=kani::any();
-    | let standing=any_standing();
-    | let sent=send_the_first(ends_by_default,standing);
-    | let would_end=
-    | ends_by_default&&standing.disposition==Disposition::Default&&!standing.blocked;
-    | assert!((sent==Sent::AKillInItsPlace)==would_end);
-    | if standing.disposition==Disposition::Handled{
-    | assert!(sent==Sent::TheSignal);
-    | }
-    | kani::cover!(
-    | sent==Sent::AKillInItsPlace,
-    | "a standing the kill is sent for is among those checked"
-    | );
-    | kani::cover!(
-    | sent==Sent::TheSignal&&standing.disposition==Disposition::Default,
-    | "a default the signal itself is sent for is among those checked"
-    | );
-    | }
-    | #[kani::proof]
-    | fn only_a_stand_in_is_recorded_as_another_signal(){
-    | let ended_by:i32=kani::any();
-    | let in_place_of:Option<i32>=kani::any();
-    | let recorded=recorded_signal(ended_by,in_place_of);
-    | match in_place_of{
-    | Some(signal)if ended_by==KILL=>assert!(recorded==signal),
-    | _=>assert!(recorded==ended_by),
-    | }
-    | kani::cover!(
-    | recorded!=ended_by,
-    | "an end recorded as the signal the kill stood for is among those checked"
-    | );
-    | }
-    | }
-
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-27"]
+  runs = ["run-28"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -10305,80 +10148,8 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["Stage::from_tag"]
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
-  [[control]]
-    id = "stop:1"
-    module = "stop"
-    clause = "T1"
-    what = "T1: the kill is sent for a signal the process blocks"
-    fail_in = ["stop::send_the_first"]
-    state = "live"
-    edit = [{file = "stop.rs", text = "            if ends_by_default && !standing.blocked {", replacement = "            if ends_by_default {", within = "send_the_first"}]
-  [[control]]
-    id = "stop:2"
-    module = "stop"
-    clause = "T1"
-    what = "T1: the kill is sent for a signal whose default ends no process"
-    fail_in = ["stop::send_the_first"]
-    state = "live"
-    edit = [{file = "stop.rs", text = "            if ends_by_default && !standing.blocked {", replacement = "            if !standing.blocked {", within = "send_the_first"}]
-  [[control]]
-    id = "stop:3"
-    module = "stop"
-    clause = "T1"
-    what = "T1: the signal itself is sent where it would have ended the process"
-    fail_in = ["stop::send_the_first"]
-    state = "live"
-    edit = [{file = "stop.rs", text = "                Sent::AKillInItsPlace\n            } else {", replacement = "                Sent::TheSignal\n            } else {", within = "send_the_first"}]
-  [[control]]
-    id = "stop:4"
-    module = "stop"
-    clause = "T2"
-    what = "T2: the kill is sent to a process that handles the signal"
-    fail_in = ["stop::send_the_first"]
-    state = "live"
-    edit = [{file = "stop.rs", text = "        Disposition::Handled => Sent::TheSignal,", replacement = "        Disposition::Handled => Sent::AKillInItsPlace,", within = "send_the_first"}]
-  [[control]]
-    id = "stop:5"
-    module = "stop"
-    clause = "T1"
-    what = "T1: the kill is sent to a process that ignores the signal"
-    fail_in = ["stop::send_the_first"]
-    state = "live"
-    edit = [{file = "stop.rs", text = "        Disposition::Ignored => Sent::TheSignal,", replacement = "        Disposition::Ignored => Sent::AKillInItsPlace,", within = "send_the_first"}]
-  [[control]]
-    id = "stop:6"
-    module = "stop"
-    clause = "T3"
-    what = "T3: an end by another signal is recorded as the signal a kill stood for"
-    fail_in = ["stop::recorded_signal"]
-    state = "live"
-    edit = [{file = "stop.rs", text = "            if ended_by == KILL {\n                signal", replacement = "            if true {\n                signal", within = "recorded_signal"}]
-  [[control]]
-    id = "stop:7"
-    module = "stop"
-    clause = "T3"
-    what = "T3: an end by the kill that stood for a signal is recorded as the kill"
-    fail_in = ["stop::recorded_signal"]
-    state = "live"
-    edit = [{file = "stop.rs", text = "                signal\n            } else {", replacement = "                ended_by\n            } else {", within = "recorded_signal"}]
-  [[control]]
-    id = "stop:8"
-    module = "stop"
-    clause = "T1"
-    what = "T1: the kill is sent where the signal would not have ended the process"
-    fail_in = ["stop::send_the_first"]
-    state = "live"
-    edit = [{file = "stop.rs", text = "            } else {\n                Sent::TheSignal\n            }", replacement = "            } else {\n                Sent::AKillInItsPlace\n            }", within = "send_the_first"}]
-  [[control]]
-    id = "stop:9"
-    module = "stop"
-    clause = "T3"
-    what = "T3: an end with no kill standing for a signal is recorded as a kill"
-    fail_in = ["stop::recorded_signal"]
-    state = "live"
-    edit = [{file = "stop.rs", text = "            }\n        }\n        None => ended_by,", replacement = "            }\n        }\n        None => KILL,", within = "recorded_signal"}]
-whole 88f5ee28e53002441e8c8c380fc2db9e04a95df12ae98817114fbb5184e48752 ../boxplan-lock/results/run-27.tsv
-whole d85f75cd3ba28141c4d07764fd03f15f83b2727616c49cd16701a84375ef714e ../boxplan-lock/refusals.toml
+whole 3a56fcf2736de0ad4970d546009f3dd7d428e1c481c223fa3e612582349b2912 ../boxplan-lock/results/run-28.tsv
+whole 27160c4c3e3eebdf5a1de7dfcde4cb9abcbbfd89d3bc00104f69359db1850d85 ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
@@ -10398,15 +10169,15 @@ whole f113449f6d1995c7c4ba66d975b5e24fa6cd1e6b41d3f29cc0658551b525c402 ../boxpla
 whole aa20eeae96f499b2f3194fad34f6736d8d3fc310f40f710e86e1fbe8873c4f37 ../boxplan-probe/src/groups.rs
 whole 7cba7ff664e5df05430da7fc86bd334201a1b7285896f70f888bae163a00d4e1 ../boxplan-probe/src/groups_sys.rs
 whole e259a9c1637b1bb5c6e72ce42e5d3ca6541ded50b8b891264c3b96b5ffb13808 ../boxplan-probe/src/handover.rs
-whole e6284b6cced19b6fa77320b26bdd578ea8d0574f7cdbc0b3002535583663ce97 ../boxplan-probe/src/lifetime.rs
-whole 46bf6cc820a65a07fdde3fdabe380a101506ce49afa2c3196551a88091219f43 ../boxplan-probe/src/main.rs
+whole 2680d8ef48890d8eb1c14f2b11b2b94292f4f50dc5d24c4010758f46f757b062 ../boxplan-probe/src/lifetime.rs
+whole cdf8374ba614773e99ee5dd4f0bbf1fc5492861b92c2b589e9acda9616f5d51b ../boxplan-probe/src/main.rs
 whole bc1b54ede84a704c6c98c967dd3664875f5fc7458b0bce59d4cc27cbdff14b00 ../boxplan-probe/src/mounts.rs
 whole 8801e2e6149d3fcebe2ba8350aa26fbf62a48595997ddc712207f953af203fa9 ../boxplan-probe/src/mounts_sys.rs
 whole 89cf70c5d07022ccb626d4b81d9bb965f0b7bec2dc49a2ae4a0c4e94b951f6b4 ../boxplan-probe/src/network.rs
 whole 53ee2fde1b29c04f9b8811d074002bed58581fa7da6a0025bf68d58451bc96c8 ../boxplan-probe/src/network_sys.rs
 whole f930c7d07fee91621d037c99a837957de8ce6e2aa94f99b381b0387a8883925b ../boxplan-probe/src/orphan.rs
 whole bbd56ef1b295b5d73fef974ae852927bbea8e615b4e35a11bceea14a7bd82f97 ../boxplan-probe/src/shared.rs
-whole eef49638d788ab81498bd2b8a30c4d3f776c6d41a33b59b925183756adf37f84 ../boxplan-probe/src/sys.rs
+whole 1919c089ea8c2454a56d8a5409fd9adc09fa53296176182daae699ba9f72890a ../boxplan-probe/src/sys.rs
 whole 6b043d1242767a3d544fb61c597dec015034011145fe31d08700cf5cf3f49a0e ../boxplan-probe/Cargo.toml
 whole b782388a8aaa351cfd4848142d07691dc6cf7ba0ff7e6ec5052440ce8bce5667 ../fv-boxplan/Cargo.toml
 whole a1f6b32bc62151ce1975cef2e68b5cbb4fe188af1d078bf118ba5f792040b55e ../fv-model/Cargo.toml
@@ -10517,8 +10288,6 @@ row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::no_order_o
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_record_decodes_from_its_bytes
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_start_means_every_stage_succeeded_in_order
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::accepted_bytes_encode_back_to_themselves
-row ../../scripts/kani-harnesses.txt: boxplan cover stop::kani_proofs::only_a_stand_in_is_recorded_as_another_signal
-row ../../scripts/kani-harnesses.txt: boxplan cover stop::kani_proofs::the_kill_stands_exactly_where_the_signal_would_have_ended
 row ../../scripts/kani-harnesses.txt: boxplan-model panics proofs::a_good_launch_of_groups_kept_is_caught
 row ../../scripts/kani-harnesses.txt: boxplan-model - proofs::a_good_launch_reaches_the_exec
 row ../../scripts/kani-harnesses.txt: boxplan-model panics proofs::descriptors_kept_is_caught
@@ -10545,4 +10314,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 1aa6968c59ca7f523d2cc98f9e9567a0a6b2f5f065204fcf87a5211aee089629 ../../scripts/verus.sh
+whole 8d849943cc704c369a69479be86a12de687f107b89695d6bd6207eb75b574e3d ../../scripts/verus.sh

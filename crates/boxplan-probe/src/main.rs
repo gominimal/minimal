@@ -258,10 +258,6 @@ const PROBES: &[Probe] = &[
         "A52",
         authority::a52_mapping_the_writers_id_0_needs_cap_setfcap,
     ),
-    (
-        "A53",
-        lifetime::a53_a_signal_from_outside_reaches_a_first_process_only_through_a_handler,
-    ),
 ];
 
 /// Runs one probe in a child, so its credential changes end with it. A

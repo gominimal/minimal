@@ -647,9 +647,4 @@ pub struct HostAttrs {
     /// the first process ([`BoxProcesses::of_box`]). `None` for a hakoniwa
     /// box, whose stop reads it from [`Self::container_pid`].
     pub(crate) box_init: Option<(u32, u32)>,
-
-    /// Where a stop notes the signal it sent a kill in the place of, for a
-    /// box of the box launcher whose first process is a program its spec
-    /// names ([`BoxProcesses::standing_in`]). `None` for every other box.
-    pub(crate) stood_for: Option<StoodFor>,
 }

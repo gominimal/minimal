@@ -2724,7 +2724,7 @@ fn box_processes(attrs: Option<box_runtime::HostAttrs>) -> Option<box_runtime::B
     let attrs = attrs?;
     match (attrs.box_init, attrs.container_pid) {
         (Some((first, supervisor)), _) => {
-            Some(box_runtime::BoxProcesses::of_box(first, supervisor).standing_in(attrs.stood_for))
+            Some(box_runtime::BoxProcesses::of_box(first, supervisor))
         }
         (None, container_pid) => container_pid.map(box_runtime::BoxProcesses::of_container),
     }
