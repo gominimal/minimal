@@ -1,6 +1,6 @@
 use super::*;
 
-/// Why this host refuses the unprivileged user namespace every session
+/// Why this host refuses the unprivileged user namespace every box
 /// sandbox needs, with the fix to run — `None` when nothing is visible.
 ///
 /// Probed at failure time rather than reused from the daemon's startup
@@ -36,7 +36,7 @@ pub(super) fn spawn_failed_error(userns_spawn_hint: Option<&str>) -> std::io::Er
 
 /// `err` with the userns diagnosis and fix appended when there is one,
 /// keeping its kind. A launch that fails outright on a userns-restricted
-/// host (an own-ip session wiring the netns of a child that already died on
+/// host (an own-ip box wiring the netns of a child that already died on
 /// its `uid_map` write) otherwise reaches the client with the same
 /// cause-less symptom as a host that dies before its attach. The probe
 /// sees the host, not this error, so the hint is labelled the likely cause
@@ -55,9 +55,9 @@ impl BoxActor {
     /// Builds the session launcher used to mint a session host: the real
     /// sandboxed shell in production.
     #[cfg(not(test))]
-    pub(super) async fn session_launcher(
+    pub(super) async fn box_launcher(
         &mut self,
-        session: BoxHandle,
+        box_handle: BoxHandle,
         record: &Record,
         spec: box_runtime::LaunchSpec,
         attach_env: box_runtime::AttachEnv,
@@ -83,7 +83,7 @@ impl BoxActor {
         // default is in force, this daemon's opt-out excepted (NET-077) —
         // while the record keeps the declaration untouched for the strict
         // `GetSessionPolicy` reply.
-        let policy = effective_session_policy(
+        let policy = effective_box_policy(
             &record.policy,
             record.network,
             boxes::EGRESS_DEFAULT_PHASE,
@@ -110,7 +110,7 @@ impl BoxActor {
                 // record is promoted, so the status gate in `context` would
                 // reject it — see [`LaunchPhase::Activating`]. Everything
                 // that gate protects has already been established by the
-                // time finalize gets here: the session is composed (checked
+                // time finalize gets here: the box is composed (checked
                 // before any of this runs) and its patches are materialized
                 // into the home dir.
                 LaunchPhase::Activating => self.build_context(true).await,
@@ -139,9 +139,9 @@ impl BoxActor {
             // where the record is the only thing that still knows it.
             box_addresses: record.box_addresses,
             composition: self.composition(),
-            // A weak handle so in-sandbox `min build` can drive session
+            // A weak handle so in-sandbox `min build` can drive box
             // side-ops without keeping the actor alive past teardown.
-            session: session.downgrade(),
+            box_handle: box_handle.downgrade(),
             // What this launch is for; see [`BoxActor::launch_host`].
             for_hooks,
             // The classifier tree the privileged step installs natively and
@@ -182,9 +182,9 @@ impl BoxActor {
     /// is not object-safe — merging them would force a boxed/dyn launcher
     /// through the production spawn path.
     #[cfg(test)]
-    pub(super) async fn session_launcher(
+    pub(super) async fn box_launcher(
         &mut self,
-        _session: BoxHandle,
+        _box_handle: BoxHandle,
         record: &Record,
         spec: box_runtime::LaunchSpec,
         attach_env: box_runtime::AttachEnv,
@@ -212,7 +212,7 @@ impl BoxActor {
         // has no sandbox, so it models the placement's outcome, not the
         // placement: which box a leaf goes to, and the mapping from a
         // placement to the state it leaves the box in, are the production
-        // launcher's, pinned in session_host's launch proofs. A session
+        // launcher's, pinned in session_host's launch proofs. A box
         // that is not host-address keeps the plain mock — its verdict is
         // decided on address leases, never on the host's cgroup tree, so
         // there is no per-box outcome for its launches to record.
@@ -275,7 +275,7 @@ impl BoxActor {
                 .published_address(),
             );
         }
-        // A session whose launch-record write a test fails also carries
+        // A box whose launch-record write a test fails also carries
         // the guard that test watches, so the box's teardown is
         // observable after the launch kills it.
         Ok(match launch_record_seam::teardown_guard(record.id) {

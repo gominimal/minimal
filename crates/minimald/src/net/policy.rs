@@ -154,7 +154,7 @@ impl ExposedMapping {
     }
 }
 
-/// A declared port's forwarder, owned by the daemon, with the session gate that
+/// A declared port's forwarder, owned by the daemon, with the box gate that
 /// [`revoke`](Self::revoke) drives when the box has one. `revoke` refuses the port at
 /// the relay's ingress legs, terminates the gate's connections, then unexposes. The
 /// switch's unexpose closes the forward's listener and the connections it accepted,
@@ -1435,8 +1435,8 @@ struct DnsRecord {
     ip: String,
 }
 
-/// Registers the box name `<session_name>`, and the deprecated three-label
-/// `<session_name>.<host_id>`, in gvproxy's `min.internal.` DNS zone at the box's
+/// Registers the box name `<box_name>`, and the deprecated three-label
+/// `<box_name>.<host_id>`, in gvproxy's `min.internal.` DNS zone at the box's
 /// current switch lease.
 ///
 /// gvproxy's resolver is the switch gateway (`100.64.0.1`), which every own-IP
@@ -1451,29 +1451,29 @@ struct DnsRecord {
 pub async fn register_dns_name(
     control: &ControlChannel,
     host_id: &str,
-    session_name: &str,
+    box_name: &str,
     lease_ip: Ipv4Addr,
 ) -> io::Result<()> {
     post_json(
         control,
         "/services/dns/add",
-        &dns_add_body(host_id, session_name, lease_ip),
+        &dns_add_body(host_id, box_name, lease_ip),
     )
     .await
 }
 
 /// Builds the `/services/dns/add` body: the box name and the deprecated three-label form, both at
 /// the same lease.
-fn dns_add_body(host_id: &str, session_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
+fn dns_add_body(host_id: &str, box_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
     DnsZone {
         name: format!("{}.", crate::net::dns::HOSTNAME_SUFFIX),
         records: vec![
             DnsRecord {
-                name: session_name.to_ascii_lowercase(),
+                name: box_name.to_ascii_lowercase(),
                 ip: lease_ip.to_string(),
             },
             DnsRecord {
-                name: format!("{session_name}.{host_id}").to_ascii_lowercase(),
+                name: format!("{box_name}.{host_id}").to_ascii_lowercase(),
                 ip: lease_ip.to_string(),
             },
         ],
@@ -1815,18 +1815,18 @@ impl fmt::Display for Proto {
 /// Rate-limited emitter for policy-violation warnings, keyed by box and rule: one box's
 /// flood never silences another box's drop, and a box hitting several rules in a minute
 /// is heard once per rule. The relay's egress enforcement and its ingress counterpart
-/// share one limiter per session gate. A DNS refusal adds the refused name to its key
+/// share one limiter per box gate. A DNS refusal adds the refused name to its key
 /// ([`warn_dns_refusal`](Self::warn_dns_refusal)).
 #[derive(Debug, Default)]
 pub struct PolicyWarnLimiter {
     last: Mutex<HashMap<String, HashMap<String, Instant>>>,
 }
 
-/// Who a violation line is about: the `session_id` the line and the rate limit are
+/// Who a violation line is about: the `box_id` the line and the rate limit are
 /// keyed on, and the box's name when the gate has one.
 #[derive(Debug, Clone, Copy)]
 pub struct Offender<'a> {
-    pub session_id: &'a str,
+    pub box_id: &'a str,
     pub box_name: Option<&'a str>,
 }
 
@@ -1836,14 +1836,14 @@ impl PolicyWarnLimiter {
         Self::default()
     }
 
-    /// Whether enough time has passed since the last emission for `session_id` under
+    /// Whether enough time has passed since the last emission for `box_id` under
     /// `rule` to warn at `now`, recording `now` when it returns `true`. Split from
     /// [`warn`](Self::warn) so the decision is testable without a clock or subscriber.
     #[must_use]
-    pub fn should_warn_at(&self, session_id: &str, rule: &str, now: Instant) -> bool {
+    pub fn should_warn_at(&self, box_id: &str, rule: &str, now: Instant) -> bool {
         let mut last = self.last.lock().expect("PolicyWarnLimiter mutex poisoned");
-        let Some(emit) = last.get_mut(session_id) else {
-            last.entry(session_id.to_string())
+        let Some(emit) = last.get_mut(box_id) else {
+            last.entry(box_id.to_string())
                 .or_default()
                 .insert(rule.to_string(), now);
             return true;
@@ -1871,14 +1871,11 @@ impl PolicyWarnLimiter {
         dst_port: Option<u16>,
         rule_matched: &str,
     ) -> bool {
-        let Offender {
-            session_id,
-            box_name,
-        } = offender;
-        if self.should_warn_at(session_id, rule_matched, Instant::now()) {
+        let Offender { box_id, box_name } = offender;
+        if self.should_warn_at(box_id, rule_matched, Instant::now()) {
             let remote_addr = remote_addr.map_or_else(|| "none".to_string(), |a| a.to_string());
             tracing::warn!(
-                session_id,
+                session_id = box_id,
                 box = box_name,
                 %direction,
                 %remote_addr,
@@ -1902,15 +1899,15 @@ impl PolicyWarnLimiter {
     /// is the rule alone.
     pub fn warn_dns_refusal(
         &self,
-        session_id: &str,
+        box_id: &str,
         name: &str,
         answer: Ipv4Addr,
         rule_matched: &str,
     ) -> bool {
         let key = format!("{rule_matched}:{name}");
-        if self.should_warn_at(session_id, &key, Instant::now()) {
+        if self.should_warn_at(box_id, &key, Instant::now()) {
             tracing::warn!(
-                session_id,
+                session_id = box_id,
                 name,
                 %answer,
                 rule_matched,
@@ -2316,7 +2313,7 @@ mod tests {
             .filter(|&dst_port| {
                 limiter.warn(
                     Offender {
-                        session_id: "box",
+                        box_id: "box",
                         box_name: Some("b"),
                     },
                     Direction::Ingress,
@@ -3274,7 +3271,7 @@ mod tests {
         };
         use super::forwarder_probe::spawn_forwarder_answering;
 
-        /// A declared forwarder bound at `local` with no session gate behind it.
+        /// A declared forwarder bound at `local` with no box gate behind it.
         pub(super) fn declared_at(local: &str) -> PortForwarder {
             PortForwarder {
                 mapping: ExposedMapping {
