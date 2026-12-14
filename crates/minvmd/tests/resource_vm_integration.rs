@@ -94,8 +94,8 @@ fn resource_metrics_and_config_consumed_at_boot() {
         String::from_utf8_lossy(&run.stderr)
     );
 
-    // `run --detach` returns once the host UDS accepts, slightly ahead of Starting to Running.
-    // The deadline allows a slow cold boot on the mac lane.
+    // `run --detach` returns once the state is Running, the alive lock is held and the host UDS
+    // accepts. The deadline allows a slow cold boot on the mac lane.
     let deadline = Instant::now() + Duration::from_secs(90);
     let status = loop {
         let v = json(&minvmd(sd, &["status", "--json"]));

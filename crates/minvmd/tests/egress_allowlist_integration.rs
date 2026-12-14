@@ -1,7 +1,8 @@
 //! Boots a real microVM with the guest `minimald`, creates an `OwnIp` box whose egress is only a
 //! list of toolchain hostnames, and runs `git clone`, `npm install`, `pip install` and a `skopeo`
-//! image pull in it. The guest's relay enforces the DNS-pinned hostname allowlist at the VM
-//! boundary, and all four operations must exit 0.
+//! image pull in it. The test registers the box's egress with the VM host, whose egress gate drops
+//! an unregistered source and admits a destination only by a DNS name on the list. The guest's
+//! relay applies the same verdict. All four operations must exit 0.
 //!
 //! The VM is brought up through the supervisor (`minvmd run --detach`, then `status --json` until
 //! Running, `stop` on drop) because only `run` stands up the host gvproxy switch before the VMM
