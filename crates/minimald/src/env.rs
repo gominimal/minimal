@@ -2882,7 +2882,7 @@ impl InvocationRunner for mctx::Env<'_> {
 /// invocation's container is recorded against that run of its box while it
 /// runs ([`task_container_hook`]), so `min box stop` ends it with the box.
 ///
-/// #4284: a helper that hangs up before the run ends, as an interrupted
+/// A helper that hangs up before the run ends, as an interrupted
 /// `min task run` does, stops the task: its containers get SIGTERM, then
 /// SIGKILL to what still runs after `hangup_grace`, and the run starts no
 /// later invocation. The run then ends, so the box's channel, which serves
