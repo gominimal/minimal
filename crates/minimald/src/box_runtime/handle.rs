@@ -53,6 +53,11 @@ pub(super) enum Message {
     /// (T43), or say why the run gets none.
     TakeEntrypointIo(oneshot::Sender<EntrypointIoTake>),
 
+    /// The task run that launched the host takes the entrypoint's streams
+    /// next (T43): hold its output until the run takes it, and answer on the
+    /// sender.
+    HoldOutputForRun(oneshot::Sender<()>),
+
     /// Ask the attached human whether the box may publish `port` at runtime
     /// (NET-045): the box's `dynamic_ingress` is `ask`, so the bound client
     /// decides. Answered with the answer the human gave, or `None` when
@@ -536,6 +541,22 @@ impl HostHandle {
             return EntrypointIoTake::HostGone;
         }
         recv.await.unwrap_or(EntrypointIoTake::HostGone)
+    }
+
+    /// Tells the host that the task run that launched it takes the
+    /// entrypoint's streams next (T43). A host on pipes then holds the
+    /// output until the run takes it, for at most `RUN_WAIT` (60 s), so the
+    /// launch's record writes before the take do not end the hold. A host
+    /// whose hold ended, or whose entrypoint has a terminal, changes
+    /// nothing. `Err(())` when the host is gone.
+    #[allow(clippy::result_unit_err)]
+    pub(crate) async fn hold_output_for_run(&self) -> Result<(), ()> {
+        let (send, recv) = oneshot::channel();
+        match self.sender.send(Message::HoldOutputForRun(send)).await {
+            Ok(()) => recv.await.map_err(|_| ()),
+            Err(SendError(Message::HoldOutputForRun(_))) => Err(()),
+            Err(e) => unreachable!("{:?}", e),
+        }
     }
 
     /// Returns what a destroy of the box's workspace would lose: the

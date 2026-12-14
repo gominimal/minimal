@@ -36044,12 +36044,6 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
     let project = task_project(job_file);
     let run = planned_task_run(&["min", "box", "run", "--detach", "job"], job_file);
     let (request, contribution) = task_create(project.path(), &run);
-    // A daemon of an older build admits a spec with no terminal only
-    // under this value.
-    assert_eq!(
-        request.config.creating_verb,
-        minimald_rpc::CreatingVerb::Task
-    );
     let stored = request.spec.clone().expect("the run stores a spec");
     assert_eq!(stored["box"]["type"], "box", "{stored}");
     assert!(

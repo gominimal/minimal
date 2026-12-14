@@ -9771,6 +9771,22 @@ async fn upgrade_completes_record_of_box_from_0_7() {
     drop(mngr);
 }
 
+/// A listing shows a terminal for a stored spec that is not JSON, so an
+/// attach reaches the launch that reports it. A resume's check still reads
+/// such a spec as one with no terminal.
+#[test]
+fn stored_spec_that_is_not_json_lists_with_a_terminal() {
+    let not_json: &[u8] = b"not json";
+    assert!(listed_box_has_pty(Some(not_json)));
+    assert!(!box_has_pty(Some(not_json)));
+    let no_terminal: &[u8] = br#"{"io": {"pty_enabled": false}}"#;
+    assert!(!listed_box_has_pty(Some(no_terminal)));
+    assert!(listed_box_has_pty(Some(
+        br#"{"io": {"pty_enabled": true}}"#
+    )));
+    assert!(listed_box_has_pty(None));
+}
+
 /// A record filed with no stored spec has a terminal after a daemon start,
 /// whatever type it was filed under: an earlier build filed a box with no
 /// spec as `task` when its create said so, and every launch of a box with
