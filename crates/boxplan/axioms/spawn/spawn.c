@@ -17,6 +17,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(__x86_64__)
+#error "x86-64 only: the child starts by returning into an address left on its stack"
+#endif
 #ifndef CLONE_INTO_CGROUP
 #define CLONE_INTO_CGROUP (1ULL << 33)
 #endif

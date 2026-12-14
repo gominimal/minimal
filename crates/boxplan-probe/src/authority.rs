@@ -1,5 +1,5 @@
 //! What an exec and a user namespace give a process, and what they withhold:
-//! A47 to A52.
+//! A47 to A53.
 
 use crate::authority_sys::{self, CAP_NET_BIND_SERVICE, CAP_NET_RAW};
 use crate::exec_sys::dup2;
@@ -592,6 +592,71 @@ pub fn a50_yama_refuses_an_attach_to_a_process_that_is_no_descendant() -> Verdic
     Ok((
         Status::Holds,
         format!("ptrace_scope reads {scope}; the setting is read and no attach is tried"),
+    ))
+}
+
+/// `CAP_SYS_PTRACE`.
+const CAP_SYS_PTRACE: u32 = 19;
+
+/// A53: a process of the same id opens another's descriptors through
+/// `/proc` while that one is dumpable, and is refused once it is not.
+///
+/// A target holds a pipe and sets its dumpable flag, to 1 and then to 0. A
+/// reader with the target's ids and no capability opens the pipe by the
+/// target's `/proc/<pid>/fd`. No attach is tried.
+pub fn a53_a_process_that_is_not_dumpable_keeps_its_descriptors_from_its_own_id() -> Verdict {
+    let capable = sys::holds(CAP_SYS_PTRACE);
+    let other = Setting::read().another_id();
+    if capable && other.is_err() {
+        return skip(
+            "needs a reader without CAP_SYS_PTRACE: this process holds it and has no other id \
+             to change to",
+        );
+    }
+    let text = in_child(|| {
+        if let (true, Ok(other)) = (capable, other) {
+            sys::switch_to(other)?;
+            sys::clear_capability_sets()?;
+        }
+        let mut codes = Vec::new();
+        for dumpable in [1, 0] {
+            let (held_read, held_write) = sys::pipe()?;
+            let (ready_read, ready_write) = sys::pipe()?;
+            let target = sys::fork()?;
+            if target == 0 {
+                sys::close(ready_read);
+                let set = prctl(libc::PR_SET_DUMPABLE, dumpable, 0);
+                sys::write(ready_write, if set.is_ok() { b"y" } else { b"n" });
+                sys::sleep(Duration::from_secs(30));
+                sys::exit_now(0);
+            }
+            sys::close(ready_write);
+            let set = sys::read(ready_read, 1);
+            sys::close(ready_read);
+            let opened = sys::code(sys::open_and_close(
+                &format!("/proc/{target}/fd/{held_read}"),
+                libc::O_RDONLY | libc::O_NONBLOCK,
+            ));
+            sys::kill(target, libc::SIGKILL);
+            sys::wait(target);
+            sys::close(held_read);
+            sys::close(held_write);
+            if set != b"y" {
+                return Err(Errno(libc::EIO));
+            }
+            codes.push(opened.to_string());
+        }
+        Ok(codes.join(" "))
+    })?;
+    let [dumpable, undumpable] = numbers(&text, 10)?[..] else {
+        return Err(Errno(libc::EIO));
+    };
+    Ok((
+        Status::of(dumpable == 0 && undumpable == u64::from(libc::EACCES.unsigned_abs())),
+        format!(
+            "a pipe of a process of the same id, opened through its /proc: dumpable: errno \
+             {dumpable}; not dumpable: errno {undumpable}"
+        ),
     ))
 }
 

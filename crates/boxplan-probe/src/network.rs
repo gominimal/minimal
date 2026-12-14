@@ -282,7 +282,7 @@ pub fn a24_a_bind_is_cloned_from_a_mount_of_the_callers_own_namespace() -> Verdi
     let same = network_sys::device_and_inode(here)? == identity;
     let from_here = sys::code(sys::open_tree(here, "", flags));
     Ok((
-        Status::of(same && from_here == 0),
+        Status::of(same && from_here == 0 && from_before != 0 && from_reopened != 0),
         format!(
             "a clone from the old namespace's descriptor: errno {from_before}, reopened through /proc: errno {from_reopened}; the path opened here is the same object: {}, and a clone from it: errno {from_here}",
             truth(same)

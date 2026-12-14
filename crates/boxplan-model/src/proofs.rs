@@ -88,6 +88,7 @@ impl kani::Arbitrary for Keyed<CredState> {
             sets_cleared: kani::any(),
             bounding_dropped: kani::any(),
             no_new_privs: kani::any(),
+            undumpable: kani::any(),
             parent_death_signal: kani::any(),
             seccomp: kani::any(),
             limits_set: kani::any(),

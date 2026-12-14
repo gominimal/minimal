@@ -421,6 +421,11 @@ pub fn a9_disk() -> Verdict {
         Err(why) => return skip(&why),
     };
     let directory = temporary_directory_under("/var/tmp")?;
+    let filesystem = filesystem_of(&directory);
+    if matches!(filesystem.as_deref(), Ok("tmpfs" | "ramfs")) {
+        remove(&directory)?;
+        return skip("needs a disk filesystem: /var/tmp is in memory");
+    }
     let already = mounted_idmapped(&directory);
     let found = idmapped_view(&directory, mapped);
     remove(&directory)?;

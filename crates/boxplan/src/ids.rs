@@ -82,6 +82,22 @@ pub open spec fn identity_box_uid(identity: Identity) -> int {
     }
 }
 
+/// The daemon's own uid, which either identity names.
+pub open spec fn identity_daemon_uid(identity: Identity) -> u32 {
+    match identity {
+        Identity::SelfMapped { daemon_uid, .. } => daemon_uid,
+        Identity::Range { daemon_uid, .. } => daemon_uid,
+    }
+}
+
+/// [`identity_daemon_uid`], for the gid.
+pub open spec fn identity_daemon_gid(identity: Identity) -> u32 {
+    match identity {
+        Identity::SelfMapped { daemon_gid, .. } => daemon_gid,
+        Identity::Range { daemon_gid, .. } => daemon_gid,
+    }
+}
+
 pub open spec fn identity_box_gid(identity: Identity) -> int {
     match identity {
         Identity::SelfMapped { box_gid, .. } => box_gid as int,
@@ -140,21 +156,32 @@ pub open spec fn plan_sound(plan: IdPlan, identity: Identity, authority: Authori
     // I3: every line is well formed.
     &&& line_well_formed(plan.uid_map)
     &&& line_well_formed(plan.gid_map)
-    // I4: a mount map is the one line `0 -> box kernel id`, and only a
-    // self-mapped box has none.
+    // I4: a mount map is the one line `daemon's id -> box kernel id`, and
+    // only a self-mapped box has none.
     &&& match plan.mount_uid_map {
-        Some(line) => identity is Range
-            && line == (MapLine { inside: 0, outside: plan.box_kernel_uid, count: 1 }),
+        Some(line) => identity is Range && line == (MapLine {
+            inside: identity_daemon_uid(identity),
+            outside: plan.box_kernel_uid,
+            count: 1,
+        }) && line_well_formed(line),
         None => identity is SelfMapped,
     }
     &&& match plan.mount_gid_map {
-        Some(line) => identity is Range
-            && line == (MapLine { inside: 0, outside: plan.box_kernel_gid, count: 1 }),
+        Some(line) => identity is Range && line == (MapLine {
+            inside: identity_daemon_gid(identity),
+            outside: plan.box_kernel_gid,
+            count: 1,
+        }) && line_well_formed(line),
         None => identity is SelfMapped,
     }
-    // I5: a range is planned only for a daemon the kernel lets write it.
+    // I5: a range is planned only for a daemon the kernel lets write it,
+    // and holds neither of that daemon's own ids.
     &&& match identity {
-        Identity::Range { base, len, .. } => may_write_range(authority, base as int, len as int),
+        Identity::Range { base, len, daemon_uid, daemon_gid, .. } => {
+            &&& may_write_range(authority, base as int, len as int)
+            &&& !line_maps_onto(plan.uid_map, daemon_uid as int)
+            &&& !line_maps_onto(plan.gid_map, daemon_gid as int)
+        },
         Identity::SelfMapped { .. } => true,
     }
     // I6: a line onto the daemon's uid 0 is planned only for a daemon the
@@ -280,6 +307,10 @@ pub enum Identity {
         base: u32,
         /// How many ids the range holds.
         len: u32,
+        /// The daemon's own effective uid, in its own namespace.
+        daemon_uid: u32,
+        /// The daemon's own effective gid, in its own namespace.
+        daemon_gid: u32,
     },
 }
 
@@ -348,6 +379,14 @@ pub enum IdError {
     /// `setgroups` is denied in the daemon's namespace, so in the box's too:
     /// a box with a range there would keep its daemon's groups.
     RangeCannotClearGroups,
+    /// The range holds the daemon's own uid: a process of the box would run
+    /// as the daemon.
+    RangeHoldsDaemonUid,
+    /// The range holds the daemon's own gid.
+    RangeHoldsDaemonGid,
+    /// An id of the daemon's, given with a range, is 4294967295, which the
+    /// kernel reads as no id and refuses in a map.
+    RangeDaemonIdIsNoId,
 }
 
 /// What the shell writes and what the rest of the launch relies on.
@@ -362,8 +401,9 @@ pub struct IdPlan {
     pub box_kernel_uid: u32,
     /// The gid every box process runs as, in the daemon's namespace.
     pub box_kernel_gid: u32,
-    /// The uid map of the box's idmapped mounts, when it has them: on-disk
-    /// uid 0 (what the daemon creates) shows as the box user's kernel uid.
+    /// The uid map of the box's idmapped mounts, when it has them: the
+    /// daemon's own uid on disk (what the daemon creates) shows as the box
+    /// user's kernel uid.
     /// `None` for a self-mapped box, whose files are the daemon's own already.
     pub mount_uid_map: Option<MapLine>,
     /// The gid map of the box's idmapped mounts, as [`Self::mount_uid_map`].
@@ -438,13 +478,15 @@ fn holds_root(root: Option<u32>, base: u32, len: u32) -> bool {
 /// kernel reads as no id.
 ///
 /// THEOREM I4: a mount map, when present, is the one line
-/// `0 -> box_kernel_id, count 1`.
+/// `daemon's own id -> box_kernel_id, count 1`: what the daemon makes on
+/// disk shows as the box user's, and no other owner's files do.
 ///
 /// THEOREM I5: a range is planned only where the kernel lets the daemon
 /// write it and the box can clear its groups: the daemon holds `CAP_SETUID`
 /// and `CAP_SETGID`, the range lies inside one extent of its uid map and one
-/// of its gid map, and `setgroups` is allowed. A range that breaks no rule
-/// is not refused.
+/// of its gid map, and `setgroups` is allowed. The range holds neither of
+/// the daemon's own ids, so no process of the box runs as its daemon. A
+/// range that breaks no rule is not refused.
 ///
 /// THEOREM I6: a map line onto the daemon's uid 0 is planned only where the
 /// daemon holds `CAP_SETFCAP`. The kernel asks that of a line onto uid 0 of
@@ -472,7 +514,11 @@ fn holds_root(root: Option<u32>, base: u32, len: u32) -> bool {
                 &&& daemon_gid != u32::MAX
                 &&& (daemon_uid == 0 ==> authority.may_set_file_capabilities)
             },
-            Identity::Range { box_uid, box_gid, base, len } => {
+            Identity::Range { box_uid, box_gid, base, len, daemon_uid, daemon_gid } => {
+                &&& daemon_uid != u32::MAX
+                &&& daemon_gid != u32::MAX
+                &&& !(base <= daemon_uid < base + len)
+                &&& !(base <= daemon_gid < base + len)
                 &&& base != 0
                 &&& len != 0
                 &&& base + len <= u32::MAX
@@ -530,6 +576,8 @@ pub fn plan_ids(identity: Identity, authority: Authority<'_>) -> Result<IdPlan, 
             box_gid,
             base,
             len,
+            daemon_uid,
+            daemon_gid,
         } => {
             if base == 0 {
                 return Err(IdError::RangeStartsAtRoot);
@@ -553,6 +601,15 @@ pub fn plan_ids(identity: Identity, authority: Authority<'_>) -> Result<IdPlan, 
             }
             if holds_root(authority.kernel_root_gid, base, len) {
                 return Err(IdError::RangeHoldsRootGid);
+            }
+            if holds_root(Some(daemon_uid), base, len) {
+                return Err(IdError::RangeHoldsDaemonUid);
+            }
+            if holds_root(Some(daemon_gid), base, len) {
+                return Err(IdError::RangeHoldsDaemonGid);
+            }
+            if daemon_uid == u32::MAX || daemon_gid == u32::MAX {
+                return Err(IdError::RangeDaemonIdIsNoId);
             }
             if !authority.may_set_uids {
                 return Err(IdError::RangeNeedsSetUid);
@@ -587,12 +644,12 @@ pub fn plan_ids(identity: Identity, authority: Authority<'_>) -> Result<IdPlan, 
                 box_kernel_uid,
                 box_kernel_gid,
                 mount_uid_map: Some(MapLine {
-                    inside: 0,
+                    inside: daemon_uid,
                     outside: box_kernel_uid,
                     count: 1,
                 }),
                 mount_gid_map: Some(MapLine {
-                    inside: 0,
+                    inside: daemon_gid,
                     outside: box_kernel_gid,
                     count: 1,
                 }),
@@ -636,6 +693,8 @@ mod tests {
         box_gid: 1000,
         base: 100_000,
         len: 65_536,
+        daemon_uid: 0,
+        daemon_gid: 0,
     };
 
     /// A self-mapped box can never set its groups; a box with a range can,
@@ -707,6 +766,8 @@ mod tests {
             box_gid: 0,
             base,
             len,
+            daemon_uid: 0,
+            daemon_gid: 0,
         };
         assert_eq!(
             plan_ids(range(5, 1), authority),
@@ -774,6 +835,8 @@ mod tests {
             box_gid: 0,
             base: 1,
             len: 1,
+            daemon_uid: 0,
+            daemon_gid: 0,
         };
         assert_eq!(plan_ids(range, authority), Err(IdError::RangeOutsideUidMap));
     }
@@ -785,6 +848,8 @@ mod tests {
             box_gid: 1000,
             base: 65536,
             len: 65536,
+            daemon_uid: 0,
+            daemon_gid: 0,
         };
         let plan = plan_ids(identity, ROOT).unwrap();
         assert_eq!(plan.box_kernel_uid, 66536);
@@ -804,6 +869,61 @@ mod tests {
                 outside: 66536,
                 count: 1
             })
+        );
+    }
+
+    /// A range that holds the daemon's own uid or gid is refused, and the
+    /// mount map shows the daemon's own files as the box user's.
+    #[test]
+    fn a_range_holds_neither_of_its_daemons_ids() {
+        let holder = Authority {
+            may_set_uids: true,
+            may_set_gids: true,
+            uid_extents: &[Extent {
+                first: 0,
+                count: u32::MAX,
+            }],
+            gid_extents: &[Extent {
+                first: 0,
+                count: u32::MAX,
+            }],
+            ..USER
+        };
+        let range = |base: u32, daemon_uid: u32, daemon_gid: u32| Identity::Range {
+            box_uid: 999,
+            box_gid: 999,
+            base,
+            len: 65_536,
+            daemon_uid,
+            daemon_gid,
+        };
+        assert_eq!(
+            plan_ids(range(1, 1000, 100_000), holder),
+            Err(IdError::RangeHoldsDaemonUid)
+        );
+        assert_eq!(
+            plan_ids(range(1, 100_000, 65_536), holder),
+            Err(IdError::RangeHoldsDaemonGid)
+        );
+        assert_eq!(
+            plan_ids(range(65_536, 65_536, 1000), holder),
+            Err(IdError::RangeHoldsDaemonUid)
+        );
+        assert_eq!(
+            plan_ids(range(65_536, 1000, u32::MAX), holder),
+            Err(IdError::RangeDaemonIdIsNoId)
+        );
+        let plan = plan_ids(range(65_536, 1000, 1001), holder).unwrap();
+        let line = |inside: u32| {
+            Some(MapLine {
+                inside,
+                outside: 66_535,
+                count: 1,
+            })
+        };
+        assert_eq!(
+            (plan.mount_uid_map, plan.mount_gid_map),
+            (line(1000), line(1001))
         );
     }
 
@@ -848,6 +968,8 @@ mod tests {
             box_gid: 0,
             base,
             len,
+            daemon_uid: 0,
+            daemon_gid: 0,
         };
         // The whole of either extent, and the last id of the second.
         assert!(plan_ids(range(100_000, 65_536), authority).is_ok());
@@ -910,6 +1032,8 @@ mod tests {
             box_gid: 0,
             base,
             len,
+            daemon_uid: 0,
+            daemon_gid: 0,
         };
         assert!(plan_ids(range(1000, 1000), authority).is_ok());
         assert_eq!(
@@ -929,6 +1053,8 @@ mod tests {
             box_gid: 0,
             base,
             len,
+            daemon_uid: 0,
+            daemon_gid: 0,
         };
         // The last id a map may hold is 4294967294.
         let fits = plan_ids(range(u32::MAX - 1, 1), ROOT).unwrap();
@@ -1091,11 +1217,15 @@ mod kani_proofs {
         let box_gid: u32 = kani::any();
         let base: u32 = kani::any();
         let len: u32 = kani::any();
+        let daemon_uid: u32 = kani::any();
+        let daemon_gid: u32 = kani::any();
         let identity = Identity::Range {
             box_uid,
             box_gid,
             base,
             len,
+            daemon_uid,
+            daemon_gid,
         };
         let (uids, gids) = (any_extents(), any_extents());
         let authority = Authority {
@@ -1135,16 +1265,21 @@ mod kani_proofs {
                 assert!(!plan.gid_map.maps_onto(root));
                 assert!(plan.box_kernel_gid != root);
             }
+            // No process of the box runs as its daemon.
+            assert!(!plan.uid_map.maps_onto(daemon_uid));
+            assert!(!plan.gid_map.maps_onto(daemon_gid));
             let expected_uid = MapLine {
-                inside: 0,
+                inside: daemon_uid,
                 outside: plan.box_kernel_uid,
                 count: 1,
             };
             let expected_gid = MapLine {
-                inside: 0,
+                inside: daemon_gid,
                 outside: plan.box_kernel_gid,
                 count: 1,
             };
+            assert_well_formed(expected_uid);
+            assert_well_formed(expected_gid);
             assert!(plan.mount_uid_map == Some(expected_uid));
             assert!(plan.mount_gid_map == Some(expected_gid));
             assert!(!expected_uid.maps_onto(0));
