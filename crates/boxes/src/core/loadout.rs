@@ -639,6 +639,8 @@ mod tests {
         let serialized = toml::to_string(&bare).unwrap();
         assert!(!serialized.contains("follow_symlinks"), "got: {serialized}");
 
+        // `Some(false)` must serialize, so that an opt-out round-trips. A `skip_serializing_if`
+        // that treats it as unset would lose it.
         let opt_out_toml = toml::to_string(&opted_out).unwrap();
         assert!(
             opt_out_toml.contains("follow_symlinks"),

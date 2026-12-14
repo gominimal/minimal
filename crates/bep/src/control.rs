@@ -5,6 +5,39 @@
 //! socket is mode `0600` in a `0700` directory, and the proxy refuses a peer that is not this
 //! process's user.
 //!
+//! Each request (`>`) and its reply (`<`), as a client sees them:
+//!
+//! ```text
+//! > {"op":"register_client_key","key":"<SEC1 P-256 point, base64url, no padding>","box_id":"<id>"}
+//! < {"ok":true,"kid":"<RFC 7638 thumbprint>"}
+//! > {"op":"revoke_client_key","kid":"<kid>"}
+//! < {"ok":true,"kid":"<kid>"}
+//! > {"op":"replace_client_key","key":"<key>"}
+//! < {"ok":true,"kid":"<new kid>","revoked":["<kid>"]}
+//! > {"op":"register_box","box_id":"<id>","egress":["github.com","api.github.com:443"],"stance":"own_ip","owner":"<listener>"}
+//! < {"ok":true}
+//! > {"op":"forget_box","box_id":"<id>"}
+//! < {"ok":true}
+//! > {"op":"live_boxes","box_ids":["<id>"],"owner":"<listener>"}
+//! < {"ok":true}
+//! > {"op":"record_mint","box_id":"<id>","identifier":"<store>:<id>"}
+//! < {"ok":true}
+//! > {"op":"revoke_box","box_id":"<id>"}
+//! < {"ok":true}
+//! > {"op":"revoked_box_ids"}
+//! < {"ok":true,"box_ids":["<id>"]}
+//! > {"op":"rotate_signing"}
+//! < {"ok":true,"old_fingerprint":"<hex>","new_fingerprint":"<hex>"}
+//! > {"op":"recertify_root"}
+//! < {"ok":true}
+//! > {"op":"read_audit","subjects":["<id>"],"follow":false}
+//! < {"ok":true,"record":"<record line>"}
+//! < {"ok":true,"caught_up":true,"skipped":0}
+//! ```
+//!
+//! `box_id` in `register_client_key`, and `owner`, are optional. A request the proxy cannot do gets
+//! `{"ok":false,"error":"<why>"}`, and the connection stays open for the next line.
+//!
 //! Client keys and box registrations are written to files beside the socket
 //! ([`client_keys_path`], [`box_registrations_path`]) before the proxy replies, and the next bind
 //! restores them. A restored box is held, and decides no request, until a `live_boxes` list names

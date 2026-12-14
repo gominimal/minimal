@@ -93,6 +93,7 @@ pub struct WireComposition {
     pub patches: Vec<WireSessionPatch>,
     pub packages: Vec<WirePackageRef>,
     pub lifecycle_hooks: Vec<WireProvenancedHook>,
+    /// Defaulted so that a sidecar written before the field existed still loads.
     #[serde(default)]
     pub orientation: WireOrientation,
 }

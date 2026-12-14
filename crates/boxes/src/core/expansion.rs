@@ -632,6 +632,8 @@ mod tests {
         assert_eq!(pat, "/home/u-with-[*]-star/foo");
     }
 
+    /// A home such as `/home/u[1]` must not have its `[1]` parsed as a glob class. `walk_root()`
+    /// would stop at the metacharacter and the patch would match nothing, with no error.
     #[test]
     fn tilde_form_escapes_glob_metas_in_home() {
         let vars = [sv("HOME", "/home/u[1]")];
