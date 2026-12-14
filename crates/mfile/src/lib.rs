@@ -4037,11 +4037,18 @@ mod tests {
               [boxes.typedterm]\ntype = \"term\"\nexec = \"htop\"\n\
               [boxes.sess]\ntype = \"session\"\nexec = \"htop\"\n\
               [boxes.idle]\ntype = \"task\"\n\
-              [boxes.check]\ntype = \"task\"\nexec = \"true\"\n",
+              [boxes.check]\ntype = \"task\"\nexec = \"true\"\n\
+              [boxes.svc]\ntype = \"service\"\nexec = \"true\"\n\
+              [boxes.bld]\ntype = \"build\"\nexec = \"true\"\n",
         )
         .expect("the file reads");
         let names: Vec<&str> = file.iter_tasks().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["check", "job", "quiet"]);
+        // An entry of a type that no command creates boxes of is no task,
+        // though its root gives it no terminal.
+        for name in ["svc", "bld"] {
+            assert!(file.task(name).is_none(), "{name}");
+        }
         assert_eq!(
             file.task("job").expect("a box run entry").action,
             TaskAction::Bash("echo hi".to_owned())
