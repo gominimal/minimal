@@ -1913,7 +1913,10 @@ impl File {
     /// task sets `interactive = true`, [`Error::InvalidStateKey`] if a task
     /// or `[defaults.task]` sets a non-empty `state_key` that is not one
     /// directory name, or [`Error::InvalidSpecKey`] if `[session]` or a task
-    /// sets a `timeout` that is not a duration.
+    /// sets a `timeout` that is not a duration. The session's `network` is
+    /// checked as the load checks it: [`Error::InvalidSpecKey`] for a key that
+    /// is not a `[network]` key or a `network` that is not a table, and
+    /// [`Error::Format`] for a `quic443` or `bep` value the box cannot read.
     pub fn validate(&self) -> Result<(), Error> {
         self.check(TaskCheck::Refuse)?;
         // The wire path prints nothing: the daemon's log keeps the warnings.
@@ -1985,6 +1988,10 @@ impl File {
         // value is refused here, before a spec is built from the entry.
         if let Some(session) = &self.session {
             check_entry_timeout("`[defaults.session]` in minimal.toml", &session.extra)?;
+            // The load checked the session's `network` in `legacy::settle`. A
+            // file that arrives through serde skips `settle`, so the check runs
+            // here as well, with the same words.
+            legacy::check_session_network(session.extra.get("network"), "[defaults.session]")?;
         }
         for (task_name, task) in self.iter_tasks() {
             let layer = format!(
@@ -4179,6 +4186,54 @@ mod tests {
             "`[boxes.check]` in minimal.toml sets `interactive = true`, and a task cannot be \
              interactive. Declare the entry as `[sessions.check]` instead."
         );
+    }
+
+    // A file that arrives through serde skips `legacy::settle`, where the load
+    // checks the session's `network`. `validate` checks it again, so the wire
+    // path refuses what the load refuses, with the same error.
+    #[test]
+    fn validate_checks_session_network_on_the_wire_path() {
+        // A value the box cannot read is a TOML error; a key or a shape the
+        // schema refuses is a box setting error, exit 3.
+        for (network, refusal, exit) in [
+            (
+                r#"{ quic443 = "sometimes" }"#,
+                "sets `network.quic443`: ",
+                None,
+            ),
+            ("5", "sets `network` to ", Some(3)),
+            (
+                "{ bogus = 1 }",
+                "sets `network.bogus`, which is not a box setting",
+                Some(3),
+            ),
+        ] {
+            let wire: File = toml::from_str(&format!("[session]\nnetwork = {network}\n"))
+                .unwrap_or_else(|e| panic!("{network}: serde reads it: {e}"));
+            let err = wire
+                .validate()
+                .expect_err(&format!("{network}: validate refuses it"));
+            assert_eq!(err.exit_code(), exit, "{network}: {err}");
+            let text = err.to_string();
+            assert!(
+                text.contains("`[defaults.session]` in minimal.toml") && text.contains(refusal),
+                "{network}: {text}"
+            );
+            let load = File::from_toml_bytes(
+                format!("[defaults.session]\nnetwork = {network}\n").as_bytes(),
+            )
+            .expect_err(&format!("{network}: the load refuses it"));
+            assert_eq!(
+                load.to_string(),
+                text,
+                "{network}: both paths give the same error"
+            );
+        }
+
+        let good = r#"{ mode = "none", quic443 = "block", bep = { steering = "dns" } }"#;
+        let wire: File = toml::from_str(&format!("[session]\nnetwork = {good}\n"))
+            .expect("serde reads a good network");
+        wire.validate().expect("validate takes a good network");
     }
 
     #[test]

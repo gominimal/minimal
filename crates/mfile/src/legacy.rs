@@ -714,8 +714,14 @@ fn legacy_vars(key: LegacyVarKey, value: &toml::Value) -> Option<Vec<(String, to
 ///
 /// [`Error::InvalidSpecKey`] for a key that is not the schema's or a value
 /// of the wrong shape, and [`Error::Format`] for a `quic443` or `bep` value
-/// that the box cannot read. Both exit 3.
-fn check_session_network(network: Option<&toml::Value>, table: &str) -> Result<(), Error> {
+/// that the box cannot read. [`Error::InvalidSpecKey`] exits 3.
+///
+/// [`settle`] runs it for a file read from its bytes, and [`crate::File::validate`]
+/// runs it again for a file that arrives through serde and skips `settle`.
+pub(crate) fn check_session_network(
+    network: Option<&toml::Value>,
+    table: &str,
+) -> Result<(), Error> {
     let Some(network) = network else {
         return Ok(());
     };
