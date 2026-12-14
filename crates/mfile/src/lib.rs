@@ -533,8 +533,6 @@ pub struct Session {
     /// declaration order (concatenated with any hooks from the
     /// client's loadout).
     pub lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
-    /// `[session.network]`: the box's network settings this file owns.
-    pub network: Option<SessionNetwork>,
     /// `[session.secrets.<VAR>]`: the credential grants, by the environment
     /// variable each one lands in. A project cannot set
     /// `acknowledge_full_breadth_unenrolled` here: the reader ignores it with
@@ -542,7 +540,11 @@ pub struct Session {
     /// breadth (BEP-057).
     pub secrets: boxes::core::bep::SecretGrants,
 
-    /// Any fields which are not understood by this version of minimal.
+    /// Any fields which are not understood by this version of minimal, and
+    /// the box settings that only the expansion reads, such as `network`.
+    /// The load checks a `network` table here as the expansion checks an
+    /// entry's (BOX-076), and leaves it raw for the expansion to merge
+    /// (BOX-048).
     pub extra: HashMap<String, toml::Value>,
 }
 
@@ -560,8 +562,6 @@ struct SessionTable {
     patches: boxes::core::primitives::Patches,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    network: Option<SessionNetwork>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -600,7 +600,6 @@ impl From<SessionTable> for Session {
             vars_lenient,
             patches: table.patches,
             lifecycle_hooks: table.lifecycle_hooks,
-            network: table.network,
             secrets: table.secrets,
             extra: table.extra,
         }
@@ -623,58 +622,10 @@ impl From<Session> for SessionTable {
             env_vars,
             patches: session.patches,
             lifecycle_hooks: session.lifecycle_hooks,
-            network: session.network,
             secrets: session.secrets,
             extra: session.extra,
         }
     }
-}
-
-/// The `network` table of `[defaults.session]`, and of the legacy
-/// `[session]` that reads as it (BOX-050). It takes the keys of an entry's
-/// `[network]`, the Box Spec's `network` section, because the layer merges
-/// into every session entry by key (BOX-048).
-///
-/// The load checks the values of `quic443` and `bep` and only the names of
-/// the other keys. The expansion, which reads the file again, checks their
-/// values and merges them. A name that is not a key of the section is refused.
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SessionNetwork {
-    /// `[session.network] quic443`: the box's stance on UDP to port 443.
-    /// `None` reads as `auto`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quic443: Option<boxes::core::bep::Quic443>,
-    /// `[session.network.bep]`: steering, `proxy_env`, `no_proxy`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bep: Option<boxes::core::bep::BepSettings>,
-    /// `mode`: `none`, `host_ip` or `own_ip`, or a legacy spelling.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<toml::Value>,
-    /// `[network.egress]`: the allow and deny lists.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub egress: Option<toml::Value>,
-    /// `ingress`: the ports published into the box.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ingress: Option<toml::Value>,
-    /// `uses`: the Service Library's names (gominimal/arch#209).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uses: Option<toml::Value>,
-    /// `dynamic_ingress`: the stance on ports the box opens later.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dynamic_ingress: Option<toml::Value>,
-    /// `vpn_network_names`: carried, not enforced (BOX-076).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vpn_network_names: Option<toml::Value>,
-    /// The flat egress keys, read for one release (BOX-157).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub egress_allow_dns: Option<toml::Value>,
-    /// See [`Self::egress_allow_dns`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub egress_allow_subnets: Option<toml::Value>,
-    /// See [`Self::egress_allow_dns`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub egress_deny_subnets: Option<toml::Value>,
 }
 
 // No `impl Eq for Session`: the `extra: HashMap<String, toml::Value>`
@@ -706,9 +657,8 @@ impl Session {
             vars_lenient,
             patches,
             lifecycle_hooks,
-            // Proxy settings and grants are box policy, not composition
-            // primitives: the client carries them on the box's policy.
-            network: _,
+            // Grants are box policy, not composition primitives: the
+            // client carries them on the box's policy.
             secrets: _,
             extra: _,
         } = self;
@@ -5308,41 +5258,6 @@ mod tests {
         .unwrap();
         let session = mf.session.expect("populated block parses");
         assert!(session.extra.contains_key("weird_new_thing"));
-    }
-
-    /// `quic443` is a `[session.network]` setting: it loads there, and the
-    /// `[session.network.bep]` table refuses it as an unknown field.
-    #[test]
-    fn session_network_quic443_loads() {
-        let mf: File = toml::from_str(indoc! {
-            r#"
-            [session.network]
-            quic443 = "auto"
-            "#
-        })
-        .unwrap();
-        let network = mf
-            .session
-            .and_then(|session| session.network)
-            .expect("network table parses");
-        assert_eq!(network.quic443, Some(boxes::core::bep::Quic443::Auto));
-        assert!(network.bep.is_none());
-
-        // #3428: the legacy table reads as `[defaults.session]` (BOX-050), so
-        // it takes the same keys.
-        let mf: File =
-            toml::from_str("[session.network]\nmode = \"none\"\n").expect("mode is a network key");
-        let network = mf.session.and_then(|s| s.network).expect("network");
-        assert_eq!(network.mode, Some(toml::Value::String("none".into())));
-
-        let err = toml::from_str::<File>(indoc! {
-            r#"
-            [session.network.bep]
-            quic443 = "auto"
-            "#
-        })
-        .expect_err("quic443 is not a [network.bep] field");
-        assert!(err.to_string().contains("quic443"), "{err}");
     }
 
     /// BEP-057: a project's `[session.secrets]` acknowledgement loads, is

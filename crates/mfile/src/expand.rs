@@ -3251,6 +3251,41 @@ pub(crate) fn is_spec_key(key: &str) -> bool {
     SPEC_KEYS.iter().any(|(k, _)| *k == key)
 }
 
+/// The first key of the section `key` that the Box Spec schema refuses
+/// (BOX-076), as [`Error::InvalidSpecKey`] names it, with its problem.
+/// `None` when every key of the section is the schema's.
+fn section_problem(key: &str, value: &toml::Value) -> Option<(String, SpecKeyProblem)> {
+    let bad = crate::spec::check_section(key, value).err()?;
+    let problem = match bad.problem {
+        SpecKeyProblem::Unknown => unknown_key(&bad.key),
+        other => other,
+    };
+    Some((bad.key, problem))
+}
+
+/// Checks the value of `key` in one layer as [`check_keys`] checks it in
+/// the expanded spec: the shape of the value, then the keys of its section.
+/// The load checks a session layer's `network` with it, so that table is
+/// refused at load with the words the expansion uses for an entry's.
+/// Returns the key that is wrong and its problem, `None` when the value
+/// passes.
+pub(crate) fn layer_key_problem(
+    key: &str,
+    value: &toml::Value,
+) -> Option<(String, SpecKeyProblem)> {
+    let Some((_, shape)) = SPEC_KEYS.iter().find(|(k, _)| *k == key) else {
+        return Some((key.to_owned(), unknown_key(key)));
+    };
+    if let Some(found) = shape.mismatch(value) {
+        let problem = SpecKeyProblem::WrongShape {
+            expected: shape.words(),
+            found,
+        };
+        return Some((key.to_owned(), problem));
+    }
+    section_problem(key, value)
+}
+
 /// Checks every key of the expanded spec, in key order.
 fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     let keys: BTreeSet<&String> = expansion.spec.keys().collect();
@@ -3270,25 +3305,20 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
                     continue;
                 }
                 // BOX-076: a section's own keys follow the Box Spec schema.
-                None => match crate::spec::check_section(key, value) {
-                    Ok(()) => continue,
-                    Err(bad) => {
+                None => match section_problem(key, value) {
+                    None => continue,
+                    Some((bad_key, problem)) => {
                         // The `network` table merges by its own keys, so a
                         // bad subkey is named by the layer that set that
                         // subkey, not by the last layer of the table.
-                        let at = bad
-                            .key
+                        let at = bad_key
                             .strip_prefix("network.")
                             .filter(|_| key.as_str() == "network")
                             .and_then(|rest| rest.split('.').next())
                             .and_then(|sub| expansion.report.network.get(sub))
                             .or_else(|| origin.and_then(ValueOrigin::first));
-                        let problem = match bad.problem {
-                            SpecKeyProblem::Unknown => unknown_key(&bad.key),
-                            other => other,
-                        };
                         return Err(Error::InvalidSpecKey {
-                            key: bad.key,
+                            key: bad_key,
                             layer: layer_words(entry, at),
                             problem,
                             in_project_file: in_project_file(at),

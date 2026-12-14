@@ -292,10 +292,12 @@ pub(crate) fn settle(
     }
     admit(&found, release, path)?;
 
-    if file.session.is_some() {
+    if let Some(old) = &file.session {
         file.session_tables = "[session]";
+        check_session_network(old.extra.get("network"), "[session]")?;
     }
     if let Some(toml::Value::Table(mut new)) = file.defaults.extra.remove("session") {
+        check_session_network(new.get("network"), "[defaults.session]")?;
         file.session_tables = if file.session.is_some() {
             "[session] and [defaults.session]"
         } else {
@@ -701,6 +703,48 @@ fn legacy_vars(key: LegacyVarKey, value: &toml::Value) -> Option<Vec<(String, to
     }
 }
 
+/// Checks the `network` table of a session layer, `table`, at load. Its keys
+/// and their shapes are checked by the expansion's own check of an entry's
+/// `network` (BOX-076), so a key that is not a `[network]` key is refused
+/// with the words the expansion uses. The values of `quic443` and `bep` are
+/// read as the box reads them. The table stays raw in [`Session::extra`]:
+/// the expansion reads it from the file and merges it by key (BOX-048).
+///
+/// # Errors
+///
+/// [`Error::InvalidSpecKey`] for a key that is not the schema's or a value
+/// of the wrong shape, and [`Error::Format`] for a `quic443` or `bep` value
+/// that the box cannot read. Both exit 3.
+fn check_session_network(network: Option<&toml::Value>, table: &str) -> Result<(), Error> {
+    let Some(network) = network else {
+        return Ok(());
+    };
+    let layer = format!("`{table}` in minimal.toml");
+    if let Some((key, problem)) = crate::expand::layer_key_problem("network", network) {
+        return Err(Error::InvalidSpecKey {
+            key,
+            layer,
+            problem,
+            in_project_file: true,
+        });
+    }
+    let value_error = |key: &str, error: toml::de::Error| {
+        Error::Format(<toml::de::Error as serde::de::Error>::custom(format!(
+            "{layer} sets `network.{key}`: {}",
+            error.message()
+        )))
+    };
+    if let Some(value) = network.get("quic443") {
+        toml::Value::try_into::<boxes::core::bep::Quic443>(value.clone())
+            .map_err(|e| value_error("quic443", e))?;
+    }
+    if let Some(value) = network.get("bep") {
+        toml::Value::try_into::<boxes::core::bep::BepSettings>(value.clone())
+            .map_err(|e| value_error("bep", e))?;
+    }
+    Ok(())
+}
+
 impl Session {
     /// Reads a `[defaults.session]` table as a [`Session`].
     fn deserialize_table(table: toml::Table) -> Result<Self, Error> {
@@ -797,6 +841,30 @@ mod tests {
             &BTreeSet::new(),
         );
         (expand(entry, &layers).expect("expands").spec, hints)
+    }
+
+    // #3428, BOX-050: the legacy `[session]` reads as `[defaults.session]`,
+    // so its `network` takes the same keys and is checked the same way. The
+    // table stays raw for the expansion.
+    #[test]
+    fn legacy_session_network_is_checked_as_defaults_session() {
+        let (file, _) = settled(
+            "[session.network]\nquic443 = \"auto\"\nmode = \"none\"\n",
+            IN_GRACE,
+        )
+        .expect("both are network keys");
+        let session = file.session.expect("a session");
+        let network = session.extra["network"].as_table().expect("a table");
+        assert_eq!(network["mode"].as_str(), Some("none"));
+        assert_eq!(network["quic443"].as_str(), Some("auto"));
+
+        let err = settled("[session.network.bep]\nquic443 = \"auto\"\n", IN_GRACE)
+            .expect_err("quic443 is not a [network.bep] key");
+        assert_eq!(
+            err.to_string(),
+            "`[session]` in minimal.toml sets `network.bep.quic443`, which is not a box \
+             setting. Remove the key or correct its name."
+        );
     }
 
     /// Settles a loaded file at `release`.
