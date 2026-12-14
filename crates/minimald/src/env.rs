@@ -6894,6 +6894,37 @@ exit $rc
         );
     }
 
+    // The project file refuses a task that sets `cmdcmd`. A stack's
+    // `build_cmds_cmd` still gives its `build` task that action, and the box
+    // refuses to run it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_that_a_stack_gives_as_cmdcmd_is_refused() {
+        let repo = tempdir().unwrap();
+        let pkgs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mctx/testdata/fakepkgs");
+        std::fs::write(
+            repo.path().join("minimal.toml"),
+            format!(
+                "[upstream]\ndir = {:?}\n\n[stack]\nuse = \"steps\"\n",
+                pkgs.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let stack = repo.path().join("stacks/steps");
+        std::fs::create_dir_all(&stack).unwrap();
+        std::fs::write(
+            stack.join("stack.ncl"),
+            "let { stack, .. } = import \"minimal.ncl\" in\n\
+             stack {\n  name = \"steps\",\n  runtime_packages = [],\n  build_packages = [],\n  \
+             build_cmds_cmd = \"/bin/list-steps\",\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            in_box_run_reply_over(repo, "build").await,
+            "error: Task build sets `cmdcmd`, which min task run does not run. Set `exec` or \
+             `bash` for build in minimal.toml.\nexit:3\n"
+        );
+    }
+
     /// A run whose helper hung up while its task ran.
     struct HungUpRun {
         boxed: InBoxChannel,
