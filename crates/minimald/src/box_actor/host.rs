@@ -1700,6 +1700,15 @@ impl BoxActor {
         };
 
         let host = launched.0.clone();
+        // The run takes the entrypoint's streams once this returns, after
+        // the record writes below: the host holds its output until then.
+        if entrypoint_run {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a host that is gone answers the run's take as gone"
+            )]
+            let _ = host.hold_output_for_run().await;
+        }
         let BoxInner::Active { host: slot, .. } = &mut self.inner else {
             unreachable!("ensure_host returns early on a Draft session");
         };

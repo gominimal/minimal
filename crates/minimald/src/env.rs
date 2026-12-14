@@ -1919,9 +1919,11 @@ impl BoxChannel {
 
     /// Implements `min materialize --output <path> [--arch <arch>] <name>`.
     ///
-    /// The side-op streams the artifact's bytes rather than writing a file, so landing it is this
-    /// transport's job. `request` carries the helper's sandbox working directory ahead of the
-    /// arguments, so `--output` resolves where the user typed it and stays inside the workspace.
+    /// The side-op streams the artifact's bytes rather than writing a file, so
+    /// landing it is this transport's job. `request` carries the helper's
+    /// sandbox working directory ahead of the arguments, so `--output` resolves
+    /// where the user typed it and lands under `/workbench` or `/home` — the
+    /// two directories the daemon and the sandbox share ([`create_artifact`]).
     async fn run_materialize(&mut self, stream: &mut UnixStream, request: &str) {
         use crate::box_ops::{MaterializeOutcome, MaterializeUpdate};
         use tokio::io::AsyncWriteExt as _;
@@ -2281,7 +2283,8 @@ impl MaterializeArgs {
     /// `-o`/`--output <PATH>`, an optional `--arch <ARCH>`, and exactly one
     /// bare `<OUTPUT_NAME>`, with both `--flag value` and `--flag=value`
     /// accepted. `--output` departs from `mip`'s: it resolves against `cwd`
-    /// and must land in the workspace (see [`resolve_output`]).
+    /// ([`resolve_output`]) and must land under `/workbench` or `/home`
+    /// ([`create_artifact`]).
     fn from_args(cwd: &Utf8Path, args: &str) -> Result<Self, String> {
         let mut output: Option<String> = None;
         let mut arch: Option<String> = None;
@@ -2807,6 +2810,7 @@ pub(crate) fn refusal_exit_code(e: &Error) -> u8 {
             | graph::Error::ConflictingStack { .. }
             | graph::Error::ConflictingContainer { .. }
             | graph::Error::UpstreamNotPinned { .. }
+            | graph::Error::LinkRefused { .. }
             | graph::Error::NoSuchOutput { .. } => EXIT_CONFIG,
             graph::Error::NoSuchPkg { .. }
             | graph::Error::NoSuchProfile { .. }
@@ -2974,11 +2978,11 @@ async fn run_invocations_relayed<R: InvocationRunner>(
 }
 
 /// How long a task whose helper hung up has to end after its SIGTERM,
-/// before it gets SIGKILL (#4284): the grace a stop of the box gives.
+/// before it gets SIGKILL: the grace a stop of the box gives.
 const HELPER_HANGUP_GRACE: std::time::Duration = minimald_rpc::STOP_GRACE;
 
-/// Whether the in-box helper on the other end of `stream` closed its end
-/// (#4284), waiting up to `wait` for it. The kernel reports `POLLHUP` on a
+/// Whether the in-box helper on the other end of `stream` closed its end,
+/// waiting up to `wait` for it. The kernel reports `POLLHUP` on a
 /// Unix stream socket only once both directions are shut. The helper shuts
 /// only its sending side when a forwarded stdin ends, and the daemon shuts
 /// nothing while a run is under way, so `POLLHUP` here means the helper's
@@ -3042,7 +3046,7 @@ fn wait_for_hangup(
     }
 }
 
-/// The watch of an in-box task run's helper (#4284), on a thread of its
+/// The watch of an in-box task run's helper, on a thread of its
 /// own: once the helper hangs up, it sends the run's containers SIGTERM,
 /// then SIGKILL after the grace period, and cancels the run. Dropping it
 /// wakes the thread and waits for it, which takes no longer than a signal,
@@ -3099,7 +3103,7 @@ impl Drop for HangupWatch {
     }
 }
 
-/// What an in-box task run stops when its helper hangs up (#4284): the
+/// What an in-box task run stops when its helper hangs up: the
 /// containers the run spawned, pinned as it spawns them. Once the helper
 /// hung up, the run spawns no container again.
 #[derive(Default, Clone)]
@@ -4544,6 +4548,32 @@ exit $rc
         }
     }
 
+    /// `min materialize --help` and the command list say where an output may
+    /// be written: under either directory a sandbox path and the daemon share,
+    /// as [`create_artifact`] accepts, not only the workspace.
+    #[test]
+    fn materialize_help_names_both_directories_an_output_may_land_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let roots = format!("under {WORKSPACE_ROOT} or {HOME_ROOT}");
+        for args in ["materialize --help", "--help"] {
+            let Some((stdout, stderr, code)) = run_min_command(rootfs, args) else {
+                return;
+            };
+            assert_eq!(code, 0, "`{args}`: {stdout} {stderr}");
+            assert!(
+                stdout.contains(&roots),
+                "`{args}` should say {roots:?}, got: {stdout}"
+            );
+            assert!(
+                !stdout.contains("into the workspace") && !stdout.contains("must be in the"),
+                "`{args}` should not limit the path to the workspace, got: {stdout}"
+            );
+        }
+    }
+
     /// `min add --box`, a bare `min add` and `min package add --box` send
     /// the `add-session` request, which records the packages in
     /// `[defaults.session]`. None of them prints a hint.
@@ -5498,8 +5528,9 @@ exit $rc
         assert_eq!(sent, "exit:0\n");
     }
 
-    /// A refusal for a project configuration error exits 3, a missing
-    /// package exits 4, and any other refusal exits 125.
+    /// T62: a refusal for a project configuration error exits 3 (a link a
+    /// box may not follow among them), a missing package exits 4, and any
+    /// other refusal exits 125.
     #[test]
     fn refusal_exit_code_gives_a_config_error_exit_3() {
         let config = Error::Config(mctx::ConfigError::InvalidRemoteCacheUrl(String::new()));
@@ -5516,6 +5547,11 @@ exit $rc
         assert_eq!(refusal_exit_code(&missing), 4);
         let fetch = Error::Graph(Box::new(graph::Error::Fetch("offline".into())));
         assert_eq!(refusal_exit_code(&fetch), 125);
+        let refused = Error::Graph(Box::new(graph::Error::LinkRefused {
+            link: "../elsewhere".into(),
+            reason: "it leads out of the project".into(),
+        }));
+        assert_eq!(refusal_exit_code(&refused), 3);
     }
 
     /// The channel's trace log never carries a `run` request's environment.

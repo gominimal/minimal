@@ -34,7 +34,16 @@ pub(super) enum Message {
 
     TakeEntrypointIo(oneshot::Sender<EntrypointIoTake>),
 
-    /// `None` when nobody is attached: an unanswered ask is a refusal, never a publish.
+    /// The task run that launched the host takes the entrypoint's streams
+    /// next (T43): hold its output until the run takes it, and answer on the
+    /// sender.
+    HoldOutputForRun(oneshot::Sender<()>),
+
+    /// Ask the attached human whether the box may publish `port` at runtime
+    /// (NET-045): the box's `dynamic_ingress` is `ask`, so the bound client
+    /// decides. Answered with the answer the human gave, or `None` when
+    /// nobody is attached — a box outlives its client, and an unanswered ask
+    /// is a refusal, never a publish.
     AskExpose {
         port: u16,
         reply: oneshot::Sender<Option<AskAnswer>>,
@@ -431,8 +440,28 @@ impl HostHandle {
         recv.await.unwrap_or(EntrypointIoTake::HostGone)
     }
 
-    /// `Unavailable` when the report cannot be computed or the host is gone, which callers racing
-    /// teardown must tolerate. The computation runs off the host's runtime loop, bounded per
+    /// Tells the host that the task run that launched it takes the
+    /// entrypoint's streams next (T43). A host on pipes then holds the
+    /// output until the run takes it, for at most `RUN_WAIT` (60 s), so the
+    /// launch's record writes before the take do not end the hold. A host
+    /// whose hold ended, or whose entrypoint has a terminal, changes
+    /// nothing. `Err(())` when the host is gone.
+    #[allow(clippy::result_unit_err)]
+    pub(crate) async fn hold_output_for_run(&self) -> Result<(), ()> {
+        let (send, recv) = oneshot::channel();
+        match self.sender.send(Message::HoldOutputForRun(send)).await {
+            Ok(()) => recv.await.map_err(|_| ()),
+            Err(SendError(Message::HoldOutputForRun(_))) => Err(()),
+            Err(e) => unreachable!("{:?}", e),
+        }
+    }
+
+    /// Returns what a destroy of the session's workspace would lose: the
+    /// VCS-exact at-risk report when the workspace is a git repository, the
+    /// changed-since-activation rows otherwise, and `Unavailable` when
+    /// neither can be computed or the host is gone (a dead host reads as
+    /// `Unavailable`, not a panic, because callers race teardown). The
+    /// computation runs off the host's runtime loop, bounded per
     /// [`crate::workspace_delta::assess`].
     pub async fn at_risk(&self) -> minimald_rpc::SessionDeltaResponse {
         let (send, recv) = oneshot::channel();

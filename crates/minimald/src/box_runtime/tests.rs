@@ -6969,13 +6969,271 @@ async fn shell_exit_keep_item_names_the_restored_registration_for_a_registered_b
         !unregistered.contains("network registration ends"),
         "an unregistered box's prompt is unchanged; got: {unregistered:?}"
     );
-    let delete = "Delete, all in-session files permanently deleted";
+    // No baseline: the box's work cannot be checked, so its Delete says so.
+    let delete = "Delete, although work in it may be lost";
     assert!(
         registered.contains(delete) && unregistered.contains(delete),
         "both prompts keep the Delete item"
     );
 }
 
+/// #4309: the shell-exit prompt names what a delete loses, read as
+/// `min box rm` reads it. A box that holds nothing says so. A box with
+/// changed files lists them and offers to save them. A box with commits
+/// that no remote has lists them, never says nothing is lost, offers no
+/// save, and asks again before it deletes. So does a box whose work could
+/// not be checked.
+#[test]
+fn the_shell_exit_prompt_names_the_work_a_delete_loses() {
+    use minimald_rpc::SessionDeltaResponse as R;
+    let dest = std::path::Path::new("/archives/box-1.tar.zst");
+    let plan = |at_risk: R| exit_prompt_plan(&at_risk, "box", SHELL_EXIT_KEEP, dest);
+    let texts = |plan: &ExitPromptPlan| -> Vec<String> {
+        plan.items.iter().map(|(text, _)| text.clone()).collect()
+    };
+    let choices = |plan: &ExitPromptPlan| -> Vec<ExitChoice> {
+        plan.items.iter().map(|(_, choice)| *choice).collect()
+    };
+    let losing = ExitChoice::ConfirmThenDelete(
+        "Delete it anyway? The work listed above cannot be recovered.",
+    );
+    let unchecked =
+        ExitChoice::ConfirmThenDelete("Delete it anyway? Work in it cannot be recovered.");
+
+    let clean = plan(R::ChangedSinceActivation { rows: Vec::new() });
+    assert_eq!(clean.lines, ["No files changed since activation."]);
+    assert_eq!(
+        texts(&clean),
+        [
+            SHELL_EXIT_KEEP,
+            "Delete, all in-session files permanently deleted — nothing will be lost"
+        ]
+    );
+    assert_eq!(choices(&clean), [ExitChoice::Keep, ExitChoice::Delete]);
+
+    let files = plan(R::ChangedSinceActivation {
+        rows: vec!["A notes.md".to_owned()],
+    });
+    assert_eq!(
+        files.lines,
+        ["1 file changed since activation:", "  A notes.md"]
+    );
+    assert_eq!(
+        texts(&files),
+        [
+            SHELL_EXIT_KEEP,
+            "Save changes to /archives/box-1.tar.zst, then delete",
+            "Delete, all in-session files permanently deleted"
+        ]
+    );
+    assert_eq!(
+        choices(&files),
+        [
+            ExitChoice::Keep,
+            ExitChoice::SaveThenDelete,
+            ExitChoice::Delete
+        ]
+    );
+
+    // The issue's box: no changed file, one commit that no remote has.
+    let commits = plan(R::ChangedWithCommits {
+        rows: Vec::new(),
+        unpushed_commits: 1,
+        commits: vec!["precious".to_owned()],
+    });
+    assert_eq!(
+        commits.lines,
+        ["1 commit not pushed to any remote:", "  precious"]
+    );
+    assert_eq!(
+        texts(&commits),
+        [SHELL_EXIT_KEEP, "Delete, losing the work listed above"]
+    );
+    assert_eq!(choices(&commits), [ExitChoice::Keep, losing]);
+
+    // Changed files beside commits: both listed, and no save, which would
+    // keep the files and still lose the commits.
+    let both = plan(R::ChangedWithCommits {
+        rows: vec!["M a.txt".to_owned()],
+        unpushed_commits: 3,
+        commits: vec!["two".to_owned(), "one".to_owned()],
+    });
+    assert_eq!(
+        both.lines,
+        [
+            "1 file changed since activation:",
+            "  M a.txt",
+            "3 commits not pushed to any remote:",
+            "  two",
+            "  one",
+            "  ... and 1 more"
+        ]
+    );
+    assert_eq!(choices(&both), [ExitChoice::Keep, losing]);
+
+    let vcs = plan(R::Vcs {
+        uncommitted: Vec::new(),
+        unpushed_commits: 1,
+        commits: Vec::new(),
+    });
+    assert_eq!(vcs.lines, ["1 commit not pushed to any remote"]);
+    assert_eq!(choices(&vcs), [ExitChoice::Keep, losing]);
+
+    let unread = plan(R::Unchecked {
+        path: "/w/.git/refs".to_owned(),
+        error: "the repository's refs cannot be read safely".to_owned(),
+    });
+    assert_eq!(
+        unread.lines,
+        [
+            "The files of box could not be checked for changes. Checking /w/.git/refs failed: \
+          the repository's refs cannot be read safely."
+        ]
+    );
+    assert_eq!(
+        texts(&unread),
+        [SHELL_EXIT_KEEP, "Delete, although work in it may be lost"]
+    );
+    assert_eq!(choices(&unread), [ExitChoice::Keep, unchecked]);
+
+    let unavailable = plan(R::Unavailable);
+    assert_eq!(
+        unavailable.lines,
+        ["The files of box could not be checked for changes."]
+    );
+    assert_eq!(choices(&unavailable), [ExitChoice::Keep, unchecked]);
+
+    for plan in [&commits, &both, &vcs, &unread, &unavailable] {
+        assert!(
+            !plan.lines.iter().any(|line| line == SHELL_EXIT_NO_CHANGES)
+                && !texts(plan)
+                    .iter()
+                    .any(|item| item.contains("nothing will be lost")),
+            "a box with work never reads as empty: {plan:?}"
+        );
+    }
+}
+
+/// Keys typed at a terminal: each read yields the next chunk, so a dialog
+/// sees only the keys sent for it, as a person answering one dialog at a
+/// time is read. Then end of input.
+struct Keystrokes(std::collections::VecDeque<&'static [u8]>);
+
+impl Keystrokes {
+    fn new(chunks: &[&'static [u8]]) -> Self {
+        Self(chunks.iter().copied().collect())
+    }
+}
+
+impl tokio::io::AsyncRead for Keystrokes {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(chunk) = self.0.pop_front() {
+            buf.put_slice(chunk);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// #4309, the issue's steps: a box whose only work is a commit that no
+/// remote has. Its shell-exit prompt lists the commit. Down then Enter takes
+/// Delete, which asks again with keeping it first, so a further Enter keeps
+/// the box. Only an explicit yes deletes it.
+#[tokio::test]
+async fn the_shell_exit_prompt_keeps_a_box_whose_only_work_is_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workbench");
+    std::fs::create_dir(&root).unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    if !git(&["init", "-q", "-b", "main"]) {
+        eprintln!("skipping: git is not available");
+        return;
+    }
+    std::fs::write(root.join("tracked.txt"), "v1").unwrap();
+    assert!(git(&["add", "-A"]));
+    assert!(git(&["commit", "-qm", "initial"]));
+    let delta = DeltaSource::arm(root.clone())
+        .await
+        .expect("an armed baseline");
+    // The box's work: one commit, and no file changed.
+    assert!(git(&["commit", "-q", "--allow-empty", "-m", "precious"]));
+
+    let mut out: Vec<u8> = Vec::new();
+    let disposition = Binding::shell_exit_prompt(
+        Some(&delta),
+        None,
+        dir.path(),
+        "keepme",
+        false,
+        Keystrokes::new(&[b"\x1b[B\r", b"\r"]),
+        &mut out,
+    )
+    .await;
+    assert_eq!(disposition, ExitDisposition::Kept);
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("1 commit not pushed to any remote:\r\n  precious\r\n"),
+        "the prompt lists the commit; got: {text:?}"
+    );
+    assert!(
+        !text.contains(SHELL_EXIT_NO_CHANGES) && !text.contains("nothing will be lost"),
+        "a box with a commit is not read as empty; got: {text:?}"
+    );
+    assert!(
+        text.contains("Delete, losing the work listed above")
+            && text.contains("Delete it anyway? The work listed above cannot be recovered."),
+        "Delete asks again before it deletes; got: {text:?}"
+    );
+
+    // The choice itself, without a manager to carry a delete out.
+    let plan = exit_prompt_plan(
+        &delta.at_risk().await,
+        "keepme",
+        SHELL_EXIT_KEEP,
+        &dir.path().join("keepme.tar.zst"),
+    );
+    let dest = dir.path().join("keepme.tar.zst");
+    let chosen = |keys: &[&'static [u8]]| {
+        let plan = plan.clone();
+        let delta = Arc::clone(&delta);
+        let dest = dest.clone();
+        let keys = Keystrokes::new(keys);
+        async move { Binding::chosen_delete(plan, Some(&delta), &dest, keys, Vec::new()).await }
+    };
+    assert!(
+        !chosen(&[b"\x1b[B\r", b"\r"]).await,
+        "Delete, then Enter on the question: the box is kept"
+    );
+    assert!(!chosen(&[b"\r"]).await, "Enter on the prompt keeps the box");
+    assert!(
+        chosen(&[b"\x1b[B\r", b"\x1b[B\r"]).await,
+        "Delete, then yes: the box is deleted"
+    );
+}
+
+/// BEP-007: a grant's sealed value is placed in the grant's environment
+/// variable, over any value the session's environment held there, and is
+/// the only value the variable holds: in the published per-attach files the
+/// shell re-reads before every command, and in what the host runs in the
+/// box. A box with no grant gets no such variable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sealed_value_is_placed_in_its_grant_variable_only() {
     const SEALED: &str = "v1.sealed-to-this-host";
@@ -8615,6 +8873,371 @@ async fn a_second_take_of_entrypoint_streams_is_refused_while_the_first_reads() 
         .expect("the host ends after the kill");
 }
 
+/// A spec whose entrypoint runs `script` on pipes (T43), as a task's does.
+fn on_pipes_launcher(script: &str) -> MockLauncher {
+    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+    spec.pty_enabled = false;
+    spec.entrypoint = Entrypoint::Exec(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        script.to_string(),
+    ]);
+    MockLauncher::default().and_spec(LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    })
+}
+
+/// T43: the launch's steps after the build can take longer than
+/// [`pipes::FIRST_RELAY_WAIT`] on a loaded machine. They do not use up the
+/// run's hold: it counts from the program's release, so the run that takes
+/// the streams right after the release gets every byte and the exit code.
+#[tokio::test(start_paused = true)]
+async fn a_slow_launch_leaves_the_run_its_hold_from_the_program_s_release() {
+    let stored = StoredBox::new();
+    let script = "echo late-out; echo late-err >&2; exit 3";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    // The launch is still at its records and its cohort.
+    tokio::time::sleep(pipes::FIRST_RELAY_WAIT + Duration::from_secs(1)).await;
+    assert!(
+        !task.is_finished(),
+        "the host holds the output while the launch has not released the program"
+    );
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+
+    let io = match handle.take_entrypoint_io().await {
+        EntrypointIoTake::Taken(io) => io,
+        EntrypointIoTake::OnTerminal => panic!("an entrypoint on pipes read as on a terminal"),
+        EntrypointIoTake::Relayed => panic!("no other run took the streams"),
+        EntrypointIoTake::HostGone => panic!("the host ended before the run took the streams"),
+    };
+    let collect = |mut rx: mpsc::Receiver<Vec<u8>>| async move {
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk);
+        }
+        String::from_utf8(out).unwrap()
+    };
+    let (stdout, stderr) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(collect(io.stdout), collect(io.stderr)),
+    )
+    .await
+    .expect("the streams end with the host");
+    assert_eq!(stdout, "late-out\n", "the run gets the entrypoint's stdout");
+    assert_eq!(stderr, "late-err\n", "the run gets the entrypoint's stderr");
+
+    let exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the host ends once the run took the streams")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    assert_eq!(exit.code, 3, "the entrypoint's own exit code");
+}
+
+/// T43: the launch's record writes after the program's release can take
+/// longer than [`pipes::FIRST_RELAY_WAIT`] too. The launch's word that its
+/// run takes the streams next holds the output until the run does, so the
+/// run gets every byte and the exit code however long the writes took.
+#[tokio::test(start_paused = true)]
+async fn the_run_s_ask_holds_the_output_past_the_launch_s_last_writes() {
+    let stored = StoredBox::new();
+    let script = "echo ask-out; echo ask-err >&2; exit 4";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+    handle
+        .hold_output_for_run()
+        .await
+        .expect("the host answers the run's ask");
+    // The launch writes the box's record.
+    tokio::time::sleep(pipes::FIRST_RELAY_WAIT + Duration::from_secs(3)).await;
+    assert!(
+        !task.is_finished(),
+        "the host holds the output for the run past the release's hold"
+    );
+
+    let EntrypointIoTake::Taken(io) = handle.take_entrypoint_io().await else {
+        panic!("the run takes the streams");
+    };
+    let collect = |mut rx: mpsc::Receiver<Vec<u8>>| async move {
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk);
+        }
+        String::from_utf8(out).unwrap()
+    };
+    let (stdout, stderr) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(collect(io.stdout), collect(io.stderr)),
+    )
+    .await
+    .expect("the streams end with the host");
+    assert_eq!(stdout, "ask-out\n", "the run gets the entrypoint's stdout");
+    assert_eq!(stderr, "ask-err\n", "the run gets the entrypoint's stderr");
+    let exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the host ends once the run took the streams")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    assert_eq!(exit.code, 4, "the entrypoint's own exit code");
+}
+
+/// Captures this thread's log from the moment it is called, as a daemon
+/// log keeps it, so a test can read the hold's lines. On the paused clock
+/// the host's loop runs on this thread.
+fn capture_log() -> (LogCapture, tracing::subscriber::DefaultGuard) {
+    let log = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (log, guard)
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    /// The captured lines that say the hold ran out.
+    fn hold_lapses(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains("before the hold ended"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The captured warnings from the pipes host.
+    fn pipes_warnings(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains(" WARN ") && line.contains("box_runtime::pipes"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Blocks, in real time, until the entrypoint `pid` has exited, so a test on
+/// the paused clock starts the host loop with the entrypoint already gone:
+/// the clock jumps ahead while the loop waits, and must not jump past a
+/// process still running. The wait reads the exit without reaping it
+/// (`WNOWAIT`), so the host's own reap still gets the exit code.
+fn await_entrypoint_gone(pid: u32) {
+    let pid = libc::id_t::try_from(pid).expect("pid fits in id_t");
+    let (exited, gone) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let waited = loop {
+            // SAFETY: `siginfo_t` is a plain C struct, valid when all zeros.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is a live `siginfo_t` the call writes through,
+            // and `pid` is the host's child, which only the host reaps.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &raw mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                break Err(error);
+            }
+        };
+        let _ = exited.send(waited);
+    });
+    // A bound in real time: on a loaded machine the shell can take a while to
+    // be scheduled, and the test only goes on once it has exited.
+    match gone.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => panic!("failed to wait for the entrypoint's exit: {error}"),
+        Err(_) => panic!("the entrypoint did not exit within 30 s"),
+    }
+}
+
+/// T43: a host whose program no launch releases does not hold its output
+/// forever. It lets go at [`pipes::RELEASE_WAIT`] from the build, and not
+/// before, and the output is in the box's log.
+#[tokio::test(start_paused = true)]
+async fn a_host_no_launch_releases_lets_go_of_its_output_at_the_release_bound() {
+    let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
+    let script = "echo unclaimed; exit 0";
+    let built = tokio::time::Instant::now();
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    let exit = tokio::time::timeout(pipes::RELEASE_WAIT * 10, task)
+        .await
+        .expect("the host lets go of the output at the bound")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    let held = built.elapsed();
+    assert!(
+        held >= pipes::RELEASE_WAIT && held < pipes::RELEASE_WAIT + Duration::from_secs(1),
+        "the host let go after {held:?}, not at the bound"
+    );
+    assert_eq!(exit.code, 0, "the entrypoint's own exit code");
+    stored.await_log("unclaimed").await;
+    let lapses = log.hold_lapses();
+    assert!(
+        lapses.len() == 1
+            && lapses[0].contains("WARN")
+            && lapses[0].contains("the build")
+            && lapses[0].contains("since_build_secs=60"),
+        "one warning says the hold ran out 60 s after the build: {lapses:?}"
+    );
+    assert!(
+        matches!(
+            handle.take_entrypoint_io().await,
+            EntrypointIoTake::HostGone
+        ),
+        "a run after the host let go finds it gone"
+    );
+}
+
+/// T43: a released host that no run takes holds its output for
+/// [`pipes::FIRST_RELAY_WAIT`] from the release, then lets go, well before
+/// the bound for a host never released.
+#[tokio::test(start_paused = true)]
+async fn a_released_host_no_run_takes_lets_go_after_the_first_relay_wait() {
+    let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
+    let script = "echo untaken; exit 0";
+    let built = tokio::time::Instant::now();
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let released = tokio::time::Instant::now();
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+    let exit = tokio::time::timeout(pipes::RELEASE_WAIT, task)
+        .await
+        .expect("the host lets go of the output")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    let held = released.elapsed();
+    assert!(
+        held >= pipes::FIRST_RELAY_WAIT && held < pipes::FIRST_RELAY_WAIT + Duration::from_secs(1),
+        "the host let go {held:?} after the release, not at the end of the hold"
+    );
+    assert!(
+        built.elapsed() < pipes::RELEASE_WAIT,
+        "the release ended the hold at {:?}, not the bound",
+        built.elapsed()
+    );
+    assert_eq!(exit.code, 0, "the entrypoint's own exit code");
+    stored.await_log("untaken").await;
+    // No run was announced, so the lapse is the designed end of the hold:
+    // an info line, and no warning from the pipes host.
+    let lapses = log.hold_lapses();
+    assert!(
+        lapses.len() == 1
+            && lapses[0].contains(" INFO ")
+            && lapses[0].contains("the program's release"),
+        "one info line says the hold ran out after the release: {lapses:?}"
+    );
+    let warnings = log.pipes_warnings();
+    assert!(
+        warnings.is_empty(),
+        "no warning for a launch no run follows: {warnings:?}"
+    );
+}
+
+/// T43: a host whose launch said its run takes the streams next, and whose
+/// run never comes, lets go of its output at [`pipes::RUN_WAIT`] from that
+/// word, and not before.
+#[tokio::test(start_paused = true)]
+async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
+    let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
+    let script = "echo unrun; exit 0";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+    handle
+        .hold_output_for_run()
+        .await
+        .expect("the host answers the run's ask");
+    let asked = tokio::time::Instant::now();
+    let exit = tokio::time::timeout(pipes::RUN_WAIT * 10, task)
+        .await
+        .expect("the host lets go of the output at the bound")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    let held = asked.elapsed();
+    assert!(
+        held >= pipes::RUN_WAIT && held < pipes::RUN_WAIT + Duration::from_secs(1),
+        "the host let go {held:?} after the ask, not at the bound"
+    );
+    assert_eq!(exit.code, 0, "the entrypoint's own exit code");
+    stored.await_log("unrun").await;
+    let lapses = log.hold_lapses();
+    assert!(
+        lapses.len() == 1 && lapses[0].contains("WARN") && lapses[0].contains("the run's ask"),
+        "one warning says the hold ran out counting from the run's ask: {lapses:?}"
+    );
+}
+
+/// BOX-155: the box's output is in its log from the start, with no client
+/// attached. An attached client reads the same output as a second reader,
+/// and after the client drops, the log holds what came before, during and
+/// after the attach.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn box_output_logged_from_start_complete_after_disconnect() {
     use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
