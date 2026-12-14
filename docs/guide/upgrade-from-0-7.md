@@ -18,12 +18,13 @@ platform from [Install](./install.md).
 
 - Every session and task is a box. A box stays after it stops or ends, until
   `min box rm` or `min box prune` removes it.
-- On Linux, `min` uses the VM provider, `local-minvmd`, when `/dev/kvm`
-  opens for you. 0.7 used the native provider unless you passed
+- On Linux, `min` uses the VM provider, `local-minvmd`, by default when
+  `/dev/kvm` opens for you. 0.7 used the native provider unless you passed
   `--provider local-minvmd`. `min` makes this choice again on each command.
   Each provider keeps its own boxes, so `min ls` does not list the boxes
-  that 0.7 made on the native provider. A command that does not reach them
-  prints this note after it ends:
+  that 0.7 made on the native provider. When `min` chooses the VM provider on
+  its own and the native provider still has boxes or a running daemon, a
+  command that does not reach them prints this note after it ends:
 
   ```text
   note: min uses the VM provider by default because /dev/kvm can run VMs for you. The native provider still has boxes or a running daemon, which this command did not reach. To list them, run min --provider local ls. To keep using the native provider, set MIN_PROVIDER=local or put provider = "local" in config.toml.
