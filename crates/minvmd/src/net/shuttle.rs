@@ -58,7 +58,7 @@ pub fn resolve_switch_sock() -> io::Result<PathBuf> {
     Ok(switch_sock_beside(&crate::sock::resolve_uds_path()?))
 }
 
-/// Resolve the host UNIX socket path the egress gate (NET-081) listens on: the
+/// Resolve the host UNIX socket path the egress gate listens on: the
 /// socket libkrun's vsock bridge dials for the guest shuttle, beside the switch
 /// socket [`resolve_switch_sock`] names.
 ///

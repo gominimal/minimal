@@ -145,7 +145,16 @@ chain: for each `[upstream]` link the graph loader's
 `SourceProvider` (a `checkouts::ManagerHandle`) resolves the layer
 to a filesystem path — a git upstream is cloned into the daemon's
 own checkouts dir (`~/.local/state/minimal/vcs/…`), a
-`LinkConfig::Dir` upstream is read at its absolute path.
+`LinkConfig::Dir` upstream is read at its path. The graph is loaded on
+the box's behalf (inbox#1258). A `dir` link in the project must name a
+directory inside the workspace. A `dir` link in a repository's layer
+must name a directory inside that repository's checkout. In both, `..`
+is resolved by name and kept inside, and no directory on the way may be
+a symlink. A `repo` that git reaches without the network (a path,
+`file://`, a remote helper) is refused. Every layer's `minimal.toml` is
+read beneath the workspace or the checkout it comes from. A network URL
+is fetched over the network even when
+its host is the daemon's own machine (`ssh://localhost/...`).
 Package/stack/profile definitions typically come from those
 upstream layers, not from the uploaded workspace; a project that
 defines its *own* local `packages/`, `stacks/`, or `profiles/`
@@ -396,7 +405,7 @@ the launcher's rootfs setup picks up; lifecycle hooks are held on
 `BoxInner::Active { composition, ... }` and logged at `info!`
 with `deferred = true` — the in-sandbox exec plumbing for hooks
 is still to land. Operator visibility is intact:
-`log_session_contents` in `crates/minimald/src/box_runtime.rs`
+`log_box_contents` in `crates/minimald/src/box_runtime.rs`
 enumerates every composition item with its provenance.
 
 **Response shape.** `CreateSession` returns
@@ -416,7 +425,7 @@ the same session.
 `BoxState::Materializing` is not attachable via a shell:
 the attach path routes through `configure_loadout` if the
 session is still `Draft`, and rejects `Materializing` records
-with `AttachError::SessionPending`. Metadata-only RPCs
+with `AttachError::BoxPending`. Metadata-only RPCs
 (`GetSessionRecord`, `ListSessions`, `RenameSession`,
 `DestroySession`) keep working over both non-Active states so
 operators can see and clean up sessions stuck mid-activation.

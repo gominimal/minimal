@@ -16,7 +16,7 @@
 //!
 //! Each test boots the VM under its supervisor (`minvmd run --detach`), which
 //! holds the box table and the guest report door. The in-VM daemon takes
-//! every box id from that door (BOX-002), so a bare `minvmd boot` creates no
+//! every box id from that door, so a bare `minvmd boot` creates no
 //! session.
 //!
 //! Gates:
@@ -144,7 +144,7 @@ impl Guest {
     ///
     /// The supervisor, not a bare `minvmd boot`, because only the
     /// supervisor holds the box table and binds the guest report door: the
-    /// VM host daemon that mints every box id (BOX-002). A bare boot has no
+    /// VM host daemon that mints every box id. A bare boot has no
     /// door, so the in-VM daemon refuses every create there.
     fn boot() -> Guest {
         let state = short_state_dir();
@@ -294,7 +294,7 @@ async fn minimald_exec_over_bridge() {
     // `exec_runs_check_and_exits_zero_when_nothing_fails`) reads it. A
     // trimming compare would swallow anything that leaked in alongside it —
     // including the leading blank line the old argv-through-a-shell bug
-    // produced (gominimal/inbox#558).
+    // produced.
     assert_eq!(
         stdout, "check finished\n",
         "expected stdout \"check finished\" and nothing else, got {stdout:?}"
@@ -632,7 +632,7 @@ async fn create_session(
     let resp: <CreateSession as OneshotSshRpc>::Response =
         serde_json_lenient::from_slice(&resp_buf).map_err(|e| format!("decode response: {e}"))?;
     // The refusal's own text, so a failed attempt names its cause (a create
-    // minvmd gave no id is refused with a reply, BOX-002).
+    // minvmd gave no id is refused with a reply).
     match resp {
         minimald_rpc::CreateSessionReply::Ok(created) => Ok(created.id),
         minimald_rpc::CreateSessionReply::Err { error, .. } => {

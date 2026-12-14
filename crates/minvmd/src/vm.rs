@@ -37,11 +37,11 @@ pub(crate) const NODE_PROXY_PORT_ENV: &str = "MINVMD_NODE_PROXY_PORT";
 /// kernel starts `/init` with an empty environment, so the boot line is the
 /// only vector: unrecognized `KEY=VALUE` tokens reach init as env vars (the
 /// same vector `RUST_LOG` rides), and the guest daemon binds the port as
-/// handed (NET-025).
+/// handed.
 const HOSTNAME_PROXY_PORT_TOKEN: &str = "MINIMALD_HOSTNAME_PROXY_PORT";
 
 /// The environment variable the supervisor hands the VMM child this boot's
-/// publish generation in (T93), beside [`NODE_PROXY_PORT_ENV`] and by the
+/// publish generation in, beside [`NODE_PROXY_PORT_ENV`] and by the
 /// same transport: a token the supervisor draws fresh for every boot it
 /// spawns, so a publish report can be told apart from a killed boot's even
 /// when both boots were handed the same port.
@@ -54,7 +54,7 @@ pub(crate) const PUBLISH_GENERATION_ENV: &str = "MINVMD_PUBLISH_GENERATION";
 const PUBLISH_GENERATION_TOKEN: &str = "MINIMALD_PUBLISH_GENERATION";
 
 /// The environment variable the operator sets to opt the VM out of the
-/// deny-all egress default (NET-077). Read twice: by the supervisor, whose
+/// deny-all egress default. Read twice: by the supervisor, whose
 /// host-side registry compiles an undeclared box's row by it, and by the VMM
 /// child, which writes it onto the kernel command line for the guest daemon
 /// to read (see `EGRESS_DENY_ALL_OPT_OUT_TOKEN`), so the gate on each side of
@@ -339,7 +339,7 @@ impl VmConfig {
         let egress_deny_all_opt_out = egress_deny_all_opt_out_from_env();
         // The host's telemetry decision crosses the same way, under the
         // guest's own `MINIMAL_` names and never with an endpoint, headers
-        // or credentials (`telemetry::guest_env`, TEL-033); nothing is
+        // or credentials (`telemetry::guest_env`); nothing is
         // added when telemetry is off on the host. The `TRACEPARENT` this
         // process inherited from the supervisor makes the guest daemon's boot
         // spans children of the supervisor's `vm.boot`.
@@ -347,7 +347,7 @@ impl VmConfig {
             |k| std::env::var(k).ok(),
             mlog::otel::telemetry_enabled(),
             // The forward port crosses when the supervisor bound the door
-            // this child registers the port for (TEL-034).
+            // this child registers the port for.
             std::env::var_os(crate::guest_telemetry::GUEST_TELEMETRY_SOCK_ENV)
                 .filter(|p| !p.is_empty())
                 .map(|_| crate::guest_telemetry::VSOCK_TELEMETRY_PORT),
@@ -372,7 +372,7 @@ impl VmConfig {
         // the one line that says what the guest was told to boot with — a
         // missing or mistyped parameter (`ipv6.disable=1` among them) is
         // diagnosable from the host before the guest says anything.
-        // The telemetry tokens by name only (TEL-040): minvmd's info log is
+        // The telemetry tokens by name only: minvmd's info log is
         // exported and spooled when telemetry is on.
         tracing::info!(
             cmdline = %loggable_boot_line(&cmdline, &guest_env),
@@ -440,7 +440,7 @@ impl VmConfig {
         // new ones queue. Acceptable for v0.1 workloads (<10 concurrent).
         ctx.add_vsock_port2(crate::sock::VSOCK_BRIDGE_PORT, &uds_path, true)?;
 
-        // gvproxy shuttle bridge, through the host-side egress gate (NET-081).
+        // gvproxy shuttle bridge, through the host-side egress gate.
         // The guest connects to AF_VSOCK CID 2 (the host) on
         // VSOCK_GVPROXY_SHUTTLE_PORT; with `listen = false` libkrun dials the
         // named host socket and splices the two, carrying raw L2 frames between
@@ -453,7 +453,7 @@ impl VmConfig {
         // single gVisor stack). Per-box egress rules are thereby applied **outside
         // the VM**, where nothing inside the escape boundary can change them, and
         // a frame whose source address no namespace holds is dropped, wherever
-        // it is headed (NET-085; `egress_gate` carries the rules and the egress
+        // it is headed (`egress_gate` carries the rules and the egress
         // default's phase). Registered for every VM, not just own-IP: the guest's root netns (the
         // daemon) attaches a primary tap here for egress, and own-IP PTasks
         // attach further taps as additional clients on the same switch. If the
@@ -674,9 +674,9 @@ fn append_tokens(base: &str, tokens: &[String]) -> Result<String, usize> {
 /// the command line arrives as an environment variable and reaches minimald's
 /// `EnvFilter::try_from_default_env()`, and the proxy port arrives the same way
 /// (`node_proxy_port_from_env` reads it from the VMM child's env, where the
-/// supervisor put it — `cmd/run` assigns it before the boot, NET-025). The
+/// supervisor put it — `cmd/run` assigns it before the boot). The
 /// zone-answerer port is deliberately not handed: on a VM-backed host the
-/// in-VM daemon starts no answerer (NET-138) and the host's answerer serves the
+/// in-VM daemon starts no answerer and the host's answerer serves the
 /// zone, so a token carrying an answerer port would be an admitted port with
 /// nothing behind it.
 ///
@@ -693,9 +693,9 @@ fn append_tokens(base: &str, tokens: &[String]) -> Result<String, usize> {
 /// so this stays pure and unit-testable; the caller passes
 /// `std::env::var(GUEST_LOG_ENV).ok()`, `node_proxy_port_from_env()`,
 /// `publish_generation_from_env()` and `egress_deny_all_opt_out_from_env()` —
-/// the boot's publish generation (T93), which the guest daemon echoes in its
+/// the boot's publish generation, which the guest daemon echoes in its
 /// publish reports, rides beside the port and, like it, is never skipped; the
-/// egress opt-out (NET-077) rides the same way, and is only written when the
+/// egress opt-out rides the same way, and is only written when the
 /// operator set it. A `RUST_LOG` value that cannot survive the boot line is
 /// skipped (leaving the base line plus the port, generation and opt-out
 /// tokens byte-identical) with a warning, rather than corrupting the boot: a
@@ -850,8 +850,8 @@ fn publish_generation_from_raw(raw: Option<&str>) -> Result<Option<u64>, crate::
     }
 }
 
-/// Whether the operator opted the VM out of the deny-all egress default
-/// (NET-077), read from [`EGRESS_DENY_ALL_OPT_OUT_ENV`] through the parse the
+/// Whether the operator opted the VM out of the deny-all egress default,
+/// read from [`EGRESS_DENY_ALL_OPT_OUT_ENV`] through the parse the
 /// guest shares ([`boxes::egress_deny_all_opt_out_from_raw`]):
 /// `1`/`true`/`yes`/`on`, case-insensitive; unset or any other value is
 /// `false` — the build's egress default. Read by both processes that need it,
@@ -928,7 +928,7 @@ fn with_guest_env(base: Cow<'static, str>, tokens: &[String]) -> Cow<'static, st
 /// as its key alone, `KEY=…`. The kernel's own parameters stay readable,
 /// so a missing or mistyped one is still diagnosable from the host, and no
 /// telemetry value (the filter, `TRACEPARENT`) reaches the log, which is
-/// exported and spooled when telemetry is on (TEL-040). A token the budget
+/// exported and spooled when telemetry is on. A token the budget
 /// dropped is not in `cmdline` and is not logged at all.
 #[cfg_attr(
     all(not(minvmd_libkrun), not(test)),
@@ -1739,7 +1739,7 @@ mod tests {
         // token the guest daemon reads, exactly as handed (the kernel hands
         // unrecognized `KEY=VALUE` tokens to init as env vars). The answerer
         // port never rides: on a VM-backed host the in-VM daemon starts no
-        // answerer (NET-138), so a token carrying one would be an admitted
+        // answerer, so a token carrying one would be an admitted
         // port with nothing behind it.
         let handed = "console=hvc0 ipv6.disable=1 MINIMALD_HOSTNAME_PROXY_PORT=7654";
         assert_eq!(kernel_cmdline(None, Some(7654), None, false), handed);
@@ -1784,7 +1784,7 @@ mod tests {
 
     #[test]
     fn the_publish_generation_rides_the_boot_line_beside_the_port() {
-        // T93: the boot's publish generation travels the same way the port
+        // The boot's publish generation travels the same way the port
         // does, so the guest can echo it in every publish report.
         assert_eq!(
             kernel_cmdline(Some("debug"), Some(7654), Some(42), false),
@@ -1839,7 +1839,7 @@ mod tests {
         );
     }
 
-    /// (code review, TEL-040) The logged boot line names each telemetry
+    /// (code review) The logged boot line names each telemetry
     /// token by its key and shows none of their values; the kernel's own
     /// parameters are logged as they are.
     #[test]
@@ -1875,7 +1875,7 @@ mod tests {
         assert_eq!(loggable_boot_line(&base, &[]), base.as_ref());
     }
 
-    /// Plan T15, the part that needs no VM (spec 25 TEL-033): the boot line
+    /// Plan T15, the part that needs no VM: the boot line
     /// the VMM child composes from a host environment holding every
     /// telemetry setting (endpoints with credentials, headers, a
     /// certificate path, resource attributes, a filter, a signal off, the

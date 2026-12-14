@@ -60,13 +60,13 @@ impl Exec for TaskExec {
     // code the box's record keeps.
     const ENDED_BY_BOX_DESTROY: bool = false;
 
-    fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
+    fn exec(self, box_handle: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
         // T43: a task box runs its task as its entrypoint, and the run
         // relays that entrypoint. Only a `min` of an older build asks to
         // run a task in a box whose entrypoint is not that task.
         stream::once(async move {
-            match task_entrypoint_box(&self.task, &session).await {
-                Ok(Some(run)) => run.start(self, session).await,
+            match task_entrypoint_box(&self.task, &box_handle).await {
+                Ok(Some(run)) => run.start(self, box_handle).await,
                 // A box whose settings cannot be read is not a skew: the
                 // run says only that the task did not start.
                 Err(error) => {
@@ -283,14 +283,14 @@ pub(super) struct TaskEntrypointBox {
 /// cannot be parsed.
 pub(super) async fn task_entrypoint_box(
     task: &str,
-    session: &BoxHandle,
+    box_handle: &BoxHandle,
 ) -> io::Result<Option<TaskEntrypointBox>> {
-    let paths = session.paths().await?;
+    let paths = box_handle.paths().await?;
     // A box whose tree is not in a box directory has no stored spec.
     let Some(dir) = boxes::store::BoxDir::for_tree(&paths.working) else {
         return Ok(None);
     };
-    let record = session.record().await?;
+    let record = box_handle.record().await?;
     let spec_file = paths
         .home
         .as_utf8_path()
@@ -418,7 +418,7 @@ impl TaskEntrypointBox {
     /// relays its stdin, stdout and stderr. The task's resolved variables
     /// go to the launch that starts the entrypoint (see
     /// [`crate::box_actor::entrypoint_env`]).
-    async fn start(self, exec: TaskExec, session: BoxHandle) -> io::Result<TaskProcess> {
+    async fn start(self, exec: TaskExec, box_handle: BoxHandle) -> io::Result<TaskProcess> {
         let box_id = self.record.id;
         let box_name = self
             .record
@@ -436,7 +436,7 @@ impl TaskEntrypointBox {
         // declares it. The entrypoint starts there. A directory that is not
         // in the uploaded tree starts the entrypoint at the root, with a
         // notice.
-        let working = session.paths().await?.working;
+        let working = box_handle.paths().await?.working;
         let (start_dir, start_notice) =
             match task_start_dir(true, &exec.cwd, working.as_utf8_path().as_std_path()) {
                 Ok(dir) => (dir, None),
@@ -453,7 +453,10 @@ impl TaskEntrypointBox {
             .username
             .clone()
             .unwrap_or_else(|| "user".to_string());
-        let ensured = session.ensure_host(username).instrument(span.clone()).await;
+        let ensured = box_handle
+            .ensure_host(username)
+            .instrument(span.clone())
+            .await;
         if ensured.is_err() {
             // An `ensure_host` that failed before the box's actor took the
             // staged values leaves them staged. Nothing launches for this
@@ -726,7 +729,7 @@ pub struct EntrypointProcess {
     /// Where the box's record is read from once the entrypoint ends: the
     /// box's actor stops with the box, so its handle answers no more.
     record_dir: boxes::store::BoxDir,
-    box_id: SessionId,
+    box_id: BoxId,
     box_name: String,
     task: String,
     span: tracing::Span,
@@ -910,7 +913,7 @@ pub struct TokioExec {
     /// Environment variables to strip from the child process. Used to
     /// keep Git repository-location variables inherited from the daemon
     /// from redirecting `git init` / `git upload-pack` away from the
-    /// session workspace.
+    /// box workspace.
     pub drop_env: BTreeSet<String>,
 }
 
@@ -923,12 +926,12 @@ impl Exec for TokioExec {
 
     /// One program (`git receive-pack`, `git upload-pack`): input it leaves
     /// unread after closing its stdin has no other reader, as for a
-    /// session exec.
+    /// box exec.
     fn unread_stdin(&self) -> UnreadStdin {
         UnreadStdin::Discard
     }
 
-    fn exec(self, _session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
+    fn exec(self, _box_handle: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
         stream::once(async move {
             let mut cmd = Command::new("/bin/sh");
             cmd.arg("-c")
@@ -951,7 +954,7 @@ impl Exec for TokioExec {
 /// Git environment variables that relocate a repository away from the
 /// process working directory. Inheriting any of these from the daemon
 /// would make `git init` / `git upload-pack` target a repository other
-/// than the session workspace, so they are stripped from the child
+/// than the box workspace, so they are stripped from the child
 /// process.
 pub(super) fn git_repo_location_env() -> BTreeSet<String> {
     [
@@ -1001,8 +1004,8 @@ impl BoxProgram {
     }
 }
 
-/// An [`Exec`] that runs a command *inside* the session's sandbox, joining the
-/// namespaces of the running session process.
+/// An [`Exec`] that runs a command *inside* the box's sandbox, joining the
+/// namespaces of the running box process.
 #[derive(Debug, Clone)]
 pub struct BoxExec {
     pub program: BoxProgram,
@@ -1028,18 +1031,18 @@ impl Exec for BoxExec {
         UnreadStdin::Discard
     }
 
-    fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
+    fn exec(self, box_handle: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
         stream::once(async move {
             // Launching the sandbox is part of servicing the request: an exec
             // against an idle session should work, not fail because nobody
             // happens to be holding a terminal open.
-            let host = session
+            let host = box_handle
                 .ensure_host(self.conn_username)
                 .await
                 .map_err(crate::box_actor::exec_start_error)?;
             let (program, args) = self.program.argv();
             let command = host
-                .command_in_session_env(&program, &args, self.extra_env)
+                .command_in_box_env(&program, &args, self.extra_env)
                 .await?;
 
             let mut command = Command::from(command);
@@ -1181,9 +1184,9 @@ pub(crate) struct ExecBox {
 
 impl ExecBox {
     /// The box `session` names, read from its live actor.
-    pub(crate) async fn of(session: &BoxHandle) -> io::Result<Self> {
-        let record = session.record().await?;
-        let paths = session.paths().await?;
+    pub(crate) async fn of(box_handle: &BoxHandle) -> io::Result<Self> {
+        let record = box_handle.record().await?;
+        let paths = box_handle.paths().await?;
         // Every directory in `BoxPaths` sits in the box's state directory,
         // beside `record.json`.
         let dir = paths
@@ -1561,7 +1564,7 @@ pub(crate) struct ExecStopAnswer {
 /// Fires the stop of the exec `id` of the box `box_id` (BOX-151). Answers
 /// the exec's entry, and whether a stop token was still there to fire.
 /// `None` when this daemon holds no entry for that exec.
-fn fire_stop(box_id: SessionId, id: &ExecId) -> Option<(Arc<ExecEntry>, bool)> {
+fn fire_stop(box_id: BoxId, id: &ExecId) -> Option<(Arc<ExecEntry>, bool)> {
     let entry = find_exec(box_id, id)?;
     let token = STOPS
         .lock()
@@ -1589,7 +1592,7 @@ fn fire_stop(box_id: SessionId, id: &ExecId) -> Option<(Arc<ExecEntry>, bool)> {
 /// answers with its exit. `None` when this daemon holds no entry for exec
 /// `id` in that box. The caller then reads the box's events for an exec
 /// that a daemon before a restart started, with [`stored_exec_exit`].
-pub(crate) async fn stop_exec(box_id: SessionId, id: &ExecId) -> Option<ExecStopAnswer> {
+pub(crate) async fn stop_exec(box_id: BoxId, id: &ExecId) -> Option<ExecStopAnswer> {
     let (entry, fired) = fire_stop(box_id, id)?;
     Some(ExecStopAnswer {
         exit: entry.wait().await,
@@ -1605,12 +1608,11 @@ pub(crate) mod stop_at_start {
 
     /// The boxes whose execs the hook stops, and for each exec it saw,
     /// whether the stop found the exec and fired.
-    static ARMED: std::sync::LazyLock<
-        std::sync::Mutex<BTreeMap<SessionId, BTreeMap<ExecId, bool>>>,
-    > = std::sync::LazyLock::new(Default::default);
+    static ARMED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<BoxId, BTreeMap<ExecId, bool>>>> =
+        std::sync::LazyLock::new(Default::default);
 
     /// Stops every exec of `box_id` as its `exec_started` is written.
-    pub(crate) fn arm(box_id: SessionId) {
+    pub(crate) fn arm(box_id: BoxId) {
         ARMED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1618,7 +1620,7 @@ pub(crate) mod stop_at_start {
     }
 
     /// The execs of `box_id` the hook saw, and whether each stop fired.
-    pub(crate) fn seen(box_id: SessionId) -> BTreeMap<ExecId, bool> {
+    pub(crate) fn seen(box_id: BoxId) -> BTreeMap<ExecId, bool> {
         ARMED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1627,7 +1629,7 @@ pub(crate) mod stop_at_start {
             .unwrap_or_default()
     }
 
-    pub(super) fn observe(box_id: SessionId, id: &ExecId) {
+    pub(super) fn observe(box_id: BoxId, id: &ExecId) {
         let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(seen) = armed.get_mut(&box_id) {
             let fired = matches!(fire_stop(box_id, id), Some((_, true)));
@@ -1860,7 +1862,7 @@ impl Exec for TimedBoxExec {
         UnreadStdin::Discard
     }
 
-    fn exec(self, session: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
+    fn exec(self, box_handle: BoxHandle) -> BoxStream<'static, io::Result<Self::Process>> {
         let Self {
             inner,
             timeout,
@@ -1868,7 +1870,7 @@ impl Exec for TimedBoxExec {
             stop,
         } = self;
         inner
-            .exec(session)
+            .exec(box_handle)
             .map(move |spawned| {
                 spawned.map(|inner| TimedProcess {
                     inner,

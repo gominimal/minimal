@@ -561,14 +561,14 @@ async fn handle_inbound(
 ) {
     // Try each candidate peer in priority order until one authenticates the
     // datagram. boringtun returns `TunnResult::Err` when the datagram does not
-    // belong to a peer's session, so a clean `Err` on the first `decapsulate`
+    // belong to a peer's box, so a clean `Err` on the first `decapsulate`
     // is the signal to move to the next candidate; any other result means this
     // peer owns the datagram and we drive it to completion. Probing this way —
     // exact endpoint match first, then every endpoint-less peer — lets a
     // roaming peer (new source address) and any of several endpoint-less peers
     // still be matched, instead of stopping at the single first candidate. Each
     // datagram is decapsulated exactly once for the owning peer (the prior
-    // `Err` probes leave no lasting session state and never consume it).
+    // `Err` probes leave no lasting box state and never consume it).
     let mut buf = vec![0u8; MAX_DATAGRAM];
     for idx in route_candidates(peers, src) {
         let mut result = peers[idx]

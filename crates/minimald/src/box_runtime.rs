@@ -1,9 +1,9 @@
-//! The running state of an active session.
+//! The running state of an active box.
 //!
 //! The [`Pty`] struct owns a master/slave pseudo-terminal pair created via
 //! `openpty(3)`, exposing its file descriptors and window-size controls.
 //!
-//! The [`Host`] struct holds the running state of an active session.
+//! The [`Host`] struct holds the running state of an active box.
 
 use async_dialog::Selection;
 use russh::Channel;
@@ -74,10 +74,10 @@ pub(crate) struct HostExit {
     pub(crate) requested: bool,
 }
 
-/// The state of the session process.
+/// The state of the box process.
 ///
 /// Generic over the [`BoxProcess`] it supervises and the [`BoxLauncher`]
-/// guard kept alive for the session, so the runtime loop can be driven against a
+/// guard kept alive for the box, so the runtime loop can be driven against a
 /// real sandboxed process or a test double.
 pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// Channel for actor messages via [`HostHandle`].
@@ -98,7 +98,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     sz: WinSize,
     /// In-memory representation of the terminal state.
     parser: vt100::Parser<ParserEventHandler>,
-    /// The session process.
+    /// The box process.
     process: P,
     /// The pty-master failure that unwound the host, held from the moment
     /// [`Host::step`] hit it until [`Host::mainloop`] has reaped the process.
@@ -173,7 +173,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// and any launch that staged no plan).
     listen_watcher: Option<crate::net::listeners::ListenWatcher>,
 
-    /// The session's hostname-registry marker (NET-128): marked running when
+    /// The box's hostname-registry marker (NET-128): marked running when
     /// this host's `mainloop` starts and stopped when it returns, so a name
     /// the box shares with its node answers NODATA while no host is running.
     /// `None` for hosts built without one (tests, and a task's host).
@@ -190,7 +190,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// restart-orphaned actor).
     composition: Option<Arc<boxes::core::compose::Composition>>,
     /// Identity and paths a hook run needs.
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     hooks_dir: paths::DaemonAbsPath,
     workspace_dir: paths::DaemonAbsPath,
 
@@ -205,7 +205,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     // the prompt then renders without a delta.
     delta: Option<Arc<DeltaSource>>,
 
-    // The session's workspace root, kept for the at-risk assessment
+    // The box's workspace root, kept for the at-risk assessment
     // (`Message::GetAtRisk`): the VCS mode needs the tree path even when
     // the baseline snapshot could not be armed.
     workspace_root: std::path::PathBuf,
@@ -220,7 +220,7 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     seal_injection: bool,
 
     /// The box's classifier leaf (NET-079): handed to every process injected
-    /// into this session so it joins the leaf — in the shim, before it joins
+    /// into this box so it joins the leaf — in the shim, before it joins
     /// the box's namespaces, from the daemon's own cgroup namespace where the
     /// leaf is reachable. `None` on a host that places no box.
     #[cfg_attr(test, allow(dead_code))]
@@ -238,11 +238,11 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
 
     // The session's display name, handed to each binding so the shell-exit
     // prompt's save-then-delete lane can name its archive.
-    session_name: String,
+    box_name: String,
 
     /// The attached terminal's facts as of the latest attach, layered over the
     /// session's own environment for everything this host runs in the sandbox
-    /// (`command_in_session`) and republished into the session's home so the
+    /// (`command_in_box`) and republished into the session's home so the
     /// already-running shell can pick them up at its next prompt.
     connection_env: ConnectionEnv,
 
@@ -280,12 +280,12 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     // the idle gap elapses and the candidate is flushed to the PTY as data.
     chord_flush_deadline: Option<tokio::time::Instant>,
 
-    // Keeps launcher-owned resources (the session's `Env`, which owns the
+    // Keeps launcher-owned resources (the box's `Env`, which owns the
     // sandbox files backing the running process's rootfs along with the context
-    // and graph) alive for as long as this host (and thus the session process)
+    // and graph) alive for as long as this host (and thus the box process)
     // lives. Declared last so it is dropped after `process`: the process is torn
     // down before the sandbox files backing its rootfs are removed. Also read,
-    // via `BoxGuard`, for the session's current environment.
+    // via `BoxGuard`, for the box's current environment.
     guard: G,
 }
 
@@ -313,10 +313,10 @@ pub(crate) struct HostParams {
     /// shell-exit prompt. A box that runs until it is stopped keeps the
     /// prompt, because the box outlives its shell.
     pub ends_with_entrypoint: bool,
-    pub session_id: boxes::SessionId,
+    pub box_id: boxes::BoxId,
     pub composition: Option<Arc<boxes::core::compose::Composition>>,
     pub connection_env: ConnectionEnv,
-    /// The session's hostname-registry marker (NET-128): the host marks the
+    /// The box's hostname-registry marker (NET-128): the host marks the
     /// box's name running when it takes over and stopped when it exits, so a
     /// name the box shares with its node answers NODATA while a dead box's
     /// listeners would otherwise be spoken for by the node's own. `None` for
@@ -346,7 +346,8 @@ pub(crate) fn injection_leaf(
     }
 }
 
-/// Builds the command that runs `injection` in the box `box_id`, placed in
+/// Builds the command that runs `injection` in the box `registered_box_id`,
+/// placed in
 /// the box's classifier leaf `leaf`. Every process the daemon injects into a
 /// box takes this path, an exec and a lifecycle hook alike, so none of them
 /// runs in the daemon's own leaf (NET-079). `host_ip_enforced` says whether
@@ -359,7 +360,7 @@ pub(crate) fn injection_leaf(
 /// The injection's own errors; see [`crate::nsenter::Injection::command`].
 pub(crate) fn placed_injection_command(
     injection: crate::nsenter::Injection,
-    box_id: &str,
+    registered_box_id: &str,
     leaf: Option<&sandbox::config::ClassifierLeaf>,
     host_ip_enforced: bool,
     cohort: &'static std::sync::Mutex<crate::net::classifier::CohortQuic443>,
@@ -369,8 +370,8 @@ pub(crate) fn placed_injection_command(
     // happen from (see [`Injection::with_classifier_leaf`]). BEP-018:
     // while the `host_ip` cohort blocks UDP 443, the cohort's blocked
     // leaf instead, so an exec or a hook cannot escape the block.
-    let box_id = box_id.to_string();
-    let (joined_leaf, adopt) = injection_leaf(&box_id, leaf.cloned(), cohort);
+    let registered_box_id = registered_box_id.to_string();
+    let (joined_leaf, adopt) = injection_leaf(&registered_box_id, leaf.cloned(), cohort);
     let injection = match joined_leaf {
         Some(leaf) => injection.with_classifier_leaf(leaf),
         None => injection,
@@ -387,7 +388,7 @@ pub(crate) fn placed_injection_command(
     let own = leaf
         .filter(|_| host_ip_enforced)
         .map(|leaf| leaf.dir().to_path_buf());
-    let session_id = box_id.clone();
+    let box_id = registered_box_id.clone();
     if let Some(own) = own
         && let Err(error) = report_spawned_pid(&mut command, move |pid| {
             // Pinned first: the shim can exit and its pid be reused
@@ -418,7 +419,7 @@ pub(crate) fn placed_injection_command(
             // forked before it went is still moved.
             let joined = joined || !alive();
             if let Err(refused) =
-                settle_injection(&box_id, pid, adopt, joined, &own, cohort, &moves)
+                settle_injection(&registered_box_id, pid, adopt, joined, &own, cohort, &moves)
             {
                 match &shim {
                     Some(shim) => kill_pinned(shim),
@@ -427,7 +428,7 @@ pub(crate) fn placed_injection_command(
                 }
                 let stopped = stop_stranded(&refused.stranded, &own, &moves);
                 tracing::warn!(
-                    box_id,
+                    box_id = registered_box_id,
                     shim_pid = pid,
                     pid = refused.pid,
                     error = %refused.error,
@@ -439,7 +440,7 @@ pub(crate) fn placed_injection_command(
         })
     {
         tracing::warn!(
-            %session_id,
+            session_id = %box_id,
             %error,
             "cannot check a process injected under the host-address cohort's UDP 443 \
              block after it joins its leaf; it can escape the block or stay blocked \
@@ -451,7 +452,7 @@ pub(crate) fn placed_injection_command(
 
 /// How long the reap after a master read's `EIO` runs before the host logs
 /// that it is still waiting. That `EIO` is logged at debug and the reap line
-/// after it says how the session ended, but a process that closes every slave
+/// after it says how the box ended, but a process that closes every slave
 /// fd and keeps running gives the same `EIO`, and its reap does not return.
 /// This line is then the stuck host's only record above debug.
 const REAP_AFTER_EIO_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -824,14 +825,14 @@ pub(crate) fn launch_deliveries(record: &boxes::Record) -> Vec<boxes::SealedDeli
 /// and its argument count, never by its arguments: an argument can carry a
 /// secret, and the daemon log keeps no secret.
 pub(crate) fn launch_span(
-    session_id: boxes::SessionId,
-    session_name: &str,
+    box_id: boxes::BoxId,
+    box_name: &str,
     entrypoint: &LaunchEntrypoint,
 ) -> tracing::Span {
     let span = tracing::info_span!(
         "box.launch",
-        session_id = %session_id,
-        session = %session_name,
+        session_id = %box_id,
+        session = %box_name,
         entrypoint = entrypoint.log_name(),
         args = entrypoint.arg_count(),
         otel.status_code = tracing::field::Empty,
@@ -873,11 +874,11 @@ pub(crate) async fn launch_in_span<T, E: std::fmt::Display>(
 /// [`place_sealed_deliveries`].
 pub(crate) fn place_launch_deliveries(
     attach_env: &mut AttachEnv,
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     deliveries: &[boxes::SealedDelivery],
 ) -> ConnectionEnv {
     let mut connection_env = attach_env.connection_env();
-    place_sealed_deliveries(&mut connection_env, session_id, deliveries);
+    place_sealed_deliveries(&mut connection_env, box_id, deliveries);
     attach_env.connection = connection_env
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -892,7 +893,7 @@ pub(crate) fn place_launch_deliveries(
 /// variable, naming the box and the variable, never the value.
 pub(crate) fn place_sealed_deliveries(
     env: &mut ConnectionEnv,
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     deliveries: &[boxes::SealedDelivery],
 ) {
     for delivery in deliveries {
@@ -901,7 +902,7 @@ pub(crate) fn place_sealed_deliveries(
         // file the box's shell sources.
         if boxes::core::primitives::StrictVarName::try_new(delivery.variable.as_str()).is_err() {
             tracing::warn!(
-                session_id = %session_id,
+                session_id = %box_id,
                 variable = ?delivery.variable,
                 "skipped a grant's sealed value: its name is not a variable name"
             );
@@ -909,7 +910,7 @@ pub(crate) fn place_sealed_deliveries(
         }
         env.insert(delivery.variable.clone(), delivery.sealed.clone());
         tracing::debug!(
-            session_id = %session_id,
+            session_id = %box_id,
             variable = %delivery.variable,
             "placed a grant's sealed value in the box environment"
         );
@@ -1131,7 +1132,7 @@ pub(crate) fn host_kind_of(transport: crate::net::SwitchTransport) -> paths::Hos
 /// stable session id, so the host can mark its box's name running when it
 /// starts and stopped when it exits. Held by [`HostParams`] and copied into
 /// the [`Host`], because the mark belongs to the *host's* lifetime, not the
-/// session's — a session whose host has exited keeps its name *held* (never
+/// box's — a box whose host has exited keeps its name *held* (never
 /// NXDOMAIN, so the box's name is not negatively cached), answering NODATA
 /// at a shared address until a host runs again.
 #[cfg(target_os = "linux")]
@@ -1140,7 +1141,7 @@ pub(crate) struct NameMarker {
     /// The daemon's registry the marks land in.
     registry: std::sync::Arc<std::sync::RwLock<crate::net::dns::HostnameRegistry>>,
     /// The stable id of the session whose box's name is marked.
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     /// The host launch this marker's host belongs to
     /// ([`crate::net::dns::HostnameRegistry::begin_host_launch`]). The stop
     /// mark carries it, so a replaced host cannot mark a newer host's box
@@ -1153,12 +1154,12 @@ impl NameMarker {
     /// Marks one session's box name, in one registry, for one host launch.
     pub(crate) fn new(
         registry: std::sync::Arc<std::sync::RwLock<crate::net::dns::HostnameRegistry>>,
-        session_id: boxes::SessionId,
+        box_id: boxes::BoxId,
         launch: u64,
     ) -> Self {
         Self {
             registry,
-            session_id,
+            box_id,
             launch,
         }
     }
@@ -1170,7 +1171,7 @@ impl NameMarker {
         self.registry
             .write()
             .expect("hostname registry lock poisoned")
-            .mark_running(self.session_id);
+            .mark_running(self.box_id);
     }
 
     /// The box's host has exited (NET-128): its name stays held — a stopped
@@ -1182,12 +1183,12 @@ impl NameMarker {
         self.registry
             .write()
             .expect("hostname registry lock poisoned")
-            .mark_host_stopped(self.session_id, self.launch);
+            .mark_host_stopped(self.box_id, self.launch);
     }
 }
 
 impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
-    /// The PID of hakoniwa's container supervisor for this session.
+    /// The PID of hakoniwa's container supervisor for this box.
     ///
     /// Correct as a handle for every namespace the sandbox unshared *except*
     /// the PID namespace — which is what the own-IP tap wiring uses it for. To
@@ -1211,14 +1212,14 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         crate::nsenter::session_leader_pid(self.process.container_pid())
     }
 
-    /// Builds a command that runs `program` inside this session's sandbox.
+    /// Builds a command that runs `program` inside this box's sandbox.
     ///
     /// # Errors
     ///
     /// Fails if the shell's PID cannot be resolved or pinned; see
     /// [`Self::session_leader_pid`].
     #[cfg(not(test))]
-    pub(crate) fn command_in_session<I, S>(
+    pub(crate) fn command_in_box<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
@@ -1247,7 +1248,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// The command that runs `injection` in this box: sealed as the box's
     /// launch is, and placed in the box's classifier leaf (NET-079), with
     /// the `host_ip` cohort's UDP 443 check (BEP-018). Built apart from
-    /// [`Self::command_in_session`] so a test can build it: under test that
+    /// [`Self::command_in_box`] so a test can build it: under test that
     /// method builds a host-side command instead.
     ///
     /// # Errors
@@ -1268,7 +1269,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         };
         placed_injection_command(
             injection,
-            &self.session_id.to_string(),
+            &self.box_id.to_string(),
             self.leaf.as_ref(),
             self.attrs.host_ip_enforcement.is_some(),
             crate::net::classifier::cohort_quic443(),
@@ -1288,7 +1289,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// and the actor wiring that decides *when* hooks run — while
     /// [`crate::nsenter`]'s own tests cover the injection itself.
     #[cfg(test)]
-    pub(crate) fn command_in_session<I, S>(
+    pub(crate) fn command_in_box<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
@@ -1334,8 +1335,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             event,
             commands: self.hook_commands(leader_pid),
             composition,
-            session_id: self.session_id,
-            session_name: self.session_name.clone(),
+            box_id: self.box_id,
+            box_name: self.box_name.clone(),
             hooks_dir: self.hooks_dir.clone(),
             workspace: self.workspace_dir.clone(),
             output: crate::hooks::HookOutput::Tty(self.tty_path.clone()),
@@ -1357,7 +1358,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             // confined-families default for the rest.
             seal_none_box: self.seal_injection,
             // NET-079: a hook runs in the box's leaf, as an exec does.
-            box_id: self.session_id.to_string(),
+            box_id: self.box_id.to_string(),
             leaf: self.leaf.clone(),
             host_ip_enforced: self.attrs.host_ip_enforcement.is_some(),
             cohort: crate::net::classifier::cohort_quic443(),
@@ -1378,7 +1379,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// loop, so the owner can await full teardown (process reaped, sandbox guard
     /// dropped) after issuing a [`HostHandle::kill`], and the per-box egress
     /// enforcement this launch placed the box under (NET-079) — the launch's
-    /// own outcome, carried out beside the host it produced so the session
+    /// own outcome, carried out beside the host it produced so the box
     /// can record it on the box's behalf without asking the running host
     /// back for what its launch already decided.
     pub async fn spawn<L>(
@@ -1406,8 +1407,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         let root = tracing::info_span!(
             parent: None,
             "session.host",
-            session_id = %host.session_id,
-            session = %host.session_name,
+            session_id = %host.box_id,
+            session = %host.box_name,
         );
         let task = crate::traced::spawn_detached(root, host.run());
         Ok((handle, task, host_ip_enforcement))
@@ -1431,7 +1432,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             archives_dir,
             holds_host_row,
             ends_with_entrypoint,
-            session_id,
+            box_id,
             composition,
             connection_env,
             #[cfg(target_os = "linux")]
@@ -1449,7 +1450,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // Opened before the launch, so the first byte the entrypoint writes
         // has a log to land in (BOX-155). A box in the store whose log
         // cannot be opened does not start: its log would not be complete.
-        let output_log = BoxOutputLog::open(session_id, &paths)?;
+        let output_log = BoxOutputLog::open(box_id, &paths)?;
         let box_dir = boxes::store::BoxDir::for_tree(&paths.working);
         // Kept for `write_connection_env`, which rewrites the per-attach env
         // (TERM included) into the session's home on every reattach.
@@ -1457,17 +1458,17 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
 
         // The launcher consumes `name`; the bindings need it too, to name the
         // archives the shell-exit prompt's save-then-delete lane writes.
-        let session_name = name.clone();
+        let box_name = name.clone();
         // One span per launch, naming the entrypoint the launcher read from
         // the box's spec, so the daemon log says what each launch started.
         let entrypoint = launcher.entrypoint()?;
         // The span closes when the launch completes, marked and explained
         // if it failed.
         let launched = launch_in_span(
-            launch_span(session_id, &session_name, &entrypoint),
+            launch_span(box_id, &box_name, &entrypoint),
             launcher.launch(
                 crate::guest::is_microvm_daemon(),
-                session_id,
+                box_id,
                 name,
                 username,
                 paths,
@@ -1498,7 +1499,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // the listening sockets of the process the launch names the box's
         // leader (whose `/proc` entry reads the whole box's network
         // namespace) and keeps the box's published ports in step with them
-        // until the session ends. A launch that carried no plan — no
+        // until the box ends. A launch that carried no plan — no
         // lease, no published address — starts no watcher, and none of its
         // ports is published by listening.
         //
@@ -1575,7 +1576,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             box_dir,
             // The launch decided the box's egress verdict posture before
             // anything was reserved; the attributes carry that decision so
-            // the session can say which it runs under (design §7.2's
+            // the box can say which it runs under (design §7.2's
             // declared-and-enforced attribute).
             attrs: HostAttrs {
                 host_ip_enforcement,
@@ -1594,13 +1595,13 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             name_marker,
             tty_path,
             composition,
-            session_id,
+            box_id,
             hooks_dir,
             workspace_dir,
             control,
             delta,
             workspace_root,
-            session_name,
+            box_name,
             archives_dir,
             holds_host_row,
             ends_with_entrypoint,
@@ -1631,7 +1632,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         } else {
             // No client to bind, so nothing calls `attach` — publish anyway,
             // so a host minted headlessly still has the files in place before
-            // anything in the session looks for them.
+            // anything in the box looks for them.
             host.publish_connection_env().await;
         }
 
@@ -1660,9 +1661,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             match self.process.try_wait() {
                 Ok(Some(exit_code)) => {
                     // This is the host's own account, at info because it is the
-                    // moment a live session stops being one. `try_wait` logged
+                    // moment a live box stops being one. `try_wait` logged
                     // the same hakoniwa reason already, but from the process
-                    // handle, which has no span and so names no session —
+                    // handle, which has no span and so names no box —
                     // repeat it here, where it is attributable, for the same
                     // reason the pty/step path does.
                     let exit = self.process.exit_reason();
@@ -1676,8 +1677,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     // and exits at once leaves all of its output there.
                     let rest = self.read_terminal_rest();
                     tracing::info!(
-                        session_id = %self.session_id,
-                        session = %self.session_name,
+                        session_id = %self.box_id,
+                        session = %self.box_name,
                         exit_code,
                         requested,
                         abnormal = exit.as_ref().is_some_and(ExitReason::is_abnormal),
@@ -1711,12 +1712,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     });
                 }
                 Ok(None) => {}
-                // Previously silent: a `wait` that fails ends the session
+                // Previously silent: a `wait` that fails ends the box
                 // exactly like an exit does, and left no trace at all.
                 Err(e) => {
                     tracing::warn!(
-                        session_id = %self.session_id,
-                        session = %self.session_name,
+                        session_id = %self.box_id,
+                        session = %self.box_name,
                         errno = ?e.raw_os_error(),
                         error = %e,
                         "could not wait on the session process; ending the host",
@@ -1755,15 +1756,15 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     .zip(pending.as_ref())
                     .is_some_and(|(op, e)| pty_err_log_level(op, e) == tracing::Level::DEBUG);
                 let code = if terminal_closed {
-                    let session_id = self.session_id;
-                    let session = self.session_name.clone();
+                    let box_id = self.box_id;
+                    let box_name = self.box_name.clone();
                     let process = &mut self.process;
                     reap_with_slow_notice(
                         REAP_AFTER_EIO_NOTICE,
                         move || {
                             tracing::warn!(
-                                session_id = %session_id,
-                                session = %session,
+                                session_id = %box_id,
+                                session = %box_name,
                                 waited_secs = REAP_AFTER_EIO_NOTICE.as_secs(),
                                 "session terminal closed but its process is not reaped yet; \
                                  still waiting",
@@ -1788,15 +1789,15 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 // with the same abnormal reason an OOM kill does, and a warn
                 // for every destroy would bury the deaths nobody asked for.
                 //
-                // So is the ordinary end of a session: a master read's `EIO`
+                // So is the ordinary end of a box: a master read's `EIO`
                 // (still in `pending`, which only a non-`EIO` error left
                 // empty above) and an exit the process made on its own
                 // (`pty_reap_log_level`). Everything else stays a warning,
                 // a write's `EIO` included.
                 if requested {
                     tracing::info!(
-                        session_id = %self.session_id,
-                        session = %self.session_name,
+                        session_id = %self.box_id,
+                        session = %self.box_name,
                         ?code,
                         abnormal = exit.as_ref().is_some_and(ExitReason::is_abnormal),
                         exit_reason = exit.as_ref().map_or("", |r| r.reason.as_str()),
@@ -1806,8 +1807,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     == tracing::Level::INFO
                 {
                     tracing::info!(
-                        session_id = %self.session_id,
-                        session = %self.session_name,
+                        session_id = %self.box_id,
+                        session = %self.box_name,
                         ?code,
                         abnormal = exit.as_ref().is_some_and(ExitReason::is_abnormal),
                         exit_reason = exit.as_ref().map_or("", |r| r.reason.as_str()),
@@ -1815,8 +1816,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     );
                 } else {
                     tracing::warn!(
-                        session_id = %self.session_id,
-                        session = %self.session_name,
+                        session_id = %self.box_id,
+                        session = %self.box_name,
                         ?code,
                         abnormal = exit.as_ref().is_some_and(ExitReason::is_abnormal),
                         exit_reason = exit.as_ref().map_or("", |r| r.reason.as_str()),
@@ -1869,7 +1870,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // the network attachment tears down: the stop withdraws every port
         // the box's processes published by listening — the gate refusing
         // each first, the forward after — so no runtime-published forward
-        // outlives the tap it delivers through, and no session ends with a
+        // outlives the tap it delivers through, and no box ends with a
         // port published on its address. Declared forwards are not this
         // call's: they come down with the attachment below (NET-121).
         if let Some(watcher) = self.listen_watcher.take() {
@@ -1897,8 +1898,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             match msg {
                 Message::Kill(for_shutdown) => {
                     tracing::info!(
-                        session_id = %self.session_id,
-                        session = %self.session_name,
+                        session_id = %self.box_id,
+                        session = %self.box_name,
                         for_shutdown,
                         "session host killed on request; the process was already reaped",
                     );
@@ -1948,9 +1949,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     Some(_) => {}
                 },
                 () = tokio::time::sleep_until(deadline) => {
-                    let session = self.session_name.clone();
+                    let box_name = self.box_name.clone();
                     if let Some(pipes) = self.pipes.as_mut() {
-                        pipes.first_relay_missed(&session);
+                        pipes.first_relay_missed(&box_name);
                     }
                     return;
                 }
@@ -1971,15 +1972,15 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// that can tell them apart.
     fn record_pty_err(&mut self, op: PtyOp, e: std::io::Error) {
         // `errno` and `kind` are logged as their own fields, not left inside the
-        // rendered message: this is the one line that says whether a session
+        // rendered message: this is the one line that says whether a box
         // died of the expected EIO-on-exit (5), of an `EINTR` (4) that the read
         // loop treated as fatal rather than retrying, or of something else
         // entirely. The expected one is debug (`pty_err_log_level`): the reap
-        // line that follows says how the session ended.
+        // line that follows says how the box ended.
         if pty_err_log_level(op, &e) == tracing::Level::DEBUG {
             tracing::debug!(
-                session_id = %self.session_id,
-                session = %self.session_name,
+                session_id = %self.box_id,
+                session = %self.box_name,
                 op = op.as_str(),
                 errno = ?e.raw_os_error(),
                 kind = ?e.kind(),
@@ -1989,8 +1990,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             );
         } else {
             tracing::warn!(
-                session_id = %self.session_id,
-                session = %self.session_name,
+                session_id = %self.box_id,
+                session = %self.box_name,
                 op = op.as_str(),
                 errno = ?e.raw_os_error(),
                 kind = ?e.kind(),
@@ -2044,21 +2045,21 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         match self.remote.as_mut() {
             Some((tx, ..)) => match tx.try_send(msg) {
                 Ok(()) => tracing::debug!(
-                    session_id = %self.session_id,
+                    session_id = %self.box_id,
                     "handed the teardown cause to the attached binding",
                 ),
                 // The documented best-effort drop, made visible: the binding
                 // never learns why it is going away, so it falls through to
                 // `HostGone`. The box still ends from the daemon.
                 Err(e) => tracing::warn!(
-                    session_id = %self.session_id,
+                    session_id = %self.box_id,
                     error = %e,
                     "could not hand the teardown to the binding; \
                      the client is told the host is gone",
                 ),
             },
             None => tracing::debug!(
-                session_id = %self.session_id,
+                session_id = %self.box_id,
                 "session process exited with no binding attached",
             ),
         }
@@ -2068,8 +2069,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// the caller once it is recorded (BCLI-068). See [`Self::box_end`].
     fn record_box_end(&mut self, end: BoxEnd, reply: oneshot::Sender<()>) {
         tracing::info!(
-            session_id = %self.session_id,
-            session = %self.session_name,
+            session_id = %self.box_id,
+            session = %self.box_name,
             ?end,
             attached = self.remote.is_some(),
             "the box is being stopped or removed; an attached client is told so at teardown",
@@ -2132,7 +2133,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         let msg = self.teardown_msg(cause);
         let Some((tx, ..)) = self.remote.as_ref() else {
             tracing::debug!(
-                session_id = %self.session_id,
+                session_id = %self.box_id,
                 "session process exited with no binding attached",
             );
             return;
@@ -2146,18 +2147,18 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         };
         match tokio::time::timeout(crate::box_actor::HOST_PROBE_TIMEOUT, orderly).await {
             Ok(true) => tracing::debug!(
-                session_id = %self.session_id,
+                session_id = %self.box_id,
                 "handed the rest of the output and the teardown cause to the attached binding",
             ),
             // The binding's task ended first: nothing reads its mailbox, and
             // its client was told why when it ended.
             Ok(false) => tracing::debug!(
-                session_id = %self.session_id,
+                session_id = %self.box_id,
                 "the binding ended before the teardown reached it",
             ),
             Err(_) => {
                 tracing::warn!(
-                    session_id = %self.session_id,
+                    session_id = %self.box_id,
                     "the binding did not take the rest of the output and the teardown in time; \
                      shedding it",
                 );
@@ -2212,20 +2213,20 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             Some(msg) = self.receiver.recv() => {
                 match msg {
                     Message::Kill(for_shutdown) => {
-                        // The other way a session ends: someone asked it to.
+                        // The other way a box ends: someone asked it to.
                         // Without this line a destroy, a daemon shutdown and a
                         // shell that died on its own are indistinguishable in
                         // the log — they all end with the host loop returning.
                         tracing::info!(
-                            session_id = %self.session_id,
-                            session = %self.session_name,
+                            session_id = %self.box_id,
+                            session = %self.box_name,
                             for_shutdown,
                             "session host killed on request",
                         );
                         self.kill_requested = true;
                         // A daemon shutdown says so. A stop or a removal that
                         // ends in this kill says that instead (BCLI-068), so
-                        // the binding does not report a vanished session.
+                        // the binding does not report a vanished box.
                         if (for_shutdown || self.box_end.is_some())
                             && let Some(binding) = self.remote.take() {
                                 // If there was a binding we just swapped out, tell it to
@@ -2256,9 +2257,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         self.attach(channel, sz, false, connection, keys).await;
                     }
                     // Unchanged name: nothing to republish.
-                    Message::Rename(new_name) if new_name == self.session_name => {}
+                    Message::Rename(new_name) if new_name == self.box_name => {}
                     Message::Rename(new_name) => {
-                        self.session_name = new_name.clone();
+                        self.box_name = new_name.clone();
                         // The attached binding cloned the old name at spawn
                         // for its save-then-delete archive; best-effort, since
                         // the next attach clones the new one anyway.
@@ -2309,12 +2310,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         None => {
                             // The plan's observability line: one info line per
                             // refusal for want of a client, naming the box and
-                            // the port — and the one line the session-level
+                            // the port — and the one line the box-level
                             // no-host shortcut never says, so a refusal read
                             // off the log can be told to have come from a
                             // live host that found nobody on it.
                             tracing::info!(
-                                session = %self.session_name,
+                                session = %self.box_name,
                                 port,
                                 "refusing the runtime port publish ask for want of a client to answer it"
                             );
@@ -2376,13 +2377,13 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                             }
                         }
                     },
-                    Message::CommandInSession {
+                    Message::CommandInBox {
                         program,
                         args,
                         extra_env,
                         reply,
                     } => {
-                        let _ = reply.send(self.command_in_session(program, args, extra_env));
+                        let _ = reply.send(self.command_in_box(program, args, extra_env));
                     }
                     Message::GetAtRisk(s) => {
                         // Computed on a spawned task: the git commands and
@@ -2489,7 +2490,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     }
                     Err(e) => {
                         tracing::warn!(
-                            session_id = %self.session_id,
+                            session_id = %self.box_id,
                             error = %e,
                             "the entrypoint's stderr could not be read; it is no longer read",
                         );
@@ -2520,9 +2521,9 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     None => std::future::pending().await,
                 }
             } => {
-                let session = self.session_name.clone();
+                let box_name = self.box_name.clone();
                 if let Some(pipes) = self.pipes.as_mut() {
-                    pipes.first_relay_missed(&session);
+                    pipes.first_relay_missed(&box_name);
                 }
             }
             // On pipes, nothing like a terminal's hangup reports the exit,
@@ -2532,7 +2533,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             // go to. Only a task run writes the entrypoint's stdin.
             _ = std::future::ready(()), if on_pipes && self.stdin_buf.is_some() => {
                 tracing::debug!(
-                    session_id = %self.session_id,
+                    session_id = %self.box_id,
                     "dropped input for an entrypoint that runs without a terminal",
                 );
                 self.stdin_buf = None;
@@ -2560,8 +2561,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 }
             } => {
                 tracing::warn!(
-                    session_id = %self.session_id,
-                    session = %self.session_name,
+                    session_id = %self.box_id,
+                    session = %self.box_name,
                     stall = ?self.output_stall_timeout,
                     "shedding binding that took no session output within the stall bound",
                 );
@@ -2774,7 +2775,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // a write while the client's ssh window is exhausted, so writing it
         // on the host loop let one client that stopped reading before its
         // redraw was written stall the host loop, and every other client of
-        // the session with it.
+        // the box with it.
         let redraw = (!skip_flush).then(|| {
             self.parser.screen_mut().set_size(sz.rows, sz.cols);
             self.parser.screen().state_formatted()
@@ -2785,7 +2786,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
             self.binding_generation,
             self.control.clone(),
             self.delta.clone(),
-            self.session_name.clone(),
+            self.box_name.clone(),
             self.archives_dir.clone(),
             self.holds_host_row,
             self.ends_with_entrypoint,
@@ -2800,7 +2801,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         if let Some(redraw) = redraw
             && let Err(e) = new_binding.0.try_send(BindingMsg::Stdin(redraw))
         {
-            tracing::warn!(session = %self.session_name, "could not queue the attach redraw: {e}");
+            tracing::warn!(session = %self.box_name, "could not queue the attach redraw: {e}");
         }
 
         if let Some(old_binding) = self.remote.replace(new_binding) {
@@ -2823,7 +2824,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // attach has always had.
         if let Some(gate) = self.start_gate.take() {
             tracing::info!(
-                session = %self.session_name,
+                session = %self.box_name,
                 "released the hook-launched session shell to start for the attaching client"
             );
             gate.release();
@@ -2923,7 +2924,7 @@ mod proxy_env_tests {
 
     pub(super) fn record(network: NetworkMode, bep: Option<BepSettings>) -> boxes::Record {
         boxes::Record {
-            id: boxes::SessionId::nil(),
+            id: boxes::BoxId::nil(),
             name: None,
             username: None,
             project_path: paths::HostAbsPath::try_new("/p").unwrap(),
@@ -3062,7 +3063,7 @@ mod proxy_env_tests {
         let laned = record(NetworkMode::OwnIp, Some(steering(Steering::ProxyEnv)));
         let vars = launch_proxy_env(&laned, switch::DEFAULT_SUBNET, paths::HostKind::Minimald);
         place_launch_proxy_env(&mut attach_env, &laned, paths::HostKind::Minimald, &vars);
-        let kept = place_launch_deliveries(&mut attach_env, boxes::SessionId::nil(), &[]);
+        let kept = place_launch_deliveries(&mut attach_env, boxes::BoxId::nil(), &[]);
         assert_eq!(
             kept.get("HTTPS_PROXY").map(String::as_str),
             Some("http://100.64.255.252:8118")
