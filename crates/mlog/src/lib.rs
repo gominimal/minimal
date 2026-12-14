@@ -1,21 +1,12 @@
-//! The JSON-lines file-log layer shared by the `minimald` and `minvmd`
-//! daemons. Both write their on-disk diagnostic logs through
-//! [`json_file_layer`], so the file format — one flat JSON object per line,
-//! span fields hoisted to the top level, static resource fields under their
-//! OTEL semantic-convention names — has a single definition and a single
-//! contract test. Console output stays human-format everywhere; this layer is
-//! only for the files `min bug` collects and downstream tools parse.
+//! The JSON-lines file-log layer shared by the `minimald` and `minvmd` daemons. `min bug` collects
+//! these files and downstream tools parse them, so the record shape is a contract.
 
 pub mod otel;
 
-/// Build the JSON-lines file-log layer for a daemon named `service_name`.
+/// Builds the JSON-lines file-log layer for a daemon named `service_name`.
 ///
-/// Records are flat — span fields (`trace_id`/`span_id`/`conn`/`channel`) are
-/// flattened to the top level so OTLP-mapped consumers can copy them — and
-/// carry the static resource fields `service.name` and `service.version` under
-/// their OTEL semantic-convention keys. The version is the shared workspace
-/// value ([`version::LONG_VERSION`]), identical for every binary, so only the
-/// service name varies between callers.
+/// Each record is one flat JSON object with span fields at the top level and the static fields
+/// `service.name` and `service.version`.
 #[must_use]
 pub fn json_file_layer<S>(
     writer: tracing_appender::non_blocking::NonBlocking,
@@ -59,9 +50,6 @@ mod json_log_shape {
         }
     }
 
-    /// The file-log contract Unit 4 promises: one JSON object per line,
-    /// span fields (trace ids) flattened to top level, resource fields
-    /// under their OTEL semantic-convention names.
     #[test]
     fn file_lines_are_flat_json_with_resource_fields_and_span_ids() {
         let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
