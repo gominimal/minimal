@@ -30,6 +30,8 @@ pub mod forker;
 #[cfg(target_os = "linux")]
 pub mod launch_plan;
 #[cfg(target_os = "linux")]
+pub mod launch_run;
+#[cfg(target_os = "linux")]
 use crate::config::Invocation;
 use crate::config::WdSetup;
 #[cfg(target_os = "linux")]
