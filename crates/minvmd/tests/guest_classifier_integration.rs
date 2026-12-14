@@ -1,4 +1,4 @@
-//! The guest kernel's half of the classifier (NET-079, T75): the VM-host
+//! The guest kernel's half of the classifier: the VM-host
 //! proof that the table the guest daemon renders and loads at boot is the
 //! table the native installer renders for the same parameters, and that a
 //! loaded table decides a deny-all host-address box per box — refusing what
@@ -1108,14 +1108,14 @@ async fn guest_deny_all_probe_refused() {
     );
 }
 
-/// A deny-all host-address box still resolves (NET-003, NET-079): its one
+/// A deny-all host-address box still resolves: its one
 /// carve-out is the guest's own DNS listener, which the deny subtree's
 /// lookups are steered onto and which answers every name outside the box
 /// zone NXDOMAIN. Four reads from inside the box:
 ///
 /// - `a`: its lookup of `host.min.internal` through its own `/etc/resolv.conf`
 ///   answers the switch's host alias — the listener forwards the zone's A
-///   questions to the gateway (NET-003), the address the zone holds for the
+///   questions to the gateway, the address the zone holds for the
 ///   host;
 /// - `nxdomain`: a raw AAAA query for example.com comes back NXDOMAIN, the
 ///   listener's own verdict — answered inside the guest, so no resolver
@@ -1237,7 +1237,7 @@ async fn guest_deny_all_resolver_reachable() {
     // NXDOMAIN (rcode 3): the listener answers the example.com AAAA lookup
     // itself — the name is outside the box zone, so no resolver beyond the
     // guest ever sees it. Not REFUSED (rcode 5), which glibc reads as a
-    // temporary failure that clients retry (NET-079, NET-141).
+    // temporary failure that clients retry.
     let nxdomain = read("nxdomain");
     assert_eq!(
         nxdomain,
@@ -1333,7 +1333,7 @@ async fn guest_deny_all_box_answers_inbound_through_the_proxy() {
     const SERVE_PORT: u16 = 8412;
     // One-shot server in the deny-all box: bind, accept one, answer, exit.
     // It binds 0.0.0.0: the hostname proxy refuses a host-address port that
-    // only a 127.0.0.1 listener holds (NET-071).
+    // only a 127.0.0.1 listener holds.
     let server_cmd = format!(
         "python3 -c 'import socket\n\
          s = socket.socket()\n\
@@ -1614,8 +1614,8 @@ fn probe_families(record: &str) -> Vec<(&str, &str)> {
 /// The sha256 of the native installer's `--print-ruleset` output for the
 /// guest's own parameters: the same tree root, the guest's own DNS listener
 /// as the carve-out, the
-/// two source identities the guest's boot hands as its one address
-/// (NET-078), and the same ct-mark bits — rendered over a stand-in mount
+/// two source identities the guest's boot hands as its one address,
+/// and the same ct-mark bits — rendered over a stand-in mount
 /// table that spells the guest's own cgroup2 mount (`/sys/fs/cgroup`, root
 /// `/`, nsdelegate), which is the one fact the render is told rather than
 /// reads, and the only way this host-side render can name the guest's
@@ -1640,7 +1640,7 @@ fn native_ruleset_digest() -> String {
     // switch address on the default subnet, which is what the guest's boot
     // renders with (`DEFAULT_SUBNET.daemon_ip()` in its `main`).
     let identity = switch::DEFAULT_SUBNET.daemon_ip();
-    // The guest's resolver carve-out (NET-079): the guest's own DNS
+    // The guest's resolver carve-out: the guest's own DNS
     // listener — the answerer's port at the guest's loopback, the pair its
     // `main` renders with (`guest_dns::LISTENER_ADDRESS`/`LISTENER_PORT`,
     // pinned here as the mask above is, so a drift between the two lanes

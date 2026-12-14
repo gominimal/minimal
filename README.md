@@ -6,10 +6,8 @@
 </p>
 <h1 align="center">Minimal</h1>
 
-<!-- vale ai-tells.ShipOveruse = NO -->
 <p align="center"><strong>Run your coding agent in a Minimal box. Ship and run software with isolation on your own computer.</strong><br>
 <a href="https://minimal.dev/docs">Documentation</a> · <a href="#onboard-a-project">Get started</a> · <a href="docs/architecture.md">Architecture</a> · <a href="https://github.com/gominimal/minimal/discussions">Discussions</a></p>
-<!-- vale ai-tells.ShipOveruse = YES -->
 
 <p align="center">
   <a href="https://github.com/gominimal/minimal/actions/workflows/ci.yml"><img src="https://github.com/gominimal/minimal/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>

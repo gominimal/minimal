@@ -10,11 +10,11 @@
 //! `127.0.0.1:<port>`, and an `OwnIp` PTask straight to its lease on a VM host
 //! (the daemon sits on the switch) or to its published-loopback forwarder on a
 //! native host. Every request the proxy refuses is logged with the host asked
-//! for, the reason and the status sent (NET-001), so the daemon log — and the
+//! for, the reason and the status sent, so the daemon log — and the
 //! diagnostics bundle's tail of it — names every refused request.
 //!
 //! A refusal the switch would make too is decided *here, before dialing*, by
-//! the same verdict the relay's gates apply (NET-069, NET-070, NET-071): a
+//! the same verdict the relay's gates apply: a
 //! request to a port the target did not declare, or from a caller whose
 //! egress rules deny the target, is refused with the same rule name a direct
 //! connection's drop carries — the routing surface gives no reach a direct
@@ -25,11 +25,11 @@
 //!
 //! The proxy serves plain HTTP/1.1 and `CONNECT` tunnels only: the HTTPS/mTLS
 //! reverse proxy that once terminated TLS in front of this routing core is
-//! retired (NET-109), so the daemon opens no listener but
+//! retired, so the daemon opens no listener but
 //! [`DEFAULT_EGRESS_PROXY_PORT`] and issues no certificate — and a connection
 //! that opens with the HTTP/2 prior-knowledge preface is closed at once, while
 //! an `Upgrade: h2c` offer is stripped and the request routed as the HTTP/1.1
-//! request it is (NET-135). The host-side `*.min.internal` decision supersedes
+//! request it is. The host-side `*.min.internal` decision supersedes
 //! spike #485's systemd-resolved finding (spec Open Question 1).
 
 use std::borrow::Cow;
@@ -44,7 +44,7 @@ use tokio::io::{
 };
 use tokio::net::{TcpListener, TcpStream};
 
-use boxes::SessionId;
+use boxes::BoxId;
 
 use super::dns::HostnameRegistry;
 use super::policy::Direction;
@@ -54,9 +54,9 @@ use super::switch::ProxiedRequest;
 /// default the recipes that export `HTTP(S)_PROXY` assume. A daemon started
 /// without a configured port tries this one first, so those recipes keep
 /// working on a quiet host; only when it is busy does it ask the OS for a
-/// free port, publishing the port it got wherever clients need it
-/// (NET-025). The one routing listener the daemon opens: the mTLS reverse
-/// proxy that once took the next port up is retired (NET-109).
+/// free port, publishing the port it got wherever clients need it.
+/// The one routing listener the daemon opens: the mTLS reverse
+/// proxy that once took the next port up is retired.
 pub const DEFAULT_EGRESS_PROXY_PORT: u16 = 7654;
 
 /// The address a pinned deployment's clients are told to point
@@ -84,7 +84,7 @@ const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often, at most, the proxy walks `/proc` for the owners of the
-/// connections from the node's address (NET-070). Every connection that waits
+/// connections from the node's address. Every connection that waits
 /// when a walk starts is answered by that walk.
 const OWNER_WALK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -105,16 +105,16 @@ const OWNER_LOOKUP_WAIT: Duration = Duration::from_secs(5);
 /// on, or `None` if no live PTask owns it. The host resolver is never consulted.
 ///
 /// Beside the routing table itself, the lookup names a *caller*: the live
-/// session a request's peer address resolves to, whose egress rules the
-/// request is put to (NET-070).
+/// box a request's peer address resolves to, whose egress rules the
+/// request is put to.
 ///
 /// Factored as a trait so the routing core is decoupled from how the table is
-/// shared (the sessions manager owns the live registry).
+/// shared (the box manager owns the live registry).
 pub trait HostRoute: Send + Sync + 'static {
     /// Resolves a `Host:`-header host to the route its requests forward on.
     fn resolve_host(&self, host: &str) -> Option<super::dns::Route>;
 
-    /// The live caller at a switch lease (NET-070): the session whose box
+    /// The live caller at a switch lease: the session whose box
     /// holds `lease`, with the compiled egress rules its own outbound frames
     /// are decided by — what a proxied request from that box is put to,
     /// exactly as a direct connection from it would be. `None` when no live
@@ -122,13 +122,13 @@ pub trait HostRoute: Send + Sync + 'static {
     /// browser, the daemon's own lanes).
     fn caller_at(&self, lease: Ipv4Addr) -> Option<super::dns::Caller>;
 
-    /// The caller a connection from the node's address stands for (NET-070):
+    /// The caller a connection from the node's address stands for:
     /// the live host-address box `owner`, which owns the connecting socket,
     /// with its egress rules compiled with `from` as their source. `None`
     /// when `owner` is no live host-address box with caller facts. The proxy
     /// refuses such a connection as unattributed: the kernel named a box the
     /// registry cannot describe, so the request stays gated.
-    fn caller_owning(&self, owner: SessionId, from: Ipv4Addr) -> Option<super::dns::Caller>;
+    fn caller_owning(&self, owner: BoxId, from: Ipv4Addr) -> Option<super::dns::Caller>;
 
     /// Whether any live caller holds no switch lease. While none does, a
     /// connection from the node's address cannot be a box's, and the proxy
@@ -151,7 +151,7 @@ impl HostRoute for HostnameRegistry {
         self.caller_at(lease)
     }
 
-    fn caller_owning(&self, owner: SessionId, from: Ipv4Addr) -> Option<super::dns::Caller> {
+    fn caller_owning(&self, owner: BoxId, from: Ipv4Addr) -> Option<super::dns::Caller> {
         self.caller_owning(owner, from)
     }
 
@@ -187,7 +187,7 @@ impl HostRoute for std::sync::RwLock<HostnameRegistry> {
         }
     }
 
-    fn caller_owning(&self, owner: SessionId, from: Ipv4Addr) -> Option<super::dns::Caller> {
+    fn caller_owning(&self, owner: BoxId, from: Ipv4Addr) -> Option<super::dns::Caller> {
         match self.read() {
             Ok(guard) => guard.caller_owning(owner, from),
             Err(poisoned) => poisoned.into_inner().caller_owning(owner, from),
@@ -210,10 +210,10 @@ impl HostRoute for std::sync::RwLock<HostnameRegistry> {
 }
 
 /// The rule a loopback-only refusal names in its `network policy violation`
-/// line (NET-071).
+/// line.
 pub const LOOPBACK_ONLY_LISTENER_RULE: &str = "loopback-only listener";
 
-/// The body of a loopback-only refusal (NET-071): a request by a host-address
+/// The body of a loopback-only refusal: a request by a host-address
 /// box's name to a port that only a 127.0.0.1 listener holds. Only a listener
 /// at exactly `127.0.0.1` gives this verdict, so the address it names is the
 /// one the code read.
@@ -221,7 +221,7 @@ pub const LOOPBACK_ONLY_LISTENER_REASON: &str =
     "The box listens on this port at 127.0.0.1 only. Bind it to 0.0.0.0 to reach it by name.";
 
 /// The admit-or-drop decision every proxied request is put to before the
-/// proxy dials anything (NET-069, NET-070, NET-071) — the relay's own verdict,
+/// proxy dials anything — the relay's own verdict,
 /// [`super::switch::proxied_request_verdict`], so the hostname-routing surface
 /// gives no reach a direct connection would not. Typed as a plain function so
 /// the router stays a small `Clone` value handed to every connection task.
@@ -306,7 +306,7 @@ type Waiting = Vec<(
     tokio::sync::oneshot::Sender<super::dns::ConnectingOwner>,
 )>;
 
-/// The shared owner walk (NET-070): one task walks `/proc` for every
+/// The shared owner walk: one task walks `/proc` for every
 /// connection waiting when it starts, at most once each
 /// [`OWNER_WALK_INTERVAL`], so concurrent connections share one walk instead
 /// of a walk each.
@@ -511,15 +511,15 @@ impl<T: HostRoute> Router<T> {
     /// [`DEFAULT_UPSTREAM_PORT`] is used. An `OwnIp` box's request is gated by
     /// the ports its ingress declaration publishes on every host form — on a
     /// VM host through the external→internal translation, on a native host
-    /// through the route's declared set (NET-069, NET-071) — and a port the
+    /// through the route's declared set — and a port the
     /// declaration does not publish routes nowhere: the proxy refuses it,
     /// matching the ingress gate that denies an inbound SYN to any undeclared
-    /// port on the switch (NET-001).
+    /// port on the switch.
     ///
     /// A `HostNet` box's registry entry gates no port: a host-address box has
     /// no ingress declaration — launch validation rejects one on every network
     /// mode but `own_ip` — and a direct connection to it is ungated, so the
-    /// proxy gates nothing either (NET-071). The upstream port comes entirely
+    /// proxy gates nothing either. The upstream port comes entirely
     /// from the client-supplied authority, so its hostname can be routed to
     /// `127.0.0.1:<any-port>`. That is an accepted limitation of the current
     /// single-user threat model — the networking spec scopes `minimald` to a
@@ -536,7 +536,7 @@ impl<T: HostRoute> Router<T> {
 
     /// The route the authority's host resolves to, or `None` if no live PTask
     /// owns it — what [`Self::route`] turns into a socket, and what a
-    /// connection handler needs when it must name the session a request
+    /// connection handler needs when it must name the box a request
     /// resolved to in its logs.
     fn resolve(&self, host: &str) -> Option<super::dns::Route> {
         self.table.resolve_host(host)
@@ -544,12 +544,12 @@ impl<T: HostRoute> Router<T> {
 
     /// The live caller at a switch lease ([`HostRoute::caller_at`]) — who a
     /// proxied request from that address is, and whose egress rules it is put
-    /// to (NET-070).
+    /// to.
     fn caller_at(&self, lease: Ipv4Addr) -> Option<super::dns::Caller> {
         self.table.caller_at(lease)
     }
 
-    /// The caller a connection from `peer` to `local` stands for (NET-070).
+    /// The caller a connection from `peer` to `local` stands for.
     /// A peer at a live box's switch lease is that box. Any other peer is
     /// the node's address, and the caller is the host-address box that owns
     /// the connecting socket, if one does: the box whose classifier leaf or
@@ -651,7 +651,7 @@ fn split_authority(authority: &str) -> (&str, Option<u16>) {
 /// The pair is authored once here so every surface reads the same text: the
 /// startup retry's warning, the daemon's `proxy_unavailable` note the
 /// `ListSessions` RPC serves, and the warning `min ls` and
-/// `min session activate` print (NET-020).
+/// `min session activate` print.
 #[derive(Debug, Clone)]
 pub struct BindFailure {
     /// What failed, named for a human: the address and the OS error.
@@ -675,11 +675,10 @@ impl BindFailure {
     }
 
     /// Whether the listen address was busy — the one bind failure a
-    /// default-then-select port policy relocates from (NET-025): any other
+    /// default-then-select port policy relocates from: any other
     /// failure (an address that cannot be assigned, a permission the daemon
     /// lacks) is not another daemon holding the port, and moving the listener
-    /// would hide it, so the caller keeps retrying the address it named
-    /// (NET-021).
+    /// would hide it, so the caller keeps retrying the address it named.
     ///
     /// Compared on the carried [`io::ErrorKind`], never on the rendered text:
     /// the reason is a human-facing report and the OS error inside it is
@@ -701,7 +700,7 @@ impl BindFailure {
 /// and the OS error) and the remedy that clears it, and logs nothing: the
 /// caller owns the failure's log line, because only it knows the retry
 /// schedule that line reports — `server::start_host_proxies` retries with
-/// backoff until the bind succeeds (NET-021), so one failed bind is one
+/// backoff until the bind succeeds, so one failed bind is one
 /// warning, not a silent fallback. This is the daemon-startup reachability
 /// check that supersedes the former systemd-resolved probe (R3.4).
 ///
@@ -723,11 +722,11 @@ impl BindFailure {
 /// keeps [`DEFAULT_EGRESS_PROXY_PORT`], the documented port its recipes point
 /// `HTTP(S)_PROXY` at, instead of failing the rebind and silently moving off
 /// it. `SO_REUSEPORT` is the licence to answer beside a live holder and is never
-/// asked for. The rule that two VMs never shadow one host port (NET-059) is
+/// asked for. The rule that two VMs never shadow one host port is
 /// not this bind's to carry: a microVM daemon binds inside its guest's own
 /// netns, where the two never meet, and the one port they do share — the
 /// host-loopback publication the walk in `server::drive_proxy_until_serving`
-/// takes — is minvmd's forwarded-port bind (#1814).
+/// takes — is minvmd's forwarded-port bind.
 ///
 /// # Errors
 ///
@@ -799,14 +798,14 @@ struct ParsedRequest<'a> {
 /// the upstream PTask. Generic over the client transport so the same routing
 /// core serves the egress proxy's `TcpStream` and any other byte stream a
 /// caller hands it. `peer` is the client's address when the transport has one
-/// — what names the caller whose egress rules the request is put to (NET-070).
+/// — what names the caller whose egress rules the request is put to.
 /// `local` is the address the client connected to: with `peer`, it finds the
 /// connecting socket a host-address box owns.
 ///
 /// Every refusal — a head that never arrives, an unparseable head, a host no
 /// live PTask owns, an upstream that will not accept the connection, a request
 /// the switch's own gates would refuse too — is logged as a warn line
-/// (NET-001) naming what is known about it, so the daemon log never swallows
+/// naming what is known about it, so the daemon log never swallows
 /// a refused request.
 async fn handle_connection_io<C, T>(
     mut client: C,
@@ -818,14 +817,14 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     T: HostRoute,
 {
-    // Who the request came from (NET-070), named before the head is read,
+    // Who the request came from, named before the head is read,
     // while the client still holds its socket: a peer at a live box's switch
     // lease is that box, with the egress rules its own outbound frames are
     // decided by. A peer at the node's address is the host-address box that
     // owns the connecting socket, with that box's egress rules. Any other
     // peer — a host-side client such as the developer's browser — is no
     // caller, and its egress is ungated here exactly as a direct connection
-    // from it would be (NET-071).
+    // from it would be.
     let lookup = match peer {
         Some(SocketAddr::V4(peer)) => router.caller_for(peer, local).await,
         _ => CallerLookup::NoBox,
@@ -917,7 +916,7 @@ where
                 component = "dns-proxy",
                 host,
                 waiting_lookups = ?waiting,
-                session = route.session(),
+                session = route.box_name(),
                 caller = "unknown",
                 peer = ?peer,
                 port,
@@ -932,9 +931,9 @@ where
 
     // The shared verdict, before the proxy dials anything: a request the
     // switch's own gates would refuse is refused here, where the host, the
-    // session and the port are all in hand, rather than dialed into a gate
+    // box and the port are all in hand, rather than dialed into a gate
     // that would only drop the SYN — a dropped SYN is a silent connect hang,
-    // not a refusal (NET-001, NET-014, NET-069, NET-070, NET-071).
+    // not a refusal.
     let upstream_addr = match (router.verdict)(caller.as_ref(), &route, port) {
         ProxiedRequest::Forward(upstream_addr) => upstream_addr,
         ProxiedRequest::Refused(refusal) => {
@@ -947,11 +946,11 @@ where
             // drop line — `direction`, `remote_addr`, `proto`, `dst_port`,
             // `rule_matched` — beside the proxy's own fields. `session` is
             // the target and `caller` the caller, the two boxes the relay's
-            // `session_id`/`remote_addr` pair names for the same refusal.
+            // `box_id`/`remote_addr` pair names for the same refusal.
             tracing::warn!(
                 component = "dns-proxy",
                 host,
-                session = route.session(),
+                session = route.box_name(),
                 caller = caller.as_ref().map_or("none", super::dns::Caller::name),
                 port,
                 // Whether the target published the port, and how: `none`
@@ -987,7 +986,7 @@ where
             tracing::warn!(
                 component = "dns-proxy",
                 host,
-                session = route.session(),
+                session = route.box_name(),
                 port,
                 %error,
                 status = "502 Bad Gateway",
@@ -1000,7 +999,7 @@ where
         tracing::warn!(
             component = "dns-proxy",
             host,
-            session = route.session(),
+            session = route.box_name(),
             port,
             status = "502 Bad Gateway",
             "cannot read the socket tables for the loopback-only listener check; refusing the request"
@@ -1011,7 +1010,7 @@ where
         tracing::warn!(
             component = "dns-proxy",
             host,
-            session = route.session(),
+            session = route.box_name(),
             caller = caller.as_ref().map_or("none", super::dns::Caller::name),
             port,
             route_source = super::dns::RouteSource::Ungated.as_str(),
@@ -1034,7 +1033,7 @@ where
     tracing::info!(
         component = "dns-proxy",
         host,
-        session = route.session(),
+        session = route.box_name(),
         port,
         upstream = %upstream_addr,
         route_source = route
@@ -1054,7 +1053,7 @@ where
             tracing::warn!(
                 component = "dns-proxy",
                 host = %host,
-                session = route.session(),
+                session = route.box_name(),
                 %error,
                 reason = "the upstream box refused the connection",
                 status = "502 Bad Gateway",
@@ -1066,7 +1065,7 @@ where
             tracing::warn!(
                 component = "dns-proxy",
                 host = %host,
-                session = route.session(),
+                session = route.box_name(),
                 upstream = %upstream_addr,
                 reason = "the upstream box did not answer within the dial timeout",
                 status = "504 Gateway Timeout",
@@ -1088,7 +1087,7 @@ where
         // original request, then relay the exchange. An h2c upgrade offer is
         // stripped first, so the request is routed as the HTTP/1.1 request it
         // is and the upstream cannot answer a protocol switch the proxy cannot
-        // splice (NET-135). An absolute-form request target is then rewritten
+        // splice. An absolute-form request target is then rewritten
         // to origin-form, with `Host:` set to its authority (RFC 9112 §3.2.2):
         // the upstream is an origin server, and many reject the absolute URI
         // verbatim.
@@ -1148,7 +1147,7 @@ where
                     tracing::debug!(
                         component = "dns-proxy",
                         host,
-                        session = route.session(),
+                        session = route.box_name(),
                         upstream = %upstream_addr,
                         to_client,
                         "ended a proxied exchange"
@@ -1158,7 +1157,7 @@ where
                     tracing::debug!(
                         component = "dns-proxy",
                         host,
-                        session = route.session(),
+                        session = route.box_name(),
                         upstream = %upstream_addr,
                         error_kind = ?error.kind(),
                         %error,
@@ -1259,7 +1258,7 @@ fn ambiguous_head(head: &[u8]) -> Option<&'static str> {
 
 /// Whether the buffered head opens with the HTTP/2 prior-knowledge preface's
 /// request line (`PRI * HTTP/2.0`, RFC 9113 §3.4): the connection is an
-/// HTTP/2 connection, which the proxy neither speaks nor tunnels (NET-135).
+/// HTTP/2 connection, which the proxy neither speaks nor tunnels.
 ///
 /// Matched on the request line alone because the end-of-head marker the
 /// reader stops at is *inside* the preface — `read_head` returns as soon as it
@@ -1269,7 +1268,7 @@ fn is_h2_prior_knowledge_preface(head: &[u8]) -> bool {
     head.starts_with(b"PRI * HTTP/2.0")
 }
 
-/// Strips an h2c upgrade from a buffered request head (NET-135): the
+/// Strips an h2c upgrade from a buffered request head: the
 /// `Upgrade: h2c` header, its `HTTP2-Settings` header, and the tokens naming
 /// them in `Connection` go, so the request is routed as the HTTP/1.1 request
 /// it is and the upstream cannot answer a protocol switch the proxy cannot
@@ -1973,14 +1972,14 @@ async fn write_refusal_status<C: AsyncWrite + Unpin>(
     client.write_all(response.as_bytes()).await
 }
 
-/// Emits the refusal warn line (NET-001): every request the proxy refuses is
+/// Emits the refusal warn line: every request the proxy refuses is
 /// logged with the Host asked for — when the head carried one, which the
 /// timeout and unparseable-head refusals cannot have — the reason, and the
 /// status sent, so the daemon log (and the diagnostics bundle's tail of it)
 /// names every refused request. A refusal whose host resolved but whose
 /// request still cannot be forwarded — a policy verdict refused it, or its
 /// upstream refused the connection — is logged by its own call site, which
-/// adds the session it resolved to.
+/// adds the box it resolved to.
 fn log_refusal(host: Option<&str>, reason: &str, status: &str) {
     match host {
         Some(host) => tracing::warn!(
@@ -2001,7 +2000,7 @@ fn log_refusal(host: Option<&str>, reason: &str, status: &str) {
 
 /// Spawns a one-shot backend that answers every connection with a fixed
 /// `200 OK` and closes, returning the port it listens on. It listens at
-/// `0.0.0.0`, as a host-address box must for its name to reach it (NET-071),
+/// `0.0.0.0`, as a host-address box must for its name to reach it,
 /// and the proxy dials it on loopback. Test-only:
 /// this module's own tests use it for the routes a request names, and the
 /// rpc module's tests use it to drive one request through the daemon's own
@@ -2046,7 +2045,7 @@ mod tests {
     use std::sync::{Mutex, RwLock};
 
     use boxes::core::egress::{self, FrameVerdict};
-    use boxes::{BoxPolicy, EgressPolicy, IngressPolicy, IpProto, PortMapping, SessionId};
+    use boxes::{BoxId, BoxPolicy, EgressPolicy, IngressPolicy, IpProto, PortMapping};
     use tokio::net::TcpSocket;
 
     use crate::net::SwitchSubnet;
@@ -2073,7 +2072,7 @@ mod tests {
         shared
             .write()
             .unwrap()
-            .register_host_net(SessionId::nil(), "myservice");
+            .register_host_net(BoxId::nil(), "myservice");
         let router = Router::new(Arc::clone(&shared), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -2087,7 +2086,7 @@ mod tests {
             "expected a routed 200, got: {routed}"
         );
 
-        // After the session exits the route is withdrawn: the proxy no longer
+        // After the box exits the route is withdrawn: the proxy no longer
         // forwards the hostname.
         shared.write().unwrap().deregister("myservice");
         let not_found = proxy_get(proxy_addr, &authority).await;
@@ -2165,7 +2164,7 @@ mod tests {
         shared
             .write()
             .unwrap()
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::clone(&shared), proxied_request_verdict);
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
@@ -2188,7 +2187,7 @@ mod tests {
     /// port map), not the address. A `HostNet` box on the same VM host still
     /// routes to host loopback at the raw requested port.
     #[tokio::test]
-    async fn proxy_routes_min_internal_for_own_ip_session_on_vm_host() {
+    async fn proxy_routes_min_internal_for_own_ip_box_on_vm_host() {
         // The box's internal listener (`spawn_backend` binds on demand), and
         // the published external port its ingress declaration forwards to it.
         let backend_port = spawn_backend().await;
@@ -2197,9 +2196,9 @@ mod tests {
         ports.insert(18080, backend_port);
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
-        reg.report_own_address(SessionId::nil(), "web", lease, ports);
+        reg.report_own_address(BoxId::nil(), "web", lease, ports);
         // A host-address box beside it: no lease, plain loopback.
-        reg.register_host_net(SessionId::nil(), "static");
+        reg.register_host_net(BoxId::nil(), "static");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         // The URL's published port is translated to the internal one behind it;
@@ -2227,10 +2226,10 @@ mod tests {
     }
 
     /// A lease route carries only the ports the box's ingress declaration
-    /// publishes (NET-001): a request naming any other port — an unrelated one
+    /// publishes: a request naming any other port — an unrelated one
     /// or the internal port number behind the map — is refused with
     /// `403 Forbidden`, the body saying the port is not published, and a warn
-    /// line naming the host, the session, the port and the reason, instead of
+    /// line naming the host, the box, the port and the reason, instead of
     /// dialing a port the box's ingress gate would
     /// drop (a dropped SYN is a silent connect hang, not a refusal).
     #[tokio::test]
@@ -2245,7 +2244,7 @@ mod tests {
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         let mut ports = BTreeMap::new();
         ports.insert(18080, 8080);
-        reg.report_own_address(SessionId::nil(), "web", Ipv4Addr::LOCALHOST, ports);
+        reg.report_own_address(BoxId::nil(), "web", Ipv4Addr::LOCALHOST, ports);
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         // The published external port routes; the internal number behind it and
@@ -2318,7 +2317,7 @@ mod tests {
         let host_port = host_service.local_addr().unwrap().port();
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
@@ -2381,7 +2380,7 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         // The legacy form routes exactly as the two-label form does.
@@ -2429,7 +2428,7 @@ mod tests {
         };
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -2496,7 +2495,7 @@ mod tests {
             "expected the no-route reason, got: {logged}"
         );
 
-        // The connect-failure refusal adds the session the host resolved to.
+        // The connect-failure refusal adds the box the host resolved to.
         assert!(
             logged.contains(r#"session="web""#),
             "expected the connect-failure refusal to name the resolved session, got: {logged}"
@@ -2532,7 +2531,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn proxy_answers_504_when_the_upstream_dial_stalls() {
         // At 0.0.0.0, as a host-address box must listen to be reached by
-        // name (NET-071), and dialed on loopback.
+        // name, and dialed on loopback.
         let stalled = TcpSocket::new_v4().unwrap();
         stalled
             .bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
@@ -2562,7 +2561,7 @@ mod tests {
         }
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         // An in-memory client, so the only real socket the proxy waits on is
@@ -2635,7 +2634,7 @@ mod tests {
     /// `EADDRINUSE` reads "Address in use" where glibc's reads "Address
     /// already in use". A predicate matching the rendered text never fires in
     /// a microVM, and a guest daemon whose default port is busy loops on the
-    /// retry instead of relocating (NET-025).
+    /// retry instead of relocating.
     #[tokio::test]
     async fn busy_port_predicate_matches_the_error_kind_not_the_text() {
         // The two libcs' renderings of one `EADDRINUSE`: either must read as
@@ -2655,8 +2654,8 @@ mod tests {
         // And the other way round: a report whose text happens to carry the
         // busy phrase is not busy when the kernel said otherwise. An address
         // that cannot be assigned, or a permission the daemon lacks, is not
-        // another daemon holding the port — moving the listener would hide it
-        // (NET-021), so the failure must not read as busy.
+        // another daemon holding the port — moving the listener would hide it,
+        // so the failure must not read as busy.
         let not_busy = BindFailure {
             reason: "the daemon could not bind 192.0.2.1:7654: Cannot assign requested \
                  address — not Address already in use"
@@ -3008,7 +3007,7 @@ mod tests {
         });
 
         let mut reg = HostnameRegistry::new("dev", false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3063,7 +3062,7 @@ mod tests {
         let mut reg = HostnameRegistry::new("dev", false);
         // Register the host that appears in the URI authority, not the one in
         // the `Host:` header.
-        reg.register_host_net(SessionId::nil(), "real");
+        reg.register_host_net(BoxId::nil(), "real");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3108,7 +3107,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // The proxy is plain HTTP only (NET-109): the HTTPS/mTLS reverse proxy
+    // The proxy is plain HTTP only: the HTTPS/mTLS reverse proxy
     // that once terminated TLS on the port above the egress proxy is retired,
     // so the one listener routes plain HTTP and answers a TLS handshake with
     // no TLS bytes at all — there is no certificate to present and no
@@ -3117,12 +3116,12 @@ mod tests {
 
     /// A plain `GET` routes through `serve` to its PTask, and a TLS
     /// ClientHello to the same listener draws no response bytes: the proxy
-    /// serves HTTP only, so no client can negotiate TLS with it (NET-109).
+    /// serves HTTP only, so no client can negotiate TLS with it.
     #[tokio::test]
     async fn proxy_serves_http_only() {
         let backend_port = spawn_backend().await;
         let mut reg = HostnameRegistry::new("dev", false);
-        reg.register_host_net(SessionId::nil(), "mysvc");
+        reg.register_host_net(BoxId::nil(), "mysvc");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3179,7 +3178,7 @@ mod tests {
     async fn hostname_proxy_closes_h2_preface() {
         let backend_port = spawn_backend().await;
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3230,7 +3229,7 @@ mod tests {
         let (ws_port, ws_received) = spawn_recording_backend().await;
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3362,8 +3361,8 @@ mod tests {
         let (box_b_port, box_b_received) = spawn_recording_backend().await;
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "box-a");
-        reg.register_host_net(SessionId::nil(), "box-b");
+        reg.register_host_net(BoxId::nil(), "box-a");
+        reg.register_host_net(BoxId::nil(), "box-b");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3435,7 +3434,7 @@ mod tests {
         let (box_a_port, box_a_received) = spawn_recording_backend().await;
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "box-a");
+        reg.register_host_net(BoxId::nil(), "box-a");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3479,7 +3478,7 @@ mod tests {
         });
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3515,7 +3514,7 @@ mod tests {
         });
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3575,7 +3574,7 @@ mod tests {
         });
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -3694,8 +3693,8 @@ mod tests {
     /// A proxy on loopback routing `box-a` and `box-b`.
     async fn spawn_two_box_proxy() -> SocketAddr {
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "box-a");
-        reg.register_host_net(SessionId::nil(), "box-b");
+        reg.register_host_net(BoxId::nil(), "box-a");
+        reg.register_host_net(BoxId::nil(), "box-b");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
@@ -3883,7 +3882,7 @@ mod tests {
         let upstream = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
         let port = upstream.local_addr().unwrap().port();
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, false);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         let router = Router::new(Arc::new(reg), proxied_request_verdict);
 
         let (buf, guard) = capture_logs();
@@ -4091,7 +4090,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Refusals the switch would make too (NET-069 to NET-071): every request
+    // Refusals the switch would make too: every request
     // is put to the verdict the relay's gates apply, before the proxy dials
     // anything — a hostname-routing surface with no reach a direct connection
     // would not have, whose refusals carry the same rule names a direct
@@ -4102,7 +4101,7 @@ mod tests {
     /// client connection from, distinct from the target's. On the switch the
     /// same move is a real lease — the address the peer of a proxied request
     /// is, and the key the registry's lease-to-session map names the caller
-    /// by (NET-070).
+    /// by.
     const CALLER_LEASE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 
     /// A second caller's lease stand-in.
@@ -4142,7 +4141,7 @@ mod tests {
         // NET-001 test does.
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         reg.report_own_address(
-            SessionId::nil(),
+            BoxId::nil(),
             "web",
             Ipv4Addr::LOCALHOST,
             BTreeMap::from([(18080, backend_port)]),
@@ -4156,7 +4155,7 @@ mod tests {
         // The direct half: the relay's own gate for the same declaration —
         // the shared `declared_ingress_ports` derivation — admits the port
         // the declaration's connections terminate on, and refuses any other.
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "web".to_string(),
             Ipv4Addr::LOCALHOST,
             &policy,
@@ -4245,14 +4244,14 @@ mod tests {
 
         // The own-address box on a VM host: its lease reported with an empty
         // applied map, because it declares no ingress.
-        let target = SessionId::parse_str("00000000-0000-0000-0000-000000000071").unwrap();
+        let target = BoxId::parse_str("00000000-0000-0000-0000-000000000071").unwrap();
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         reg.report_own_address(target, "rtweb", RUNTIME_LEASE, BTreeMap::new());
         let router = Router::new(Arc::new(RwLock::new(reg)), proxied_request_verdict);
 
         // The box's relay gate, registered under its lease as the relay's
         // spawn registers it: the gate a direct connection meets.
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "rtweb".to_string(),
             RUNTIME_LEASE,
             &BoxPolicy::default(),
@@ -4380,13 +4379,11 @@ mod tests {
             "local is the proxy's address"
         );
         match *peer.ip() {
-            HOST_BOX_ADDR => ConnectingOwner::Box(SessionId::parse_str(HOST_BOX).unwrap()),
-            OPEN_HOST_BOX_ADDR => {
-                ConnectingOwner::Box(SessionId::parse_str(OPEN_HOST_BOX).unwrap())
-            }
+            HOST_BOX_ADDR => ConnectingOwner::Box(BoxId::parse_str(HOST_BOX).unwrap()),
+            OPEN_HOST_BOX_ADDR => ConnectingOwner::Box(BoxId::parse_str(OPEN_HOST_BOX).unwrap()),
             UNATTRIBUTED_ADDR => ConnectingOwner::Unknown,
             UNREGISTERED_BOX_ADDR => {
-                ConnectingOwner::Box(SessionId::parse_str(UNREGISTERED_BOX).unwrap())
+                ConnectingOwner::Box(BoxId::parse_str(UNREGISTERED_BOX).unwrap())
             }
             OFF_NODE_ADDR => ConnectingOwner::OffNode,
             _ => ConnectingOwner::NoBox,
@@ -4404,9 +4401,9 @@ mod tests {
     async fn proxy_unreported_lease_caller_refused() {
         let backend_port = spawn_backend().await;
         let subnet = SwitchSubnet::default();
-        let web = SessionId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
-        let pending = SessionId::parse_str("00000000-0000-0000-0000-000000000014").unwrap();
-        let host_box = SessionId::parse_str(HOST_BOX).unwrap();
+        let web = BoxId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
+        let pending = BoxId::parse_str("00000000-0000-0000-0000-000000000014").unwrap();
+        let host_box = BoxId::parse_str(HOST_BOX).unwrap();
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         reg.report_own_address(
@@ -4471,9 +4468,9 @@ mod tests {
     async fn proxy_unattached_lease_caller_not_refused() {
         let backend_port = spawn_backend().await;
         let subnet = SwitchSubnet::default();
-        let web = SessionId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
-        let idle = SessionId::parse_str("00000000-0000-0000-0000-000000000014").unwrap();
-        let host_box = SessionId::parse_str(HOST_BOX).unwrap();
+        let web = BoxId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
+        let idle = BoxId::parse_str("00000000-0000-0000-0000-000000000014").unwrap();
+        let host_box = BoxId::parse_str(HOST_BOX).unwrap();
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         reg.report_own_address(
@@ -4541,9 +4538,9 @@ mod tests {
     async fn proxy_host_address_caller_egress_denied() {
         let backend_port = spawn_backend().await;
         let subnet = SwitchSubnet::default();
-        let web = SessionId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
-        let host_box = SessionId::parse_str(HOST_BOX).unwrap();
-        let open_box = SessionId::parse_str(OPEN_HOST_BOX).unwrap();
+        let web = BoxId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
+        let host_box = BoxId::parse_str(HOST_BOX).unwrap();
+        let open_box = BoxId::parse_str(OPEN_HOST_BOX).unwrap();
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         // The target: an own-address box publishing one port.
@@ -4664,7 +4661,7 @@ mod tests {
     ) -> crate::net::dns::ConnectingOwner {
         let own = crate::box_runtime::pid_namespace_of(std::process::id());
         crate::net::dns::connecting_box_with(peer, local, |namespace| {
-            (Some(namespace) == own).then(|| SessionId::parse_str(HOST_BOX).unwrap())
+            (Some(namespace) == own).then(|| BoxId::parse_str(HOST_BOX).unwrap())
         })
     }
 
@@ -4694,8 +4691,8 @@ mod tests {
 
         let (backend_port, received) = spawn_recording_backend().await;
         let subnet = SwitchSubnet::default();
-        let web = SessionId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
-        let host_box = SessionId::parse_str(HOST_BOX).unwrap();
+        let web = BoxId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
+        let host_box = BoxId::parse_str(HOST_BOX).unwrap();
         let deny_all = BoxPolicy {
             egress: Some(EgressPolicy::deny_all()),
             ingress: None,
@@ -4763,8 +4760,8 @@ mod tests {
     #[tokio::test]
     async fn proxy_launching_box_without_caller_facts_refused() {
         let backend_port = spawn_backend().await;
-        let web = SessionId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
-        let ended = SessionId::parse_str(UNREGISTERED_BOX).unwrap();
+        let web = BoxId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
+        let ended = BoxId::parse_str(UNREGISTERED_BOX).unwrap();
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         reg.report_own_address(
@@ -4824,8 +4821,8 @@ mod tests {
     async fn proxy_stopped_host_address_box_needs_no_owner_lookup() {
         let backend_port = spawn_backend().await;
         let subnet = SwitchSubnet::default();
-        let web = SessionId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
-        let host_box = SessionId::parse_str(HOST_BOX).unwrap();
+        let web = BoxId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
+        let host_box = BoxId::parse_str(HOST_BOX).unwrap();
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         reg.report_own_address(
@@ -4901,8 +4898,8 @@ mod tests {
     async fn proxy_host_address_caller_egress_denied_after_late_host_stop() {
         let backend_port = spawn_backend().await;
         let subnet = SwitchSubnet::default();
-        let web = SessionId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
-        let host_box = SessionId::parse_str(HOST_BOX).unwrap();
+        let web = BoxId::parse_str("00000000-0000-0000-0000-000000000010").unwrap();
+        let host_box = BoxId::parse_str(HOST_BOX).unwrap();
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         reg.report_own_address(
@@ -4938,7 +4935,7 @@ mod tests {
             _peer: SocketAddrV4,
             _local: SocketAddrV4,
         ) -> crate::net::dns::ConnectingOwner {
-            crate::net::dns::ConnectingOwner::Box(SessionId::parse_str(HOST_BOX).unwrap())
+            crate::net::dns::ConnectingOwner::Box(BoxId::parse_str(HOST_BOX).unwrap())
         }
         let router = Router::new(Arc::clone(&table), proxied_request_verdict)
             .with_socket_owner(host_box_owner);
@@ -4982,7 +4979,7 @@ mod tests {
             (HOST_BOX, "hostbox", deny_all),
             (OPEN_HOST_BOX, "openbox", no_rules),
         ] {
-            let id = SessionId::parse_str(id).unwrap();
+            let id = BoxId::parse_str(id).unwrap();
             reg.register_host_net(id, name);
             reg.register_caller(id, name, &policy, subnet, None);
         }
@@ -5003,7 +5000,7 @@ mod tests {
                 } else {
                     HOST_BOX
                 };
-                crate::net::dns::ConnectingOwner::Box(SessionId::parse_str(id).unwrap())
+                crate::net::dns::ConnectingOwner::Box(BoxId::parse_str(id).unwrap())
             })
             .collect()
     }
@@ -5127,7 +5124,7 @@ mod tests {
             pairs: &[(SocketAddrV4, SocketAddrV4)],
         ) -> Vec<crate::net::dns::ConnectingOwner> {
             std::thread::sleep(Duration::from_millis(1500));
-            let id = SessionId::parse_str(OPEN_HOST_BOX).unwrap();
+            let id = BoxId::parse_str(OPEN_HOST_BOX).unwrap();
             vec![crate::net::dns::ConnectingOwner::Box(id); pairs.len()]
         }
         let router = two_host_box_router().with_socket_owners(slow_owners);
@@ -5164,7 +5161,7 @@ mod tests {
             pairs: &[(SocketAddrV4, SocketAddrV4)],
         ) -> Vec<crate::net::dns::ConnectingOwner> {
             std::thread::sleep(Duration::from_millis(1500));
-            let id = SessionId::parse_str(OPEN_HOST_BOX).unwrap();
+            let id = BoxId::parse_str(OPEN_HOST_BOX).unwrap();
             vec![crate::net::dns::ConnectingOwner::Box(id); pairs.len()]
         }
         let router = two_host_box_router().with_socket_owners(slow_owners);
@@ -5204,9 +5201,9 @@ mod tests {
     async fn proxy_caller_egress_denied() {
         let backend_port = spawn_backend().await;
         let subnet = SwitchSubnet::default();
-        let web = SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let client = SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
-        let allowed = SessionId::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
+        let web = BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let client = BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let allowed = BoxId::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
 
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, true);
         // The target: an own-address box publishing one port.
@@ -5318,7 +5315,7 @@ mod tests {
         OwnAddressOnSwitch,
         /// An `OwnIp` box on a native host: the published-loopback model —
         /// the request's port is the published external one, and the
-        /// session's own registration carries the declared set.
+        /// box's own registration carries the declared set.
         OwnAddressNative,
     }
 
@@ -5372,7 +5369,7 @@ mod tests {
     /// the same offsets `switch::tcp_frame_summary` writes and
     /// `egress::summarize` reads, so the parity property compares two frames
     /// that name the same source and port. `src` is the caller's lease, the
-    /// one its compiled rules carry (NET-084).
+    /// one its compiled rules carry.
     fn tcp_frame_to(src: Ipv4Addr, dst: Ipv4Addr, port: u16) -> Vec<u8> {
         let mut frame = [0u8; 14 + 20 + 4];
         frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
@@ -5465,7 +5462,7 @@ mod tests {
             // The target's relay gate, registered under its lease as the
             // relay's spawn registers it, with the runtime publishes made:
             // the gate a direct connection to the target meets.
-            let gate = Arc::new(BoxGate::for_session(
+            let gate = Arc::new(BoxGate::for_box(
                 "web".to_string(),
                 target_lease,
                 &target_policy,
@@ -5492,7 +5489,7 @@ mod tests {
                 .filter(|_| declares_ingress)
                 .map(|m| (m.external_port, m.internal_port))
                 .collect();
-            let target = SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+            let target = BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
             let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, mode == TargetMode::OwnAddressOnSwitch);
             match mode {
                 TargetMode::HostAddress => {
@@ -5513,7 +5510,7 @@ mod tests {
                         declared_request_ports(Some(&target_policy)),
                     );
                     reg.report_own_address(target, "web", target_lease, applied);
-                    // The session's own registration carries the declared
+                    // The box's own registration carries the declared
                     // set, as `BoxActor::register_hostname` passes it.
                     reg.register_own_ip(
                         target,
@@ -5523,10 +5520,10 @@ mod tests {
                 }
             }
             // The caller, when the request is a box's: its egress declaration
-            // as the session actor records it, and its lease, which the join
+            // as the box actor records it, and its lease, which the join
             // compiles the rules with.
             let caller = from_a_box.then(|| {
-                let client = SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+                let client = BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
                 reg.register_caller(
                     client,
                     "client",
@@ -5659,7 +5656,7 @@ mod tests {
     /// [`crate::net::switch::declared_request_ports`], which read the absent
     /// declaration as `None` — the host-address value — and so had a native
     /// host's proxy dial `127.0.0.1:<any port>` for a request the VM host's
-    /// refused (NET-069, NET-071).
+    /// refused.
     #[test]
     fn own_ip_target_with_no_ingress_is_deny_all_on_every_host_form() {
         // The target's declaration: none, which launch accepts on `own_ip`.
@@ -5671,7 +5668,7 @@ mod tests {
         };
         // The direct half: the relay's own gate for that declaration refuses
         // every new inbound connection — the own-IP default-block posture.
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "web".to_string(),
             Ipv4Addr::LOCALHOST,
             &policy,
@@ -5683,8 +5680,8 @@ mod tests {
             "a box that declares no ingress admits no direct connection"
         );
 
-        let target = SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let client = SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let target = BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let client = BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         for (on_switch, form) in [(true, "a VM host"), (false, "a native host")] {
             let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, on_switch);
             // A caller whose egress admits the target, so the ingress half is
@@ -5704,7 +5701,7 @@ mod tests {
 
             // The creator's hand published the box's address; the attach
             // path's report — an applied map with no mappings — and then the
-            // session actor's own registration, as a rename makes it, both
+            // box actor's own registration, as a rename makes it, both
             // follow it: both must leave the route deny-all.
             reg.publish_own_address(
                 target,
@@ -5891,24 +5888,24 @@ mod tests {
         let lease_b = Ipv4Addr::new(127, 0, 0, 5);
         let box_port_a = spawn_backend_on(lease_a, "vm-a-web").await;
         let box_port_b = spawn_backend_on(lease_b, "vm-b-api").await;
-        a.sessions_manager()
+        a.box_manager()
             .await
             .hostnames()
             .write()
             .unwrap()
             .report_own_address(
-                SessionId::nil(),
+                BoxId::nil(),
                 "web",
                 lease_a,
                 BTreeMap::from([(80, box_port_a)]),
             );
-        b.sessions_manager()
+        b.box_manager()
             .await
             .hostnames()
             .write()
             .unwrap()
             .report_own_address(
-                SessionId::nil(),
+                BoxId::nil(),
                 "api",
                 lease_b,
                 BTreeMap::from([(80, box_port_b)]),
@@ -5990,7 +5987,7 @@ mod tests {
         crate::server::drive_answerer_until_serving(
             a.clone(),
             crate::net::answerer::ZoneAnswerer::new(
-                a.sessions_manager().await.hostnames(),
+                a.box_manager().await.hostnames(),
                 zone_scope.clone(),
             ),
             guest_a.ip(),
@@ -6007,10 +6004,7 @@ mod tests {
         );
         crate::server::drive_answerer_until_serving(
             b.clone(),
-            crate::net::answerer::ZoneAnswerer::new(
-                b.sessions_manager().await.hostnames(),
-                zone_scope,
-            ),
+            crate::net::answerer::ZoneAnswerer::new(b.box_manager().await.hostnames(), zone_scope),
             guest_b.ip(),
             ProxyPort::DefaultThenSelect { default: zone_port },
             true,
@@ -6223,24 +6217,24 @@ mod tests {
         let lease_b = Ipv4Addr::new(127, 0, 0, 5);
         let box_port_a = spawn_backend_on(lease_a, "vm-a-web").await;
         let box_port_b = spawn_backend_on(lease_b, "vm-b-api").await;
-        a.sessions_manager()
+        a.box_manager()
             .await
             .hostnames()
             .write()
             .unwrap()
             .report_own_address(
-                SessionId::nil(),
+                BoxId::nil(),
                 "web",
                 lease_a,
                 BTreeMap::from([(80, box_port_a)]),
             );
-        b.sessions_manager()
+        b.box_manager()
             .await
             .hostnames()
             .write()
             .unwrap()
             .report_own_address(
-                SessionId::nil(),
+                BoxId::nil(),
                 "api",
                 lease_b,
                 BTreeMap::from([(80, box_port_b)]),
@@ -6284,7 +6278,7 @@ mod tests {
         crate::server::drive_answerer_until_serving(
             a.clone(),
             crate::net::answerer::ZoneAnswerer::new(
-                a.sessions_manager().await.hostnames(),
+                a.box_manager().await.hostnames(),
                 zone_scope.clone(),
             ),
             guest_a.ip(),
@@ -6301,10 +6295,7 @@ mod tests {
         );
         crate::server::drive_answerer_until_serving(
             b.clone(),
-            crate::net::answerer::ZoneAnswerer::new(
-                b.sessions_manager().await.hostnames(),
-                zone_scope,
-            ),
+            crate::net::answerer::ZoneAnswerer::new(b.box_manager().await.hostnames(), zone_scope),
             guest_b.ip(),
             ProxyPort::Pinned(answerer_b_port),
             true,
