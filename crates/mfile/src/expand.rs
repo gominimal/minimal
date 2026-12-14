@@ -3003,8 +3003,8 @@ pub(crate) fn is_spec_key(key: &str) -> bool {
     SPEC_KEYS.iter().any(|(k, _)| *k == key)
 }
 
-/// The first key of the section `key` that the Box Spec schema refuses
-/// (BOX-076), as [`Error::InvalidSpecKey`] names it, with its problem.
+/// The first key of the section `key` that the Box Spec schema refuses, as
+/// [`Error::InvalidSpecKey`] names it, with its problem.
 /// `None` when every key of the section is the schema's.
 fn section_problem(key: &str, value: &toml::Value) -> Option<(String, SpecKeyProblem)> {
     let bad = crate::spec::check_section(key, value).err()?;

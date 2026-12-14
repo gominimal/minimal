@@ -647,10 +647,10 @@ fn legacy_vars(key: LegacyVarKey, value: &toml::Value) -> Option<Vec<(String, to
 
 /// Checks the `network` table of a session layer, `table`, at load. Its keys
 /// and their shapes are checked by the expansion's own check of an entry's
-/// `network` (BOX-076), so a key that is not a `[network]` key is refused
+/// `network`, so a key that is not a `[network]` key is refused
 /// with the words the expansion uses. The values of `quic443` and `bep` are
 /// read as the box reads them. The table stays raw in [`Session::extra`]:
-/// the expansion reads it from the file and merges it by key (BOX-048).
+/// the expansion reads it from the file and merges it by key.
 ///
 /// # Errors
 ///
@@ -781,7 +781,7 @@ mod tests {
         (expand(entry, &layers).expect("expands").spec, hints)
     }
 
-    // #3428, BOX-050: the legacy `[session]` reads as `[defaults.session]`,
+    // The legacy `[session]` reads as `[defaults.session]`,
     // so its `network` takes the same keys and is checked the same way. The
     // table stays raw for the expansion.
     #[test]

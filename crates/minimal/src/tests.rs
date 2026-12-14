@@ -24175,7 +24175,7 @@ fn spec_refusal_code(error: &anyhow::Error) -> u8 {
     panic!("not a refusal with an exit code: {error:#}")
 }
 
-// #3428, BOX-048: `[defaults.session.network]` loads and merges into a
+// `[defaults.session.network]` loads and merges into a
 // session entry by key. The entry takes the default's `mode` and
 // `ingress`, and its own `egress` wins whole. An entry that sets
 // `mode = "none"` drops the `egress` and `ingress` it inherits.

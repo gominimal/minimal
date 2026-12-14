@@ -464,8 +464,7 @@ pub struct Session {
     /// Any fields which are not understood by this version of minimal, and
     /// the box settings that only the expansion reads, such as `network`.
     /// The load checks a `network` table here as the expansion checks an
-    /// entry's (BOX-076), and leaves it raw for the expansion to merge
-    /// (BOX-048).
+    /// entry's, and leaves it raw for the expansion to merge.
     pub extra: HashMap<String, toml::Value>,
 }
 

@@ -2981,7 +2981,7 @@ mod tests {
         crate::File::from_dir(dir.path())
     }
 
-    // #3428, BOX-048: `[defaults.session]` merges into every session entry,
+    // `[defaults.session]` merges into every session entry,
     // so its `network` takes each key of an entry's `[network]`. Each one
     // loads, and the table stays raw for the expansion to read.
     #[test]
@@ -3010,7 +3010,7 @@ mod tests {
         }
     }
 
-    // #3428, BOX-076: the load refuses a `[defaults.session]` network key
+    // The load refuses a `[defaults.session]` network key
     // that is not a `[network]` key, or a value of the wrong shape, with the
     // error the expansion gives for the same table. A `quic443` value that
     // the box cannot read is refused at load too.
@@ -3047,7 +3047,7 @@ mod tests {
         );
     }
 
-    // #3428: `[defaults.task]` has a `network` too, a layer of every task.
+    // `[defaults.task]` has a `network` too, a layer of every task.
     // The load leaves it to the expansion, which refuses a bad key in it with
     // the words the load uses for `[defaults.session]`: one key list, one
     // refusal text.
