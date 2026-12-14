@@ -10177,26 +10177,11 @@ async fn task_box_exits_with_code_and_output_after_client_drop() {
     );
     assert_eq!(record.exit_code, Some(3));
 
-    // The record says `exited` before its event is written, so the event is
-    // waited for.
-    let mut events = manager.box_events(id).await.unwrap();
-    let mut seen = Vec::new();
-    let is_exited = |e: &boxes::events::BoxEvent| e.kind == boxes::events::BoxEventType::Exited;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            seen.extend(events.read_new().unwrap());
-            if seen.iter().any(is_exited) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("the end records an exited event: {}", log.contents()));
-    let exited = seen
+    let events = crate::box_actor::tests::events_once_exited(&manager, id).await;
+    let exited = events
         .iter()
-        .find(|e| is_exited(e))
-        .expect("the wait above saw it");
+        .find(|e| e.kind == boxes::events::BoxEventType::Exited)
+        .expect("the events hold an exited event");
     assert_eq!(exited.data["reason"], "exit");
     assert_eq!(exited.data["exit_code"], 3);
 
