@@ -1325,7 +1325,7 @@ Setting secrets
 - **BEP-106** THE SYSTEM SHALL record the user's approval as rules on `accessBoxCredential` in the user policy file (spec 32), and the organization's approval in `[credential-rules]` of the organization configuration, and read both, and never read either from a project file.
   tier:     T0
   verify:   cargo nextest run -p client-config credential_rules_are_read_from_user_policy_and_org_only
-  <!-- ubiquitous; the user policy file keeps the user's rules, and an organization's table is in its client configuration until an organization has a policy file of its own. Spec 32 states the user's rule (UPOL-188 to UPOL-193). gominimal/inbox#1327 puts the table in the user `config.toml`. The architecture of 2026-12-02 puts it in the policy file, because it is policy and not registration. I followed the architecture -->
+  <!-- ubiquitous; the user policy file keeps the user's rules, and an organization's table is in its client configuration until an organization has a policy file of its own. Spec 32 states the user's rule (UPOL-188 to UPOL-192). gominimal/inbox#1327 puts the table in the user `config.toml`. The architecture of 2026-12-02 puts it in the policy file, because it is policy and not registration. I followed the architecture -->
   - IF a project file contains `[credential-rules]` THEN THE SYSTEM SHALL ignore it and warn.
     tier:   T0
     verify: cargo nextest run -p client-config project_credential_rules_ignored_with_warning
