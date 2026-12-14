@@ -1,22 +1,22 @@
-//! Running a session's lifecycle hooks.
+//! Running a box's lifecycle hooks.
 //!
 //! A hook is a script a loadout or a project asked to run at one
-//! of a session's transitions. It executes **inside the running
-//! session's sandbox**, by joining the session process's namespaces
+//! of a box's transitions. It executes **inside the running
+//! box's sandbox**, by joining the box process's namespaces
 //! (see [`crate::nsenter`]) — not in a freshly-built one. That
 //! distinction matters: a new sandbox would share the rootfs and the
 //! persistent home/workspace mounts, but get its own `/tmp`, its own
 //! `/dev`, and its own network namespace. On an own-IP session the
 //! fresh netns has no tap relayed to the switch, so a hook that fetches
-//! anything would fail there and succeed on a host-net session — the
+//! anything would fail there and succeed on a host-net box — the
 //! same declaration behaving differently for reasons nobody connected
-//! to hooks. Joining the live session avoids all of it.
+//! to hooks. Joining the live box avoids all of it.
 //!
 //! # Delivering the script
 //!
 //! Scripts are piped to their interpreter on stdin rather than
 //! referenced by path. The staged-scripts directory lives beside the
-//! session's workspace on the *daemon* filesystem and is not mounted
+//! box's workspace on the *daemon* filesystem and is not mounted
 //! into the sandbox, so a path would not resolve there; and reading the
 //! bytes daemon-side collapses inline and external hooks onto one code
 //! path. It also settles stdin: the script occupies it, so a hook cannot
@@ -38,7 +38,7 @@ use std::fmt;
 use std::process::Stdio;
 use std::time::Duration;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use boxes::core::compose::Composition;
 use boxes::core::lifecyclehook::{HookScript, HookScriptBody, staged_script_path};
 use boxes::core::source::{Provenanced, ProvenancedHook, Source};
@@ -87,7 +87,7 @@ impl HookEvent {
     }
 }
 
-/// Builds commands that run inside a session's sandbox.
+/// Builds commands that run inside a box's sandbox.
 ///
 /// Exists so the runner can be exercised without a real sandbox: the
 /// production implementation joins namespaces via the session host,
@@ -177,7 +177,7 @@ impl BoxCommands for crate::box_runtime::HostHandle {
     ) -> impl std::future::Future<Output = std::io::Result<std::process::Command>> + Send {
         let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         let program = program.to_string();
-        async move { self.command_in_session_env(program, args, extra_env).await }
+        async move { self.command_in_box_env(program, args, extra_env).await }
     }
 }
 
@@ -299,7 +299,7 @@ const OUTPUT_TAIL_BYTES: usize = 4096;
 /// for N×5 minutes, which is the exact failure that cap exists to
 /// prevent. Setup passes `None`: `on_activate` and `on_attach` run
 /// under a command the user is watching and can interrupt, and
-/// truncating them would silently half-configure a session instead of
+/// truncating them would silently half-configure a box instead of
 /// failing it.
 ///
 /// [`MAX_HOOK_TIMEOUT`]: boxes::core::lifecyclehook::MAX_HOOK_TIMEOUT
@@ -414,7 +414,7 @@ impl Interpreter {
     ///
     /// The body still reaches the interpreter on stdin rather than as a
     /// file, so this reads the shebang and runs what it names instead of
-    /// letting the kernel do it — a hook has no path inside the session to
+    /// letting the kernel do it — a hook has no path inside the box to
     /// be exec'd from. It is parsed exactly as the kernel would, so a hook
     /// behaves the same here as the same file would anywhere else:
     ///
@@ -478,14 +478,14 @@ impl Interpreter {
     }
 }
 
-/// Everything a hook run needs to know about the session it belongs to.
+/// Everything a hook run needs to know about the box it belongs to.
 pub(crate) struct HookContext<'a> {
-    pub(crate) session_id: SessionId,
-    pub(crate) session_name: &'a str,
+    pub(crate) box_id: BoxId,
+    pub(crate) box_name: &'a str,
     pub(crate) composition: &'a Composition,
     /// Where the client's uploaded external scripts were staged.
     pub(crate) hooks_dir: DaemonAbsPath,
-    /// The session's workspace, where a project's own scripts live when
+    /// The box's workspace, where a project's own scripts live when
     /// the project tree was uploaded.
     pub(crate) workspace: DaemonAbsPath,
 }
@@ -567,7 +567,7 @@ async fn run_one<C: BoxCommands>(
         Ok(c) => c,
         Err(e) => {
             // Naming the interpreter matters most here: a shebang for
-            // something the session doesn't have is an ordinary mistake, and
+            // something the box doesn't have is an ordinary mistake, and
             // a bare ENOENT would look like the hook itself was missing.
             return outcome(HookStatus::NotRun {
                 reason: format!("spawning `{}`: {e}", interpreter.program()),
@@ -600,7 +600,7 @@ async fn run_one<C: BoxCommands>(
     // never reads its stdin leaves this blocked once the body outgrows the
     // pipe buffer, and an unbounded block here would sit *before* the
     // timeout below and defeat it — including the teardown budget, whose
-    // whole job is that a hook cannot hold a session open.
+    // whole job is that a hook cannot hold a box open.
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt as _;
         let written = tokio::time::timeout(timeout, stdin.write_all(&body)).await;
@@ -785,7 +785,7 @@ fn read_script(
             // it is anchored to. `staged_script_path` and
             // `ConfigRelPath` each refuse the components that would let
             // it; this is the check at the point of use, where the
-            // consequence actually lands — reading a file the session
+            // consequence actually lands — reading a file the box
             // was never given.
             if !contained_relative_path(staged.as_std_path())
                 || !contained_relative_path(rel.as_utf8_path().as_std_path())
@@ -820,7 +820,7 @@ fn read_script(
     }
 }
 
-/// The metadata a hook gets on top of the session's own environment.
+/// The metadata a hook gets on top of the box's own environment.
 fn metadata_env(
     ctx: &HookContext<'_>,
     event: HookEvent,
@@ -842,11 +842,8 @@ fn metadata_env(
         other => ("other", other.to_string()),
     };
     BTreeMap::from([
-        ("MINIMAL_SESSION_ID".to_string(), ctx.session_id.to_string()),
-        (
-            "MINIMAL_SESSION_NAME".to_string(),
-            ctx.session_name.to_string(),
-        ),
+        ("MINIMAL_SESSION_ID".to_string(), ctx.box_id.to_string()),
+        ("MINIMAL_SESSION_NAME".to_string(), ctx.box_name.to_string()),
         ("MINIMAL_HOOK_EVENT".to_string(), event.as_str().to_string()),
         ("MINIMAL_HOOK_SOURCE_KIND".to_string(), kind.to_string()),
         ("MINIMAL_HOOK_SOURCE_NAME".to_string(), name),
@@ -954,8 +951,8 @@ mod tests {
 
     fn ctx<'a>(composition: &'a Composition, dir: &camino::Utf8Path) -> HookContext<'a> {
         HookContext {
-            session_id: SessionId::nil(),
-            session_name: "test",
+            box_id: BoxId::nil(),
+            box_name: "test",
             composition,
             hooks_dir: DaemonAbsPath::try_new(dir.join("hooks")).unwrap(),
             workspace: DaemonAbsPath::try_new(dir.join("tree")).unwrap(),
@@ -1124,7 +1121,7 @@ mod tests {
         );
     }
 
-    /// A shebang naming something the session doesn't have fails the hook
+    /// A shebang naming something the box doesn't have fails the hook
     /// with the interpreter in the message — the common mistake, and one a
     /// bare ENOENT would misattribute to the hook script itself.
     #[tokio::test]
@@ -1650,7 +1647,7 @@ mod tests {
     /// hook — the batch still reports, so a caller can say what was
     /// skipped instead of appearing to have run them.
     #[tokio::test]
-    async fn dead_session_reports_not_run_per_hook() {
+    async fn dead_box_reports_not_run_per_hook() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = camino::Utf8Path::from_path(tmp.path()).unwrap();
         let comp = composition_of(vec![inline_hook(
@@ -1860,7 +1857,7 @@ mod tests {
     /// hooks keep the plain injection, so their sockets are governed by the
     /// network namespace rather than refused by a socket-family filter.
     #[tokio::test]
-    async fn a_networked_session_hook_injection_is_not_sealed() {
+    async fn a_networked_box_hook_injection_is_not_sealed() {
         assert!(
             !injected_argv(false, None)
                 .await

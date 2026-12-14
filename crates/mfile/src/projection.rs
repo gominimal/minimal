@@ -99,7 +99,8 @@ impl TypeFacts {
     }
 
     /// The facts that `spec` itself states: the type is `box.type`, else
-    /// `default_type`. This is the rule that the daemon's admission check
+    /// the built-in type `box`, which an entry that sets no type has. This
+    /// is the rule that the daemon's admission check
     /// reads, so the digest names the type that admission checked. A built-in
     /// type is its own root. A project type takes its root from
     /// `type.root`.
@@ -107,13 +108,13 @@ impl TypeFacts {
     /// `None` when the type is not a built-in and the spec names no
     /// built-in `type.root`, or when a built-in type names another root.
     #[must_use]
-    pub fn of_spec(spec: &toml::Table, default_type: &str) -> Option<Self> {
+    pub fn of_spec(spec: &toml::Table) -> Option<Self> {
         let name = spec
             .get("box")
             .and_then(toml::Value::as_table)
             .and_then(|b| b.get("type"))
             .and_then(toml::Value::as_str)
-            .unwrap_or(default_type)
+            .unwrap_or(boxes::UNTYPED_BOX_TYPE)
             .to_owned();
         let stated_root = spec
             .get("type")
@@ -513,22 +514,19 @@ impl std::error::Error for SpecDigestError {}
 /// form, such as the JSON of a create request (BOX-071). A `null` reads
 /// as an absent key, as an absent value is what a JSON writer leaves as
 /// `null`. The type is the spec's own, as [`TypeFacts::of_spec`] reads
-/// it, with `default_type` for a spec that names none.
+/// it.
 ///
 /// # Errors
 ///
 /// [`SpecDigestError`] when the spec is not a table of TOML values, or
 /// does not name its type's built-in root.
-pub fn spec_digest<'de, D: serde::Deserializer<'de>>(
-    spec: D,
-    default_type: &str,
-) -> Result<String, SpecDigestError> {
+pub fn spec_digest<'de, D: serde::Deserializer<'de>>(spec: D) -> Result<String, SpecDigestError> {
     let loose = <Loose as serde::Deserialize>::deserialize(spec)
         .map_err(|e| SpecDigestError::NotATable(e.to_string()))?;
     let Some(toml::Value::Table(table)) = loose.into_toml() else {
         return Err(SpecDigestError::NotATable("it is not an object".to_owned()));
     };
-    let facts = TypeFacts::of_spec(&table, default_type).ok_or(SpecDigestError::NoRoot)?;
+    let facts = TypeFacts::of_spec(&table).ok_or(SpecDigestError::NoRoot)?;
     Ok(project(&table, &facts).digest())
 }
 
@@ -716,7 +714,7 @@ mod tests {
     }
 
     fn session() -> TypeFacts {
-        TypeFacts::of_spec(&toml::Table::new(), "session").expect("session is built in")
+        TypeFacts::of_spec(&table("[box]\ntype = \"session\"\n")).expect("session is built in")
     }
 
     /// A spec that sets every source of the record, and keys outside it.
@@ -991,25 +989,22 @@ mod tests {
 
     #[test]
     fn type_facts_of_spec_reads_box_type_and_root() {
-        let t = TypeFacts::of_spec(&table("[box]\ntype = \"task\"\n"), "session").unwrap();
+        let t = TypeFacts::of_spec(&table("[box]\ntype = \"task\"\n")).unwrap();
         assert_eq!((t.name.as_str(), t.root.as_str()), ("task", "task"));
         assert_eq!(t.source, TypeSource::Builtin);
-        let p = TypeFacts::of_spec(
-            &table("[box]\ntype = \"ci\"\n[type]\nroot = \"task\"\n"),
-            "session",
-        )
-        .unwrap();
+        let p =
+            TypeFacts::of_spec(&table("[box]\ntype = \"ci\"\n[type]\nroot = \"task\"\n")).unwrap();
         assert_eq!((p.source, p.root.as_str()), (TypeSource::Project, "task"));
-        assert!(TypeFacts::of_spec(&table("[box]\ntype = \"ci\"\n"), "session").is_none());
+        assert!(TypeFacts::of_spec(&table("[box]\ntype = \"ci\"\n")).is_none());
         // A flat `type` string is not the box's type: admission reads
         // only `box.type`, so the digest does too.
-        let flat = TypeFacts::of_spec(&table("type = \"task\"\n"), "session").unwrap();
-        assert_eq!(flat.name, "session");
+        // A spec that names no type has the built-in type `box`.
+        let flat = TypeFacts::of_spec(&table("type = \"task\"\n")).unwrap();
+        assert_eq!((flat.name.as_str(), flat.root.as_str()), ("box", "box"));
         assert!(
-            TypeFacts::of_spec(
-                &table("[box]\ntype = \"task\"\n[type]\nroot = \"session\"\n"),
-                "s"
-            )
+            TypeFacts::of_spec(&table(
+                "[box]\ntype = \"task\"\n[type]\nroot = \"session\"\n"
+            ))
             .is_none()
         );
     }

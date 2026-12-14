@@ -515,7 +515,9 @@ entry with a terminal, without an action key, or whose `lifetime` is
 `packages` of the `defaults` of the entry's type and of each type it
 extends. The box applies every `network` key of the entry, of
 `[defaults.<type>]`, of `[defaults]` and of the `defaults` of those types,
-as a session box does. `network.ingress` needs an `own_ip` box, so the
+as a session box does. `network.dynamic_ingress` is the one exception: the
+file accepts the key, and no box applies it. Only `--dynamic-ingress` sets
+that stance. `network.ingress` needs an `own_ip` box, so the
 command refuses it on any other mode. The box takes the `env_vars` of each
 of those tables, by name, and the entry's own value wins. This holds for a
 `[tasks.<name>]` entry too. Put a `network` key or a variable meant only
