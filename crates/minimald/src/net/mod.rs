@@ -20,6 +20,9 @@ pub(crate) mod refused_names;
 
 pub mod guest_dns;
 
+// Public because the daemon's `main`, a separate bin crate, records the
+// start-time fact of whether this host can decide egress per box. Not
+// `#[cfg(not(test))]`, because its unit tests run over a stand-in tree.
 pub mod classifier;
 
 #[cfg(feature = "networking-wg")]

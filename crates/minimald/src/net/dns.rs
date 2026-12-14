@@ -2395,6 +2395,11 @@ impl LoopbackLeaseBook {
     /// returns the freed addresses. Nothing is swept if the record cannot be
     /// read or written.
     ///
+    /// A box destroyed while no daemon ran would otherwise keep its address,
+    /// and a host that cycles boxes would run the pool down. `live` is the
+    /// session store's set of ids, which every daemon on the host shares as
+    /// it shares this record.
+    ///
     /// `daemon_start` is the start time in Unix seconds. A line stamped at or
     /// after it may belong to a session another daemon granted while this one
     /// was starting, which `live` could not have seen, so it is kept. A line with
