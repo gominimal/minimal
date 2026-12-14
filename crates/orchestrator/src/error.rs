@@ -23,12 +23,9 @@ pub enum Error {
     /// A generic error occurred during the setup or execution of a sandbox.
     #[error("sandbox error: {0}")]
     Sandbox(#[from] sandbox::Error),
-    /// The remote index lists these specs but the store no longer has their
-    /// artifacts (dangling hits): the plan trusted the index and scheduled
-    /// cache fills with no build behind them. The run finishes everything
-    /// else it can first, so one pass learns every dangling spec it reaches
-    /// and no in-flight build is thrown away; the caller then re-plans with
-    /// the specs masked out of every cache, which turns the fills into builds.
+    /// The remote index lists these specs but the store no longer has their artifacts. The plan
+    /// scheduled cache fills with no build behind them. It is returned only after all other
+    /// runnable work finishes, and the caller re-plans with these specs masked out of every cache.
     #[error("the remote cache lists {0:?} but no longer has their artifacts")]
     DanglingCacheHit(Vec<BuildSpecRef>),
     /// Other errors.
