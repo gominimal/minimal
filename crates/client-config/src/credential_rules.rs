@@ -1,12 +1,8 @@
-//! The `[credential-rules]` table: the approval of a credential for a
-//! project (BEP-105 to BEP-107).
+//! The `[credential-rules]` table: parses and checks a table, and decides the action for a
+//! credential in a project from every table that speaks for it.
 //!
-//! A user's table is in the user policy file and an organization's is in its
-//! client configuration. A project file never supplies one (BEP-106). This
-//! module parses and checks a table, and decides the action for a credential
-//! in a project from every table that speaks for it. It reads no file and no
-//! repository: the caller gives the table text, the home directory and the
-//! project's roots.
+//! A user's table is in the user policy file and an organization's is in its client configuration.
+//! A project file never supplies one. Nothing here reads a file or a repository.
 
 use std::path::{Path, PathBuf};
 
@@ -15,8 +11,8 @@ use serde::{Deserialize, Serialize};
 /// The table's name in a policy or client configuration file.
 pub const CREDENTIAL_RULES_TABLE: &str = "credential-rules";
 
-/// The warning for a project `minimal.toml` with a `[credential-rules]` table
-/// (BEP-106). A cloned spec must not approve its own credential.
+/// The warning for a project `minimal.toml` with a `[credential-rules]` table.
+/// A cloned spec must not approve its own credential.
 pub const PROJECT_CREDENTIAL_RULES_IGNORED: &str = "minimal.toml has a [credential-rules] table. \
      A project cannot approve its own credentials, so the table is ignored. Put the rules in \
      your own user policy file instead.";
@@ -33,7 +29,7 @@ pub enum CredentialAction {
     Deny,
 }
 
-/// What a grant names, at the breadth the box would hold (BEP-107). A rule
+/// What a grant names, at the breadth the box would hold. A rule
 /// matches it exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
@@ -111,7 +107,7 @@ pub struct CredentialRules {
     pub rules: Vec<CredentialRule>,
 }
 
-/// Why a table is invalid configuration (BEP-106). The caller exits 3.
+/// Why a table is invalid configuration. The caller exits 3.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialRulesError {
     /// The text is not a valid table.
@@ -170,12 +166,12 @@ pub struct CheckedRule {
     pub action: CredentialAction,
 }
 
-/// Characters that make a project a pattern (BEP-106).
+/// Characters that make a project a pattern.
 const PATTERN_CHARS: [char; 5] = ['*', '?', '[', '{', '\\'];
 
 /// Resolve a project as written: `~` becomes `home`, and symbolic links are
 /// followed when the path exists, so a rule is compared with the root after
-/// both resolve (BEP-106). `None` when it is not one exact absolute path.
+/// both resolve. `None` when it is not one exact absolute path.
 #[must_use]
 pub fn resolve_project(written: &str, home: &Path) -> Option<PathBuf> {
     if written.contains(PATTERN_CHARS) {
@@ -194,7 +190,7 @@ pub fn resolve_project(written: &str, home: &Path) -> Option<PathBuf> {
     Some(std::fs::canonicalize(&expanded).unwrap_or(expanded))
 }
 
-/// Check `table`, read from `file` (BEP-106).
+/// Check `table`, read from `file`.
 ///
 /// # Errors
 ///
@@ -263,7 +259,7 @@ pub fn read(text: &str, file: &str, home: &Path) -> Result<CheckedRules, Credent
 }
 
 /// Whether a project file holds a `[credential-rules]` table, which `min`
-/// ignores with a warning (BEP-106): a cloned spec must not approve its own
+/// ignores with a warning: a cloned spec must not approve its own
 /// credential.
 #[must_use]
 pub fn project_file_has_table(text: &str) -> bool {
@@ -310,7 +306,7 @@ pub enum Source {
     Nothing,
 }
 
-/// The action for a credential in a project (BEP-107).
+/// The action for a credential in a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     /// The action. `Ask` also covers the lack of any rule and default.
@@ -383,7 +379,6 @@ pub fn decide(tables: &[Table<'_>], credential: &Credential, project: &Project) 
                 source: source.clone(),
             })
     };
-    // A deny, of a rule or a default, holds against everything.
     first(&rules, CredentialAction::Deny)
         .or_else(|| first(&defaults, CredentialAction::Deny))
         .or_else(|| first(&rules, CredentialAction::Ask))
@@ -461,7 +456,6 @@ mod tests {
             Some(Path::new("/home/me/work/app"))
         );
         assert_eq!(rules.rules[1].project, None);
-        // A document with no table has no rules.
         assert_eq!(read_ok("[secrets]\n"), CheckedRules::default());
     }
 
@@ -479,7 +473,6 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let resolved = std::fs::canonicalize(&real).unwrap();
-        // A rule that names a link follows it.
         assert_eq!(
             resolve_project(link.to_str().unwrap(), Path::new(HOME)),
             Some(resolved)
@@ -519,7 +512,6 @@ mod tests {
             err,
             CredentialRulesError::AllowWithoutProject { index: 1, .. }
         ));
-        // Ask and deny with no project are fine.
         for action in ["ask", "deny"] {
             let text = text.replace("allow", action);
             read(&text, "policy.toml", Path::new(HOME)).expect(action);
@@ -564,11 +556,9 @@ mod tests {
             place: "t",
             rules: r,
         };
-        // Nothing speaks: ask.
         let d = decide(&[t(&none)], &cred, &p);
         assert_eq!((d.action, d.source), (Ask, Source::Nothing));
         assert_eq!(decide(&[t(&default_allow)], &cred, &p).action, Allow);
-        // The strictest default holds.
         assert_eq!(
             decide(&[t(&default_allow), t(&default_ask)], &cred, &p).action,
             Ask
@@ -577,23 +567,19 @@ mod tests {
             decide(&[t(&default_allow), t(&default_deny)], &cred, &p).action,
             Deny
         );
-        // A default of ask gives way to another table's remembered allow.
         let remembered = table(None, vec![rule(Some("/p"), cred.clone(), Allow)]);
         assert_eq!(
             decide(&[t(&default_ask), t(&remembered)], &cred, &p).action,
             Allow
         );
-        // A default of deny holds against another table's allow.
         assert_eq!(
             decide(&[t(&default_deny), t(&remembered)], &cred, &p).action,
             Deny
         );
-        // A rule of a table is an exception to its own default.
         let exception = table(Some(Deny), vec![rule(Some("/p"), cred.clone(), Ask)]);
         let d = decide(&[t(&exception)], &cred, &p);
         assert_eq!(d.action, Ask);
         assert!(matches!(d.source, Source::Rule { index: 1, .. }));
-        // A rule for another project does not speak, so the default does.
         let elsewhere = table(Some(Deny), vec![rule(Some("/q"), cred.clone(), Allow)]);
         assert_eq!(decide(&[t(&elsewhere)], &cred, &p).action, Deny);
     }
@@ -615,10 +601,8 @@ mod tests {
             rules: &rules,
         };
         assert_eq!(decide(&[t], &narrow, &p).action, Allow);
-        // A wider grant is a new question.
         let d = decide(&[t], &wide, &p);
         assert_eq!((d.action, d.source), (Ask, Source::Nothing));
-        // Scope order does not matter, and a store item is not a variable.
         let two = |a: &str, b: &str| Credential::Broker {
             mode: "user".into(),
             scopes: vec![a.into(), b.into()],
@@ -640,12 +624,10 @@ mod tests {
             rules: r,
         };
         assert_eq!(decide(&[t(&allow_repo)], &cred, &linked).action, Allow);
-        // A separate clone is in no list and asks.
         assert_eq!(
             decide(&[t(&allow_repo)], &cred, &project("/clone")).action,
             Ask
         );
-        // A rule that names the root itself decides before the covering one.
         let deny_one = table(
             None,
             vec![
@@ -662,7 +644,6 @@ mod tests {
             ],
         );
         assert_eq!(decide(&[t(&allow_one)], &cred, &linked).action, Allow);
-        // A deny of another table still holds.
         let other = table(None, vec![rule(Some("/repo"), cred.clone(), Deny)]);
         assert_eq!(
             decide(&[t(&allow_one), t(&other)], &cred, &linked).action,

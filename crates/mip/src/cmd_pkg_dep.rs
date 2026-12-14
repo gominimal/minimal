@@ -92,37 +92,29 @@ pub struct PkgDepArgs {
     pub packages: Vec<String>,
 }
 
-/// Data per node in the package petgraph DiGraph (aka "weight") that identifies
-/// the type of node (BuildSpec, Local, Need, Source) and holds
-/// its related data.
+/// The weight of a node in the package petgraph: its kind and that kind's data.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum NodeData {
-    /// represents a BuildSpec/BuildDecl
     BuildSpec(BuildSpecRef),
-    /// Local is a local file (e.g. build.sh) to go in the sandbox as an input
+    /// A local file (e.g. build.sh) that goes in the sandbox as an input.
     Local {
         full_path: PathBuf,
         filename: String,
         file_hash: blake3::Hash,
     },
-    /// represents something a buildspec needs during build, like Internat access
+    /// Something a buildspec needs during build, like Internet access.
     Need(String),
-    /// represents a source tarball with a url and its hash
     Source(SourceNode),
 }
 
-/// Data per edge in the package petgraph DiGraph
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum EdgeData {
-    /// can link BuildSpec to a BuildSpec, Local or Source input node
     InputDep(InputDepEdge),
-    /// can link a BuildSpec to a BuildSpec runtime dep node
     RuntimeDep(RuntimeDepEdge),
-    /// can link a BuildSpec to a BuildSpec for a prebuilt/bootstrap binary
+    /// Links a BuildSpec to the BuildSpec of its prebuilt/bootstrap binary.
     ReplaceOnCycle,
-    /// can link a BuildSpec to a Need node
     Needs,
-    /// can link a BuildSpec marked with needed_for_* Attr to the Need node it fulfills
+    /// Links a BuildSpec marked with a needed_for_* Attr to the Need node it fulfills.
     Provides,
 }
 
@@ -144,11 +136,10 @@ pub struct InputDepEdge {
 /// links between a BuildSpec the it's runtime dep, with option named outputs
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct RuntimeDepEdge {
-    //// applies if the target node is a BuildSpec
     outputs: SmallVec<[String; 4]>,
 }
 
-/// Link between an BuildSpec an a Source input
+/// A source tarball input: its url and hash.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SourceNode {
     url: String,
@@ -175,9 +166,8 @@ fn add_uniq_node(
     }
 }
 
-/// Returns a perhaps easier to understand and work with petgraph DiGraph derived
-/// from the given [`graph::DepGraph`].  See the [`NodeData`] and [`EdgeData`] types and the
-/// petgraph API docs for how to work with them
+/// Returns a petgraph DiGraph derived from the given [`graph::Graph`], with [`NodeData`] and
+/// [`EdgeData`] as weights.
 fn pgraph_from(graph: &graph::Graph) -> Result<GraphData, Error> {
     let mut pgraph: DiGraph<NodeData, EdgeData> = DiGraph::new();
     let mut processed_nodes = HashMap::new();
@@ -260,8 +250,8 @@ fn pgraph_from(graph: &graph::Graph) -> Result<GraphData, Error> {
             }
         });
 
-        // Runtime deps in the petgraph can only be BuildSpec to BuildSpec
-        // Convert from graph where runtime deps may be BuildSpecRef, Subtree or Hostpatgh
+        // Both runtime dep forms become a BuildSpec to BuildSpec edge. A subset also carries its
+        // outputs.
         bs.runtime_deps.iter().for_each(|rtd| match rtd {
             RuntimeDep::Build(rtd_bsr) => {
                 let (tgt_node_index, _) = add_uniq_node(
@@ -334,7 +324,7 @@ fn pgraph_copy_subset(
     bsname_to_node_index: &HashMap<String, NodeIndex>,
     args: &PkgDepArgs,
 ) -> Result<DiGraph<NodeData, EdgeData>, Error> {
-    // if the listest packages with -p reduce to just those node indices
+    // With packages listed, start from only those nodes.
     let node_indices = if !args.packages.is_empty() {
         args.packages
             .iter()
@@ -365,9 +355,7 @@ fn pgraph_copy_subset(
     Ok(cpy)
 }
 
-/// The walk's fixed inputs and outputs, threaded through every recursive visit
-/// so each call names only the node it is on: the source graph, the CLI
-/// constraints, and the copy being built.
+/// The walk's fixed inputs and output, threaded through every recursive visit.
 struct SubsetCtx<'a> {
     graph: &'a Graph,
     pgraph: &'a DiGraph<NodeData, EdgeData>,
@@ -376,9 +364,7 @@ struct SubsetCtx<'a> {
     copied_nodes: &'a mut HashMap<NodeData, NodeIndex>,
 }
 
-/// Recursive function for traversing the graph and collecting (copying) nodes
-/// and edges that match the criteria given in the CLI args.  Resulting petgraph
-/// is the mutabe cpy output parameter.
+/// Copies the nodes and edges reachable from `node_index` that match the CLI args into `ctx.cpy`.
 fn pgraph_copy_subset_for_node(
     ctx: &mut SubsetCtx<'_>,
     node_index: NodeIndex,
@@ -534,9 +520,7 @@ fn pgraph_copy_subset_for_node(
 
 /// Removes all nodes with no incoming and no outgoing edges from the given graph
 fn prune_edgeless(pgraph: &mut DiGraph<NodeData, EdgeData>) {
-    // retain_nodes removes nodes that don't return true.
-    // Otherwise must use repeated find()s because later node indices
-    // are invalidated when you remove a node
+    // `retain_nodes` is used because removing a node invalidates later node indices.
     pgraph.retain_nodes(|frozen, node_index| {
         frozen
             .edges_directed(node_index, Direction::Incoming)
@@ -649,7 +633,6 @@ fn gen_dot(pgraph: &DiGraph<NodeData, EdgeData>, graph: &Graph) -> Result<(), Er
     println!("  edge [color=gray];");
     println!();
 
-    // print the DOT graph node declarations and build a pkg-name to buildspecref map.
     for node_index in pgraph.node_indices() {
         let node_data = pgraph[node_index].clone();
         let id = node_index.index();
@@ -735,10 +718,8 @@ mod tests {
     use serial_test::serial;
 
     /// `Layer::new_for_test` reads `CARGO_MANIFEST_DIR` at runtime to locate
-    /// `minimal-ncl/minimal.ncl`.  When running tests from the `minimal` crate
-    /// that directory does not exist there, so we redirect the env var to the
-    /// `decode` crate which ships the canonical copy.  All helpers call this
-    /// before invoking `new_for_test`, so the value is always consistent.
+    /// `minimal-ncl/minimal.ncl`. That directory does not exist when tests run from the `minimal`
+    /// crate, so the variable is pointed at the `decode` crate, which ships the canonical copy.
     fn point_to_decode_minimal_ncl() {
         let decode_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../decode")
@@ -752,7 +733,6 @@ mod tests {
         }
     }
 
-    // Builds a graph where 'a' has a single build dep on 'b'.
     fn graph_a_build_dep_b() -> Graph {
         point_to_decode_minimal_ncl();
         let nickel = concat!(
@@ -766,7 +746,6 @@ mod tests {
             .unwrap()
     }
 
-    // Builds a three-node chain: a → b → c (all build deps).
     fn graph_chain_a_b_c() -> Graph {
         point_to_decode_minimal_ncl();
         let nickel = concat!(
@@ -781,7 +760,6 @@ mod tests {
             .unwrap()
     }
 
-    // Builds a graph where 'a' has a runtime dep on 'b'.
     fn graph_a_runtime_dep_b() -> Graph {
         point_to_decode_minimal_ncl();
         let nickel = concat!(
