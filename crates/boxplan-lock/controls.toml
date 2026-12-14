@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-28"]
+runs = ["run-29"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -2724,3 +2724,36 @@ fail_in = ["ids::free_slot"]
 also_in = []
 state = "live"
 edit = [{file = "ids.rs", text = "    let mut slot = 0;", replacement = "    let mut slot = 1;", within = "free_slot"}]
+[[control]]
+id = "status:14"
+module = "status"
+clause = "S4"
+what = "S4: the table reads a launch that never started as its program's exit"
+fail_in = ["status::lemma_a_programs_end_follows_a_start"]
+also_in = []
+state = "live"
+edit = [
+  {file = "status.rs", text = "            End::Unstarted\n        },\n        _ => End::Unstarted,\n    }\n}", replacement = "            End::Unstarted\n        },\n        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        _ => End::Unstarted,\n    }\n}", within = "ended"},
+  {file = "status.rs", text = "        result == ended(launch, first),\n", replacement = "", within = "end"},
+]
+[[control]]
+id = "status:15"
+module = "status"
+clause = "S4"
+what = "S4: the function reads a signal's end as an exit"
+fail_in = ["status::end"]
+also_in = []
+state = "live"
+edit = [{file = "status.rs", text = "            Some(FirstEnd::Signal(signal)) => End::Signalled(signal),\n            None => End::Unrecorded,\n        },\n        Launch::Failed { stage, errno } => {", replacement = "            Some(FirstEnd::Signal(signal)) => End::Exited(signal),\n            None => End::Unrecorded,\n        },\n        Launch::Failed { stage, errno } => {", within = "end"}]
+[[control]]
+id = "status:16"
+module = "status"
+clause = "S4"
+what = "S4: the table and the function alike read a launch that never started as its program's exit"
+fail_in = ["status::end", "status::lemma_a_programs_end_follows_a_start"]
+also_in = []
+state = "live"
+edit = [
+  {file = "status.rs", text = "            End::Unstarted\n        },\n        _ => End::Unstarted,\n    }\n}", replacement = "            End::Unstarted\n        },\n        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        _ => End::Unstarted,\n    }\n}", within = "ended"},
+  {file = "status.rs", text = "        Launch::Expecting(_) | Launch::Ready | Launch::Broken { .. } => End::Unstarted,", replacement = "        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        Launch::Expecting(_) | Launch::Broken { .. } => End::Unstarted,", within = "end"},
+]

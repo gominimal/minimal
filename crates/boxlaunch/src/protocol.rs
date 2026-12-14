@@ -177,6 +177,15 @@ pub enum FirstExit {
     Signal(i32),
 }
 
+impl From<FirstExit> for boxplan::status::FirstEnd {
+    fn from(exit: FirstExit) -> Self {
+        match exit {
+            FirstExit::Code(code) => Self::Code(code),
+            FirstExit::Signal(signal) => Self::Signal(signal),
+        }
+    }
+}
+
 /// How many bytes the record of a [`FirstExit`] has.
 pub const EXIT_RECORD_LEN: usize = 8;
 

@@ -1,5 +1,5 @@
 ==== the plan the crate is read by
-plan 329a2b0f949dfc68a8cb06b269c60e3b7fc6f5f8fb6749a32c32101617c7b730
+plan b7c7c507039204cb00199f92d0cd0df4ef25c8e6cb89474c31df33198b63dbc5
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
@@ -6908,6 +6908,24 @@ source src/status.rs
       | observed(reading_after(events,(count-1)as nat),events[count-1])
       | }
       | }
+=   pub open spec fn ended(launch:Launch,first:Option<FirstEnd>)->End{
+      | match launch{
+      | Launch::Started=>match first{
+      | Some(FirstEnd::Code(code))=>End::Exited(code),
+      | Some(FirstEnd::Signal(signal))=>End::Signalled(signal),
+      | None=>End::Unrecorded,
+      | },
+      | Launch::Failed{stage,errno}=>if stage==Stage::Exec{
+      | End::ExecFailed(errno)
+      | }else{
+      | End::Unstarted
+      | },
+      | _=>End::Unstarted,
+      | }
+      | }
+=   pub open spec fn end_is_the_programs(end:End)->bool{
+      | end is Exited||end is Signalled
+      | }
 =   pub proof fn lemma_a_launch_starts_at_the_first_stage(events:Seq<Event>)
       | ensures
       | Launch::START==Launch::Expecting(Stage::FIRST),
@@ -6949,6 +6967,21 @@ source src/status.rs
       | ensures
       | reading_after(events,to)==reading_after(events,from),
       | decreases to-from,
+      | { proof }
+=   pub proof fn lemma_a_programs_end_follows_a_start(
+      | events:Seq<Event>,
+      | count:nat,
+      | first:Option<FirstEnd>,
+      | )
+      | requires
+      | count<=events.len(),
+      | end_is_the_programs(ended(reading_after(events,count),first)),
+      | ensures
+      | reading_after(events,count)is Started,
+      | first is Some,
+      | count>=8,
+      | clean_prefix(events,7),
+      | events[7]==Event::Closed,
       | { proof }
 = pub enum Stage{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify,derive(Structural))]
     | Cloned,
@@ -7118,9 +7151,44 @@ source src/status.rs
     | result==observed(launch,event),
     | launch_is_final(launch)==>result==launch,
     | ))]
+= pub enum FirstEnd{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
+    | Code(i32),
+    | Signal(i32),
+    | }
+= pub enum End{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
+    | Exited(i32),
+    | Signalled(i32),
+    | ExecFailed(i32),
+    | Unrecorded,
+    | Unstarted,
+    | }
+= pub fn end(launch:Launch,first:Option<FirstEnd>)->End{  @ #[must_use]
+    | match launch{
+    | Launch::Started=>match first{
+    | Some(FirstEnd::Code(code))=>End::Exited(code),
+    | Some(FirstEnd::Signal(signal))=>End::Signalled(signal),
+    | None=>End::Unrecorded,
+    | },
+    | Launch::Failed{stage,errno}=>{
+    | if stage==Stage::Exec{
+    | End::ExecFailed(errno)
+    | }else{
+    | End::Unstarted
+    | }
+    | }
+    | Launch::Expecting(_)|Launch::Ready|Launch::Broken{..}=>End::Unstarted,
+    | }
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | result==ended(launch,first),
+    | end_is_the_programs(result)==>(launch is Started&&first is Some),
+    | ))]
   mod tests{  @ #[cfg(test)]
     | use proptest::prelude::*;
-    | use super::{Event,Launch,RECORD_LEN,RecordError,Stage,StatusRecord,observe};
+    | use super::{
+    | End,Event,FirstEnd,Launch,RECORD_LEN,RecordError,Stage,StatusRecord,end,observe,
+    | };
     | const STAGES:[Stage;7]=[
     | Stage::Cloned,
     | Stage::Mapped,
@@ -7238,6 +7306,33 @@ source src/status.rs
     | }
     | }
     | }
+    | #[test]
+    | fn only_a_started_launch_ends_as_its_program(){
+    | let exited=Some(FirstEnd::Code(7));
+    | let signalled=Some(FirstEnd::Signal(9));
+    | assert_eq!(end(Launch::Started,exited),End::Exited(7));
+    | assert_eq!(end(Launch::Started,signalled),End::Signalled(9));
+    | assert_eq!(end(Launch::Started,None),End::Unrecorded);
+    | let exec=Launch::Failed{
+    | stage:Stage::Exec,
+    | errno:2,
+    | };
+    | assert_eq!(end(exec,exited),End::ExecFailed(2));
+    | let unstarted=[
+    | Launch::START,
+    | Launch::Ready,
+    | Launch::Failed{
+    | stage:Stage::Mounted,
+    | errno:13,
+    | },
+    | Launch::Broken{expecting:None},
+    | ];
+    | for launch in unstarted{
+    | for first in[exited,signalled,None]{
+    | assert_eq!(end(launch,first),End::Unstarted,"{launch:?} {first:?}");
+    | }
+    | }
+    | }
     | fn reading_name(launch:Launch)->String{
     | match launch{
     | Launch::Expecting(stage)=>format!("E{}",stage.tag()),
@@ -7314,7 +7409,7 @@ source src/status.rs
     | }
     | }
   mod kani_proofs{  @ #[cfg(kani)]
-    | use super::{Event,Launch,RECORD_LEN,Stage,StatusRecord,observe};
+    | use super::{End,Event,FirstEnd,Launch,RECORD_LEN,Stage,StatusRecord,end,observe};
     | fn any_stage()->Stage{
     | let tag:u8=kani::any();
     | match Stage::from_tag(tag){
@@ -7419,11 +7514,57 @@ source src/status.rs
     | );
     | }
     | }
+    | #[kani::proof]
+    | #[kani::unwind(10)]
+    | fn a_programs_end_follows_a_start(){
+    | let mut launch=Launch::START;
+    | let mut taken=0;
+    | while taken<9{
+    | launch=observe(launch,any_event());
+    | taken+=1;
+    | }
+    | let kind:u8=kani::any();
+    | kani::assume(kind<3);
+    | let first=if kind==0{
+    | Some(FirstEnd::Code(kani::any()))
+    | }else if kind==1{
+    | Some(FirstEnd::Signal(kani::any()))
+    | }else{
+    | None
+    | };
+    | let read=end(launch,first);
+    | match read{
+    | End::Exited(code)=>{
+    | assert!(launch==Launch::Started&&first==Some(FirstEnd::Code(code)));
+    | }
+    | End::Signalled(signal)=>{
+    | assert!(launch==Launch::Started&&first==Some(FirstEnd::Signal(signal)));
+    | }
+    | End::ExecFailed(errno)=>{
+    | assert!(
+    | launch
+    | ==Launch::Failed{
+    | stage:Stage::Exec,
+    | errno
+    | }
+    | );
+    | }
+    | End::Unrecorded=>assert!(launch==Launch::Started&&first.is_none()),
+    | End::Unstarted=>assert!(launch!=Launch::Started),
+    | }
+    | kani::cover!(matches!(read,End::Exited(_)),"an exit is read");
+    | kani::cover!(matches!(read,End::Signalled(_)),"a signal's end is read");
+    | kani::cover!(matches!(read,End::ExecFailed(_)),"a failed exec is read");
+    | kani::cover!(
+    | matches!(read,End::Unstarted)&&first.is_some(),
+    | "a record of a launch that never started is among those checked"
+    | );
+    | }
     | }
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-28"]
+  runs = ["run-29"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -10074,6 +10215,39 @@ tables ../boxplan-lock/controls.toml
       {file = "status.rs", text = "        Launch::Failed { stage, errno } => Launch::Failed { stage, errno },", replacement = "        Launch::Failed { .. } => Launch::Started,", within = "observe"},
     ]
   [[control]]
+    id = "status:14"
+    module = "status"
+    clause = "S4"
+    what = "S4: the table reads a launch that never started as its program's exit"
+    fail_in = ["status::lemma_a_programs_end_follows_a_start"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "status.rs", text = "            End::Unstarted\n        },\n        _ => End::Unstarted,\n    }\n}", replacement = "            End::Unstarted\n        },\n        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        _ => End::Unstarted,\n    }\n}", within = "ended"},
+      {file = "status.rs", text = "        result == ended(launch, first),\n", replacement = "", within = "end"},
+    ]
+  [[control]]
+    id = "status:15"
+    module = "status"
+    clause = "S4"
+    what = "S4: the function reads a signal's end as an exit"
+    fail_in = ["status::end"]
+    also_in = []
+    state = "live"
+    edit = [{file = "status.rs", text = "            Some(FirstEnd::Signal(signal)) => End::Signalled(signal),\n            None => End::Unrecorded,\n        },\n        Launch::Failed { stage, errno } => {", replacement = "            Some(FirstEnd::Signal(signal)) => End::Exited(signal),\n            None => End::Unrecorded,\n        },\n        Launch::Failed { stage, errno } => {", within = "end"}]
+  [[control]]
+    id = "status:16"
+    module = "status"
+    clause = "S4"
+    what = "S4: the table and the function alike read a launch that never started as its program's exit"
+    fail_in = ["status::end", "status::lemma_a_programs_end_follows_a_start"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "status.rs", text = "            End::Unstarted\n        },\n        _ => End::Unstarted,\n    }\n}", replacement = "            End::Unstarted\n        },\n        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        _ => End::Unstarted,\n    }\n}", within = "ended"},
+      {file = "status.rs", text = "        Launch::Expecting(_) | Launch::Ready | Launch::Broken { .. } => End::Unstarted,", replacement = "        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        Launch::Expecting(_) | Launch::Broken { .. } => End::Unstarted,", within = "end"},
+    ]
+  [[control]]
     id = "status:2"
     module = "status"
     what = "code: a failed stage is read as progress"
@@ -10148,8 +10322,8 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["Stage::from_tag"]
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
-whole 3a56fcf2736de0ad4970d546009f3dd7d428e1c481c223fa3e612582349b2912 ../boxplan-lock/results/run-28.tsv
-whole 27160c4c3e3eebdf5a1de7dfcde4cb9abcbbfd89d3bc00104f69359db1850d85 ../boxplan-lock/refusals.toml
+whole 6ec486f4d74696eed87ccfd519150625d3309442d8bb6b3a5ccd4b025bbe93a5 ../boxplan-lock/results/run-29.tsv
+whole a9cb0374606f3e638f4f905ed5e5751a47d66370472cda0f043ce8cfb048a08f ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
@@ -10285,6 +10459,7 @@ row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::the_ranges
 row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::the_slot_given_is_no_live_boxs
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::every_planned_order_reaches_the_report
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned
+row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_programs_end_follows_a_start
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_record_decodes_from_its_bytes
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_start_means_every_stage_succeeded_in_order
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::accepted_bytes_encode_back_to_themselves
@@ -10314,4 +10489,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 8d849943cc704c369a69479be86a12de687f107b89695d6bd6207eb75b574e3d ../../scripts/verus.sh
+whole 60b82f5f440054fcaf707891c0f5560df3d3450f5417d8dcebe5b105adb41406 ../../scripts/verus.sh

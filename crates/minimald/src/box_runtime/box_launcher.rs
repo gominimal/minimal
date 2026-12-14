@@ -34,7 +34,7 @@ use std::process::ExitStatus;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use boxplan::status::{Launch, Stage};
+use boxplan::status::{End, Launch, Stage};
 
 /// The code hakoniwa gives a container that failed or was signalled, with
 /// no inner exit code. A launcher box's account uses the same one, so the
@@ -154,24 +154,22 @@ pub(crate) fn boxlaunch_exit(
         exit_code: None,
         reason,
     };
-    if reading == Launch::Started {
-        match first {
-            Some(boxlaunch::FirstExit::Code(code)) => {
-                return ExitReason {
-                    code,
-                    exit_code: Some(code),
-                    reason: format!("process({program}) exited with code {code}"),
-                };
-            }
-            Some(boxlaunch::FirstExit::Signal(signal)) => {
-                return ExitReason {
-                    code: 128 + signal,
-                    exit_code: None,
-                    reason: format!("process({program}) received signal {}", signal_name(signal)),
-                };
-            }
-            None => {}
+    match boxplan::status::end(reading, first.map(Into::into)) {
+        End::Exited(code) => {
+            return ExitReason {
+                code,
+                exit_code: Some(code),
+                reason: format!("process({program}) exited with code {code}"),
+            };
         }
+        End::Signalled(signal) => {
+            return ExitReason {
+                code: 128 + signal,
+                exit_code: None,
+                reason: format!("process({program}) received signal {}", signal_name(signal)),
+            };
+        }
+        End::ExecFailed(_) | End::Unrecorded | End::Unstarted => {}
     }
     if let Some(signal) = status.signal() {
         return failure(format!("container received signal {}", signal_name(signal)));

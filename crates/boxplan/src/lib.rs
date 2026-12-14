@@ -137,7 +137,10 @@
 //! * [`status`] — **S1** a status record and its eight bytes correspond one
 //!   to one. **S2** a launch is read as started only after every stage
 //!   reported success, in order, and the channel then closed. **S3** a failed
-//!   or malformed launch is never read as started afterwards.
+//!   or malformed launch is never read as started afterwards. **S4** a box
+//!   that ended is read as its program's exit, or as a signal that ended its
+//!   program, only when its launch was read as started and its supervisor
+//!   recorded that end.
 //!
 //! How each is checked. `ids`, `creds`, `duty`, `fds` (D2 to D7), `net` (N2, N3, N4), `status`, the
 //! parser and the order of `path` (P1, P3, P4) and the planners of `mounts`

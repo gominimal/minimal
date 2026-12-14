@@ -1,4 +1,4 @@
-==== functions of the crate in the account (299: 128 spec, 39 proof, 123 exec, 9 const)
+==== functions of the crate in the account (305: 130 spec, 40 proof, 126 exec, 9 const)
 # path, kind, marks, requirements, guarantees, digest of the statement
   creds::after  exec  -  0 1  325dfd189f440e50
   creds::apply  exec  -  0 1  615f73cb2b819450
@@ -279,11 +279,16 @@
   path::spelling  spec  -  0 0  16d02854079ec810
   path::views  spec  -  0 0  d330e7e3992069cb
   status::clean_prefix  spec  -  0 0  23a6599706df7b0e
+  status::end  exec  -  0 2  6cca034f5ec08bf2
+  status::end_is_the_programs  spec  -  0 0  8d2bc4a3f70d3e8b
+  status::ended  spec  -  0 0  bd589df3cd4d527d
   status::impl 11::clone  exec  -  0 1  7d24b4ca662373eb
   status::impl 25::clone  exec  -  0 1  b18b5a4a934adb48
   status::impl 32::clone  exec  -  0 1  ff57f4d51bc93517
   status::impl 37::START  const  -  0 0  df3733d686788c50
   status::impl 3::clone  exec  -  0 1  e3449e319ad27b96
+  status::impl 40::clone  exec  -  0 1  c7933fe4a924f054
+  status::impl 47::clone  exec  -  0 1  7ff433393616f2a6
   status::impl 8::FIRST  const  -  0 0  23edf9396d98d6b5
   status::impl 8::following  exec  -  0 1  82b950cd1a15a711
   status::impl 8::from_tag  exec  -  0 1  2f83a952cad43346
@@ -292,6 +297,7 @@
   status::launch_is_final  spec  -  0 0  fc89e04808eff591
   status::lemma_a_final_reading_stays  proof  -  2 1  11a8cc2ade5e10fb
   status::lemma_a_launch_starts_at_the_first_stage  proof  -  0 3  ea28f77ba766e7d7
+  status::lemma_a_programs_end_follows_a_start  proof  -  2 5  ec1b2b56bf57a0f8
   status::lemma_a_start_is_honest  proof  -  1 1  1762c1391db337ae
   status::observe  exec  -  0 2  82aaad0448750dcb
   status::observed  spec  -  0 0  cc1498dd9f791ddd
@@ -300,7 +306,7 @@
   status::stage_following  spec  -  0 0  5bbc074254369edb
   status::stage_tag  spec  -  0 0  81147d371d423e4d
 
-==== seen by the verifier and not checked (157)
+==== seen by the verifier and not checked (163)
   creds::impl 13::eq
   creds::impl 14::assert_fields_are_eq
   creds::impl 15::fmt
@@ -455,11 +461,17 @@
   status::impl 30::fmt
   status::impl 35::eq
   status::impl 36::assert_fields_are_eq
+  status::impl 38::fmt
+  status::impl 43::eq
+  status::impl 44::assert_fields_are_eq
+  status::impl 45::fmt
+  status::impl 50::eq
+  status::impl 51::assert_fields_are_eq
   status::impl 6::eq
   status::impl 7::assert_fields_are_eq
   status::impl 9::fmt
 
-==== types of the crate in the account (42): path, digest
+==== types of the crate in the account (44): path, digest
   creds::CredState  781c8574b98f4da3
   creds::DropStep  e02588c4a870842c
   creds::Groups  e74e55b667b976a4
@@ -498,7 +510,9 @@
   net::NetViolation  60529110fb84448a
   path::BoxPath  05a32acb052f83cf
   path::PathError  470b99d8fa1e9816
+  status::End  4bb3255fd7a2ca2d
   status::Event  2d04405c0c0bdd45
+  status::FirstEnd  989194badb959f1c
   status::Launch  3ecbbf1700dcc598
   status::Stage  34ccbca5c7bf5dfe
   status::StatusRecord  3895d50475b41be2
