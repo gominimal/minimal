@@ -12,10 +12,12 @@
 //! patches, which `min` judges against the policy, copy host files into the
 //! box at activation; they are not a live mount.
 //!
-//! A nested `run <task>` that a task's sandbox sends over its environment
-//! channel is judged by [`NestedTaskPatchGate`], set on every context the
-//! daemon builds ([`config_builder`]). That path expands `~/` against the
-//! daemon's own home, not the box's, so it refuses every entry.
+//! A `min task run <task>` typed inside a box runs the task as a process of
+//! that box, and the box mounts no host path for a task. So
+//! [`crate::in_box_task::refusal`] refuses a task that declares any `patch`
+//! entry, under `~/` or not. The daemon sets [`NestedTaskPatchGate`] on every
+//! context it builds ([`config_builder`]), and no path of the daemon asks
+//! that gate.
 
 use std::sync::Arc;
 
