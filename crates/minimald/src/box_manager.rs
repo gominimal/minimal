@@ -1862,7 +1862,11 @@ impl PtyUnstatedRefusal {
 
 impl std::fmt::Display for PtyUnstatedRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The box spec does not set `io.pty_enabled`. No box was created.")
+        f.write_str(
+            "The box spec does not set `io.pty_enabled` to `true` or `false`. \
+             Set it to `true` for a box with a terminal, or to `false` for a box with none. \
+             No box was created.",
+        )
     }
 }
 
@@ -8355,7 +8359,9 @@ mod create_stamp_tests {
             );
             assert_eq!(
                 err.to_string(),
-                "The box spec does not set `io.pty_enabled`. No box was created.",
+                "The box spec does not set `io.pty_enabled` to `true` or `false`. \
+                 Set it to `true` for a box with a terminal, or to `false` for a box with none. \
+                 No box was created.",
                 "{name}"
             );
             // The reply to the client carries the exit code (rpc.rs).

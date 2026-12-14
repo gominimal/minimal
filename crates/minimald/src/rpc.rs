@@ -4871,7 +4871,9 @@ mod admission_refusal_tests {
             } => {
                 assert_eq!(
                     error,
-                    "The box spec does not set `io.pty_enabled`. No box was created."
+                    "The box spec does not set `io.pty_enabled` to `true` or `false`. \
+                     Set it to `true` for a box with a terminal, or to `false` for a box with none. \
+                     No box was created."
                 );
                 assert_eq!(exit_code, Some(3), "{error}");
                 assert_eq!(code, None);
