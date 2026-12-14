@@ -233,6 +233,7 @@ impl Lifetime {
     pub const ACCEPTED: &'static [&'static str] = &["until_complete", "until_stopped"];
 }
 
+<<<<<<< HEAD
 /// Whether a box whose type's built-in root is `root` runs a command when
 /// its spec has no `[execution]`: the reading of a spec stored before
 /// `execution.exec` existed. A task box did, though this release cannot
@@ -243,6 +244,9 @@ pub fn implied_runs_command(root: &str) -> bool {
 }
 
 /// The verb that creates a box: a start or a run (BOX-001, BOX-160).
+=======
+/// The verb that creates a box: a start or a run.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateVerb {
     /// `min box start` and `min session start`: a box with a terminal. It
@@ -318,6 +322,10 @@ impl CreateVerb {
 /// The lifetime a v0 spec stored without `box.lifetime` reads as.
 fn until_complete() -> Lifetime {
     Lifetime::UntilComplete
+}
+
+fn untyped_box_type() -> String {
+    boxes::UNTYPED_BOX_TYPE.to_owned()
 }
 
 /// The network half of a [`BoxSpec`]. It serializes as the `[network]`
@@ -774,7 +782,9 @@ struct SpecDoc {
     v: u32,
     entry: String,
     hooks_enabled: bool,
-    #[serde(rename = "box")]
+    /// Absent from a spec that names no type: the table then has its
+    /// defaults.
+    #[serde(rename = "box", default)]
     box_table: DocBox,
     io: DocIo,
     /// Absent from a v0 spec stored before the table existed. A read then
@@ -854,7 +864,9 @@ macro_rules! kept_fields {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocBox {
-    #[serde(rename = "type")]
+    /// Absent from a spec that names no type, which reads as the built-in
+    /// type `box`, as the daemon admits it.
+    #[serde(rename = "type", default = "untyped_box_type")]
     box_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
@@ -866,6 +878,18 @@ struct DocBox {
     loadout_mode: Option<StoredExport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volumes: Option<StoredExport>,
+}
+
+impl Default for DocBox {
+    fn default() -> Self {
+        Self {
+            box_type: untyped_box_type(),
+            name: None,
+            lifetime: until_complete(),
+            loadout_mode: None,
+            volumes: None,
+        }
+    }
 }
 
 kept_fields!(DocBox, "box", [loadout_mode, volumes]);
@@ -3039,8 +3063,8 @@ mod tests {
         );
         let text = toml::to_string(&spec).unwrap();
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
-        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
-            .expect("the spec names its root");
+        let facts =
+            crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.name, "netsess");
         assert_eq!(facts.root, "session");
 
@@ -3105,8 +3129,16 @@ mod tests {
         assert!(stored.get("type").is_none(), "{stored:?}");
         let text = toml::to_string(&spec).unwrap();
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
-        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
-            .expect("the spec names its root");
+        // A stored spec that names no type reads as the type `box`.
+        let mut untyped = stored.clone();
+        untyped["box"].as_table_mut().unwrap().remove("type");
+        assert_eq!(untyped.clone().try_into::<BoxSpec>().unwrap(), spec);
+        // So does a stored spec with no `box` table.
+        untyped.remove("box");
+        let read = untyped.try_into::<BoxSpec>().unwrap();
+        assert_eq!(read.box_type, boxes::UNTYPED_BOX_TYPE);
+        let facts =
+            crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.name, "box");
         assert_eq!(facts.root, "box");
         assert_eq!(facts.source, crate::projection::TypeSource::Builtin);
@@ -3135,8 +3167,8 @@ mod tests {
         assert_eq!(spec.type_root.as_deref(), Some(boxes::UNTYPED_BOX_TYPE));
         let stored = toml::Table::try_from(&spec).unwrap();
         assert_eq!(stored["type"]["root"].as_str(), Some("box"), "{stored:?}");
-        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
-            .expect("the spec names its root");
+        let facts =
+            crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.root, "box");
         assert_eq!(facts.source, crate::projection::TypeSource::Project);
 
@@ -3209,9 +3241,6 @@ mod tests {
                 "{verb:?} {attributes:?}"
             );
         }
-        assert!(implied_runs_command(boxes::TASK_BOX_TYPE));
-        assert!(!implied_runs_command(boxes::SESSION_BOX_TYPE));
-        assert!(!implied_runs_command(boxes::UNTYPED_BOX_TYPE));
     }
 
     // BOX-160: the interim builder gives a run command on a terminal only

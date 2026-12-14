@@ -139,13 +139,70 @@ impl HostPipes {
     /// The first run did not take the output in time: the host reads it
     /// into the log only, and closes the entrypoint's stdin, which no run
     /// can write now.
-    pub(super) fn first_relay_missed(&mut self, session: &str) {
+    pub(super) fn first_relay_missed(&mut self, box_name: &str) {
         self.first_relay_deadline = None;
         if self.relay.is_none() {
             self.stdin = None;
+<<<<<<< HEAD
             tracing::info!(
                 session,
                 "no task run took the entrypoint's streams; its output goes to the box log only"
+=======
+            // At warn when a run lost its output, so a daemon log that keeps
+            // only warnings says which point the hold counted from. A
+            // released launch that no run asked for lets go by design: info.
+            if self.lapse_is_trouble() {
+                tracing::warn!(
+                    session = box_name,
+                    hold_from = self.hold_from(),
+                    since_build_secs = secs_since(self.built),
+                    since_release_secs = ?self.released.map(secs_since),
+                    since_ask_secs = ?self.asked.map(secs_since),
+                    "no task run took the entrypoint's streams before the hold ended; its output \
+                     goes to the box log only"
+                );
+            } else {
+                tracing::info!(
+                    session = box_name,
+                    hold_from = self.hold_from(),
+                    since_build_secs = secs_since(self.built),
+                    since_release_secs = ?self.released.map(secs_since),
+                    since_ask_secs = ?self.asked.map(secs_since),
+                    "no task run took the entrypoint's streams before the hold ended; its output \
+                     goes to the box log only"
+                );
+            }
+        }
+    }
+
+    /// Says, once the host ends, that it ends with its output still held
+    /// and no run took the streams, so the hold did not run out: a kill
+    /// ended it, or the process ended while the launch had not released
+    /// it. A run that asks for the streams after this finds the host gone.
+    pub(super) fn note_end_untaken(&self, box_name: &str, requested: bool) {
+        if self.taken || self.missed {
+            return;
+        }
+        if self.lapse_is_trouble() {
+            tracing::warn!(
+                session = box_name,
+                requested,
+                hold_from = self.hold_from(),
+                since_build_secs = secs_since(self.built),
+                since_release_secs = ?self.released.map(secs_since),
+                since_ask_secs = ?self.asked.map(secs_since),
+                "the box's host ends before any task run took the entrypoint's streams"
+            );
+        } else {
+            tracing::info!(
+                session = box_name,
+                requested,
+                hold_from = self.hold_from(),
+                since_build_secs = secs_since(self.built),
+                since_release_secs = ?self.released.map(secs_since),
+                since_ask_secs = ?self.asked.map(secs_since),
+                "the box's host ends before any task run took the entrypoint's streams"
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
             );
         }
     }

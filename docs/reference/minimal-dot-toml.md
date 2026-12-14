@@ -444,8 +444,9 @@ among them. So `min session start` starts an entry whose type extends
 `session`, and `min task run` runs an entry whose type extends `task`.
 A task's box takes the `packages`, the `network` keys and the `env_vars`
 of every layer the task expands from, `[defaults]` included, as a session
-box does. Put a key meant only for sessions in `[defaults.session]`. A
-task's box takes its
+box does. No box applies `network.dynamic_ingress` from the file: only the
+`--dynamic-ingress` flag sets that stance. Put a key meant only for sessions
+in `[defaults.session]`. A task's box takes its
 [`timeout`](#timeout), `exec_enabled` and `hooks_on_resume` from every layer
 the task expands from, `[defaults]` included, and the task's own table wins.
 A `lifetime` other than `until_complete` in any of those layers refuses the

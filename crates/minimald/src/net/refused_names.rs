@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use boxes::SessionId;
+use boxes::BoxId;
 
 /// The most names one box keeps.
 pub(crate) const NAMES_PER_BOX: usize = 32;
@@ -137,9 +137,10 @@ impl RefusedNameLog {
 }
 
 /// Every box's record, by box id.
-static LOGS: LazyLock<Mutex<HashMap<SessionId, Arc<RefusedNameLog>>>> =
+static LOGS: LazyLock<Mutex<HashMap<BoxId, Arc<RefusedNameLog>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+<<<<<<< HEAD
 /// The record of box `id`, made when the box has none. A box's relay that
 /// attaches again (a restart) gets the record it had.
 ///
@@ -149,6 +150,11 @@ static LOGS: LazyLock<Mutex<HashMap<SessionId, Arc<RefusedNameLog>>>> =
 /// [`refused_names_of`] finds it. Only the records of boxes whose relay has
 /// ended count against the bound.
 pub(crate) fn log_for(id: SessionId) -> Arc<RefusedNameLog> {
+=======
+/// The record of box `id`, created if absent. Past [`BOXES_TRACKED`] records, the oldest
+/// record no live gate holds is forgotten.
+pub(crate) fn log_for(id: BoxId) -> Arc<RefusedNameLog> {
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     let mut logs = LOGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -159,12 +165,20 @@ pub(crate) fn log_for(id: SessionId) -> Arc<RefusedNameLog> {
     Arc::clone(logs.entry(id).or_default())
 }
 
+<<<<<<< HEAD
 /// Forgets the records no live gate holds, the oldest last refusal first,
 /// until fewer than `bound` of them are left. A record a gate still holds (a
 /// strong count above the map's own) is never forgotten, and does not count
 /// against `bound`.
 fn evict_past_bound(logs: &mut HashMap<SessionId, Arc<RefusedNameLog>>, bound: usize) {
     let ended = |logs: &HashMap<SessionId, Arc<RefusedNameLog>>| {
+=======
+/// Forgets records no live gate holds, oldest last refusal first, until fewer than `bound`
+/// are left. A held record (strong count above the map's own) is never forgotten and does
+/// not count against `bound`.
+fn evict_past_bound(logs: &mut HashMap<BoxId, Arc<RefusedNameLog>>, bound: usize) {
+    let ended = |logs: &HashMap<BoxId, Arc<RefusedNameLog>>| {
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
         logs.values()
             .filter(|log| Arc::strong_count(log) == 1)
             .count()
@@ -185,9 +199,14 @@ fn evict_past_bound(logs: &mut HashMap<SessionId, Arc<RefusedNameLog>>, bound: u
     }
 }
 
+<<<<<<< HEAD
 /// The refused names of box `id`, the most recent first, and how many names
 /// are no longer kept. Empty for a box the daemon holds no record for.
 pub(crate) fn refused_names_of(id: SessionId) -> (Vec<minimald_rpc::RefusedName>, u64) {
+=======
+/// The refused names of box `id`, most recent first, and how many were dropped.
+pub(crate) fn refused_names_of(id: BoxId) -> (Vec<minimald_rpc::RefusedName>, u64) {
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     let log = LOGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -210,10 +229,10 @@ mod tests {
     /// still found.
     #[test]
     fn a_live_boxs_record_is_never_forgotten() {
-        let mut logs: HashMap<SessionId, Arc<RefusedNameLog>> = HashMap::new();
-        let live = SessionId::mint();
+        let mut logs: HashMap<BoxId, Arc<RefusedNameLog>> = HashMap::new();
+        let live = BoxId::mint();
         let gate = Arc::clone(logs.entry(live).or_default());
-        let ended = SessionId::mint();
+        let ended = BoxId::mint();
         logs.entry(ended)
             .or_default()
             .record("old.example.com", "A", 50);
@@ -303,8 +322,8 @@ mod tests {
     /// that wrote it: a second attach of the box reads the same record.
     #[test]
     fn refused_names_are_kept_by_box_id() {
-        let id = SessionId::mint();
-        let other = SessionId::mint();
+        let id = BoxId::mint();
+        let other = BoxId::mint();
         log_for(id).record("blocked.example.com", "A", 42);
         let (rows, _) = refused_names_of(id);
         assert_eq!(rows.len(), 1);

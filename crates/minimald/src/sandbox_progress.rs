@@ -1,7 +1,7 @@
 //! One-line progress for the in-sandbox `min` helper.
 //!
 //! The helper speaks a line protocol (`msg:`, `set_env:`, `error:`). A fetch
-//! already records byte progress on the session [`OpTracker`], but the helper
+//! already records byte progress on the box [`OpTracker`], but the helper
 //! can only redraw a single line, so this paints that tree as one `bar:` line
 //! the helper reprints in place. An empty `bar:` tells the helper to clear the
 //! row. Byte fetches win over status rows: several packages downloading at
@@ -24,7 +24,7 @@ const BAR_WIDTH: usize = 16;
 /// chunk; painting each one would flood the socket.
 const PAINT_INTERVAL: Duration = Duration::from_millis(80);
 
-/// Drives `bar:` lines from a session operation tree.
+/// Drives `bar:` lines from a box operation tree.
 ///
 /// A missing tracker means this install has nothing to paint; [`refresh`] is a
 /// no-op and the helper keeps the one-shot `msg:` lines.
@@ -224,7 +224,7 @@ fn record_fetch(record: &FetchRecord, scope: Option<&HashSet<String>>, op: &Oper
 /// its leaf — that asked for the fetch it survived to make.
 pub(crate) struct FetchRecord {
     /// The requesting box, named the way the tree names it: its leaf's own
-    /// name when the host placed it in one, else the session's name.
+    /// name when the host placed it in one, else the box's name.
     pub(crate) box_id: String,
     /// The leaf the daemon's own fetches are recorded as leaving from, where
     /// this daemon stands in one; `None` where it does not — the record's

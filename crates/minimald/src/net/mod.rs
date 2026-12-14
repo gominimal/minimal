@@ -631,10 +631,15 @@ pub struct SwitchClient {
 /// One box's lease and the declared forwards a native finalize bound toward
 /// it, before any attach ([`SwitchClient::draw_for_activation`]).
 struct ActivationBind {
+<<<<<<< HEAD
     /// The box the lease was drawn for.
     session: boxes::SessionId,
     /// The lease. It counts as one attach from the draw on, so the switch
     /// runs while the forwards stand.
+=======
+    box_id: boxes::BoxId,
+    /// Counts as one attach from the draw on.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     lease: PtaskLease,
     /// The declared forwards bound toward the lease.
     forwards: Vec<policy::PortForwarder>,
@@ -649,7 +654,7 @@ struct ActivationBind {
 impl std::fmt::Debug for ActivationBind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActivationBind")
-            .field("session", &self.session)
+            .field("session", &self.box_id)
             .field("lease", &self.lease)
             .field("forwards", &self.forwards.len())
             .field("claimed", &self.claimed)
@@ -1019,22 +1024,27 @@ impl SwitchClient {
         Err(NetError::TaskSlotsBusy { slots: slots.len() })
     }
 
+<<<<<<< HEAD
     /// Attaches a box whose creator handed it no switch address. The lease
     /// a native finalize drew for `session` is taken when one stands
     /// ([`Self::draw_for_activation`]). Otherwise this draws, as
     /// [`Self::attach`] does.
+=======
+    /// Attaches a box that was handed no switch address. It takes the lease
+    /// [`Self::draw_for_activation`] drew for `box_id` when one stands, else draws.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     ///
     /// # Errors
     ///
     /// As [`Self::attach`].
     pub async fn attach_drawn(
         &mut self,
-        session: Option<boxes::SessionId>,
+        box_id: Option<boxes::BoxId>,
     ) -> Result<AttachResult, NetError> {
-        if let Some(index) = session.and_then(|session| {
+        if let Some(index) = box_id.and_then(|box_id| {
             self.activation_binds
                 .iter()
-                .position(|bind| !bind.claimed && bind.session == session)
+                .position(|bind| !bind.claimed && bind.box_id == box_id)
         }) {
             return self.claim_activation_lease(index).await;
         }
@@ -1058,7 +1068,7 @@ impl SwitchClient {
         if bind.spawn != spawns && !bind.forwards.is_empty() {
             tracing::warn!(
                 ip = %lease.ip,
-                session_id = %bind.session,
+                session_id = %bind.box_id,
                 forwards = bind.forwards.len(),
                 "the switch restarted after the box's activation; \
                  the attach binds its declared ports again"
@@ -1068,7 +1078,7 @@ impl SwitchClient {
         tracing::info!(
             ip = %lease.ip,
             epoch = lease.epoch,
-            session_id = %bind.session,
+            session_id = %bind.box_id,
             forwards = bind.forwards.len(),
             attached = self.attached,
             "attached OwnIp PTask to gvproxy switch at the lease its activation drew"
@@ -1077,22 +1087,31 @@ impl SwitchClient {
         Ok(AttachResult { lease, exit_signal })
     }
 
+<<<<<<< HEAD
     /// The lease a finalize drew for `session` before any attach, while
     /// one stands.
+=======
+    /// The lease drawn for `box_id` before any attach, while one stands.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     #[must_use]
-    pub fn activation_lease(&self, session: boxes::SessionId) -> Option<PtaskLease> {
+    pub fn activation_lease(&self, box_id: boxes::BoxId) -> Option<PtaskLease> {
         self.activation_binds
             .iter()
-            .find(|bind| bind.session == session)
+            .find(|bind| bind.box_id == box_id)
             .map(|bind| bind.lease)
     }
 
+<<<<<<< HEAD
     /// Draws `session`'s lease when a native finalize binds its declared
     /// forwards, before the box's first attach: at `handed` when the
     /// creator handed the box a switch address, else from the daemon's
     /// reserve. The switch starts, and the lease counts as an attach, so
     /// the forwards bound toward it stand until the box's first attach
     /// takes the lease or its stop releases it.
+=======
+    /// Draws `box_id`'s lease before its first attach, at `handed` or else from the
+    /// reserve. The switch starts and the lease counts as an attach.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     ///
     /// # Errors
     ///
@@ -1100,7 +1119,7 @@ impl SwitchClient {
     /// switch that then cannot start is released.
     pub async fn draw_for_activation(
         &mut self,
-        session: boxes::SessionId,
+        box_id: boxes::BoxId,
         handed: Option<Ipv4Addr>,
     ) -> Result<PtaskLease, NetError> {
         let lease = match handed {
@@ -1122,12 +1141,12 @@ impl SwitchClient {
         tracing::info!(
             ip = %lease.ip,
             epoch = lease.epoch,
-            session_id = %session,
+            session_id = %box_id,
             attached = self.attached,
             "drew a box's switch lease at its activation"
         );
         self.activation_binds.push(ActivationBind {
-            session,
+            box_id,
             lease,
             forwards: Vec::new(),
             claimed: false,
@@ -1136,17 +1155,21 @@ impl SwitchClient {
         Ok(lease)
     }
 
+<<<<<<< HEAD
     /// Keeps the declared forwards a finalize bound toward `session`'s
     /// activation lease, for the box's first attach to take.
+=======
+    /// Keeps the forwards bound toward `box_id`'s activation lease for its first attach.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     pub(crate) fn record_activation_forwards(
         &mut self,
-        session: boxes::SessionId,
+        box_id: boxes::BoxId,
         forwards: Vec<policy::PortForwarder>,
     ) {
         if let Some(bind) = self
             .activation_binds
             .iter_mut()
-            .find(|bind| bind.session == session)
+            .find(|bind| bind.box_id == box_id)
         {
             bind.forwards.extend(forwards);
         }
@@ -1165,18 +1188,23 @@ impl SwitchClient {
         Some(self.activation_binds.remove(index).forwards)
     }
 
+<<<<<<< HEAD
     /// Takes `session`'s activation lease and its forwards when no attach
     /// took them: the box stopped, or its finalize failed. The caller
     /// unbinds the forwards, then gives the lease back with
     /// [`Self::detach`].
+=======
+    /// Takes `box_id`'s activation lease and forwards when no attach took them. The caller
+    /// unbinds the forwards, then gives the lease back with [`Self::detach`].
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     pub(crate) fn release_activation_bind(
         &mut self,
-        session: boxes::SessionId,
+        box_id: boxes::BoxId,
     ) -> Option<(PtaskLease, Vec<policy::PortForwarder>)> {
         let index = self
             .activation_binds
             .iter()
-            .position(|bind| !bind.claimed && bind.session == session)?;
+            .position(|bind| !bind.claimed && bind.box_id == box_id)?;
         let bind = self.activation_binds.remove(index);
         Some((bind.lease, bind.forwards))
     }

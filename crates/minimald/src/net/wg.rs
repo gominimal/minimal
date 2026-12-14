@@ -559,6 +559,7 @@ async fn handle_inbound(
     datagram: &[u8],
     tunnel_sink: &mpsc::Sender<Vec<u8>>,
 ) {
+<<<<<<< HEAD
     // Try each candidate peer in priority order until one authenticates the
     // datagram. boringtun returns `TunnResult::Err` when the datagram does not
     // belong to a peer's session, so a clean `Err` on the first `decapsulate`
@@ -569,6 +570,11 @@ async fn handle_inbound(
     // still be matched, instead of stopping at the single first candidate. Each
     // datagram is decapsulated exactly once for the owning peer (the prior
     // `Err` probes leave no lasting session state and never consume it).
+=======
+    // boringtun returns `TunnResult::Err` from the first `decapsulate` when the datagram does
+    // not belong to the peer's box, and the failed probe leaves no box state. Any other
+    // result means this peer owns the datagram.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     let mut buf = vec![0u8; MAX_DATAGRAM];
     for idx in route_candidates(peers, src) {
         let mut result = peers[idx]

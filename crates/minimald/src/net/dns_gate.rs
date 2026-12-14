@@ -400,6 +400,7 @@ pub(crate) struct DnsGate {
     /// same reason as [`Self::window`]: the release of an idle flow cannot
     /// be observed in a test that would have to wait a day for it.
     flow_idle_cap: Duration,
+<<<<<<< HEAD
     /// The box's switch IP: the `switch_addr` of this gate's debug lines,
     /// the R2.7 refusal warning's `session_id`, and the limiter's key.
     label: String,
@@ -409,6 +410,13 @@ pub(crate) struct DnsGate {
     /// alone, this gate's refusals by rule and name
     /// ([`PolicyWarnLimiter::warn_dns_refusal`]). The refusal warning for an
     /// unmatched name does not use it: see [`Self::refused`].
+=======
+    /// The box's switch IP: the `switch_addr` and `box_id` of log lines and the limiter's key.
+    label: String,
+    /// The box's limiter, shared with the frame-drop warnings. Drops key their rate limit by rule alone, this
+    /// gate's refusals by rule and name ([`PolicyWarnLimiter::warn_dns_refusal`]). The refusal warning for an
+    /// unmatched name does not use it.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     limiter: Arc<PolicyWarnLimiter>,
     /// The refusal warning's window (NET-141): each refused name is logged
     /// once a window, up to a bound of names per box.

@@ -5417,7 +5417,7 @@ mod tests {
         registry
             .write()
             .unwrap()
-            .register_host_net(boxes::SessionId::nil(), "denybox");
+            .register_host_net(boxes::BoxId::nil(), "denybox");
         let router = crate::net::proxy::Router::new(
             std::sync::Arc::clone(&registry),
             crate::net::switch::proxied_request_verdict,

@@ -2333,7 +2333,7 @@ mod tests {
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
         for name in names {
-            minimald::test_harness::create_configured_session(
+            minimald::test_harness::create_configured_box(
                 &mut daemon,
                 name,
                 project.path().to_str().unwrap(),
@@ -2484,7 +2484,7 @@ mod tests {
         );
         assert!(out.is_empty(), "no stop line: {out:?}");
 
-        let materializing = minimald::test_harness::create_unfinalized_session(
+        let materializing = minimald::test_harness::create_unfinalized_box(
             &mut daemon,
             "big",
             project.path().to_str().unwrap(),
@@ -2505,7 +2505,7 @@ mod tests {
             Some("materializing")
         );
 
-        minimald::test_harness::finalize_configured_session(&mut daemon, materializing).await;
+        minimald::test_harness::finalize_configured_box(&mut daemon, materializing).await;
         assert_eq!(
             listed_state(&mut client, "big").await.as_deref(),
             Some("running")

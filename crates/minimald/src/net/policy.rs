@@ -207,6 +207,7 @@ impl ExposedMapping {
     }
 }
 
+<<<<<<< HEAD
 /// A declared port's forwarder, owned by the daemon (NET-121): the mapping the
 /// switch bound for it, the internal port it forwards to, and — when the box
 /// carries a session gate — that gate, which the forwarder's own
@@ -216,6 +217,13 @@ impl ExposedMapping {
 /// then the connections that forward accepted, so the host-side ends of a
 /// revoked port's connections close with it, while a sibling forward to the
 /// same internal port keeps its own (NET-017).
+=======
+/// A declared port's forwarder, owned by the daemon, with the box gate that
+/// [`revoke`](Self::revoke) drives when the box has one. `revoke` refuses the port at
+/// the relay's ingress legs, terminates the gate's connections, then unexposes. The
+/// switch's unexpose closes the forward's listener and the connections it accepted,
+/// and leaves a sibling forward to the same internal port alone.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
 #[derive(Clone)]
 pub struct PortForwarder {
     mapping: ExposedMapping,
@@ -1748,10 +1756,16 @@ struct DnsRecord {
     ip: String,
 }
 
+<<<<<<< HEAD
 /// Registers the PTask's box name `<session_name>` — with the deprecated
 /// three-label form `<session_name>.<host_id>` beside it (NET-002) — in
 /// gvproxy's `min.internal.` DNS zone, pointing at its current switch lease
 /// (finding #3 / UC6).
+=======
+/// Registers the box name `<box_name>`, and the deprecated three-label
+/// `<box_name>.<host_id>`, in gvproxy's `min.internal.` DNS zone at the box's
+/// current switch lease.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
 ///
 /// gvproxy's resolver is the switch gateway (`100.64.0.1`) that every own-IP
 /// sandbox's `resolv.conf` already targets, so this makes a PTask's
@@ -1766,17 +1780,18 @@ struct DnsRecord {
 pub async fn register_dns_name(
     control: &ControlChannel,
     host_id: &str,
-    session_name: &str,
+    box_name: &str,
     lease_ip: Ipv4Addr,
 ) -> io::Result<()> {
     post_json(
         control,
         "/services/dns/add",
-        &dns_add_body(host_id, session_name, lease_ip),
+        &dns_add_body(host_id, box_name, lease_ip),
     )
     .await
 }
 
+<<<<<<< HEAD
 /// Builds the `/services/dns/add` zone body for a PTask. Split out so the exact
 /// wire shape (trailing-dot zone, lowercased label, dotted-quad IP) is unit-testable
 /// without a live gvproxy. It carries both names the zone answers for: the
@@ -1784,15 +1799,20 @@ pub async fn register_dns_name(
 /// form `<session>.<host-id>` beside it (NET-002, answered for one release) —
 /// both pointing at the same lease.
 fn dns_add_body(host_id: &str, session_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
+=======
+/// Builds the `/services/dns/add` body: the box name and the deprecated three-label form, both at
+/// the same lease.
+fn dns_add_body(host_id: &str, box_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     DnsZone {
         name: format!("{}.", crate::net::dns::HOSTNAME_SUFFIX),
         records: vec![
             DnsRecord {
-                name: session_name.to_ascii_lowercase(),
+                name: box_name.to_ascii_lowercase(),
                 ip: lease_ip.to_string(),
             },
             DnsRecord {
-                name: format!("{session_name}.{host_id}").to_ascii_lowercase(),
+                name: format!("{box_name}.{host_id}").to_ascii_lowercase(),
                 ip: lease_ip.to_string(),
             },
         ],
@@ -2205,6 +2225,7 @@ impl fmt::Display for Proto {
     }
 }
 
+<<<<<<< HEAD
 /// Rate-limited emitter plumbing for policy-violation warnings (R2.7).
 ///
 /// The rate limit is keyed by **box and rule** (NET-062: "first drop per
@@ -2216,19 +2237,31 @@ impl fmt::Display for Proto {
 /// that a DNS refusal adds the refused name to its key
 /// ([`warn_dns_refusal`](Self::warn_dns_refusal)), because its requirement
 /// is the name and the answer per refusal.
+=======
+/// Rate-limited emitter for policy-violation warnings, keyed by box and rule: one box's
+/// flood never silences another box's drop, and a box hitting several rules in a minute
+/// is heard once per rule. The relay's egress enforcement and its ingress counterpart
+/// share one limiter per box gate. A DNS refusal adds the refused name to its key
+/// ([`warn_dns_refusal`](Self::warn_dns_refusal)).
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
 #[derive(Debug, Default)]
 pub struct PolicyWarnLimiter {
     last: Mutex<HashMap<String, HashMap<String, Instant>>>,
 }
 
+<<<<<<< HEAD
 /// Who a violation line is about: the box's switch address, the
 /// `session_id` the line and the rate limit are keyed on, and the box's own
 /// name when the gate has one (`None` for a gate built with none). The
 /// address means nothing once the box is gone, so a reader gets the name
 /// beside it (gominimal/inbox#1228).
+=======
+/// Who a violation line is about: the `box_id` the line and the rate limit are
+/// keyed on, and the box's name when the gate has one.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
 #[derive(Debug, Clone, Copy)]
 pub struct Offender<'a> {
-    pub session_id: &'a str,
+    pub box_id: &'a str,
     pub box_name: Option<&'a str>,
 }
 
@@ -2239,17 +2272,23 @@ impl PolicyWarnLimiter {
         Self::default()
     }
 
+<<<<<<< HEAD
     /// Whether enough time has elapsed since the last emission for `session_id`
     /// under `rule` to warn again at `now`, recording `now` as that pair's last
     /// emission when it returns `true`.
     ///
     /// Split from [`warn`](Self::warn) so the rate-limit decision is testable
     /// without a real clock or a `tracing` subscriber.
+=======
+    /// Whether enough time has passed since the last emission for `box_id` under
+    /// `rule` to warn at `now`, recording `now` when it returns `true`. Split from
+    /// [`warn`](Self::warn) so the decision is testable without a clock or subscriber.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     #[must_use]
-    pub fn should_warn_at(&self, session_id: &str, rule: &str, now: Instant) -> bool {
+    pub fn should_warn_at(&self, box_id: &str, rule: &str, now: Instant) -> bool {
         let mut last = self.last.lock().expect("PolicyWarnLimiter mutex poisoned");
-        let Some(emit) = last.get_mut(session_id) else {
-            last.entry(session_id.to_string())
+        let Some(emit) = last.get_mut(box_id) else {
+            last.entry(box_id.to_string())
                 .or_default()
                 .insert(rule.to_string(), now);
             return true;
@@ -2282,14 +2321,11 @@ impl PolicyWarnLimiter {
         dst_port: Option<u16>,
         rule_matched: &str,
     ) -> bool {
-        let Offender {
-            session_id,
-            box_name,
-        } = offender;
-        if self.should_warn_at(session_id, rule_matched, Instant::now()) {
+        let Offender { box_id, box_name } = offender;
+        if self.should_warn_at(box_id, rule_matched, Instant::now()) {
             let remote_addr = remote_addr.map_or_else(|| "none".to_string(), |a| a.to_string());
             tracing::warn!(
-                session_id,
+                session_id = box_id,
                 box = box_name,
                 %direction,
                 %remote_addr,
@@ -2318,15 +2354,15 @@ impl PolicyWarnLimiter {
     /// from both, and the `rule_matched` field it logs is the rule alone.
     pub fn warn_dns_refusal(
         &self,
-        session_id: &str,
+        box_id: &str,
         name: &str,
         answer: Ipv4Addr,
         rule_matched: &str,
     ) -> bool {
         let key = format!("{rule_matched}:{name}");
-        if self.should_warn_at(session_id, &key, Instant::now()) {
+        if self.should_warn_at(box_id, &key, Instant::now()) {
             tracing::warn!(
-                session_id,
+                session_id = box_id,
                 name,
                 %answer,
                 rule_matched,
@@ -2803,7 +2839,7 @@ mod tests {
             .filter(|&dst_port| {
                 limiter.warn(
                     Offender {
-                        session_id: "box",
+                        box_id: "box",
                         box_name: Some("b"),
                     },
                     Direction::Ingress,
@@ -3872,8 +3908,12 @@ mod tests {
         };
         use super::forwarder_probe::spawn_forwarder_answering;
 
+<<<<<<< HEAD
         /// A declared forwarder bound at `local`, as `apply_ingress` builds
         /// one, with no session gate behind it.
+=======
+        /// A declared forwarder bound at `local` with no box gate behind it.
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
         pub(super) fn declared_at(local: &str) -> PortForwarder {
             PortForwarder {
                 mapping: ExposedMapping {

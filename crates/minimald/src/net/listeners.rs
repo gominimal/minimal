@@ -160,6 +160,7 @@ const WITHDRAW_PASSES: usize = 3;
 /// never one per poll — while never being given up on.
 const PUBLISH_RETRY_CAP: Duration = Duration::from_secs(30);
 
+<<<<<<< HEAD
 /// The one deadline every attempt of an *admitted*-port report shares: the
 /// VM host daemon answers a report from memory, so a report that outlives
 /// this is a host that is not answering. The publish waiting on it holds
@@ -167,6 +168,11 @@ const PUBLISH_RETRY_CAP: Duration = Duration::from_secs(30);
 /// dials, the reply waits and the backoffs between them — and each attempt
 /// gets an equal share of it ([`attempt_deadline`]), so a reply that never
 /// arrives still leaves the later attempts their turn.
+=======
+/// The deadline shared by every attempt of an admitted-port report. The publish holds the box's
+/// actor while it waits, so the bound covers the dials, reply waits and backoffs, and each attempt
+/// gets an equal share ([`attempt_deadline`]).
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
 const REPORT_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How long the VM host daemon has to open a build grant: it reads the
@@ -396,7 +402,7 @@ pub(crate) enum BuildGrantAnswer {
 /// box's own rules, the narrower reach.
 pub(crate) async fn open_build_grant(
     control: &ControlChannel,
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     spec_hash: &str,
 ) -> BuildGrantAnswer {
     let Some(channel) = box_report_channel(control) else {
@@ -404,7 +410,7 @@ pub(crate) async fn open_build_grant(
     };
     let request =
         minimald_rpc::BoxControlRequest::OpenBuildGrant(minimald_rpc::OpenBuildGrantRequest {
-            session_id,
+            session_id: box_id,
             spec_hash: spec_hash.to_string(),
         });
     let deadline = tokio::time::Instant::now() + BUILD_GRANT_DEADLINE;
@@ -434,11 +440,15 @@ pub(crate) async fn close_build_grant(control: &ControlChannel, grant_row: &str)
     signal_build_grants(control, &request).await;
 }
 
+<<<<<<< HEAD
 /// Tells the VM host daemon a box is gone, so its table ends.
 pub(crate) async fn drop_build_table(control: &ControlChannel, session_id: boxes::SessionId) {
+=======
+pub(crate) async fn drop_build_table(control: &ControlChannel, box_id: boxes::BoxId) {
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
     let request =
         minimald_rpc::BoxControlRequest::DropBuildTable(minimald_rpc::DropBuildTableRequest {
-            session_id,
+            session_id: box_id,
         });
     signal_build_grants(control, &request).await;
 }
@@ -515,14 +525,14 @@ pub(crate) async fn host_row_standing(
 pub(crate) async fn build_row_standing(
     control: &ControlChannel,
     task_address: Ipv4Addr,
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
 ) -> Option<bool> {
     row_standing_read(
         control,
         minimald_rpc::RowStandingRequest {
             switch_address: task_address,
             box_id: None,
-            build_row_of: Some(session_id),
+            build_row_of: Some(box_id),
         },
     )
     .await
@@ -1218,10 +1228,14 @@ pub struct ListenPlan {
     /// and the close hands the port over. `None` when the launch carried
     /// no reporter: a box with no registry behind it records nothing.
     hostnames: Option<Arc<RwLock<crate::net::dns::HostnameRegistry>>>,
+<<<<<<< HEAD
     /// The stable id the holds are recorded under (NET-129): the box's
     /// own id, keying the registry's holder table exactly as its declared
     /// publish does.
     session_id: boxes::SessionId,
+=======
+    box_id: boxes::BoxId,
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
 }
 
 impl ListenPlan {
@@ -1248,7 +1262,7 @@ impl ListenPlan {
         publications: BoxPublications,
         state_dir: PathBuf,
         hostnames: Option<Arc<RwLock<crate::net::dns::HostnameRegistry>>>,
-        session_id: boxes::SessionId,
+        box_id: boxes::BoxId,
     ) -> Self {
         Self {
             box_name,
@@ -1259,7 +1273,7 @@ impl ListenPlan {
             publications,
             state_dir,
             hostnames,
-            session_id,
+            box_id,
         }
     }
 
@@ -1276,7 +1290,7 @@ impl ListenPlan {
         registry
             .write()
             .expect("hostname registry lock poisoned")
-            .record_dynamic_hold(self.session_id, address, port);
+            .record_dynamic_hold(self.box_id, address, port);
     }
 
     /// Releases the hold [`Self::record_dynamic_hold`] recorded — the
@@ -1298,7 +1312,7 @@ impl ListenPlan {
         registry
             .write()
             .expect("hostname registry lock poisoned")
-            .release_dynamic_hold(self.session_id, address, port)
+            .release_dynamic_hold(self.box_id, address, port)
     }
 
     /// The address the hostname registry publishes the box at now
@@ -1310,14 +1324,19 @@ impl ListenPlan {
             registry
                 .read()
                 .expect("hostname registry lock poisoned")
-                .published_own_address(self.session_id)
+                .published_own_address(self.box_id)
         })
     }
 
+<<<<<<< HEAD
     /// The box holding `port` at the plan's published address of record
     /// (NET-129), declared or dynamic. `None` when nobody holds it, or the
     /// launch carried no registry.
     fn holder_at_published(&self, port: u16) -> Option<boxes::SessionId> {
+=======
+    /// The box holding `port` at the plan's published address, declared or dynamic.
+    fn holder_at_published(&self, port: u16) -> Option<boxes::BoxId> {
+>>>>>>> c21394f (refactor(minimald,minimal,mfile): admit a create from its spec, not from the creating verb (#4268))
         self.hostnames.as_ref().and_then(|registry| {
             registry
                 .read()
@@ -1336,8 +1355,8 @@ impl ListenPlan {
             return Vec::new();
         };
         let mut registry = registry.write().expect("hostname registry lock poisoned");
-        let hand_overs = registry.release_dynamic_hold(self.session_id, from, port);
-        registry.record_dynamic_hold(self.session_id, self.published, port);
+        let hand_overs = registry.release_dynamic_hold(self.box_id, from, port);
+        registry.record_dynamic_hold(self.box_id, self.published, port);
         hand_overs
     }
 }
@@ -2124,7 +2143,7 @@ impl WatchState {
         // box to is shared, and a stopped box's hold stands there with no
         // forward behind it.
         if let Some(holder) = self.plan.holder_at_published(port)
-            && holder != self.plan.session_id
+            && holder != self.plan.box_id
         {
             if self.reported_move_failures.insert(port) {
                 tracing::info!(
@@ -4008,7 +4027,7 @@ mod tests {
         policy: &boxes::BoxPolicy,
         leader: Leader,
     ) -> (ListenWatcher, Arc<BoxGate>) {
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             policy,
@@ -4025,7 +4044,7 @@ mod tests {
             BoxPublications::default(),
             state_dir,
             None,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
         );
         (ListenWatcher::start(plan, leader), gate)
     }
@@ -4082,7 +4101,7 @@ mod tests {
         let (server, served) = spawn_forwarder(sock.clone());
         let publications = BoxPublications::default();
         seed(&publications);
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             policy,
@@ -4098,7 +4117,7 @@ mod tests {
             publications,
             dir.path().to_path_buf(),
             None,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
         );
         let watcher = ListenWatcher::start(plan, Leader::Resolved(std::process::id()));
         (watcher, gate, server, served)
@@ -4295,7 +4314,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("gvproxy.sock");
         let (server, _served) = spawn_forwarder(sock.clone());
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(1),
@@ -4312,7 +4331,7 @@ mod tests {
             BoxPublications::default(),
             state_dir,
             None,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
         );
         let launch = tracing::info_span!("session.host.message");
         let launch_id = launch.id().unwrap();
@@ -4556,7 +4575,7 @@ mod tests {
             }
         });
         let publications = BoxPublications::default();
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(port),
@@ -4573,7 +4592,7 @@ mod tests {
                 publications.clone(),
                 dir.path().to_path_buf(),
                 None,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
             ),
             Leader::Resolved(std::process::id()),
         );
@@ -4770,7 +4789,7 @@ mod tests {
                 200
             }
         });
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(port),
@@ -4780,8 +4799,8 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let declared = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let holder = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let declared = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let watcher = ListenWatcher::start(
             ListenPlan::new(
                 "listen-box".into(),
@@ -4859,7 +4878,7 @@ mod tests {
         dir: &tempfile::TempDir,
         port: u16,
         registry: &Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-        holder: boxes::SessionId,
+        holder: boxes::BoxId,
     ) -> (
         ListenWatcher,
         tokio::task::JoinHandle<()>,
@@ -4867,7 +4886,7 @@ mod tests {
     ) {
         let sock = dir.path().join("gvproxy.sock");
         let (server, served) = spawn_forwarder(sock.clone());
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             LEASE,
             &permit_policy(port),
@@ -4903,8 +4922,8 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let declared = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let holder = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let declared = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let (watcher, server, mut served) = watcher_recording_into(&dir, port, &registry, holder);
 
         assert_eq!(
@@ -4952,8 +4971,8 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let declared = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let holder = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let declared = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let (watcher, server, mut served) = watcher_recording_into(&dir, port, &registry, holder);
 
         assert_eq!(
@@ -6483,7 +6502,7 @@ mod tests {
         // waits: the socket's file appears before its listen does.
         soon(|| std::os::unix::net::UnixStream::connect(&sock).is_ok()).await;
 
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             "listen-box".into(),
             STANDIN_LEASE,
             &permit_policy(port),
@@ -6500,7 +6519,7 @@ mod tests {
                 BoxPublications::default(),
                 dir.path().to_path_buf(),
                 None,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
             ),
             Leader::Resolved(std::process::id()),
         );
