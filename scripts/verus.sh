@@ -146,7 +146,7 @@ locks() {
     if [ ! -d "$dir" ]; then
         return 0
     fi
-    if [ ! -f "$dir/statements.py" ]; then
+    if [ -f "$dir/fv.toml" ] && [ ! -f "$dir/statements.py" ]; then
         echo "verus.sh: $1: its locks and controls are not checked by this lane (crates/$1-lock/README.md)"
         return 0
     fi

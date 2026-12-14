@@ -10489,4 +10489,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 60b82f5f440054fcaf707891c0f5560df3d3450f5417d8dcebe5b105adb41406 ../../scripts/verus.sh
+whole 9221f53cd78014dafc48d475a1312609a7282e40f938b58004c3407211e93e7f ../../scripts/verus.sh
