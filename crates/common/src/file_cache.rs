@@ -13,16 +13,17 @@ use std::path::PathBuf;
 /// An error when using [FileCache].
 #[derive(Debug)]
 pub enum FileCacheError {
-    /// An I/O error occurred.
     IO(std::io::Error),
-    /// The sha256 hash value was malformed.
     BadSha,
-    /// The sha256 hash that was requested differed from what was written/downloaded.
-    HashMismatch { want: String, got: String },
+    HashMismatch {
+        want: String,
+        got: String,
+    },
     /// The cache is in offline mode and the requested entry is not present.
-    /// Caller asked for a file we'd need to download, but `--no-fetch` is set.
-    OfflineCacheMiss { sha256: String, filename: String },
-    /// Something unexpected.
+    OfflineCacheMiss {
+        sha256: String,
+        filename: String,
+    },
     Internal(String),
 }
 
@@ -63,9 +64,8 @@ impl std::error::Error for FileCacheError {
 #[derive(Debug, Clone)]
 pub struct FileCache {
     base_dir: PathBuf,
-    /// When true, [CachingDownloader] returns [FileCacheError::OfflineCacheMiss] on cache
-    /// miss instead of attempting a network download. Set to mirror the value of
-    /// `mctx::Config::is_offline` (i.e. `--offline`).
+    /// When true, [CachingDownloader] returns [FileCacheError::OfflineCacheMiss] on a cache miss
+    /// instead of downloading.
     offline: bool,
 }
 
@@ -75,9 +75,8 @@ impl FileCache {
         Self::new_with_offline(dir, false)
     }
 
-    /// Creates a new file cache rooted at the given directory, optionally in offline
-    /// mode. In offline mode, any cache miss surfaces as an error rather than a silent
-    /// network fetch.
+    /// Creates a new file cache rooted at the given directory. In offline mode a cache miss is an
+    /// error instead of a network fetch.
     pub fn new_with_offline(dir: PathBuf, offline: bool) -> Result<Self, FileCacheError> {
         match fs::create_dir_all(&dir) {
             Ok(_) => {}
@@ -135,7 +134,6 @@ impl FileCache {
     ) -> Result<Option<PathBuf>, FileCacheError> {
         let cached_path = self.sha_dir(sha256)?.join(filename);
 
-        // File exists in cache, try and use it if the hash matches
         if fs::exists(&cached_path)? {
             let computed_hash = {
                 let mut f = fs::File::open(&cached_path)?;
@@ -156,9 +154,8 @@ impl FileCache {
         }
     }
 
-    /// Moves the file at `from` into the cache with the given filename and hash, after its
-    /// SHA-256 matches. The file may have been written by something the cache does not trust, so
-    /// its hash is read here, and a mismatch leaves the cache as it was.
+    /// Moves the file at `from` into the cache with the given filename and hash, after checking its
+    /// SHA-256. A mismatch leaves the cache as it was.
     ///
     /// # Errors
     ///
@@ -196,17 +193,10 @@ impl FileCache {
         Ok(cached_path)
     }
 
-    /// Drives the given response to read bytes and write them into the cache with the given filename
-    /// and hash.
-    ///
-    /// The bytes go to a uniquely named temp file in the same directory, which is renamed onto the
-    /// content-addressed path only after its SHA-256 matches. A failed or mismatched download
-    /// therefore never appears under the hash, and concurrent readers see either nothing or the
-    /// whole verified file.
-    ///
-    /// Returns the cached path, replacing any existing entry on success. `sha256` must match the
-    /// lowercase hexadecimal digest of the response bytes. Updates `op` with bytes received, using
-    /// the response's content length, when available, as the progress total only.
+    /// Writes the response bytes into the cache under the given filename and hash and returns the
+    /// cached path. The bytes go to a temp file that is renamed into place only after its SHA-256
+    /// matches, so readers see either nothing or the whole verified file. `sha256` must be the
+    /// lowercase hexadecimal digest.
     ///
     /// # Errors
     ///
@@ -317,7 +307,6 @@ impl<B: fetchers::FetchBackend> CachingDownloader<B> for (&B, &FileCache) {
     > {
         let filename = url.filename();
 
-        // Return cached if exists
         if let Some(p) = self
             .1
             .read_cached(&filename, sha256)
@@ -326,8 +315,6 @@ impl<B: fetchers::FetchBackend> CachingDownloader<B> for (&B, &FileCache) {
             return Ok(p);
         }
 
-        // Cache miss: in offline mode this is a hard error (caller asked for
-        // a file we'd need network to fetch). Otherwise fall through to fetch.
         if self.1.offline {
             return Err(Either::Left(FileCacheError::OfflineCacheMiss {
                 sha256: sha256.to_string(),
@@ -335,7 +322,6 @@ impl<B: fetchers::FetchBackend> CachingDownloader<B> for (&B, &FileCache) {
             }));
         }
 
-        // Otherwise download
         let mut r = self
             .0
             .execute(self.0.get(url).map_err(Either::Right)?)
@@ -353,7 +339,6 @@ mod tests {
     use super::*;
     use bytes::Bytes;
 
-    /// A fake [FetchResponse] that yields data from a pre-loaded buffer.
     #[derive(Debug)]
     struct FakeResponse {
         data: Option<Bytes>,
@@ -408,7 +393,6 @@ mod tests {
         match err {
             FileCacheError::HashMismatch { want, got } => {
                 assert_eq!(want, wrong_sha);
-                // Verify the 'got' hash is the real sha256 of "hello world".
                 let expected = {
                     let mut h = sha2::Sha256::new();
                     sha2::Digest::update(&mut h, content);
@@ -419,7 +403,6 @@ mod tests {
             other => panic!("expected HashMismatch, got: {other}"),
         }
 
-        // The mismatched file should have been cleaned up.
         let cached = cache.sha_dir(wrong_sha).unwrap().join("test.txt");
         assert!(
             !cached.exists(),
@@ -433,10 +416,6 @@ mod tests {
         hex::encode(h.finalize())
     }
 
-    /// NET-155: the daemon takes a build box's fetched file into the cache
-    /// only when its hash is the declared one. A file with another hash
-    /// leaves nothing under the declared hash, and a later read finds
-    /// nothing.
     #[test]
     fn adopt_takes_only_a_file_with_the_declared_hash() {
         let tmp = tempfile::tempdir().unwrap();
@@ -462,8 +441,6 @@ mod tests {
         );
     }
 
-    /// A [FetchResponse] that yields one chunk, waits for `resume` to be
-    /// notified, then yields `tail` (or fails if `tail` is `Err`).
     #[derive(Debug)]
     struct PausingResponse {
         head: Option<Bytes>,
@@ -505,7 +482,6 @@ mod tests {
         }
     }
 
-    /// Lists the entries of a cache sha directory.
     fn dir_entries(dir: &std::path::Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -515,8 +491,6 @@ mod tests {
         v
     }
 
-    /// A stream that fails part-way through must leave nothing at the
-    /// content-addressed path, and no temp file behind either.
     #[tokio::test]
     async fn write_through_stream_error_leaves_no_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -547,9 +521,6 @@ mod tests {
         assert_eq!(dir_entries(&dir), Vec::<String>::new(), "temp file leaked");
     }
 
-    /// While a download is in flight, a concurrent reader must never see a
-    /// partial file at the content-addressed path; once it completes, the
-    /// whole verified file appears.
     #[tokio::test]
     async fn write_through_in_flight_is_invisible_to_readers() {
         let tmp = tempfile::tempdir().unwrap();
@@ -578,7 +549,6 @@ mod tests {
             })
         };
 
-        // The writer has written the first chunk and is blocked mid-stream.
         paused.notified().await;
         let final_path = cache.sha_dir(&sha).unwrap().join("src.tar.gz");
         assert!(
@@ -598,8 +568,6 @@ mod tests {
         );
     }
 
-    /// A filename close to NAME_MAX (255) must still cache: the temp file
-    /// name must not grow with the filename.
     #[tokio::test]
     async fn write_through_accepts_filename_near_name_max() {
         let tmp = tempfile::tempdir().unwrap();
@@ -627,7 +595,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), content);
     }
 
-    /// A fake URL whose filename is whatever the test sets.
     #[derive(Debug, Clone)]
     struct FakeUrl {
         filename: String,
@@ -645,8 +612,6 @@ mod tests {
         }
     }
 
-    /// A FetchBackend that panics on `get` / `execute`. Used by offline-mode
-    /// tests to assert the network path is never reached.
     #[derive(Debug)]
     struct PanickingBackend;
     #[derive(Debug)]
@@ -670,9 +635,6 @@ mod tests {
         }
     }
 
-    /// In offline mode, a cache miss must surface as OfflineCacheMiss without
-    /// touching the network. The PanickingBackend asserts the network path is
-    /// never invoked.
     #[tokio::test]
     async fn offline_cache_miss_errors_without_fetching() {
         let tmp = tempfile::tempdir().unwrap();
@@ -696,8 +658,6 @@ mod tests {
         }
     }
 
-    /// Offline mode is transparent on cache HIT — the backend stays uncalled
-    /// and the cached path comes back unchanged.
     #[tokio::test]
     async fn offline_cache_hit_returns_path_without_fetching() {
         let tmp = tempfile::tempdir().unwrap();
@@ -705,7 +665,6 @@ mod tests {
         let op = OpTracker::new_with_root(&None);
         let backend = PanickingBackend;
 
-        // Pre-populate the cache with bytes whose sha matches what we'll request.
         let content = b"cached content";
         let sha = {
             let mut h = sha2::Sha256::new();
@@ -725,9 +684,6 @@ mod tests {
         assert_eq!(path, cached_path);
     }
 
-    /// Sanity check: with the default (online) cache, a cache-miss request
-    /// invokes the backend rather than returning OfflineCacheMiss. Existing
-    /// callers that don't opt into offline mode see no behavior change.
     #[tokio::test]
     async fn online_cache_miss_invokes_backend() {
         let tmp = tempfile::tempdir().unwrap();
@@ -735,9 +691,6 @@ mod tests {
         assert!(!cache.is_offline());
         let op = OpTracker::new_with_root(&None);
 
-        // Backend that succeeds with known bytes; we want to confirm the
-        // download flow falls through to write_through (i.e. the OFFLINE
-        // path is NOT taken).
         let content = b"online content";
         let sha = {
             let mut h = sha2::Sha256::new();
@@ -777,7 +730,6 @@ mod tests {
             .download(url, &sha, &op)
             .await
             .expect("online cache miss should fetch + verify");
-        // Bytes were materialized to the expected path.
         assert!(path.exists());
         assert_eq!(std::fs::read(&path).unwrap(), content);
     }

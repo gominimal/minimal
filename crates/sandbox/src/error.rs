@@ -12,8 +12,7 @@ pub enum Error {
     HardlinkFailed(common::HardlinkError),
     #[error("Mapped files in rootfs are not supported: {}", .0.display())]
     MappedFile(PathBuf),
-    /// Post-spawn network wiring ([`Network::attach`](crate::Network::attach))
-    /// failed (e.g. an own-IP switch attach).
+    /// Post-spawn network wiring ([`Network::attach`](crate::Network::attach)) failed.
     #[error("{0}")]
     Network(#[source] crate::network::NetworkError),
 }
@@ -26,9 +25,7 @@ pub enum ExecutionError {
         code: i32,
         reason: String,
         stderr: String,
-        /// Last ~4 KiB of stdout. Captured alongside stderr so build
-        /// scripts that swallow their stderr (e.g. `pip install foo
-        /// 2>/dev/null || true`) still leave a diagnostic trail.
+        /// Last ~4 KiB of stdout, kept for scripts that swallow their stderr.
         stdout: String,
     },
     #[cfg(target_os = "linux")]
@@ -36,12 +33,8 @@ pub enum ExecutionError {
     SpawnFailed(#[source] hakoniwa::Error),
     #[error("Failed to mount {}: {}", path.display(), msg)]
     MountError { msg: &'static str, path: PathBuf },
-    /// A plan that requires its own network namespace was given, but this host
-    /// cannot create one. We fail closed rather than silently fall back to host
-    /// networking, which would void the isolation the plan promises (spec R1.2).
-    ///
-    /// Carries no mode: the sandbox layer acts on plans, and the caller that
-    /// chose the mode is the one that can name it.
+    /// The plan needs its own network namespace and this host cannot create one. Falling back
+    /// to host networking would void the plan's isolation.
     #[error(
         "this sandbox's network mode requires its own network \
          namespace (only host-net shares the host's), but this host \
@@ -50,13 +43,12 @@ pub enum ExecutionError {
     NetworkIsolationUnavailable,
     #[error("Execution cancelled")]
     Cancelled,
-    /// The run's spawn hook ([`crate::SpawnHook`]) refused a process it
-    /// started. The process was killed, and no later invocation ran.
+    /// The run's spawn hook ([`crate::SpawnHook`]) refused a process it started. The process
+    /// was killed, and no later invocation ran.
     #[error("{0}")]
     SpawnRefused(#[source] std::io::Error),
 }
 
-/// Renders [`ExecutionError::InvocationFailed`]'s multi-line message.
 struct InvocationFailedDisplay<'a> {
     idx: &'a usize,
     code: &'a i32,

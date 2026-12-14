@@ -47,25 +47,21 @@ impl Transitives {
     ) {
         match transitive_runtime_deps.get_mut(bsr) {
             Some(existing) => {
-                // union attributions
                 existing.needed_by.extend(needed_by);
                 existing.needed_by.sort();
                 existing.needed_by.dedup();
 
-                // union outputs
                 match (&mut existing.outputs, outputs) {
                     (None, _) | (_, None) => {
                         // One of the outputs wasnt a subset, so we turn into the full build.
                         existing.outputs = None;
                     }
                     (Some(stored), Some(new)) => {
-                        // Both stored & incoming are subsets, union the outputs they are requesting
                         stored.extend(new.into_iter().map(|s| s.into()));
                     }
                 }
             }
             None => {
-                // New entry
                 transitive_runtime_deps.insert(
                     *bsr,
                     Dep {
@@ -153,8 +149,6 @@ impl Transitives {
                 });
         }
 
-        // Collect all transitive runtime_deps by recursing into the [BuildManifest] of
-        // all build_deps, as well as all runtime_deps.
         use BuildDep::*;
         build
             .build_deps
