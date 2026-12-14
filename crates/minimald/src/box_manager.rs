@@ -8179,10 +8179,6 @@ mod create_stamp_tests {
             record(&mngr, typeless).await.box_type.as_deref(),
             Some(boxes::UNTYPED_BOX_TYPE)
         );
-        // The stored bytes name no type, and a launch reads them as `box`.
-        let stored = stored_spec(&state, typeless).unwrap();
-        let read = crate::box_runtime::stored_spec(&stored).expect("a launch reads the spec");
-        assert_eq!(read.box_type, boxes::UNTYPED_BOX_TYPE);
         created.push((typeless, boxes::UNTYPED_BOX_TYPE));
 
         let listed = mngr.list_boxes(None).await.unwrap();

@@ -3102,6 +3102,10 @@ mod tests {
         assert!(stored.get("type").is_none(), "{stored:?}");
         let text = toml::to_string(&spec).unwrap();
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
+        // A stored spec that names no type reads as the type `box`.
+        let mut untyped = stored.clone();
+        untyped["box"].as_table_mut().unwrap().remove("type");
+        assert_eq!(untyped.try_into::<BoxSpec>().unwrap(), spec);
         let facts =
             crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.name, "box");
