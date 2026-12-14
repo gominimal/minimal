@@ -1,24 +1,11 @@
-//! `minzoned`: the host's box-zone answerer service (NET-122's host
-//! service), as a program of its own.
+//! `minzoned`: the host's box-zone answerer service. The service manager runs it as the operator,
+//! never root, and hands it the hook port's listener and the machine-global channel. It reads no
+//! configuration beyond what its unit passes it.
 //!
-//! The privileged step copies this binary to a root-owned path and installs
-//! the service units that run it: the service manager runs it as the
-//! operator, never root, and hands it the two sockets it holds — the hook
-//! port's listener and the machine-global channel. It carries the answerer
-//! and nothing else: no VM management sits behind the hooked port, and a
-//! host can ship it without the VM host daemon. It reads no configuration
-//! beyond what its unit passes it.
-//!
-//! The same copy carries the handover's two client verbs the privileged
-//! step runs as root, `release` and `release-cancel`, each over the control
-//! sockets the step names: they talk to the operator's VM host daemons, and
-//! never to anything on the hooked port.
-//!
-//! On macOS the same copy carries one more verb, `reserve-local-range`: the
-//! program of the boot-time unit that adds the reserved local range to the
-//! host loopback, as root. It is a verb of this program, not a script of its
-//! own, because macOS lists a launchd job under an app's name only when the
-//! job's program is signed code inside that app's bundle.
+//! It also carries the `release` and `release-cancel` verbs, which talk to the operator's VM host
+//! daemons over control sockets, and on macOS the `reserve-local-range` verb, which runs as root
+//! at boot. That one is a verb here because macOS lists a launchd job under an app's name only
+//! when the job's program is signed code inside that app's bundle.
 
 use std::path::PathBuf;
 
@@ -69,11 +56,9 @@ enum Command {
 #[cfg(any(test, target_os = "macos"))]
 const HOST_MASK: &str = "0xffffffff";
 
-/// The reserved range's addresses that `ifconfig lo0 inet` output does not
-/// list with the `/32` mask: the ones the verb still has to apply. An
-/// address is carried when a line reads `inet <address> netmask 0xffffffff`,
-/// so `127.0.64.1` is not found in `127.0.64.10`, and an address carried
-/// with any other mask is applied again.
+/// The reserved range's addresses that `ifconfig lo0 inet` output does not list with the `/32`
+/// mask. An address is carried only when a line reads `inet <address> netmask 0xffffffff`, so
+/// `127.0.64.1` is not found in `127.0.64.10`, and one carried with another mask is applied again.
 #[cfg(any(test, target_os = "macos"))]
 fn missing_range_addresses(present: &str) -> Vec<std::net::Ipv4Addr> {
     let carried: std::collections::HashSet<&str> = present
@@ -91,18 +76,11 @@ fn missing_range_addresses(present: &str) -> Vec<std::net::Ipv4Addr> {
         .collect()
 }
 
-/// The `reserve-local-range` verb: add every address of the reserved local
-/// range that lo0 does not carry yet, one `/32` alias each, and fail on the
-/// first address that cannot be added. The mask is given with `netmask`:
-/// without the keyword `ifconfig` reads it as a destination address and the
-/// alias takes the `/8` of its class. The range is compiled in, and the verb
-/// takes no argument and reads no environment variable and no file: its one
-/// read is the interface's own state, from the same absolute-path system tool
-/// the aliases are added with, run with an empty environment. So nothing a
-/// user can write changes what root applies. An address lo0 already carries
-/// with the `/32` mask is skipped, so a re-run adds only the missing ones and
-/// removes nothing; one carried with another mask is applied again, which
-/// sets its mask.
+/// The `reserve-local-range` verb: add a `/32` alias on lo0 for each address of the reserved
+/// range it does not carry yet, and fail on the first one that cannot be added. The mask is given
+/// with `netmask` because without the keyword `ifconfig` reads it as a destination address and the
+/// alias takes the `/8` of its class. The verb runs as root, so the range is compiled in and its
+/// only input is the interface state read from an absolute-path tool with an empty environment.
 #[cfg(target_os = "macos")]
 fn reserve_local_range() -> Result<()> {
     use anyhow::{Context as _, ensure};
@@ -169,10 +147,6 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The verb adds exactly the reserved range's addresses that lo0 does
-    /// not carry with the /32 mask: all 254 on a bare loopback, none on a
-    /// complete one, all 254 again where they carry a wider mask, and an
-    /// address is carried only as a whole word, never as a prefix of another.
     #[test]
     fn reserve_local_range_adds_only_missing_addresses() {
         let bare = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\
@@ -193,8 +167,6 @@ mod tests {
         assert!(missing.contains(&std::net::Ipv4Addr::new(127, 0, 64, 1)));
         assert!(!missing.contains(&std::net::Ipv4Addr::new(127, 0, 64, 10)));
 
-        // An address carried with the /8 an earlier install gave it is
-        // applied again.
         let wide: String = all
             .iter()
             .map(|addr| format!("\tinet {addr} netmask 0xff000000\n"))
