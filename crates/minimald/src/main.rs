@@ -438,9 +438,12 @@ fn main() -> Result<(), MainError> {
 
     // What the kernel lets this daemon write into a box's id maps
     // (`boxlaunch::authority`), read while this process has one thread and
-    // kept for its life.
+    // kept for its life. The microVM's daemon has no `/proc` yet, and reads
+    // it once it is in its rootfs.
     #[cfg(target_os = "linux")]
-    let _ = boxlaunch::daemon_ids();
+    if !is_minimal_microvm() {
+        let _ = boxlaunch::daemon_ids();
+    }
 
     let runtime = Builder::new_multi_thread()
         .thread_name("minimald-worker")
@@ -929,6 +932,10 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     // starts. Never on a native daemon: those are the host's to set.
     if is_minimal_microvm() {
         guest::apply_microvm_sysctls();
+        // The first reading of what this daemon may write into a box's id
+        // maps, now that the rootfs's `/proc` is mounted; a reading that
+        // fails is kept for the daemon's life.
+        let _ = boxlaunch::daemon_ids();
     }
 
     // NET-079: the daemon's own classifier leaf, entered at start so its own
