@@ -3,6 +3,10 @@
 //! ([`crate::box_registry`]) before writing it on. Switch to guest frames pass verbatim, and are
 //! read only for DNS replies.
 //!
+//! The gate is on the host because the in-guest relay, which applies the same verdict, runs inside
+//! the escape boundary: a process that breaks out of a box into the VM controls it. The switch
+//! forwards by destination and believes whatever source address a frame carries.
+//!
 //! The gate fails closed: a frame whose source no published namespace holds is dropped. A control
 //! request (`/services/...` verbs) is decided before any of it is written on, and a control
 //! connection carries exactly one request. Any further guest byte tears the connection down.

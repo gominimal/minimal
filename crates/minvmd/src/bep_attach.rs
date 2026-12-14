@@ -13,6 +13,10 @@ pub use switch::bep_host::BoxId;
 /// A fresh UUIDv7 box id as raw bytes, with its random bits from the OS CSPRNG. Every creation gets
 /// a new id, even for the same name and addresses. The UUIDv7 version and variant bits keep it off
 /// the all-zero value.
+///
+/// The id comes from nothing the guest can observe, predict or arrange: never a counter and never a
+/// digest of the box's facts. An id is never used again, so a revocation scoped to it stays scoped
+/// to one creation.
 pub fn mint_box_id() -> BoxId {
     mint_record_box_id().to_bytes()
 }
