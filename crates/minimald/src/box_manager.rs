@@ -1634,6 +1634,16 @@ pub(crate) fn box_has_pty(stored_spec: Option<&[u8]>) -> bool {
     stored_spec.is_none_or(crate::box_runtime::stored_spec_sets_pty)
 }
 
+/// Whether a listing shows a box with a terminal: [`box_has_pty`], and
+/// also a box whose stored spec is not JSON. An attach to that box then
+/// reaches the launch, which refuses with the read error.
+fn listed_box_has_pty(stored_spec: Option<&[u8]>) -> bool {
+    stored_spec.is_none_or(|bytes| {
+        serde_json_lenient::from_slice::<serde_json_lenient::Value>(bytes).is_err()
+            || crate::box_runtime::stored_spec_sets_pty(bytes)
+    })
+}
+
 /// What a listing reads from a box's stored spec beside its record.
 #[derive(Debug, Clone)]
 pub(crate) struct ListedTraits {
@@ -6046,10 +6056,10 @@ impl BoxManager {
                             continue;
                         }
                         let record = handle.record().await?;
-                        // A spec that cannot be read lists as a box with
-                        // a terminal, as a box filed with no spec does. An
-                        // attach then reaches the launch, which refuses
-                        // with the read error.
+                        // A spec that cannot be read from the store lists
+                        // as a box with a terminal, as a box filed with no
+                        // spec does. An attach then reaches the launch,
+                        // which refuses with the read error.
                         let stored = match handle.object().await.and_then(|o| o.load_spec()) {
                             Ok(stored) => stored,
                             Err(error) => {
@@ -6062,7 +6072,7 @@ impl BoxManager {
                             }
                         };
                         let traits = ListedTraits {
-                            pty: box_has_pty(stored.as_deref()),
+                            pty: listed_box_has_pty(stored.as_deref()),
                             lifetime: stored_spec_lifetime(stored.as_deref()),
                             type_root: listed_type_root(&record, stored.as_deref()),
                         };
