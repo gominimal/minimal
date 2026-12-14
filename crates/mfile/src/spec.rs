@@ -769,7 +769,9 @@ struct SpecDoc {
     v: u32,
     entry: String,
     hooks_enabled: bool,
-    #[serde(rename = "box")]
+    /// Absent from a spec that names no type: the table then has its
+    /// defaults.
+    #[serde(rename = "box", default)]
     box_table: DocBox,
     io: DocIo,
     /// Absent from a v0 spec stored before the table existed. A read then
@@ -863,6 +865,18 @@ struct DocBox {
     loadout_mode: Option<StoredExport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volumes: Option<StoredExport>,
+}
+
+impl Default for DocBox {
+    fn default() -> Self {
+        Self {
+            box_type: untyped_box_type(),
+            name: None,
+            lifetime: until_complete(),
+            loadout_mode: None,
+            volumes: None,
+        }
+    }
 }
 
 kept_fields!(DocBox, "box", [loadout_mode, volumes]);
@@ -3105,7 +3119,11 @@ mod tests {
         // A stored spec that names no type reads as the type `box`.
         let mut untyped = stored.clone();
         untyped["box"].as_table_mut().unwrap().remove("type");
-        assert_eq!(untyped.try_into::<BoxSpec>().unwrap(), spec);
+        assert_eq!(untyped.clone().try_into::<BoxSpec>().unwrap(), spec);
+        // So does a stored spec with no `box` table.
+        untyped.remove("box");
+        let read = untyped.try_into::<BoxSpec>().unwrap();
+        assert_eq!(read.box_type, boxes::UNTYPED_BOX_TYPE);
         let facts =
             crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.name, "box");
