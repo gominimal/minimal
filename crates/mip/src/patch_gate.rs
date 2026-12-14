@@ -615,13 +615,15 @@ impl Probe<'_> {
         for item in walkdir::WalkDir::new(start.real.as_std_path())
             .follow_links(false)
             .min_depth(min_depth)
+            .max_open(common::walk::MAX_OPEN)
         {
             let item = match item {
                 Ok(item) => item,
                 Err(e) => {
                     return Err(ProbeRefusal(format!(
-                        "A part of it cannot be read to check it against `[patches] deny`: {e}. \
-                         Narrow the entry in the project's minimal.toml to the part you can read."
+                        "A part of it cannot be read to check it against `[patches] deny`: {}. \
+                         Narrow the entry in the project's minimal.toml to the part you can read.",
+                        common::walk::error_text(&e)
                     )));
                 }
             };
@@ -1228,6 +1230,33 @@ mod tests {
         let err = judged.unwrap_err().to_string();
         assert!(err.contains("cannot be read to check it"), "{err}");
         assert!(err.contains("locked/.ssh"), "{err}");
+    }
+
+    /// A directory inside a `deny` root that the probe cannot read refuses
+    /// the entry, and the refusal names that directory and why. Skipped when
+    /// the process reads it anyway (it runs as root).
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_inside_the_probe_names_it_and_why() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = Tree::new();
+        let home = t.dir("home");
+        let locked = t.dir("home/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/**/*.pem\"]\n");
+        let judged = gate(&t, &dir_patch(&home), &policy(&rules));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            return;
+        }
+        let err = judged.unwrap_err().to_string();
+        assert!(err.contains("cannot be read to check it"), "{err}");
+        assert!(
+            err.contains(&format!("IO error for operation on {locked}: ")),
+            "{err}"
+        );
+        assert!(err.contains("ermission denied"), "{err}");
     }
 
     /// The gate as `mip`'s contexts carry it, through the hook in `mctx`: the

@@ -3711,9 +3711,14 @@ impl Sandbox {
         let output_dir = self.base_dir.join("build").join("output");
         let dest_dir = dest_dir.as_ref();
 
-        for entry in walkdir::WalkDir::new(&output_dir) {
-            let entry =
-                entry.map_err(|e| Error::IO("walking outputs", output_dir.clone(), e.into()))?;
+        for entry in walkdir::WalkDir::new(&output_dir).max_open(common::walk::MAX_OPEN) {
+            let entry = entry.map_err(|e| {
+                Error::IO(
+                    "walking outputs",
+                    output_dir.clone(),
+                    common::walk::io_error(e),
+                )
+            })?;
             let path = entry.path();
             let file_type = entry.file_type();
 

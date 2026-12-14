@@ -134,7 +134,7 @@ pub enum PatchError {
     /// A directory walk failed while enumerating a [`FileSet`]'s
     /// matches — typically due to permission denial or a missing
     /// directory.
-    #[error("Failed to walk {root}: {source}")]
+    #[error("Failed to walk {root}: {}", common::walk::error_text(source))]
     WalkFailure {
         root: Utf8PathBuf,
         #[source]
@@ -953,7 +953,10 @@ impl FileSet {
 
         let mut paths = Vec::new();
         let mut errors = Vec::new();
-        for entry_result in walkdir::WalkDir::new(&root).follow_links(follow_links) {
+        for entry_result in walkdir::WalkDir::new(&root)
+            .follow_links(follow_links)
+            .max_open(common::walk::MAX_OPEN)
+        {
             match entry_result {
                 Ok(entry) if !entry.file_type().is_file() => {}
                 Ok(entry) => match Utf8PathBuf::from_path_buf(entry.into_path()) {
@@ -1345,6 +1348,35 @@ impl From<crate::wire::primitives::WireResolvedPatch> for ResolvedPatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `FileSet::resolve` under a followed link back to an ancestor: the
+    /// file is found once, the loop is reported by name, and the walk does
+    /// not go round it.
+    #[test]
+    fn fileset_resolve_reports_a_followed_loop_and_finds_each_file_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        std::fs::create_dir(root.join("a").as_std_path()).unwrap();
+        std::fs::write(root.join("a/f.txt").as_std_path(), "x").unwrap();
+        std::os::unix::fs::symlink("..", root.join("a/back").as_std_path()).unwrap();
+        let set = FileSet::try_new(format!("{root}/**/*")).unwrap();
+
+        let (paths, errors) = set.resolve(false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(paths.len(), 1, "{paths:?}");
+
+        let (paths, errors) = set.resolve(true);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].as_utf8_path().ends_with("a/f.txt"), "{paths:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0].to_string(),
+            format!(
+                "Failed to walk {root}: File system loop found: {} points to an ancestor {root}",
+                root.join("a/back")
+            )
+        );
+    }
 
     #[derive(Debug, serde::Deserialize, serde::Serialize)]
     struct Wrap<T> {

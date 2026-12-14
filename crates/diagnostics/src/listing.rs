@@ -55,9 +55,13 @@ pub fn listing_pruned(
     std::fs::read_dir(root).with_context(|| format!("listing {}", root.display()))?;
     let mut text = String::from("type\tsize\tmtime\tmode\tpath\n");
     let mut truncated = false;
+    // At most 10 directories open at once, walkdir 2's bound: walkdir 3 holds
+    // one open per level, so a tree deeper than the open-file limit would
+    // stop part way down.
     let mut walk = walkdir::WalkDir::new(root)
         .min_depth(1)
         .sort_by_file_name()
+        .max_open(10)
         .into_iter();
     let mut seen = 0;
     while let Some(entry) = walk.next() {
@@ -69,9 +73,8 @@ pub fn listing_pruned(
         match entry {
             Ok(entry) => {
                 let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
-                // metadata() is lstat-shaped here (follow_links is off), so a
-                // symlink reports itself, never its target.
-                let (kind, size, mtime, mode) = match entry.metadata() {
+                // An lstat: a symlink reports itself, never its target.
+                let (kind, size, mtime, mode) = match std::fs::symlink_metadata(entry.path()) {
                     Ok(m) => (
                         file_kind(&m),
                         m.len().to_string(),
@@ -183,6 +186,86 @@ mod tests {
             .find(|l| l.ends_with("z-link"))
             .unwrap();
         assert!(link_line.starts_with('l'), "got: {link_line}");
+    }
+
+    #[test]
+    fn mode_and_mtime_are_the_entry_s_own() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "12345").unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("file", tmp.path().join("link")).unwrap();
+
+        let listing = listing(tmp.path(), 10).unwrap();
+        let lines: Vec<&str> = listing.text.lines().collect();
+        assert_eq!(lines[1], "f\t5\t1000000000\t640\tfile", "{}", listing.text);
+        let link = std::fs::symlink_metadata(tmp.path().join("link")).unwrap();
+        let expected = format!(
+            "l\t4\t{}\t{:o}\tlink",
+            std::os::unix::fs::MetadataExt::mtime(&link),
+            std::os::unix::fs::MetadataExt::mode(&link) & 0o7777
+        );
+        assert_eq!(lines[2], expected, "{}", listing.text);
+    }
+
+    /// A directory the walk cannot read is listed, a line marks it
+    /// unreadable, and the walk goes on to its later siblings. Skipped when
+    /// the process reads it anyway (it runs as root).
+    #[test]
+    fn an_unreadable_directory_is_marked_and_the_walk_goes_on() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("hidden"), "x").unwrap();
+        std::fs::write(tmp.path().join("z-after"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let listing = listing(tmp.path(), 10);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if privileged {
+            return;
+        }
+        let text = listing.unwrap().text;
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(
+            lines[0].starts_with("d\t") && lines[0].ends_with("\t0\tlocked"),
+            "{text}"
+        );
+        assert_eq!(lines[1], "?\t-\t-\t-\tlocked <unreadable>", "{text}");
+        assert!(lines[2].ends_with("\tz-after"), "{text}");
+    }
+
+    /// A link back to an ancestor is listed as a link and never walked.
+    #[test]
+    fn a_symlink_loop_is_listed_once_and_not_walked() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("a")).unwrap();
+        std::fs::write(tmp.path().join("a/f"), "x").unwrap();
+        std::os::unix::fs::symlink("..", tmp.path().join("a/back")).unwrap();
+
+        let listing = listing(tmp.path(), 100).unwrap();
+        let names: Vec<&str> = listing
+            .text
+            .lines()
+            .skip(1)
+            .map(|l| l.rsplit('\t').next().unwrap())
+            .collect();
+        assert_eq!(names, ["a", "a/back", "a/f"], "{}", listing.text);
+        assert!(
+            listing.text.lines().nth(2).unwrap().starts_with("l\t"),
+            "{}",
+            listing.text
+        );
     }
 
     #[test]

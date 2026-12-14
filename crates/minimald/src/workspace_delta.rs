@@ -631,7 +631,10 @@ fn ref_digest(root: &Path) -> Option<blake3::Hash> {
     let refs = git_dir.join("refs");
     match std::fs::symlink_metadata(&refs) {
         Ok(meta) if meta.file_type().is_dir() => {
-            for entry in WalkDir::new(refs).follow_links(false) {
+            for entry in WalkDir::new(refs)
+                .follow_links(false)
+                .max_open(common::walk::MAX_OPEN)
+            {
                 let entry = entry.ok()?;
                 // A ref folder or file that is a link names refs elsewhere,
                 // which the digest would not read: it cannot be compared.
@@ -680,7 +683,10 @@ fn modules_digest(root: &Path) -> Option<blake3::Hash> {
         _ => return None,
     }
     let mut files = Vec::new();
-    for entry in WalkDir::new(&modules).follow_links(false) {
+    for entry in WalkDir::new(&modules)
+        .follow_links(false)
+        .max_open(common::walk::MAX_OPEN)
+    {
         let entry = entry.ok()?;
         // A link names refs elsewhere, which the digest would not read.
         if entry.path_is_symlink() {
@@ -1215,6 +1221,7 @@ fn parse_porcelain(status: &str) -> Vec<String> {
 fn snapshot(root: &Path) -> Result<Snapshot, Unread> {
     let mut out = Snapshot::new();
     for entry in WalkDir::new(root)
+        .max_open(common::walk::MAX_OPEN)
         .into_iter()
         .filter_entry(|e| !(e.depth() == 1 && e.file_name() == ".git"))
     {

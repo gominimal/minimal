@@ -25,6 +25,7 @@ pub use subsets::SubsetSpec;
 pub mod target;
 pub use target::Target;
 pub mod ncl_eval;
+pub mod walk;
 
 use std::{
     env, fmt,
@@ -938,7 +939,7 @@ pub fn remove_dir_all<P: AsRef<Path>>(dir: P) -> Result<(), std::io::Error> {
             // making.
             //
             // https://cs.opensource.google/go/go/+/refs/tags/go1.25.7:src/cmd/go/internal/modfetch/fetch.go;l=426-438
-            for entry in walkdir::WalkDir::new(&dir) {
+            for entry in walkdir::WalkDir::new(&dir).max_open(walk::MAX_OPEN) {
                 if let Ok(entry) = entry
                     && entry.file_type().is_dir()
                 {
