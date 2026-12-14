@@ -584,11 +584,12 @@ test-promote-gate:
     bash scripts/smoked_test.sh
 
 # package.version must be the declared NEXT release: strictly above the newest
-# v* tag and at least what the Conventional Commits since the last release
-# require (feat -> minor, else patch; no major while 0.x). The workspace
-# `package_version` test (crates/common/tests/package_version.rs) runs the same
-# check but self-skips on the hosted lanes' shallow, tagless checkouts, so this
-# recipe (part of `just ci`) is the proof that actually runs. Needs the tags.
+# v* tag on its own X.Y line and at least what the Conventional Commits since
+# the last release require (feat -> minor, else patch; no major while 0.x). The
+# workspace `package_version` test (crates/common/tests/package_version.rs) runs
+# the same check but self-skips on the hosted lanes' shallow, tagless checkouts,
+# so this recipe (part of `just ci`) is the proof that actually runs. Needs the
+# tags.
 #
 # Assert Cargo.toml package.version against the commits since the last v* tag (scripts/next-version.sh --check).
 check-version:
