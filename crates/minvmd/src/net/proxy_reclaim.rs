@@ -1,5 +1,5 @@
-//! The hostname proxy's preferred port, taken back while the VM runs
-//! (NET-150, NET-151), and a held port published once it frees (NET-021).
+//! The hostname proxy's preferred port, taken back while the VM runs,
+//! and a held port published once it frees.
 //!
 //! A start that found the preferred proxy port held hands the guest a
 //! substitute, and the proxy serves there. This module watches the preferred
@@ -47,7 +47,7 @@ pub(crate) struct AssignmentLine {
     pub(crate) port_holder: Option<String>,
 }
 
-/// The hostname proxy's assignment line (NET-151). A start that landed on the
+/// The hostname proxy's assignment line. A start that landed on the
 /// preferred port logs at info. A start that skipped it logs at warn, with the
 /// check that refused the port and the process that holds it, because the
 /// proxy then serves on a port nobody configured a browser for.
@@ -206,7 +206,7 @@ pub(crate) fn spawn_reclaim_watcher<R: Send + 'static>(
     watcher
 }
 
-/// The held-port watcher's retry schedule (NET-021): the first retry waits
+/// The held-port watcher's retry schedule: the first retry waits
 /// `initial`, each later one doubles the wait, and no wait passes `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeldPortBackoff {
@@ -235,15 +235,15 @@ impl HeldPortBackoff {
     }
 }
 
-/// Records that the proxy serves on `port` after a start that left it down
-/// (NET-022): the port goes on the served list, and the down cause goes, so
+/// Records that the proxy serves on `port` after a start that left it down:
+/// the port goes on the served list, and the down cause goes, so
 /// `min ls` stops naming it.
 pub(crate) fn mark_serving(status: &crate::control::ProxyPublishStatus, port: u16) {
     status.set_serving(port);
     status.clear_down(port);
 }
 
-/// Starts the held-port watcher on its own thread (NET-021). The VM started
+/// Starts the held-port watcher on its own thread. The VM started
 /// with its proxy down because another program held `port`. The watcher
 /// retries the port on the `backoff` schedule. Each retry is one
 /// [`reclaim_once`] attempt that publishes `127.0.0.1:<port>` to the guest

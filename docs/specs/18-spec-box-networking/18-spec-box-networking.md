@@ -283,20 +283,20 @@ box that holds it returns to `running`. These terms follow the decision in
     tier:   T0
     verify: cargo nextest run -p minimal activate_host_line_carries_finish_setup_clause_while_items_missing
     <!-- state-driven; the pointer NET-122 owes an unfinished host, so a session start and `min finalize-install --show` agree on whether anything is left; the host line prints for the pointer alone when it has nothing else to say; a finished host has no pointer -->
-  - WHEN `min ls -o wide` runs THE SYSTEM SHALL state the same naming surface and the same way to open a box as the start's result line and host line, beside its rows for the hostname-proxy port and the DNS service.
+  - WHEN `min ls -o wide` runs THE SYSTEM SHALL state the same naming surface and the same way to open a box as the start's result line and host line, on the box-names line that ends its footer, which gives the address of each port the hostname proxy serves and, where host-OS resolution answers box names, the address of the DNS service.
     tier:   T0
-    verify: cargo nextest run -p minimal ls_name_surface_matches_activate_host_line
-    <!-- event-driven; the listing is per daemon and names no box, so it states the surface for any box name; the two surfaces state one fact, so a reader of either learns the same path; the finish-setup pointer is shared with the host line while any item is missing; a listener failure (NET-020) stays on the hostname-proxy row -->
+    verify: cargo nextest run -p minimal ls_footer_matches_activate_host_line
+    <!-- event-driven; the listing is per daemon and names no box, so it states the surface for any box name; the two surfaces state one fact, so a reader of either learns the same path; the finish-setup pointer is shared with the host line while any item is missing; the footer of `-o wide` is the counts line, then each host's resources on a line of its own, then the box-names line (gominimal/minimal#4258); a listener failure (NET-020) is a warning line above the list, and the box-names line names no proxy that does not serve -->
 
 - **NET-019** WHERE host-OS resolution and published addresses are both deployed on the host THE SYSTEM SHALL keep the hostname proxy serving.
   tier:     T0
   verify:   cargo nextest run -p minimald proxy_keeps_serving_after_supersession
   <!-- S1b-3; prose 12; optional-feature; interview decision; WHERE per design §7.1 v0.5 -->
 
-- **NET-020** IF the host-side hostname listener cannot bind or publish THEN THE SYSTEM SHALL print the reason and the remedy in `min session start`, in place of the host line's statement of how to open the box, with the finish-setup pointer after it when one applies, and in `min ls -o wide` on its hostname-proxy row.
+- **NET-020** IF the host-side hostname listener cannot bind or publish THEN THE SYSTEM SHALL print the reason and the remedy in `min session start`, in place of the host line's statement of how to open the box, with the finish-setup pointer after it when one applies, and in `min ls -o wide` on a warning line above the list.
   tier:     T0
   verify:   cargo nextest run -p minimal listener_failure_reported_with_remedy
-  <!-- S2a/AC1; prose 13; unwanted; the host line stays one line (NET-142): the cause stands in for how to open the box whether that path was the proxy or native DNS, since native DNS answers through the same listener, and the finish-setup pointer is decided on its own; in `min ls` the cause takes the row that names the listener, and the naming-surface statement keeps its wording (NET-142), since the surface is unchanged and only its listener is down ; gominimal/minimal#4211 (Karl's ruling): the default `min ls` prints no host rows, and says in one line above its list when the host's own status says box names will not resolve or open -->
+  <!-- S2a/AC1; prose 13; unwanted; the host line stays one line (NET-142): the cause stands in for how to open the box whether that path was the proxy or native DNS, since native DNS answers through the same listener, and the finish-setup pointer is decided on its own; in `min ls -o wide` the cause is one `!` warning line on stderr above the list, the line the default view prints, and the box-names line keeps stating the surface (NET-142) without the proxy that is down, since the surface is unchanged and only its listener is down (gominimal/minimal#4258); gominimal/minimal#4211 (Karl's ruling): the default `min ls` prints no host rows, and says in one line above its list when the host's own status says box names will not resolve or open -->
 
 - **NET-154** WHEN the hostname proxy serves on a port other than its preferred port THE SYSTEM SHALL log a warning that names the preferred port, the reason it was skipped, and the port in use.
   tier:     T0
@@ -311,7 +311,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-151** THE SYSTEM SHALL report in `min ls -o wide` every port the hostname proxy serves.
   tier:     T0
   verify:   cargo nextest run -p minimal ls_reports_every_proxy_port
-  <!-- S2a/AC2, S2b/AC1; ubiquitous; one port normally, two while NET-150 holds both the substitute and the preferred port; gominimal/minimal#4006 (RC3 output pass): the host rows print with `min ls -o wide` only, since host state is not box state -->
+  <!-- S2a/AC2, S2b/AC1; ubiquitous; one port normally, two while NET-150 holds both the substitute and the preferred port; gominimal/minimal#4006 (RC3 output pass): the host facts print with `min ls -o wide` only, since host state is not box state; the ports are on the box-names line that ends its footer (gominimal/minimal#4258) -->
 
 - **NET-021** IF the host-side hostname listener cannot bind or publish THEN THE SYSTEM SHALL retry with backoff until it succeeds.
   tier:     T0
@@ -341,7 +341,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-026** WHEN `min` connects to a daemon THE SYSTEM SHALL discover the hostname-proxy port in use and print it.
   tier:     T0
   verify:   cargo nextest run -p minimal min_prints_discovered_proxy_port
-  <!-- S2b/AC1; prose 16; event-driven; `min ls` prints the port on its `HOSTNAME PROXY:` row on every host, and that row is where the test reads it; the activate host line (NET-142) carries it only in its proxy form, since on a host with native DNS deployed the line names no port; for a script, the port the daemon reports (the one its boxes dial) is `hostname_proxy_port` in `min host show <host> -o json`, which spec 28 defines under BCLI-048 (gominimal/minimal#3937) -->
+  <!-- S2b/AC1; prose 16; event-driven; `min ls -o wide` gives the port on the box-names line that ends its footer on every host, and that line is where the test reads it; the activate host line (NET-142) carries it only in its proxy form, since on a host with native DNS deployed the line names no port; for a script, the port the daemon reports (the one its boxes dial) is `hostname_proxy_port` in `min host show <host> -o json`, which spec 28 defines under BCLI-048 (gominimal/minimal#3937) -->
 
 - **NET-027** WHILE two daemons run on one machine THE SYSTEM SHALL route both daemons' box hostnames at the same time.
   tier:     T0
@@ -478,7 +478,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-057** WHILE two VMs run THE SYSTEM SHALL show the VM per box in `min box list -o wide` and in its machine-readable output.
   tier:     T0
   verify:   cargo nextest run -p minimal ls_shows_vm_per_box
-  <!-- S7b/AC1; prose 37; state-driven; the VM is the box's host, shown in the HOST column of `-o wide` and always as `host` in `-o json`. `min ls` shows the `min box list --all` table, so the same holds there (Karl's ruling on gominimal/minimal#3937, 2026-12-02). `min ls` also names each VM's host rows by that VM -->
+  <!-- S7b/AC1; prose 37; state-driven; the VM is the box's host, shown in the HOST column of `-o wide` and always as `host` in `-o json`. `min ls` shows the `min box list --all` table, so the same holds there (Karl's ruling on gominimal/minimal#3937, 2026-12-02). `min ls -o wide` also names the VM on each VM's box-names line when more than one VM runs -->
 
 - **NET-152** THE SYSTEM SHALL list in `min box list --all` the boxes of every VM the user created, a stopped VM included, and mark each box on a stopped VM as stopped.
   tier:     T0

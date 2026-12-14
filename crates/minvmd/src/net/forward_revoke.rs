@@ -287,7 +287,7 @@ impl ForwardedFlows {
 
     /// Takes every connection tracked at the box address `addr` and the box
     /// port `port`, leaving the others: one forward's listener is undone,
-    /// and these are the connections that forward still carries (NET-138).
+    /// and these are the connections that forward still carries.
     #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
     pub(crate) fn take_at_port(&self, addr: [u8; 4], port: u16) -> Vec<(FlowKey, FlowTail)> {
         let mut flows = self.lock();

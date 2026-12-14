@@ -12,13 +12,13 @@
 //! postgres = { proto = "tcp", port = 5432 }
 //! ```
 //!
-//! The gate decides each flow by the current table (NET-161). The handle
+//! The gate decides each flow by the current table. The handle
 //! re-reads the file when its stat changes, as `bep serve` does for
 //! `[secret-store-rules]`, so an entry added opens its port and an entry
 //! removed closes it, with no restart. The handle stats the file at most
 //! once per [`RECHECK`], because the gate asks at every frame to the alias.
 //!
-//! Minimal's own listeners are never exposures (NET-162). The gate hands
+//! Minimal's own listeners are never exposures. The gate hands
 //! the handle the listeners that hold a port at each decision
 //! ([`Holder`]). An entry at such a port is refused when the table loads,
 //! and an entry whose port a listener binds later is shadowed from that
@@ -83,7 +83,7 @@ pub(crate) struct Entry {
 }
 
 /// One of Minimal's own listeners or sockets on the host, with the ports
-/// it holds (NET-162). An entry at a held port is never an exposure: it
+/// it holds. An entry at a held port is never an exposure: it
 /// hands a box the listener in place of a service of the user's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Holder {
@@ -120,7 +120,7 @@ pub(crate) const BOX_EGRESS_PROXY: &str = "the Box Egress Proxy";
 pub(crate) const BASELINE_ENDPOINT: &str = "a node-plane baseline endpoint at host.min.internal";
 
 /// Minimal's own listeners and sockets that hold a port at the host alias,
-/// as the gate knows them at one flow (NET-162):
+/// as the gate knows them at one flow:
 ///
 /// - the hostname proxy at each port in `hostname_proxy`: the node row's
 ///   assigned port, an operator's pin or a drawn fallback;

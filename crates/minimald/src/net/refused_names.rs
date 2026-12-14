@@ -1,8 +1,8 @@
 //! The names a box looked up that its egress refused, kept for the user
-//! to read from the host (NET-172).
+//! to read from the host.
 //!
 //! The DNS gate answers a name off a box's `egress.allow_dns_hosts`
-//! NXDOMAIN inside the box (NET-141). Without a record of it, a user whose
+//! NXDOMAIN inside the box. Without a record of it, a user whose
 //! tool fails behind an allow list cannot see from the host which name to
 //! add. The gate records each refusal here, against the box, and
 //! `min box show <box> --network` reads the box's names back over the
@@ -53,7 +53,7 @@ struct Inner {
     last_refused: i64,
 }
 
-/// The refused names of one box (NET-172).
+/// The refused names of one box.
 #[derive(Debug, Default)]
 pub(crate) struct RefusedNameLog {
     inner: Mutex<Inner>,

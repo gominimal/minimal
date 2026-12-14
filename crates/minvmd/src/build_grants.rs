@@ -1,4 +1,4 @@
-//! Build grants (NET-165): the host side's half of a build box's egress.
+//! Build grants: the host side's half of a build box's egress.
 //!
 //! `min` files a box's table here at the box's creation. To ask for a build,
 //! the guest names a spec hash and nothing else, and the table says what the

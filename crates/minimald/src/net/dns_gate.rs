@@ -281,7 +281,7 @@ pub(crate) const ADMISSION_WINDOW: Duration = boxes::core::egress::DNS_ADMISSION
 /// cap is spent, so a name whose resolved address set rotates keeps its
 /// grant, and the table stays proportionate to the box's declared names
 /// rather than to what its resolver chose to say. Only IPv4 addresses are
-/// ever admitted here (AAAA is answered NODATA, NET-136), so the family
+/// ever admitted here (AAAA is answered NODATA), so the family
 /// half of the cap is the IPv4 half alone.
 ///
 /// Both admission tables hold the same cap, read from
@@ -364,7 +364,7 @@ pub(crate) struct DnsGate {
     /// names, which pins nothing (see the module doc).
     names: Option<HashSet<String>>,
     /// Whether the box's egress is the deny-all shape
-    /// ([`boxes::EgressPolicy::admits_nothing`]): its refusal (NET-141)
+    /// ([`boxes::EgressPolicy::admits_nothing`]): its refusal
     /// reads the box zone as the switch's own, narrower match, so the apex
     /// and a zone suffix not in exact lowercase are refused too.
     deny_all: bool,
@@ -375,7 +375,7 @@ pub(crate) struct DnsGate {
     /// answer (design §5.3, NET-067).
     infrastructure: InfrastructureDenySet,
     /// The subnet's host-alias address — the answer the zone's host row
-    /// (`host.min.internal`, NET-003) carries inside a box, and the one
+    /// (`host.min.internal`) carries inside a box, and the one
     /// the deny set above names in its fixed range, because the alias is
     /// infrastructure by design. The row's reply never reaches the
     /// intersection ([`Self::observe_response`]): the mandated answer would
@@ -410,16 +410,16 @@ pub(crate) struct DnsGate {
     /// ([`PolicyWarnLimiter::warn_dns_refusal`]). The refusal warning for an
     /// unmatched name does not use it: see [`Self::refused`].
     limiter: Arc<PolicyWarnLimiter>,
-    /// The refusal warning's window (NET-141): each refused name is logged
+    /// The refusal warning's window: each refused name is logged
     /// once a window, up to a bound of names per box.
     refused: Mutex<RefusedNames>,
-    /// The box's record of the names it was refused (NET-172), which
+    /// The box's record of the names it was refused, which
     /// `min box show <box> --network` reads. `None` for a gate with no box
     /// id to keep it under (a task's relay, a test's gate). Set by
     /// [`Self::set_refused_name_log`].
     refused_log: Option<Arc<super::refused_names::RefusedNameLog>>,
-    /// The names this box's queries are steered to the Box Egress Proxy for
-    /// (BEP-062, BEP-078), or `None` when the box's steering is not `dns`
+    /// The names this box's queries are steered to the Box Egress Proxy for,
+    /// or `None` when the box's steering is not `dns`
     /// or `both`. Set by [`Self::with_steering`].
     steering: Option<Steered>,
 }
@@ -432,7 +432,7 @@ struct Steered {
     /// The proxy's address, the one A answer a steered name gets.
     proxy: Ipv4Addr,
     /// Whether the proxy's listener is live: a steered A lookup while it is
-    /// down is answered SERVFAIL, never forwarded (BEP-062).
+    /// down is answered SERVFAIL, never forwarded.
     listener: super::dns::ProxyListenerState,
 }
 
@@ -444,8 +444,8 @@ const STEERED_TTL: u32 = 30;
 /// The rate-limit key prefix of the SERVFAIL warning for a steered name.
 const STEERED_SERVFAIL_RULE: &str = "bep-steered-servfail";
 
-/// The window over which the refusal warning logs each refused name once
-/// (NET-141): the same minute the frame-drop warnings use.
+/// The window over which the refusal warning logs each refused name once:
+/// the same minute the frame-drop warnings use.
 const UNMATCHED_REFUSED_WINDOW: Duration = Duration::from_secs(60);
 
 /// How many distinct refused names one box logs in one window. The box
@@ -527,7 +527,7 @@ impl Drop for RefusedNames {
 }
 
 /// The one line per window that counts the refusals for names past the
-/// per-box bound (NET-141).
+/// per-box bound.
 fn warn_refused_past_bound(label: &str, count: u64) {
     tracing::warn!(
         component = COMPONENT,
@@ -547,7 +547,7 @@ fn normalized(name: &str) -> String {
 }
 
 /// Whether the `allow_dns_hosts` of a box that admits something lets it look
-/// up `host` (NET-141): the answer [`DnsGate::refuses`] gives the box's own
+/// up `host`: the answer [`DnsGate::refuses`] gives the box's own
 /// query. A box that declared no names, or the empty list, is refused nothing.
 pub(crate) fn admits_name(policy: Option<&boxes::EgressPolicy>, host: &str) -> bool {
     let Some(names) = policy
@@ -560,8 +560,8 @@ pub(crate) fn admits_name(policy: Option<&boxes::EgressPolicy>, host: &str) -> b
     names.iter().any(|name| normalized(name) == host) || super::dns::is_zone_name(&host)
 }
 
-/// The SOA record an NXDOMAIN for a name off the box's allow list cites
-/// (NET-141, NET-079): [`boxes::core::zone_answer::out_of_zone_soa`] on the
+/// The SOA record an NXDOMAIN for a name off the box's allow list cites:
+/// [`boxes::core::zone_answer::out_of_zone_soa`] on the
 /// wire. Its owner is the root, so it covers the asked name, and its 15 s
 /// minimum bounds how long the box's resolver caches the negative.
 pub(crate) fn out_of_zone_soa_record() -> Record {
@@ -593,7 +593,7 @@ pub(crate) fn answered_on_the_switch(name: &Name) -> bool {
         .is_ok_and(|zone| zone.zone_of_case(name) && name.num_labels() > zone.num_labels())
 }
 
-/// Whether `question` names the box zone (NET-072) in any case, the apex
+/// Whether `question` names the box zone in any case, the apex
 /// included: the gate's own, wider match, read beside
 /// [`answered_on_the_switch`] to find the zone names the switch's resolver
 /// would send on to the host's resolvers.
@@ -641,7 +641,7 @@ impl DnsGate {
     }
 
     /// Steers this box's lookups of the credentialed names to the Box Egress
-    /// Proxy (BEP-062, BEP-078), when `policy` declares a credentialed
+    /// Proxy, when `policy` declares a credentialed
     /// upstream and its steering resolves to `dns` or `both`. Any other box
     /// is returned unchanged.
     ///
@@ -671,8 +671,8 @@ impl DnsGate {
         self
     }
 
-    /// Keeps every name this gate refuses (NET-141) in `log`, the box's
-    /// record that `min box show <box> --network` reads (NET-172).
+    /// Keeps every name this gate refuses in `log`, the box's
+    /// record that `min box show <box> --network` reads.
     pub(crate) fn set_refused_name_log(&mut self, log: Arc<super::refused_names::RefusedNameLog>) {
         self.refused_log = Some(log);
     }
@@ -704,7 +704,7 @@ impl DnsGate {
     }
 
     /// Whether `name` is one whose replies this gate processes: a name the
-    /// box's `allow_dns_hosts` declared, or a box-zone name (NET-072), where
+    /// box's `allow_dns_hosts` declared, or a box-zone name, where
     /// every attached box's name is registered by the daemon itself so a
     /// sibling resolves with no entry of the box's own. Processing is not
     /// pinning — a declared name's answers are pinned for their window
@@ -756,16 +756,16 @@ impl DnsGate {
     ///
     /// In order: a query from a box with an allow list is answered NXDOMAIN
     /// citing the root-owned SOA, whatever its record type, when any name it asks is one the list does
-    /// not match and is outside the box zone ([`Self::refuses`]; NET-141).
+    /// not match and is outside the box zone ([`Self::refuses`]).
     /// Each refusal writes one rate-limited warning that names the box and
     /// the name. Any box's query naming
     /// the zone in a form the switch would send upstream — the apex, or a
-    /// zone suffix not in exact lowercase — is answered NXDOMAIN (NET-006).
+    /// zone suffix not in exact lowercase — is answered NXDOMAIN.
     /// Then a query is answered NODATA when any question is an AAAA, HTTPS
-    /// or SVCB (NET-136), or a zone name of any type but A (NET-006), since
+    /// or SVCB, or a zone name of any type but A, since
     /// the switch answers only a zone A itself. A query that holds a steered
-    /// A question skips that NODATA rule and goes to the steered rule
-    /// (BEP-062), so its A question is never answered NODATA.
+    /// A question skips that NODATA rule and goes to the steered rule,
+    /// so its A question is never answered NODATA.
     ///
     /// `None` is also the answer for anything that does not parse as a
     /// standard query: forwarding stays the default on every failure, so a
@@ -800,7 +800,7 @@ impl DnsGate {
             return None;
         }
         if let Some((question, rcode)) = self.decide(&query) {
-            // A steered A question outranks the NODATA rule (BEP-062): the
+            // A steered A question outranks the NODATA rule: the
             // query goes to the steered rule, so the A fails closed while the
             // proxy is down. The allow-list and zone NXDOMAIN rules still come first.
             let steered_a = rcode == ResponseCode::NoError
@@ -830,12 +830,12 @@ impl DnsGate {
         self.answer_steered(query)
     }
 
-    /// The reply for a query that asks for a steered name (BEP-062), or
+    /// The reply for a query that asks for a steered name, or
     /// `None` when no question in it does. Read after [`Self::decide`], so
     /// its allow-list and zone NXDOMAIN rules come first. Its NODATA rule also comes
     /// first, except for a query that holds a steered A question: a query of
     /// only AAAA, HTTPS or SVCB questions of steered names is answered
-    /// NODATA there (BEP-078).
+    /// NODATA there.
     ///
     /// A steered query is never forwarded. While the proxy's listener is
     /// down it is answered SERVFAIL, and a rate-limited warning names the
@@ -898,21 +898,21 @@ impl DnsGate {
     /// query the first one let through.
     fn decide(&self, query: &Message) -> Option<(Query, ResponseCode)> {
         let questions = || query.queries.iter();
-        // NXDOMAIN citing the root SOA (NET-141): answered here, so no
+        // NXDOMAIN citing the root SOA: answered here, so no
         // resolver beyond this one ever sees the name. Not REFUSED: glibc
         // reads REFUSED as a temporary failure (EAI_AGAIN), and clients
         // retry it. The SOA's 15 s minimum bounds the negative cache.
         if let Some(q) = questions().find(|q| self.refuses(q)) {
             return Some((q.clone(), ResponseCode::NXDomain));
         }
-        // NXDOMAIN (NET-006): a zone name the switch's resolver would send
+        // NXDOMAIN: a zone name the switch's resolver would send
         // on to the host's resolvers — the apex, or a zone suffix not in
         // exact lowercase — is answered here, so no zone name is ever
         // answered from off the machine.
         if let Some(q) = questions().find(|q| in_zone(q) && !answered_on_the_switch(q.name())) {
             return Some((q.clone(), ResponseCode::NXDomain));
         }
-        // NODATA (NET-136, NET-006): an AAAA, HTTPS or SVCB question, or a
+        // NODATA: an AAAA, HTTPS or SVCB question, or a
         // zone name's question of any type but A — the switch's resolver
         // answers a zone A itself and sends every other type on to the
         // host's resolvers. Every name a deny-all box has left here is in
@@ -928,12 +928,12 @@ impl DnsGate {
             .map(|q| (q.clone(), ResponseCode::NoError))
     }
 
-    /// The refusal's one rate-limited line (NET-141): the box and the name it
+    /// The refusal's one rate-limited line: the box and the name it
     /// asked for that its allow list does not match. Each name is logged
     /// once a window ([`RefusedNames`]), so a burst for one name does not
     /// silence any other name, and the names held stay bounded per box.
     ///
-    /// Every refusal is also counted in the box's record (NET-172), and the
+    /// Every refusal is also counted in the box's record, and the
     /// refusal the line names is reported to the VM host daemon's audit
     /// log, under the line's own rate limit, as a refused flow's is.
     fn warn_refused(&self, name: &str, rtype: RecordType) {
@@ -1073,7 +1073,7 @@ impl DnsGate {
                 _ => None,
             })
             .collect();
-        // The zone's host row (NET-003) is the one zone answer that names an
+        // The zone's host row is the one zone answer that names an
         // infrastructure address by design: inside a box, `host.min.internal`
         // answers with the switch's NAT'd host alias, which the deny set's
         // fixed range names — so the intersection would refuse the mandated
@@ -1099,8 +1099,8 @@ impl DnsGate {
         );
         // A zone answer is validated by the intersection above — each
         // refusal below is logged like any other — and never pinned: the
-        // carve-out is the resolution's alone (NET-072), and reach to a
-        // sibling is the connect-time conjunction's to give (NET-073),
+        // carve-out is the resolution's alone, and reach to a
+        // sibling is the connect-time conjunction's to give,
         // decided by the box's declared subnets, never by a name's answer.
         // An ordinary name's survivors keep their §5.3 window.
         if zone {
@@ -1218,7 +1218,7 @@ impl DnsGate {
 
     /// Whether `dst` is an address this box resolved from an allowed name
     /// and whose window still holds at `now` — the relay's one reason to
-    /// lift an undeclared-destination drop for a *new* flow (NET-066).
+    /// lift an undeclared-destination drop for a *new* flow.
     pub(crate) fn admits_destination(&self, dst: [u8; 4], now: Instant) -> bool {
         let admitted = self
             .admitted
@@ -1231,7 +1231,7 @@ impl DnsGate {
 
     /// Whether the egress leg may lift an undeclared-destination drop for
     /// the frame whose L4 addressing was `pkt` and whose destination is
-    /// `dst` (NET-066): the destination is inside its admission window, or
+    /// `dst`: the destination is inside its admission window, or
     /// the frame belongs to a flow a pin already established — design §5.3's
     /// conntrack-aware retention, which is what keeps an established flow's
     /// admitted destination past window expiry until the flow ends, so a
@@ -1306,7 +1306,7 @@ impl DnsGate {
 #[cfg(test)]
 pub(crate) mod tests {
     // `pub(crate)`: the switch's tests drive the box-zone connect proof
-    // (NET-073) through the same DNS builders this module's proofs use — a
+    // through the same DNS builders this module's proofs use — a
     // sibling's name has to be resolved before the conjunction it rides on
     // can be observed — so the builders are shared rather than copied, the
     // same arrangement the switch's relay harness already runs in the other
@@ -1334,7 +1334,7 @@ pub(crate) mod tests {
     pub(crate) const RESOLVER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
 
     /// The default switch subnet's host alias (its `broadcast - 1`): the
-    /// address `host.min.internal` answers a box with (NET-003), the one the
+    /// address `host.min.internal` answers a box with, the one the
     /// infrastructure deny set names in its fixed range and the host-row
     /// carve-out is keyed to — the same derivation the relay harness's gates
     /// are built with, so these fixtures and the relay-level proofs agree on
@@ -1363,7 +1363,7 @@ pub(crate) mod tests {
     ///
     /// The TCP-only protocol rule does not block DNS resolution: the relay's
     /// verdict carves out UDP/53 to the resolver before it checks protocol
-    /// rules (NET-079), so `allow_protocols: Some([Tcp])` still lets the box
+    /// rules, so `allow_protocols: Some([Tcp])` still lets the box
     /// resolve every allowed name.
     fn toolchain_hosts_egress() -> boxes::BoxPolicy {
         boxes::BoxPolicy {
@@ -1404,7 +1404,7 @@ pub(crate) mod tests {
     }
 
     /// The box that allows two names and denies `10.9.9.0/24`: the
-    /// denied-range refusal's box (NET-067). Two names, because the refusal
+    /// denied-range refusal's box. Two names, because the refusal
     /// log's requirement is the *name* and the answer — the log proof
     /// refuses each of them inside the limiter's interval and must hear both.
     fn denied_range_egress() -> boxes::BoxPolicy {
@@ -1656,8 +1656,8 @@ pub(crate) mod tests {
     }
 
     /// The resolver's reply to a resolved name pins its addresses, so the
-    /// box reaches them for the admission window and nothing else (NET-066,
-    /// the proof sentence): forwarded verbatim when pinned, dropped when not,
+    /// box reaches them for the admission window and nothing else
+    /// (the proof sentence): forwarded verbatim when pinned, dropped when not,
     /// and the pin expires with the window.
     #[tokio::test]
     async fn dns_pinned_admission_window() {
@@ -1856,7 +1856,7 @@ pub(crate) mod tests {
             assert_eq!(out, connect, "{address} resolved from {name} is admitted");
         }
 
-        // A name the box did not declare is refused at the relay (NET-141):
+        // A name the box did not declare is refused at the relay:
         // the query never reaches the switch, and nothing is admitted.
         let undeclared_query = udp_payload_frame(
             LEASE,
@@ -2344,7 +2344,7 @@ pub(crate) mod tests {
     /// answer is never pinned, so the connection to it is never admitted —
     /// whether the range is the box's own `deny_subnets` or the
     /// infrastructure deny set — while the clean answers of the same reply
-    /// are pinned and reachable (NET-067).
+    /// are pinned and reachable.
     ///
     /// Of the two denied halves, only the infrastructure one is proved by
     /// the frame drops here, and that is inherent rather than an accident of
@@ -2516,7 +2516,7 @@ pub(crate) mod tests {
     /// connecting box's declared subnets' to give, never a name's — so the
     /// connection to it is refused as any undeclared destination, and the
     /// pin table holds no entry for it. The zone's host row is the one zone
-    /// answer that never meets the intersection (NET-003):
+    /// answer that never meets the intersection:
     /// `host.min.internal` answers with the switch's NAT'd host alias, an
     /// infrastructure address by design, so its reply passes through with no
     /// refusal line and nothing admitted. The carve-out is the zone's alone:
@@ -2570,7 +2570,7 @@ pub(crate) mod tests {
         // stands in for it. The carve-out is the resolution's alone: what the
         // zone's answer granted is the name's resolution, and the reach to
         // the sibling is the box's declared subnets' to give at connection
-        // time, never a pin's (NET-073).
+        // time, never a pin's.
         let connect = egress_tcp_frame(LEASE, sibling, 8080);
         let sentinel = arp_frame(LEASE);
         harness.box_end.write_all(&connect).unwrap();
@@ -2613,7 +2613,7 @@ pub(crate) mod tests {
             "a declared name's answer keeps its window"
         );
 
-        // The zone's host row (NET-003) is the one zone answer the
+        // The zone's host row is the one zone answer the
         // intersection never sees: inside a box, `host.min.internal` answers
         // with the switch's NAT'd host alias — an infrastructure address by
         // design, named in the deny set's fixed range — so the mandated reply
@@ -2692,7 +2692,7 @@ pub(crate) mod tests {
         );
 
         // The carve-out is the zone's alone. An ordinary name with no entry
-        // is refused at the relay (NET-141) and admits nothing; and a
+        // is refused at the relay and admits nothing; and a
         // lookalike that merely *ends in* the zone's words is no more a zone
         // name than any other, so it is refused too. In both cases the
         // connection is refused, the sentinel standing in for everything
@@ -3020,7 +3020,7 @@ pub(crate) mod tests {
         }
 
         // An A query is forwarded, not intercepted — resolution is the one
-        // path no box can be denied (NET-079).
+        // path no box can be denied.
         let a_query = udp_payload_frame(
             LEASE,
             40001,
@@ -3128,7 +3128,7 @@ pub(crate) mod tests {
     /// Asserts that `reply` cites the root-owned SOA in its authority
     /// section, and nothing else: owner `.`, a 15 s minimum and a 15 s
     /// record TTL, so the box caches the negative no longer than a positive
-    /// zone answer (NET-141). `pub(crate)`: the guest listener's tests share it.
+    /// zone answer. `pub(crate)`: the guest listener's tests share it.
     #[track_caller]
     pub(crate) fn assert_cites_root_soa(reply: &Message) {
         assert_eq!(
@@ -3171,7 +3171,7 @@ pub(crate) mod tests {
     /// minimum and TTL bound the negative cache, and never reaches the switch — so no
     /// resolver beyond the one Minimal owns for the box sees the name — and
     /// opens no conntrack window. A zone name, `host.min.internal` among
-    /// them, is forwarded for A (NET-072); any other type for a zone name is
+    /// them, is forwarded for A; any other type for a zone name is
     /// answered NODATA and never reaches the switch either.
     #[tokio::test]
     async fn unmatched_name_nxdomain_with_zone_negative_ttl() {
@@ -3371,7 +3371,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The refusal's diagnostics (NET-141): one warning names the box and
+    /// The refusal's diagnostics: one warning names the box and
     /// the refused name, and a burst of lookups for the same name writes it
     /// once.
     #[test]
@@ -3472,7 +3472,7 @@ pub(crate) mod tests {
                     "{} {:?} under {:?}: the refusal cites the root SOA", name, rtype, patterns
                 );
             } else {
-                // A zone name can still be NXDOMAIN (NET-006), but never the
+                // A zone name can still be NXDOMAIN, but never the
                 // refusal's: that one alone cites the root-owned SOA.
                 proptest::prop_assert!(
                     !cites_root_soa(&gate, &multi_query(&[(name.as_str(), rtype)])),
@@ -3494,7 +3494,7 @@ pub(crate) mod tests {
     /// An empty name list that is not the deny-all shape refuses nothing: a
     /// box created with only `--allow-subnets 0.0.0.0/0` gets
     /// `allow_dns_hosts = Some([])`, and its query for an outside name is
-    /// forwarded, not answered by the gate (NET-141).
+    /// forwarded, not answered by the gate.
     #[test]
     fn empty_name_list_with_subnets_forwards_outside_names() {
         let policy = boxes::BoxPolicy {
@@ -3809,8 +3809,8 @@ pub(crate) mod tests {
     }
 
     /// Whether the gate's own reply to `query` cites the root-owned SOA: the
-    /// mark of the allow-list refusal (NET-141), which the zone's own
-    /// NXDOMAIN (NET-006) never carries.
+    /// mark of the allow-list refusal, which the zone's own
+    /// NXDOMAIN never carries.
     fn cites_root_soa(gate: &DnsGate, query: &Message) -> bool {
         gate.intercept_query(&SocketAddrV4::new(RESOLVER, 53), &query.to_vec().unwrap())
             .map(|reply| Message::from_vec(&reply).expect("the gate's reply parses"))
@@ -4215,7 +4215,7 @@ pub(crate) mod tests {
             }
             // An allowed name outside the credentialed set still forwards.
             assert!(steered_reply(&gate, "example.org.", RecordType::A).is_none());
-            // A name the allow list does not match is refused (NET-141),
+            // A name the allow list does not match is refused,
             // never forwarded.
             assert_eq!(
                 steered_reply(&gate, "example.com.", RecordType::A)
@@ -4415,7 +4415,7 @@ pub(crate) mod tests {
 
     /// Every refused name is logged, however many names a box asks for
     /// up to the bound: names that a hash of 256 buckets put together no
-    /// longer share one line a minute (NET-141).
+    /// longer share one line a minute.
     #[test]
     fn refused_names_sharing_a_bucket_each_logged() {
         let capture = captured_log();

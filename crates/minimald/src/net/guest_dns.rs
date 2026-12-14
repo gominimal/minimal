@@ -11,17 +11,17 @@
 //! root-owned SOA as the relay: nothing outside the machine is asked.
 //! In-zone questions are refused unless every one of them is a type-A
 //! question for a name the switch's resolver answers itself
-//! ([`answered_on_the_switch`], NET-079), and those — the zone's own A
+//! ([`answered_on_the_switch`]), and those — the zone's own A
 //! records, `host.min.internal` among them — are forwarded to the switch
-//! gateway's port 53 alone (NET-003), the one resolver left to ask.
+//! gateway's port 53 alone, the one resolver left to ask.
 //!
 //! Deliberately narrower than the relay's [`super::dns_gate`]: the gate also
-//! answers a zone name the switch would send upstream with NXDOMAIN
-//! (NET-006), while the guest's table steers lookups here only from a
+//! answers a zone name the switch would send upstream with NXDOMAIN,
+//! while the guest's table steers lookups here only from a
 //! deny-all box, whose every question outside the switch's own zone match is
 //! answered NXDOMAIN regardless. The listener does not consult the box zone
 //! (`boxes::core::zone_answer`): on a VM host the zone is the VM host
-//! daemon's to serve (NET-138), so an in-guest listener answering zone
+//! daemon's to serve, so an in-guest listener answering zone
 //! names itself would answer stale.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -46,15 +46,15 @@ const COMPONENT: &str = "guest-dns";
 const MAX_DATAGRAM: usize = 4096;
 
 /// The port the listener forwards the zone's A questions to: the switch
-/// gateway's resolver (NET-003), as the default subnet spells it.
+/// gateway's resolver, as the default subnet spells it.
 const DNS_PORT: u16 = 53;
 
 /// The listener's address and port — the one pair the guest's own classifier
 /// render names too: the table the render loads steers the deny subtree's
 /// DNS-port lookups onto the listener this module binds, so the pair lives
 /// here, where the bind is, and the render reads it from here rather than
-/// either side guessing at the other. The port is the answerer's own
-/// (NET-079), free inside a guest where the in-VM daemon starts no
+/// either side guessing at the other. The port is the answerer's own,
+/// free inside a guest where the in-VM daemon starts no
 /// box-zone answerer.
 pub const LISTENER_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 pub const LISTENER_PORT: u16 = ANSWERER_PORT;
@@ -200,7 +200,7 @@ enum Decision {
     /// Reply `rcode` here, nothing forwarded.
     Answer(ResponseCode),
     /// A name outside the switch's own zone match: reply NXDOMAIN here,
-    /// citing the root-owned SOA, nothing forwarded (NET-079, NET-141).
+    /// citing the root-owned SOA, nothing forwarded.
     OutOfZone,
     /// Send the query's datagram to the gateway unmodified.
     Forward,
@@ -244,8 +244,8 @@ fn parse(datagram: &[u8]) -> Option<Message> {
 /// switch's own zone match is answered NXDOMAIN citing the root-owned SOA —
 /// the apex and a zone suffix not in exact lowercase among them, both of
 /// which the gateway would send upstream. What is left is in-zone, and
-/// refused empty (NET-136, NET-006) unless every question is a type-A question for a name the switch answers
-/// itself (NET-079) — the zone's A records, which the listener forwards to
+/// refused empty unless every question is a type-A question for a name the switch answers
+/// itself — the zone's A records, which the listener forwards to
 /// the gateway alone.
 fn decide(query: &Message) -> Decision {
     // Only a standard QUERY carrying at least one question is ever weighed:
@@ -260,14 +260,14 @@ fn decide(query: &Message) -> Decision {
         return Decision::Answer(ResponseCode::Refused);
     }
     let questions = || query.queries.iter();
-    // NXDOMAIN citing the root SOA (NET-079, NET-141): answered here, so no
+    // NXDOMAIN citing the root SOA: answered here, so no
     // resolver beyond the guest — not even the gateway's — ever sees the
     // name. Not REFUSED: glibc reads REFUSED as a temporary failure, and
     // clients retry it. The SOA's 15 s minimum bounds the negative cache.
     if questions().any(|q| !answered_on_the_switch(q.name())) {
         return Decision::OutOfZone;
     }
-    // NODATA (NET-136, NET-006): an AAAA, HTTPS or SVCB question, or a zone
+    // NODATA: an AAAA, HTTPS or SVCB question, or a zone
     // name's question of any type but A — the switch's resolver answers a
     // zone A itself and sends every other type on to the host's resolvers,
     // which a deny-all box must not reach.
@@ -281,7 +281,7 @@ fn decide(query: &Message) -> Decision {
     match nodata {
         Some(_) => Decision::Answer(ResponseCode::NoError),
         // Every question is an in-zone A question for a name the switch's
-        // resolver answers itself: the gateway's to answer (NET-003).
+        // resolver answers itself: the gateway's to answer.
         None => Decision::Forward,
     }
 }
@@ -514,7 +514,7 @@ mod tests {
     /// An in-zone A question is forwarded — and its datagram reaches the
     /// gateway verbatim, and the gateway's reply reaches the box: the
     /// exchange a deny-all box's `getent ahostsv4 host.min.internal` makes,
-    /// answered by the node's DNS layer (NET-003) through this listener.
+    /// answered by the node's DNS layer through this listener.
     #[tokio::test]
     async fn zone_a_forwards_to_the_gateway_and_relays_the_reply() {
         // A stand-in gateway on an OS-assigned loopback port, standing in
@@ -748,7 +748,7 @@ mod tests {
         served.abort();
     }
 
-    /// The listener's zone match is the switch's own (NET-079): in-zone A
+    /// The listener's zone match is the switch's own: in-zone A
     /// names below the apex forward, and the match is
     /// [`answered_on_the_switch`] verbatim, case included — a name whose
     /// zone suffix is not the exact lowercase form the switch answers is
