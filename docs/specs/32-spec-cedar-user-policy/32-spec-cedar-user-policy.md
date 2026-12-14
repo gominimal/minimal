@@ -18,7 +18,7 @@ After this change, the user policy is a Cedar file that `min` reads on the clien
 
 Release 0.8 adds network settings and credentials to what a box can carry. A box can now hold a credential. It can open egress to a host or a subnet. It can publish an ingress port and share the host network. It can also trust a CA certificate. A project, a loadout or a service can ask for each of these. The user policy decides them as it decides a host file. A request names a principal, an action and the item. Every principal in the box must be able to coexist with the item. With `@effect("ask")`, a rule makes `min` ask even when a `permit` matches the request. The approval of a credential for a project (BEP-105 to 108) is a rule in this policy. It is not a table of its own.
 
-In this spec, an **activation** is the start of a box by any `min` command, whatever the box's Box Type. A requirement applies to every box. None follows the Box Type, and a rule can tell boxes apart with `context.box.type`.
+In this spec, an **activation** is the start of a box by any `min` command, whatever the box's Box Type. A restart and a resume of a stopped box are activations. A requirement applies to every box. None follows the Box Type, and a rule can tell boxes apart with `context.box.type`.
 
 `min` runs **interactively** when the user passes neither `--no-prompt` nor the global `--no-input` flag, and `min` has a terminal. `--no-prompt` is a flag of every command that starts a box (UPOL-137). A prompt in this spec appears only when `min` runs interactively, and UPOL-106 to 108 state what happens otherwise.
 
@@ -627,8 +627,9 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   verify:   just test-one upol_docs_show_hook_name
 
 - **UPOL-067** THE SYSTEM SHALL state in the release notes of the release that adds the user policy that hook declarations require `name`.
-  tier:     none
-  verify:   none, the release notes exist only when the release is cut, and no file in the tree holds them before then (gominimal/inbox#1231 S10)
+  tier:     T0
+  verify:   just test-one upol_release_notes_state_hook_name
+  <!-- ubiquitous; the test reads the release notes when the release is cut, and fails the release if they lack the statement (gominimal/inbox#1231 S10) -->
 
 - **UPOL-068** WHEN `min` activates a box THE SYSTEM SHALL decide one `executeLifecycleHook` request on `LifecycleHook::"<source>#<hook>:<event>"` for each event of each hook, before any hook runs, with the declaring loadout or the project as principal.
   tier:     T0
@@ -1047,7 +1048,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   verify:   just test-one upol_missing_credential_refused_before_decision
   <!-- without the order, `min` can ask the user to approve a credential and then refuse because none exists (BEP-104, BEP-108) -->
 
-- **UPOL-192** WHEN the user passes `--yes`, the decision of UPOL-234 for an `accessBoxCredential` request is `ask`, no other request for the same item has the outcome Ignored or Denied, and BEP-108 does not leave the grant of the credential out THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-107 states for a run with no prompt.
+- **UPOL-192** WHEN the user passes `--yes`, no other request for the same item has the outcome Ignored or Denied, BEP-108 does not leave the grant of the credential out, and either the decision of UPOL-234 for an `accessBoxCredential` request is `ask` or a `coexistWithBoxCredential` request has the outcome Undecided THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-107 states for a run with no prompt.
   tier:     T0
   verify:   just test-one upol_yes_flag_does_not_answer_credential_prompt
 
@@ -1063,7 +1064,12 @@ In this spec, an **activation** is the start of a box by any `min` command, what
 - **UPOL-232** WHEN the user passes `--yes` and UPOL-095 would ask about a principal with the trust prompt THE SYSTEM SHALL NOT show the trust prompt, and SHALL write no trust rule.
   tier:     T0
   verify:   just test-one upol_yes_flag_skips_trust_prompt
-  <!-- event-driven; a trust answer writes a standing rule for every action of the principal, and `--yes` is a flag for one run. The request then goes on as UPOL-230 and UPOL-192 state: an egress, ingress, network mode or certificate request gets allow once, and a credential request fails with exit 2 -->
+  <!-- event-driven; a trust answer writes a standing rule for every action of the principal, and `--yes` is a flag for one run. The request then goes on as UPOL-230 and UPOL-192 state: an egress, ingress, network mode or certificate request gets allow once, and a credential request, or a coexist request on a credential, fails with exit 2. The trust prompt goes for the whole run, so a host-file, variable or hook request that `--yes` does not answer is asked without the trust choice. That is intended, because a trust answer is a standing rule and `--yes` is for one run -->
+
+- **UPOL-238** WHEN `min` restarts or resumes a box THE SYSTEM SHALL decide again every request that the box makes, under the policy as it stands, with the principals that the box record names, and apply the outcomes to that run as it does at creation. An `allow once` answer holds for that run only. A box item whose request is not Allowed in that run, a credential included, does not take effect in it, and the sealed values of an earlier run are not used for it.
+  tier:     T0
+  verify:   just test-one upol_restart_decides_requests_again
+  <!-- event-driven; decided 2026-12-14 on the review of 2026-12-12. Today a restart and a resume send one RPC with no approval and no mint, so an allow once would otherwise hold for the whole life of an `until_stopped` box, and a `forbid` that the user writes later would never reach it. The box record keeps the outcomes of the creation (UPOL-115), and the content of a principal can differ at the restart, so a pinned rule is evaluated against the hash then (UPOL-025). Store consent is read again at each redemption (BEP-097) -->
 
 - **UPOL-233** WHERE the user passes `--no-prompt` with `--yes` THE SYSTEM SHALL answer no request with `--yes`.
   tier:     T0
@@ -1125,13 +1131,14 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_service_host_set_request
 
-- **UPOL-204** THE SYSTEM SHALL decide each selected loadout's `setBoxEgress` requests before the loadout's hosts and subnets join the egress of the box.
+- **UPOL-204** THE SYSTEM SHALL decide each selected loadout's `setBoxEgress` requests before the box starts, and give each host and subnet that a loadout adds its own verdict.
   tier:     T0
-  verify:   just test-one upol_loadout_egress_decided_before_join
+  verify:   just test-one upol_loadout_egress_decided_before_start
 
-- **UPOL-205** IF a `setBoxEgress` request on a host that a service added has the outcome Ignored THEN THE SYSTEM SHALL leave out that host only. The service's other hosts and its credential stay unless their own decisions leave them out (UPOL-198, UPOL-226).
+- **UPOL-205** IF a `setBoxEgress` request on a host that a service added has the outcome Ignored THEN THE SYSTEM SHALL keep the host in the expanded spec, send it to the daemon as an Ignored verdict (UPOL-216), and leave out that host only. The service's other hosts and its credential stay unless their own decisions leave them out (UPOL-198, UPOL-226).
   tier:     T0
   verify:   just test-one upol_ignored_service_host_leaves_rest
+  <!-- unwanted; an Ignored network item stays declared in the stored spec, and the verdict marks it, as for a hook, a package and a patch file. The daemon leaves it out and refuses a box whose verdict has no entry for it (UPOL-218). `min box spec` then does not depend on the user's policy, and a restart decides the item again (UPOL-238) -->
 
 - **UPOL-206** THE SYSTEM SHALL make no `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` or `setBoxCertificate` request for a value that comes from a command-line flag, from `[upstream]`, from the defaults of a built-in Box Type or from the client configuration. A credential from any of those sources still makes an `accessBoxCredential` request and its coexist requests, for the project that the box runs in.
   tier:     T0
@@ -1195,25 +1202,36 @@ In this spec, an **activation** is the start of a box by any `min` command, what
 - **UPOL-219** WHEN `min policy convert` converts a `[credential-rules]` rule that names a project THE SYSTEM SHALL write a rule with `principal == Project::"<resolved root>"`, `action == Action::"accessBoxCredential"` and `resource == BoxCredential::"<id>"`, as a `permit` for an allow, a `forbid` for a deny and a `forbid` with `@effect("ask")` for an ask.
   tier:     T0
   verify:   just test-one upol_convert_credential_rule_with_project
+  <!-- event-driven; the resolved root is the main root of a repository. Today a linked worktree takes the rule of its main repository. UPOL-017 identifies a project by its canonical root, so after the conversion every worktree of an approved project asks again, and an unattended one fails with exit 2 (BEP-107). UPOL-225 says so in the release notes -->
 
 - **UPOL-220** WHEN `min policy convert` converts a `[credential-rules]` rule that does not name a project THE SYSTEM SHALL write a `forbid` rule with no principal scope, and with `@effect("ask")` for an ask.
   tier:     T0
   verify:   just test-one upol_convert_credential_rule_without_project
 
-- **UPOL-221** WHEN `min policy convert` meets an `action_for_unspecified` of `ask` in `[credential-rules]` THE SYSTEM SHALL write it into the output file as a comment that holds the suggested rule, and say in the comment that a default of `allow` in an organization's table decides a request that no rule of the user's policy matches.
+- **UPOL-221** WHEN `min policy convert` meets an `action_for_unspecified` of `allow`, `deny` or `ask` in `[credential-rules]` THE SYSTEM SHALL write it into the output file as a comment that holds the suggested rule, and say in the comment what the rule does and what the default did. For `ask`, the comment says that a default of `allow` in an organization's table decides a request that no rule of the user's policy matches. For `allow`, it says that the suggested rule approves every credential for every project, which is the risk that BEP-106 names. For `deny`, it says that the suggested rule refuses every credential that no rule approves.
   tier:     T0
-  verify:   just test-one upol_convert_unspecified_ask_writes_comment
-  <!-- event-driven; a request that no rule matches is Undecided, and the user's policy has no vote for it (BEP-107). An organization's `allow` default then decides it with no question, so the user's old default of `ask` would stop working without a sign. UPOL-121 writes every default that `min policy convert` does not convert as a comment, and the user reviews it (UPOL-164). The suggested rule for `ask` is a `forbid` with `@effect("ask")` and an `unless` condition that lists each project and credential pair that has a rule of its own. A `permit` for a listed pair has no effect on a plain ask rule, so the rule must not match the pair. The other credentials of the same project keep the question. An `allow` default is a `permit` with no principal scope, and a `deny` default is a `forbid` with an `unless` condition. A blanket allow is the risk that BEP-106 names -->
+  verify:   just test-one upol_convert_unspecified_default_writes_comment
+  <!-- event-driven; a request that no rule matches is Undecided, and the user's policy has no vote for it (BEP-107). An organization's `allow` default then decides it with no question, so the user's old default of `ask` would stop working without a sign. UPOL-121 writes every default that `min policy convert` does not convert as a comment, and the user reviews it (UPOL-164). The suggested rule for `ask` is a `forbid` with `@effect("ask")` and an `unless` condition that lists each project and credential pair that has a rule of its own. A `permit` for a listed pair has no effect on a plain ask rule, so the rule must not match the pair. The other credentials of the same project keep the question. The suggested rule for `allow` is a `permit` with no principal scope, and for `deny` a `forbid` with an `unless` condition. All three defaults are legal in the user's table today. Review of this spec, 2026-12-12, asked that each be a requirement -->
 
 - **UPOL-222** THE SYSTEM SHALL write into the default policy commented examples of a rule that approves a credential for one project, a rule that asks about a credential, a rule on an egress host or subnet, a rule on an ingress port and a rule on the `host_ip` network mode.
   tier:     T0
   verify:   just test-one upol_default_policy_network_credential_examples
 
-- **UPOL-223** THE SYSTEM SHALL describe in the user-policy reference the `accessBoxCredential`, `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` and `setBoxCertificate` actions with their coexist actions and the `@effect("ask")` annotation, and warn that a rule on `accessBoxCredential` has no limit on its principal and can approve a credential for whatever a pattern matches later.
+- **UPOL-223** THE SYSTEM SHALL describe in the user-policy reference the `accessBoxCredential`, `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` and `setBoxCertificate` actions with their coexist actions and the `@effect("ask")` annotation, warn that a rule on `accessBoxCredential` has no limit on its principal and can approve a credential for whatever a pattern matches later, and warn that only the fingerprint identifies a certificate, because its `subject` and `issuer` are text that the certificate's author chose, so a rule that matches on them can be met by an imitation.
   tier:     T0
   verify:   just test-one upol_reference_describes_network_credential_actions
 
-- **UPOL-225** THE SYSTEM SHALL state in the release notes of the release that adds these requests that a project with a credential, egress, ingress, the `host_ip` mode or a trusted certificate asks once for each item. It SHALL also say that a project or a loadout that the user trusted before the release now has these approvals, because its trust rule covers every action.
+- **UPOL-236** WHEN `min` asks the user about a `setBoxCertificate` request, a `setBoxEgress` request on a subnet that covers every address, or a `setBoxNetworkMode` request for `host_ip` THE SYSTEM SHALL say in the prompt what an approval lets the box do: that the holder of the certificate's key can pass for any site to code in the box, that the box can reach every address, or that the box shares the host's network.
+  tier:     T0
+  verify:   just test-one upol_prompt_states_what_certificate_subnet_and_host_ip_allow
+  <!-- event-driven; UPOL-200 requires this for a credential. A SHA-256 fingerprint, or a subnet, tells the user nothing about what trusting it permits. The wording is left to the implementer -->
+
+- **UPOL-237** THE SYSTEM SHALL describe in spec 28 the `--yes` and `--no-prompt` flags on `min box start`, `min box run` and `min session start`, and state that a command that starts a box accepts both.
+  tier:     T0
+  verify:   just test-one upol_spec28_describes_yes_and_no_prompt_flags
+  <!-- ubiquitous; the tree has `--yes` on no command that starts a box and `--no-prompt` only on the retired `session activate`, so UPOL-137 and UPOL-230 to 232 name flags that no command accepts until spec 28 states them (gominimal/inbox#1296) -->
+
+- **UPOL-225** THE SYSTEM SHALL state in the release notes of the release that adds these requests that a project with a credential, egress, ingress, the `host_ip` mode or a trusted certificate asks once for each item, and that a restart or a resume decides the requests again. It SHALL also say that a project or a loadout that the user trusted before the release now has these approvals, because its trust rule covers every action, that a default of `ask` in an organization's `[credential-rules]` table now holds against a rule of the user's policy that allows, so a project that was allowed with no question starts to ask at every creation, and that a linked worktree of an approved project asks again because it is its own project.
   tier:     T0
   verify:   just test-one upol_release_notes_state_network_approvals
   <!-- ubiquitous; the test reads the release notes when the release is cut, and fails the release if they lack the statement (gominimal/inbox#1231) -->
@@ -1305,6 +1323,10 @@ No requirement is at T3. This repository has no Lean project, and nobody can ext
 **The verdict covers the network items, and `min` gates the credentials.** UPOL-216 to 218 and 226 to 227. The daemon applies egress, ingress, the network mode and the trust store, so UPOL-174 and UPOL-176 extend to them, at T0. A credential never reaches the daemon as a value. `min` decides it before it mints a sealed member, so the enforcement is that `min` mints nothing until the credential has the outcome Allowed (UPOL-227). A daemon check on credentials was the alternative. The daemon has no policy decision for a credential today, and a check there needs a new channel. UPOL-174 has a Kani harness for its check. The same harness for these items is a later change, after the set of items settles.
 
 **`trusted_cas` is in 0.8.** UPOL-213 to 215 and 228. A loadout can add a trust anchor (BOX-167), and no gate decides it today. The epic does not list it. The author asked for it to stay.
+
+**An approval is for one run.** UPOL-238. A restart and a resume decide the requests again, so an allow once holds for one run and a `forbid` that the user writes later reaches the box at its next start. Deciding at creation and keeping the outcomes in the box record was the alternative. It leaves an allow once in force for the life of an `until_stopped` box. The cost is that a restart needs the policy and, while `min` runs interactively, a prompt.
+
+**An organization's default is a vote.** BEP-107 counts the `action_for_unspecified` of the organization's table wherever no rule of the table speaks. A default of `ask` then holds against a rule of the user's policy that allows, and UPOL-235 offers no permanent allow. Today a rule's allow outranks a default's ask (`crates/client-config/src/credential_rules.rs`). The change is decided, and UPOL-225 states it in the release notes. Letting a default speak only where no rule of either side does was the alternative.
 
 **Every box is a box.** The policy does not follow the Box Type of a box, so no requirement names a session or a task. A requirement states a setting of the box, such as a patch that mounts a host path read-write, and applies to every box that has it. UPOL-132 to 135, 141 to 146 and 193 restated for a task what other requirements state for any box, so they are retired, and UPOL-174 and 176 carry the verdict for every box. A box gets the same credential and network requests whatever its Box Type. This follows the naming rule in AGENTS.md. The settings of a box decide its behaviour. The name of its Box Type does not. A rule can still tell the boxes apart with `context.box.type`.
 

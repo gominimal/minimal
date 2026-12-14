@@ -750,7 +750,7 @@ Store references
     verify: cargo nextest run -p client-config user_config_action_key_is_refused
     <!-- unwanted; printed text. Nightly builds carry the key, and spec 32 gives the policy file a rule that holds the consent, so the refusal applies. The organization configuration keeps `action`, so the refusal covers the user configuration only. The message names the key and the file and no command. Every command that reads the client configuration fails, which includes create, `min box spec` and the secret commands -->
 
-- **BEP-097** THE SYSTEM SHALL apply to a store item the strictest consent that the organization's `action`, the user's `action` or the consent in the user policy file gives, with `deny` stricter than `ask`, and `ask` stricter than `allow`.
+- **BEP-097** THE SYSTEM SHALL apply to a store item the strictest consent that the organization's `action`, the user's `action` or the consent in the user policy file gives, with `deny` stricter than `ask`, and `ask` stricter than `allow`, at creation, at each restart and resume, and at each redemption of the item by a running box.
   tier:     T0
   verify:   cargo nextest run -p boxes strictest_store_consent_wins_across_org_user_and_policy_file
   <!-- ubiquitous; decided 2026-12-01. Today `merge_store_rules` and `keep_read_actions` keep the stricter action of the organization and user files. Moving the user's consent must not drop the organization's. The consent of an item is not the approval of a project. A box holds the item only in a project that BEP-105 approves, so an item with no consent still asks for that approval -->
@@ -1254,13 +1254,13 @@ Setting secrets
     verify: cargo nextest run -p client-config service_library_github_entry_names_module_and_no_host
     <!-- ubiquitous; the host set of a deep module stays the module's own (Gatehouse §6.10), and the service takes it from there -->
 
-- **BEP-102** WHEN a box names a service in `[network] uses` THE SYSTEM SHALL add each name of the host set of that service to the `egress.allow_dns_hosts` of the expanded spec, only where the user policy allows the name (spec 32, UPOL-203), and unless the egress of the box already admits the name.
+- **BEP-102** WHEN a box names a service in `[network] uses` THE SYSTEM SHALL add each name of the host set of that service to the `egress.allow_dns_hosts` of the expanded spec, whatever the user policy decides about the name, and unless the egress of the box already admits the name. The user policy decides each name as a `setBoxEgress` request (spec 32, UPOL-203), and the verdict marks it (UPOL-216).
   tier:     T0
   verify:   cargo nextest run -p mfile uses_adds_service_hosts_to_allow_dns_hosts
   <!-- event-driven; gominimal/arch#209 (Named services). The host set is the hosts of the entry and the authorities of its secret. The name resolves on the client after the last layer, so the expanded spec, the projection and the proxy hold literal hosts and no service name -->
-  - WHERE the user policy gives a host of the service the outcome Ignored, THE SYSTEM SHALL leave out that host only. The other hosts and the grant of the service stay unless their own decisions leave them out (spec 32, UPOL-205, UPOL-226).
+  - WHERE the user policy gives a host of the service the outcome Ignored, THE SYSTEM SHALL keep the host in the expanded spec and send it to the daemon as an Ignored verdict, and the daemon SHALL leave out that host only. The other hosts and the grant of the service stay unless their own decisions leave them out (spec 32, UPOL-205, UPOL-226).
     tier:   T0
-    verify: cargo nextest run -p mfile uses_ignored_host_leaves_other_hosts_and_grant
+    verify: cargo nextest run -p minimal uses_ignored_host_sent_as_ignored_verdict
     <!-- event-driven; a host that the egress does not yet admit is a `setBoxEgress` request of the project or the loadout that names the service. The grant has its own request (BEP-105 to BEP-108) -->
   - WHERE the egress of the box admits every name, THE SYSTEM SHALL add no host and write no egress rule.
     tier:   T0
@@ -1346,7 +1346,7 @@ Setting secrets
     verify: cargo nextest run -p minimal user_policy_credential_rule_has_no_principal_limit
     <!-- ubiquitous; decided 2026-12-07 with spec 32. The policy does not single out one action. The user owns the risk that a pattern approves whatever is cloned there later, and the user-policy reference page warns of it (UPOL-223). The organization's table keeps its limits above -->
 
-- **BEP-107** THE SYSTEM SHALL decide the action for a credential in a project from the outcome of the user's policy (spec 32) and from the organization's `[credential-rules]` table. A `deny` of either SHALL hold against everything. Otherwise an `ask` of either SHALL hold, and otherwise an `allow` of either. A request that no rule of the user's policy matches SHALL NOT count as a vote.
+- **BEP-107** THE SYSTEM SHALL decide the action for a credential in a project from the outcome of the user's policy (spec 32) and from the organization's `[credential-rules]` table. A `deny` of either SHALL hold against everything. Otherwise an `ask` of either SHALL hold, and otherwise an `allow` of either. A request that no rule of the user's policy matches SHALL NOT count as a vote. The `action_for_unspecified` of the organization's table SHALL count as the table's vote wherever no rule of the table speaks, so a default of `ask` holds against a rule of the user's policy that allows.
   tier:     T0
   verify:   cargo nextest run -p client-config credential_decision_deny_then_ask_then_allow
   <!-- ubiquitous; the architecture's Deciding a credential, with the user's table replaced by the Cedar policy of spec 32. There a plain `forbid` is a deny, a `forbid` with `@effect("ask")` is an ask and a `permit` is an allow. A plain `forbid` beats an ask rule, an ask rule beats an ignore rule, and an ignore rule beats a `permit` (UPOL-183). In the organization's table the rules that speak are the rule for this project and any rule that names no project -->
