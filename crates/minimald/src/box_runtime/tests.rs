@@ -8005,10 +8005,263 @@ async fn shell_exit_keep_item_names_the_restored_registration_for_a_registered_b
         !unregistered.contains("network registration ends"),
         "an unregistered box's prompt is unchanged; got: {unregistered:?}"
     );
-    let delete = "Delete, all in-session files permanently deleted";
+    // No baseline: the box's work cannot be checked, so its Delete says so.
+    let delete = "Delete, although work in it may be lost";
     assert!(
         registered.contains(delete) && unregistered.contains(delete),
         "both prompts keep the Delete item"
+    );
+}
+
+/// #4309: the shell-exit prompt names what a delete loses, read as
+/// `min box rm` reads it. A box that holds nothing says so. A box with
+/// changed files lists them and offers to save them. A box with commits
+/// that no remote has lists them, never says nothing is lost, offers no
+/// save, and asks again before it deletes. So does a box whose work could
+/// not be checked.
+#[test]
+fn the_shell_exit_prompt_names_the_work_a_delete_loses() {
+    use minimald_rpc::SessionDeltaResponse as R;
+    let dest = std::path::Path::new("/archives/box-1.tar.zst");
+    let plan = |at_risk: R| exit_prompt_plan(&at_risk, "box", SHELL_EXIT_KEEP, dest);
+    let texts = |plan: &ExitPromptPlan| -> Vec<String> {
+        plan.items.iter().map(|(text, _)| text.clone()).collect()
+    };
+    let choices = |plan: &ExitPromptPlan| -> Vec<ExitChoice> {
+        plan.items.iter().map(|(_, choice)| *choice).collect()
+    };
+    let losing = ExitChoice::ConfirmThenDelete(
+        "Delete it anyway? The work listed above cannot be recovered.",
+    );
+    let unchecked =
+        ExitChoice::ConfirmThenDelete("Delete it anyway? Work in it cannot be recovered.");
+
+    let clean = plan(R::ChangedSinceActivation { rows: Vec::new() });
+    assert_eq!(clean.lines, ["No files changed since activation."]);
+    assert_eq!(
+        texts(&clean),
+        [
+            SHELL_EXIT_KEEP,
+            "Delete, all in-session files permanently deleted — nothing will be lost"
+        ]
+    );
+    assert_eq!(choices(&clean), [ExitChoice::Keep, ExitChoice::Delete]);
+
+    let files = plan(R::ChangedSinceActivation {
+        rows: vec!["A notes.md".to_owned()],
+    });
+    assert_eq!(
+        files.lines,
+        ["1 file changed since activation:", "  A notes.md"]
+    );
+    assert_eq!(
+        texts(&files),
+        [
+            SHELL_EXIT_KEEP,
+            "Save changes to /archives/box-1.tar.zst, then delete",
+            "Delete, all in-session files permanently deleted"
+        ]
+    );
+    assert_eq!(
+        choices(&files),
+        [
+            ExitChoice::Keep,
+            ExitChoice::SaveThenDelete,
+            ExitChoice::Delete
+        ]
+    );
+
+    // The issue's box: no changed file, one commit that no remote has.
+    let commits = plan(R::ChangedWithCommits {
+        rows: Vec::new(),
+        unpushed_commits: 1,
+        commits: vec!["precious".to_owned()],
+    });
+    assert_eq!(
+        commits.lines,
+        ["1 commit not pushed to any remote:", "  precious"]
+    );
+    assert_eq!(
+        texts(&commits),
+        [SHELL_EXIT_KEEP, "Delete, losing the work listed above"]
+    );
+    assert_eq!(choices(&commits), [ExitChoice::Keep, losing]);
+
+    // Changed files beside commits: both listed, and no save, which would
+    // keep the files and still lose the commits.
+    let both = plan(R::ChangedWithCommits {
+        rows: vec!["M a.txt".to_owned()],
+        unpushed_commits: 3,
+        commits: vec!["two".to_owned(), "one".to_owned()],
+    });
+    assert_eq!(
+        both.lines,
+        [
+            "1 file changed since activation:",
+            "  M a.txt",
+            "3 commits not pushed to any remote:",
+            "  two",
+            "  one",
+            "  ... and 1 more"
+        ]
+    );
+    assert_eq!(choices(&both), [ExitChoice::Keep, losing]);
+
+    let vcs = plan(R::Vcs {
+        uncommitted: Vec::new(),
+        unpushed_commits: 1,
+        commits: Vec::new(),
+    });
+    assert_eq!(vcs.lines, ["1 commit not pushed to any remote"]);
+    assert_eq!(choices(&vcs), [ExitChoice::Keep, losing]);
+
+    let unread = plan(R::Unchecked {
+        path: "/w/.git/refs".to_owned(),
+        error: "the repository's refs cannot be read safely".to_owned(),
+    });
+    assert_eq!(
+        unread.lines,
+        [
+            "The files of box could not be checked for changes. Checking /w/.git/refs failed: \
+          the repository's refs cannot be read safely."
+        ]
+    );
+    assert_eq!(
+        texts(&unread),
+        [SHELL_EXIT_KEEP, "Delete, although work in it may be lost"]
+    );
+    assert_eq!(choices(&unread), [ExitChoice::Keep, unchecked]);
+
+    let unavailable = plan(R::Unavailable);
+    assert_eq!(
+        unavailable.lines,
+        ["The files of box could not be checked for changes."]
+    );
+    assert_eq!(choices(&unavailable), [ExitChoice::Keep, unchecked]);
+
+    for plan in [&commits, &both, &vcs, &unread, &unavailable] {
+        assert!(
+            !plan.lines.iter().any(|line| line == SHELL_EXIT_NO_CHANGES)
+                && !texts(plan)
+                    .iter()
+                    .any(|item| item.contains("nothing will be lost")),
+            "a box with work never reads as empty: {plan:?}"
+        );
+    }
+}
+
+/// Keys typed at a terminal: each read yields the next chunk, so a dialog
+/// sees only the keys sent for it, as a person answering one dialog at a
+/// time is read. Then end of input.
+struct Keystrokes(std::collections::VecDeque<&'static [u8]>);
+
+impl Keystrokes {
+    fn new(chunks: &[&'static [u8]]) -> Self {
+        Self(chunks.iter().copied().collect())
+    }
+}
+
+impl tokio::io::AsyncRead for Keystrokes {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(chunk) = self.0.pop_front() {
+            buf.put_slice(chunk);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// #4309, the issue's steps: a box whose only work is a commit that no
+/// remote has. Its shell-exit prompt lists the commit. Down then Enter takes
+/// Delete, which asks again with keeping it first, so a further Enter keeps
+/// the box. Only an explicit yes deletes it.
+#[tokio::test]
+async fn the_shell_exit_prompt_keeps_a_box_whose_only_work_is_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workbench");
+    std::fs::create_dir(&root).unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    if !git(&["init", "-q", "-b", "main"]) {
+        eprintln!("skipping: git is not available");
+        return;
+    }
+    std::fs::write(root.join("tracked.txt"), "v1").unwrap();
+    assert!(git(&["add", "-A"]));
+    assert!(git(&["commit", "-qm", "initial"]));
+    let delta = DeltaSource::arm(root.clone())
+        .await
+        .expect("an armed baseline");
+    // The box's work: one commit, and no file changed.
+    assert!(git(&["commit", "-q", "--allow-empty", "-m", "precious"]));
+
+    let mut out: Vec<u8> = Vec::new();
+    let disposition = Binding::shell_exit_prompt(
+        Some(&delta),
+        None,
+        dir.path(),
+        "keepme",
+        false,
+        Keystrokes::new(&[b"\x1b[B\r", b"\r"]),
+        &mut out,
+    )
+    .await;
+    assert_eq!(disposition, ExitDisposition::Kept);
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("1 commit not pushed to any remote:\r\n  precious\r\n"),
+        "the prompt lists the commit; got: {text:?}"
+    );
+    assert!(
+        !text.contains(SHELL_EXIT_NO_CHANGES) && !text.contains("nothing will be lost"),
+        "a box with a commit is not read as empty; got: {text:?}"
+    );
+    assert!(
+        text.contains("Delete, losing the work listed above")
+            && text.contains("Delete it anyway? The work listed above cannot be recovered."),
+        "Delete asks again before it deletes; got: {text:?}"
+    );
+
+    // The choice itself, without a manager to carry a delete out.
+    let plan = exit_prompt_plan(
+        &delta.at_risk().await,
+        "keepme",
+        SHELL_EXIT_KEEP,
+        &dir.path().join("keepme.tar.zst"),
+    );
+    let dest = dir.path().join("keepme.tar.zst");
+    let chosen = |keys: &[&'static [u8]]| {
+        let plan = plan.clone();
+        let delta = Arc::clone(&delta);
+        let dest = dest.clone();
+        let keys = Keystrokes::new(keys);
+        async move { Binding::chosen_delete(plan, Some(&delta), &dest, keys, Vec::new()).await }
+    };
+    assert!(
+        !chosen(&[b"\x1b[B\r", b"\r"]).await,
+        "Delete, then Enter on the question: the box is kept"
+    );
+    assert!(!chosen(&[b"\r"]).await, "Enter on the prompt keeps the box");
+    assert!(
+        chosen(&[b"\x1b[B\r", b"\x1b[B\r"]).await,
+        "Delete, then yes: the box is deleted"
     );
 }
 

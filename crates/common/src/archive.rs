@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf, StripPrefixError};
 
 const ZSTD_LEVEL: i32 = 5;
 
-/// Cap on how many bytes an xz stream may decompress to before extraction.
+/// Cap on how many bytes an xz stream may decompress to before extraction. Only xz needs one,
+/// because it is the one arm that buffers the whole decompressed tar to disk first. 4 GiB clears
+/// the largest source tarballs in common use (LLVM, the kernel) and still bounds a hostile stream.
 const MAX_XZ_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// A [`Write`] wrapper that stops accepting bytes past a cap.

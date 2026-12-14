@@ -538,7 +538,9 @@ pub enum AnyRequest {
 }
 
 /// A [FetchBackend] that is either the GCS client or a reqwest HTTPS client, selected at
-/// construction. The `Storage` handle is boxed because it is far larger than a `Client`.
+/// construction. The remote cache's reader is chosen at runtime from config, a GCS bucket or a
+/// plain HTTPS mirror, and this enum keeps a backend type parameter out of every consumer of
+/// `RemoteCache`. The `Storage` handle is boxed because it is far larger than a `Client`.
 /// Writers use `Storage` directly, because compare-and-swap needs GCS object generations, which
 /// plain HTTPS does not have.
 #[derive(Clone, Debug)]

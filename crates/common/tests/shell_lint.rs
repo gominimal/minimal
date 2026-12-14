@@ -1,5 +1,9 @@
 //! Shellchecks every script under `scripts/` through `scripts/lint-shell.sh`.
 //! The test skips with a message when shellcheck is not installed.
+//!
+//! This is a test and not a workflow step because the installer workflow's shellcheck job lints
+//! only the installer scripts. The workspace tests run on any change under `crates/` or
+//! `scripts/`, so as a test the check covers every script with no workflow edit.
 
 use std::path::PathBuf;
 use std::process::Command;

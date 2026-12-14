@@ -1,4 +1,7 @@
 //! Direct wrapper around the Linux `renameat2(2)` syscall.
+//!
+//! Unlike `rename(2)` it takes flags. `RENAME_EXCHANGE` swaps two paths atomically, so a cache
+//! entry is replaced without the destination ever being empty.
 
 use std::ffi::CString;
 use std::io;
