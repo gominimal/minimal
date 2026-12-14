@@ -5,7 +5,7 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::RwLock;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use common::SpecHash;
 use tokio_util::sync::CancellationToken;
 
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::box_actor::BoxHandle;
 
-/// The handle to the session manager.
+/// The handle to the box manager.
 #[derive(Debug, Clone)]
 pub struct BoxManagerHandle {
     pub(super) sender: crate::traced::Sender<ManagerMessage>,
@@ -22,7 +22,7 @@ pub struct BoxManagerHandle {
     pub(super) in_shutdown: CancellationToken,
     /// The ids of the manager's `sessions.manager` root: the trace a message
     /// the daemon sends by itself joins, when no request's span is current
-    /// ([`Self::enqueue_resume_active_sessions`]), instead of starting a
+    /// ([`Self::enqueue_resume_active_boxes`]), instead of starting a
     /// trace of its own.
     #[cfg(target_os = "linux")]
     pub(super) lifetime: crate::traced::Caller,
@@ -93,20 +93,20 @@ impl WeakBoxManagerHandle {
     }
 }
 
-/// A non-owning handle to manipulate a specific session on a sessions actor.
+/// A non-owning handle to manipulate a specific box on a sessions actor.
 ///
 /// Used by downstream actors (i.e. [`Binding`](crate::box_runtime)) to
-/// manipulate the session itself, such as deletion.
+/// manipulate the box itself, such as deletion.
 #[derive(Debug, Clone)]
 pub struct BoxControl {
     pub(super) manager: WeakBoxManagerHandle,
-    pub(super) id: SessionId,
+    pub(super) id: BoxId,
 }
 
 impl BoxControl {
-    /// Binds the destroy capability to a specific session.
+    /// Binds the destroy capability to a specific box.
     #[must_use]
-    pub fn new(manager: WeakBoxManagerHandle, id: SessionId) -> Self {
+    pub fn new(manager: WeakBoxManagerHandle, id: BoxId) -> Self {
         Self { manager, id }
     }
 
@@ -115,7 +115,7 @@ impl BoxControl {
     /// delete itself fails (e.g. the manager is mid-shutdown).
     pub async fn destroy(&self) -> Result<(), BoxManagerError> {
         match self.manager.upgrade() {
-            Some(mngr) => mngr.delete_session(self.id).await.map(drop),
+            Some(mngr) => mngr.delete_box(self.id).await.map(drop),
             None => Err(BoxManagerError::new(
                 std::io::ErrorKind::NotConnected,
                 "sessions manager is gone",
@@ -128,15 +128,15 @@ impl BoxControl {
     ///
     /// Returns nothing: leaving is not a fallible operation from the
     /// departing side, and every way this can come up empty — the manager
-    /// already shut down, the session already gone — means there is nothing
+    /// already shut down, the box already gone — means there is nothing
     /// left to run hooks against. Those are logged where they can be
     /// explained, not raised here.
     pub async fn detached(&self) {
         let Some(mngr) = self.manager.upgrade() else {
             return;
         };
-        match mngr.get_session(BoxKeyPredicate::Id(self.id)).await {
-            Ok(Some(session)) => session.run_detach_hooks().await,
+        match mngr.get_box(BoxKeyPredicate::Id(self.id)).await {
+            Ok(Some(box_handle)) => box_handle.run_detach_hooks().await,
             Ok(None) => {}
             Err(e) => tracing::warn!(
                 error = %e,
@@ -149,7 +149,7 @@ impl BoxControl {
 
 impl BoxManagerHandle {
     /// Whether a shutdown is under way: set before the shutdown stops any
-    /// session, so a command it ends can still see why when it returns.
+    /// box, so a command it ends can still see why when it returns.
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
         self.in_shutdown.is_cancelled()
@@ -289,8 +289,8 @@ impl BoxManagerHandle {
         self.loopback.verdict_waiters()
     }
 
-    /// Enqueues the resume of every active session restored from the store
-    /// (see [`BoxManager::resume_active_sessions`](super::BoxManager::resume_active_sessions)) and returns the future that
+    /// Enqueues the resume of every active box restored from the store
+    /// (see [`BoxManager::resume_active_boxes`](super::BoxManager::resume_active_boxes)) and returns the future that
     /// answers with how many actors it started. The message is in the
     /// manager's mailbox when this returns, so any message sent after it —
     /// an RPC's lookup of a restored session, say — is served once the
@@ -303,7 +303,7 @@ impl BoxManagerHandle {
     /// builds the manager without `Server::run`, can open a window (a
     /// pending range verdict, say) before the resume.
     #[cfg(target_os = "linux")]
-    pub async fn enqueue_resume_active_sessions(
+    pub async fn enqueue_resume_active_boxes(
         &self,
     ) -> impl Future<Output = Result<usize, BoxManagerError>> + Send + 'static {
         let (send, recv) = Responder::channel();
@@ -322,15 +322,15 @@ impl BoxManagerHandle {
         async move { recv.await.expect("corresponding sessions manager is dead") }
     }
 
-    /// [`Self::enqueue_resume_active_sessions`], awaited: starts the actor
-    /// of every active session restored from the store and returns how many
+    /// [`Self::enqueue_resume_active_boxes`], awaited: starts the actor
+    /// of every active box restored from the store and returns how many
     /// it started.
     #[cfg(target_os = "linux")]
-    pub async fn resume_active_sessions(&self) -> Result<usize, BoxManagerError> {
-        self.enqueue_resume_active_sessions().await.await
+    pub async fn resume_active_boxes(&self) -> Result<usize, BoxManagerError> {
+        self.enqueue_resume_active_boxes().await.await
     }
 
-    /// Lists the sessions known to this (minimald) instance.
+    /// Lists the boxes known to this (minimald) instance.
     pub async fn list(&self) -> Result<Vec<BoxInfo>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
@@ -338,7 +338,7 @@ impl BoxManagerHandle {
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// How many session actors are live. See
+    /// How many box actors are live. See
     /// [`ManagerMessage::RunningCount`].
     #[cfg(test)]
     pub(crate) async fn running_count(&self) -> usize {
@@ -349,11 +349,11 @@ impl BoxManagerHandle {
             .expect("counting live actors cannot fail")
     }
 
-    /// Reads a session's persisted composition snapshot.
+    /// Reads a box's persisted composition snapshot.
     ///
-    /// Read-only: unlike [`Self::get_session`] this never brings the
-    /// session's actor up, so a query about a stopped session does not
-    /// start it. `None` for an unknown session and for one with no
+    /// Read-only: unlike [`Self::get_box`] this never brings the
+    /// box's actor up, so a query about a stopped box does not
+    /// start it. `None` for an unknown box and for one with no
     /// snapshot — the two are indistinguishable here on purpose, since
     /// both mean "nothing recorded to report".
     pub async fn get_composition(
@@ -369,7 +369,7 @@ impl BoxManagerHandle {
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// Gets the session record which corresponds to the given predicate.
+    /// Gets the box record which corresponds to the given predicate.
     pub async fn get_record(
         &self,
         pred: BoxKeyPredicate,
@@ -383,8 +383,8 @@ impl BoxManagerHandle {
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// Creates a session from the given config, returning its allocated id.
-    /// The session comes up live but unconfigured — [`configure_loadout`]
+    /// Creates a box from the given config, returning its allocated id.
+    /// The box comes up live but unconfigured — [`configure_loadout`]
     /// against the returned id composes its loadout and finalizes it.
     ///
     /// `username` is the authenticated SSH user from the connection context;
@@ -396,7 +396,7 @@ impl BoxManagerHandle {
         &self,
         config: minimald_rpc::BoxConfig,
         username: Option<String>,
-    ) -> Result<SessionId, BoxManagerError> {
+    ) -> Result<BoxId, BoxManagerError> {
         self.create_session_by(config, username, None).await
     }
 
@@ -411,7 +411,7 @@ impl BoxManagerHandle {
         config: minimald_rpc::BoxConfig,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-    ) -> Result<SessionId, BoxManagerError> {
+    ) -> Result<BoxId, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self
@@ -429,8 +429,8 @@ impl BoxManagerHandle {
     /// The union of what every active session needs: the spec hash of each package
     /// reachable from any session's tasks, stack, or `[session]` block.
     ///
-    /// Resolving a session brings its actor up if it isn't running, exactly as
-    /// [`get_session`](Self::get_session) does.
+    /// Resolving a box brings its actor up if it isn't running, exactly as
+    /// [`get_box`](Self::get_box) does.
     pub async fn needed_packages(&self) -> Result<HashSet<SpecHash>, BoxManagerError> {
         let mut out = HashSet::new();
         for info in self.list().await? {
@@ -438,10 +438,10 @@ impl BoxManagerHandle {
                 continue;
             }
             // Deleted between the list and the lookup: gone, so needs nothing.
-            let Some(session) = self.get_session(BoxKeyPredicate::Id(info.id)).await? else {
+            let Some(box_handle) = self.get_box(BoxKeyPredicate::Id(info.id)).await? else {
                 continue;
             };
-            let pkgs = session
+            let pkgs = box_handle
                 .needed_packages()
                 .await
                 .map_err(|e| BoxManagerError::other(format!("session {}: {e}", info.id)))?;
@@ -451,26 +451,23 @@ impl BoxManagerHandle {
         Ok(out)
     }
 
-    /// Gets a handle to the session corresponding with the given predicate.
-    pub async fn get_session(
+    /// Gets a handle to the box corresponding with the given predicate.
+    pub async fn get_box(
         &self,
         pred: BoxKeyPredicate,
     ) -> Result<Option<BoxHandle>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
-        let _ = self
-            .sender
-            .send(ManagerMessage::GetSession(pred, send))
-            .await;
+        let _ = self.sender.send(ManagerMessage::GetBox(pred, send)).await;
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// The handle of the session's live actor, if it has one. Never starts
+    /// The handle of the box's live actor, if it has one. Never starts
     /// an actor. See [`ManagerMessage::GetRunning`].
     #[cfg(target_os = "linux")]
-    pub(crate) async fn running_session(
+    pub(crate) async fn running_box(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<Option<BoxHandle>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         #[expect(
@@ -501,38 +498,38 @@ impl BoxManagerHandle {
     ///
     /// On success, returns one line per `on_destroy` hook that failed.
     /// Returns a `NotFound` error if no session with that ID is known.
-    pub async fn delete_session(&self, id: SessionId) -> Result<Vec<String>, BoxManagerError> {
+    pub async fn delete_box(&self, id: BoxId) -> Result<Vec<String>, BoxManagerError> {
         self.delete(id, false).await.map(Option::unwrap_or_default)
     }
 
-    /// [`Self::delete_session`] for a session that has not finished
+    /// [`Self::delete_box`] for a session that has not finished
     /// activating: `Ok(None)`, with the session left as it is, when it had —
-    /// decided by the session after any finalize already in flight. The
+    /// decided by the box after any finalize already in flight. The
     /// cleanup a client or the connection-close reap sends for an activation
     /// that was given up on (inbox#690).
-    pub async fn delete_session_if_unfinalized(
+    pub async fn delete_box_if_unfinalized(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<Option<Vec<String>>, BoxManagerError> {
         self.delete(id, true).await
     }
 
     async fn delete(
         &self,
-        id: SessionId,
+        id: BoxId,
         only_if_unfinalized: bool,
     ) -> Result<Option<Vec<String>>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self
             .sender
-            .send(ManagerMessage::DeleteSession(id, only_if_unfinalized, send))
+            .send(ManagerMessage::DeleteBox(id, only_if_unfinalized, send))
             .await;
         recv.await.expect("corresponding sessions manager is dead")
     }
 
-    /// Shuts down all sessions for process termination. If force is true, live sessions are killed.
-    /// If force is false but there are live sessions, an error is returned.
+    /// Shuts down all boxes for process termination. If force is true, live boxes are killed.
+    /// If force is false but there are live boxes, an error is returned.
     pub async fn shutdown(&self, force: bool) -> Result<(), ()> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
@@ -545,11 +542,11 @@ impl BoxManagerHandle {
             .expect("no SessionError expected from shutdown msg")
     }
 
-    /// Drop the `running` entry for a session whose actor terminated on its
+    /// Drop the `running` entry for a box whose actor terminated on its
     /// own (abort, failed verdict resume, create failure). Fire-and-forget:
     /// never awaits a reply, so a self-terminating actor can call it without
     /// any risk of a cycle with a manager that might be awaiting the actor.
-    pub(crate) async fn evict(&self, id: SessionId) {
+    pub(crate) async fn evict(&self, id: BoxId) {
         let _ = self.sender.send(ManagerMessage::Evict(id)).await;
     }
 }

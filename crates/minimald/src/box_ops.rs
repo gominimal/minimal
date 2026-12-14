@@ -25,7 +25,7 @@ pub enum BuildOutcome {
     Success,
     /// The build errored; the string is the (rendered) failure.
     Failed(String),
-    /// The build was cancelled before completing (e.g. the session tore down).
+    /// The build was cancelled before completing (e.g. the box tore down).
     Cancelled,
 }
 
@@ -48,7 +48,7 @@ pub enum CheckOutcome {
     Completed { failed: bool },
     /// The run errored before checking everything; the string is the failure.
     Failed(String),
-    /// The run was cancelled before completing (e.g. the session tore down).
+    /// The run was cancelled before completing (e.g. the box tore down).
     Cancelled,
 }
 
@@ -397,7 +397,7 @@ enum Op {
 #[allow(dead_code)]
 pub struct SideOp {
     id: uuid::Uuid,
-    session: WeakBoxHandle,
+    box_handle: WeakBoxHandle,
 
     op: Op,
 
@@ -428,7 +428,7 @@ impl SideOp {
         &self.id
     }
 
-    /// Called by the session when it is being shut down.
+    /// Called by the box when it is being shut down.
     pub(crate) async fn shutdown(self) {
         self.cancel.cancel();
         if let Err(e) = self.handle.await {
@@ -439,15 +439,15 @@ impl SideOp {
     /// Kicks off a build side-op wired to a single structured sink, returning
     /// the op alongside the receiver end that streams its [`BuildEvent`]s until
     /// the build completes (at which point the sender is dropped and the
-    /// receiver closes). The session actor stores the op and hands the receiver
+    /// receiver closes). The box actor stores the op and hands the receiver
     /// to whoever requested the build so it can render progress.
     ///
     /// `box_name` is the box's name, as `min ls` shows it, which a refused
     /// build names (NET-155).
     ///
-    /// Should only be called from the session actor.
+    /// Should only be called from the box actor.
     pub(crate) async fn spawn_build(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         box_name: String,
         rebuild: bool,
         pkgs: Vec<String>,
@@ -456,7 +456,7 @@ impl SideOp {
     ) -> Result<(Self, mpsc::Receiver<BuildUpdate>), std::io::Error> {
         let (tx, rx) = mpsc::channel(buffer);
         let sop = Self::new_build(
-            session,
+            box_handle,
             box_name,
             rebuild,
             pkgs,
@@ -469,7 +469,7 @@ impl SideOp {
 
     /// Called to kick off a new build with the specified parameters.
     async fn new_build(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         box_name: String,
         rebuild: bool,
         pkgs: Vec<String>,
@@ -550,7 +550,7 @@ impl SideOp {
         Ok(Self {
             id: uuid::Uuid::now_v7(),
             cancel,
-            session,
+            box_handle,
             op: Op::Build {
                 packages: pkgs,
                 rebuild,
@@ -563,24 +563,24 @@ impl SideOp {
     /// Kicks off a check side-op wired to a single structured sink, returning
     /// the op alongside the receiver end that streams a [`CheckUpdate`] per
     /// checked object until the run completes (at which point the sender is
-    /// dropped and the receiver closes). The session actor stores the op and
+    /// dropped and the receiver closes). The box actor stores the op and
     /// hands the receiver to whoever requested the run so it can render results.
     ///
-    /// Should only be called from the session actor.
+    /// Should only be called from the box actor.
     pub(crate) async fn spawn_check(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         opts: CheckOpts,
         ctx: Context,
         buffer: usize,
     ) -> Result<(Self, mpsc::Receiver<CheckUpdate>), std::io::Error> {
         let (tx, rx) = mpsc::channel(buffer);
-        let sop = Self::new_check(session, opts, ctx, vec![CheckSink::Structured(tx)]).await?;
+        let sop = Self::new_check(box_handle, opts, ctx, vec![CheckSink::Structured(tx)]).await?;
         Ok((sop, rx))
     }
 
     /// Called to kick off a new check run with the specified parameters.
     async fn new_check(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         opts: CheckOpts,
         ctx: Context,
         sinks: Vec<CheckSink>,
@@ -699,7 +699,7 @@ impl SideOp {
         Ok(Self {
             id: uuid::Uuid::now_v7(),
             cancel,
-            session,
+            box_handle,
             op: Op::Check { opts, inner },
             handle,
         })
@@ -711,9 +711,9 @@ impl SideOp {
     /// dropped and the receiver closes). `buffer` bounds the queued updates; a
     /// subscriber that stops draining stalls the assembly.
     ///
-    /// Should only be called from the session actor.
+    /// Should only be called from the box actor.
     pub(crate) async fn spawn_materialize(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         box_name: String,
         opts: MaterializeOpts,
         ctx: Context,
@@ -721,7 +721,7 @@ impl SideOp {
     ) -> Result<(Self, mpsc::Receiver<MaterializeUpdate>), std::io::Error> {
         let (tx, rx) = mpsc::channel(buffer);
         let sop = Self::new_materialize(
-            session,
+            box_handle,
             box_name,
             opts,
             ctx,
@@ -738,7 +738,7 @@ impl SideOp {
     /// interruptible. `box_name` is the box's name, which a refused build
     /// names (NET-155).
     async fn new_materialize(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         box_name: String,
         opts: MaterializeOpts,
         ctx: Context,
@@ -881,7 +881,7 @@ impl SideOp {
         Ok(Self {
             id: uuid::Uuid::now_v7(),
             cancel,
-            session,
+            box_handle,
             op: Op::Materialize { opts, inner },
             handle,
         })

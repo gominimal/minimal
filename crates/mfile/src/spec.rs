@@ -311,6 +311,10 @@ fn until_complete() -> Lifetime {
     Lifetime::UntilComplete
 }
 
+fn untyped_box_type() -> String {
+    boxes::UNTYPED_BOX_TYPE.to_owned()
+}
+
 /// The network half of a [`BoxSpec`]. It serializes as the `[network]`
 /// table: `mode`, then the policy's `egress` and `ingress` tables, and its
 /// `credentialed_upstream` and `quic443` when it sets them.
@@ -815,7 +819,9 @@ macro_rules! kept_fields {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocBox {
-    #[serde(rename = "type")]
+    /// Absent from a spec that names no type, which reads as the built-in
+    /// type `box`, as the daemon admits it.
+    #[serde(rename = "type", default = "untyped_box_type")]
     box_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
@@ -3065,6 +3071,10 @@ mod tests {
         assert!(stored.get("type").is_none(), "{stored:?}");
         let text = toml::to_string(&spec).unwrap();
         assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
+        // A stored spec that names no type reads as the type `box`.
+        let mut untyped = stored.clone();
+        untyped["box"].as_table_mut().unwrap().remove("type");
+        assert_eq!(untyped.try_into::<BoxSpec>().unwrap(), spec);
         let facts =
             crate::projection::TypeFacts::of_spec(&stored).expect("the spec names its root");
         assert_eq!(facts.name, "box");
