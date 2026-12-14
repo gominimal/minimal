@@ -230,6 +230,8 @@ Second, add an entry for the gateway box to `minimal.toml`:
 packages = ["base", "agentgateway"]
 pty_enabled = true
 lifetime = "until_stopped"
+loadout_mode = "sealed"
+env_vars = { IPV6_ENABLED = "false" }
 network = { mode = "own_ip", uses = [], ingress = [{ proto = "tcp", port = 3000 }], egress = { allow_dns_hosts = ["mcp.linear.app"] } }
 
 [boxes.mcp-gateway.secrets.LINEAR_API_KEY]
@@ -248,6 +250,16 @@ in that case.
 [entry](../reference/minimal-dot-toml.md#entries). `min box start` needs an
 entry with a terminal, and `pty_enabled` gives the box one. `lifetime` keeps
 the box until you stop it.
+
+`loadout_mode = "sealed"` keeps your
+[loadouts](../reference/loadouts.md) out of the gateway box. Without it, a
+loadout adds its packages and its services to the box. The `default`
+loadout adds the service `github`, and then the box that holds the Linear
+key also reaches GitHub with your GitHub sign-in.
+
+A box has no IPv6, and `agentgateway` exits at its start when it cannot
+open an IPv6 socket. `IPV6_ENABLED = "false"` in `env_vars` tells it to use
+IPv4 only.
 
 `ingress` publishes port 3000 of the box. `egress` lets the box connect to
 `mcp.linear.app` and to nothing else. `uses = []` drops the services that
@@ -287,7 +299,9 @@ only that connection. When Linear is silent for five minutes, the
 gateway's connection to `mcp.linear.app` still closes.
 
 Fourth, let the agent box reach the gateway. Name the gateway box in the
-`egress` of the agent's entry:
+`egress` of the agent's entry. Change the `[sessions.default]` table that
+`minimal.toml` already has, because TOML allows each table header once in a
+file:
 
 ```toml
 [sessions.default]
