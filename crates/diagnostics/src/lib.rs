@@ -1,29 +1,6 @@
-//! App-agnostic machinery for diagnostic support bundles.
-//!
-//! The application-specific collectors (which need a live daemon client,
-//! resolved paths, and the process/network state of the machine) live in
-//! their own crates; what lives here is the reusable core those collectors
-//! build on:
-//!
-//! - [`bundle`] — the tar+zstd [`BundleWriter`] every collector writes
-//!   through, file-backed (CLI) or streaming (daemon), which keeps the
-//!   manifest complete by construction
-//! - [`manifest`] — the bundle's self-describing manifest types
-//! - [`redact`] — key-based masking of secret-shaped values (JSON, TOML,
-//!   and the process environment), applied identically by every producer
-//! - [`listing`] — bounded recursive directory listing (names/sizes/metadata)
-//! - [`capture`] — bounded subprocess output capture for command-shaped
-//!   collectors
-//! - [`logs`] — newest-first selection of rotated log files
-//! - [`spool`] — the local telemetry spool's files, scrubbed, into a bundle
-//! - [`kmsg`] — the kernel ring buffer, read without `dmesg`
-//! - [`disk`] — filesystem capacity probes
-//! - [`system`] — host identity/capability probe (OS, kernel, KVM, disks)
-//! - [`terminal`] — the tty state and window size of the invoking terminal
-//!
-//! The split with the app crates is mechanics vs. policy: the *how* lives
-//! here; the *what* — which paths, which log prefixes, which env names are
-//! allowlisted, where entries land in the archive — stays with the caller.
+//! App-agnostic machinery for diagnostic support bundles: the tar+zstd [`BundleWriter`], the
+//! manifest types, secret redaction, and bounded collectors for directories, subprocess output,
+//! logs, the telemetry spool, the kernel ring buffer, disks, the host and the terminal.
 
 pub mod bundle;
 pub mod capture;
@@ -47,23 +24,16 @@ pub mod system;
 #[cfg(unix)]
 pub mod terminal;
 
-/// Per-collector deadline. Generous enough for a slow disk, small enough that
-/// one wedged collector cannot stall a whole bundle — and a wedged host is
-/// exactly when the bundle is wanted.
+/// Per-collector deadline, so one wedged collector cannot stall the whole bundle.
 pub const COLLECTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Runs one collector future under [`COLLECTOR_TIMEOUT`], recording a failure
-/// or timeout in the manifest and letting the run continue. Failure isolation
-/// is the contract every producer shares: no collector may abort the bundle.
+/// Runs one collector future under [`COLLECTOR_TIMEOUT`], recording a failure or timeout in the
+/// manifest and continuing. No collector may abort the bundle.
 ///
-/// A macro rather than a function so the future's borrow of the writer ends
-/// before the error-recording arms re-borrow it.
-///
-/// The macro itself emits no log event — a bundle producer that wants one owns
-/// that decision, because the same event is a background note in a daemon and
-/// terminal output in a CLI. The four-argument form takes
-/// `FnOnce(&str /* collector */, &str /* error */)`, called before the manifest
-/// is written.
+/// The macro emits no log event, because a daemon and a CLI report a failure differently.
+/// This is a macro so the future's borrow of the writer ends before the error arms re-borrow it.
+/// The four-argument form takes `FnOnce(&str /* collector */, &str /* error */)`, called before
+/// the manifest is written.
 #[macro_export]
 macro_rules! collect_step {
     ($w:expr, $name:expr, $fut:expr) => {

@@ -51,12 +51,10 @@ impl<'a> StandaloneTest<'a> {
         let build_deps: Vec<_> = transitives.into_iter().collect();
         for (bsr, dep_info) in build_deps.into_iter() {
             match dep_info.outputs {
-                // Regular build
                 None => {
                     let cache_dir = opts.cache.read_dir(&opts.graph.spec_hash(&bsr))?;
                     dependencies.insert(SandboxMapped::Dir(cache_dir.path().to_path_buf()));
                 }
-                // Subset
                 Some(outputs) => {
                     let subset = SubsetInput {
                         from: bsr,
@@ -64,7 +62,6 @@ impl<'a> StandaloneTest<'a> {
                     };
                     let subset_hash = opts.graph.subset_hash(&subset);
 
-                    // If the subset exists use it, otherwise build it
                     dependencies.insert(SandboxMapped::Dir(
                         match opts.cache.read_dir(&subset_hash) {
                             Ok(cache_dir) => cache_dir,
@@ -131,7 +128,6 @@ impl<'a> StandaloneTest<'a> {
             .collect())
     }
 
-    /// Runs the test invocations in the sandbox.
     #[cfg(target_os = "linux")]
     async fn execute_in_sandbox(
         &mut self,
@@ -206,9 +202,8 @@ impl<'a> Runnable for StandaloneTest<'a> {
         let mut config = sandbox::config::Config::new("test")
             .with_rootfs(deps.into_iter())
             .with_dns(needs_dns)
-            // A test that needs neither DNS nor the internet runs in an empty
-            // network namespace; anything else shares the host's. Said as a plan
-            // rather than as a mode: the sandbox layer acts on plans.
+            // A test that needs neither DNS nor the internet runs in an empty network namespace,
+            // anything else shares the host's.
             .with_plan(if !needs_dns && !needs_internet {
                 sandbox::NetPlan::isolated()
             } else {
