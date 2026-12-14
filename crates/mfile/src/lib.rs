@@ -1823,8 +1823,9 @@ impl File {
             check_entry_timeout("`[defaults.session]` in minimal.toml", &session.extra)?;
             // The load checked the session's `network` in `legacy::settle`. A
             // file that arrives through serde skips `settle`, so the check runs
-            // here as well, with the same words.
-            legacy::check_session_network(session.extra.get("network"), "[defaults.session]")?;
+            // here as well, with the same words. Read directly, this is the
+            // legacy `[session]` table, and `session_tables` names it so.
+            legacy::check_session_network(session.extra.get("network"), self.session_tables())?;
         }
         // Read directly through serde, `[defaults.session]` stays in
         // `defaults.extra`: `settle` is what moves it into `self.session`.
@@ -3971,9 +3972,10 @@ mod tests {
 
     // A file that arrives through serde skips `legacy::settle`, where the load
     // checks the session's `network`. `validate` checks it again, so the wire
-    // path refuses what the load refuses, with the same error. Both tables a
-    // session's defaults arrive in are read: `[session]` lands in
-    // `File::session`, and `[defaults.session]` stays in `defaults.extra`.
+    // path refuses what the load refuses, with the same error and the same
+    // table name. Both tables a session's defaults arrive in are read:
+    // `[session]` lands in `File::session`, and `[defaults.session]` stays in
+    // `defaults.extra`.
     #[test]
     fn validate_checks_session_network_on_the_wire_path() {
         // A value the box cannot read is a TOML error; a key or a shape the
@@ -3991,12 +3993,11 @@ mod tests {
                 Some(3),
             ),
         ] {
-            let load = File::from_toml_bytes(
-                format!("[defaults.session]\nnetwork = {network}\n").as_bytes(),
-            )
-            .expect_err(&format!("{network}: the load refuses it"));
+            let src = |table: &str| format!("{table}\nnetwork = {network}\n");
+            let load = File::from_toml_bytes(src("[defaults.session]").as_bytes())
+                .expect_err(&format!("{network}: the load refuses it"));
             for table in ["[session]", "[defaults.session]"] {
-                let wire: File = toml::from_str(&format!("{table}\nnetwork = {network}\n"))
+                let wire: File = toml::from_str(&src(table))
                     .unwrap_or_else(|e| panic!("{table} {network}: serde reads it: {e}"));
                 let err = wire
                     .validate()
@@ -4004,14 +4005,22 @@ mod tests {
                 assert_eq!(err.exit_code(), exit, "{table} {network}: {err}");
                 let text = err.to_string();
                 assert!(
-                    text.contains("`[defaults.session]` in minimal.toml") && text.contains(refusal),
+                    text.contains(&format!("`{table}` in minimal.toml")) && text.contains(refusal),
                     "{table} {network}: {text}"
                 );
+                // This release refuses the legacy `[session]` outright, so the
+                // load's words for it are those of a release that still reads it.
+                let mut settled: File = toml::from_str(&src(table)).expect("serde reads it");
+                let settle = crate::legacy::settle(&mut settled, "0.8.0", None)
+                    .expect_err(&format!("{table} {network}: settle refuses it"));
                 assert_eq!(
-                    load.to_string(),
+                    settle.to_string(),
                     text,
-                    "{table} {network}: both paths give the same error"
+                    "{table} {network}: validate and settle give the same error"
                 );
+                if table == "[defaults.session]" {
+                    assert_eq!(load.to_string(), text, "{network}: the load's error");
+                }
             }
         }
 
