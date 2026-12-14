@@ -229,6 +229,7 @@ Second, add an entry for the gateway box to `minimal.toml`:
 [boxes.mcp-gateway]
 packages = ["base", "agentgateway"]
 pty_enabled = true
+exec = ["agentgateway", "-f", "/workbench/gateway.yaml"]
 lifetime = "until_stopped"
 loadout_mode = "sealed"
 env_vars = { IPV6_ENABLED = "false" }
@@ -247,9 +248,10 @@ package cannot find it, and the start reports that no such package exists.
 in that case.
 
 `[boxes.<name>]` is the general form of an
-[entry](../reference/minimal-dot-toml.md#entries). `min box start` needs an
-entry with a terminal, and `pty_enabled` gives the box one. `lifetime` keeps
-the box until you stop it.
+[entry](../reference/minimal-dot-toml.md#entries). `exec` is the command
+that the box runs when it starts. `min box start` needs an entry with a
+terminal, and `pty_enabled` gives the box one. The gateway does not use the
+terminal. `lifetime` keeps the box until you stop it.
 
 `loadout_mode = "sealed"` keeps your
 [loadouts](../reference/loadouts.md) out of the gateway box. Without it, a
@@ -328,15 +330,15 @@ the MCP servers of a project from that file:
 }
 ```
 
-Start the gateway box, then start the gateway in it:
+Start the gateway box. The box runs the gateway as its first command:
 
 ```shell
 min box start mcp-gateway --name mcp-gateway --detach
-min box exec --detach mcp-gateway -- agentgateway -f /workbench/gateway.yaml
 ```
 
 `min box start` asks you to approve the Linear key for this project. The
-agent's entry names the box `mcp-gateway`, so give the box that name. Then
+agent's entry names the box `mcp-gateway`, so give the box that name.
+`min box logs mcp-gateway` prints the gateway's output. Then
 start the agent box and run `claude` in it:
 
 ```shell
