@@ -1993,6 +1993,11 @@ impl File {
             // here as well, with the same words.
             legacy::check_session_network(session.extra.get("network"), "[defaults.session]")?;
         }
+        // Read directly through serde, `[defaults.session]` stays in
+        // `defaults.extra`: `settle` is what moves it into `self.session`.
+        if let Some(toml::Value::Table(session)) = self.defaults.extra.get("session") {
+            legacy::check_session_network(session.get("network"), "[defaults.session]")?;
+        }
         for (task_name, task) in self.iter_tasks() {
             let layer = format!(
                 "`{}` in minimal.toml",
@@ -4190,7 +4195,9 @@ mod tests {
 
     // A file that arrives through serde skips `legacy::settle`, where the load
     // checks the session's `network`. `validate` checks it again, so the wire
-    // path refuses what the load refuses, with the same error.
+    // path refuses what the load refuses, with the same error. Both tables a
+    // session's defaults arrive in are read: `[session]` lands in
+    // `File::session`, and `[defaults.session]` stays in `defaults.extra`.
     #[test]
     fn validate_checks_session_network_on_the_wire_path() {
         // A value the box cannot read is a TOML error; a key or a shape the
@@ -4208,32 +4215,42 @@ mod tests {
                 Some(3),
             ),
         ] {
-            let wire: File = toml::from_str(&format!("[session]\nnetwork = {network}\n"))
-                .unwrap_or_else(|e| panic!("{network}: serde reads it: {e}"));
-            let err = wire
-                .validate()
-                .expect_err(&format!("{network}: validate refuses it"));
-            assert_eq!(err.exit_code(), exit, "{network}: {err}");
-            let text = err.to_string();
-            assert!(
-                text.contains("`[defaults.session]` in minimal.toml") && text.contains(refusal),
-                "{network}: {text}"
-            );
             let load = File::from_toml_bytes(
                 format!("[defaults.session]\nnetwork = {network}\n").as_bytes(),
             )
             .expect_err(&format!("{network}: the load refuses it"));
-            assert_eq!(
-                load.to_string(),
-                text,
-                "{network}: both paths give the same error"
-            );
+            for table in ["[session]", "[defaults.session]"] {
+                let wire: File = toml::from_str(&format!("{table}\nnetwork = {network}\n"))
+                    .unwrap_or_else(|e| panic!("{table} {network}: serde reads it: {e}"));
+                let err = wire
+                    .validate()
+                    .expect_err(&format!("{table} {network}: validate refuses it"));
+                assert_eq!(err.exit_code(), exit, "{table} {network}: {err}");
+                let text = err.to_string();
+                assert!(
+                    text.contains("`[defaults.session]` in minimal.toml") && text.contains(refusal),
+                    "{table} {network}: {text}"
+                );
+                assert_eq!(
+                    load.to_string(),
+                    text,
+                    "{table} {network}: both paths give the same error"
+                );
+            }
         }
 
         let good = r#"{ mode = "none", quic443 = "block", bep = { steering = "dns" } }"#;
-        let wire: File = toml::from_str(&format!("[session]\nnetwork = {good}\n"))
-            .expect("serde reads a good network");
-        wire.validate().expect("validate takes a good network");
+        for table in ["[session]", "[defaults.session]"] {
+            let wire: File = toml::from_str(&format!("{table}\nnetwork = {good}\n"))
+                .unwrap_or_else(|e| panic!("{table}: serde reads a good network: {e}"));
+            wire.validate()
+                .unwrap_or_else(|e| panic!("{table}: validate takes a good network: {e}"));
+        }
+        // Read directly, `[defaults.session]` is where `settle` would find it.
+        let wire: File =
+            toml::from_str("[defaults.session]\nnetwork = 5\n").expect("serde reads it");
+        assert!(wire.session.is_none(), "{:?}", wire.session);
+        assert!(wire.defaults.extra["session"].get("network").is_some());
     }
 
     #[test]
