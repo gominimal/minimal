@@ -6421,11 +6421,9 @@ pub(crate) fn stamp_session_spec_with(
             .into());
         }
         // With a selected loadout, a `minimal.toml` that is gone expands
-        // as the implicit entry, which is not the run's.
-        (Some(_), Some(expanded))
-            if entry.is_some_and(|entry| entry != expanded.wire.name)
-                && project_file_bytes(dir)?.is_none() =>
-        {
+        // as the implicit entry. That entry is not the run's, also when
+        // the run's entry has the implicit entry's name.
+        (Some(_), Some(_)) if entry.is_some() && project_file_bytes(dir)?.is_none() => {
             return Err(crate::task::ProjectFileNotFound {
                 dir: dir.as_std_path().to_path_buf(),
                 message: crate::task::project_file_not_found_message(dir),
@@ -10057,18 +10055,21 @@ mod tests {
             staged_vars: Default::default(),
             verb: "min task run",
         };
-        not_found(
-            stamp_session_spec_with(
-                &mut request,
-                root,
-                Some("build"),
-                None,
-                None,
-                &selected,
-                Some(&run),
-            )
-            .expect_err("a run with a loadout needs its entry"),
-        );
+        // `default` is the name of the implicit entry.
+        for entry in ["build", "default"] {
+            not_found(
+                stamp_session_spec_with(
+                    &mut request,
+                    root,
+                    Some(entry),
+                    None,
+                    None,
+                    &selected,
+                    Some(&run),
+                )
+                .expect_err("a run with a loadout needs its entry"),
+            );
+        }
     }
 
     // #4006, rule 3: a `--name` that breaks a naming rule is refused before
