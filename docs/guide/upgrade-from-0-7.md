@@ -18,6 +18,21 @@ platform from [Install](./install.md).
 
 - Every session and task is a box. A box stays after it stops or ends, until
   `min box rm` or `min box prune` removes it.
+- On Linux, `min` uses the VM provider, `local-minvmd`, when `/dev/kvm`
+  opens for you. 0.7 used the native provider unless you passed
+  `--provider local-minvmd`. `min` makes this choice again on each command.
+  Each provider keeps its own boxes, so `min ls` does not list the boxes
+  that 0.7 made on the native provider. A command that does not reach them
+  prints this note after it ends:
+
+  ```text
+  note: min uses the VM provider by default because /dev/kvm can run VMs for you. The native provider still has boxes or a running daemon, which this command did not reach. To list them, run min --provider local ls. To keep using the native provider, set MIN_PROVIDER=local or put provider = "local" in config.toml.
+  ```
+
+  To keep the native provider, set `MIN_PROVIDER=local`, or put
+  `provider = "local"` in `config.toml`.
+  [Choosing the provider on Linux](../reference/cli-min.md#choosing-the-provider-on-linux)
+  gives the order in which `min` chooses.
 - 0.8 removes nine commands. `min session activate` is now
   `min session start --detach`, and `min session activate --attach` is now
   `min session start`, which attaches this terminal. `min session destroy`, `exec`, `rename`, `policy` and
@@ -52,11 +67,52 @@ platform from [Install](./install.md).
   directory. A `state_key` in an entry, or in a `[defaults.<type>]` table such
   as `[defaults.task]`, takes the place of the `[defaults]` key for those
   boxes.
-- `min` starts a box from a table that sets `profile`. Loading the file
-  prints a warning that names the table. A `profile` under `[defaults]` moves
-  to `[defaults.task]`, and loading the file also prints a hint that says so.
-  `profile` is deprecated. List the packages a box needs in that table's
-  `packages` instead.
+- A start or a run of an entry fails with exit code 3 when a table that the
+  entry takes its settings from sets `profile`. A `profile` under
+  `[defaults]` so stops every entry. Loading the file prints a warning that
+  names the table, and the error names it too:
+
+  ```text
+  `[tasks.build]` in minimal.toml sets `profile`, which is not a box setting. Profiles were removed. Remove `profile`, and list the packages the box needs in `packages` of the same table.
+  ```
+- A task cannot set `interactive = true`. Each `min` command that reads
+  the project's `minimal.toml` fails with exit code 3 until you change it:
+
+  ```text
+  `[tasks.shell]` in minimal.toml sets `interactive = true`, and a task cannot be interactive. Declare the entry as `[sessions.shell]` instead.
+  ```
+
+  Rename the table to `[sessions.shell]`, and start it with
+  `min session start shell`.
+- An entry name is 1 to 63 lowercase letters, digits or hyphens, and does
+  not start or end with a hyphen. 0.7 also took `_` and capitals, as in
+  `[tasks.my_task]`. One such name stops every entry of the file: `min`
+  refuses to start or run any of them, with exit code 3:
+
+  ```text
+  entry `[tasks.my_task]` in minimal.toml: an entry name must be 1 to 63 lowercase letters, digits or hyphens, and cannot start or end with a hyphen. Rename the entry.
+  ```
+
+  Rename the entry, for example `my_task` to `my-task`, and update each
+  script that names it.
+- A key that is not a box setting stops the entry that takes it. 0.7 did not
+  refuse such a key. Loading the file still prints a warning that ends with
+  `(ignored)`, but a start or a run of the entry fails with exit code 3:
+
+  ```text
+  `[tasks.lint]` in minimal.toml sets `colour`, which is not a box setting. Remove the key or correct its name.
+  ```
+
+  This holds for a key in an entry, under `[defaults]`, or under a
+  `[defaults.<type>]` table such as `[defaults.task]`. A key under
+  `[defaults]` stops every entry. An unknown key at the top level of the
+  file, or under `[stack]` or `[project]`, only prints the warning.
+- A task does not take your loadouts. The built-in `task` type is sealed, so
+  `min` applies no default loadout to a task, and `--loadout` on a task
+  fails with exit code 3. A session still takes them. To give a task your
+  loadouts, set `loadout_mode = "open"` in its table.
+  [When a project seals loadouts](../how-to/loadouts.md#when-a-project-seals-loadouts)
+  says more.
 - `min init` writes the session entry as `[sessions.default]`, which holds the
   session's packages. It writes `state_key = "dev"` under `[defaults]`, and
   no `[boxes]` table.
@@ -96,6 +152,9 @@ Your boxes from 0.7 stay after the upgrade. They stay stopped until you use
 them. `min box list --all` lists them. `min box attach <box>` starts a box
 again and opens a shell in it. `min box resume --detach <box>` starts a
 stopped box that has a terminal, and returns without attaching.
+On Linux, when `min` now uses the VM provider, your 0.7 boxes are on the
+native provider. Add `--provider local` to these commands, or set
+`MIN_PROVIDER=local` first.
 
 ## What the installer copies
 
@@ -110,6 +169,38 @@ summary that the installer prints when it finishes names the copy.
 When the disk does not have enough free space for the copy, the installer
 stops and replaces no program. Then free some space and run the installer
 again, or make the copy by hand on another disk.
+
+## Finish setup after the upgrade
+
+Run `min finalize-install` again after the upgrade, also when you ran it on
+0.7. 0.8 ships a new DNS service for box names, and only
+`min finalize-install` puts it in place of the one that 0.7 installed. On
+Linux with the native provider, it also adds the QUIC block helper. When the installer finds
+a step missing, it lists it and offers to run `min finalize-install`, which
+asks `sudo` for your password. When the DNS service is the one from 0.7, the
+installer says:
+
+```text
+Box names (<box>.min.internal) need a one-time update.
+```
+
+When you answer no, the installer prints
+`To finish setup later, run: min finalize-install`. Until it runs, a box
+name can open only through the HTTP proxy, and the line under the result of
+a start ends with the step:
+
+```text
+opens through the HTTP proxy at 127.0.0.1:<port>; finish setup: min finalize-install
+```
+
+When the DNS service is too old for 0.8, a new box in a VM does not start:
+
+```text
+Minimal's DNS service on this machine is from an older release and does not work with this version of Minimal, so this box cannot be given an address; run `min finalize-install` to replace the service, then start the box again
+```
+
+[`finalize-install`](../reference/cli-min.md#finalize-install) lists each
+step.
 
 ## Copy your box state by hand
 
