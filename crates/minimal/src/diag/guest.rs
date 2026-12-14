@@ -47,6 +47,11 @@ async fn debugfs_program() -> PathBuf {
     PathBuf::from("debugfs")
 }
 
+// A malicious or corrupt daemon must not make `min bug` decode an unbounded amount from the blob it
+// hands over. The blob is stored raw either way, and verification only decides whether the manifest
+// records it as trustworthy. The decode streams into a sink that counts the bytes and drops them,
+// and it stops when a cap trips.
+
 /// Bounds the header dimension of a bomb, which the byte budget does not charge for.
 const NESTED_MAX_ENTRIES: usize = 10_000;
 const NESTED_EXPANSION_RATIO: u64 = 4;

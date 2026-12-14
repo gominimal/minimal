@@ -5852,9 +5852,13 @@ fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Op
     Ok(Some(command.argv))
 }
 
-/// The stored spec is the whole expansion, the loadout layer included. With `run`, the box ends with
-/// its run, and its spec is the task's, built from the same expansion ([`task_box_spec_from`]),
-/// through [`put_run_spec`].
+/// The stored spec is the whole expansion, the loadout layer included. With `run`, the box's first
+/// process is the run's command, on pipes. Without it, an entry with a terminal and a run command
+/// runs that command on the terminal, and any other box runs its login shell.
+///
+/// # Errors
+///
+/// As [`stamp_session_spec_as`]. With `run`, refuses a spec whose lifetime is not `until_complete`.
 pub(crate) fn stamp_session_spec_with(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,

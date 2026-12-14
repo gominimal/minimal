@@ -14,10 +14,18 @@ pub async fn cmd_proxy(global: &GlobalArgs, args: ProxyArgs) -> Result<(), anyho
     };
 
     let stream = connect_with_retry(&socket_path).await?;
+    // ssh's input is read on a thread of its own, not with `tokio::io::stdin()`:
+    // ssh holds it open and silent until our stdout closes, and a read pending
+    // on the runtime's blocking pool would keep this process from exiting
+    // after the bridge ends (the daemon closed, or the owner is gone).
+    let stdin = crate::thread_reader::read_on_thread(std::io::stdin(), |body| {
+        crate::thread_reader::spawn_named("min-proxy-input", body)
+    })
+    .context("min proxy could not start reading its input")?;
 
     proxy_while_owner_lives(
         stream,
-        tokio::io::stdin(),
+        stdin,
         tokio::io::stdout(),
         args.owner,
         args.owner_lock,
@@ -266,8 +274,13 @@ async fn connect_with_retry(socket_path: &str) -> Result<tokio::net::UnixStream,
 
 /// Bridges proxy stdio to the daemon socket until either side closes.
 ///
-/// Returns when the socket reaches EOF without waiting on stdin, which the driving `ssh` holds
-/// open indefinitely.
+/// The socket half (`from_sock`) reaching EOF means the daemon has torn the
+/// socket down; returning then — instead of waiting on stdin, which the
+/// driving `ssh` holds open indefinitely — is what keeps the proxy from
+/// lingering against a dead socket, provided the process can exit with a read
+/// of stdin still pending: `cmd_proxy` reads it on a thread of its own for
+/// that. When stdin closes first, its write half is shut down and any
+/// remaining daemon output is drained before exit.
 pub(crate) async fn proxy_bridge<I, O>(
     stream: tokio::net::UnixStream,
     mut stdin: I,
@@ -379,6 +392,7 @@ pub async fn cmd_mesh_status(global: &GlobalArgs) -> Result<(), anyhow::Error> {
 
 #[cfg(feature = "remote-access")]
 pub fn cmd_mesh_join(global: &GlobalArgs, args: MeshJoinArgs) -> Result<(), anyhow::Error> {
+    // Checked here so that a typo never puts a bad enrolment on disk for a later reader.
     let Some((host, port)) = args.address.rsplit_once(':') else {
         bail!("mesh join address must be host:port, e.g. mesh.example.com:51820")
     };

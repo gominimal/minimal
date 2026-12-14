@@ -246,6 +246,9 @@ async fn create(
     })
 }
 
+/// Deletes a bundle before it expires, with the token its upload printed. The portal's three
+/// answers are kept apart because they mean different things to the person who asked: gone, not
+/// there, or not theirs to delete.
 pub async fn delete(endpoint: &str, id: &str, delete_token: &str) -> Result<(), anyhow::Error> {
     let (base, local_only) = checked_base(endpoint)?;
     // The id becomes a path segment; anything that would change the path is
