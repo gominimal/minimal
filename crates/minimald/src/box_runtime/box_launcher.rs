@@ -444,6 +444,10 @@ pub(super) struct BoxProgram {
     pub(super) args: Vec<String>,
     /// Set on top of the env's own.
     pub(super) vars: Vec<(String, String)>,
+    /// The env's own variables the program starts without while they hold
+    /// the paired value, as the hakoniwa path withholds them
+    /// ([`super::launcher::withheld_vars`]).
+    pub(super) withheld: &'static [(&'static str, &'static str)],
     pub(super) cwd: Option<String>,
     /// Whether the box's spec names the program: it then runs under an init,
     /// as on the hakoniwa path.
@@ -505,9 +509,16 @@ pub(super) async fn launch(
         program,
         args,
         vars,
+        withheld,
         cwd,
         named,
     } = program;
+    // A variable the program is given itself reaches it whatever it holds.
+    let withheld: Vec<(&str, &str)> = withheld
+        .iter()
+        .copied()
+        .filter(|(name, _)| !vars.iter().any(|(key, _)| key == name))
+        .collect();
     // The daemon's side of the box's streams: the terminal's master, or the
     // read end of its stdout pipe and the other two pipes' ends.
     let (streams, master, tty_path, late_notice_fd, pipes) = match terminal {
@@ -546,7 +557,8 @@ pub(super) async fn launch(
     };
     let planned_box = env
         .boxlaunch_spec(&planned, &program, &args, vars, cwd.as_deref(), streams)
-        .map_err(plan_error)?;
+        .map_err(plan_error)?
+        .without_default_env(&withheld)?;
     let program_name = planned_box
         .argv()
         .first()

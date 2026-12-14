@@ -2088,6 +2088,7 @@ impl BoxLauncher for SandboxLauncher {
                         program: shell.program,
                         args: shell.args.iter().map(|a| (*a).to_owned()).collect(),
                         vars,
+                        withheld: withheld_vars(&entrypoint, on_pipes),
                         cwd: None,
                         named: false,
                     }
@@ -2101,6 +2102,7 @@ impl BoxLauncher for SandboxLauncher {
                         program: program.clone(),
                         args: args.clone(),
                         vars,
+                        withheld: withheld_vars(&entrypoint, on_pipes),
                         cwd: start_dir,
                         named: true,
                     }

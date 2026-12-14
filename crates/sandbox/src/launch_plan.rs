@@ -632,6 +632,26 @@ impl PlannedBox {
         Ok(self)
     }
 
+    /// The same box, with its program started without each variable of
+    /// `defaults` that holds its paired value, as the hakoniwa path's
+    /// [`crate::Container::withhold_env`] starts a command. A variable of the
+    /// same name with any other value stays.
+    ///
+    /// # Errors
+    ///
+    /// That of `LaunchSpec::with_environment`.
+    pub fn without_default_env(mut self, defaults: &[(&str, &str)]) -> io::Result<Self> {
+        self.env = crate::without_defaults(std::mem::take(&mut self.env), defaults);
+        let envp: Vec<String> = self
+            .env
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        let envp: Vec<&OsStr> = envp.iter().map(OsStr::new).collect();
+        self.spec = self.spec.with_environment(&envp)?;
+        Ok(self)
+    }
+
     /// Whether the box's tap is moved in by the caller's provider after the
     /// spawn. Such a box is held at its gate: attach the provider while it
     /// stands there, then release it, so its program starts on a box that
@@ -3353,6 +3373,13 @@ mod tests {
         assert_eq!(planned.argv(), ["probe", "one"]);
         assert_eq!(planned.env()["TASK"], "1");
         assert_eq!(planned.cwd(), "/build");
+        // A withheld default goes only while it holds the paired value.
+        assert_eq!(planned.env()["IS_SANDBOX"], "1");
+        let planned = planned
+            .without_default_env(&[("IS_SANDBOX", "1"), ("TASK", "2")])
+            .unwrap();
+        assert!(!planned.env().contains_key("IS_SANDBOX"));
+        assert_eq!(planned.env()["TASK"], "1");
         assert!(planned.staging_dir().is_dir());
         assert_eq!(
             fs::read_to_string(sandbox.rootfs().join("etc/hostname")).unwrap(),

@@ -228,6 +228,21 @@ impl LaunchSpec {
         })
     }
 
+    /// The same launch, with `envp` (`NAME=value` strings) as the program's
+    /// whole environment.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when a string holds a NUL byte.
+    pub fn with_environment(mut self, envp: &[&OsStr]) -> io::Result<Self> {
+        self.envp = envp
+            .iter()
+            .copied()
+            .map(c_string)
+            .collect::<io::Result<_>>()?;
+        Ok(self)
+    }
+
     /// The same launch, in a root filesystem of its own: the launch builds
     /// `root` and pivots into it before anything else, and the program's
     /// path is then a path inside it. Without one the program sees the
