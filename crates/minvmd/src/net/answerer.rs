@@ -1,5 +1,5 @@
 //! The VM host daemon's zone answerer: the box zone (`*.min.internal`),
-//! answered on the host loopback from the host-authored table (NET-138) —
+//! answered on the host loopback from the host-authored table —
 //! the answering half a VM-backed host has on the *host*, which is the
 //! whole point of the split: the table this daemon fills outside the VM
 //! ([`crate::box_registry`]) is the one the zone must answer from, and the
@@ -27,7 +27,7 @@
 //! refuses or times out is an error surfaced at session start, never a
 //! reason to hold the port. Not installed, the node tries the interim's
 //! per-user channel, and only when that is absent does it host the
-//! answerer itself, as the recorded interim (NET-138): it binds the port
+//! answerer itself, as the recorded interim: it binds the port
 //! and the interim channel both, serves the zone from its own table merged
 //! with the rows of the operator's other nodes (named VMs and VMs under
 //! other state dirs alike), and they publish into it.
@@ -46,7 +46,7 @@
 //! rows, with the connection's reply naming the rows it refused. A name
 //! belongs to the connection that first published it — a second node's
 //! publish of a held name is refused and reported — and a published A
-//! address outside the host-answerable range (NET-127) is refused with
+//! address outside the host-answerable range is refused with
 //! its reason. A publish is held while its connection lives and retired
 //! the moment it ends, so a restarted service holds nothing until its
 //! nodes connect again — and a node keeps its connection for the session,
@@ -62,17 +62,17 @@
 //!
 //! | Lookup | Reply |
 //! |---|---|
-//! | A, held with a host-answerable address | that address (NET-127) |
-//! | A, held without one (a box's switch lease) | NODATA (NET-124) |
-//! | any other type, held name | NODATA (NET-124) |
-//! | held, stopped namespace | NODATA, never NXDOMAIN (NET-128) |
-//! | anything, name nothing holds | NXDOMAIN (NET-125) |
+//! | A, held with a host-answerable address | that address |
+//! | A, held without one (a box's switch lease) | NODATA |
+//! | any other type, held name | NODATA |
+//! | held, stopped namespace | NODATA, never NXDOMAIN |
+//! | anything, name nothing holds | NXDOMAIN |
 //! | a name outside the box zone | REFUSED |
 //! | anything but a standard query | NOTIMP |
 //!
-//! Every negative carries the zone's SOA with a 15 s `minimum` (NET-124),
+//! Every negative carries the zone's SOA with a 15 s `minimum`,
 //! and every record the answerer emits holds a TTL of at most 15 s
-//! (NET-126) — the constants are the shared decision's.
+//! — the constants are the shared decision's.
 //!
 //! The observability contract, as the phase's diagnostics state it: one
 //! debug line per answered lookup naming the name, the type, and the answer
@@ -197,8 +197,8 @@ const MAX_REQUEST_LINE: usize = 64 * 1024;
 const PORT_RECHECK: Duration = Duration::from_secs(30);
 
 /// How long a node that finds the answerer port held waits for the holder's
-/// interim channel before it names the port as held with no channel
-/// (minimal#2629): two VM host daemons that start together race, and the
+/// interim channel before it names the port as held with no channel:
+/// two VM host daemons that start together race, and the
 /// one that loses the port's bind can look for the channel before the
 /// winner has bound it. The winner binds the channel right after the port,
 /// so the bound only has to cover that gap on a loaded host; a holder with
@@ -417,7 +417,7 @@ struct RegisteredRow {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     address_only: bool,
     /// Whether the row answers at its node's own address: a running
-    /// host-address box's name (NET-129), which shares the address the node
+    /// host-address box's name, which shares the address the node
     /// holds in the book with every other such box on the node. Such a row
     /// claims nothing in the book, so one box's end never frees the node's
     /// address. Absent on the wire when false, so a row from a sender that
@@ -706,7 +706,7 @@ impl AddressBook {
     /// every free address is still quarantined, the allocation fails
     /// naming when the first one frees — it never hands an address out
     /// early. A fresh address is handed out only when `range_probe` reads
-    /// the whole box range present (NET-123): a range the host carries
+    /// the whole box range present: a range the host carries
     /// none or only part of hands the caller the 127.0.0.1 interim
     /// instead, recorded nowhere, so a name it publishes always answers
     /// where something listens. A box's own address, held or quarantined,
@@ -869,7 +869,7 @@ impl AddressBook {
     }
 
     /// Holds `address` for `node` itself, as a host-address box's row
-    /// names it (NET-129): an address the node already holds stays as it
+    /// names it: an address the node already holds stays as it
     /// is, under whatever name holds it, and a free one is claimed under
     /// [`NODE_ADDRESS_HOLDER`]. Refused as [`Self::claim_at`] refuses.
     fn claim_node_address(&mut self, node: &str, address: Ipv4Addr) -> Result<(), String> {
@@ -972,7 +972,7 @@ impl RegisteredTables {
     /// rather than once per lookup: a name another node holds is the first
     /// publisher's, a name in `reserved` — the answerer's own held names,
     /// and the interim holder's own table's — is not a publish's to take,
-    /// and an A address outside the host-answerable range (NET-127) never
+    /// and an A address outside the host-answerable range never
     /// reaches the zone at all. Every refusal is *per row*: the publish's
     /// other rows still hold.
     fn install_validated(
@@ -1041,8 +1041,8 @@ impl RegisteredTables {
                 });
                 continue;
             }
-            // A host-address box's name answers at its node's own address
-            // (NET-129): one the book holds for this node, or claims for it
+            // A host-address box's name answers at its node's own address:
+            // one the book holds for this node, or claims for it
             // when no one holds it, as after this answerer restarted. The
             // claim is the node's, never the box's, so the box's end frees
             // nothing.
@@ -1240,13 +1240,13 @@ impl RegisteredTables {
 /// shared answer decision. Built once when the port is held and served for
 /// the holder's lifetime ([`serve`]).
 struct HostAnswerer {
-    /// This daemon's own table (NET-138): the registry `run` fills. The
+    /// This daemon's own table: the registry `run` fills. The
     /// installed service's holds nothing — its own row is [`HOST_NAME`],
     /// and the node's shared one — and answers only what nodes publish.
     own: BoxRegistry,
     /// The rows other VM host daemons published to this answerer.
     registered: Arc<RegisteredTables>,
-    /// The zone's SOA, carried by every negative (NET-124), built once.
+    /// The zone's SOA, carried by every negative, built once.
     soa: Record,
     /// Whether this answerer holds the node's shared name itself: the
     /// installed service does (no table of its own carries it, and every
@@ -1289,7 +1289,7 @@ impl HostAnswerer {
     /// The reply bytes for one datagram, or `None` to send nothing.
     ///
     /// `None` is a decision, not a failure: a source that did not originate
-    /// on this machine gets nothing at all (NET-006), and so does a datagram
+    /// on this machine gets nothing at all, and so does a datagram
     /// that is not a standard query — no question section to answer, no id
     /// to echo an error to, and a response reflected back at a sender is a
     /// reflection loop, not an answer. This is the answerer's whole
@@ -1416,12 +1416,12 @@ impl HostAnswerer {
     }
 
     /// The zone view this answerer answers from: this daemon's own
-    /// host-authored table (NET-138) — filed first, so a name both tables
+    /// host-authored table — filed first, so a name both tables
     /// hold is answered by this host's own row — the host's own name beside
     /// it ([`HOST_NAME`], held by the answerer itself), and the rows other
     /// VM host daemons registered over the channel folded in on top, the
     /// registered address re-gated so no registration can put an address
-    /// in the zone the host may not be told (NET-127).
+    /// in the zone the host may not be told.
     ///
     /// A name two sources both hold is **not** folded twice: the first
     /// writer keeps it and the later one is refused, so a clashing name's
@@ -1541,7 +1541,7 @@ impl HostAnswerer {
     /// is not, so it never cites our SOA over someone else's namespace).
     /// The negatives the zone certifies are its own — an authoritative
     /// reply with no answer records, NODATA and NXDOMAIN — and every one of
-    /// them carries the zone's SOA in the authority section (NET-124): the
+    /// them carries the zone's SOA in the authority section: the
     /// record the host resolver needs to cache the negative at all.
     fn reply(
         &self,
@@ -1610,7 +1610,7 @@ fn canonical(name: &str) -> String {
     lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
 }
 
-/// Where a datagram from `peer` originated (NET-006): the listener binds
+/// Where a datagram from `peer` originated: the listener binds
 /// the host loopback, so only loopback peers reach it at all — the source
 /// is still checked per datagram, so a misbound socket can never serve the
 /// zone to the network.
@@ -1627,7 +1627,7 @@ fn origin_for(peer: SocketAddr) -> zone_answer::Origin {
 }
 
 /// The zone's SOA record, built once per answerer: the record every
-/// negative answer carries in its authority section (NET-124), so the host
+/// negative answer carries in its authority section, so the host
 /// resolver can cache it — RFC 2308's negative TTL is this record's TTL
 /// capped by its `minimum`. The zone has no secondaries, so every field
 /// but `minimum` is inert; all of them carry the shared decision's TTL
@@ -2566,8 +2566,8 @@ fn connect_and_publish(sock: &Path, node: &str, rows: Vec<RegisteredRow>) -> io:
     })
 }
 
-/// What a host-address box's held name answers on this node (NET-129,
-/// NET-128): the node's address, or NODATA and why.
+/// What a host-address box's held name answers on this node:
+/// the node's address, or NODATA and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostAddressAnswer {
     /// The box is running and the node's binds are mirrored at `0`.
@@ -2595,13 +2595,13 @@ impl HostAddressAnswer {
 }
 
 /// What each host-address box's held name answers in `registry`'s zone,
-/// keyed by its canonical zone name (NET-129). A held name a row also
+/// keyed by its canonical zone name. A held name a row also
 /// publishes is the row's, so it is not here. A held name answers the
 /// node's one address while the session the hold is for is a resident
 /// `host_ip` box — the host's end of the attachment holds it running
 /// ([`BoxRegistry::admit_host_ip_box`]) — and the node's binds are
 /// mirrored there ([`crate::box_registry::NodeMirror::mirrored_address`]).
-/// Otherwise it answers NODATA (NET-128), so the name returns to NODATA
+/// Otherwise it answers NODATA, so the name returns to NODATA
 /// when the node's last running host-address box ends. A hold that names
 /// no session cannot be matched to a running box, so it answers NODATA.
 fn host_address_answers(registry: &BoxRegistry) -> BTreeMap<String, HostAddressAnswer> {
@@ -2670,7 +2670,7 @@ fn log_host_address_answer_changes(answers: &BTreeMap<String, HostAddressAnswer>
 }
 
 /// `registry`'s zone view with each running host-address box's held name
-/// answering its node's address (NET-129), the view this host's own
+/// answering its node's address, the view this host's own
 /// answers, its publishes and the zone-table dump ([`crate::diag`]) come
 /// from.
 pub(crate) fn own_zone_view(registry: &BoxRegistry) -> ZoneView {
@@ -3968,7 +3968,7 @@ fn acquire(
             // Unless the holder is a node that started beside this one and
             // won the port's bind: it binds its interim channel right
             // after the port, so wait a bounded window for that channel
-            // and register into it (minimal#2629) before naming the port
+            // and register into it before naming the port
             // as held with no channel.
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                 match await_holder_channel(
@@ -4672,7 +4672,7 @@ mod tests {
     }
 
     /// The zone's SOA, which every negative reply carries in its authority
-    /// section (NET-124) — the record a host resolver needs to cache the
+    /// section — the record a host resolver needs to cache the
     /// negative at all.
     fn soa_of(reply: &Message) -> &Record {
         let [record] = &reply.authorities[..] else {
@@ -4824,7 +4824,7 @@ mod tests {
         }
     }
 
-    /// The holder answers the zone from the host-authored table (NET-138):
+    /// The holder answers the zone from the host-authored table:
     /// a published box's name answers its published loopback address, the
     /// node's own namespace — a row like any other — answers the shared
     /// loopback address, and the host's own name answers the host loopback
@@ -4887,7 +4887,7 @@ mod tests {
         );
     }
 
-    /// A record type other than A is NODATA on a held name (NET-124) — never
+    /// A record type other than A is NODATA on a held name — never
     /// NXDOMAIN, which negative-caches the name away, and never an address
     /// the type did not ask for — and the NODATA carries the zone's SOA so
     /// the host resolver can cache it.
@@ -4916,7 +4916,7 @@ mod tests {
         }
     }
 
-    /// An in-zone name nothing holds is NXDOMAIN (NET-125), authoritative
+    /// An in-zone name nothing holds is NXDOMAIN, authoritative
     /// and carrying the zone's SOA — a negative the host resolver can cache.
     #[test]
     fn host_answerer_unknown_name_is_nxdomain() {
@@ -4956,10 +4956,10 @@ mod tests {
     }
 
     /// Every record the answerer emits holds a TTL of at most 15 s
-    /// (NET-126) — the A answers, and the SOA its negatives carry, minimum
+    /// — the A answers, and the SOA its negatives carry, minimum
     /// included, which is the negative's own TTL — and a registered row is
     /// re-gated on arrival: an address the host may not be told answers
-    /// NODATA (NET-127), not the address, while one it may answers.
+    /// NODATA, not the address, while one it may answers.
     #[test]
     fn host_answerer_short_ttl_and_local_addresses_only() {
         let (registry, _) = web_registry();
@@ -5061,7 +5061,7 @@ mod tests {
     }
 
     /// A row withdrawn from the table takes its name with it: the name is
-    /// held by nothing and answers NXDOMAIN (NET-125) — never a name held
+    /// held by nothing and answers NXDOMAIN — never a name held
     /// forever, and never an address nothing is answering on.
     #[test]
     fn host_answerer_withdrawn_row_is_nxdomain() {
@@ -5561,7 +5561,7 @@ mod tests {
         );
     }
 
-    // NET-027 (minimal#2629): a second VM host daemon that finds the
+    // NET-027: a second VM host daemon that finds the
     // answerer port held waits for the holder's channel and registers into
     // it, and two daemons that start together end with exactly one holder.
     #[test]
@@ -6618,7 +6618,7 @@ mod tests {
 
     /// Every published A address must fall inside the answer rule — the
     /// reserved local range or the host loopback — and is refused otherwise
-    /// (NET-127, the publish-time half): a row at a box's switch lease, an
+    /// (the publish-time half): a row at a box's switch lease, an
     /// address inside the guest's fabric the host cannot reach, never
     /// reaches the zone, while the same publish's rows at host-answerable
     /// addresses hold.
@@ -6674,7 +6674,7 @@ mod tests {
         );
 
         // The refused row never reached the zone: its name answers the
-        // negative, NXDOMAIN with the zone's SOA (NET-124).
+        // negative, NXDOMAIN with the zone's SOA.
         let reply = await_answer(
             || query(port, "far.min.internal.", RecordType::A),
             "the refused name never answered its negative",
@@ -8262,8 +8262,7 @@ mod tests {
     /// node's one reserved-range address while the box is running — a
     /// resident `host_ip` box, as the host's end of the attachment holds
     /// it — and the node's binds are mirrored there. NODATA before the box
-    /// runs, while the binds are not mirrored, and again once the box ends
-    /// (NET-128).
+    /// runs, while the binds are not mirrored, and again once the box ends.
     #[test]
     fn host_address_name_answers_node_loopback_on_vm_host() {
         let (registry, node) = host_address_node();

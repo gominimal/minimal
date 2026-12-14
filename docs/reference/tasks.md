@@ -225,7 +225,9 @@ set here take precedence over any inherited from the stack.
 and the change. See [Legacy tables](./minimal-dot-toml.md#legacy). A name
 holds only ASCII letters, digits and `_`, and does not start with a digit.
 
-A task takes its `env_vars` from its own table:
+A task sets `env_vars` in its own table. For `min task run`, the task's box
+also takes the `env_vars` of `[defaults]`, of `[defaults.<type>]` and of the
+`defaults` of its type, by name, and the task's own value wins:
 
 ```toml
 [tasks.my_task]
@@ -261,6 +263,14 @@ is not set in this shell; export it before running the task
 This applies to `min task run`. It reads the task's declaration from the
 project's `minimal.toml` on your machine. A `minimal.toml` on your machine
 that does not parse refuses the run before the task's box is created.
+
+`min task run` also reads the `env_vars` of `[defaults]`, of
+`[defaults.<type>]` and of the `defaults` of its type, as a session start
+reads those of its entry. It resolves them when it creates the task's
+box. An `inherit` variable of one of those tables that your shell does not
+set refuses the run, and the error names the variable. A variable of one of
+those tables passes through your [policy](#policy) too. Put a variable
+meant only for session boxes in `[defaults.session]`.
 
 `min run <task>`, from inside a box, takes each `inherit` value from the
 shell in the box that runs the command. The daemon's environment never
@@ -474,7 +484,8 @@ Where the task runs sets its network mode:
 
 - `min task run` runs the task in a box of its own. The box takes the mode
   from [`--network`](./cli-min.md#task-run), else from the task's
-  `network.mode`, else `host_ip`. The command also takes the egress flags.
+  `network.mode`, else `host_ip`. The command also takes `--ingress` and
+  the egress flags.
 - `min run <task>` inside a box runs the task beside that box. The task takes
   that box's mode.
 
@@ -524,9 +535,11 @@ network does not need the proxy. A task that runs inside an `own_ip` box
 follows the box's egress policy. When the box cannot reach a destination,
 the task cannot reach it either. The task gets none of the box's ingress.
 
-On a VM-backed host, which includes every macOS host, `min task run` refuses
-`own_ip`. A task that runs inside an `own_ip` box there takes one of the
-task addresses that the VM host keeps for that box.
+Every macOS host is a VM-backed host. On such a host, `min task run`
+refuses `own_ip` for a task whose box has no written name. Give the box a
+name with `--name <name>`, or set the task's `[box] name`. A task that runs
+inside an `own_ip` box there takes one of the task addresses that the VM
+host keeps for that box.
 
 `none` gives the task no network. Every connection to a destination outside
 the task fails. When a task needs the network, set a mode that has one in
