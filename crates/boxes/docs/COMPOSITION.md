@@ -48,6 +48,15 @@ The `Ready` path also writes `Materializing` and needs the same finalize.
   user's environment. The daemon drops both before it builds the pending
   list (`drop_package_supplied_patches_and_user_data_vars`). The hooks
   policy denies any hook whose source is a package.
+- The daemon loads the package graph on the box's behalf. A `dir` link in
+  the project must name a directory inside the workspace, and a `dir` link
+  in a repository's layer must name a directory inside that repository's
+  checkout. In both, `..` is resolved by name and kept inside, and no
+  directory on the way may be a symlink. A `repo` that git reaches without
+  the network (a path, `file://`, a remote helper) is refused. Every
+  layer's `minimal.toml` is read beneath the workspace or the checkout it
+  comes from. A network URL is fetched over the network even when its host
+  is the daemon's own machine.
 - The client resolves inherited variables against the user's environment.
   The daemon composer uses `deferring_env` and never reads its own
   environment for them.
@@ -88,21 +97,23 @@ The `Ready` path also writes `Materializing` and needs the same finalize.
 - Patches are copied into the home once, at finalize. A later attach does
   not copy them again, so changes made in the box stay.
 
-## The patch upload
+## The patch and hook-script uploads
 
 `unpack_tar_zst_into` in `crates/minimald/src/rpc.rs` unpacks both the
 patch upload and the hook-script upload.
 
 - Each upload unpacks into its own staging directory,
-  `patches.upload.<nanos>.tmp`, next to `patches/`.
+  `<dir>.upload.<nanos>.tmp`, next to its target directory (`patches/` or
+  `hooks/`).
 - An entry is refused when its path is absolute, contains `..`, equals the
   ready marker's name, or is not a regular file. A patch entry over 1 GiB
   (`MAX_PATCH_ENTRY_BYTES`) is refused before any memory is allocated for
   it. Bodies in flight share a 1 GiB budget (`MAX_UNPACK_INFLIGHT_BYTES`).
-- After a clean stream end the daemon takes the box's
-  `patches_upload_lock`, swaps the staging tree into place with
-  `renameat2(RENAME_EXCHANGE)`, and writes the `.patches_ready` marker
-  last. An upload that fails before the swap leaves `patches/` as it was.
+- After a clean stream end the daemon takes that upload's lock
+  (`patches_upload_lock` or `hook_scripts_upload_lock`), swaps the staging
+  tree into place with `renameat2(RENAME_EXCHANGE)`, and writes that
+  upload's marker (`.patches_ready` or `.hooks_ready`) last. An upload that
+  fails before the swap leaves the target directory as it was.
   If the marker write fails after the swap, the new tree is in place
   without its marker and the upload returns an error. The lock covers only
   the swap and the marker, not the unpack.
