@@ -999,7 +999,7 @@ struct KeyBlob {
 #[derive(Debug)]
 struct Loaded(bool);
 
-/// A key that the TPM holds. Only the TPM that made it can load it, and only with its
+/// A key that the TPM holds. Only the TPM that made it can load it, and using it needs its
 /// authorization value.
 #[derive(Debug)]
 pub struct TpmKey {

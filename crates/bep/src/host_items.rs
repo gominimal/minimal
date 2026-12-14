@@ -12,10 +12,12 @@
 //! store that holds an item.
 //!
 //! The first time Secret Service takes or shows an item, [`HostItems`] writes the marker file
-//! [`MARKER_FILE`] in Minimal's data directory. While it exists, an absent Secret Service is a
-//! keyring this session cannot reach, such as a desktop keyring seen from SSH, so [`when_absent`]
-//! refuses a write, a removal and a listing with [`Cause::Elsewhere`], and a read unless the file
-//! store holds the item. [`Items::lookup_everywhere`] answers "no item" only when Secret Service
+//! [`MARKER_FILE`] in Minimal's data directory. While it exists, a Secret Service that is
+//! [`Cause::Unreachable`] or [`Cause::NoProvider`] is a keyring this session cannot reach, such as
+//! a desktop keyring seen from SSH, so [`when_absent`] refuses a write, a removal and a listing
+//! with [`Cause::Elsewhere`], and a read unless the file store holds the item. The marker does not
+//! apply to [`Cause::NoCollection`]: that write goes to the file store unless Secret Service holds
+//! the item. [`Items::lookup_everywhere`] answers "no item" only when Secret Service
 //! said so.
 
 use std::io::Write as _;
