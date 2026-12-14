@@ -186,19 +186,26 @@ Box names (<box>.min.internal) need a one-time update.
 ```
 
 When you answer no, the installer prints
-`To finish setup later, run: min finalize-install`. Until it runs, a box
-name can open only through the HTTP proxy, and the line under the result of
-a start ends with the step:
+`To finish setup later, run: min finalize-install`. Until it runs, a host
+where you ran `min finalize-install` on 0.7 keeps the 0.7 DNS service. That
+service speaks an older protocol than 0.8 and refuses the 0.8 daemon. What
+that does depends on the host:
 
-```text
-opens through the HTTP proxy at 127.0.0.1:<port>; finish setup: min finalize-install
-```
+- On macOS, and on Linux with the VM provider, a new box does not start. A
+  box that exists already opens through the HTTP proxy. The start fails with
+  this reason:
 
-When the DNS service is too old for 0.8, a new box in a VM does not start:
+  ```text
+  Minimal's DNS service on this machine is from an older release and does not work with this version of Minimal, so this box cannot be given an address; run `min finalize-install` to replace the service, then start the box again
+  ```
 
-```text
-Minimal's DNS service on this machine is from an older release and does not work with this version of Minimal, so this box cannot be given an address; run `min finalize-install` to replace the service, then start the box again
-```
+- On Linux with the native provider, a new box starts, and its name opens
+  through the HTTP proxy. The line under the result of a start ends with the
+  step:
+
+  ```text
+  opens through the HTTP proxy at 127.0.0.1:<port>; finish setup: min finalize-install
+  ```
 
 [`finalize-install`](../reference/cli-min.md#finalize-install) lists each
 step.
