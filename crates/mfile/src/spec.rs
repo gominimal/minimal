@@ -3259,21 +3259,20 @@ mod tests {
     // loads, and the table stays raw for the expansion to read.
     #[test]
     fn defaults_session_network_takes_every_entry_network_key() {
-        for (key, _) in NETWORK_KEYS {
+        for (key, shape) in NETWORK_KEYS {
+            // The load reads these two values into the types the box reads,
+            // so each takes a word the box knows. Every other key takes a
+            // value that fits its shape.
             let value = match *key {
-                "quic443" => r#""block""#,
-                "bep" => r#"{ steering = "dns" }"#,
-                "mode" => r#""own_ip""#,
-                "egress" => r#"{ allow_dns_hosts = ["a.example"] }"#,
-                "ingress" => r#"[{ proto = "tcp", port = 8080 }]"#,
-                "uses" => r#"["github"]"#,
-                "dynamic_ingress" => r#""allow""#,
-                "vpn_network_names" => r#"["corp"]"#,
-                "egress_allow_dns" => r#"["a.example"]"#,
-                "egress_allow_subnets" | "egress_deny_subnets" => r#"["10.0.0.0/8"]"#,
-                other => panic!("`network.{other}` has no sample value here: add one"),
+                "quic443" => toml::Value::from("block"),
+                "bep" => toml::Value::Table(toml::from_str("steering = \"dns\"").unwrap()),
+                _ => sample(*shape),
             };
-            let body = format!("[defaults.session.network]\n{key} = {value}\n");
+            let network = toml::Table::from_iter([((*key).to_owned(), value)]);
+            let session = toml::Table::from_iter([("network".to_owned(), network.into())]);
+            let defaults = toml::Table::from_iter([("session".to_owned(), session.into())]);
+            let doc = toml::Table::from_iter([("defaults".to_owned(), defaults.into())]);
+            let body = toml::to_string(&doc).expect("the file writes");
             let file = load_dir(&body).unwrap_or_else(|e| panic!("{body}: {e}"));
             let session = file.session.unwrap_or_else(|| panic!("{body}: no session"));
             let network = session.extra.get("network").and_then(toml::Value::as_table);
