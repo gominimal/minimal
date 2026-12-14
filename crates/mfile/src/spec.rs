@@ -3246,4 +3246,53 @@ mod tests {
         // The default source is a session with no run command.
         assert!(!EntrySource::default().terminal);
     }
+
+    /// A `minimal.toml` holding `body`, loaded by the real load.
+    fn load_dir(body: &str) -> Result<crate::File, crate::Error> {
+        let dir = tempfile::tempdir().expect("a project dir");
+        std::fs::write(dir.path().join(crate::MFILE_NAME), body).expect("write minimal.toml");
+        crate::File::from_dir(dir.path())
+    }
+
+    // #3428, BOX-048: `[defaults.session]` merges into every session entry,
+    // so its `network` takes each key of an entry's `[network]`. Each one
+    // loads, and the loaded table keeps it. A key added to the section
+    // fails here until the load takes it too.
+    #[test]
+    fn defaults_session_network_takes_every_entry_network_key() {
+        for (key, _) in NETWORK_KEYS {
+            let value = match *key {
+                "quic443" => r#""block""#,
+                "bep" => r#"{ steering = "dns" }"#,
+                "mode" => r#""own_ip""#,
+                "egress" => r#"{ allow_dns_hosts = ["a.example"] }"#,
+                "ingress" => r#"[{ proto = "tcp", port = 8080 }]"#,
+                "uses" => r#"["github"]"#,
+                "dynamic_ingress" => r#""allow""#,
+                "vpn_network_names" => r#"["corp"]"#,
+                "egress_allow_dns" => r#"["a.example"]"#,
+                "egress_allow_subnets" | "egress_deny_subnets" => r#"["10.0.0.0/8"]"#,
+                other => panic!("`network.{other}` has no case here: add it to SessionNetwork"),
+            };
+            let body = format!("[defaults.session.network]\n{key} = {value}\n");
+            let file = load_dir(&body).unwrap_or_else(|e| panic!("{body}: {e}"));
+            let network = file
+                .session
+                .and_then(|session| session.network)
+                .unwrap_or_else(|| panic!("{body}: no network table"));
+            let table = toml::Table::try_from(&network).expect("the table writes");
+            assert!(table.contains_key(*key), "{body}: {table:?}");
+        }
+    }
+
+    // #3428: a name that is not a key of `[network]` is still refused by
+    // the load, naming the key, as an unknown field.
+    #[test]
+    fn defaults_session_network_unknown_key_is_refused() {
+        let err = load_dir("[defaults.session.network]\nbogus = 1\n")
+            .expect_err("an unknown network key");
+        assert!(matches!(err, crate::Error::Format(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("unknown field `bogus`"), "{text}");
+    }
 }

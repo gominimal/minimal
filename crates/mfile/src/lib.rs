@@ -630,9 +630,15 @@ impl From<Session> for SessionTable {
     }
 }
 
-/// The `[session.network]` table: the UDP 443 stance and the Box Egress
-/// Proxy settings.
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+/// The `network` table of `[defaults.session]`, and of the legacy
+/// `[session]` that reads as it (BOX-050). It takes the keys of an entry's
+/// `[network]`, the Box Spec's `network` section, because the layer merges
+/// into every session entry by key (BOX-048).
+///
+/// The load checks the values of `quic443` and `bep` and only the names of
+/// the other keys. The expansion, which reads the file again, checks their
+/// values and merges them. A name that is not a key of the section is refused.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SessionNetwork {
     /// `[session.network] quic443`: the box's stance on UDP to port 443.
@@ -642,6 +648,33 @@ pub struct SessionNetwork {
     /// `[session.network.bep]`: steering, `proxy_env`, `no_proxy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bep: Option<boxes::core::bep::BepSettings>,
+    /// `mode`: `none`, `host_ip` or `own_ip`, or a legacy spelling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<toml::Value>,
+    /// `[network.egress]`: the allow and deny lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<toml::Value>,
+    /// `ingress`: the ports published into the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<toml::Value>,
+    /// `uses`: the Service Library's names (gominimal/arch#209).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<toml::Value>,
+    /// `dynamic_ingress`: the stance on ports the box opens later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_ingress: Option<toml::Value>,
+    /// `vpn_network_names`: carried, not enforced (BOX-076).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_network_names: Option<toml::Value>,
+    /// The flat egress keys, read for one release (BOX-157).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_allow_dns: Option<toml::Value>,
+    /// See [`Self::egress_allow_dns`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_allow_subnets: Option<toml::Value>,
+    /// See [`Self::egress_allow_dns`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_deny_subnets: Option<toml::Value>,
 }
 
 // No `impl Eq for Session`: the `extra: HashMap<String, toml::Value>`
@@ -5294,6 +5327,13 @@ mod tests {
             .expect("network table parses");
         assert_eq!(network.quic443, Some(boxes::core::bep::Quic443::Auto));
         assert!(network.bep.is_none());
+
+        // #3428: the legacy table reads as `[defaults.session]` (BOX-050), so
+        // it takes the same keys.
+        let mf: File =
+            toml::from_str("[session.network]\nmode = \"none\"\n").expect("mode is a network key");
+        let network = mf.session.and_then(|s| s.network).expect("network");
+        assert_eq!(network.mode, Some(toml::Value::String("none".into())));
 
         let err = toml::from_str::<File>(indoc! {
             r#"
