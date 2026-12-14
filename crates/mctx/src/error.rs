@@ -13,9 +13,8 @@ pub enum Error {
     IO(&'static str, PathBuf, #[source] std::io::Error),
     #[error("invalid TOML: {0}")]
     Format(#[source] toml::de::Error),
-    // Every mfile error's Display already prints its cause: the TOML parse
-    // error, or the io error. So the variant returns no `source()`, and a
-    // chain printer such as `{:#}` shows each cause once.
+    // Every mfile error's Display already prints its cause, so this variant returns no `source()`
+    // and a chain printer such as `{:#}` shows each cause once.
     #[error("{prefix}: {0}", prefix = mfile::MFILE_NAME)]
     MFile(mfile::Error),
     #[error("{}", GraphDisplay(.0))]
@@ -38,10 +37,8 @@ pub enum Error {
         code: i32,
         reason: String,
         stderr: String,
-        /// Last ~4 KiB of stdout (captured by `sandbox` alongside stderr).
-        /// Useful when build scripts redirect stderr away (e.g.
-        /// `pip install ... 2>/dev/null || true`) and the real
-        /// diagnostic only appears on stdout.
+        /// Last ~4 KiB of stdout. Build scripts that redirect stderr away
+        /// (`pip install ... 2>/dev/null || true`) leave the diagnostic only on stdout.
         stdout: String,
     },
 
@@ -76,34 +73,29 @@ impl Error {
                     }
                 }
             }
-            Error::Graph(e) => {
-                match &**e {
-                    // Slightly better error message if the upstream is not pinned, and this
-                    // error occurred on the top-level repo.
-                    graph::Error::UpstreamNotPinned {
-                        upstream,
-                        at_layer: SpecOrigin::LocalDir { absolute, .. },
-                    } if env::current_dir()
-                        .map(|d| absolute.starts_with(d))
-                        .unwrap_or(false) =>
-                    {
-                        writeln!(writer, "Error: upstream defined but not pinned to a commit")
-                            .unwrap();
-                        writeln!(writer).unwrap();
-                        writeln!(writer, "> minimal.toml").unwrap();
-                        writeln!(writer, "[upstream]").unwrap();
-                        writeln!(writer, "repo = \"{}\"", upstream).unwrap();
-                        writeln!(
-                            writer,
-                            "locked_commit = <pinned commit hash>\t# missing field"
-                        )
-                        .unwrap();
-                        writeln!(writer).unwrap();
-                        writeln!(writer, "help: try running `minimal update`").unwrap();
-                    }
-                    _ => e.report_to(writer),
+            Error::Graph(e) => match &**e {
+                graph::Error::UpstreamNotPinned {
+                    upstream,
+                    at_layer: SpecOrigin::LocalDir { absolute, .. },
+                } if env::current_dir()
+                    .map(|d| absolute.starts_with(d))
+                    .unwrap_or(false) =>
+                {
+                    writeln!(writer, "Error: upstream defined but not pinned to a commit").unwrap();
+                    writeln!(writer).unwrap();
+                    writeln!(writer, "> minimal.toml").unwrap();
+                    writeln!(writer, "[upstream]").unwrap();
+                    writeln!(writer, "repo = \"{}\"", upstream).unwrap();
+                    writeln!(
+                        writer,
+                        "locked_commit = <pinned commit hash>\t# missing field"
+                    )
+                    .unwrap();
+                    writeln!(writer).unwrap();
+                    writeln!(writer, "help: try running `minimal update`").unwrap();
                 }
-            }
+                _ => e.report_to(writer),
+            },
             _ => writeln!(writer, "{}", self).unwrap(),
         }
     }
@@ -117,15 +109,9 @@ struct GraphDisplay<'a>(&'a graph::Error);
 
 impl fmt::Display for GraphDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Render the codespan diagnostic (source location + caret)
-        // into a buffer. NEVER use `{:?}` here — graph::Error's
-        // Decode(Nickel(..)) variant carries a
-        // codespan_reporting::files::Files index with every loaded
-        // source file's contents embedded, so Debug-dumping it
-        // floods the output with the ~5k-line Nickel stdlib plus
-        // every other file in the chain. `report_to` uses the same
-        // codespan facility to emit the human-readable diagnostic
-        // without the embedded source tree.
+        // Never format with `{:?}`: `graph::Error`'s `Decode(Nickel(..))` variant carries a
+        // codespan `Files` index with every loaded source file embedded, so Debug floods the
+        // output with the Nickel stdlib and every other file in the chain.
         use codespan_reporting::term::termcolor::NoColor;
         let mut buf: Vec<u8> = Vec::new();
         self.0.report_to(&mut NoColor::new(&mut buf));
@@ -331,14 +317,9 @@ impl From<rcache::Error<common::fetchers::AnyRespError>> for Error {
 
 /// Renders an `rcache::Error` as a user-facing cause.
 fn rcache_cause(value: rcache::Error<common::fetchers::AnyRespError>) -> anyhow::Error {
-    // The two arms are NOT interchangeable, though they look it:
-    // `rcache::Error`'s `Display` is `write!(f, "{:?}", self)` — it
-    // Debug-formats itself — so the fallback arm renders a `Config` as
-    // `Config("MINIMAL_INDEX_SOURCE: unknown index source \"banana\" ...")`,
-    // variant name and escaped quotes included. Destructuring `Config` and
-    // formatting the inner `msg` is what yields the clean, user-facing
-    // message; collapsing this to one arm reintroduces the panic-era output
-    // it replaced.
+    // The arms are not interchangeable: `rcache::Error`'s `Display` Debug-formats itself, so the
+    // fallback arm renders a `Config` as `Config("... \"banana\" ...")`, variant name and escaped
+    // quotes included. Formatting the inner `msg` gives the clean message.
     match value {
         rcache::Error::Config(msg) => anyhow::anyhow!("{msg}"),
         other => anyhow::anyhow!("{other}"),
@@ -371,10 +352,6 @@ impl From<mfile::Error> for Error {
 mod tests {
     use super::*;
 
-    /// A missing minimal file renders with a single `minimal.toml:` prefix.
-    /// The boundary supplies the filename here, so `mfile`'s `NotFound` must
-    /// not carry it too, or the message reads `minimal.toml: minimal.toml not
-    /// found`.
     #[test]
     fn mfile_not_found_display_is_not_doubled() {
         assert_eq!(
@@ -383,8 +360,6 @@ mod tests {
         );
     }
 
-    /// A minimal file that does not parse prints `invalid TOML` and the TOML
-    /// parse error once each under `{:#}`, with the snippet.
     #[test]
     fn mfile_format_error_prints_toml_error_once() {
         let error = mfile::entry::read_entries(b"[boxes.dev\ntype = \"session\"\n")
@@ -408,7 +383,6 @@ mod tests {
         assert_eq!(printed.matches("[boxes.dev").count(), 1, "{printed}");
     }
 
-    /// An unreadable minimal file prints its io error once under `{:#}`.
     #[test]
     fn mfile_io_error_prints_io_error_once() {
         let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
@@ -422,8 +396,6 @@ mod tests {
         assert_eq!(printed.matches("denied").count(), 1, "{printed}");
     }
 
-    /// A remote cache setup failure keeps its cause under `{:#}`, rendered
-    /// from rcache's `Config` message rather than its Debug form.
     #[test]
     fn remote_cache_setup_error_keeps_clean_cause() {
         let err = remote_cache_setup_error(rcache::Error::Config("bad url".into()), None);
@@ -433,7 +405,6 @@ mod tests {
         );
     }
 
-    /// The caller's hint lands in parentheses on the context line.
     #[test]
     fn remote_cache_setup_error_carries_hint() {
         let err = remote_cache_setup_error(
