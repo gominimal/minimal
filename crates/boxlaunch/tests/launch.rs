@@ -6460,7 +6460,11 @@ fn the_gate_waits_until_the_daemon_is_attached() {
     let first = launching.first_pid().expect("the box has a first process");
     std::thread::sleep(Duration::from_millis(200));
     let waiting = std::fs::read_to_string(format!("/proc/{first}/comm")).unwrap();
-    assert_ne!(waiting.trim(), "sleep", "the program ran before the gate");
+    assert_eq!(
+        waiting.trim(),
+        "box-fork",
+        "the launch waits at its gate under its own name"
+    );
 
     launching.attached(&mut events);
     assert_eq!(

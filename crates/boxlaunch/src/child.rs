@@ -259,6 +259,7 @@ impl ChildPlan {
         }
         self.start_with_default_signals();
         self.arm_and_look(alive, Stage::Mapped);
+        name_the_launch();
         self.name_the_box();
         self.stage(Stage::Mapped);
         if self.join.is_some() {
@@ -1004,6 +1005,23 @@ fn tell_exit(lifeline: libc::c_int, exit: FirstExit) {
             record.as_ptr().cast(),
             record.len(),
             libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+        )
+    };
+}
+
+/// Names this process `box-fork`, the name the hakoniwa path's fork thread
+/// gives a box's first process: what a process of the box reads for it in
+/// `/proc` until the exec, and for an init after it. Without it the name
+/// is that of the daemon thread that made the launch. A failure is left.
+fn name_the_launch() {
+    // SAFETY: prctl reads the name up to its NUL; async-signal-safe.
+    unsafe {
+        libc::prctl(
+            libc::PR_SET_NAME,
+            c"box-fork".as_ptr(),
+            UNUSED,
+            UNUSED,
+            UNUSED,
         )
     };
 }
