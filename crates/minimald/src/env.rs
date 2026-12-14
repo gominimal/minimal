@@ -6683,6 +6683,7 @@ exit $rc
     struct InBoxChannel {
         chan: BoxChannel,
         tx: mpsc::Sender<ChannelRequest>,
+        handle: crate::box_actor::BoxHandle,
         _alive: Vec<Box<dyn std::any::Any>>,
     }
 
@@ -6710,6 +6711,7 @@ exit $rc
         InBoxChannel {
             chan,
             tx,
+            handle: handle.clone(),
             _alive: vec![
                 Box::new(server),
                 Box::new(client),
@@ -6734,6 +6736,12 @@ exit $rc
     /// end fails the test.
     async fn in_box_run_reply_over(repo: TempDir, task: &str) -> String {
         let mut boxed = in_box_channel(repo).await;
+        run_reply_in(&mut boxed, task).await
+    }
+
+    /// What the channel of `boxed` replies to a relaying helper's
+    /// `min task run <task>`. A run that does not end fails the test.
+    async fn run_reply_in(boxed: &mut InBoxChannel, task: &str) -> String {
         let (mut ours, mut theirs) = UnixStream::pair().unwrap();
         #[expect(
             clippy::large_futures,
@@ -6787,6 +6795,37 @@ exit $rc
         assert_eq!(lines("err:"), ["err:diag"], "{reply}");
         assert!(reply.ends_with("\nexit:7\n"), "{reply}");
         assert_eq!(reply.lines().count(), 4, "{reply}");
+    }
+
+    // A variable of the box reaches the task's command. The task's own
+    // `env_vars` value wins for the same name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_gets_the_boxs_variables_under_its_own() {
+        let repo = tempdir().unwrap();
+        std::fs::write(
+            repo.path().join("minimal.toml"),
+            "[tasks.reads]\nbash = \"echo $MINIMAL_SESSION_NAME\"\n\n\
+             [tasks.sets]\nbash = \"echo $MINIMAL_SESSION_NAME\"\n\
+             env_vars.MINIMAL_SESSION_NAME = \"from-the-task\"\n",
+        )
+        .unwrap();
+        let mut boxed = in_box_channel(repo).await;
+        // A rename sets the name in the variables of the box's processes.
+        boxed
+            .handle
+            .ensure_host(String::new())
+            .await
+            .expect("the box has a host")
+            .rename("renamed".to_owned())
+            .await;
+        assert_eq!(
+            run_reply_in(&mut boxed, "reads").await,
+            "msg:renamed\nexit:0\n"
+        );
+        assert_eq!(
+            run_reply_in(&mut boxed, "sets").await,
+            "msg:from-the-task\nexit:0\n"
+        );
     }
 
     // BOX-245: the task's `timeout` ends its command with 124.
@@ -7045,7 +7084,9 @@ exit $rc
     // the task itself runs gets its answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_channel_serves_a_request_while_an_in_box_task_runs() {
-        let InBoxChannel { chan, tx, _alive } = in_box_channel(in_box_task_repo()).await;
+        let InBoxChannel {
+            chan, tx, _alive, ..
+        } = in_box_channel(in_box_task_repo()).await;
         let actor = crate::traced::spawn(chan.run());
         let (run_ours, run_theirs) = UnixStream::pair().unwrap();
         tx.send(ChannelRequest {
