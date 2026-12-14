@@ -56,6 +56,7 @@
 //! | `classifier_leaf` | the tree bound at `/sys/fs/cgroup`, the leaf joined in the pre-exec closure, the cgroup namespace unshared onto it, the bind covered by a read-only cgroup2 view (or a recorded tmpfs fallback), `MINIMAL_CLASSIFIER_COVER` set | the box born in the leaf (`LaunchSpec::with_cgroup`, the leaf opened here), so its cgroup namespace's root is the leaf; [`MountKind::Cgroup`], the read-only cgroup2 view of it, at `/sys/fs/cgroup`; `MINIMAL_CLASSIFIER_COVER=cgroup2`. The tree is never bound in, and there is no fallback: a kernel that refuses the view fails the launch |
 //! | `force_cover_fallback` (a test knob) | the tmpfs fallback, forced | refused ([`Refusal::ForcedCoverFallback`]) |
 //! | `MINIMAL_INTERNAL_CS_BUILD=1` | the host's `/proc` bound in, `MountFallback` for every bind | refused ([`Refusal::ConfidentialSpaceBuild`]) |
+//! | `read_only_host_paths`, `read_only_files` (a build box's fetch) | each host path that exists bound read-only at the same path, each file at the path given | refused ([`Refusal::HostBind`]) |
 //! | network `host_ip` | the daemon's network namespace, the confined-families seal | the same: [`Network::Host`], and the same seal |
 //! | network `own_ip`, a tap built in the box (`TapSpec`) | a namespace of its own, a tap built there by hakoniwa with the plan's address, netmask, gateway and MTU, its descriptor handed to the provider | [`Network::OwnIp`]: the launch builds the tap in the box's namespace with the same four (named [`OWN_IP_TAP_NAME`]), hands the daemon its descriptor, and waits at its gate until the daemon has attached it; the confined-families seal |
 //! | network `own_ip` with no tap (a privileged daemon moves one in) | a namespace of its own, the tap moved in after the spawn | a namespace of its own with loopback ([`Network::None`]) and the confined-families seal, its program held at its gate ([`PlannedBox::tap_is_moved_in`]) while the caller's provider moves the tap in, as it does for hakoniwa; refused ([`Refusal::Network`]) when the caller holds no launch to attach |
@@ -173,6 +174,14 @@ pub enum Refusal {
          host's /proc and relaxes every bind"
     )]
     ConfidentialSpaceBuild,
+    /// The box binds paths or files of the host read-only
+    /// (`Config::read_only_host_paths`, `Config::read_only_files`), which the
+    /// launcher does not mount.
+    #[error(
+        "the box launcher cannot launch this box yet: it binds {0} of the host read-only, \
+         which the launcher does not mount"
+    )]
+    HostBind(String),
     /// The kernel's planner plans no ids for the box, by this rule of its
     /// own (`boxplan::ids::plan_ids`). It refuses to map the box onto the
     /// daemon's own ids where the daemon's uid or gid is the kernel's id 0,
@@ -1158,6 +1167,13 @@ impl<C: Channel> Sandbox<C> {
         }
         if host.cs_build {
             return Err(Refusal::ConfidentialSpaceBuild.into());
+        }
+        if let Some(path) = config
+            .read_only_host_paths
+            .first()
+            .or_else(|| config.read_only_files.first().map(|(host, _)| host))
+        {
+            return Err(Refusal::HostBind(path.display().to_string()).into());
         }
         if config.network.is_some() && wiring == Wiring::Unheld {
             return Err(Refusal::NetworkProvider.into());
@@ -2522,6 +2538,22 @@ mod tests {
             &cs,
         );
         assert_eq!(refusal(result), Refusal::ConfidentialSpaceBuild);
+    }
+
+    #[test]
+    fn a_read_only_bind_of_the_host_is_refused() {
+        let paths = Config::new("plan-host-paths").with_read_only_host_paths(["/usr".into()]);
+        let (_tmp, sandbox) = make_sandbox(paths, |_| {});
+        assert_eq!(
+            refusal(translate(&sandbox, &NetPlan::none())),
+            Refusal::HostBind("/usr".to_owned())
+        );
+        let file = Config::new("plan-host-file").with_read_only_file("/usr/bin/true", "/fetcher");
+        let (_tmp, sandbox) = make_sandbox(file, |_| {});
+        assert_eq!(
+            refusal(translate(&sandbox, &NetPlan::none())),
+            Refusal::HostBind("/usr/bin/true".to_owned())
+        );
     }
 
     #[test]
