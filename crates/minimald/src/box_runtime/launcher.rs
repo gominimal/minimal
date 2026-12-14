@@ -2123,7 +2123,6 @@ impl BoxLauncher for SandboxLauncher {
                 session_id,
                 network_mode,
                 planned,
-                plan,
                 seal_injection,
                 enforcement,
             ))

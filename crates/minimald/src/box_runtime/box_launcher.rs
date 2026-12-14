@@ -516,7 +516,6 @@ pub(super) async fn launch(
     session_id: boxes::SessionId,
     network_mode: NetworkMode,
     planned: sandbox::PlannedLaunch,
-    plan: sandbox::NetPlan,
     seal_injection: bool,
     host_ip_enforcement: Option<HostIpEnforcement>,
 ) -> io::Result<(Launched<SandboxProcess, crate::env::Env>, Option<OwnedFd>)> {
@@ -567,7 +566,7 @@ pub(super) async fn launch(
         }
     };
     let planned_box = env
-        .boxlaunch_spec(&plan, &program, &args, vars, cwd.as_deref(), streams)
+        .boxlaunch_spec(&planned, &program, &args, vars, cwd.as_deref(), streams)
         .map_err(plan_error)?;
     let program_name = planned_box
         .argv()

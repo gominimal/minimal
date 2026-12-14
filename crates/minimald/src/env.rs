@@ -864,7 +864,8 @@ impl Env {
 
     /// Plans this environment's box as a launch of the box launcher, as
     /// [`Self::container`] and [`Self::command`] would build it for hakoniwa
-    /// (`MINIMALD_BOX_LAUNCHER=boxlaunch`; see `sandbox::launch_plan`).
+    /// (`MINIMALD_BOX_LAUNCHER=boxlaunch`; see `sandbox::launch_plan`), under
+    /// `planned`, the launch the caller holds and attaches after the spawn.
     ///
     /// # Errors
     ///
@@ -872,7 +873,7 @@ impl Env {
     /// or what the plan failed on.
     pub(crate) fn boxlaunch_spec<I, A, E, K, V>(
         &self,
-        plan: &sandbox::NetPlan,
+        planned: &sandbox::PlannedLaunch,
         program: &str,
         args: I,
         env: E,
@@ -887,7 +888,7 @@ impl Env {
         V: AsRef<str>,
     {
         self.sandbox
-            .boxlaunch_spec(plan, program, args, env, cwd, streams)
+            .boxlaunch_spec_attaching(planned, program, args, env, cwd, streams)
     }
 
     /// The host-side twin of the report file a leaf-bearing box's pre-exec

@@ -58,7 +58,7 @@
 //! | `MINIMAL_INTERNAL_CS_BUILD=1` | the host's `/proc` bound in, `MountFallback` for every bind | refused ([`Refusal::ConfidentialSpaceBuild`]) |
 //! | network `host_ip` | the daemon's network namespace, the confined-families seal | the same: [`Network::Host`], and the same seal |
 //! | network `own_ip`, a tap built in the box (`TapSpec`) | a namespace of its own, a tap built there by hakoniwa with the plan's address, netmask, gateway and MTU, its descriptor handed to the provider | [`Network::OwnIp`]: the launch builds the tap in the box's namespace with the same four (named [`OWN_IP_TAP_NAME`]), hands the daemon its descriptor, and waits at its gate until the daemon has attached it; the confined-families seal |
-//! | network `own_ip` with no tap (a privileged daemon moves one in) | a namespace of its own, the tap moved in after the spawn | a namespace of its own with loopback ([`Network::None`]) and the confined-families seal, its program held at its gate ([`PlannedBox::tap_is_moved_in`]) while the caller's provider moves the tap in, as it does for hakoniwa; refused ([`Refusal::Network`]) when the caller holds no provider's launch |
+//! | network `own_ip` with no tap (a privileged daemon moves one in) | a namespace of its own, the tap moved in after the spawn | a namespace of its own with loopback ([`Network::None`]) and the confined-families seal, its program held at its gate ([`PlannedBox::tap_is_moved_in`]) while the caller's provider moves the tap in, as it does for hakoniwa; refused ([`Refusal::Network`]) when the caller holds no launch to attach |
 //! | a terminal (`set_session_leader`, a pty slave as stdio) | hakoniwa's session and controlling terminal, on the slave of a pty the daemon opened, bound at `/dev/console` | the same, given as [`BoxStreams::GivenTerminal`] ([`Streams::given_terminal`]), bound at `/dev/console` in the box's device directory by the launcher (boxplan's M7); a terminal of the box's own ([`BoxStreams::Terminal`]) is refused ([`Refusal::Terminal`]) |
 //! | a start gate (`Sandbox::hold_start`) | a FIFO in `/run` the closure waits on | the launcher's held gate, asked for with [`PlannedBox::with_held_gate`] and released by the daemon |
 //! | `set_session_leader_without_terminal` | `setsid` in the closure (without it the program stays in its parent's session) | the launcher always starts a session of its own |
@@ -476,15 +476,14 @@ impl PlannedMount {
     }
 }
 
-/// Who wires a sandbox's network provider (`Config::network`) after the
-/// box's spawn.
+/// Who wires a box's network after its spawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wiring {
     /// Nobody this plan knows of: the caller gave a bare plan, so a provider
-    /// is refused.
+    /// (`Config::network`) is refused.
     Unheld,
-    /// The caller, who holds that provider's [`PlannedLaunch`] and attaches
-    /// it after the spawn.
+    /// The caller, who holds the plan's [`PlannedLaunch`] and attaches it
+    /// after the spawn.
     Caller,
 }
 
@@ -766,13 +765,13 @@ impl<C: Channel> Sandbox<C> {
         )
     }
 
-    /// [`Sandbox::boxlaunch_spec`] for a sandbox whose network is its
-    /// provider's (`Config::network`), planned as `planned`
-    /// ([`Sandbox::plan_launch`]). The caller holds `planned` and attaches it
-    /// after the spawn ([`PlannedLaunch::attach`]), as a caller of
-    /// `new_container` does, so the provider is no refusal here. A sandbox
-    /// with no provider is planned as [`Sandbox::boxlaunch_spec`] plans it,
-    /// under `planned`'s plan.
+    /// [`Sandbox::boxlaunch_spec`] for a caller that holds the box's planned
+    /// launch, `planned`, and attaches it after the spawn
+    /// ([`PlannedLaunch::attach`]), as a caller of `new_container` does. So
+    /// the sandbox's provider (`Config::network`) is no refusal here, and an
+    /// own-address box whose tap the attach moves in is planned, held at
+    /// its gate. The box is planned under `planned`'s plan, with or without
+    /// a provider on the sandbox.
     ///
     /// # Errors
     ///
@@ -795,21 +794,17 @@ impl<C: Channel> Sandbox<C> {
         K: AsRef<str>,
         V: AsRef<str>,
     {
-        let wiring = match &self.config.network {
-            Some(provider)
-                if !std::ptr::addr_eq(
-                    std::sync::Arc::as_ptr(provider),
-                    std::sync::Arc::as_ptr(&planned.network),
-                ) =>
-            {
-                return Err(Refusal::NetworkProvider.into());
-            }
-            Some(_) => Wiring::Caller,
-            None => Wiring::Unheld,
-        };
+        if let Some(provider) = &self.config.network
+            && !std::ptr::addr_eq(
+                std::sync::Arc::as_ptr(provider),
+                std::sync::Arc::as_ptr(&planned.network),
+            )
+        {
+            return Err(Refusal::NetworkProvider.into());
+        }
         self.plan_box(
             planned.plan(),
-            wiring,
+            Wiring::Caller,
             program,
             owned_args(args),
             owned_env(env),
@@ -1153,8 +1148,8 @@ impl<C: Channel> Sandbox<C> {
         // a namespace confines. `own_ip`: a namespace of the box's own with a
         // tap built in it, sealed as `host_ip` is. An isolated plan with no
         // tap is an own-address box whose tap a privileged daemon moves in
-        // after the spawn: planned for a caller that holds the provider's
-        // launch, which moves it, and for no other.
+        // after the spawn: planned for a caller that holds the launch whose
+        // attach moves it, and for no other.
         let network = match (
             plan.blocks_outside_sockets(),
             plan.isolates_netns(),
@@ -1163,9 +1158,7 @@ impl<C: Channel> Sandbox<C> {
             (true, true, None) => BoxNetwork::None,
             (false, false, None) => BoxNetwork::Host,
             (false, true, Some(tap)) => BoxNetwork::OwnIp(tap),
-            (false, true, None) if config.network.is_some() && wiring == Wiring::Caller => {
-                BoxNetwork::MovedIn
-            }
+            (false, true, None) if wiring == Wiring::Caller => BoxNetwork::MovedIn,
             _ => return Err(Refusal::Network(plan.to_string()).into()),
         };
         let isolate = crate::isolation_decision(plan, host.netns)?;
@@ -3101,6 +3094,43 @@ mod tests {
             )
             .unwrap();
         assert!(!on_the_host.tap_is_moved_in());
+    }
+
+    /// A caller that holds the launch of a provider the sandbox was not
+    /// given, as the daemon holds its own, is planned the same: the attach
+    /// it holds is the one that moves the tap in.
+    #[test]
+    fn a_box_whose_tap_the_callers_own_launch_moves_in_is_planned_held_at_its_gate() {
+        let provider = std::sync::Arc::new(NetPlan::none()) as std::sync::Arc<dyn crate::Network>;
+        let (_tmp, sandbox) = make_sandbox(Config::new("plan-moved-in-own"), |_| {});
+        let result = sandbox.boxlaunch_spec_attaching(
+            &launch_of(&provider, NetPlan::isolated()),
+            "probe",
+            Vec::<String>::new(),
+            Vec::<(String, String)>::new(),
+            None,
+            BoxStreams::Pipes,
+        );
+        if let Some(refused) = ids_refused() {
+            assert!(
+                matches!(result, Err(PlanError::Refused(Refusal::Ids(error))) if error == refused),
+                "{result:?}"
+            );
+            return;
+        }
+        assert!(result.unwrap().tap_is_moved_in());
+        let bare = sandbox.boxlaunch_spec(
+            &NetPlan::isolated(),
+            "probe",
+            Vec::<String>::new(),
+            Vec::<(String, String)>::new(),
+            None,
+            BoxStreams::Pipes,
+        );
+        assert!(
+            matches!(bare, Err(PlanError::Refused(Refusal::Network(_)))),
+            "{bare:?}"
+        );
     }
 
     /// A launch of some other provider is not the attach this sandbox's
