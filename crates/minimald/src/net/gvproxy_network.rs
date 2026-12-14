@@ -1,14 +1,6 @@
-//! The own-IP switch attach: takes a PTask's tap descriptor, relays its frames
-//! to the already-running gvproxy switch, applies static ingress (R2.3) and
-//! registers the PTask's `*.min.internal` name (R3.1).
-//!
-//! Who made the tap is `net::provider`'s business; this module sees only the
-//! descriptor and the transport that carries its frames — a unix socket on
-//! DM2, vsock on DM1/3/4 — and both feed the same frame relay.
-//!
-//! The gvproxy **process** is owned by the daemon-scoped [`SwitchClient`] (DM2)
-//! or the `minvmd` host supervisor (DM1/3/4); this only wires an
-//! already-running switch into a sandbox's namespace (spec R1.4/R1.5).
+//! Attaches an own-IP PTask to the running gvproxy switch: relays the tap descriptor's frames,
+//! binds the declared ingress forwards and registers the `*.min.internal` name.
+//! The gvproxy process itself belongs to `SwitchClient` or `minvmd`.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -25,61 +17,28 @@ use crate::net::policy::{ControlChannel, PortForwarder};
 use crate::net::switch::{BoxGate, SwitchRelay};
 use crate::net::{PtaskLease, SwitchClient};
 
-/// The own-IP attachment guard. Returned by [`complete_own_ip_attach`] and torn
-/// down explicitly via [`NetGuard::teardown`] at the end of the sandbox's life.
-///
-/// Teardown removes this PTask's ingress forwards then detaches it from the
-/// switch (decrementing the switch refcount — which stops gvproxy once the last
-/// `OwnIp` PTask leaves — and releasing the lease with the count, handed or
-/// drawn alike; a handed lease released with it is what lets the same box's
-/// re-attach re-hand its address). It is **explicit** — driven on a
-/// live runtime by the owner — so the normal path cannot be lost to a stopped
-/// runtime. A guard dropped without it — a task run whose future was aborted
-/// mid-await, say — schedules the same release on the runtime it drops on,
-/// so the lease never outlives the attach: a task slot held by a leaked lease
-/// would read as busy until the daemon restarts. Dropping the held
-/// [`SwitchRelay`] aborts the frame relay either way.
+/// Teardown is explicit through [`NetGuard::teardown`]. A guard dropped without it releases on the
+/// current runtime, so a leaked lease never leaves a task slot busy until the daemon restarts.
 pub(crate) struct OwnIpGuard {
-    /// The attach this guard holds until its release; `None` once
-    /// [`NetGuard::teardown`] has taken it, so the drop owes nothing.
+    /// `None` once [`NetGuard::teardown`] has taken it.
     attach: Option<OwnIpAttach>,
 }
 
-/// What an own-IP attach holds until its release ([`OwnIpGuard`]).
 struct OwnIpAttach {
     /// Held for its `Drop`, which aborts the relay tasks; never read.
     _relay: SwitchRelay,
-    /// The shared switch, locked on teardown to detach this PTask.
     switch: Arc<Mutex<SwitchClient>>,
-    /// gvproxy's control channel (local socket on DM2, host vsock on DM1/3/4),
-    /// used on teardown to remove this PTask's ingress forwards before detaching.
     control: ControlChannel,
-    /// The declared ports' forwarders this attach bound — the
-    /// forwards the box's name is published beside, held until the box
-    /// stops, each able to unbind its port and end its connections. Removed
-    /// on teardown. Empty when no ingress was configured.
     exposed: Vec<PortForwarder>,
-    /// The lease this guard's attach holds — its address at its epoch —
-    /// passed to `detach` so the lease is released with the count,
-    /// handed or drawn alike: a lease's life is its attachment's.
     lease: PtaskLease,
-    /// The box's runtime publishes, shared with its session actor.
-    /// They deliver to this spawn's lease, so they come down with it, beside
-    /// `exposed`: the next spawn takes a new lease and starts with none,
-    /// never with a forward aimed at the stale one. `None` for a task, which
-    /// publishes nothing at runtime.
+    /// Torn down with the lease: the next spawn takes a new lease and must start with none.
+    /// `None` for a task, which publishes nothing at runtime.
     runtime_ingress: Option<crate::net::provider::RuntimeIngress>,
 }
 
 impl OwnIpAttach {
-    /// The release [`NetGuard::teardown`] drives, and a dropped guard
-    /// schedules: forwards down, then the lease back with the count.
     async fn release(self) {
-        // Remove ingress forwards (R2.3 teardown) before detaching: detach
-        // may stop gvproxy once the last PTask leaves, so the unexpose must
-        // reach a still-running switch first. On a VM-backed host the
-        // declared forwards are the host's to unbind at box end, so this
-        // asks the switch for nothing there.
+        // Forwards come down before detach, which may stop gvproxy once the last PTask leaves.
         let Self {
             _relay: relay,
             switch,
@@ -88,28 +47,19 @@ impl OwnIpAttach {
             runtime_ingress,
             lease,
         } = self;
-        // A declared port bound for this spawn after its attach, at a
-        // shared-address port's hand-over, is released with the
-        // ones the attach bound.
         if let Some(runtime_ingress) = &runtime_ingress {
             exposed.extend(runtime_ingress.detach_handed());
         }
         if !exposed.is_empty() {
             crate::net::policy::release_declared_ingress(&control, &exposed).await;
         }
-        // The runtime publishes deliver to the same lease, so they take
-        // the same path down — and the box refuses new ones until its
-        // next spawn attaches.
         if let Some(runtime_ingress) = &runtime_ingress {
             let runtime = runtime_ingress.detach();
             if !runtime.is_empty() {
                 crate::net::policy::remove_ingress(&control, &runtime).await;
             }
         }
-        // Release before reuse: the relay and the forwarders hold the
-        // box's gate, so dropping them first ends its gate row, its flows
-        // and its admission windows before the lease goes back to the
-        // allocator.
+        // The relay and forwarders hold the box's gate, so they drop before the lease goes back to the allocator.
         drop(relay);
         drop(exposed);
         if let Err(e) = switch.lock().await.detach(lease).await {
@@ -141,24 +91,14 @@ impl Drop for OwnIpGuard {
 }
 
 impl OwnIpGuard {
-    /// Revokes one declared port's ingress: unbinds the
-    /// forwarder(s) bound for `external_port` — terminating the connections
-    /// they hold through the box's gate, then unexposing — and leaves the
-    /// box's other declared ports alone. That includes a sibling forwarder
-    /// that shares this port's *internal* port: the gate refuses by internal
-    /// port alone, so a shared port's gate termination is withheld while the
-    /// sibling stands (see [`PortForwarder::revoke`]) and its connections end
-    /// when the last forwarder to the port goes. The entry point the policy
-    /// layer drives when a port's ingress is withdrawn while the box stays
-    /// up.
+    /// Unbinds the forwarders for `external_port` and leaves the box's other declared ports alone.
+    /// Their connections end only once no forwarder to the same internal port remains.
     ///
     /// # Errors
     ///
-    /// `NotFound` when no live forwarder is bound for `external_port` — the
-    /// port the call names was never declared, its bind failed, or its
-    /// ingress was revoked already — naming the port either way; the unexpose
-    /// error when the forwarder's own unbind failed.
-    #[allow(dead_code)] // No policy-update trigger drives this yet; the NET-121 proof does.
+    /// `NotFound` when no live forwarder is bound for `external_port`, or the unexpose error when a
+    /// forwarder's unbind failed.
+    #[allow(dead_code)] // No policy-update trigger drives this yet.
     pub(crate) async fn revoke_ingress(&self, external_port: u16) -> io::Result<()> {
         let Some(attach) = self.attach.as_ref() else {
             return Err(io::Error::new(
@@ -182,15 +122,9 @@ impl OwnIpGuard {
                 format!("no forwarder bound for external port {external_port}"),
             ));
         }
-        // The internal ports that must stay admitted: each one a live
-        // forwarder of a *different* external port still delivers to. A
-        // revocation withholds the gate's termination for these — the gate
-        // refuses a port by its internal number alone, so revoking here would
-        // end a sibling forwarder's connections with this port's — and lets
-        // the unbind be the revoked port's whole effect while the sibling
-        // stands. The matching forwarders cannot appear here: two live
-        // forwards cannot bind the same `host:port`, so no live forwarder of
-        // another external port shares one with them.
+        // The gate refuses by internal port alone, so a port that a live forwarder of another external
+        // port delivers to stays admitted. Two live forwards cannot bind the same `host:port`, so the
+        // matching forwarders never share an internal port with these.
         let keep_admitted: std::collections::HashSet<u16> = attach
             .exposed
             .iter()
@@ -226,38 +160,15 @@ impl NetGuard for OwnIpGuard {
     }
 }
 
-/// Completes an own-IP attach on any deployment model: relay `tap_fd` to the
-/// running gvproxy over `control`, then apply any static ingress.
+/// Relays `tap_fd` to the running gvproxy over `control`, then applies any static ingress.
 ///
-/// [`ControlChannel::Unix`] reaches the gvproxy the daemon spawned (DM2),
-/// [`ControlChannel::Vsock`] the one `minvmd` owns on the host (DM1/3/4).
+/// The relay is gated by the session's policy when one is given. `lease` bounds the egress leg's
+/// source address either way. A failure propagates without detaching: the launch
+/// (`sandbox::PlannedLaunch`) releases the lease, and detaching here would double-decrement the
+/// attach count.
 ///
-/// The relay is gated by the session's whole policy: the egress leg enforces
-/// its declared egress rules, the ingress leg its declared
-/// inbound ports. The lease the box was allocated goes into the relay either
-/// way: the egress leg rejects any frame whose source is not it, so
-/// a task's ungated relay is bound by its lease too. The gate also carries
-/// the session's DNS dimension — its `egress.allow_dns_hosts` and
-/// `egress.deny_subnets` ride the same
-/// [`BoxGate`](crate::net::switch::BoxGate) into the relay, where
-/// the DNS gate pins the addresses those names resolve to for their
-/// admission window, refuses the ones that land in denied ranges,
-/// and answers AAAA/HTTPS/SVCB lookups NODATA.
-///
-/// The lease was already allocated and gvproxy already ensured-running by the
-/// provider's plan, so this only does the post-spawn relay + ingress. A failure
-/// here just propagates: the release of that lease stays with the launch
-/// (`sandbox::PlannedLaunch`), and detaching as well would double-decrement
-/// gvproxy's attach count.
-///
-/// `handed_from_host` says whether `lease`'s address is the address the VM host
-/// daemon allocated for this box's registration and handed back, or
-/// one this daemon drew itself — the one debug line per attach names the
-/// address and that distinction, so a log tail can tell an attach that
-/// honored its handed address from one that did not. A task launch at a
-/// handed address registers no `*.min.internal` name.
-// Left positional: a single call site that has just planned the launch, so a
-// struct would be single-use ceremony.
+/// `handed_from_host` says the VM host daemon allocated `lease`'s address. A task at such an address
+/// registers no `*.min.internal` name.
 #[expect(
     clippy::too_many_arguments,
     reason = "left positional: a single call site that has just planned the launch, so a struct would be single-use ceremony"
@@ -279,18 +190,11 @@ pub(crate) async fn complete_own_ip_attach(
         handed_from_host,
         "own-address box attached to the switch"
     );
-    // The relay's egress carve-out and deprecation notice derive
-    // their addresses from the subnet of the switch this box attaches to, so
-    // a custom-subnet switch is keyed to its own resolver and watched at its
-    // own host alias.
-    // The hostname proxy's port rides with it: the node address's interim
-    // opening in the box's own-address set (design §7.1) — resolved through
-    // the serving transition, so a box attaching while the proxy's detached
-    // startup driver is still retrying cannot compile its opening against
-    // the port the switch was seeded with (which the OS may have relocated
-    // when busy). Resolved only for a box that gets a gate: an
-    // ungated box (a task launch, no policy) compiles no opening, so it
-    // neither waits on the proxy nor counts as stranded by it.
+    // The subnet of this switch keys the relay's resolver carve-out and host alias, so a custom-subnet
+    // switch gets its own.
+    // The hostname proxy port is resolved through the serving transition, because the port the switch
+    // was seeded with may be relocated while the proxy's startup driver still retries. Only a gated box
+    // compiles an opening from it, so an ungated box neither waits on the proxy nor counts as stranded.
     let subnet = {
         let switch = switch.lock().await;
         switch.subnet()
@@ -299,21 +203,13 @@ pub(crate) async fn complete_own_ip_attach(
         Some(_) => crate::net::hostname_proxy_serving_port(switch, Some(lease_ip)).await,
         None => None,
     };
-    // The gate is held in an `Arc` so the relay's legs and the ingress
-    // forwarders this attach goes on to build share one gate: a
-    // revoked port's refusal on the legs is the same gate state the
-    // forwarder's revocation sets.
-    // The switch's one state of the Box Egress Proxy's listener, asked over
-    // this box's control channel: a `dns` or `both` box's steered names
-    // resolve to the proxy only while the host says it listens, and fail
-    // closed otherwise. A native host has no one to ask, so its
-    // steered names always fail closed.
+    // The relay's legs and the ingress forwarders share one gate, so a revoked port's refusal is one state.
+    // A native host has no one to ask whether the Box Egress Proxy listens, so its steered names fail closed.
     let gate = policy
         .map(|policy| {
             BoxGate::for_session_steered(
                 lease_ip.to_string(),
-                // NET-163: another box's `allow_dns_hosts` names this box
-                // by its own name, so the gate carries it.
+                // Other boxes' `allow_dns_hosts` name this box by its own name.
                 Some(session_name),
                 lease_ip,
                 policy,
@@ -322,9 +218,8 @@ pub(crate) async fn complete_own_ip_attach(
                 dns::ProxyListenerState::for_switch(&control),
             )
         })
-        // NET-172: the names the gate refuses are kept under the box's id,
-        // for `min box show <box> --network`. A task launch has no
-        // reporter, and so no id to keep them under.
+        // Refused names are kept under the box's id for `min box show <box> --network`. A task has no
+        // reporter, so no id.
         .map(|gate| match own_address {
             Some(own) => {
                 gate.with_refused_name_log(crate::net::refused_names::log_for(own.session_id()))
@@ -332,9 +227,8 @@ pub(crate) async fn complete_own_ip_attach(
             None => gate,
         })
         .map(Arc::new);
-    // NET-163: a box with no policy still carries its name, so another box's
-    // `allow_dns_hosts` can name it. A task launch (no `own_address`) owns no
-    // name of its own, so its ungated relay carries none.
+    // A box with no policy still carries its name so other boxes' `allow_dns_hosts` can name it. A task
+    // owns no name.
     let ungated_name = own_address.map(|_| session_name);
     let relay = match (&control, &gate) {
         (ControlChannel::Unix(sock), Some(gate)) => {
@@ -391,14 +285,11 @@ pub(crate) async fn complete_own_ip_attach(
     .await
 }
 
-/// Adopts the declared forwards a native finalize bound at the box's
-/// activation (`activated`), for the box's first attach. Only a forward
-/// that a declared mapping binds at `published`, on a port the box does not
-/// yield now, is kept, with `gate`. A present range landing can move the
-/// publish between the activation and the attach, so every other forward is
-/// unbound, and each declared mapping that no kept forward covers is bound
-/// here at `published`, toward `lease_ip`. A failed bind unbinds the kept
-/// forwards too, so nothing stands for a box whose attach failed.
+/// Adopts the declared forwards a native finalize bound at the box's activation (`activated`), for
+/// the box's first attach. A forward is kept, with `gate`, only if a declared mapping binds it at
+/// `published` on a port the box does not yield. The publish can move between activation and attach,
+/// so every other forward is unbound and each mapping no kept forward covers is bound here toward
+/// `lease_ip`. A failed bind unbinds the kept forwards too.
 ///
 /// # Errors
 ///
@@ -433,9 +324,7 @@ async fn adopt_activation_forwards(
                 .iter()
                 .any(|mapping| forwarder.is_forward_of(published, mapping))
         });
-    // A forward that does not unbind is said in the log and kept, so the
-    // attach's teardown unbinds it again. The attach goes on, since the
-    // box's name no longer answers at its address.
+    // A forward that fails to unbind is logged and kept, so teardown unbinds it again.
     let mut stranded: Vec<PortForwarder> = Vec::new();
     for forwarder in stale {
         if let Err(e) = forwarder.unbind_moved(control).await {
@@ -495,20 +384,13 @@ async fn adopt_activation_forwards(
     Ok(exposed)
 }
 
-/// Tail of the own-IP attach: apply static ingress forwards (R2.3) over
-/// `control`, then build the [`OwnIpGuard`]. On an ingress failure the relay is
-/// dropped (closing the switch-side connection); the attach-count rollback is
-/// left to the launch, so the refcount is never double-decremented.
+/// Applies the declared ingress forwards over `control`, then builds the [`OwnIpGuard`]. On a failure
+/// the relay is dropped and the name finalize registered is withdrawn. The attach-count rollback stays
+/// with the launch, so the count is never double-decremented.
 ///
-/// NET-121's order is this function's shape: the declared ports are bound
-/// first — each failure its own warn line, from `apply_ingress` — and no
-/// substitute address is published for a port whose bind failed. The gvproxy
-/// zone's registration runs only after the binds that succeeded, and the
-/// registry name finalize registered earlier is withdrawn on failure, so a
-/// name is never left standing for a port that refused. The published address
-/// itself is only ever one a creator handed (`own_address`): a declared
-/// ingress with none handed fails the attach with the same rollback, rather
-/// than binding at an address nobody chose.
+/// The binds run before the DNS registration, so the name never resolves to a box whose declared port
+/// is not bound. The published address is only one a creator handed (`own_address`): declared ingress
+/// with none handed fails the attach instead of binding at an address nobody chose.
 #[expect(
     clippy::too_many_arguments,
     reason = "left positional: the single call site has just built every one of these, so a struct would be single-use ceremony"
@@ -525,34 +407,22 @@ async fn finish_own_ip_attach(
     handed_from_host: bool,
 ) -> io::Result<OwnIpGuard> {
     let lease_ip = lease.ip;
-    // The host loopback address this box's declaration publishes on:
-    // the address a creator handed it, read back from the registry rather than
-    // re-derived, so the forwards bind where the box's name answers. The
-    // daemon has no default of its own to stand in with — a box nobody handed
-    // an address publishes nowhere, and a launch that declared ingress fails
-    // rather than binding forwards at an address nobody chose for it. A launch
-    // without a reporter — a task, which owns no proxy route of its own — is
-    // not this box's publish: tasks declare no ingress, so they never reach
-    // for a published address at all.
+    // The forwards bind at the address a creator handed the box, read back from the registry. The daemon
+    // has no default. A task has no reporter and declares no ingress.
     let published = own_address.and_then(|reporter| reporter.published_address());
-    // On a native host the box's finalize drew this lease and bound the
-    // declared forwards toward it, before any attach. The attach adopts the
-    // ones that still match the box's publish, and binds nothing again for
-    // them. They get this attach's gate, so a revocation ends their
-    // connections. With no published address the attach fails below, and the
-    // detach of the lease unbinds them.
+    // On a native host the box's finalize already bound the declared forwards toward this lease. The
+    // attach adopts those that still match the publish and gives them its gate. With no published
+    // address the attach fails below and the lease's detach unbinds them.
     let adopted = match published {
         Some(_) => switch.lock().await.take_activation_forwards(lease),
         None => None,
     };
-    // The ports this box yields at a shared address (first-come)
-    // are known state from its publish, not a failed bind: their forwards
-    // are skipped and the box stays usable.
+    // Ports the box yields at a shared address (first-come) are known from its publish, not failed
+    // binds, so their forwards are skipped.
     let yielded = own_address
         .map(crate::net::provider::OwnAddressReporter::shared_port_collisions)
         .unwrap_or_default();
-    // A taken port's refusal names its holder: the box whose
-    // publish stands at that address and port, or the host.
+    // A taken port's refusal names its holder: the box whose publish stands there, or the host.
     let registry = own_address.map(crate::net::provider::OwnAddressReporter::registry);
     let holder_of = |port: u16| match (&registry, published) {
         (Some(registry), Some(published)) => {
@@ -584,8 +454,6 @@ async fn finish_own_ip_attach(
                     );
                     exposed
                 }
-                // As a failed bind below: the attach fails, and the name
-                // finalize registered is withdrawn.
                 Err(e) => {
                     drop(relay);
                     if let Some(own_address) = own_address {
@@ -603,16 +471,8 @@ async fn finish_own_ip_attach(
             .await
             {
                 Ok(exposed) => exposed,
-                // The failure is already said — one warn per failed bind,
-                // with the port and the reason, where the bind happened — so
-                // no aggregate line re-tells it here. The attach fails: no
-                // route reported, and the name finalize registered is
-                // withdrawn — a bind that failed never leaves a name standing
-                // for a port that refused — and no substitute
-                // address stands in for the port that could not bind. A taken
-                // port comes back as the typed refusal, with the port and its
-                // holder, so the finalize that launched this attach can name
-                // both.
+                // Each failed bind already logged its port and reason. A taken port comes back as the typed
+                // refusal naming the port and its holder.
                 Err(e) => {
                     drop(relay);
                     if let Some(own_address) = own_address {
@@ -623,12 +483,7 @@ async fn finish_own_ip_attach(
             }
         }
         (Some(_), None) => {
-            // A declared ingress with no address handed: fail the attach with
-            // the same rollback as a failed bind — the relay is dropped, the
-            // route never reported, and the name finalize registered is
-            // withdrawn, so the box never publishes at an address nobody
-            // chose for it and its name never answers for ports that are
-            // not bound.
+            // Same rollback as a failed bind.
             drop(relay);
             if let Some(own_address) = own_address {
                 own_address.withdraw(session_name);
@@ -641,20 +496,9 @@ async fn finish_own_ip_attach(
         (None, _) => Vec::new(),
     };
 
-    // One info line per bound forwarder: the host address
-    // it is reachable at, the port, and the session it belongs to — so the
-    // daemon log tail (and the `min bug` bundle carrying it) shows each
-    // forwarder bind and its result when a publish goes wrong. Reported from
-    // `exposed` — the forwards the switch actually accepted, 1:1 with the
-    // request since a failed apply rolls back and errors above — and from
-    // each forward's own `local` bind, never from the request: the record
-    // stays true to what the forwarder holds if the address `expose_request`
-    // binds ever moves off the loopback.
-    //
-    // The message text is a contract beside the fields: `session-e2e.sh`'s
-    // `published_loopback_host` reads the publish record — the address the
-    // forwarder actually bound — out of the daemon log by exactly this
-    // phrase, so it is not reworded without that reader moving too.
+    // One info line per forwarder, from `exposed` and each forward's own `local` rather than the
+    // request. `session-e2e.sh`'s `published_loopback_host` parses this message text from the daemon
+    // log, so reword both together.
     for forwarder in &exposed {
         match forwarder.host_port() {
             Some((host, port)) => tracing::info!(
@@ -663,9 +507,7 @@ async fn finish_own_ip_attach(
                 session = session_name,
                 "exposed ingress port on the host loopback"
             ),
-            // `expose_request` cannot build a `local` that splits into no
-            // host and port; if one ever appears, name what the forwarder
-            // holds rather than invent a port for it.
+            // `expose_request` always builds a `local` with a host and port. Log it whole if one does not.
             None => tracing::info!(
                 local = %forwarder.local(),
                 session = session_name,
@@ -674,40 +516,14 @@ async fn finish_own_ip_attach(
         }
     }
 
-    // Register this PTask's two-label name — with the deprecated three-label
-    // forms beside it — pointing at its current lease, so peer
-    // sessions can resolve it (finding #3 / UC6). Done for *every* own-IP
-    // PTask, even with no ingress: resolvable names are how peers find each other,
-    // and the ingress gate independently governs reachability. The host label
-    // is this daemon instance's own id — carried by the switch, same as the
-    // proxy's registry — so the *instance-scoped* record a second daemon on
-    // the host publishes (`<name>.<id>`) sits beside the first's instead of
-    // over it. The two-label `<name>` record and the deprecated
-    // `local` one are shared names, and where they land depends on who owns
-    // the gvproxy: a native daemon owns its own, so its zone is its own; two
-    // VM daemons on one host share the host gvproxy's one zone, where both
-    // publish the same row at their own leases and gvproxy's newest-wins
-    // merge (see `policy`'s `DnsZone`) resolves whichever daemon registered
-    // last — the ambiguity NET-010's host-global allocation is the layer
-    // that arbitrates, and the reason the instance-scoped record is the one
-    // two daemons can rely on. The routing side answers the same pair
-    // (`HostnameRegistry`'s `host_ids`). Best-effort — a DNS
-    // hiccup must not fail an otherwise-working attach.
-    //
-    // NET-121: this registration runs *after* the binds above — the name
-    // resolves only to a box whose declared ports are already bound, so a
-    // connection by name is never answered before its port is reachable. The
-    // registry name is a different story: finalize registered it before any
-    // of this, so it is the failed bind's own rollback that withdraws it
-    // above — the name is never left standing for a port that refused.
-    //
-    // A task launch (no `own_address`) at an address the VM host handed
-    // registers no name. The host files that address as a task row, which
-    // holds no name (NET-138's task rows), so the host's egress gate refuses
-    // a zone record for it and closes the request without an answer. A task
-    // launch owns no name of its own (`ungated_name` in
-    // `complete_own_ip_attach`). A native daemon's task registers: its
-    // gvproxy is its own and takes the record.
+    // Registered for every own-IP PTask, even with no ingress, and after the binds so the name never
+    // resolves before its port is bound. Failures only warn. The host label is this daemon's instance
+    // id, so a second daemon's `<name>.<id>` record sits beside the first's. The two-label `<name>`
+    // and deprecated `local` records are shared: two VM daemons share the host gvproxy's one zone,
+    // where gvproxy's newest-wins merge (`DnsZone` in `policy`) resolves to whichever registered last.
+    // A task at an address the VM host handed registers no name: the host files that address as a task
+    // row without a name, so its egress gate refuses the zone record and closes the request unanswered.
+    // A native daemon's task registers, since its gvproxy is its own.
     let host_ids = if own_address.is_none() && handed_from_host {
         tracing::debug!(
             session = session_name,
@@ -718,8 +534,7 @@ async fn finish_own_ip_attach(
     } else {
         dns::host_ids_for(switch.lock().await.host_id())
     };
-    // A success is logged too: a sibling's lookup from inside a box that
-    // fails reads this pair to tell a missing record from a lost reply.
+    // Success is logged too, to tell a missing record from a lost reply.
     for host_id in host_ids {
         match crate::net::policy::register_dns_name(&control, &host_id, session_name, lease_ip)
             .await
@@ -738,11 +553,8 @@ async fn finish_own_ip_attach(
         }
     }
 
-    // Report the lease to the proxy's routing table, so the box's
-    // `<name>.min.internal` routes from here on. Done after the
-    // forwards: the route must not lead to a box the switch cannot yet reach.
-    // A launch without a reporter — a task, which owns no proxy route of its
-    // own — skips this.
+    // Reported after the forwards, so the route never leads to a box the switch cannot yet reach. A task
+    // has no reporter and skips this.
     if let Some(own_address) = own_address {
         let ports = ingress.map_or_else(BTreeMap::new, |ingress| {
             ingress
@@ -756,8 +568,8 @@ async fn finish_own_ip_attach(
 
     let runtime_ingress =
         own_address.map(crate::net::provider::OwnAddressReporter::runtime_ingress);
-    // The box's actor unbinds a declared forward a move of its publish left
-    // at the old address, so it holds clones of the attach's.
+    // The box's actor unbinds a forward that a publish move left at the old address, so it holds clones
+    // of the attach's.
     if let Some(runtime_ingress) = &runtime_ingress {
         runtime_ingress.record_attached(&exposed);
     }
@@ -797,8 +609,7 @@ mod tests {
     use crate::test_harness::CaptureWriter;
     use boxes::BoxAddresses;
 
-    /// A lease at `ip` for an attach whose switch never handed it: epoch 0,
-    /// which no allocator hands, so its teardown releases nothing.
+    /// Epoch 0 is never handed by an allocator, so its teardown releases nothing.
     fn lease_at(ip: Ipv4Addr) -> PtaskLease {
         PtaskLease {
             ip,
@@ -807,13 +618,10 @@ mod tests {
         }
     }
 
-    /// The fake gvproxy's answer for a request it serves happily.
     fn ok() -> (u16, String) {
         (200, String::new())
     }
 
-    /// One `"key":"value"` string field of a JSON body — the stand-ins' own
-    /// read of the forwarder verbs' requests.
     fn json_string_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
         body.split(&format!("\"{key}\":\""))
             .nth(1)?
@@ -821,11 +629,8 @@ mod tests {
             .next()
     }
 
-    /// Reads one control request off `sock` — its head up to the
-    /// end-of-head marker, then exactly its `Content-Length` body — and
-    /// returns the body bytes. The mirror of `policy::post_json`'s
-    /// keep-alive framing: never read to EOF, which would block on the
-    /// connection the client holds open until it has drained the response.
+    /// Reads the head, then exactly the `Content-Length` body. It never reads to EOF, because the client
+    /// holds the connection open until it has drained the response.
     async fn read_request_body(sock: &mut UnixStream) -> Vec<u8> {
         let mut buf = Vec::with_capacity(512);
         let mut scratch = [0u8; 512];
@@ -860,11 +665,6 @@ mod tests {
         buf[head_end..head_end + len].to_vec()
     }
 
-    /// Serves a gvproxy-shaped control channel at `path`, answering every
-    /// request with an empty 200 and handing the first `requests` request
-    /// bodies to the returned receiver — the fake forwarder the publishes
-    /// below are driven against, standing in for the one host gvproxy two
-    /// VM daemons on one machine share.
     fn spawn_control_channel_capturing(path: PathBuf, requests: usize) -> mpsc::Receiver<Vec<u8>> {
         let listener = UnixListener::bind(&path).unwrap();
         let (tx, rx) = mpsc::channel(requests);
@@ -881,32 +681,13 @@ mod tests {
                 tx.send(body)
                     .await
                     .expect("the test is still collecting the publish bodies");
-                // `sock` drops here, held open past its response the way the
-                // real forwarder holds the keep-alive exchange; the client
-                // reads its Content-Length and closes first.
+                // Held open past its response like the real forwarder. The client reads its
+                // Content-Length and closes first.
             }
         });
         rx
     }
 
-    /// NET-027's DNS-publish half, observed at the wire a shared gvproxy
-    /// sees: two daemons on one machine — here the shape whose control
-    /// channel is the one host gvproxy both attach to — each publish their
-    /// own `web` box's names exactly the way `finish_own_ip_attach` does
-    /// (`host_ids_for` per daemon: its own id, then the promised `local`),
-    /// both into the *same* zone. What the two daemons put there:
-    ///
-    /// - the instance-scoped records are distinct names, so both daemons'
-    ///   boxes stay resolvable beside each other — the disjoint half of
-    ///   NET-027, the reason the instance label exists;
-    /// - the shared two-label `web` row and the deprecated `web.local` row
-    ///   are the *same names* published twice at different leases — one
-    ///   row each in the one zone, which gvproxy's newest-wins merge (the
-    ///   `DnsZone` doc) resolves whichever daemon registered last. That
-    ///   is the ambiguity across daemons NET-010's host-global allocation
-    ///   is the layer that arbitrates; pinned here as observable fact
-    ///   rather than left unexercised by a test that never looks at the
-    ///   publish path.
     #[tokio::test]
     async fn instance_zone_records_stay_distinct_in_one_shared_zone() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -914,8 +695,6 @@ mod tests {
         let mut bodies_rx = spawn_control_channel_capturing(sock_path.clone(), 4);
         let control = ControlChannel::Unix(sock_path);
 
-        // Two daemons, two instance ids, each with a `web` box at its own
-        // lease — the collision case a shared two-label name space has.
         let id_a = "aaaa1";
         let id_b = "bbbb2";
         let lease_a = Ipv4Addr::new(100, 64, 1, 5);
@@ -933,8 +712,6 @@ mod tests {
             bodies.push(String::from_utf8(body).expect("the zone body is ASCII JSON"));
         }
 
-        // Two publishes per daemon: its own zone, then `local`, each carrying
-        // every record at that daemon's own lease.
         let publishes_of = |ip: &str| -> Vec<&String> {
             bodies
                 .iter()
@@ -954,9 +731,6 @@ mod tests {
             "daemon B publishes its own zone and the `local` zone, got: {bodies:?}"
         );
 
-        // The instance-scoped records are distinct names — the half of
-        // NET-027 two daemons can rely on: each daemon's zone holds its own
-        // `<name>.<id>` row beside the other daemon's, not over it.
         let own_a = format!("\"name\":\"web.{id_a}\"");
         let own_b = format!("\"name\":\"web.{id_b}\"");
         assert_ne!(own_a, own_b, "two daemon instances mint two host labels");
@@ -969,10 +743,6 @@ mod tests {
             "daemon B must publish its instance-scoped record, got: {bodies:?}"
         );
 
-        // The shared forms are the same row published twice at different
-        // leases — what a shared gvproxy's newest-wins merge resolves
-        // last-writer-wins, the boundary the instance-scoped record draws
-        // and NET-010's allocation arbitrates.
         for body in &publishes_a {
             assert!(
                 body.contains(&format!("\"name\":\"web\",\"ip\":\"{}\"", lease_a)),
@@ -1002,14 +772,6 @@ mod tests {
         );
     }
 
-    /// D3001's registration half: a native daemon owns its gvproxy, so two
-    /// own-address boxes on its per-daemon /24 publish into that one
-    /// switch's `min.internal.` zone, the zone its resolver at the /24's
-    /// gateway answers. Each publish goes out the way
-    /// `finish_own_ip_attach` sends it (`host_ids_for` per box). Replayed
-    /// through gvproxy's own zone merge and lookup (newest first, the first
-    /// record whose label is the name less the `.min.internal.` suffix),
-    /// the sibling's two names answer at the sibling's lease.
     #[tokio::test]
     async fn a_native_sibling_is_held_in_the_switch_zone_dns_add_body() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1018,8 +780,6 @@ mod tests {
         let mut bodies_rx = spawn_control_channel_capturing(sock_path.clone(), 2 * host_ids.len());
         let control = ControlChannel::Unix(sock_path);
 
-        // One native daemon: its own /24 off the default switch's first
-        // one, both boxes leased from it.
         let lease_a = Ipv4Addr::new(100, 64, 37, 9);
         let lease_b = Ipv4Addr::new(100, 64, 37, 10);
         for (name, lease) in [("e2e-nnat-a", lease_a), ("e2e-nnat-b", lease_b)] {
@@ -1030,8 +790,6 @@ mod tests {
             }
         }
 
-        // gvproxy's `/services/dns/add` merge: one zone per name, a re-add
-        // puts its records in front of the ones the zone held.
         let mut zone: Vec<(String, String)> = Vec::new();
         while let Some(body) = bodies_rx.recv().await {
             let body: serde_json_lenient::Value =
@@ -1054,8 +812,6 @@ mod tests {
             records.extend(zone);
             zone = records;
         }
-        // gvproxy's lookup: the first record whose label is the question
-        // less the zone suffix.
         let answer = |question: &str| {
             let label = question
                 .strip_suffix(".min.internal.")
@@ -1083,14 +839,6 @@ mod tests {
         );
     }
 
-    /// A switch whose attach/detach are pure bookkeeping: `HostShuttle`
-    /// leaves the gvproxy process to `minvmd`, so only the count moves —
-    /// the shape a VM-backed host's daemon carries. Carries the same
-    /// instance host id the NET-121 proofs build their registry with
-    /// (`aaaa1`), the pairing the daemon itself makes
-    /// (`box_manager.rs` builds its registry from this switch's `host_id`),
-    /// so the attach's per-id `/services/dns/add` publishes — its own id
-    /// beside the deprecated `local` one — are the two the proofs count.
     fn vm_host_switch() -> Arc<Mutex<SwitchClient>> {
         Arc::new(Mutex::new(
             SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy")
@@ -1102,29 +850,10 @@ mod tests {
         ))
     }
 
-    /// T66, both halves of the daemon-side promise, on a VM host's switch:
-    ///
-    /// An own-address attach whose launch carries the addresses the VM host
-    /// daemon handed its registration attaches **at the handed address** —
-    /// the address the host-side table's row is keyed by — and **selects
-    /// none**: the allocator's run shows exactly the handed lease, no
-    /// self-allocation spent beside it. The lease releases with its attach,
-    /// so the same box re-attaching — the re-attach an in-process host
-    /// rebuild produces, where this allocator survives the rebuild — re-hands
-    /// its own address, and the next unregistered box self-allocates from
-    /// the daemon's reserve: the plan run's lower half, disjoint from the
-    /// hand-out run the handed address came from, so the two allocators
-    /// cannot meet. The attach names the handed address in one debug line,
-    /// with the handed/self-drawn distinction a log tail reads. A handed
-    /// address that would put a second tap beside a live one is refused at
-    /// the attach path rather than shared with it — a reserve address, and
-    /// an attach's own address alike.
     #[tokio::test]
     async fn own_ip_attach_uses_handed_address() {
-        // The draw below stands in for a native one: a VM host's switch
-        // refuses every draw in production
-        // (`host_shuttle_switch_refuses_self_allocation`), and this test
-        // lets it draw so the reserve's disjointness stays pinned here.
+        // A VM host's switch refuses every draw in production, so this one allows it to cover the reserve's
+        // disjointness.
         let switch = Arc::new(Mutex::new(
             SwitchClient::new("/usr/bin/gvproxy", "/run/minimal/gvproxy")
                 .with_host_id("aaaa1")
@@ -1134,9 +863,6 @@ mod tests {
                 })
                 .allowing_self_allocation(),
         ));
-        // The handed address comes from the hand-out run — the plan run's
-        // upper half, above the daemon's self-allocation reserve, which is
-        // where a real host's registrations hand from.
         let handed_switch = Ipv4Addr::new(100, 64, 128, 9);
         let handed_loopback = Ipv4Addr::new(127, 0, 64, 9);
         let net = network_for(
@@ -1152,9 +878,6 @@ mod tests {
             None,
         );
 
-        // The plan's lease IS the handed address — the address the tap is
-        // configured with, whatever mechanism builds it — and the switch's
-        // table carries exactly that one lease: nothing was drawn beside it.
         let plan = net.plan().await.expect("the handed attach plans");
         assert_eq!(
             switch.lock().await.attached(),
@@ -1170,14 +893,8 @@ mod tests {
             [(handed_switch, MacAddr::for_switch_ip(handed_switch))],
             "the handed attach records the handed lease and selects nothing else"
         );
-        let _ = plan; // the plan's resolver/tap carry the same lease; asserted above
+        let _ = plan;
 
-        // Releasing it detaches like any other — and the handed lease goes
-        // with the count: the address is the registered box's, keyed by the
-        // host-side row, so once its attach ends the same box re-attaching
-        // re-hands it instead of meeting the collision refusal. That is the
-        // re-attach an in-process host rebuild produces, where this
-        // allocator survives the rebuild.
         net.abandon().await;
         assert_eq!(switch.lock().await.attached(), 0, "the abandon detaches");
         assert!(
@@ -1185,11 +902,6 @@ mod tests {
             "the abandon releases the handed lease with the count"
         );
 
-        // The next box — one the activating client did not register — draws
-        // from the daemon's reserve, as a native one does: the plan run's lower
-        // half, a sub-run disjoint from the hand-out run the handed address
-        // came from, so the two allocators cannot meet and the handed
-        // address is never drawn.
         let unregistered = network_for(
             boxes::NetworkMode::OwnIp,
             &switch,
@@ -1221,10 +933,6 @@ mod tests {
              address is never drawn, got {leases:?}"
         );
 
-        // A handed address inside the reserve is refused at the attach path
-        // — the shape a host that hands from the run's start would produce —
-        // and the refusal spends nothing: no lease joins the table, no
-        // attach is counted.
         let colliding_reserve = network_for(
             boxes::NetworkMode::OwnIp,
             &switch,
@@ -1256,11 +964,6 @@ mod tests {
             "only the self-allocated attach counts; the refused one never did"
         );
 
-        // The same box re-attaching re-hands its own address: the lease its
-        // previous attach released is back in the table, and the
-        // select-none half of the promise holds on the re-attach too — the
-        // table holds exactly the drawn lease and the handed one, nothing
-        // drawn beside it, and the attach counts like any other.
         let reattached = network_for(
             boxes::NetworkMode::OwnIp,
             &switch,
@@ -1297,9 +1000,6 @@ mod tests {
             "the re-hand counts like any attach"
         );
 
-        // While that attach is live, handing its address again is refused —
-        // two taps on one address would key one PTask's frames to the
-        // other's host-side row. The refusal spends nothing.
         let colliding_live = network_for(
             boxes::NetworkMode::OwnIp,
             &switch,
@@ -1331,11 +1031,7 @@ mod tests {
             "the refused hand never counted"
         );
 
-        // The attach's one debug line names the address the box carries and
-        // says it was handed. Driven through the completion the provider's
-        // attach calls, against a stand-in control channel, with a socketpair
-        // standing in for the tap. The capture reads at DEBUG — the
-        // harness's global capture reads at INFO and would never see it.
+        // The capture reads at DEBUG because the harness's global capture reads at INFO.
         let capture = CaptureWriter::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(capture.clone())
@@ -1384,13 +1080,6 @@ mod tests {
         );
     }
 
-    // ---- NET-121: bind before the name; failed bind, no substitute; revocation
-    // -----------------------------------------------------------------------
-
-    /// Reads one control request off `sock` — its head, then exactly its
-    /// `Content-Length` body — and returns both. The mirror of
-    /// `policy::post_json`'s keep-alive framing; the `/connect` upgrade
-    /// carries no body, and the head is what tells it apart.
     async fn read_request_head_and_body(
         sock: &mut UnixStream,
     ) -> std::io::Result<(String, Vec<u8>)> {
@@ -1427,17 +1116,8 @@ mod tests {
         Ok((head, buf[head_end..head_end + len].to_vec()))
     }
 
-    /// The gvproxy stand-in the NET-121 proofs drive `complete_own_ip_attach`
-    /// against: every control request is read in full, answered with the
-    /// status and reason body `decide` picks for `(path, body)`, and recorded
-    /// as `(path, body)` on `events` in arrival order — the order the
-    /// attach's binds and registrations happened in. The `/connect` upgrade
-    /// is hijacked the way the real switch hijacks it: no response is
-    /// written, and the upgraded stream is handed to the test, which becomes
-    /// the switch side of the box's relay for as long as it holds it.
-    ///
-    /// Abort the returned handle when the test is done; the fake accepts
-    /// until then.
+    /// The `/connect` upgrade is hijacked like the real switch's: no response is written and the stream
+    /// goes to the test as the switch side of the relay.
     fn spawn_control_channel_deciding(
         path: PathBuf,
         decide: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
@@ -1454,8 +1134,6 @@ mod tests {
                     return;
                 };
                 if head.starts_with("POST /connect") {
-                    // The real switch hijacks the connection and writes no
-                    // response; the relay legs take it from here.
                     handed
                         .send(sock)
                         .await
@@ -1493,8 +1171,6 @@ mod tests {
         })
     }
 
-    /// Writes one frame to the switch side of the relay, framed the way
-    /// gvproxy writes to it.
     async fn write_framed_stream(sock: &mut UnixStream, frame: &[u8]) -> std::io::Result<()> {
         let mut framed = Vec::with_capacity(2 + frame.len());
         framed.extend_from_slice(&(frame.len() as u16).to_le_bytes());
@@ -1502,9 +1178,6 @@ mod tests {
         sock.write_all(&framed).await
     }
 
-    /// Reads one frame the relay wrote back toward the box, polling the
-    /// nonblocking box end until it arrives — the local twin of the switch
-    /// tests' reader, for the handed-stream harness here.
     async fn read_box_end_frame(box_end: &std::fs::File) -> std::io::Result<Vec<u8>> {
         crate::net::switch::set_nonblocking(box_end.as_raw_fd())?;
         let mut buf = vec![0u8; 1600];
@@ -1523,7 +1196,6 @@ mod tests {
         ))
     }
 
-    /// Whether the box end is silent — nothing the relay would forward.
     fn box_end_is_silent(box_end: &std::fs::File) -> bool {
         crate::net::switch::set_nonblocking(box_end.as_raw_fd()).unwrap();
         let mut probe = [0u8; 1];
@@ -1533,9 +1205,6 @@ mod tests {
         )
     }
 
-    /// A TCP segment over the switch, with the addresses, ports and sequence
-    /// pair the NET-121 handshake needs — the switch tests' builders fix
-    /// their numbers, and a handshake here needs its own.
     fn tcp_segment(
         src: (Ipv4Addr, u16),
         dst: (Ipv4Addr, u16),
@@ -1569,8 +1238,6 @@ mod tests {
         f
     }
 
-    /// The two declared ports the NET-121 proofs publish: host `:8080` and
-    /// `:9090`, each forwarding to its own number on the box.
     fn declared_two_ports() -> boxes::BoxPolicy {
         boxes::BoxPolicy {
             ingress: Some(boxes::IngressPolicy {
@@ -1595,9 +1262,6 @@ mod tests {
         }
     }
 
-    /// Three declared ports — one more than any one attach can bind before a
-    /// refusal — so a proof can show the rollback of a half-bound box: two
-    /// bound, the third refused, and the two unbound with it.
     fn declared_three_ports() -> boxes::BoxPolicy {
         boxes::BoxPolicy {
             ingress: Some(boxes::IngressPolicy {
@@ -1627,23 +1291,15 @@ mod tests {
         }
     }
 
-    /// One failed-bind scenario's pieces: the control path its stand-in
-    /// listens on, the registry the box's name would publish in, the
-    /// reporter that would report it, and the relay's own two ends — the
-    /// box's half held for its life, never read, so the box stays reachable
-    /// for as long as the scenario runs — everything but the fake that
-    /// answers and the attach itself.
     struct AttachScenario {
         control_path: PathBuf,
         registry: Arc<std::sync::RwLock<dns::HostnameRegistry>>,
         reporter: crate::net::provider::OwnAddressReporter,
         tap_fd: std::os::fd::OwnedFd,
+        /// Held unread for the scenario's life so the box stays reachable.
         _box_end: std::fs::File,
     }
 
-    /// Builds one scenario inside `dir`, on its own `socket`, so a test can
-    /// drive two attaches without one's traffic landing on the other's
-    /// stand-in or registry.
     fn attach_scenario(dir: &tempfile::TempDir, socket: &str) -> AttachScenario {
         let control_path = dir.path().join(socket);
         let registry = Arc::new(std::sync::RwLock::new(dns::HostnameRegistry::new(
@@ -1673,7 +1329,6 @@ mod tests {
         }
     }
 
-    /// Reads control events until `want` requests on `path` have arrived.
     async fn collect_until(
         events: &mut mpsc::Receiver<(String, String)>,
         path: &str,
@@ -1698,7 +1353,6 @@ mod tests {
         }
     }
 
-    /// The `local` fields of every request on `path`, in order.
     fn locals_of(events: &[(String, String)], path: &str) -> Vec<String> {
         events
             .iter()
@@ -1712,17 +1366,6 @@ mod tests {
             .collect()
     }
 
-    /// NET-121: the declared ports are bound before the name is registered —
-    /// every expose call reaches the switch before any `/services/dns/add`
-    /// does, and the registry's route is reported last of all — so the name
-    /// resolves only to a box whose ports are already reachable, and a
-    /// connection by name never arrives before its port exists. The registry
-    /// this drives is one finalize has already run on: the
-    /// creator's hand published the box's address and the registration held
-    /// the name at it before any client attached — the state the attaches of
-    /// the real path find, and the state a *failed* bind (the next proof)
-    /// must not leave standing. The forwarders stay on the guard for the
-    /// box's lifetime: its teardown unbinds them.
     #[tokio::test]
     async fn declared_ports_bound_before_name_registered() {
         const HANDED: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 9);
@@ -1742,10 +1385,6 @@ mod tests {
         );
         let policy = declared_two_ports();
 
-        // Finalize has already run: the creator handed the box's
-        // published address, finalize recorded the hand, and the
-        // registration held the name at it — before any forwarder was bound,
-        // which is the standing order the next proof's failure must undo.
         {
             let mut reg = registry.write().expect("registry lock");
             reg.publish_own_address(
@@ -1798,13 +1437,8 @@ mod tests {
         .await
         .expect("the attach completes against the stand-in");
 
-        // The attach's control traffic, up to the name registration — the
-        // harness switch answers for the one default host id, so one
-        // publish.
         let events = collect_until(&mut events_rx, "/services/dns/add", 1).await;
 
-        // Every expose precedes every name registration: the binds are the
-        // attach's first control requests.
         let last_expose = events
             .iter()
             .rposition(|(p, _)| p == "/services/forwarder/expose")
@@ -1818,10 +1452,6 @@ mod tests {
             "binds must precede the name: {events:?}"
         );
 
-        // Both declared ports bound, each at the box's published address —
-        // the address the creator handed, used exactly as handed and never
-        // substituted: the registry holds it, the forwards bind it, and the
-        // name answers at it.
         let exposed = locals_of(&events, "/services/forwarder/expose");
         assert_eq!(
             exposed,
@@ -1829,10 +1459,6 @@ mod tests {
             "each declared port bound once, in declaration order: {events:?}"
         );
 
-        // The registry's route exists now, after the binds — the report is
-        // the last of the three steps the attach takes. The route is the
-        // full zone name the registry answers (`<name>.min.internal`), and
-        // it still answers at the handed address.
         let held = registry
             .read()
             .expect("registry lock")
@@ -1846,10 +1472,6 @@ mod tests {
             "the name routes only after the binds, at the handed address: {held:?}"
         );
 
-        // The forwarders are held until stop: the guard's teardown unbinds
-        // them, one unexpose per bound port. Teardown is explicit — the
-        // sandbox layer drives it at the box's end — so the proof drives it
-        // too; a bare drop only schedules the same release on the runtime.
         Box::new(guard).teardown().await;
         let unbound = collect_until(&mut events_rx, "/services/forwarder/unexpose", 2).await;
         assert_eq!(
@@ -1860,11 +1482,6 @@ mod tests {
         fake.abort();
     }
 
-    /// A native finalize draws the box's lease and binds its declared
-    /// forwards toward it before any attach. The box's first attach takes
-    /// the same lease and adopts those forwards: the switch sees no second
-    /// expose, and the attach still registers the name. The attach's
-    /// teardown unbinds the adopted forwards and gives the lease back.
     #[tokio::test]
     async fn native_attach_adopts_the_forwards_bound_at_activation() {
         const HANDED: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 13);
@@ -1903,8 +1520,6 @@ mod tests {
             reg.register_own_ip(boxes::SessionId::nil(), "web", BTreeSet::from([8080, 9090]));
         }
 
-        // The finalize's half: draw the lease, bind toward it, keep the
-        // forwards on the switch.
         let drawn = switch
             .lock()
             .await
@@ -1932,7 +1547,6 @@ mod tests {
             "the finalize binds each declared port: {bound:?}"
         );
 
-        // The attach's half: the launch's draw takes the same lease.
         let attached = switch
             .lock()
             .await
@@ -1987,10 +1601,6 @@ mod tests {
         fake.abort();
     }
 
-    /// The switch restarted between the box's activation and its first
-    /// attach, so the forwards bound at activation went with the old
-    /// gvproxy. The attach adopts none of them and binds every declared
-    /// port again, so the name never answers where no forward stands.
     #[tokio::test]
     async fn native_attach_adopts_the_forwards_bound_at_activation_only_from_the_same_switch() {
         const HANDED: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 17);
@@ -2048,8 +1658,6 @@ mod tests {
         let bound = collect_until(&mut events_rx, "/services/forwarder/expose", 2).await;
         assert_eq!(locals_of(&bound, "/services/forwarder/expose").len(), 2);
 
-        // gvproxy exited and the switch spawned a new one, which holds no
-        // forward of the box's.
         switch.lock().await.spawns += 1;
 
         let attached = switch
@@ -2083,12 +1691,6 @@ mod tests {
         fake.abort();
     }
 
-    /// The box's publish moved between its activation and its first attach,
-    /// as a present range landing moves it off the interim. The attach
-    /// adopts only the forward bound at the box's current address. It
-    /// unbinds the forward the activation left at the old address, and binds
-    /// that declared port again at the current address, so the name never
-    /// answers where a declared port is not bound.
     #[tokio::test]
     async fn native_attach_binds_the_forwards_a_moved_publish_left_unbound() {
         const CURRENT: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 15);
@@ -2123,8 +1725,6 @@ mod tests {
             ..ingress.clone()
         };
 
-        // The finalize's half: 8080 bound where the box publishes now, 9090
-        // where it published at its activation.
         let drawn = switch
             .lock()
             .await
@@ -2218,26 +1818,6 @@ mod tests {
         fake.abort();
     }
 
-    /// NET-121's sub 2, both shapes of a bind that did not land:
-    ///
-    /// A *gate refusal* — the switch answering an expose with a refusal, the
-    /// way the session gate answers a port the box's row does not declare —
-    /// is a failed bind exactly like a bind that errored: the attach fails,
-    /// neither the name nor any substitute address is published for the
-    /// refused port, and the refusal's own reason reaches the caller beside
-    /// the port, in the returned error and in the warn line.
-    ///
-    /// The registry this drives is one finalize has already run on:
-    /// the creator's hand published the box's address and the registration
-    /// held the name at it *before* the binds — the finding's own premise —
-    /// so the rollback's other half is the one thing that makes the end
-    /// state honest: the failed bind withdraws that name, and no name is
-    /// left standing for a port that refused.
-    ///
-    /// And either shape rolls the whole half back: the ports that *did* bind
-    /// are unexposed before the attach gives up, so a half-bound box holds
-    /// nothing — the rollback is asserted per shape, not by extrapolating
-    /// from one port's.
     #[tokio::test]
     async fn failed_forwarder_bind_is_reported_not_substituted() {
         const LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
@@ -2245,8 +1825,6 @@ mod tests {
         let capture = crate::test_harness::captured_log();
         let dir = tempfile::TempDir::new().unwrap();
 
-        // Shape one: the gate refuses the third of three declared ports,
-        // with the reason a real gate refusal carries.
         let refused = attach_scenario(&dir, "gvproxy.sock");
         let (refused_events_tx, mut refused_events_rx) = mpsc::channel(64);
         let (handed_tx, _handed_rx) = mpsc::channel(4);
@@ -2265,9 +1843,6 @@ mod tests {
         );
         let refused_switch = vm_host_switch();
         let refused_policy = declared_three_ports();
-        // Finalize has already run: the hand published the box's address,
-        // the registration held the name at it, and the attach's binds are
-        // what must undo that if they fail.
         {
             let mut reg = refused.registry.write().expect("registry lock");
             reg.publish_own_address(
@@ -2316,9 +1891,6 @@ mod tests {
             "the refusal names its port and carries the reason the gate gave: {err}"
         );
 
-        // Every declared port was attempted — the refusal is answered, not
-        // anticipated — and both binds that landed are rolled back with it:
-        // a half-bound box holds nothing.
         let events = collect_until(&mut refused_events_rx, "/services/forwarder/unexpose", 2).await;
         assert_eq!(
             locals_of(&events, "/services/forwarder/expose"),
@@ -2349,8 +1921,6 @@ mod tests {
             "the failed bind withdrew the name finalize registered; no \
              substitute address stands in for the refused bind: {held:?}"
         );
-        // The refusal is the log's own fact, said per port: the declared
-        // number, and the reason the gate gave, in the same warn line.
         let log = capture.contents();
         assert!(
             log.contains("binding declared ingress port failed")
@@ -2360,8 +1930,6 @@ mod tests {
         );
         refused_fake.abort();
 
-        // Shape two: a bind that errors — the real forwarder answering a
-        // bind failure — fails the attach the same way, on its own ports.
         let failed = attach_scenario(&dir, "gvproxy-2.sock");
         let (failed_events_tx, mut failed_events_rx) = mpsc::channel(64);
         let (handed_tx, _handed_rx) = mpsc::channel(4);
@@ -2380,8 +1948,6 @@ mod tests {
         );
         let failed_switch = vm_host_switch();
         let failed_policy = declared_two_ports();
-        // Finalize has already run here too — the same held-from-finalize
-        // name for the failed bind to withdraw.
         {
             let mut reg = failed.registry.write().expect("registry lock");
             reg.publish_own_address(
@@ -2425,8 +1991,6 @@ mod tests {
             "the failure names the bind that failed: {err}"
         );
 
-        // Both binds attempted, the one that landed rolled back, and no
-        // registration — the same shape the refusal proved, on its own ports.
         let events = collect_until(&mut failed_events_rx, "/services/forwarder/unexpose", 1).await;
         assert_eq!(
             locals_of(&events, "/services/forwarder/expose"),
@@ -2461,18 +2025,11 @@ mod tests {
         failed_fake.abort();
     }
 
-    /// NET-121/NET-010's no-address half: a launch that declared ingress but
-    /// was handed no address fails its attach — with the same rollback as a
-    /// failed bind — rather than publishing at a default. The daemon has no
-    /// address of its own to stand in with: zero forwarders bound, zero
-    /// names published, the registry's name absent before and after.
     #[tokio::test]
     async fn attach_without_a_handed_address_fails_rather_than_publishing_a_default() {
         const LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
         let dir = tempfile::TempDir::new().unwrap();
 
-        // A launch with no reporter at all: whatever it declared, nothing
-        // hands it an address to publish at.
         let bare = attach_scenario(&dir, "gvproxy.sock");
         let (events_tx, mut events_rx) = mpsc::channel(64);
         let (handed_tx, _handed_rx) = mpsc::channel(4);
@@ -2502,9 +2059,6 @@ mod tests {
             "no published address handed for box web",
             "the failure says what was missing, not a default it invented: {err}"
         );
-        // Zero forwarders, zero names: the failure is decided before any
-        // bind, so no expose and no name registration ever reached the
-        // control channel — only the connect upgrade did.
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let mut seen = Vec::new();
         while let Ok(event) = events_rx.try_recv() {
@@ -2524,11 +2078,6 @@ mod tests {
         );
         fake.abort();
 
-        // The same launch with a reporter whose registry holds no hand —
-        // the real shape of a creator that has not handed one: finalize
-        // registered nothing (there was no published address to register
-        // at), and the attach refuses to invent one the registry never
-        // recorded.
         let unhand = attach_scenario(&dir, "gvproxy-2.sock");
         let (events_tx, mut events_rx) = mpsc::channel(64);
         let (handed_tx, _handed_rx) = mpsc::channel(4);
@@ -2587,12 +2136,6 @@ mod tests {
         unhand_fake.abort();
     }
 
-    /// The other side of the same contract: a reporter whose registry holds
-    /// a handed address publishes at exactly it — `127.0.0.1`, the address
-    /// the old default published at, now sourced from the hand that named
-    /// it — and the failure above is the only alternative: the address the
-    /// forwards bind and the name answers is the one the creator handed, or
-    /// there is no publish at all.
     #[tokio::test]
     async fn attach_publishes_at_the_address_the_reporter_handed() {
         const LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
@@ -2610,10 +2153,6 @@ mod tests {
         let switch = vm_host_switch();
         let policy = declared_two_ports();
 
-        // The creator's hand: the host loopback itself, published into the
-        // registry before the attach — the shape the round's finding asked
-        // for, that `127.0.0.1` is an address someone handed, never a
-        // default the daemon reached for.
         scenario
             .registry
             .write()
@@ -2665,11 +2204,6 @@ mod tests {
         fake.abort();
     }
 
-    /// NET-162 on a native host: a box port a forwarder publishes at
-    /// `127.0.0.1`, where the host alias lands, is held as one of Minimal's
-    /// own listeners from the bind until the forwarder unbinds. So no
-    /// `[host-exposures]` entry opens it to another box. The ports are ones
-    /// no other test binds, since the registry is the daemon's.
     #[tokio::test]
     async fn native_own_ip_published_box_port_held_until_its_forwarder_unbinds() {
         const LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
@@ -2687,6 +2221,7 @@ mod tests {
             handed_tx,
         );
         let switch = vm_host_switch();
+        // No other test binds these ports, because the listener registry is daemon-wide.
         let mapping = |external_port| boxes::PortMapping {
             external_port,
             internal_port: 80,
@@ -2769,10 +2304,6 @@ mod tests {
         fake.abort();
     }
 
-    /// NET-138: a task run's guard dropped without its teardown — the Env
-    /// actor's abort cancelling an in-box `min run` mid-await — still
-    /// releases its task slot, so the session's next run finds the slot free
-    /// rather than refused as busy until the daemon restarts.
     #[tokio::test]
     async fn a_dropped_guard_releases_its_task_slot() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2832,18 +2363,12 @@ mod tests {
         fake.abort();
     }
 
-    /// NET-138: a task run at an address the VM host handed registers no
-    /// `*.min.internal` name. The host files the address as a task row with
-    /// no name, so the task sends no registration. A task the daemon drew its
-    /// own address for, as a native daemon does, registers.
     #[tokio::test]
     async fn a_task_at_a_handed_address_registers_no_name() {
         let dir = tempfile::TempDir::new().unwrap();
         for (socket, handed_from_host) in [("handed.sock", true), ("drawn.sock", false)] {
             let scenario = attach_scenario(&dir, socket);
-            // Recorded as each request is decided, before its answer is
-            // written, so every request the attach made is here once the
-            // attach returns.
+            // Recorded before each answer is written, so every request is here once the attach returns.
             let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let seen = Arc::clone(&paths);
             let (events_tx, _events_rx) = mpsc::channel(64);
@@ -2892,13 +2417,6 @@ mod tests {
         }
     }
 
-    /// NET-129, first-come at a shared address: a box whose declared port
-    /// another box at the same address already holds yields that port. Its
-    /// attach reads the collision its publish recorded and skips that
-    /// forward, so it never asks the forwarder for a bind the forwarder would
-    /// refuse ("proxy already running"). The attach succeeds, the box's
-    /// other forwards bind, its name registers, and the skipped port is said
-    /// in one warn line naming the port and the box that holds it.
     #[tokio::test]
     async fn a_yielded_shared_address_port_is_skipped_and_the_attach_succeeds() {
         const LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 10);
@@ -2908,8 +2426,6 @@ mod tests {
         let scenario = attach_scenario(&dir, "gvproxy.sock");
         let (events_tx, mut events_rx) = mpsc::channel(64);
         let (handed_tx, _handed_rx) = mpsc::channel(4);
-        // The forwarder refuses the held port exactly as the real one does,
-        // so an attach that asked for it would fail.
         let fake = spawn_control_channel_deciding(
             scenario.control_path.clone(),
             |path, body| {
@@ -2926,8 +2442,6 @@ mod tests {
         let switch = vm_host_switch();
         let policy = declared_two_ports();
 
-        // Finalize has run for both boxes: the holder published 8080 first,
-        // and this box (the nil id) yields it.
         let holder = boxes::SessionId::parse_str("00000000-0000-0000-0000-0000000000a1")
             .expect("a valid id");
         {
@@ -2997,11 +2511,6 @@ mod tests {
         fake.abort();
     }
 
-    /// NET-129 across a respawn: a shared-address port the box took over
-    /// while it ran is bound for the spawn that was running then. That
-    /// spawn's teardown unbinds it beside the forwards its attach bound, and
-    /// the box's next attach, which now holds the port of record, binds it
-    /// itself and succeeds.
     #[tokio::test]
     async fn a_port_taken_over_while_running_comes_down_with_its_spawn_and_binds_at_the_next_attach()
      {
@@ -3035,15 +2544,12 @@ mod tests {
             );
             reg.register_own_ip(boxes::SessionId::nil(), "web", BTreeSet::from([8080, 9090]));
         }
-        // The session actor's cell, shared with every spawn's guard through
-        // the reporter, as the launcher wires it.
         let runtime = crate::net::provider::RuntimeIngress::default();
         let reporter = scenario
             .reporter
             .clone()
             .with_runtime_ingress(runtime.clone());
 
-        // First spawn: the box yields 8080, so its attach binds 9090 alone.
         let guard = crate::net::gvproxy_network::complete_own_ip_attach(
             &switch,
             scenario.tap_fd,
@@ -3063,8 +2569,6 @@ mod tests {
             "the yielded port is not asked for at the attach: {events:?}"
         );
 
-        // The holder is destroyed and the box takes the port over while it
-        // runs: its forward is bound and tracked with the running spawn.
         let (_, hand_overs) = scenario
             .registry
             .write()
@@ -3093,8 +2597,6 @@ mod tests {
         assert!(runtime.record_handed(forwarder).is_ok());
         assert!(runtime.holds_handed(SHARED, &handed));
 
-        // The spawn ends: its teardown unbinds the handed-over forward with
-        // the one its attach bound.
         Box::new(guard).teardown().await;
         let unbound = collect_until(&mut events_rx, "/services/forwarder/unexpose", 2).await;
         let mut locals = locals_of(&unbound, "/services/forwarder/unexpose");
@@ -3107,8 +2609,6 @@ mod tests {
         assert!(!runtime.holds_handed(SHARED, &handed));
         assert!(runtime.is_detached());
 
-        // The next spawn holds the port of record: its attach binds both
-        // ports itself, toward its own lease.
         let second_tap = attach_scenario(&dir, "unused.sock").tap_fd;
         let guard = crate::net::gvproxy_network::complete_own_ip_attach(
             &switch,
@@ -3140,12 +2640,6 @@ mod tests {
         fake.abort();
     }
 
-    /// NET-044 across a respawn: a runtime publish delivers to the lease of
-    /// the spawn that was running when it was made, and leases are per-spawn,
-    /// so it follows the declared forwards — the spawn's teardown unbinds it
-    /// beside them, and the box refuses new publishes until a spawn attaches
-    /// again. The next spawn, on a new lease, starts with no runtime forward
-    /// at all: nothing is left delivering to the stale address.
     #[tokio::test]
     async fn runtime_forwards_come_down_with_the_spawn_they_deliver_to() {
         const FIRST_LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
@@ -3174,15 +2668,12 @@ mod tests {
                 PUBLISHED,
                 BTreeSet::from([8080, 9090]),
             );
-        // The session actor's cell, shared with every spawn's guard through
-        // the reporter, as the launcher wires it.
         let runtime = crate::net::provider::RuntimeIngress::default();
         let reporter = scenario
             .reporter
             .clone()
             .with_runtime_ingress(runtime.clone());
 
-        // First spawn: attach, then a runtime publish delivering to its lease.
         let guard = crate::net::gvproxy_network::complete_own_ip_attach(
             &switch,
             scenario.tap_fd,
@@ -3219,18 +2710,13 @@ mod tests {
                     local: forwarder.local().to_string(),
                     internal_port: forwarder.internal_port(),
                     proto: boxes::IpProto::Tcp,
-                    // The gate-less runtime publish this test drives reads
-                    // as reachable — there is no relay gate to have
-                    // admitted the port — so the field says so outright
-                    // rather than defaulting to the unknown.
+                    // No relay gate admits a gate-less publish, so it reads as reachable.
                     pending: Some(false),
                 },
                 forwarder,
             })
             .expect("a running spawn records the publish");
 
-        // The spawn ends: its teardown unbinds the runtime forward with the
-        // declared ones, and the box is detached until the next spawn.
         Box::new(guard).teardown().await;
         let unbound = collect_until(&mut events_rx, "/services/forwarder/unexpose", 3).await;
         assert!(
@@ -3244,8 +2730,6 @@ mod tests {
             "the box refuses publishes while no spawn is attached"
         );
 
-        // Second spawn, on a new lease: it starts with no runtime forward,
-        // and publishes are accepted again.
         let second_tap = attach_scenario(&dir, "unused.sock").tap_fd;
         let guard = crate::net::gvproxy_network::complete_own_ip_attach(
             &switch,
@@ -3287,39 +2771,17 @@ mod tests {
         fake.abort();
     }
 
-    /// A forwarding stand-in: the gvproxy a host-side client can actually
-    /// talk to. An expose binds a real host TCP listener at the `local` the
-    /// attach named; an unexpose drops that listener and confirms it is gone
-    /// *before* the answer goes back, so a revocation that returned has
-    /// really unbound the port; and the `/connect` upgrade is driven the
-    /// way the real switch drives its half of the relay — a host connection
-    /// becomes a leg with its own source port and a fresh SYN toward the
-    /// box's `remote`, the frames that come back are answered (a SYN-ACK
-    /// earns the handshake's last ACK), and a reset closes the leg's host
-    /// socket, the way the real forwarder ends its side of a connection the
-    /// box terminated.
-    ///
-    /// Every frame the stand-in reads off the relay is copied to
-    /// `switch_frames`, in arrival order, for the proof to inspect.
-    ///
-    /// The order the daemon's revocation takes — the gate's reset queued
-    /// before the unexpose request is written — cannot be shown as one wire
-    /// order by a stand-in that sees the relay and the control channel as
-    /// two connections, so each half is pinned where it is observable: the
-    /// reset is read off the relay and only its arrival closes the host
-    /// socket, and the unexpose is answered only after the listener is
-    /// confirmed dropped.
+    /// An unexpose is answered only after the host listener is dropped, and a reset read off the relay is
+    /// what closes the client's host socket. The relay and control channel are separate connections, so
+    /// the stand-in cannot show their wire order.
     fn spawn_forwarder_gvproxy(
         path: PathBuf,
         events: mpsc::Sender<(String, String)>,
         switch_frames: mpsc::Sender<Vec<u8>>,
     ) -> tokio::task::JoinHandle<()> {
-        // One live forward by its `local` address: the channel that tells
-        // its accept loop to drop its listener.
+        // Each live forward's `local`, mapped to the channel that drops its listener.
         let forwards: Arc<std::sync::Mutex<HashMap<String, mpsc::Sender<oneshot::Sender<()>>>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
-        // Accepted host sockets, on their way to the switch side with the
-        // box-side address their forward targets.
         let (accepted_tx, accepted_rx) = mpsc::channel(4);
         let mut accepted_rx = Some(accepted_rx);
         let listener = UnixListener::bind(&path).unwrap();
@@ -3332,9 +2794,6 @@ mod tests {
                     return;
                 };
                 if head.starts_with("POST /connect") {
-                    // The real switch hijacks the connection and writes no
-                    // response; this stand-in *is* the switch side from here
-                    // on.
                     if let Some(accepted_rx) = accepted_rx.take() {
                         crate::traced::spawn(switch_side(sock, switch_frames.clone(), accepted_rx));
                     }
@@ -3346,12 +2805,6 @@ mod tests {
                     .unwrap_or_default()
                     .to_string();
                 let body = String::from_utf8_lossy(&body).into_owned();
-                // The stand-in's own answers: a forward it can bind answers
-                // 200; a bind that fails answers 500 — a failed bind, which
-                // the attach reports; an unexpose for a forward it holds
-                // drops the listener first, and one it does not hold
-                // answers 404, the real switch's answer for a name it
-                // never bound.
                 let (status, reason_body) = match (request_path.as_str(), body.as_str()) {
                     ("/services/forwarder/expose", _) => {
                         let local = json_string_field(&body, "local").unwrap_or_default();
@@ -3450,19 +2903,11 @@ mod tests {
         })
     }
 
-    /// The switch side of the relay, as the forwarding stand-in drives it:
-    /// every accepted host socket becomes a leg with its own source port,
-    /// whose SYN rides the relay toward the box; the box's answers are
-    /// completed (a SYN-ACK earns the last ACK) and its resets end the
-    /// leg — closing the host socket, which is where the client's
-    /// connection ends.
     async fn switch_side(
         mut sock: UnixStream,
         frames: mpsc::Sender<Vec<u8>>,
         mut accepted: mpsc::Receiver<(TcpStream, (Ipv4Addr, u16))>,
     ) {
-        // The leg's own address — the source gvproxy's forward legs speak
-        // from, on the box's own reserved range.
         const LEG_SOURCE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 50);
         const FIRST_LEG_PORT: u16 = 40000;
         const LEG_ISN: u32 = 1000;
@@ -3470,12 +2915,8 @@ mod tests {
         const ACK: u8 = 0x10;
         const RST: u8 = 0x04;
 
-        // The legs' host sockets, by the leg's source port.
         let mut live: HashMap<u16, TcpStream> = HashMap::new();
         let mut next_leg_port = FIRST_LEG_PORT;
-        // The relay's frames, buffered: a read can straddle a frame's
-        // length header, so the loop takes whole frames out of the buffer
-        // and keeps the rest for the next read.
         let mut buffered: Vec<u8> = Vec::new();
         let mut scratch = [0u8; 4096];
         loop {
@@ -3512,15 +2953,10 @@ mod tests {
                         }
                         let flags = frame[47];
                         if flags & RST != 0 {
-                            // The box's connection was terminated at the
-                            // gate: the forwarder closes its half, and the
-                            // host-side client's connection ends.
                             live.remove(&destination_port);
                             continue;
                         }
                         if flags & SYN != 0 && flags & ACK != 0 {
-                            // The box answered the leg's SYN: complete the
-                            // handshake on the leg's side.
                             let source_ip =
                                 Ipv4Addr::new(frame[26], frame[27], frame[28], frame[29]);
                             let source_port =
@@ -3544,9 +2980,7 @@ mod tests {
         }
     }
 
-    /// Takes one length-framed frame out of `buffered`, if a whole one is
-    /// there — the switch side's own read, which must survive reads that
-    /// straddle a frame's header.
+    /// A read can straddle a frame's length header, so this returns `None` until a whole frame is buffered.
     fn take_framed(buffered: &mut Vec<u8>) -> Option<Vec<u8>> {
         let len = u16::from_le_bytes([*buffered.first()?, *buffered.get(1)?]) as usize;
         let frame = buffered.get(2..2 + len)?.to_vec();
@@ -3554,52 +2988,10 @@ mod tests {
         Some(frame)
     }
 
-    /// NET-121's sub 1, proved from the host-side client's view: a declared
-    /// port's ingress revoked ends the client's connection at once and
-    /// refuses the next one.
-    ///
-    /// The stand-in gvproxy binds real host listeners for the attach's
-    /// exposes, so the client here is a real socket on the host loopback —
-    /// not a frame the test writes into the relay. The connection is driven
-    /// end to end (the client connects, the stand-in opens the client's leg
-    /// through the relay, the test plays the box's half of the handshake),
-    /// and then the port is revoked while the box stays up. The registry
-    /// finalize has already run on: the creator handed the box's published
-    /// address, and the client connects at exactly it.
-    ///
-    /// What the revocation owes the client, and what this asserts: the
-    /// connection it held *ends* — an EOF or a reset, within the bound
-    /// below, never a hang — because the gate terminated the flow it had
-    /// tracked: the reset rides the flow's own sequence pair, is addressed
-    /// to the leg, and is the last thing the relay says toward the switch.
-    /// And the next connect to the port is *refused* — a connection refused,
-    /// not an accepted-then-dropped — because the forwarder's unexpose
-    /// really dropped the host listener before the revocation returned.
-    ///
-    /// The revocation ends the box's half of the connection too: the gate
-    /// writes a reset into the tap toward the box, from the peer's address
-    /// at the peer's next sequence — the sequence the box's socket is
-    /// windowed to receive — so the box is not left holding a live
-    /// connection into a forwarder that no longer exists. After that one
-    /// reset the box end is silent: nothing further is forwarded in either
-    /// direction.
-    ///
-    /// The order the daemon takes — the gate's resets, then the unexpose —
-    /// cannot be shown as one wire order by a stand-in that sees the relay
-    /// and the control channel as two connections, so each half is pinned
-    /// where it is observable: the switch-side reset is read off the relay
-    /// (and only its arrival closes the client's socket), the box-directed
-    /// one off the tap, and the unexpose is answered only after the
-    /// listener is confirmed dropped.
     #[tokio::test]
     async fn ingress_revocation_unbinds_forwarder_and_terminates_connections() {
         const LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
-        // The published address the creator handed this box: the forwarder
-        // binds it, the client connects at it, and the revocation unbinds
-        // it — never a default of the daemon's own.
         const HANDED: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 12);
-        // The leg's address — the same the stand-in's `switch_side` speaks
-        // from, so the assertions below can name it.
         const LEG_SOURCE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 50);
         const LEG_PORT: u16 = 40000;
         const LEG_ISN: u32 = 1000;
@@ -3607,9 +2999,7 @@ mod tests {
         const SYN: u8 = 0x02;
         const ACK: u8 = 0x10;
         const RST: u8 = 0x04;
-        // The bound the revocation owes the client its connection's end
-        // within — long enough that only a hang, not a scheduling hiccup,
-        // overruns it.
+        // Long enough that only a hang overruns it.
         const REVOCATION_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
         let capture = crate::test_harness::captured_log();
@@ -3626,7 +3016,6 @@ mod tests {
             Arc::clone(&registry),
             boxes::SessionId::nil(),
         );
-        // One declared port: host :48080 forwards to the box's :80.
         let policy = boxes::BoxPolicy {
             ingress: Some(boxes::IngressPolicy {
                 port_mappings: vec![boxes::PortMapping {
@@ -3641,9 +3030,6 @@ mod tests {
             credentialed_upstream: None,
             quic443: None,
         };
-        // Finalize has already run: the creator handed the box's
-        // published address, finalize recorded the hand, and the
-        // registration held the name at it before any client attached.
         {
             let mut reg = registry.write().expect("registry lock");
             reg.publish_own_address(
@@ -3679,18 +3065,12 @@ mod tests {
         )
         .await
         .expect("the attach completes against the forwarding stand-in");
-        // The attach's own traffic first: the binds and the registrations.
         let _attach_events = collect_until(&mut events_rx, "/services/dns/add", 2).await;
 
-        // A host-side client connects to the declared port — a real socket
-        // on the host loopback, at the address the creator handed.
         let mut client = TcpStream::connect((IpAddr::from(HANDED), HOST_PORT))
             .await
             .expect("the bound port admits a host-side client");
 
-        // The forwarder opens the client's leg through the relay: the box
-        // sees a SYN from the leg's own address, at the port's declared
-        // number.
         let syn = read_box_end_frame(&box_end)
             .await
             .expect("the client's connection reaches the box");
@@ -3700,8 +3080,6 @@ mod tests {
             "the forwarder's leg SYN arrives from the leg's own address"
         );
 
-        // The box answers, and the leg completes the handshake: the
-        // connection is established, and the gate has the flow tracked.
         box_end
             .write_all(&tcp_segment(
                 (LEASE, 80),
@@ -3720,16 +3098,11 @@ mod tests {
             "the handshake's last leg rides the relay"
         );
 
-        // The revocation: the port's ingress is withdrawn while the box
-        // stays up.
         guard
             .revoke_ingress(HOST_PORT)
             .await
             .expect("the declared port's forwarder unbinds");
 
-        // The client's connection ends within the bound: an EOF — the
-        // forwarder closing its half of a connection the gate terminated —
-        // or the reset itself; never a hang, and never data.
         let ended = tokio::time::timeout(REVOCATION_BOUND, client.read(&mut [0u8; 1]))
             .await
             .expect("the revoked port ends the client's connection within the bound");
@@ -3745,17 +3118,12 @@ mod tests {
             ),
         }
 
-        // The next connect to the port is refused — the listener is gone,
-        // not a forwarder that accepts and drops.
         let refused = TcpStream::connect((IpAddr::from(HANDED), HOST_PORT)).await;
         assert!(
             matches!(&refused, Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused),
             "a revoked port refuses new connections instead of accepting them: {refused:?}"
         );
 
-        // The reset that ended the connection is the gate's, not the box's:
-        // built from the flow the gate had tracked — the flow's own sequence
-        // pair, addressed to the leg — and the last thing the relay said.
         let reset = loop {
             let frame = tokio::time::timeout(std::time::Duration::from_secs(5), frames_rx.recv())
                 .await
@@ -3774,11 +3142,6 @@ mod tests {
             LEG_ISN + 1,
         );
 
-        // The box's half of the connection ends too: the revocation writes
-        // its own reset into the tap toward the box, from the peer's
-        // address at the peer's next sequence — the leg's last byte was its
-        // completing ACK, so the next sequence is the ISN's successor and
-        // the acknowledgment is what the leg held of the box's stream.
         let toward_box = read_box_end_frame(&box_end)
             .await
             .expect("the revocation resets the box's half of the connection");
@@ -3795,10 +3158,6 @@ mod tests {
              was forwarded"
         );
 
-        // The unbind reached the switch: the forwarder's unexpose is on the
-        // control channel, at the same `local` it bound — and by the time
-        // the revocation returned, the host listener was already dropped,
-        // which is what makes the connect above a refusal.
         let events = collect_until(&mut events_rx, "/services/forwarder/unexpose", 1).await;
         assert_eq!(
             locals_of(&events, "/services/forwarder/unexpose"),
@@ -3806,8 +3165,6 @@ mod tests {
             "the revoked port's forwarder is unbound: {events:?}"
         );
 
-        // The log names the revocation: the port, the connection it ended,
-        // and the reason.
         let log = capture.contents();
         assert!(
             log.contains("unbinding ingress forwarder")
@@ -3816,7 +3173,6 @@ mod tests {
             "the revocation says what it ended: {log}"
         );
 
-        // A port no forwarder was bound for is refused by name.
         let err = guard
             .revoke_ingress(9999)
             .await
@@ -3828,54 +3184,21 @@ mod tests {
         fake.abort();
     }
 
-    /// NET-121's scoping, proved where the wire shows it: revoking one
-    /// external port ends *only* that port, never the connections of a
-    /// sibling forwarder publishing a different external port to the same
-    /// in-box port — `48180:80` beside `48181:80`, a declaration nothing
-    /// forbids. The gate refuses by *internal* port alone, because a box's
-    /// inbound frames carry no trace of which external forward they arrived
-    /// through, so the guard withholds the gate's termination while a live
-    /// sibling still serves the internal port and the unbind is the revoked
-    /// port's whole effect. The registry finalize has already run on — the
-    /// creator handed the box's published address, and the forwarders bind
-    /// it.
-    ///
-    /// What that means on the wire, and what this asserts: the revoked
-    /// port's listener drops at once (the next connect is refused) while
-    /// its own established connection is left standing — the one honest
-    /// residual of a shared internal port, since the gate cannot attribute
-    /// it to the revoked forwarder without ending the sibling's with it;
-    /// the sibling's connection is untouched, and a *new* connection
-    /// through the sibling still reaches the box, which is exactly what an
-    /// unscoped gate revocation would have made impossible; and revoking
-    /// the sibling in turn — the last forwarder to the internal port —
-    /// terminates every connection the port holds: the sibling's, the
-    /// later connection's, and the revoked forwarder's leftover alike.
     #[tokio::test]
     async fn revoke_terminates_only_the_named_external_ports_connections() {
         const LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
-        // The published address the creator handed this box: the two
-        // forwarders bind it and the clients connect at it.
         const HANDED: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 13);
-        // The leg's address — the same the stand-in's `switch_side` speaks
-        // from, so the assertions below can name it. Legs are numbered from
-        // 40000 in accept order: the two handshakes take the first two, a
-        // later connection the third.
         const LEG_SOURCE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 50);
         const LEG_ISN: u32 = 1000;
-        // Host ports no other proof in this module claims: the proofs run
-        // as parallel processes on one host, and the stand-in binds these
-        // for real.
+        // Host ports no other proof claims: proofs run as parallel processes on one host and the stand-in
+        // binds them for real.
         const REVOKED_PORT: u16 = 48180;
         const SIBLING_PORT: u16 = 48181;
         const INTERNAL_PORT: u16 = 80;
         const RST: u8 = 0x04;
-        // The bound the last revocation owes every live connection its end
-        // within — long enough that only a hang, not a scheduling hiccup,
-        // overruns it.
+        // Long enough that only a hang overruns it.
         const REVOCATION_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
-        // The window a withheld termination stays quiet in: far longer than
-        // a reset the code did emit would take to reach the client.
+        // A withheld termination stays quiet this long, well beyond when a reset would arrive.
         const QUIET_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
         let capture = crate::test_harness::captured_log();
@@ -3892,8 +3215,6 @@ mod tests {
             Arc::clone(&registry),
             boxes::SessionId::nil(),
         );
-        // Two declared ports, one in-box port: the shape that makes a
-        // revocation's scoping observable.
         let policy = boxes::BoxPolicy {
             ingress: Some(boxes::IngressPolicy {
                 port_mappings: vec![
@@ -3915,9 +3236,6 @@ mod tests {
             credentialed_upstream: None,
             quic443: None,
         };
-        // Finalize has already run: the creator handed the box's
-        // published address, finalize recorded the hand, and the
-        // registration held the name at it before any client attached.
         {
             let mut reg = registry.write().expect("registry lock");
             reg.publish_own_address(
@@ -3957,21 +3275,14 @@ mod tests {
         )
         .await
         .expect("the attach completes against the forwarding stand-in");
-        // The attach's own traffic first: the two binds and the registrations.
         let _attach_events = collect_until(&mut events_rx, "/services/dns/add", 2).await;
 
-        // A client through each external port, both handshakes completed —
-        // two legs of one internal port, both tracked by the gate.
         let mut first_client = TcpStream::connect((IpAddr::from(HANDED), REVOKED_PORT))
             .await
             .expect("the first declared port admits a host-side client");
         let mut sibling_client = TcpStream::connect((IpAddr::from(HANDED), SIBLING_PORT))
             .await
             .expect("the sibling port admits a host-side client");
-        // The legs' handshakes interleave on the box end; both are completed
-        // before the revocation, so the gate holds a tail for each. The
-        // first leg to complete is the first port's — the connects were
-        // awaited in order — the second the sibling's.
         let [(first_leg, first_isn), (sibling_leg, sibling_isn)] =
             complete_leg_handshakes(&box_end, LEASE, LEG_SOURCE, INTERNAL_PORT, LEG_ISN, 2)
                 .await
@@ -3979,27 +3290,20 @@ mod tests {
                 .expect("two handshakes complete");
         assert_ne!(first_leg, sibling_leg, "each connection is its own leg");
 
-        // The first revocation: the revoked port's forwarder unbinds, and
-        // the sibling's connection must not end with it.
         guard
             .revoke_ingress(REVOKED_PORT)
             .await
             .expect("the first declared port's forwarder unbinds");
 
-        // The revoked port's listener is gone: the next connect is refused,
-        // not accepted and dropped.
         let refused = TcpStream::connect((IpAddr::from(HANDED), REVOKED_PORT)).await;
         assert!(
             matches!(&refused, Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused),
             "the revoked port's listener is gone: {refused:?}"
         );
 
-        // Neither established connection ends — the sibling's, and the
-        // revoked port's own leftover alike: no reset was emitted for
-        // either leg. (That the revoked port's connection survives is the
-        // honest residual of a shared internal port: ending it here would
-        // end the sibling's with it. It ends when the last forwarder to the
-        // port goes, which is the first moment the two can be told apart.)
+        // Neither connection ends. The revoked port's own connection survives because the gate refuses by
+        // internal port alone: ending it would end the sibling's. It ends when the last forwarder to the
+        // port goes.
         for client in [&mut first_client, &mut sibling_client] {
             let quiet = tokio::time::timeout(QUIET_WINDOW, client.read(&mut [0u8; 1])).await;
             assert!(
@@ -4009,10 +3313,6 @@ mod tests {
             );
         }
 
-        // A new connection through the *sibling* still reaches the box: the
-        // internal port stays admitted, so the sibling's forwards keep
-        // crossing the gate. An unscoped revocation would have refused this
-        // SYN at the gate — reset back at the leg, nothing to the box.
         let mut later_client = TcpStream::connect((IpAddr::from(HANDED), SIBLING_PORT))
             .await
             .expect("the sibling's listener still admits a host-side client");
@@ -4026,9 +3326,6 @@ mod tests {
             "the later connection is its own leg, not a reused one"
         );
 
-        // The first revocation's unbind is on the control channel, at the
-        // `local` the revoked forwarder bound — and it is the only one so
-        // far.
         let events = collect_until(&mut events_rx, "/services/forwarder/unexpose", 1).await;
         assert_eq!(
             locals_of(&events, "/services/forwarder/unexpose"),
@@ -4036,8 +3333,6 @@ mod tests {
             "the revoked port's forwarder is unbound: {events:?}"
         );
 
-        // The log names the first revocation's reason: the port, and the
-        // sibling its termination was withheld for.
         let log = capture.contents();
         assert!(
             log.contains("internal port still served by another forwarder")
@@ -4045,10 +3340,6 @@ mod tests {
             "the withheld revocation says why it terminated nothing: {log}"
         );
 
-        // The second revocation: the last forwarder to the internal port.
-        // Now the gate's termination runs, and every connection the port
-        // holds ends — the sibling's, the later one's, and the revoked
-        // forwarder's leftover alike.
         guard
             .revoke_ingress(SIBLING_PORT)
             .await
@@ -4070,10 +3361,6 @@ mod tests {
             }
         }
 
-        // The terminating resets ride the relay to each of the three legs —
-        // the gate held a tail for every one, and none is left unanswered.
-        // Each rides its own connection's numbers: the box's sequence beside
-        // the handshake that opened it, the leg's beside its own.
         let legs = [
             (first_leg, first_isn),
             (sibling_leg, sibling_isn),
@@ -4107,7 +3394,6 @@ mod tests {
             }
         }
 
-        // The second unbind is the sibling's, at its own `local`.
         let events = collect_until(&mut events_rx, "/services/forwarder/unexpose", 1).await;
         assert_eq!(
             locals_of(&events, "/services/forwarder/unexpose"),
@@ -4115,16 +3401,12 @@ mod tests {
             "the sibling's forwarder is unbound: {events:?}"
         );
 
-        // The log names the second revocation's full effect: the port and
-        // every connection it ended.
         let log = capture.contents();
         assert!(
             log.contains("terminated=3") && log.contains(&format!("port={SIBLING_PORT}")),
             "the last revocation says what it ended: {log}"
         );
 
-        // The revoked-already port has nothing left to revoke: the refusal
-        // names it.
         let err = guard
             .revoke_ingress(REVOKED_PORT)
             .await
@@ -4134,9 +3416,6 @@ mod tests {
             "the refusal names the port it was asked for: {err}"
         );
 
-        // Teardown asks the switch for nothing more: both forwards were
-        // unbound by their revocations, and a second unexpose would read as
-        // a teardown failure that is none.
         Box::new(guard).teardown().await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
@@ -4146,18 +3425,7 @@ mod tests {
         fake.abort();
     }
 
-    /// Plays the box's half of the forward legs' handshakes, one frame at a
-    /// time off the box end the stand-in's `switch_side` drives — the legs'
-    /// SYNs and completing ACKs interleave in whatever order the accepts
-    /// produced, so the handshake is dispatched rather than assumed: each
-    /// leg's bare SYN is answered with a SYN|ACK at the next of the box's
-    /// sequence numbers (its own per-connection space), and each completing
-    /// ACK closes its leg's handshake. Returns each completed leg's source
-    /// port beside the box sequence its handshake opened at, in completion
-    /// order — the leg port is what the gate keys its recorded flow by.
-    ///
-    /// `internal_port` is the port the forwards target, the port every SYN
-    /// is aimed at.
+    /// Returns each completed leg's source port and the box ISN its handshake used, in completion order.
     async fn complete_leg_handshakes(
         box_end: &std::fs::File,
         lease: Ipv4Addr,
@@ -4187,9 +3455,8 @@ mod tests {
                     "the leg's SYN comes from the leg and is aimed at the box's declared port"
                 );
                 let box_isn = 5000 + 1000 * u32::try_from(answered.len()).unwrap();
-                // `std::io::Write` is implemented for `&File` as well, so
-                // the box's half is writable through the shared borrow this
-                // helper takes.
+                // `std::io::Write` is implemented for `&File`, so the box end is writable through the shared
+                // borrow.
                 (&*box_end)
                     .write_all(&tcp_segment(
                         (lease, internal_port),
@@ -4226,31 +3493,13 @@ mod tests {
         completed
     }
 
-    /// NET-121's `local` is the box's handed host loopback address:
-    /// a box whose registration the VM host daemon completed hands its
-    /// host loopback address in with the launch, and the attach's exposes
-    /// name exactly that address and the declared port — never `127.0.0.1`,
-    /// the node's shared interim a box without a handed address falls back
-    /// to, and never an address the daemon picked for itself.
-    /// The same address comes off again at teardown: what was bound where
-    /// it was named is unbound there too.
-    ///
-    /// The daemon's own registration is the in-guest zone only; host-OS
-    /// name publication belongs to the host-side creator whose row handed
-    /// the address in — and this proof's registry row stands for that row.
     #[tokio::test]
     async fn local_is_the_handed_loopback_address() {
         const LEASE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
-        // The host loopback address the box's registration handed it — the
-        // row's own slice of the reserved local range.
         const HANDED: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 9);
 
         let dir = tempfile::TempDir::new().unwrap();
         let scenario = attach_scenario(&dir, "gvproxy.sock");
-        // The host-side registration's row: the box's own address, published
-        // by the same stable id the reporter reads back — what `box_actor`'s
-        // finalize does for a handed box, standing in for the host-side
-        // creator that owns the row.
         scenario
             .registry
             .write()
@@ -4289,16 +3538,12 @@ mod tests {
         };
         let events = collect_until(&mut events_rx, "/services/dns/add", 1).await;
 
-        // The binds name the handed address and the declared ports — never
-        // `127.0.0.1`, and never a port number the daemon substituted.
         assert_eq!(
             locals_of(&events, "/services/forwarder/expose"),
             vec![format!("{HANDED}:8080"), format!("{HANDED}:9090")],
             "every bind names the handed loopback address: {events:?}"
         );
 
-        // Teardown unbinds at the same address it bound: the handed
-        // address is the forward's for its whole life, not just its bind.
         Box::new(guard).teardown().await;
         let unbound = collect_until(&mut events_rx, "/services/forwarder/unexpose", 2).await;
         assert_eq!(
@@ -4309,11 +3554,7 @@ mod tests {
         fake.abort();
     }
 
-    /// Asserts `frame` is the reset that terminated the connection
-    /// `(src, sport) → (dst, dport)`, built from that flow's own last
-    /// packet: tuple swapped, RST|ACK, and the sequence pair the caller
-    /// observed — `seq` what the sender expected next from the box, `ack`
-    /// what the box acknowledged of the sender's stream.
+    /// `seq` is what the sender expected next from the box, and `ack` is what the box acknowledged.
     fn assert_reset_terminated(
         frame: &[u8],
         src: (Ipv4Addr, u16),
@@ -4339,11 +3580,8 @@ mod tests {
         assert_eq!(read_seq, seq, "the reset rides the flow's sequence pair");
         assert_eq!(read_ack, ack);
         assert_eq!(frame[47], 0x14, "RST|ACK: a termination, not an answer");
-        // The checksum, verified the way the leg's kernel verifies it: the
-        // wire's own fold over the RFC 793 pseudo-header and the segment —
-        // never the builder's arithmetic recomputed, which would inherit any
-        // byte-order mistake the builder made and turn this termination into
-        // a peer-side timeout the requirement exists to remove.
+        // Verified by folding the RFC 793 pseudo-header and segment, not by recomputing with the builder's
+        // arithmetic, which would inherit any byte-order mistake the builder made.
         crate::net::switch::tests::assert_tcp_checksum_verifies_on_the_wire(frame);
     }
 }
