@@ -3542,6 +3542,7 @@ int main(int argc, char **argv) {
   fflush(stdout);
   fprintf(stderr, "to-stderr\n");
   for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "abort")) { fflush(stdout); abort(); }
+  for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "ok")) return 0;
   return 3;
 }
 "#;
@@ -4876,5 +4877,211 @@ int main(int argc, char **argv) {
         );
         drop(launching);
         drop(planned);
+    }
+
+    /// What one run left: its result, what its writers got, its output
+    /// files, and the pids its spawn hook was told.
+    struct Ran {
+        result: Result<(), Error>,
+        out: String,
+        err: String,
+        file_out: String,
+        file_err: String,
+        hooked: usize,
+    }
+
+    /// Runs the probe twice in a sandbox of its own, through the box
+    /// launcher's run or hakoniwa's: once to pass, with a line on its stdin,
+    /// then once to exit 3.
+    async fn run_twice(base_dir: &Path, rootfs: &Path, launcher: bool) -> Ran {
+        use std::io::Write as _;
+
+        let home = tempfile::tempdir_in(base_dir).unwrap();
+        let mut sandbox = launchable("run-e2e")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs.to_path_buf())))
+            .with_dns(false)
+            .with_hostname("runbox")
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let hooked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let told = hooked.clone();
+        let options = crate::RunOptions {
+            stdin: Some(Box::new(|mut pipe: fs::File| writeln!(pipe, "stdin-line"))),
+            on_spawn: Some(Box::new(move |_pid| {
+                told.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Box::new(()))
+            })),
+            ..crate::RunOptions::default()
+        };
+        let invocation = |args: &[&str]| crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+            envs: std::collections::HashMap::default(),
+        };
+        let invocations = vec![invocation(&["ok", "arg1"]), invocation(&[])];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = if launcher {
+            sandbox
+                .run_launched(invocations, Some(&mut out), Some(&mut err), options)
+                .await
+        } else {
+            sandbox
+                .run_with_cancel(invocations, Some(&mut out), Some(&mut err), options)
+                .await
+        };
+        let file = |name: &str| fs::read_to_string(sandbox.base_dir.join(name)).unwrap();
+        Ran {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+            file_out: file("stdout"),
+            file_err: file("stderr"),
+            hooked: hooked.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// A run of two invocations through the box launcher
+    /// ([`Sandbox::run_launched`]) reads as the same run through hakoniwa:
+    /// the invocation that failed with its index, code and the end of its
+    /// stderr, what the writers and the output files got, the stdin
+    /// of the first invocation only, and one call of the spawn hook each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_reads_the_same_from_both_launchers() {
+        let name = "a_run_reads_the_same_from_both_launchers";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let hakoniwa = run_twice(&base_dir, &rootfs, false).await;
+        let launcher = run_twice(&base_dir, &rootfs, true).await;
+
+        let failed = |ran: &Ran| match &ran.result {
+            Err(Error::Execution(crate::error::ExecutionError::InvocationFailed {
+                idx,
+                code,
+                reason,
+                stderr,
+                stdout: _,
+            })) => (*idx, *code, reason.clone(), stderr.clone()),
+            other => panic!(
+                "the run did not fail at an invocation: {other:?}\n{}",
+                ran.out
+            ),
+        };
+        // A known difference: hakoniwa's reason names the closure its run
+        // execs the program from, and the launcher's names the program.
+        let failed_with = |reason: &str| (1, 3, reason.to_owned(), "to-stderr\n".to_owned());
+        assert_eq!(
+            failed(&hakoniwa),
+            failed_with("process(<closure>) exited with code 3")
+        );
+        assert_eq!(
+            failed(&launcher),
+            failed_with("process(/usr/bin/probe) exited with code 3")
+        );
+        for ran in [&hakoniwa, &launcher] {
+            assert_eq!(ran.hooked, 2);
+            assert_eq!(ran.err, "to-stderr\nto-stderr\n");
+            assert_eq!(ran.file_err, ran.err);
+            assert_eq!(ran.file_out, ran.out);
+            let lines = report(&ran.out);
+            for expected in ["arg ok", "arg arg1", "stdin stdin-line", "stdin "] {
+                assert_eq!(
+                    lines.iter().filter(|line| *line == expected).count(),
+                    1,
+                    "{expected:?} in:\n{}",
+                    ran.out
+                );
+            }
+        }
+
+        let distinct = |text: &str, flags: bool| {
+            let mut lines = report(text);
+            if flags {
+                lines = without_the_known_flags(&lines)
+                    .iter()
+                    .map(|line| match line.strip_prefix("flags /build ") {
+                        Some(_) => line.replace(" nodev", ""),
+                        None => line.clone(),
+                    })
+                    .collect();
+            }
+            lines.dedup();
+            lines
+        };
+        let (of_launcher, of_hakoniwa) = (
+            distinct(&launcher.out, true),
+            distinct(&hakoniwa.out, false),
+        );
+        let only_launcher: Vec<&str> = of_launcher
+            .iter()
+            .filter(|l| !of_hakoniwa.contains(l))
+            .map(String::as_str)
+            .collect();
+        let only_hakoniwa: Vec<&str> = of_hakoniwa
+            .iter()
+            .filter(|l| !of_launcher.contains(l))
+            .map(String::as_str)
+            .collect();
+        let (known_launcher, known_hakoniwa) = known_differences();
+        assert_eq!(
+            (only_launcher.as_slice(), only_hakoniwa.as_slice()),
+            (known_launcher.as_slice(), known_hakoniwa.as_slice()),
+        );
+    }
+
+    /// A box whose spawn hook refuses it never runs its program: the run
+    /// fails with the hook's error and nothing was written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_box_its_spawn_hook_refuses_never_runs_its_program() {
+        let name = "a_box_its_spawn_hook_refuses_never_runs_its_program";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-refused")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let options = crate::RunOptions {
+            on_spawn: Some(Box::new(|_pid| Err(io::Error::other("not this one")))),
+            ..crate::RunOptions::default()
+        };
+        let invocation = crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: Vec::new(),
+            envs: std::collections::HashMap::default(),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = sandbox
+            .run_launched(vec![invocation], Some(&mut out), Some(&mut err), options)
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Execution(crate::error::ExecutionError::SpawnRefused(e)))
+                    if e.to_string() == "not this one"
+            ),
+            "{result:?}"
+        );
+        assert_eq!((out.as_slice(), err.as_slice()), (&b""[..], &b""[..]));
+        assert_eq!(
+            fs::read_to_string(sandbox.base_dir.join("stdout")).unwrap(),
+            ""
+        );
     }
 }

@@ -3,14 +3,22 @@
 //! ([`start_box`]), and its end in the terms hakoniwa gives
 //! ([`launch_end`]).
 
-use std::io;
+use std::fs;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt as _;
+use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
 use boxplan::status::{End, Launch, Stage};
 
-use crate::{NetGuard, PlannedBox, PlannedLaunch, Spawned};
+use crate::config::Invocation;
+use crate::error::ExecutionError;
+use crate::{
+    BoxStreams, Channel, Error, NetGuard, PlanError, PlannedBox, PlannedLaunch, RunOptions,
+    Sandbox, Spawned,
+};
 
 /// The code hakoniwa gives a container that failed or was signalled, with
 /// no inner exit code. A launcher box's account uses the same one, so a
@@ -339,6 +347,336 @@ where
         net_guard,
         at_gate,
     })
+}
+
+/// How much of each stream's end an invocation that failed is reported with.
+const TAIL: usize = 4096;
+
+/// A stream's file, given back, and the last [`TAIL`] bytes read from it.
+type Teed = (Option<fs::File>, Vec<u8>);
+
+/// Copies `pipe` to `file` and to `chunks` until its end, on a thread of
+/// its own, and returns the file with the last [`TAIL`] bytes read. A
+/// receiver that went away does not stop the copy: the pipe is drained all
+/// the same.
+fn tee(
+    pipe: OwnedFd,
+    file: Option<fs::File>,
+    chunks: tokio::sync::mpsc::Sender<Vec<u8>>,
+    reading: &'static str,
+    writing: &'static str,
+) -> std::thread::JoinHandle<Result<Teed, Error>> {
+    std::thread::spawn(move || {
+        let mut pipe = fs::File::from(pipe);
+        let mut file = file;
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = pipe
+                .read(&mut buf)
+                .map_err(|e| Error::IO(reading, PathBuf::new(), e))?;
+            let Some(read) = buf.get(..n).filter(|read| !read.is_empty()) else {
+                break;
+            };
+            if let Some(f) = file.as_mut() {
+                f.write_all(read)
+                    .map_err(|e| Error::IO(writing, PathBuf::new(), e))?;
+            }
+            tail.extend_from_slice(read);
+            if tail.len() > 2 * TAIL {
+                tail.drain(..tail.len() - TAIL);
+            }
+            let _ = chunks.blocking_send(read.to_vec());
+        }
+        if let Some(f) = file.as_mut() {
+            f.flush()
+                .map_err(|e| Error::IO(writing, PathBuf::new(), e))?;
+        }
+        if tail.len() > TAIL {
+            tail.drain(..tail.len() - TAIL);
+        }
+        Ok((file, tail))
+    })
+}
+
+/// Ends a box whose run goes no further, and reaps it.
+fn end_box(launching: &mut boxlaunch::Launching, telemetry: &mut boxlaunch::telemetry::Telemetry) {
+    if let Err(error) = launching.end(telemetry) {
+        tracing::debug!(%error, "ending a box whose run goes no further");
+    }
+    if let Err(error) = launching.wait() {
+        tracing::debug!(%error, "reaping a box whose run goes no further");
+    }
+}
+
+fn plan_error(e: PlanError) -> Error {
+    match e {
+        PlanError::Refused(refusal) => Error::Execution(ExecutionError::LaunchRefused(refusal)),
+        PlanError::Sandbox(e) => e,
+    }
+}
+
+fn launch_error(e: io::Error) -> Error {
+    Error::IO("launching the box", PathBuf::new(), e)
+}
+
+impl<C: Channel> Sandbox<C> {
+    /// [`Sandbox::run_with_cancel`], with each invocation in a box the box
+    /// launcher starts: one plan, launch and attach per invocation, the
+    /// output to the sandbox's files and the writers, and the first
+    /// invocation that fails ends the run with its end as hakoniwa words it
+    /// ([`launch_end`]) and the last of what it wrote.
+    ///
+    /// What differs from the hakoniwa run: the reason of an invocation that
+    /// failed names its program, where hakoniwa's names the closure it execs
+    /// from; the spawn hook is told the pid of the box's
+    /// supervisor, with the box held at its gate, so a refused box never
+    /// runs its program; and a program that cannot be executed ends with
+    /// 127 whatever the reason.
+    ///
+    /// # Errors
+    ///
+    /// Those of `run_with_cancel`, and
+    /// [`ExecutionError::LaunchRefused`] for a box the launcher does not
+    /// launch as hakoniwa does.
+    pub async fn run_launched<W1, W2>(
+        &mut self,
+        invocations: Vec<Invocation>,
+        mut stdout_writer: Option<W1>,
+        mut stderr_writer: Option<W2>,
+        options: impl Into<RunOptions>,
+    ) -> Result<(), Error>
+    where
+        W1: tokio::io::AsyncWrite + Unpin + Send,
+        W2: tokio::io::AsyncWrite + Unpin + Send,
+    {
+        use tokio::io::AsyncWriteExt as _;
+
+        let RunOptions {
+            cancel,
+            current_dir,
+            mut stdin,
+            mut on_spawn,
+        } = options.into();
+        for (idx, exec) in invocations.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(Error::Execution(ExecutionError::Cancelled));
+            }
+            let planned = self.plan_launch().await?;
+            let mut planned_box = self
+                .boxlaunch_spec_attaching(
+                    &planned,
+                    &exec.executable,
+                    &exec.args,
+                    &exec.envs,
+                    current_dir.as_deref(),
+                    BoxStreams::Pipes,
+                )
+                .map_err(plan_error)?;
+            let program = planned_box
+                .argv()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| exec.executable.clone());
+            let boxlaunch::PipeEnds {
+                input,
+                output,
+                error,
+            } = planned_box.take_pipe_ends().ok_or_else(|| {
+                launch_error(io::Error::other("the box was planned with no pipes"))
+            })?;
+            // The gate is held only for the spawn hook.
+            let (planned_box, held) = match on_spawn {
+                Some(_) => (planned_box.with_held_gate(), Program::Held),
+                None => (planned_box, Program::Started),
+            };
+            tracing::debug!(args = exec.args.len(), "Executing: {}", &exec.executable);
+            let Started {
+                planned_box: _held_for_the_box,
+                mut launching,
+                mut reading,
+                mut telemetry,
+                net_guard,
+                at_gate: _,
+            } = start_box(planned_box, planned, |_| Ok(()), held)
+                .await
+                .map_err(launch_error)?;
+
+            // Held while the box can be signalled, and dropped the moment it
+            // is reaped, before anything awaits: once reaped, its pid can
+            // belong to another process.
+            let mut spawned = None;
+            let mut refused = None;
+            if let Some(hook) = on_spawn.as_mut() {
+                match hook(launching.pid().cast_unsigned()) {
+                    Ok(kept) => spawned = Some(kept),
+                    Err(e) => refused = Some(Error::Execution(ExecutionError::SpawnRefused(e))),
+                }
+                if refused.is_none() && launching.held_at_its_gate() {
+                    let released = spawn_blocking(move || {
+                        launching.release(&mut telemetry);
+                        let reading = launching.drive(&mut telemetry);
+                        (launching, telemetry, reading)
+                    })
+                    .await
+                    .map_err(|e| launch_error(io::Error::other(e)));
+                    match released {
+                        Ok((l, t, driven)) => {
+                            (launching, telemetry) = (l, t);
+                            match driven {
+                                Ok(driven) => reading = driven,
+                                Err(e) => refused = Some(launch_error(e)),
+                            }
+                        }
+                        Err(e) => {
+                            // The launch went with the thread, which ended
+                            // the box as it dropped.
+                            drop(spawned.take());
+                            if let Some(guard) = net_guard {
+                                guard.teardown().await;
+                            }
+                            return Err(e);
+                        }
+                    }
+                    if reading == Launch::Started
+                        && let Some(pid) = launching.first_pid()
+                    {
+                        telemetry.confirm(pid);
+                    }
+                }
+            }
+            // The stdin pipe goes to its slot before the output is read, so
+            // what the slot sends its caller comes before any output line.
+            if refused.is_none() {
+                match stdin.take() {
+                    Some(slot) => {
+                        if let Err(e) = slot(fs::File::from(input)) {
+                            refused =
+                                Some(Error::IO("passing stdin to the process", PathBuf::new(), e));
+                        }
+                    }
+                    // No stdin: the box reads its end.
+                    None => drop(input),
+                }
+            }
+            if let Some(e) = refused {
+                end_box(&mut launching, &mut telemetry);
+                drop(spawned.take());
+                if let Some(guard) = net_guard {
+                    guard.teardown().await;
+                }
+                return Err(e);
+            }
+
+            let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+            let (stderr_tx, mut stderr_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+            let stdout_thread = tee(
+                output,
+                self.stdout.take(),
+                stdout_tx,
+                "reading stdout pipe",
+                "writing stdout",
+            );
+            let stderr_thread = tee(
+                error,
+                self.stderr.take(),
+                stderr_tx,
+                "reading stderr pipe",
+                "writing stderr",
+            );
+            let stdout_fwd = async {
+                while let Some(chunk) = stdout_rx.recv().await {
+                    if let Some(w) = stdout_writer.as_mut() {
+                        w.write_all(&chunk).await.map_err(|e| {
+                            Error::IO("writing to stdout writer", PathBuf::new(), e)
+                        })?;
+                    }
+                }
+                Ok::<(), Error>(())
+            };
+            let stderr_fwd = async {
+                while let Some(chunk) = stderr_rx.recv().await {
+                    if let Some(w) = stderr_writer.as_mut() {
+                        w.write_all(&chunk).await.map_err(|e| {
+                            Error::IO("writing to stderr writer", PathBuf::new(), e)
+                        })?;
+                    }
+                }
+                Ok::<(), Error>(())
+            };
+
+            // A cancelled box is ended, which closes its pipes, which ends
+            // the reader threads and with them the forwarding.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    if let Err(error) = launching.end(&mut telemetry) {
+                        tracing::debug!(%error, "ending a cancelled box");
+                    }
+                    if let Ok(Ok((f, _tail))) = stdout_thread.join() {
+                        self.stdout = f;
+                    }
+                    if let Ok(Ok((f, _tail))) = stderr_thread.join() {
+                        self.stderr = f;
+                    }
+                    if let Err(error) = launching.wait() {
+                        tracing::debug!(%error, "reaping a cancelled box");
+                    }
+                    drop(spawned.take());
+                    if let Some(guard) = net_guard {
+                        guard.teardown().await;
+                    }
+                    return Err(Error::Execution(ExecutionError::Cancelled));
+                }
+                (stdout_fwd_res, stderr_fwd_res) = async { tokio::join!(stdout_fwd, stderr_fwd) } => {
+                    // Whether the closure reaped the box. An early error
+                    // return leaves it unreaped, and it may still run.
+                    let mut reaped = false;
+                    let outcome: Result<(), Error> = (|| {
+                        let (stdout_file, stdout_tail) = stdout_thread.join().map_err(|_| {
+                            launch_error(io::Error::other("the stdout reader panicked"))
+                        })??;
+                        let (stderr_file, stderr_tail) = stderr_thread.join().map_err(|_| {
+                            launch_error(io::Error::other("the stderr reader panicked"))
+                        })??;
+                        self.stdout = stdout_file;
+                        self.stderr = stderr_file;
+                        stdout_fwd_res?;
+                        stderr_fwd_res?;
+
+                        // The pipes are drained, so the box should have ended.
+                        let status = launching
+                            .wait()
+                            .map_err(|e| Error::IO("waiting for the box", PathBuf::new(), e))?;
+                        reaped = true;
+                        telemetry.supervisor_exit(status, reading == Launch::Started);
+                        let end = launch_end(status, reading, launching.first_exit(), &program);
+                        if end.code != 0 {
+                            return Err(Error::Execution(ExecutionError::InvocationFailed {
+                                idx,
+                                code: end.code,
+                                reason: end.reason,
+                                stderr: String::from_utf8_lossy(&stderr_tail).into_owned(),
+                                stdout: String::from_utf8_lossy(&stdout_tail).into_owned(),
+                            }));
+                        }
+                        Ok(())
+                    })();
+                    if !reaped {
+                        end_box(&mut launching, &mut telemetry);
+                    }
+                    drop(spawned.take());
+                    // The box has ended: its network comes down before any
+                    // error goes on.
+                    if let Some(guard) = net_guard {
+                        guard.teardown().await;
+                    }
+                    outcome?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
