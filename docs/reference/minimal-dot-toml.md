@@ -266,7 +266,10 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   session entry. Each key merges on its own: an entry that sets a key, such
   as `egress`, replaces the whole value of that key and keeps the others.
   An entry that sets `mode = "none"` clears the `egress` and `ingress` it
-  would take from here.
+  would take from here. It keeps an inherited `uses`, and a service in it
+  that delivers a secret gives the box a grant, which fails with exit code 3
+  on a box with no network. To drop the inherited list, set `uses = []` in
+  the same entry.
 
 The field shapes and composition semantics (conflicts, policy gating) are the
 same as loadouts; see the [loadout reference](./loadouts.md) for the exact
