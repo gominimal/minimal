@@ -9775,6 +9775,367 @@ async fn a_second_take_of_entrypoint_streams_is_refused_while_the_first_reads() 
         .expect("the host ends after the kill");
 }
 
+/// A spec whose entrypoint runs `script` on pipes (T43), as a task's does.
+fn on_pipes_launcher(script: &str) -> MockLauncher {
+    use mfile::spec::{BoxSpec, Entrypoint, SpecFlags};
+
+    let mut spec = BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+    spec.pty_enabled = false;
+    spec.entrypoint = Entrypoint::Exec(vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        script.to_string(),
+    ]);
+    MockLauncher::default().and_spec(LaunchSpec {
+        spec: Some(Arc::new(spec)),
+        for_hooks: false,
+    })
+}
+
+/// T43: the launch's steps after the build can take longer than
+/// [`pipes::FIRST_RELAY_WAIT`] on a loaded machine. They do not use up the
+/// run's hold: it counts from the program's release, so the run that takes
+/// the streams right after the release gets every byte and the exit code.
+#[tokio::test(start_paused = true)]
+async fn a_slow_launch_leaves_the_run_its_hold_from_the_program_s_release() {
+    let stored = StoredBox::new();
+    let script = "echo late-out; echo late-err >&2; exit 3";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    // The launch is still at its records and its cohort.
+    tokio::time::sleep(pipes::FIRST_RELAY_WAIT + Duration::from_secs(1)).await;
+    assert!(
+        !task.is_finished(),
+        "the host holds the output while the launch has not released the program"
+    );
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+
+    let io = match handle.take_entrypoint_io().await {
+        EntrypointIoTake::Taken(io) => io,
+        EntrypointIoTake::OnTerminal => panic!("an entrypoint on pipes read as on a terminal"),
+        EntrypointIoTake::Relayed => panic!("no other run took the streams"),
+        EntrypointIoTake::HostGone => panic!("the host ended before the run took the streams"),
+    };
+    let collect = |mut rx: mpsc::Receiver<Vec<u8>>| async move {
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk);
+        }
+        String::from_utf8(out).unwrap()
+    };
+    let (stdout, stderr) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(collect(io.stdout), collect(io.stderr)),
+    )
+    .await
+    .expect("the streams end with the host");
+    assert_eq!(stdout, "late-out\n", "the run gets the entrypoint's stdout");
+    assert_eq!(stderr, "late-err\n", "the run gets the entrypoint's stderr");
+
+    let exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the host ends once the run took the streams")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    assert_eq!(exit.code, 3, "the entrypoint's own exit code");
+}
+
+/// T43: the launch's record writes after the program's release can take
+/// longer than [`pipes::FIRST_RELAY_WAIT`] too. The launch's word that its
+/// run takes the streams next holds the output until the run does, so the
+/// run gets every byte and the exit code however long the writes took.
+#[tokio::test(start_paused = true)]
+async fn the_run_s_ask_holds_the_output_past_the_launch_s_last_writes() {
+    let stored = StoredBox::new();
+    let script = "echo ask-out; echo ask-err >&2; exit 4";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+    handle
+        .hold_output_for_run()
+        .await
+        .expect("the host answers the run's ask");
+    // The launch writes the box's record.
+    tokio::time::sleep(pipes::FIRST_RELAY_WAIT + Duration::from_secs(3)).await;
+    assert!(
+        !task.is_finished(),
+        "the host holds the output for the run past the release's hold"
+    );
+
+    let EntrypointIoTake::Taken(io) = handle.take_entrypoint_io().await else {
+        panic!("the run takes the streams");
+    };
+    let collect = |mut rx: mpsc::Receiver<Vec<u8>>| async move {
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk);
+        }
+        String::from_utf8(out).unwrap()
+    };
+    let (stdout, stderr) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(collect(io.stdout), collect(io.stderr)),
+    )
+    .await
+    .expect("the streams end with the host");
+    assert_eq!(stdout, "ask-out\n", "the run gets the entrypoint's stdout");
+    assert_eq!(stderr, "ask-err\n", "the run gets the entrypoint's stderr");
+    let exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the host ends once the run took the streams")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    assert_eq!(exit.code, 4, "the entrypoint's own exit code");
+}
+
+/// Captures this thread's log from the moment it is called, as a daemon
+/// log keeps it, so a test can read the hold's lines. On the paused clock
+/// the host's loop runs on this thread.
+fn capture_log() -> (LogCapture, tracing::subscriber::DefaultGuard) {
+    let log = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (log, guard)
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    /// The captured lines that say the hold ran out.
+    fn hold_lapses(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains("before the hold ended"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The captured warnings from the pipes host.
+    fn pipes_warnings(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains(" WARN ") && line.contains("box_runtime::pipes"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Blocks, in real time, until the entrypoint `pid` has exited, so a test on
+/// the paused clock starts the host loop with the entrypoint already gone:
+/// the clock jumps ahead while the loop waits, and must not jump past a
+/// process still running. The wait reads the exit without reaping it
+/// (`WNOWAIT`), so the host's own reap still gets the exit code.
+fn await_entrypoint_gone(pid: u32) {
+    let pid = libc::id_t::try_from(pid).expect("pid fits in id_t");
+    let (exited, gone) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let waited = loop {
+            // SAFETY: `siginfo_t` is a plain C struct, valid when all zeros.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is a live `siginfo_t` the call writes through,
+            // and `pid` is the host's child, which only the host reaps.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &raw mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                break Err(error);
+            }
+        };
+        let _ = exited.send(waited);
+    });
+    // A bound in real time: on a loaded machine the shell can take a while to
+    // be scheduled, and the test only goes on once it has exited.
+    match gone.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => panic!("failed to wait for the entrypoint's exit: {error}"),
+        Err(_) => panic!("the entrypoint did not exit within 30 s"),
+    }
+}
+
+/// T43: a host whose program no launch releases does not hold its output
+/// forever. It lets go at [`pipes::RELEASE_WAIT`] from the build, and not
+/// before, and the output is in the box's log.
+#[tokio::test(start_paused = true)]
+async fn a_host_no_launch_releases_lets_go_of_its_output_at_the_release_bound() {
+    let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
+    let script = "echo unclaimed; exit 0";
+    let built = tokio::time::Instant::now();
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    let exit = tokio::time::timeout(pipes::RELEASE_WAIT * 10, task)
+        .await
+        .expect("the host lets go of the output at the bound")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    let held = built.elapsed();
+    assert!(
+        held >= pipes::RELEASE_WAIT && held < pipes::RELEASE_WAIT + Duration::from_secs(1),
+        "the host let go after {held:?}, not at the bound"
+    );
+    assert_eq!(exit.code, 0, "the entrypoint's own exit code");
+    stored.await_log("unclaimed").await;
+    let lapses = log.hold_lapses();
+    assert!(
+        lapses.len() == 1
+            && lapses[0].contains("WARN")
+            && lapses[0].contains("the build")
+            && lapses[0].contains("since_build_secs=60"),
+        "one warning says the hold ran out 60 s after the build: {lapses:?}"
+    );
+    assert!(
+        matches!(
+            handle.take_entrypoint_io().await,
+            EntrypointIoTake::HostGone
+        ),
+        "a run after the host let go finds it gone"
+    );
+}
+
+/// T43: a released host that no run takes holds its output for
+/// [`pipes::FIRST_RELAY_WAIT`] from the release, then lets go, well before
+/// the bound for a host never released.
+#[tokio::test(start_paused = true)]
+async fn a_released_host_no_run_takes_lets_go_after_the_first_relay_wait() {
+    let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
+    let script = "echo untaken; exit 0";
+    let built = tokio::time::Instant::now();
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let released = tokio::time::Instant::now();
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+    let exit = tokio::time::timeout(pipes::RELEASE_WAIT, task)
+        .await
+        .expect("the host lets go of the output")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    let held = released.elapsed();
+    assert!(
+        held >= pipes::FIRST_RELAY_WAIT && held < pipes::FIRST_RELAY_WAIT + Duration::from_secs(1),
+        "the host let go {held:?} after the release, not at the end of the hold"
+    );
+    assert!(
+        built.elapsed() < pipes::RELEASE_WAIT,
+        "the release ended the hold at {:?}, not the bound",
+        built.elapsed()
+    );
+    assert_eq!(exit.code, 0, "the entrypoint's own exit code");
+    stored.await_log("untaken").await;
+    // No run was announced, so the lapse is the designed end of the hold:
+    // an info line, and no warning from the pipes host.
+    let lapses = log.hold_lapses();
+    assert!(
+        lapses.len() == 1
+            && lapses[0].contains(" INFO ")
+            && lapses[0].contains("the program's release"),
+        "one info line says the hold ran out after the release: {lapses:?}"
+    );
+    let warnings = log.pipes_warnings();
+    assert!(
+        warnings.is_empty(),
+        "no warning for a launch no run follows: {warnings:?}"
+    );
+}
+
+/// T43: a host whose launch said its run takes the streams next, and whose
+/// run never comes, lets go of its output at [`pipes::RUN_WAIT`] from that
+/// word, and not before.
+#[tokio::test(start_paused = true)]
+async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
+    let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
+    let script = "echo unrun; exit 0";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+    handle
+        .hold_output_for_run()
+        .await
+        .expect("the host answers the run's ask");
+    let asked = tokio::time::Instant::now();
+    let exit = tokio::time::timeout(pipes::RUN_WAIT * 10, task)
+        .await
+        .expect("the host lets go of the output at the bound")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    let held = asked.elapsed();
+    assert!(
+        held >= pipes::RUN_WAIT && held < pipes::RUN_WAIT + Duration::from_secs(1),
+        "the host let go {held:?} after the ask, not at the bound"
+    );
+    assert_eq!(exit.code, 0, "the entrypoint's own exit code");
+    stored.await_log("unrun").await;
+    let lapses = log.hold_lapses();
+    assert!(
+        lapses.len() == 1 && lapses[0].contains("WARN") && lapses[0].contains("the run's ask"),
+        "one warning says the hold ran out counting from the run's ask: {lapses:?}"
+    );
+}
+
 /// BOX-155: the box's output is in its log from the start, with no client
 /// attached. An attached client reads the same output as a second reader,
 /// and after the client drops, the log holds what came before, during and
