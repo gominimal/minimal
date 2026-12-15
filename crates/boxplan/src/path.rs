@@ -275,6 +275,11 @@ pub const MAX_COMPONENTS: usize = 64;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_COMPONENT_LEN: usize = 255;
 
+/// The most bytes a box path may have: what the kernel takes in one call,
+/// `PATH_MAX` less its NUL.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_PATH_LEN: usize = 4095;
+
 /// An absolute path inside a box, as its components. The root is the path
 /// with no components.
 ///
@@ -308,6 +313,8 @@ pub enum PathError {
     ComponentTooLong,
     /// It has more than [`MAX_COMPONENTS`] components.
     TooManyComponents,
+    /// It is longer than [`MAX_PATH_LEN`].
+    TooLong,
 }
 
 // The parser, in an impl block of its own: Verus checks the functions of this
@@ -320,7 +327,8 @@ impl BoxPath {
     /// then `b` starts with `/` and every component of `p` is non-empty, is
     /// neither `.` nor `..`, holds no `/` and no NUL, and is at most
     /// [`MAX_COMPONENT_LEN`] bytes; `p` has at most [`MAX_COMPONENTS`]
-    /// components.
+    /// components, and `b` is at most [`MAX_PATH_LEN`] bytes, so the kernel
+    /// takes the path in one call.
     ///
     /// THEOREM P2: accepted byte strings and values correspond one to one.
     /// The half that keeps two strings from naming one path wrongly is a
@@ -333,8 +341,9 @@ impl BoxPath {
     ///
     /// # Errors
     ///
-    /// Returns the [`PathError`] for the first rule `bytes` breaks, reading
-    /// left to right.
+    /// Returns [`PathError::TooLong`] for bytes longer than a path may be,
+    /// and otherwise the [`PathError`] for the first rule `bytes` breaks,
+    /// reading left to right.
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
         ensures
             // P1: whatever is accepted is absolute and made of plain names.
@@ -343,6 +352,7 @@ impl BoxPath {
                 Ok(path) => {
                     &&& path_is_plain(path)
                     &&& bytes@.len() > 0
+                    &&& bytes@.len() <= MAX_PATH_LEN
                     &&& bytes@[0] == 47u8
                     &&& spelling(path_view(path)) =~= bytes@
                 },
@@ -350,6 +360,9 @@ impl BoxPath {
             },
     ))]
     pub fn parse(bytes: &[u8]) -> Result<Self, PathError> {
+        if bytes.len() > MAX_PATH_LEN {
+            return Err(PathError::TooLong);
+        }
         if bytes.is_empty() || bytes[0] != b'/' {
             return Err(PathError::NotAbsolute);
         }
@@ -816,7 +829,7 @@ impl BoxPath {
 pub(crate) mod tests {
     use proptest::prelude::*;
 
-    use super::{BoxPath, MAX_COMPONENT_LEN, MAX_COMPONENTS, PathError};
+    use super::{BoxPath, MAX_COMPONENT_LEN, MAX_COMPONENTS, MAX_PATH_LEN, PathError};
 
     /// P3's two questions, asked directly: a path starts with itself and
     /// with everything above it, and is strictly below only what is above
@@ -888,6 +901,14 @@ pub(crate) mod tests {
         );
         let too_deep = b"/a".repeat(MAX_COMPONENTS + 1);
         assert_eq!(BoxPath::parse(&too_deep), Err(PathError::TooManyComponents));
+
+        // Sixteen components of 254 bytes and one of 15: 4095 bytes.
+        let mut longest_path = format!("/{}", "a".repeat(254)).repeat(16).into_bytes();
+        longest_path.extend_from_slice(format!("/{}", "a".repeat(14)).as_bytes());
+        assert_eq!(longest_path.len(), MAX_PATH_LEN);
+        assert!(BoxPath::parse(&longest_path).is_ok());
+        longest_path.push(b'a');
+        assert_eq!(BoxPath::parse(&longest_path), Err(PathError::TooLong));
     }
 
     /// A path built from a few short names, so prefixes collide often.

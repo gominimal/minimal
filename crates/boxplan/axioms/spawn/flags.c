@@ -11,6 +11,9 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if !defined(__x86_64__)
+#error "x86-64 only: the child starts by returning into an address left on its stack"
+#endif
 #define X_AUTOREAP (1ULL << 34)
 #define X_NNP (1ULL << 35)
 #define X_AUTOKILL (1ULL << 36)

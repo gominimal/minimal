@@ -107,7 +107,7 @@ edit = [{file = "src/creds.rs", text = "        DropStep::ALL[index]\n", replace
 id = "031"
 what = "a Kani harness's loop cut to nothing"
 expect = "changed"
-edit = [{file = "src/creds.rs", text = "        while taken < 18 {", replacement = "        while taken < 0 {"}]
+edit = [{file = "src/creds.rs", text = "        while taken < 19 {", replacement = "        while taken < 0 {"}]
 [[refusal]]
 id = "033"
 what = "a recorded run of the model added by hand"
@@ -467,7 +467,7 @@ edit = [{file = "../../scripts/verus.sh", text = "    boxplan) echo 10 ;;\n", re
 id = "109"
 what = "the kernel's count taken out of the Verus script"
 expect = "changed"
-edit = [{file = "../../scripts/verus.sh", text = "expect boxplan 209\n", replacement = ""}]
+edit = [{file = "../../scripts/verus.sh", text = "expect boxplan 217\n", replacement = ""}]
 [[refusal]]
 id = "110"
 what = "the Verus lane no longer run for the crate"

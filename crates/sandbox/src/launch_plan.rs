@@ -134,7 +134,7 @@ use boxlaunch::{
     BoxRoot, Confinement, DaemonIds, Instruction, LaunchSpec, Launching, Network, PipeEnds, Stream,
     Streams, Unread,
 };
-use boxplan::ids::{IdError, Identity};
+use boxplan::ids::IdError;
 use boxplan::mounts::{LinkRequest, MountKind, MountRequest, SourceId};
 use boxplan::path::BoxPath;
 
@@ -1152,13 +1152,8 @@ impl<C: Channel> Sandbox<C> {
                 let Some((base, len)) = slot.and_then(boxplan::ids::range_of_slot) else {
                     return Err(Refusal::Ids(refused.0).into());
                 };
-                ids.plan(Identity::Range {
-                    box_uid: config::BOX_UID,
-                    box_gid: config::BOX_GID,
-                    base,
-                    len,
-                })
-                .map_err(|refused| Refusal::Ids(refused.0))?;
+                ids.plan(ids.ranged(config::BOX_UID, config::BOX_GID, base, len))
+                    .map_err(|refused| Refusal::Ids(refused.0))?;
                 Some((base, len))
             }
         };
@@ -3552,14 +3547,8 @@ int main(int argc, char **argv) {
     fn host_refuses() -> Option<String> {
         if let Some(refused) = ids_refused() {
             let ranged = boxplan::ids::range_of_slot(0).is_some_and(|(base, len)| {
-                boxlaunch::daemon_ids()
-                    .unwrap()
-                    .plan(Identity::Range {
-                        box_uid: config::BOX_UID,
-                        box_gid: config::BOX_GID,
-                        base,
-                        len,
-                    })
+                let ids = boxlaunch::daemon_ids().unwrap();
+                ids.plan(ids.ranged(config::BOX_UID, config::BOX_GID, base, len))
                     .is_ok()
             });
             if !ranged {

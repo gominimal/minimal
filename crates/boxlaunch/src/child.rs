@@ -335,6 +335,7 @@ impl ChildPlan {
                 DropStep::ClearGroups => self.clear_groups(),
                 DropStep::SetGid => self.set_gid(),
                 DropStep::SetUid => self.set_uid(),
+                DropStep::ClearDumpable => self.clear_dumpable(),
                 DropStep::ClearCapabilitySets => self.clear_capability_sets(),
                 DropStep::ArmParentDeathSignal => {
                     if self.faults.window {
@@ -486,6 +487,15 @@ impl ChildPlan {
         // SAFETY: setresuid with three ids; a raw system call,
         // async-signal-safe.
         if unsafe { libc::syscall(libc::SYS_setresuid, uid, uid, uid) } == -1 {
+            self.fail(Stage::Dropped, errno());
+        }
+    }
+
+    /// Clears the dumpable flag: until the exec, no process of the box with
+    /// this one's id opens its `/proc` files, its descriptors among them.
+    fn clear_dumpable(&self) {
+        // SAFETY: prctl with valid arguments; async-signal-safe.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == -1 {
             self.fail(Stage::Dropped, errno());
         }
     }

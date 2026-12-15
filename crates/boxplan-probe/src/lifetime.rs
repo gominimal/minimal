@@ -6,6 +6,8 @@ use std::time::Duration;
 
 /// A10: a close-on-exec pipe closes on exec and on death alike.
 pub fn a10_a_close_on_exec_pipe_closes_on_exec_and_on_death_alike() -> Verdict {
+    // What the child ends with where it could not exec.
+    const NO_EXEC: i32 = 97;
     let mut outcomes = [false; 2];
     for (slot, how) in outcomes.iter_mut().zip(["exec", "death"]) {
         let (read_end, write_end) = sys::pipe()?;
@@ -14,6 +16,7 @@ pub fn a10_a_close_on_exec_pipe_closes_on_exec_and_on_death_alike() -> Verdict {
             sys::close(read_end);
             if how == "exec" {
                 sys::exec("/bin/sleep", &["sleep", "2"]);
+                sys::exit_now(NO_EXEC);
             }
             sys::exit_now(0);
         }
@@ -21,7 +24,9 @@ pub fn a10_a_close_on_exec_pipe_closes_on_exec_and_on_death_alike() -> Verdict {
         *slot = sys::closed_within(read_end, Duration::from_millis(1500));
         sys::close(read_end);
         sys::kill(child, libc::SIGKILL);
-        sys::wait(child);
+        if sys::exit_code(sys::wait(child)) == NO_EXEC {
+            return skip("needs /bin/sleep: the exec of it failed");
+        }
     }
     let (read_end, write_end) = sys::pipe()?;
     sys::close(read_end);
@@ -285,6 +290,8 @@ fn killed_in(group: &std::path::Path) -> Verdict {
             "no cgroup.kill (before Linux 5.14)".to_owned(),
         ));
     }
+    // What the child ends with where its credentials stayed the writer's.
+    const SAME_CREDENTIALS: i32 = 97;
     let (read_end, write_end) = sys::pipe()?;
     let (go_read, go_write) = sys::pipe()?;
     let child = sys::fork()?;
@@ -295,13 +302,12 @@ fn killed_in(group: &std::path::Path) -> Verdict {
         sys::read(go_read, 1);
         // Other credentials than the writer's: another id where this
         // process may change to one, else a user namespace of its own.
-        match Setting::read().another_id() {
-            Ok(other) => {
-                let _ = sys::switch_to(other);
-            }
-            Err(_) => {
-                let _ = sys::unshare(libc::CLONE_NEWUSER);
-            }
+        let changed = match Setting::read().another_id() {
+            Ok(other) => sys::switch_to(other),
+            Err(_) => sys::unshare(libc::CLONE_NEWUSER),
+        };
+        if changed.is_err() {
+            sys::exit_now(SAME_CREDENTIALS);
         }
         sys::ignore(libc::SIGTERM);
         sys::sleep(Duration::from_secs(30));
@@ -315,7 +321,11 @@ fn killed_in(group: &std::path::Path) -> Verdict {
     sys::sleep(Duration::from_millis(300));
     std::fs::write(group.join("cgroup.kill"), "1").map_err(|why| sys::number(&why))?;
     let died = sys::closed_within(read_end, Duration::from_secs(5));
-    sys::wait(child);
+    if sys::exit_code(sys::wait(child)) == SAME_CREDENTIALS {
+        return skip(
+            "needs a process of other credentials: no other id to change to, and no user namespace",
+        );
+    }
     Ok((
         Status::of(died),
         format!(

@@ -154,6 +154,20 @@ impl DaemonIds {
         }
     }
 
+    /// A box with the range of `len` ids from `base`, whose user and group
+    /// are `user` and `group` there, under the daemon these readings are of.
+    #[must_use]
+    pub fn ranged(&self, user: u32, group: u32, base: u32, len: u32) -> Identity {
+        Identity::Range {
+            box_uid: user,
+            box_gid: group,
+            base,
+            len,
+            daemon_uid: self.uid,
+            daemon_gid: self.gid,
+        }
+    }
+
     /// The kernel's plan of ids for `identity` under these readings.
     ///
     /// # Errors

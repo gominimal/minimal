@@ -22,12 +22,14 @@
 //!   the whole of its range and nothing beside it. **I3** no arithmetic
 //!   in a plan overflows, and no line names 4294967295, which the kernel
 //!   reads as no id. **I4** the mount id map of a plan, when it has one, is
-//!   the one line that shows on-disk id 0 as the box user's kernel id. What
-//!   a mount made with that map shows is the kernel's. **I5** a box is given
-//!   a range of ids only where the kernel lets its daemon write one and the
-//!   box can clear its groups: the daemon holds both capabilities, the range
-//!   lies inside one extent of each of its own maps, and `setgroups` is
-//!   allowed. The daemon's uid decides none of it.
+//!   the one line that shows the daemon's own on-disk id, whatever its
+//!   number, as the box user's kernel id. What a mount made with that map
+//!   shows is the kernel's. **I5** a box is given a range of ids only where
+//!   the kernel lets its daemon write one and the box can clear its groups:
+//!   the daemon holds both capabilities, the range lies inside one extent of
+//!   each of its own maps, and `setgroups` is allowed. The range holds
+//!   neither of the daemon's own ids, so no id of the box is its daemon's.
+//!   The daemon's uid decides nothing else.
 //!   **I6** a box is mapped onto its daemon's uid 0 only where the daemon
 //!   holds `CAP_SETFCAP`, which the kernel asks of that line.
 //!   **I7** the ranges of two slots share no id, none holds id 0 and none
@@ -36,7 +38,8 @@
 //!   new box is the lowest that no live box holds, and none is given only
 //!   when every slot is held.
 //! * [`path`] — **P1** an accepted path is absolute and every component is a
-//!   plain name, so joining it under a root names nothing outside that root.
+//!   plain name, so joining it under a root names nothing outside that root,
+//!   and its bytes are no more than the kernel takes as one path.
 //!   A name is not a file: where a component is a symbolic link the kernel
 //!   follows it, and that the shell opens a path without following one is
 //!   the shell's. **P2**
@@ -65,19 +68,24 @@
 //!   unarmed. The second is proved of one step; that the arming follows the
 //!   last change of id is not stated over runs. **C4**
 //!   an exec is accepted only once the launch has taken each step that
-//!   replaces what it was born with: limits, file-creation mask, signal mask
-//!   and actions, session, session keyring (made as the box user), working
-//!   directory, and every descriptor but the standard streams marked to
-//!   close. The model does not follow whether a later step undoes one; the
-//!   plan has none that does. **C5** no step is
+//!   replaces one of the things it was born with that the model follows:
+//!   limits, file-creation mask, signal mask and actions, session, session
+//!   keyring (made as the box user), working directory, and every
+//!   descriptor but the standard streams marked to close. The model follows
+//!   no more: the daemon's out-of-memory score adjustment, nice value,
+//!   scheduling policy, CPU affinity and I/O priority pass to the program.
+//!   Nor does it follow whether a later step undoes one; the plan has none
+//!   that does. **C5** no step is
 //!   accepted after the box's filter but the exec. **C6** a launch execs
 //!   holding the supplementary groups its start fixes: none from outside the
 //!   box for a box with an id range, which is planned only where they can
 //!   be cleared (I5), and exactly its daemon's for a self-mapped box, whose
-//!   namespace denies clearing them (A38). **C7** a launch stays in the box
-//!   as its program's init only by the exec under one, which is accepted
-//!   where the exec is and nowhere else: the init is a copy of the fully
-//!   dropped state.
+//!   namespace denies clearing them (A38). **C7** a launch whose capability
+//!   sets were cleared is not dumpable, up to its exec: a process of the box
+//!   with its id does not open its descriptors through `/proc` (A53). **C8**
+//!   a launch stays in the box as its program's init only by the exec under
+//!   one, which is accepted where the exec is and nowhere else: the init is
+//!   a copy of the fully dropped state.
 //! * [`fds`] — **D1** one order of opens, clones and closes, which the shell
 //!   is not made to follow, leaves
 //!   the program with its standard streams and nothing else, the supervisor
@@ -193,8 +201,8 @@
 //! drifted model or a neighbouring design must refuse the runs that tell
 //! them apart.
 //!
-//! What stops a proof from only looking done: two locks, each with a person
-//! as its owner, kept in `../boxplan-lock` and held by `cargo fv check`, a
+//! What stops a proof from only looking done: two locks, each with an
+//! owner, kept in `../boxplan-lock` and held by `cargo fv check`, a
 //! tool that is not published yet (`../boxplan-lock/README.md` says what a
 //! change to a held file needs).
 //! `STATEMENTS.fv.lock` is the text of every specification,

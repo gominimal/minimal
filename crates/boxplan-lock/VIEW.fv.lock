@@ -1,9 +1,9 @@
-==== functions of the crate in the account (305: 130 spec, 40 proof, 126 exec, 9 const)
+==== functions of the crate in the account (313: 132 spec, 43 proof, 128 exec, 10 const)
 # path, kind, marks, requirements, guarantees, digest of the statement
   creds::after  exec  -  0 1  325dfd189f440e50
   creds::apply  exec  -  0 1  615f73cb2b819450
   creds::drop_plan  exec  -  0 1  b92bbe174d8d2bd9
-  creds::exec_only_when_dropped  spec  -  0 0  45a28551072e51d1
+  creds::exec_only_when_dropped  spec  -  0 0  76847d59e970c571
   creds::impl 10::clone  exec  -  0 1  952489875d448356
   creds::impl 17::clone  exec  -  0 1  af049bad3f28c93d
   creds::impl 24::clone  exec  -  0 1  d97f358e5fe0e6e0
@@ -12,25 +12,28 @@
   creds::impl 29::initial  exec  -  0 9  62e7830a35686688
   creds::impl 32::clone  exec  -  0 1  50e9a7a44d053742
   creds::impl 3::clone  exec  -  0 1  a9a6d7a9c4ce3dad
-  creds::initial_state  spec  -  0 0  9bcd984cc2939a7e
+  creds::initial_state  spec  -  0 0  006328e8c3d8c395
   creds::lemma_a_change_of_id_disarms_the_signal  proof  -  0 1  5cce645df2b12aa3
+  creds::lemma_a_change_of_id_makes_it_dumpable  proof  -  0 1  2a667d8d669a97a1
   creds::lemma_a_keyring_that_counts_stays_one_made_as_the_box_user  proof  -  0 1  fccb823f9c30ef70
   creds::lemma_an_exec_is_fully_dropped  proof  -  0 1  955d3988e203a8b9
   creds::lemma_an_init_stands_only_by_the_exec_under_one  proof  -  0 1  6a081d629839c12a
-  creds::lemma_one_step  proof  -  0 5  5809b43335003c24
+  creds::lemma_cleared_sets_stay_undumpable  proof  -  0 1  b1658f6a41d4099e
+  creds::lemma_one_step  proof  -  0 6  9c0d13a8b0261c96
   creds::lemma_only_the_exec_execs  proof  -  0 2  df26cb2b1791a9c3
+  creds::lemma_the_invariant_is_kept  proof  -  0 1  98aef30211f9a5ed
   creds::lemma_the_planned_drop_reaches_the_exec  proof  -  0 2  063bd31590406c50
   creds::lemma_the_planned_drop_under_init_reaches_the_exec  proof  -  0 3  939fd1e73d0f430f
-  creds::planned_drop  spec  -  0 0  a919e7e75e27ebce
+  creds::planned_drop  spec  -  0 0  e63713cf67ddf0c8
   creds::planned_drop_under_init  spec  -  0 0  1a4bf53e8d98b2b5
   creds::refused  exec  -  0 1  53143e5c2c9ebcb3
   creds::run  exec  -  1 3  44829f627ba365a2
   creds::run_result  spec  -  0 0  829d068217f17f31
-  creds::state_after  spec  -  0 0  2c6e5928c7a2edf4
-  creds::state_fully_dropped  spec  -  0 0  98619a76ad1eb648
+  creds::state_after  spec  -  0 0  9f81db042f69eb28
+  creds::state_fully_dropped  spec  -  0 0  f834a32e19781478
   creds::state_inherits_nothing  spec  -  0 0  0c0ddc89f811c5f7
   creds::step_as_under_init  spec  -  0 0  8a6f699794fa8102
-  creds::step_refused  spec  -  0 0  a0ada56e3344d16b
+  creds::step_refused  spec  -  0 0  876f64cda98f772b
   creds::step_result  spec  -  0 0  02270df97b6bb57f
   creds::steps_under_init  spec  -  0 0  dfcb077404a1bb6a
   creds::under_init  exec  -  0 1  3243cc6035248431
@@ -127,6 +130,8 @@
   ids::holds_root  exec  -  0 1  528e7a87d840e6b5
   ids::identity_box_gid  spec  -  0 0  15d0152a298c492e
   ids::identity_box_uid  spec  -  0 0  35751915d5a531b9
+  ids::identity_daemon_gid  spec  -  0 0  3927a8d35a95a4c9
+  ids::identity_daemon_uid  spec  -  0 0  089b9eaf6f740f3d
   ids::identity_gid_line  spec  -  0 0  6483f828f27b493b
   ids::identity_uid_line  spec  -  0 0  9268f114d58e95f9
   ids::impl 0::denies_setgroups  exec  -  0 1  31424c2e74ae32d6
@@ -147,8 +152,8 @@
   ids::line_well_formed  spec  -  0 0  67184892fd350434
   ids::may_write_range  spec  -  0 0  c03345cab5b26ec4
   ids::one_extent_holds  spec  -  0 0  fdc97beabee595f0
-  ids::plan_ids  exec  -  0 2  bae47a38cc2b0dcd
-  ids::plan_sound  spec  -  0 0  33d0b811e0c870ca
+  ids::plan_ids  exec  -  0 2  ca120ccb2160a8df
+  ids::plan_sound  spec  -  0 0  df6714f609ef0d68
   ids::range_of_slot  exec  -  0 2  ee4a6ae176f06526
   ids::slot_range_base  spec  -  0 0  690275ccf7050787
   mounts::MAX_LINKS  const  -  0 0  20265172ab8eb726
@@ -175,6 +180,7 @@
   mounts::impl 54::clone  exec  -  0 1  ca65a0ddd46e68df
   mounts::insertion_point  exec  -  0 3  7ff8ca275cda0a0c
   mounts::is_at_a_device_link  exec  -  0 1  cdb32c08d31c0613
+  mounts::is_below_a_device_file  exec  -  0 1  525a9e5a81a75410
   mounts::is_device_link_name  spec  -  0 0  4f7ed10262708d18
   mounts::kind_is_idmapped  spec  -  0 0  33495e276fb96c56
   mounts::kind_is_made_empty  spec  -  0 0  fda28d121cad12cc
@@ -205,6 +211,7 @@
   mounts::sort_by_target  exec  -  0 3  b82f2ad70c0a066b
   mounts::sorted_by_target  spec  -  0 0  d6bcbb37ebdb7a36
   mounts::step_at_a_device_link  exec  -  0 1  77d14d7e109fd13a
+  mounts::step_below_a_device_file  exec  -  0 1  319ca2653ae600e0
   mounts::strictly_increasing  spec  -  0 0  e14a9e07c4d79db2
   mounts::target_of  spec  -  0 0  e901ca6ed2359294
   mounts::text_can_be_written  exec  -  0 1  48299afb43c734e0
@@ -243,6 +250,7 @@
   net::tap_is_held  spec  -  0 0  41de68baf1331eff
   path::MAX_COMPONENTS  const  -  0 0  20265172ab8eb726
   path::MAX_COMPONENT_LEN  const  -  0 0  5ae86c67b9252f42
+  path::MAX_PATH_LEN  const  -  0 0  17e5189a0a9f308a
   path::bytes_lt  spec  -  0 0  5c0adde1e43e49ac
   path::component_is_plain  spec  -  0 0  9569b2cc1ad5db13
   path::components_are_plain  spec  -  0 0  22ee79aca550d068
@@ -253,7 +261,7 @@
   path::impl 15::has_name_at  exec  -  0 1  157b3ccafb913e15
   path::impl 15::is_root  exec  -  0 1  511142566d68aba0
   path::impl 15::order  exec  -  0 1  8c76aa8c24dead91
-  path::impl 15::parse  exec  -  0 1  357634e6ef18d1f0
+  path::impl 15::parse  exec  -  0 1  0e5d1ebd48ee8c5e
   path::impl 15::render  exec  -  0 1  1dab7d22d64161dd
   path::impl 15::starts_with_the_first_name_of  exec  -  0 1  9d075ffadc07393f
   path::impl 2::components  exec  -  0 1  4ab5a17ac598e819
@@ -306,7 +314,7 @@
   status::stage_following  spec  -  0 0  5bbc074254369edb
   status::stage_tag  spec  -  0 0  81147d371d423e4d
 
-==== seen by the verifier and not checked (163)
+==== seen by the verifier and not checked (164)
   creds::impl 13::eq
   creds::impl 14::assert_fields_are_eq
   creds::impl 15::fmt
@@ -434,6 +442,7 @@
   net::impl 8::fmt
   path::MAX_COMPONENTS
   path::MAX_COMPONENT_LEN
+  path::MAX_PATH_LEN
   path::impl 0::cmp
   path::impl 13::eq
   path::impl 14::assert_fields_are_eq
@@ -472,11 +481,11 @@
   status::impl 9::fmt
 
 ==== types of the crate in the account (44): path, digest
-  creds::CredState  781c8574b98f4da3
-  creds::DropStep  e02588c4a870842c
+  creds::CredState  f777de7db113f2bd
+  creds::DropStep  5c3c09e2f9a9667e
   creds::Groups  e74e55b667b976a4
   creds::StartsAs  c715131c68e5e870
-  creds::Violation  72e35f7ff09f7b23
+  creds::Violation  95ce52c63dc8440e
   duty::Binds  bd372e26d5fb3d9e
   duty::Daemon  0610955c940d76c9
   duty::DaemonStep  d79c8733b0ebfb67
@@ -490,15 +499,15 @@
   fds::Held  22db25803ceccd1f
   ids::Authority  66daa3384270bdff
   ids::Extent  6f4a23ef27e9a3d8
-  ids::IdError  4abe4aaf71fa555d
+  ids::IdError  a8532e6fbd10034b
   ids::IdPlan  3c141fdb0070a555
-  ids::Identity  4058ed5b8d24b950
+  ids::Identity  79bb1c58f53d9849
   ids::MapLine  c04bd1de5c820f03
   mounts::ConsoleError  6eb26ee09782c240
   mounts::LinkError  0b9b10f529c2454c
   mounts::LinkPlan  dc4cafd6e0e916a4
   mounts::LinkRequest  40704c9eca45c940
-  mounts::MountError  325316321a030519
+  mounts::MountError  fdee9dc50a8ce975
   mounts::MountKind  acbcc663c0347ce0
   mounts::MountPlan  6975e240579fadcb
   mounts::MountRequest  a9442059c7525a61
@@ -509,7 +518,7 @@
   net::NetStep  78d5b911eb2cde17
   net::NetViolation  60529110fb84448a
   path::BoxPath  05a32acb052f83cf
-  path::PathError  470b99d8fa1e9816
+  path::PathError  22b1518344020f53
   status::End  4bb3255fd7a2ca2d
   status::Event  2d04405c0c0bdd45
   status::FirstEnd  989194badb959f1c

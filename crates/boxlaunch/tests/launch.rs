@@ -91,7 +91,7 @@ use boxlaunch::{
 };
 use boxplan::creds::{CredState, StartsAs, drop_plan};
 use boxplan::fds::{FdState, Held, fd_plan};
-use boxplan::ids::{IdError, Identity};
+use boxplan::ids::IdError;
 use boxplan::mounts::{DEVICE_LINKS, DEVICE_NODES, LinkRequest, MountKind, MountRequest, SourceId};
 use boxplan::net::Ipv6;
 use boxplan::path::BoxPath;
@@ -935,6 +935,67 @@ fn a_launch_whose_supervisor_died_in_the_window_does_not_go_on() {
         want.exit,
         "{name}: the supervisor's exit"
     );
+}
+
+/// Asks, a tenth of a second after the gate's record is read, to list the
+/// descriptors of the supervisor's child, the launch: with the window's
+/// fault the launch is then past the step that clears its capability sets,
+/// and waiting. `listed` stays `None` where the kernel names no children.
+struct DescriptorsSink {
+    supervisor: libc::pid_t,
+    asked: bool,
+    listed: Option<Result<(), io::ErrorKind>>,
+}
+
+impl EventSink for DescriptorsSink {
+    fn note(&mut self, note: Note) {
+        if note == Note::Read(GATE_PASSED) && !self.asked {
+            self.asked = true;
+            std::thread::sleep(Duration::from_millis(100));
+            let children =
+                std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", self.supervisor))
+                    .unwrap_or_default();
+            let launch = children
+                .split_whitespace()
+                .next()
+                .and_then(|pid| pid.parse::<u32>().ok());
+            self.listed = launch.map(|launch| {
+                std::fs::read_dir(format!("/proc/{launch}/fd"))
+                    .map(|_| ())
+                    .map_err(|refused| refused.kind())
+            });
+        }
+    }
+}
+
+/// C7 at the kernel: a launch that has cleared its capability sets is not
+/// dumpable, so a process with its ids and no capability over it does not
+/// list its descriptors. Asked from this process, which has the launch's
+/// ids where it is not root and the box is mapped onto them.
+#[test]
+fn a_launch_past_its_capabilities_keeps_its_descriptors_from_its_own_id() {
+    let test = "a_launch_past_its_capabilities_keeps_its_descriptors_from_its_own_id";
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        skip(test, "root lists the descriptors of any process");
+        return;
+    }
+    let spec = shell_spec("exit 0").with_fault(Fault::Window);
+    let Some(mut launching) = start(test, &spec) else {
+        return;
+    };
+    let mut sink = DescriptorsSink {
+        supervisor: launching.pid(),
+        asked: false,
+        listed: None,
+    };
+    assert_eq!(launching.drive(&mut sink).unwrap(), Launch::Started);
+    assert!(launching.wait().unwrap().success());
+    assert!(sink.asked, "the gate's record was never read");
+    match sink.listed {
+        Some(listed) => assert_eq!(listed, Err(io::ErrorKind::PermissionDenied)),
+        None => skip(test, "the kernel names no children of the supervisor"),
+    }
 }
 
 /// The pid namespace of `pid`, as its `/proc` link names it.
@@ -6905,12 +6966,7 @@ fn id_range() -> Option<(u32, u32)> {
                     .iter()
                     .any(|(low, high)| *low <= base && base + len <= *high);
             let range = (u32::try_from(base).ok()?, u32::try_from(len).ok()?);
-            let planned = readings().plan(Identity::Range {
-                box_uid: BOX_ID,
-                box_gid: BOX_ID,
-                base: range.0,
-                len: range.1,
-            });
+            let planned = readings().plan(readings().ranged(BOX_ID, BOX_ID, range.0, range.1));
             (fits && planned.is_ok()).then_some(range)
         })
 }

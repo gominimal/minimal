@@ -1,10 +1,10 @@
 ==== the plan the crate is read by
-plan b7c7c507039204cb00199f92d0cd0df4ef25c8e6cb89474c31df33198b63dbc5
+plan fbd25c4caeb69c28aa43ced4092e6a9649fdff8c16f3b2a70b417930f4b35fda
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
-whole 6dce1c16f3228cea05cd93898c64ad8b1561151fb65971046df1722b9dc345dd README.md
-whole 867734d04e3460d91d7762e4610b81e2bd68a267f9f042f8461af2985b80cbe8 axioms/AXIOMS.md
+whole ff6d7477d244d13a7c0f379b8a3a2110e03d4898e4f27e53e37b21b79ecabf6e README.md
+whole 139c2b71a8e499fbd9c12d7a00b0724a9606f4dae474cc61c2e6b6be48593373 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -31,8 +31,8 @@ whole 2c8461249256a2f5fa78309c575e683b115cd059aae4183876ff3d90de9d8f32 axioms/pr
 whole c91555854cac9f4a9e610c1802bc8fc96a03cda9ec09ae7b000881e6a236683b axioms/proto/traces/signal-thread-exits.log
 whole 1970ef6b233b8c18848f5efc881ab68c8833a2949d848edc4a8c7285b9fa5615 axioms/proto/traces/synthetic-gate-early.log
 whole 8da3999464746ab1c22059e5b60b90d98d039b9d6a16d7d8db3fdd78ec7948aa axioms/proto/traces/synthetic-stage-skipped.log
-whole b6731ce689bd18480dc2c9d329350cd5a9543c2906317005a65fccba0b727e7b axioms/spawn/flags.c
-whole 2549b4c79b6fc485399a1cce2d23efa2a3c8af7d131ed985231437a5a387e26f axioms/spawn/spawn.c
+whole e8318d47937167f0e9425cc1be793f99788ab01e9e8cdd4c12dcb9ff99f34cee axioms/spawn/flags.c
+whole 1a0f24a9cd778c77a17b4c78f51fb6728da184c84941e03865ec84d7ffc4335d axioms/spawn/spawn.c
 whole c8a571341fe1494102abc1cdc33dacf233aa19a4a243b0485169548c01265f0c axioms/spawn/supervisor.c
 whole 7ff7d7d508b8929e649bf3598272fb3bc1a093dad3759353fe090a72cca2d4c4 model/expected.tsv
 whole 67b1214919b90cc9644e3904e030730d72805c3807f22ad8635a8d98bf1f78d1 model/extent.tsv
@@ -60,6 +60,7 @@ source src/status.rs
       | &&&state.sets_cleared
       | &&&state.bounding_dropped
       | &&&state.no_new_privs
+      | &&&state.undumpable
       | &&&state.parent_death_signal
       | &&&state.seccomp
       | }
@@ -76,6 +77,7 @@ source src/status.rs
       | &&&(state.execed==>state_fully_dropped(state)&&state_inherits_nothing(state))
       | &&&(state.own_keyring==>state.uid_is_box)
       | &&&(state.under_init==>state.execed)
+      | &&&(state.sets_cleared==>state.undumpable&&!state.capabilities)
       | }
 =   pub open spec fn step_refused(state:CredState,step:DropStep)->Option<Violation>{
       | if state.execed{
@@ -115,6 +117,11 @@ source src/status.rs
       | }else{
       | None
       | },
+      | DropStep::ClearCapabilitySets=>if!state.undumpable{
+      | Some(Violation::CapabilitiesClearedWhileDumpable)
+      | }else{
+      | None
+      | },
       | DropStep::Exec|DropStep::ExecUnderInit=>if!state_fully_dropped(state){
       | Some(Violation::ExecBeforeFullyDropped)
       | }else if!state_inherits_nothing(state){
@@ -123,7 +130,7 @@ source src/status.rs
       | None
       | },
       | DropStep::NoNewPrivs
-      | |DropStep::ClearCapabilitySets
+      | |DropStep::ClearDumpable
       | |DropStep::ArmParentDeathSignal
       | |DropStep::SetLimits
       | |DropStep::SetUmask
@@ -143,13 +150,14 @@ source src/status.rs
       | DropStep::SetGid=>if state.gid_is_box{
       | state
       | }else{
-      | CredState{gid_is_box:true,parent_death_signal:false,..state}
+      | CredState{gid_is_box:true,undumpable:false,parent_death_signal:false,..state}
       | },
       | DropStep::SetUid=>if state.uid_is_box{
       | state
       | }else{
-      | CredState{uid_is_box:true,capabilities:false,parent_death_signal:false,..state}
+      | CredState{uid_is_box:true,capabilities:false,undumpable:false,parent_death_signal:false,..state}
       | },
+      | DropStep::ClearDumpable=>CredState{undumpable:true,..state},
       | DropStep::ClearCapabilitySets=>CredState{
       | capabilities:false,
       | sets_cleared:true,
@@ -197,11 +205,30 @@ source src/status.rs
       | step_refused(state,step)is None==>((state.own_keyring==>state.uid_is_box)==>(
       | state_after(state,step).own_keyring==>state_after(state,step).uid_is_box)),
       | { proof }
+=   proof fn lemma_cleared_sets_stay_undumpable(state:CredState,step:DropStep)
+      | ensures
+      | step_refused(state,step)is None==>((state.sets_cleared==>state.undumpable
+      | &&!state.capabilities)==>(state_after(state,step).sets_cleared==>state_after(
+      | state,
+      | step,
+      | ).undumpable&&!state_after(state,step).capabilities)),
+      | { proof }
 =   pub proof fn lemma_a_change_of_id_disarms_the_signal(state:CredState,step:DropStep)
       | ensures
       | step_refused(state,step)is None==>(state_after(state,step).uid_is_box!=state.uid_is_box
       | ||state_after(state,step).gid_is_box!=state.gid_is_box
       | ==>!state_after(state,step).parent_death_signal),
+      | { proof }
+=   pub proof fn lemma_a_change_of_id_makes_it_dumpable(state:CredState,step:DropStep)
+      | ensures
+      | step_refused(state,step)is None==>(state_after(state,step).uid_is_box!=state.uid_is_box
+      | ||state_after(state,step).gid_is_box!=state.gid_is_box
+      | ==>!state_after(state,step).undumpable),
+      | { proof }
+=   proof fn lemma_the_invariant_is_kept(state:CredState,step:DropStep)
+      | ensures
+      | step_refused(state,step)is None==>(exec_only_when_dropped(state)
+      | ==>exec_only_when_dropped(state_after(state,step))),
       | { proof }
 =   pub proof fn lemma_one_step(state:CredState,step:DropStep)
       | ensures
@@ -220,6 +247,7 @@ source src/status.rs
       | state.seccomp&&!(step is Exec||step is ExecUnderInit)==>step_result(state,step)is Err,
       | step is InstallSeccomp&&step_result(state,step)is Ok==>state.no_new_privs
       | ||state.capabilities,
+      | step is ClearCapabilitySets&&step_result(state,step)is Ok==>state.undumpable,
       | { proof }
 =   pub open spec fn run_result(state:CredState,steps:Seq<DropStep>)->Result<CredState,Violation>
       | decreases steps.len(),
@@ -243,6 +271,7 @@ source src/status.rs
       | sets_cleared:false,
       | bounding_dropped:false,
       | no_new_privs:false,
+      | undumpable:false,
       | parent_death_signal:true,
       | seccomp:false,
       | limits_set:false,
@@ -263,6 +292,7 @@ source src/status.rs
       | sets_cleared:false,
       | bounding_dropped:false,
       | no_new_privs:false,
+      | undumpable:false,
       | parent_death_signal:true,
       | seccomp:false,
       | limits_set:false,
@@ -290,6 +320,7 @@ source src/status.rs
       | .push(DropStep::ClearGroups)
       | .push(DropStep::SetGid)
       | .push(DropStep::SetUid)
+      | .push(DropStep::ClearDumpable)
       | .push(DropStep::NewKeyring)
       | .push(DropStep::ClearCapabilitySets)
       | .push(DropStep::ArmParentDeathSignal)
@@ -305,6 +336,7 @@ source src/status.rs
       | .push(DropStep::NewSession)
       | .push(DropStep::EnterWorkingDirectory)
       | .push(DropStep::DropBoundingSet)
+      | .push(DropStep::ClearDumpable)
       | .push(DropStep::NewKeyring)
       | .push(DropStep::ClearCapabilitySets)
       | .push(DropStep::ArmParentDeathSignal)
@@ -350,6 +382,7 @@ source src/status.rs
     | ClearGroups,
     | SetGid,
     | SetUid,
+    | ClearDumpable,
     | ClearCapabilitySets,
     | ArmParentDeathSignal,
     | SetLimits,
@@ -364,12 +397,13 @@ source src/status.rs
     | ExecUnderInit,
     | }
   impl DropStep
-    pub const ALL:[DropStep;17]=[
+    pub const ALL:[DropStep;18]=[
       | DropStep::NoNewPrivs,
       | DropStep::DropBoundingSet,
       | DropStep::ClearGroups,
       | DropStep::SetGid,
       | DropStep::SetUid,
+      | DropStep::ClearDumpable,
       | DropStep::ClearCapabilitySets,
       | DropStep::ArmParentDeathSignal,
       | DropStep::SetLimits,
@@ -411,6 +445,7 @@ source src/status.rs
     | DropStep::ClearGroups,
     | DropStep::SetGid,
     | DropStep::SetUid,
+    | DropStep::ClearDumpable,
     | DropStep::NewKeyring,
     | DropStep::ClearCapabilitySets,
     | DropStep::ArmParentDeathSignal,
@@ -426,6 +461,7 @@ source src/status.rs
     | DropStep::NewSession,
     | DropStep::EnterWorkingDirectory,
     | DropStep::DropBoundingSet,
+    | DropStep::ClearDumpable,
     | DropStep::NewKeyring,
     | DropStep::ClearCapabilitySets,
     | DropStep::ArmParentDeathSignal,
@@ -458,6 +494,7 @@ source src/status.rs
     | pub sets_cleared:bool,
     | pub bounding_dropped:bool,
     | pub no_new_privs:bool,
+    | pub undumpable:bool,
     | pub parent_death_signal:bool,
     | pub seccomp:bool,
     | pub limits_set:bool,
@@ -481,6 +518,7 @@ source src/status.rs
       | sets_cleared:false,
       | bounding_dropped:false,
       | no_new_privs:false,
+      | undumpable:false,
       | parent_death_signal:true,
       | seccomp:false,
       | limits_set:false,
@@ -501,6 +539,7 @@ source src/status.rs
       | sets_cleared:false,
       | bounding_dropped:false,
       | no_new_privs:false,
+      | undumpable:false,
       | parent_death_signal:true,
       | seccomp:false,
       | limits_set:false,
@@ -535,6 +574,7 @@ source src/status.rs
       | &&self.sets_cleared
       | &&self.bounding_dropped
       | &&self.no_new_privs
+      | &&self.undumpable
       | &&self.parent_death_signal
       | &&self.seccomp
       | }
@@ -562,6 +602,7 @@ source src/status.rs
     | SeccompWithoutNoNewPrivs,
     | ExecBeforeFullyDropped,
     | ExecWithInheritedState,
+    | CapabilitiesClearedWhileDumpable,
     | AfterTheFilter(DropStep),
     | AfterExec(DropStep),
     | }
@@ -623,6 +664,13 @@ source src/status.rs
     | None
     | }
     | }
+    | DropStep::ClearCapabilitySets=>{
+    | if!state.undumpable{
+    | Some(Violation::CapabilitiesClearedWhileDumpable)
+    | }else{
+    | None
+    | }
+    | }
     | DropStep::Exec|DropStep::ExecUnderInit=>{
     | if!state.fully_dropped(){
     | Some(Violation::ExecBeforeFullyDropped)
@@ -633,7 +681,7 @@ source src/status.rs
     | }
     | }
     | DropStep::NoNewPrivs
-    | |DropStep::ClearCapabilitySets
+    | |DropStep::ClearDumpable
     | |DropStep::ArmParentDeathSignal
     | |DropStep::SetLimits
     | |DropStep::SetUmask
@@ -669,6 +717,7 @@ source src/status.rs
     | }else{
     | CredState{
     | gid_is_box:true,
+    | undumpable:false,
     | parent_death_signal:false,
     | ..state
     | }
@@ -681,11 +730,16 @@ source src/status.rs
     | CredState{
     | uid_is_box:true,
     | capabilities:false,
+    | undumpable:false,
     | parent_death_signal:false,
     | ..state
     | }
     | }
     | }
+    | DropStep::ClearDumpable=>CredState{
+    | undumpable:true,
+    | ..state
+    | },
     | DropStep::ClearCapabilitySets=>CredState{
     | capabilities:false,
     | sets_cleared:true,
@@ -871,6 +925,7 @@ source src/status.rs
     | DropStep::ArmParentDeathSignal,
     | DropStep::SetGid,
     | DropStep::SetUid,
+    | DropStep::ClearDumpable,
     | DropStep::ClearCapabilitySets,
     | DropStep::InstallSeccomp,
     | ],
@@ -985,6 +1040,8 @@ source src/status.rs
     | box_gid:1000,
     | base:100_000,
     | len:65_536,
+    | daemon_uid:0,
+    | daemon_gid:0,
     | };
     | assert_eq!(super::starts_as(own),StartsAs::BoxUser);
     | assert_eq!(super::starts_as(range),StartsAs::NamespaceRoot);
@@ -1001,13 +1058,49 @@ source src/status.rs
     | fn clearing_the_sets_first_leaves_the_id_switch_refused(){
     | let state=run(
     | CredState::initial(StartsAs::NamespaceRoot),
-    | &[DropStep::NoNewPrivs,DropStep::ClearCapabilitySets],
+    | &[
+    | DropStep::NoNewPrivs,
+    | DropStep::ClearDumpable,
+    | DropStep::ClearCapabilitySets,
+    | ],
     | )
     | .unwrap();
     | assert_eq!(
     | apply(state,DropStep::SetGid),
     | Err(Violation::NeedsCapability(DropStep::SetGid))
     | );
+    | }
+    | #[test]
+    | fn the_sets_are_cleared_only_of_a_process_that_is_not_dumpable(){
+    | for starts_as in[StartsAs::NamespaceRoot,StartsAs::BoxUser]{
+    | assert_eq!(
+    | apply(CredState::initial(starts_as),DropStep::ClearCapabilitySets),
+    | Err(Violation::CapabilitiesClearedWhileDumpable),
+    | "{starts_as:?}"
+    | );
+    | }
+    | let early=run(
+    | CredState::initial(StartsAs::NamespaceRoot),
+    | &[DropStep::ClearDumpable,DropStep::SetGid,DropStep::SetUid],
+    | )
+    | .unwrap();
+    | assert!(!early.undumpable);
+    | assert_eq!(
+    | apply(early,DropStep::ClearCapabilitySets),
+    | Err(Violation::CapabilitiesClearedWhileDumpable)
+    | );
+    | let late=run(
+    | early,
+    | &[DropStep::ClearDumpable,DropStep::ClearCapabilitySets],
+    | )
+    | .unwrap();
+    | assert!(late.undumpable&&late.sets_cleared&&!late.capabilities);
+    | let own=run(
+    | CredState::initial(StartsAs::BoxUser),
+    | &[DropStep::ClearDumpable,DropStep::SetGid,DropStep::SetUid],
+    | )
+    | .unwrap();
+    | assert!(own.undumpable);
     | }
     | }
   mod kani_proofs{  @ #[cfg(kani)]
@@ -1031,7 +1124,7 @@ source src/status.rs
     | DropStep::ALL[index]
     | }
     | #[kani::proof]
-    | #[kani::unwind(18)]
+    | #[kani::unwind(19)]
     | fn the_planned_drop_under_an_init_reaches_the_exec(){
     | let starts_as=any_starts_as();
     | let mut state=CredState::initial(starts_as);
@@ -1052,7 +1145,7 @@ source src/status.rs
     | assert_eq!(state.groups,groups_at_exec(starts_as));
     | }
     | #[kani::proof]
-    | #[kani::unwind(18)]
+    | #[kani::unwind(19)]
     | fn the_planned_drop_reaches_the_exec(){
     | let starts_as=any_starts_as();
     | let end=run(CredState::initial(starts_as),drop_plan(starts_as));
@@ -1074,12 +1167,12 @@ source src/status.rs
     | }
     | }
     | #[kani::proof]
-    | #[kani::unwind(19)]
+    | #[kani::unwind(20)]
     | fn no_order_of_steps_execs_before_the_full_drop(){
     | let starts_as=any_starts_as();
     | let mut state=CredState::initial(starts_as);
     | let mut taken=0;
-    | while taken<18{
+    | while taken<19{
     | let step=any_step();
     | let before=state;
     | match apply(state,step){
@@ -1087,6 +1180,7 @@ source src/status.rs
     | assert!(!before.seccomp||next.execed);
     | assert!(!next.under_init||next.execed);
     | assert!(!next.own_keyring||next.uid_is_box);
+    | assert!(!next.sets_cleared||(next.undumpable&&!next.capabilities));
     | if next.execed{
     | assert!(before.fully_dropped());
     | assert!(before.inherits_nothing());
@@ -1094,6 +1188,7 @@ source src/status.rs
     | assert!(next.parent_death_signal);
     | assert!(!next.capabilities);
     | assert!(next.sets_cleared);
+    | assert!(next.undumpable);
     | assert!(next.uid_is_box&&next.gid_is_box);
     | assert_eq!(next.groups,groups_at_exec(starts_as));
     | kani::cover!(starts_as==StartsAs::BoxUser);
@@ -3482,6 +3577,18 @@ source src/status.rs
       | Identity::Range{box_uid,..}=>box_uid as int,
       | }
       | }
+=   pub open spec fn identity_daemon_uid(identity:Identity)->u32{
+      | match identity{
+      | Identity::SelfMapped{daemon_uid,..}=>daemon_uid,
+      | Identity::Range{daemon_uid,..}=>daemon_uid,
+      | }
+      | }
+=   pub open spec fn identity_daemon_gid(identity:Identity)->u32{
+      | match identity{
+      | Identity::SelfMapped{daemon_gid,..}=>daemon_gid,
+      | Identity::Range{daemon_gid,..}=>daemon_gid,
+      | }
+      | }
 =   pub open spec fn identity_box_gid(identity:Identity)->int{
       | match identity{
       | Identity::SelfMapped{box_gid,..}=>box_gid as int,
@@ -3524,17 +3631,27 @@ source src/status.rs
       | &&&line_well_formed(plan.uid_map)
       | &&&line_well_formed(plan.gid_map)
       | &&&match plan.mount_uid_map{
-      | Some(line)=>identity is Range
-      | &&line==(MapLine{inside:0,outside:plan.box_kernel_uid,count:1}),
+      | Some(line)=>identity is Range&&line==(MapLine{
+      | inside:identity_daemon_uid(identity),
+      | outside:plan.box_kernel_uid,
+      | count:1,
+      | })&&line_well_formed(line),
       | None=>identity is SelfMapped,
       | }
       | &&&match plan.mount_gid_map{
-      | Some(line)=>identity is Range
-      | &&line==(MapLine{inside:0,outside:plan.box_kernel_gid,count:1}),
+      | Some(line)=>identity is Range&&line==(MapLine{
+      | inside:identity_daemon_gid(identity),
+      | outside:plan.box_kernel_gid,
+      | count:1,
+      | })&&line_well_formed(line),
       | None=>identity is SelfMapped,
       | }
       | &&&match identity{
-      | Identity::Range{base,len,..}=>may_write_range(authority,base as int,len as int),
+      | Identity::Range{base,len,daemon_uid,daemon_gid,..}=>{
+      | &&&may_write_range(authority,base as int,len as int)
+      | &&&!line_maps_onto(plan.uid_map,daemon_uid as int)
+      | &&&!line_maps_onto(plan.gid_map,daemon_gid as int)
+      | },
       | Identity::SelfMapped{..}=>true,
       | }
       | &&&(line_maps_onto(plan.uid_map,0)==>authority.may_set_file_capabilities)
@@ -3603,6 +3720,8 @@ source src/status.rs
     | box_gid:u32,
     | base:u32,
     | len:u32,
+    | daemon_uid:u32,
+    | daemon_gid:u32,
     | },
     | }
   impl Identity
@@ -3633,6 +3752,9 @@ source src/status.rs
     | RangeHoldsRootUid,
     | RangeHoldsRootGid,
     | RangeCannotClearGroups,
+    | RangeHoldsDaemonUid,
+    | RangeHoldsDaemonGid,
+    | RangeDaemonIdIsNoId,
     | }
 = pub struct IdPlan{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
     | pub uid_map:MapLine,
@@ -3717,6 +3839,8 @@ source src/status.rs
     | box_gid,
     | base,
     | len,
+    | daemon_uid,
+    | daemon_gid,
     | }=>{
     | if base==0{
     | return Err(IdError::RangeStartsAtRoot);
@@ -3738,6 +3862,15 @@ source src/status.rs
     | }
     | if holds_root(authority.kernel_root_gid,base,len){
     | return Err(IdError::RangeHoldsRootGid);
+    | }
+    | if holds_root(Some(daemon_uid),base,len){
+    | return Err(IdError::RangeHoldsDaemonUid);
+    | }
+    | if holds_root(Some(daemon_gid),base,len){
+    | return Err(IdError::RangeHoldsDaemonGid);
+    | }
+    | if daemon_uid==u32::MAX||daemon_gid==u32::MAX{
+    | return Err(IdError::RangeDaemonIdIsNoId);
     | }
     | if!authority.may_set_uids{
     | return Err(IdError::RangeNeedsSetUid);
@@ -3771,12 +3904,12 @@ source src/status.rs
     | box_kernel_uid,
     | box_kernel_gid,
     | mount_uid_map:Some(MapLine{
-    | inside:0,
+    | inside:daemon_uid,
     | outside:box_kernel_uid,
     | count:1,
     | }),
     | mount_gid_map:Some(MapLine{
-    | inside:0,
+    | inside:daemon_gid,
     | outside:box_kernel_gid,
     | count:1,
     | }),
@@ -3800,7 +3933,11 @@ source src/status.rs
     | &&&daemon_gid!=u32::MAX
     | &&&(daemon_uid==0==>authority.may_set_file_capabilities)
     | },
-    | Identity::Range{box_uid,box_gid,base,len}=>{
+    | Identity::Range{box_uid,box_gid,base,len,daemon_uid,daemon_gid}=>{
+    | &&&daemon_uid!=u32::MAX
+    | &&&daemon_gid!=u32::MAX
+    | &&&!(base<=daemon_uid<base+len)
+    | &&&!(base<=daemon_gid<base+len)
     | &&&base!=0
     | &&&len!=0
     | &&&base+len<=u32::MAX
@@ -3898,6 +4035,8 @@ source src/status.rs
     | box_gid:1000,
     | base:100_000,
     | len:65_536,
+    | daemon_uid:0,
+    | daemon_gid:0,
     | };
     | #[test]
     | fn only_a_self_mapped_box_is_denied_setgroups(){
@@ -3961,6 +4100,8 @@ source src/status.rs
     | box_gid:0,
     | base,
     | len,
+    | daemon_uid:0,
+    | daemon_gid:0,
     | };
     | assert_eq!(
     | plan_ids(range(5,1),authority),
@@ -4020,6 +4161,8 @@ source src/status.rs
     | box_gid:0,
     | base:1,
     | len:1,
+    | daemon_uid:0,
+    | daemon_gid:0,
     | };
     | assert_eq!(plan_ids(range,authority),Err(IdError::RangeOutsideUidMap));
     | }
@@ -4030,6 +4173,8 @@ source src/status.rs
     | box_gid:1000,
     | base:65536,
     | len:65536,
+    | daemon_uid:0,
+    | daemon_gid:0,
     | };
     | let plan=plan_ids(identity,ROOT).unwrap();
     | assert_eq!(plan.box_kernel_uid,66536);
@@ -4049,6 +4194,58 @@ source src/status.rs
     | outside:66536,
     | count:1
     | })
+    | );
+    | }
+    | #[test]
+    | fn a_range_holds_neither_of_its_daemons_ids(){
+    | let holder=Authority{
+    | may_set_uids:true,
+    | may_set_gids:true,
+    | uid_extents:&[Extent{
+    | first:0,
+    | count:u32::MAX,
+    | }],
+    | gid_extents:&[Extent{
+    | first:0,
+    | count:u32::MAX,
+    | }],
+    | ..USER
+    | };
+    | let range=|base:u32,daemon_uid:u32,daemon_gid:u32|Identity::Range{
+    | box_uid:999,
+    | box_gid:999,
+    | base,
+    | len:65_536,
+    | daemon_uid,
+    | daemon_gid,
+    | };
+    | assert_eq!(
+    | plan_ids(range(1,1000,100_000),holder),
+    | Err(IdError::RangeHoldsDaemonUid)
+    | );
+    | assert_eq!(
+    | plan_ids(range(1,100_000,65_536),holder),
+    | Err(IdError::RangeHoldsDaemonGid)
+    | );
+    | assert_eq!(
+    | plan_ids(range(65_536,65_536,1000),holder),
+    | Err(IdError::RangeHoldsDaemonUid)
+    | );
+    | assert_eq!(
+    | plan_ids(range(65_536,1000,u32::MAX),holder),
+    | Err(IdError::RangeDaemonIdIsNoId)
+    | );
+    | let plan=plan_ids(range(65_536,1000,1001),holder).unwrap();
+    | let line=|inside:u32|{
+    | Some(MapLine{
+    | inside,
+    | outside:66_535,
+    | count:1,
+    | })
+    | };
+    | assert_eq!(
+    | (plan.mount_uid_map,plan.mount_gid_map),
+    | (line(1000),line(1001))
     | );
     | }
     | #[test]
@@ -4088,6 +4285,8 @@ source src/status.rs
     | box_gid:0,
     | base,
     | len,
+    | daemon_uid:0,
+    | daemon_gid:0,
     | };
     | assert!(plan_ids(range(100_000,65_536),authority).is_ok());
     | assert!(plan_ids(range(165_536,65_536),authority).is_ok());
@@ -4142,6 +4341,8 @@ source src/status.rs
     | box_gid:0,
     | base,
     | len,
+    | daemon_uid:0,
+    | daemon_gid:0,
     | };
     | assert!(plan_ids(range(1000,1000),authority).is_ok());
     | assert_eq!(
@@ -4160,6 +4361,8 @@ source src/status.rs
     | box_gid:0,
     | base,
     | len,
+    | daemon_uid:0,
+    | daemon_gid:0,
     | };
     | let fits=plan_ids(range(u32::MAX-1,1),ROOT).unwrap();
     | assert_eq!(fits.box_kernel_uid,u32::MAX-1);
@@ -4222,6 +4425,8 @@ source src/status.rs
     | box_gid:1000,
     | base,
     | len,
+    | daemon_uid:0,
+    | daemon_gid:0,
     | };
     | assert_eq!(plan_ids(range,ROOT).unwrap().box_kernel_uid,base+1000);
     | }
@@ -4336,11 +4541,15 @@ source src/status.rs
     | let box_gid:u32=kani::any();
     | let base:u32=kani::any();
     | let len:u32=kani::any();
+    | let daemon_uid:u32=kani::any();
+    | let daemon_gid:u32=kani::any();
     | let identity=Identity::Range{
     | box_uid,
     | box_gid,
     | base,
     | len,
+    | daemon_uid,
+    | daemon_gid,
     | };
     | let(uids,gids)=(any_extents(),any_extents());
     | let authority=Authority{
@@ -4378,16 +4587,20 @@ source src/status.rs
     | assert!(!plan.gid_map.maps_onto(root));
     | assert!(plan.box_kernel_gid!=root);
     | }
+    | assert!(!plan.uid_map.maps_onto(daemon_uid));
+    | assert!(!plan.gid_map.maps_onto(daemon_gid));
     | let expected_uid=MapLine{
-    | inside:0,
+    | inside:daemon_uid,
     | outside:plan.box_kernel_uid,
     | count:1,
     | };
     | let expected_gid=MapLine{
-    | inside:0,
+    | inside:daemon_gid,
     | outside:plan.box_kernel_gid,
     | count:1,
     | };
+    | assert_well_formed(expected_uid);
+    | assert_well_formed(expected_gid);
     | assert!(plan.mount_uid_map==Some(expected_uid));
     | assert!(plan.mount_gid_map==Some(expected_gid));
     | assert!(!expected_uid.maps_onto(0));
@@ -4863,6 +5076,7 @@ source src/status.rs
     | IdmappedWithoutMountMap(BoxPath),
     | TooManyMounts,
     | DeviceLinkTaken(BoxPath),
+    | BelowDeviceFile(BoxPath),
     | }
 = pub struct MountPlan{  @ #[derive(Debug,Clone,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify,verifier::allow(autoderive_clone_without_spec))]
     | steps:Vec<MountRequest>,
@@ -5097,6 +5311,9 @@ source src/status.rs
     | if let Some(taken)=step_at_a_device_link(steps.as_slice()){
     | return Err(MountError::DeviceLinkTaken(steps[taken].target.clone()));
     | }
+    | if let Some(below)=step_below_a_device_file(steps.as_slice()){
+    | return Err(MountError::BelowDeviceFile(steps[below].target.clone()));
+    | }
     | Ok(MountPlan{steps})
     | }
     | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
@@ -5119,6 +5336,56 @@ source src/status.rs
     | (result matches Err(MountError::DuplicateTarget(_)))==>two_share_a_target(requests@),
     | (result matches Err(MountError::IdmappedWithoutMountMap(_)))==>!has_mount_map
     | &&one_is_idmapped(requests@),
+    | ))]
+= fn is_below_a_device_file(target:&BoxPath,directory:&BoxPath)->bool{
+    | if!target.is_strictly_below(directory){
+    | return false;
+    | }
+    | let next=directory.depth();
+    | if target.depth()-next<2{
+    | return false;
+    | }
+    | let null:[u8;4]=[110,117,108,108];
+    | let zero:[u8;4]=[122,101,114,111];
+    | let full:[u8;4]=[102,117,108,108];
+    | let random:[u8;6]=[114,97,110,100,111,109];
+    | let urandom:[u8;7]=[117,114,97,110,100,111,109];
+    | let tty:[u8;3]=[116,116,121];
+    | let pts:[u8;3]=[112,116,115];
+    | target.has_name_at(next,null.as_slice())
+    | ||target.has_name_at(next,zero.as_slice())
+    | ||target.has_name_at(next,full.as_slice())
+    | ||target.has_name_at(next,random.as_slice())
+    | ||target.has_name_at(next,urandom.as_slice())
+    | ||target.has_name_at(next,tty.as_slice())
+    | ||target.has_name_at(next,pts.as_slice())
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | true,
+    | ))]
+= fn step_below_a_device_file(steps:&[MountRequest])->Option<usize>{
+    | let mut devices=0;
+    | while devices<steps.len(){
+    | if matches!(steps[devices].kind,MountKind::Devices){
+    | let mut target=0;
+    | while target<steps.len(){
+    | if is_below_a_device_file(&steps[target].target,&steps[devices].target){
+    | return Some(target);
+    | }
+    | target+=1;
+    | }
+    | }
+    | devices+=1;
+    | }
+    | None
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | match result{
+    | Some(below)=>below<steps@.len(),
+    | None=>true,
+    | },
     | ))]
 = fn is_at_a_device_link(target:&BoxPath,directory:&BoxPath)->bool{
     | if!target.is_strictly_below(directory){
@@ -5434,6 +5701,26 @@ source src/status.rs
     | assert!(with("/dev",free).is_ok(),"{free}");
     | }
     | assert!(with("/dev","shm/fd").is_ok());
+    | for file in DEVICE_NODES.into_iter().chain(["pts"]){
+    | for directory in["/dev","/run/devices"]{
+    | let below=plan_mounts(
+    | vec![
+    | at(format!("{directory}/{file}/x").as_bytes(),bind(0,false)),
+    | at(directory.as_bytes(),MountKind::Devices),
+    | ],
+    | false,
+    | );
+    | assert_eq!(
+    | below,
+    | Err(MountError::BelowDeviceFile(
+    | BoxPath::parse(format!("{directory}/{file}/x").as_bytes()).unwrap()
+    | )),
+    | "{directory}/{file}"
+    | );
+    | }
+    | }
+    | assert!(with("/dev","shm/x").is_ok());
+    | assert!(with("/dev","nullx/y").is_ok());
     | let elsewhere=plan_mounts(
     | vec![
     | at(b"/dev",bind(1,false)),
@@ -6446,6 +6733,7 @@ source src/status.rs
       | { proof }
 = pub const MAX_COMPONENTS:usize=64;  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
 = pub const MAX_COMPONENT_LEN:usize=255;  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
+= pub const MAX_PATH_LEN:usize=4095;  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
 = pub struct BoxPath{  @ #[derive(Debug,Clone,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify,verifier::allow(autoderive_clone_without_spec))]
     | components:Vec<Vec<u8>>,
     | }
@@ -6457,9 +6745,13 @@ source src/status.rs
     | NulByte,
     | ComponentTooLong,
     | TooManyComponents,
+    | TooLong,
     | }
 = impl BoxPath  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
 =   pub fn parse(bytes:&[u8])->Result<Self,PathError>{
+      | if bytes.len()>MAX_PATH_LEN{
+      | return Err(PathError::TooLong);
+      | }
       | if bytes.is_empty()||bytes[0]!=b'/'{
       | return Err(PathError::NotAbsolute);
       | }
@@ -6502,6 +6794,7 @@ source src/status.rs
       | Ok(path)=>{
       | &&&path_is_plain(path)
       | &&&bytes@.len()>0
+      | &&&bytes@.len()<=MAX_PATH_LEN
       | &&&bytes@[0]==47u8
       | &&&spelling(path_view(path))=~=bytes@
       | },
@@ -6717,7 +7010,7 @@ source src/status.rs
       | ))]
   pub(crate)mod tests{  @ #[cfg(test)]
     | use proptest::prelude::*;
-    | use super::{BoxPath,MAX_COMPONENT_LEN,MAX_COMPONENTS,PathError};
+    | use super::{BoxPath,MAX_COMPONENT_LEN,MAX_COMPONENTS,MAX_PATH_LEN,PathError};
     | #[test]
     | fn a_path_is_below_its_ancestors_and_nothing_else(){
     | let path=|text:&[u8]|BoxPath::parse(text).unwrap();
@@ -6781,6 +7074,12 @@ source src/status.rs
     | );
     | let too_deep=b"/a".repeat(MAX_COMPONENTS+1);
     | assert_eq!(BoxPath::parse(&too_deep),Err(PathError::TooManyComponents));
+    | let mut longest_path=format!("/{}","a".repeat(254)).repeat(16).into_bytes();
+    | longest_path.extend_from_slice(format!("/{}","a".repeat(14)).as_bytes());
+    | assert_eq!(longest_path.len(),MAX_PATH_LEN);
+    | assert!(BoxPath::parse(&longest_path).is_ok());
+    | longest_path.push(b'a');
+    | assert_eq!(BoxPath::parse(&longest_path),Err(PathError::TooLong));
     | }
     | pub(crate)fn any_box_path()->impl Strategy<Value=BoxPath>{
     | prop::collection::vec(prop::sample::select(vec!["a","b","ab","c"]),0..4).prop_map(
@@ -7564,7 +7863,7 @@ source src/status.rs
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-29"]
+  runs = ["run-33"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -7714,7 +8013,7 @@ tables ../boxplan-lock/controls.toml
     what = "C2: a change of uid is counted as clearing the capability sets"
     fail_in = ["creds::after"]
     state = "live"
-    edit = [{file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    parent_death_signal: false,", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n                    sets_cleared: true,\n                    parent_death_signal: false,", within = "after"}]
+    edit = [{file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n                    parent_death_signal: false,", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n                    sets_cleared: true,\n                    parent_death_signal: false,", within = "after"}]
   [[control]]
     id = "creds:24"
     module = "creds"
@@ -7732,8 +8031,8 @@ tables ../boxplan-lock/controls.toml
     also_in = []
     state = "live"
     edit = [
-      {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, ..state }", within = "state_after"},
-      {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n", within = "after"},
+      {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, ..state }", within = "state_after"},
+      {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n", within = "after"},
     ]
   [[control]]
     id = "creds:26"
@@ -7744,8 +8043,8 @@ tables ../boxplan-lock/controls.toml
     also_in = []
     state = "live"
     edit = [
-      {file = "creds.rs", text = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, ..state }", within = "state_after"},
-      {file = "creds.rs", text = "                    gid_is_box: true,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"},
+      {file = "creds.rs", text = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, undumpable: false, ..state }", within = "state_after"},
+      {file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n                    undumpable: false,\n", within = "after"},
     ]
   [[control]]
     id = "creds:27"
@@ -7756,10 +8055,10 @@ tables ../boxplan-lock/controls.toml
     also_in = []
     state = "live"
     edit = [
-      {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, ..state }", within = "state_after"},
-      {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n", within = "after"},
-      {file = "creds.rs", text = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, ..state }", within = "state_after"},
-      {file = "creds.rs", text = "                    gid_is_box: true,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"},
+      {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, ..state }", within = "state_after"},
+      {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n", within = "after"},
+      {file = "creds.rs", text = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, undumpable: false, ..state }", within = "state_after"},
+      {file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n                    undumpable: false,\n", within = "after"},
     ]
   [[control]]
     id = "creds:28"
@@ -7814,8 +8113,8 @@ tables ../boxplan-lock/controls.toml
     also_in = []
     state = "live"
     edit = [
-      {file = "creds.rs", text = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, parent_death_signal: false, groups: Groups::Cleared, ..state }", within = "state_after"},
-      {file = "creds.rs", text = "                    gid_is_box: true,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n                    parent_death_signal: false,\n                    groups: Groups::Cleared,\n", within = "after"},
+      {file = "creds.rs", text = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, groups: Groups::Cleared, ..state }", within = "state_after"},
+      {file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n                    undumpable: false,\n                    parent_death_signal: false,\n                    groups: Groups::Cleared,\n", within = "after"},
     ]
   [[control]]
     id = "creds:32"
@@ -7829,16 +8128,16 @@ tables ../boxplan-lock/controls.toml
   [[control]]
     id = "creds:33"
     module = "creds"
-    clause = "C7"
-    what = "C7: the exec under an init is taken without the program's exec"
+    clause = "C8"
+    what = "C8: the exec under an init is taken without the program's exec"
     fail_in = ["creds::after"]
     state = "live"
     edit = [{file = "creds.rs", text = "        DropStep::ExecUnderInit => CredState {\n            execed: true,\n            under_init: true,\n            ..state\n        },", replacement = "        DropStep::ExecUnderInit => CredState {\n            under_init: true,\n            ..state\n        },", within = "after"}]
   [[control]]
     id = "creds:34"
     module = "creds"
-    clause = "C7"
-    what = "C7: the rules and the function alike leave an init standing after the exec with none"
+    clause = "C8"
+    what = "C8: the rules and the function alike leave an init standing after the exec with none"
     fail_in = ["creds::lemma_an_init_stands_only_by_the_exec_under_one"]
     also_in = ["creds::lemma_one_step"]
     state = "live"
@@ -7873,6 +8172,108 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["creds::after"]
     state = "live"
     edit = [{file = "creds.rs", text = "            own_keyring: state.uid_is_box,\n", replacement = "            own_keyring: true,\n", within = "after"}]
+  [[control]]
+    id = "creds:40"
+    module = "creds"
+    clause = "C7"
+    what = "C7: the capability sets are cleared of a process that is dumpable"
+    fail_in = ["creds::refused"]
+    also_in = []
+    state = "live"
+    edit = [{file = "creds.rs", text = "            DropStep::ClearCapabilitySets => {\n                if !state.undumpable {", replacement = "            DropStep::ClearCapabilitySets => {\n                if false {", within = "refused"}]
+  [[control]]
+    id = "creds:41"
+    module = "creds"
+    clause = "C7"
+    what = "C7: the exec is accepted from a process that is dumpable"
+    fail_in = ["CredState::fully_dropped"]
+    also_in = []
+    state = "live"
+    edit = [{file = "creds.rs", text = "            && self.undumpable\n            && self.parent_death_signal\n", replacement = "            && self.parent_death_signal\n", within = "CredState::fully_dropped"}]
+  [[control]]
+    id = "creds:42"
+    module = "creds"
+    clause = "C7"
+    what = "C7: a change of uid is counted as leaving the dumpable flag clear"
+    fail_in = ["creds::after"]
+    also_in = []
+    state = "live"
+    edit = [{file = "creds.rs", text = "                    capabilities: false,\n                    undumpable: false,\n", replacement = "                    capabilities: false,\n", within = "after"}]
+  [[control]]
+    id = "creds:43"
+    module = "creds"
+    clause = "C7"
+    what = "C7: a change of gid is counted as leaving the dumpable flag clear"
+    fail_in = ["creds::after"]
+    also_in = []
+    state = "live"
+    edit = [{file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"}]
+  [[control]]
+    id = "creds:44"
+    module = "creds"
+    clause = "C1"
+    what = "C1: the plan for a launch born as the namespace's root clears the dumpable flag before its change of uid"
+    fail_in = ["creds::drop_plan"]
+    also_in = []
+    state = "live"
+    edit = [{file = "creds.rs", text = "            DropStep::SetUid,\n            DropStep::ClearDumpable,\n            DropStep::NewKeyring,", replacement = "            DropStep::ClearDumpable,\n            DropStep::SetUid,\n            DropStep::NewKeyring,", within = "drop_plan"}]
+  [[control]]
+    id = "creds:45"
+    module = "creds"
+    clause = "C7"
+    what = "C7: the rules and the function alike clear the capability sets of a process that is dumpable"
+    fail_in = ["creds::lemma_cleared_sets_stay_undumpable", "creds::lemma_one_step"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "            DropStep::ClearCapabilitySets => if !state.undumpable {", replacement = "            DropStep::ClearCapabilitySets => if false {", within = "step_refused"},
+      {file = "creds.rs", text = "            DropStep::ClearCapabilitySets => {\n                if !state.undumpable {", replacement = "            DropStep::ClearCapabilitySets => {\n                if false {", within = "refused"},
+    ]
+  [[control]]
+    id = "creds:46"
+    module = "creds"
+    clause = "C7"
+    what = "C7: the rules and the function alike count a change of uid as leaving the dumpable flag clear"
+    fail_in = ["creds::lemma_a_change_of_id_makes_it_dumpable"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, parent_death_signal: false, ..state }", within = "state_after"},
+      {file = "creds.rs", text = "                    capabilities: false,\n                    undumpable: false,\n", replacement = "                    capabilities: false,\n", within = "after"},
+    ]
+  [[control]]
+    id = "creds:47"
+    module = "creds"
+    clause = "C1"
+    what = "C1: the plan and its specification alike leave out the clearing of the dumpable flag"
+    fail_in = ["creds::lemma_the_planned_drop_reaches_the_exec"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "            .push(DropStep::DropBoundingSet)\n            .push(DropStep::ClearDumpable)\n", replacement = "            .push(DropStep::DropBoundingSet)\n", within = "planned_drop"},
+      {file = "creds.rs", text = "            DropStep::DropBoundingSet,\n            DropStep::ClearDumpable,\n", replacement = "            DropStep::DropBoundingSet,\n", within = "drop_plan"},
+    ]
+  [[control]]
+    id = "creds:48"
+    module = "creds"
+    clause = "C7"
+    what = "C7: the rules and the function alike count a change of gid as leaving the dumpable flag clear"
+    fail_in = ["creds::lemma_a_change_of_id_makes_it_dumpable"]
+    also_in = []
+    state = "live"
+    edit = [
+      {file = "creds.rs", text = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", within = "state_after"},
+      {file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"},
+    ]
+  [[control]]
+    id = "creds:49"
+    module = "creds"
+    clause = "C2"
+    what = "C2: an accepted step is said to leave the invariant behind it from a state without it"
+    fail_in = ["creds::lemma_the_invariant_is_kept"]
+    also_in = []
+    state = "live"
+    edit = [{file = "creds.rs", text = "        step_refused(state, step) is None ==> (exec_only_when_dropped(state)\n            ==> exec_only_when_dropped(state_after(state, step))),", replacement = "        step_refused(state, step) is None ==> (true\n            ==> exec_only_when_dropped(state_after(state, step))),", within = "lemma_the_invariant_is_kept"}]
   [[control]]
     id = "creds:5"
     module = "creds"
@@ -9194,6 +9595,51 @@ tables ../boxplan-lock/controls.toml
     state = "live"
     edit = [{file = "ids.rs", text = "        id >= self.outside && id - self.outside < self.count\n", replacement = "        id >= self.outside\n", within = "MapLine::maps_onto"}]
   [[control]]
+    id = "ids:40"
+    module = "ids"
+    clause = "I5"
+    what = "I5: a range may hold its daemon's own uid"
+    fail_in = ["ids::plan_ids"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "            if holds_root(Some(daemon_uid), base, len) {", replacement = "            if false {", within = "plan_ids"}]
+  [[control]]
+    id = "ids:41"
+    module = "ids"
+    clause = "I5"
+    what = "I5: a range may hold its daemon's own gid"
+    fail_in = ["ids::plan_ids"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "            if holds_root(Some(daemon_gid), base, len) {", replacement = "            if false {", within = "plan_ids"}]
+  [[control]]
+    id = "ids:42"
+    module = "ids"
+    clause = "I3"
+    what = "I3: a daemon's id that the kernel reads as no id is planned into a mount map"
+    fail_in = ["ids::plan_ids"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "            if daemon_uid == u32::MAX || daemon_gid == u32::MAX {", replacement = "            if false {", within = "plan_ids"}]
+  [[control]]
+    id = "ids:43"
+    module = "ids"
+    clause = "I4"
+    what = "I4: the mount uid map shows on-disk uid 0, whatever the daemon's uid"
+    fail_in = ["ids::plan_ids"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "                    inside: daemon_uid,", replacement = "                    inside: 0,", within = "plan_ids"}]
+  [[control]]
+    id = "ids:44"
+    module = "ids"
+    clause = "I4"
+    what = "I4: the mount gid map shows on-disk gid 0, whatever the daemon's gid"
+    fail_in = ["ids::plan_ids"]
+    also_in = []
+    state = "live"
+    edit = [{file = "ids.rs", text = "                    inside: daemon_gid,", replacement = "                    inside: 0,", within = "plan_ids"}]
+  [[control]]
     id = "ids:5"
     module = "ids"
     clause = "I2"
@@ -9694,6 +10140,24 @@ tables ../boxplan-lock/controls.toml
     state = "live"
     edit = [{file = "mounts.rs", text = "        if request.target.is_root() {\n", replacement = "        if request.target.is_root() && index > 0 {\n", within = "plan_mounts"}]
   [[control]]
+    id = "mounts:61"
+    module = "mounts"
+    clause = "M8"
+    what = "code: a step past the end of a plan is named as the one below a device file"
+    fail_in = ["mounts::step_below_a_device_file"]
+    also_in = []
+    state = "live"
+    edit = [{file = "mounts.rs", text = "                    return Some(target);", replacement = "                    return Some(steps.len());", within = "step_below_a_device_file"}]
+  [[control]]
+    id = "mounts:62"
+    module = "mounts"
+    clause = "M8"
+    what = "code: a target that is not below a device directory is measured against it"
+    fail_in = ["mounts::is_below_a_device_file"]
+    also_in = []
+    state = "live"
+    edit = [{file = "mounts.rs", text = "    if !target.is_strictly_below(directory) {\n        return false;\n    }\n    let next = directory.depth();", replacement = "    if false {\n        return false;\n    }\n    let next = directory.depth();", within = "is_below_a_device_file"}]
+  [[control]]
     id = "mounts:7"
     module = "mounts"
     clause = "M6"
@@ -10125,6 +10589,15 @@ tables ../boxplan-lock/controls.toml
     state = "live"
     edit = [{file = "path.rs", text = "            if byte == 0 {\n                return Err(PathError::NulByte);", replacement = "            if byte == 0 && index + 1 < bytes.len() {\n                return Err(PathError::NulByte);", within = "BoxPath::parse"}]
   [[control]]
+    id = "path:36"
+    module = "path"
+    clause = "P1"
+    what = "P1: a path may be longer than the kernel takes"
+    fail_in = ["BoxPath::parse"]
+    also_in = []
+    state = "live"
+    edit = [{file = "path.rs", text = "        if bytes.len() > MAX_PATH_LEN {", replacement = "        if false {", within = "BoxPath::parse"}]
+  [[control]]
     id = "path:4"
     module = "path"
     clause = "P1"
@@ -10322,18 +10795,18 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["Stage::from_tag"]
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
-whole 6ec486f4d74696eed87ccfd519150625d3309442d8bb6b3a5ccd4b025bbe93a5 ../boxplan-lock/results/run-29.tsv
-whole a9cb0374606f3e638f4f905ed5e5751a47d66370472cda0f043ce8cfb048a08f ../boxplan-lock/refusals.toml
+whole 300112e063f484cd5ec56e45014a907523376bf7385c164dac4e3cd069e6334c ../boxplan-lock/results/run-33.tsv
+whole a9f7dc083ff0b662bac5929e8034eee2e4ec29654f015c8960849189e5fe9b95 ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
 whole 409b3280f1db8b3b22bef589f01de73bf5febfdc7912e0c20740a372f2fd6da5 ../boxplan-model/src/found.rs
-whole bd93e5b2a8d7cd848eaf7d9925d97652dc799000af8808e309686c31e7cffe59 ../boxplan-model/src/launch.rs
+whole e536f261e1091931b4e152abe9830947b222c0e5c105b0480d5204eb249c4ff3 ../boxplan-model/src/launch.rs
 whole 979716fa5830ec7735d6256bcbccb5ed48cb5042c5fd54b3f0c64bf01b53699a ../boxplan-model/src/lib.rs
-whole 3540754ee599b5da4a5b33308c4ae18309555c228b5859563666c07e5099c08e ../boxplan-model/src/proofs.rs
+whole 93fb45ecbd68a4f8f8153c42fde01c8584bc2a432bfce1339625ed491669bf9c ../boxplan-model/src/proofs.rs
 whole 69ff41dff30d3bd92351e92b41c9da7340c2420952712e31285562f082094e10 ../boxplan-model/src/props.rs
 whole 9663942fa35320bc0376e6b4aebf4d37baa9568ccdad717e9012b03632103a84 ../boxplan-model/Cargo.toml
-whole 027a68a8e92078448dba08fcc6a4cf66d2cada04dea8e2b80b2a4d97f4062a5a ../boxplan-probe/src/authority.rs
+whole 018d66617df6361ebd4667e40e5a4868144048e97bda0219df416539bc221400 ../boxplan-probe/src/authority.rs
 whole c9b87301dd2f226bf87f241cb551dd7213785034a7b53b51e1e9e510a75ddea0 ../boxplan-probe/src/authority_sys.rs
 whole 89eeb9f1cd275e9243da08b7bddc2d36b350c4ed3c775e97e482ea6c494c781f ../boxplan-probe/src/credentials.rs
 whole b67ce6e9083c830e198b23d6a371975e7d443316ce2beac23b97c0a4956c16c2 ../boxplan-probe/src/exec.rs
@@ -10343,12 +10816,12 @@ whole f113449f6d1995c7c4ba66d975b5e24fa6cd1e6b41d3f29cc0658551b525c402 ../boxpla
 whole aa20eeae96f499b2f3194fad34f6736d8d3fc310f40f710e86e1fbe8873c4f37 ../boxplan-probe/src/groups.rs
 whole 7cba7ff664e5df05430da7fc86bd334201a1b7285896f70f888bae163a00d4e1 ../boxplan-probe/src/groups_sys.rs
 whole e259a9c1637b1bb5c6e72ce42e5d3ca6541ded50b8b891264c3b96b5ffb13808 ../boxplan-probe/src/handover.rs
-whole 2680d8ef48890d8eb1c14f2b11b2b94292f4f50dc5d24c4010758f46f757b062 ../boxplan-probe/src/lifetime.rs
-whole cdf8374ba614773e99ee5dd4f0bbf1fc5492861b92c2b589e9acda9616f5d51b ../boxplan-probe/src/main.rs
-whole bc1b54ede84a704c6c98c967dd3664875f5fc7458b0bce59d4cc27cbdff14b00 ../boxplan-probe/src/mounts.rs
+whole ec555a86b674fd6d89ea60e8cd36ad9066424a6343cd2f8ee3ea8cb849e8fbe5 ../boxplan-probe/src/lifetime.rs
+whole b72c09ecaf4b45180c45c8a69f6dd25576d85162f78577c843dfae37447cc53e ../boxplan-probe/src/main.rs
+whole ef53bac2331d1ae843df921a4e9fe9a325feed1bbed3b351bd00753f88a4fdc4 ../boxplan-probe/src/mounts.rs
 whole 8801e2e6149d3fcebe2ba8350aa26fbf62a48595997ddc712207f953af203fa9 ../boxplan-probe/src/mounts_sys.rs
-whole 89cf70c5d07022ccb626d4b81d9bb965f0b7bec2dc49a2ae4a0c4e94b951f6b4 ../boxplan-probe/src/network.rs
-whole 53ee2fde1b29c04f9b8811d074002bed58581fa7da6a0025bf68d58451bc96c8 ../boxplan-probe/src/network_sys.rs
+whole aed47e596cf287a3f0b3cd61eebf6539dec5ebefe644c61eaad18d65c0b22a4d ../boxplan-probe/src/network.rs
+whole 3e54ef5321ddcdb4b2c01eaf5a594340f95dc709c27a7397662d8089d290ad32 ../boxplan-probe/src/network_sys.rs
 whole f930c7d07fee91621d037c99a837957de8ce6e2aa94f99b381b0387a8883925b ../boxplan-probe/src/orphan.rs
 whole bbd56ef1b295b5d73fef974ae852927bbea8e615b4e35a11bceea14a7bd82f97 ../boxplan-probe/src/shared.rs
 whole 1919c089ea8c2454a56d8a5409fd9adc09fa53296176182daae699ba9f72890a ../boxplan-probe/src/sys.rs
@@ -10489,4 +10962,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 9221f53cd78014dafc48d475a1312609a7282e40f938b58004c3407211e93e7f ../../scripts/verus.sh
+whole b94483e0b8410521f3988deacfc60ff323b6b7355af480556fd6d89135aed294 ../../scripts/verus.sh
