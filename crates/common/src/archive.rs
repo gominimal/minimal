@@ -230,6 +230,11 @@ impl Compression {
 
 /// Extracts the given compressed tarball to the given destination directory, stripping
 /// `strip_prefix` from entry paths.
+///
+/// When this returns `Ok`, the extracted files are on stable storage, so a caller may publish
+/// `dest_dir` with a rename and a crash can at worst leave it unpublished. The data is synced once
+/// for the whole archive rather than once per file: a per-file `fsync` made extraction time grow
+/// with the number of files (minutes for a kernel source tree) and stall under concurrent I/O.
 pub fn extract_compressed_tar<R: Read>(
     reader: R,
     compression: Compression,
@@ -314,6 +319,7 @@ fn extract_tar_impl<R: Read>(
     strip_prefix: Option<&String>,
 ) -> Result<(), ArchiveError> {
     let mut archive = tar::Archive::new(reader);
+    let mut sync = ExtractSync::default();
 
     // Every archive goes through this loop, with or without a prefix to strip, because
     // `Archive::unpack` writes link targets verbatim and the input is untrusted either way.
@@ -399,12 +405,75 @@ fn extract_tar_impl<R: Read>(
         // symlinks reach it.
         #[expect(clippy::disallowed_methods)]
         if let tar::Unpacked::File(f) = entry.unpack(dest_dir.join(&safe_path))? {
-            f.sync_all()?;
-            drop(f);
+            sync.file_written(f)?;
         };
     }
 
+    sync.finish(dest_dir)?;
     Ok(())
+}
+
+/// Makes an extraction durable with one flush for the whole archive instead of one per file.
+///
+/// - Linux: nothing per file, then one `syncfs(2)` of the filesystem holding the destination.
+///   That writes back the file data and the new directory entries in one journal commit.
+/// - macOS: `File::sync_all` is `F_FULLFSYNC`, which also flushes the drive's write cache, once
+///   per file. Each file gets a plain `fsync(2)` (data handed to the drive) and the last one gets
+///   `F_FULLFSYNC`, whose cache flush covers the writes before it.
+/// - Elsewhere: `sync_all` per file, as before.
+#[derive(Default)]
+struct ExtractSync {
+    /// The last file written, kept open for the final cache flush.
+    #[cfg(target_os = "macos")]
+    last: Option<std::fs::File>,
+}
+
+impl ExtractSync {
+    #[cfg(target_os = "linux")]
+    fn file_written(&mut self, _f: std::fs::File) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn file_written(&mut self, f: std::fs::File) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `fsync(2)` on an fd `f` owns and keeps open for the call.
+        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        self.last = Some(f);
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn file_written(&mut self, f: std::fs::File) -> std::io::Result<()> {
+        f.sync_all()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish(self, dest_dir: &Path) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let dir = std::fs::File::open(dest_dir)?;
+        // SAFETY: `syncfs(2)` on an fd `dir` owns and keeps open for the call. It blocks until the
+        // filesystem's dirty data and metadata are written back, and reports a writeback error.
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish(self, _dest_dir: &Path) -> std::io::Result<()> {
+        match self.last {
+            Some(f) => f.sync_all(),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn finish(self, _dest_dir: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -837,6 +906,84 @@ mod tests {
         )?;
 
         assert!(extract_dir.path().join("sub/link").is_symlink());
+        Ok(())
+    }
+
+    /// An archive with many files across nested directories, a read-only file and a link comes
+    /// out whole through the end-of-archive sync.
+    #[test]
+    fn extract_many_files_keeps_contents() -> Result<(), ArchiveError> {
+        let extract_dir = tempfile::tempdir().unwrap();
+
+        let mut compressed = Vec::new();
+        {
+            let encoder = zstd::Encoder::new(&mut compressed, 1).unwrap();
+            let mut builder = tar::Builder::new(encoder);
+            for i in 0..300 {
+                let content = format!("file {i}");
+                let mut header = tar::Header::new_gnu();
+                header
+                    .set_path(format!("pkg/d{}/e{}/f{i}.txt", i % 7, i % 3))
+                    .unwrap();
+                header.set_size(content.len() as u64);
+                header.set_mode(if i == 42 { 0o444 } else { 0o644 });
+                header.set_cksum();
+                builder.append(&header, content.as_bytes()).unwrap();
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_path("pkg/link").unwrap();
+            header.set_link_name("d0/e0/f0.txt").unwrap();
+            header.set_size(0);
+            header.set_cksum();
+            builder.append(&header, &[][..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        extract_compressed_tar(
+            &compressed[..],
+            Compression::Zstd,
+            extract_dir.path(),
+            Some(&"pkg".to_string()),
+        )?;
+
+        for i in 0..300 {
+            let p = extract_dir
+                .path()
+                .join(format!("d{}/e{}/f{i}.txt", i % 7, i % 3));
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("file {i}"));
+        }
+        let ro = extract_dir.path().join("d0/e0/f42.txt");
+        assert!(std::fs::metadata(&ro).unwrap().permissions().readonly());
+        assert_eq!(
+            std::fs::read_to_string(extract_dir.path().join("link")).unwrap(),
+            "file 0"
+        );
+        Ok(())
+    }
+
+    /// An archive with no regular files (only directories) has nothing to flush per file and
+    /// must still extract cleanly.
+    #[test]
+    fn extract_directories_only() -> Result<(), ArchiveError> {
+        let extract_dir = tempfile::tempdir().unwrap();
+
+        let mut tar_data = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_data);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_path("a/b/").unwrap();
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append(&header, &[][..]).unwrap();
+            builder.finish().unwrap();
+        }
+
+        extract_compressed_tar(&tar_data[..], Compression::None, extract_dir.path(), None)?;
+
+        assert!(extract_dir.path().join("a/b").is_dir());
         Ok(())
     }
 
