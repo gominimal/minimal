@@ -98,11 +98,19 @@ pub(crate) const CHALLENGE_WINDOW: Duration = Duration::from_millis(500);
 /// already holds.
 const NOT_BOUND_BODY: &str = "proxy not found";
 
-/// The body gvproxy answers an expose with when a forward is already bound
-/// at the listener (`PortsForwarder::Expose`, as an HTTP 500). The gate
-/// answers a publish it holds back with the same status and body
-/// ([`held_answer`]), so the guest reads what the switch itself would say.
-const ALREADY_BOUND_BODY: &str = "proxy already running";
+/// How the body starts that gvproxy answers an expose with when a forward is
+/// already bound at the listener (`PortsForwarder::Expose`, as an HTTP 500):
+/// the switch goes on to name the protocol and the listener. The gate answers
+/// a publish it holds back with the same status and these words
+/// ([`held_answer`]).
+pub(crate) const ALREADY_BOUND_BODY: &str = "proxy already running";
+
+/// Whether an expose's answer says the switch already holds a forward at the
+/// listener. The one reading of that answer in this crate: the egress gate's
+/// hand-over, the node mirror's binder and the reclaim publisher all use it.
+pub(crate) fn already_bound(status: u16, body: &str) -> bool {
+    status == 500 && body.trim_start().starts_with(ALREADY_BOUND_BODY)
+}
 
 /// The whole answer gvproxy gives an expose of a listener it already holds,
 /// as the daemon's client reads it: the status, and a body framed by its
@@ -478,7 +486,9 @@ pub(crate) async fn unexpose(
 ) -> io::Result<Unexposed> {
     let body =
         serde_json_lenient::to_vec(&UnexposeBody { local, protocol }).map_err(io::Error::other)?;
-    let (status, body) = post_forwarder(switch_sock, "unexpose", &body, bound).await?;
+    let (status, body) = post_forwarder(switch_sock, "unexpose", &body, bound)
+        .await
+        .map_err(|unanswered| unanswered.error)?;
     let body = String::from_utf8_lossy(&body);
     if (200..300).contains(&status) {
         Ok(Unexposed::Unbound)
@@ -511,20 +521,27 @@ pub(crate) enum Exposed {
     AlreadyBound,
 }
 
-/// Why an expose did not come to an [`Exposed`]. The two answers a caller
-/// must tell apart: a switch that refused bound nothing, and a switch whose
-/// answer never arrived may have bound the listener all the same.
+/// Why an expose did not come to an [`Exposed`]. The answers a caller must
+/// tell apart: a switch that refused bound nothing, an expose that was never
+/// written bound nothing, and a written expose whose answer never arrived may
+/// have bound the listener all the same.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ExposeError {
     /// The switch answered with a status that refuses the expose: nothing
     /// is bound at the listener for it.
     #[error("the switch answered the expose with HTTP {status}: {body:?}")]
     Refused { status: u16, body: String },
-    /// No status was read: the connect, write or read failed, or the bound
-    /// passed. The switch may have bound the listener before the answer was
-    /// lost.
+    /// No byte of the request was written: its body did not serialize, the
+    /// connect failed, the first write took no byte, or the bound passed
+    /// before a byte was written. The switch bound nothing for it.
+    #[error("the expose was not sent: {0}")]
+    Unsent(io::Error),
+    /// A byte of the request was written, and no status was read: a later
+    /// write or the read failed, or the bound passed. A write that failed
+    /// part-way counts here. The switch may have bound the listener before
+    /// the answer was lost.
     #[error("the expose went unanswered: {0}")]
-    Unanswered(#[from] io::Error),
+    Unanswered(io::Error),
     /// The forward names a protocol the switch has no spelling for: nothing
     /// was sent.
     #[error("the forward names a protocol the switch has no spelling for")]
@@ -539,9 +556,11 @@ pub(crate) enum ExposeError {
 ///
 /// # Errors
 ///
-/// [`ExposeError::Unanswered`] for the connect, write or read error and for
-/// a timeout past `bound`; [`ExposeError::Refused`] for any other status
-/// outside 2xx.
+/// [`ExposeError::Unsent`] for a body that does not serialize, a connect
+/// error, a write error before any byte was written, and a timeout past
+/// `bound` before a byte was written; [`ExposeError::Unanswered`] for a
+/// write or read error and a timeout past `bound` once a byte was
+/// written; [`ExposeError::Refused`] for any other status outside 2xx.
 pub(crate) async fn expose(
     switch_sock: &Path,
     local: &str,
@@ -554,12 +573,20 @@ pub(crate) async fn expose(
         remote,
         protocol,
     })
-    .map_err(io::Error::other)?;
-    let (status, body) = post_forwarder(switch_sock, "expose", &body, bound).await?;
+    .map_err(|error| ExposeError::Unsent(io::Error::other(error)))?;
+    let (status, body) = post_forwarder(switch_sock, "expose", &body, bound)
+        .await
+        .map_err(|unanswered| {
+            if unanswered.written {
+                ExposeError::Unanswered(unanswered.error)
+            } else {
+                ExposeError::Unsent(unanswered.error)
+            }
+        })?;
     let body = String::from_utf8_lossy(&body);
     if (200..300).contains(&status) {
         Ok(Exposed::Bound)
-    } else if status == 500 && body.trim() == ALREADY_BOUND_BODY {
+    } else if already_bound(status, &body) {
         Ok(Exposed::AlreadyBound)
     } else {
         Err(ExposeError::Refused {
@@ -569,6 +596,16 @@ pub(crate) async fn expose(
     }
 }
 
+/// A forwarder exchange that came to no answer: the error, and whether a
+/// byte of the request had been written when it failed.
+struct NoAnswer {
+    error: io::Error,
+    /// `true` from the first write that takes a byte, so a write that fails
+    /// part-way counts as written and one that fails before any byte does
+    /// not.
+    written: bool,
+}
+
 /// One forwarder exchange with the switch at `switch_sock`, bounded by
 /// `bound`: `verb` posted with `body`, answered by a status and a body.
 async fn post_forwarder(
@@ -576,7 +613,7 @@ async fn post_forwarder(
     verb: &str,
     body: &[u8],
     bound: Duration,
-) -> io::Result<(u16, Vec<u8>)> {
+) -> Result<(u16, Vec<u8>), NoAnswer> {
     let mut request = format!(
         "POST /services/forwarder/{verb} HTTP/1.1\r\nHost: localhost\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -584,18 +621,63 @@ async fn post_forwarder(
     )
     .into_bytes();
     request.extend_from_slice(body);
-    tokio::time::timeout(bound, async {
+    let mut written = false;
+    let answered = tokio::time::timeout(bound, async {
         let mut switch = UnixStream::connect(switch_sock).await?;
-        switch.write_all(&request).await?;
+        write_counting(&mut switch, &request, &mut written).await?;
         read_answer(&mut switch).await
     })
-    .await
-    .map_err(|_elapsed| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("the switch did not answer an {verb} within {bound:?}"),
-        )
-    })?
+    .await;
+    match answered {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(error)) => Err(NoAnswer { error, written }),
+        Err(_elapsed) => Err(NoAnswer {
+            error: io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the switch did not answer an {verb} within {bound:?}"),
+            ),
+            written,
+        }),
+    }
+}
+
+/// Writes all of `bytes` to `out` as `write_all` does, and sets `written`
+/// once a write takes a byte. Not `write_all`: its error loses how much was
+/// written, and a write that took no byte bound nothing. Each write's
+/// outcome goes through [`count_write`], the rule the blocking writer in
+/// `cmd/run.rs` shares.
+async fn write_counting<W: tokio::io::AsyncWrite + Unpin>(
+    out: &mut W,
+    bytes: &[u8],
+    written: &mut bool,
+) -> io::Result<()> {
+    let mut unsent = bytes;
+    while !unsent.is_empty() {
+        count_write(out.write(unsent).await, &mut unsent, written)?;
+    }
+    Ok(())
+}
+
+/// Applies one write's `outcome` to a request being written: the bytes it
+/// took leave `unsent` and set `written`, an interrupted write takes
+/// nothing and is retried, and a write that takes no byte or fails ends the
+/// request with `written` as it was. So a request counts as written from the
+/// first write that takes a byte, and a write that fails part-way counts.
+pub(crate) fn count_write(
+    outcome: io::Result<usize>,
+    unsent: &mut &[u8],
+    written: &mut bool,
+) -> io::Result<()> {
+    match outcome {
+        Ok(0) => Err(io::Error::from(io::ErrorKind::WriteZero)),
+        Ok(took) => {
+            *unsent = unsent.get(took..).unwrap_or_default();
+            *written = true;
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Reads an HTTP answer and returns its status code and its body, as much
@@ -834,6 +916,26 @@ pub(crate) mod tests {
     const PEER: [u8; 4] = [100, 64, 0, 1];
     const BOX_MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
     const PEER_MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xdd];
+
+    #[test]
+    fn the_switchs_whole_answer_for_a_held_listener_reads_as_already_bound() {
+        assert!(already_bound(
+            500,
+            "proxy already running for tcp on 127.0.0.1:8080\n"
+        ));
+        assert!(already_bound(
+            500,
+            "proxy already running for udp on 127.0.64.3:53\n"
+        ));
+        // The gate's own answer for a publish it holds back.
+        assert!(already_bound(500, "proxy already running\n"));
+        assert!(!already_bound(
+            500,
+            "listen tcp 127.0.0.1:8080: bind: address already in use\n"
+        ));
+        assert!(!already_bound(404, "proxy already running\n"));
+        assert!(!already_bound(500, ""));
+    }
 
     /// The answer the switch's stack gives `request`, an ARP request, from
     /// the address it asks for; `None` for any other frame.
@@ -1151,6 +1253,121 @@ pub(crate) mod tests {
         }
         assert_eq!(seqs, [601, 501]);
         switch.abort();
+    }
+
+    /// A writer that takes at most `takes` bytes in all, then answers every
+    /// write with `then`: an error of that kind, or `None` for a write that
+    /// takes no byte. Its first write is interrupted when `hiccup` is set.
+    struct Breaks {
+        hiccup: bool,
+        takes: usize,
+        then: Option<io::ErrorKind>,
+        got: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncWrite for Breaks {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if std::mem::take(&mut this.hiccup) {
+                return std::task::Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            if this.takes == 0 {
+                return std::task::Poll::Ready(this.then.map_or(Ok(0), |kind| Err(kind.into())));
+            }
+            let took = bytes.len().min(this.takes);
+            this.takes -= took;
+            this.got
+                .extend_from_slice(bytes.get(..took).unwrap_or_default());
+            std::task::Poll::Ready(Ok(took))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The gate's writer counts a request as written from the first write
+    /// that takes a byte: a first write that fails, or takes no byte, leaves
+    /// it unwritten, a write that fails part-way leaves it written, and an
+    /// interrupted write is retried.
+    #[tokio::test]
+    async fn a_request_counts_as_written_only_once_a_write_takes_a_byte() {
+        let request = b"POST /x";
+        for (takes, then, hiccup, outcome, counted) in [
+            (
+                0,
+                Some(io::ErrorKind::BrokenPipe),
+                false,
+                Some(io::ErrorKind::BrokenPipe),
+                false,
+            ),
+            (0, None, false, Some(io::ErrorKind::WriteZero), false),
+            (
+                3,
+                Some(io::ErrorKind::BrokenPipe),
+                false,
+                Some(io::ErrorKind::BrokenPipe),
+                true,
+            ),
+            (usize::MAX, None, true, None, true),
+        ] {
+            let mut out = Breaks {
+                hiccup,
+                takes,
+                then,
+                got: Vec::new(),
+            };
+            let mut written = false;
+            let result = write_counting(&mut out, request, &mut written).await;
+            assert_eq!(
+                result.err().map(|error| error.kind()),
+                outcome,
+                "takes {takes}"
+            );
+            assert_eq!(written, counted, "takes {takes}");
+            let whole = request.get(..takes.min(request.len())).unwrap_or_default();
+            assert_eq!(out.got, whole, "takes {takes}");
+        }
+    }
+
+    /// Through the expose: a connect that fails is `Unsent`, and a request
+    /// the switch read and then closed on without an answer is `Unanswered`.
+    #[tokio::test]
+    async fn an_expose_says_whether_it_was_sent() {
+        let dir = tempfile::TempDir::new().expect("a tempdir");
+        let sock = dir.path().join("switch.sock");
+        let bound = Duration::from_secs(5);
+        let unsent = expose(&sock, "127.0.0.1:8080", "192.168.127.2:8080", "tcp", bound).await;
+        assert!(matches!(unsent, Err(ExposeError::Unsent(_))), "{unsent:?}");
+
+        let listener = tokio::net::UnixListener::bind(&sock).expect("binding the stand-in switch");
+        let switch = tokio::spawn(
+            async move {
+                let (mut conn, _) = listener.accept().await.expect("accepting the expose");
+                let mut chunk = [0u8; 64];
+                let n = conn.read(&mut chunk).await.expect("reading the expose");
+                assert!(n > 0, "a byte of the expose arrived");
+            }
+            .in_current_span(),
+        );
+        let unanswered = expose(&sock, "127.0.0.1:8080", "192.168.127.2:8080", "tcp", bound).await;
+        switch.await.expect("the stand-in switch");
+        assert!(
+            matches!(unanswered, Err(ExposeError::Unanswered(_))),
+            "{unanswered:?}"
+        );
     }
 
     /// The frames in `bytes`, each behind its little-endian length.

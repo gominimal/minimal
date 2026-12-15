@@ -90,6 +90,8 @@ pub(crate) mod egress_gate;
 pub use egress_gate::EgressGate;
 pub mod answerer;
 mod forward_revoke;
+pub(crate) use forward_revoke::already_bound as switch_already_bound;
+pub(crate) use forward_revoke::count_write as count_switch_write;
 pub(crate) mod kernel_config;
 mod kernel_facts;
 mod kernel_names;
