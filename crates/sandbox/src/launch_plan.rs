@@ -5351,6 +5351,139 @@ int main(int argc, char **argv) {
         assert_eq!(failed.reason, "process(/usr/bin/probe) exited with code 3");
     }
 
+    /// Runs `script` in a box on a terminal a caller holds, of 33 rows and 77
+    /// columns. The caller types `typed` once the terminal has shown
+    /// `cue`. Gives the run's end, what the terminal showed, and whether
+    /// the caller's terminal has the modes it had; `None` after saying why
+    /// this host cannot run it.
+    async fn run_on_a_terminal(
+        name: &str,
+        script: &str,
+        cue: &'static str,
+        typed: &'static [u8],
+    ) -> Option<(crate::launch_run::LaunchEnd, String, bool)> {
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return None;
+        }
+        let Ok(shell) = fs::canonicalize("/bin/sh") else {
+            skip(name, "the host has no /bin/sh");
+            return None;
+        };
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-terminal")
+            .with_isolated_wd(std::iter::empty())
+            .with_read_only_host_paths(["/usr", "/lib", "/lib64"].map(PathBuf::from))
+            .with_read_only_file(&shell, "/fetcher")
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let size = libc::winsize {
+            ws_row: 33,
+            ws_col: 77,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: both out-pointers are valid, the size outlives the call,
+        // and the name and termios pointers may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &raw const size,
+            )
+        };
+        assert_eq!(opened, 0, "{}", io::Error::last_os_error());
+        // SAFETY: openpty succeeded, so both are open descriptors this test
+        // owns and nothing else closes.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let local_modes = |terminal: &OwnedFd| {
+            let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: tcgetattr writes one termios into memory of that size
+            // on this stack, and filled it when it returns 0.
+            unsafe {
+                assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), modes.as_mut_ptr()), 0);
+                modes.assume_init().c_lflag
+            }
+        };
+        let before = local_modes(&slave);
+        let mut caller = fs::File::from(master);
+        let shown = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut shown, mut cued, mut chunk) = (Vec::new(), false, [0_u8; 4096]);
+            while let Ok(count) = caller.read(&mut chunk)
+                && count > 0
+            {
+                shown.extend_from_slice(&chunk[..count]);
+                if !cued && String::from_utf8_lossy(&shown).contains(cue) {
+                    caller.write_all(typed).unwrap();
+                    cued = true;
+                }
+            }
+            String::from_utf8_lossy(&shown).into_owned()
+        });
+        let invocation = crate::config::Invocation {
+            executable: "/fetcher".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            envs: std::collections::HashMap::default(),
+        };
+        let end = sandbox
+            .run_launched_on(
+                &invocation,
+                slave.try_clone().unwrap(),
+                slave.try_clone().unwrap(),
+                slave.try_clone().unwrap(),
+            )
+            .await
+            .unwrap();
+        let restored = local_modes(&slave) == before;
+        drop(slave);
+        Some((end, shown.join().unwrap(), restored))
+    }
+
+    /// A run on a caller's terminal gives the box a terminal of its own, of
+    /// the caller's size: the program finds it by name, reads from it what
+    /// the caller types, and the caller's terminal has its modes back when
+    /// the run ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_on_a_terminal_gives_the_box_a_terminal_of_its_own() {
+        const SCRIPT: &str = "tty; stty size; \
+            if [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then echo all-terminals; fi; \
+            read line; echo got=$line";
+        let name = "a_run_on_a_terminal_gives_the_box_a_terminal_of_its_own";
+        let Some((end, shown, restored)) =
+            run_on_a_terminal(name, SCRIPT, "all-terminals", b"typed\n").await
+        else {
+            return;
+        };
+        assert_eq!((end.code, end.exit_code), (0, Some(0)), "{shown}");
+        for expected in ["/dev/console", "33 77", "all-terminals", "got=typed"] {
+            assert!(shown.contains(expected), "{expected}: {shown}");
+        }
+        assert!(restored);
+    }
+
+    /// The interrupt key typed at the caller's terminal interrupts the
+    /// program in the box: the key is a byte to the relay, and the box's
+    /// own terminal makes the signal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_interrupt_key_on_the_callers_terminal_interrupts_the_program() {
+        let name = "the_interrupt_key_on_the_callers_terminal_interrupts_the_program";
+        let Some((end, shown, restored)) =
+            run_on_a_terminal(name, "echo waiting; exec sleep 30", "waiting", b"\x03").await
+        else {
+            return;
+        };
+        assert_eq!(end.code, 128 + libc::SIGINT, "{end:?} {shown}");
+        assert!(restored);
+    }
+
     /// A box whose spawn hook refuses it never runs its program: the run
     /// fails with the hook's error and nothing was written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

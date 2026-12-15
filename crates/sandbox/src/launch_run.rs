@@ -4,7 +4,7 @@
 //! ([`launch_end`]).
 
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
@@ -428,32 +428,64 @@ impl<C: Channel> Sandbox<C> {
     }
 
     /// Runs one invocation in a box the box launcher starts, on this
-    /// process's own standard streams, and gives the account of its end
-    /// ([`launch_end`]). The program is the leader of a session of its own
-    /// with no controlling terminal, whatever the streams are; it ends with
-    /// this process. A sandbox with no id slot takes one of the process's
-    /// ([`crate::config::take_id_slot`]).
+    /// process's own standard streams ([`Sandbox::run_launched_on`]).
     ///
     /// # Errors
     ///
-    /// The plan or the launch failed, or the launcher does not launch this
-    /// box as hakoniwa does ([`ExecutionError::LaunchRefused`]).
+    /// Those of [`Sandbox::run_launched_on`].
     pub async fn run_launched_inheriting(
         &mut self,
         invocation: &Invocation,
     ) -> Result<LaunchEnd, Error> {
-        if self.config.id_slot.is_none() {
-            self.config.id_slot = crate::config::take_id_slot();
-        }
         let own = |stream: BorrowedFd<'_>| {
             stream
                 .try_clone_to_owned()
                 .map_err(|e| Error::IO("duplicating a standard stream", PathBuf::new(), e))
         };
-        let streams = BoxStreams::Given {
-            input: own(io::stdin().as_fd())?,
-            output: own(io::stdout().as_fd())?,
-            error: own(io::stderr().as_fd())?,
+        let input = own(io::stdin().as_fd())?;
+        let output = own(io::stdout().as_fd())?;
+        let error = own(io::stderr().as_fd())?;
+        self.run_launched_on(invocation, input, output, error).await
+    }
+
+    /// Runs one invocation in a box the box launcher starts, on a caller's
+    /// three streams, and gives the account of its end ([`launch_end`]).
+    /// The program is the leader of a session of its own and ends with this
+    /// process. Where all three streams are terminals the box has a
+    /// terminal of its own, its controlling terminal, relayed to `input`
+    /// and `output` (`launch_terminal`), and its program runs under an
+    /// init ([`PlannedBox::with_program_under_init`]); otherwise it has the
+    /// streams as they are and no controlling terminal. A sandbox with no
+    /// id slot takes one of the process's ([`crate::config::take_id_slot`]).
+    ///
+    /// # Errors
+    ///
+    /// The plan or the launch failed, or the launcher does not launch this
+    /// box as hakoniwa does ([`ExecutionError::LaunchRefused`]).
+    pub async fn run_launched_on(
+        &mut self,
+        invocation: &Invocation,
+        input: OwnedFd,
+        output: OwnedFd,
+        error: OwnedFd,
+    ) -> Result<LaunchEnd, Error> {
+        if self.config.id_slot.is_none() {
+            self.config.id_slot = crate::config::take_id_slot();
+        }
+        let (streams, relay) = if input.is_terminal() && output.is_terminal() && error.is_terminal()
+        {
+            let (terminal, relay) = crate::launch_terminal::start(input, output)
+                .map_err(|e| Error::IO("making the box's terminal", PathBuf::new(), e))?;
+            (BoxStreams::GivenTerminal(terminal), Some(relay))
+        } else {
+            (
+                BoxStreams::Given {
+                    input,
+                    output,
+                    error,
+                },
+                None,
+            )
         };
         let planned = self.plan_launch().await?;
         let planned_box = self
@@ -466,6 +498,15 @@ impl<C: Channel> Sandbox<C> {
                 streams,
             )
             .map_err(plan_error)?;
+        // On a terminal of its own the program runs under an init: its
+        // terminal's signals then reach it as they reach any process.
+        let planned_box = if relay.is_some() {
+            planned_box
+                .with_program_under_init()
+                .map_err(launch_error)?
+        } else {
+            planned_box
+        };
         let program = planned_box
             .argv()
             .first()
@@ -486,6 +527,7 @@ impl<C: Channel> Sandbox<C> {
             (launching, status)
         })
         .await;
+        drop(relay);
         if let Some(guard) = net_guard {
             guard.teardown().await;
         }
