@@ -5,12 +5,9 @@ pub(crate) use super::box_verbs::{
     advisory_host_reads, control_sock_beside, host_asks_box, vm_host_answerer_status_at,
 };
 
-/// Every host port the VM's hostname proxy serves on, the preferred first
-/// (NET-154), read from the VM host daemon's control socket at `sock_path`
-/// beside [`vm_host_answerer_status_at`]'s read and under the same bound.
-/// Empty — nothing to add to what the daemon's own listing reports — when
-/// there is no socket, the deadline passes, or the daemon predates the read
-/// and refuses it: `min ls` then prints the one port it always printed.
+/// Every host port the VM's hostname proxy serves on, the preferred first, read from the VM host
+/// daemon's control socket under the same bound as [`vm_host_answerer_status_at`]. Empty when
+/// there is no socket, the deadline passes, or the daemon refuses the read.
 pub(crate) async fn vm_host_proxy_ports_at(sock_path: Option<std::path::PathBuf>) -> Vec<u16> {
     use minimal_client::box_registration::{BOX_CONTROL_TIMEOUT, control_request_with_vm_host};
     let Some(sock_path) = sock_path else {
@@ -27,7 +24,7 @@ pub(crate) async fn vm_host_proxy_ports_at(sock_path: Option<std::path::PathBuf>
     }
 }
 
-/// The error `min session activate` ends with (NET-144). When the daemon
+/// The error `min session activate` ends with. When the daemon
 /// refused the activation because a declared host port is already in use,
 /// the refusal's own text replaces the whole chain: it names the port, its
 /// holder and the next step, and the stage and RPC context around it add
@@ -45,10 +42,8 @@ pub(crate) fn activate_refusal(error: anyhow::Error) -> anyhow::Error {
 
 /// Register a session as an SSH remote in Zed's `settings.json`.
 ///
-/// Zed drives its own `ssh` for remote projects, so the entry has to carry the
-/// whole transport in `args`: the `ProxyCommand` onto the daemon socket, the
-/// session selector, and the host-key options. See [`zed`] for why each is
-/// there and how the upsert identifies an existing entry.
+/// Zed drives its own `ssh` for remote projects, so the entry carries the whole transport in
+/// `args`. See [`zed`] for the details.
 pub async fn cmd_session_setup_zed(
     global: &GlobalArgs,
     args: SetupZedArgs,
@@ -61,10 +56,8 @@ pub async fn cmd_session_setup_zed(
     let mut daemon_client = client::Client::connect(&sock)
         .await
         .context("Failed to connect to minimald")?;
-    // Gated: the record read here is baked into Zed's settings.json and
-    // outlives the command, so it must not be sourced from a daemon the
-    // operator is about to restart onto another build. The daemon names its
-    // build on the lookup's own reply.
+    // Gated: the record is baked into Zed's settings.json and outlives the command, so it must
+    // not come from a daemon the operator is about to restart onto another build.
     let record = resolve_session_version_gated(&mut daemon_client, &args.session).await?;
 
     // Pin the socket explicitly rather than leaning on `min proxy`'s own
@@ -77,9 +70,7 @@ pub async fn cmd_session_setup_zed(
         minimal_client::attach::shell_quote(&sock.display().to_string()),
     );
 
-    // Same host identity as attach: the alias the daemon keyed its
-    // known_hosts entry on, derived from the socket path so the two
-    // cannot disagree.
+    // Same host identity as attach, derived from the socket path so the two cannot disagree.
     let host = sock
         .parent()
         .and_then(paths::ssh_host_alias)
@@ -158,7 +149,7 @@ pub async fn cmd_session_setup_zed(
 mod tests {
     use super::activate_refusal;
 
-    /// NET-144: the daemon's refusal reaches the person as its own text,
+    /// The daemon's refusal reaches the person as its own text,
     /// with the port and the holder named, whatever context the
     /// activation wrapped around it on the way up.
     #[test]

@@ -1,8 +1,8 @@
-//! The filter a type noun puts on a `min box` verb (BCLI-030).
+//! The filter a type noun puts on a `min box` verb.
 
 /// Which entries and boxes a command sees. `min box` sees every one. A type
 /// noun, `min session` or `min task`, sees those whose type's built-in root
-/// is the noun (BOX-059). The command line sets the filter from the noun
+/// is the noun. The command line sets the filter from the noun
 /// typed, and each lookup applies it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TypeFilter {

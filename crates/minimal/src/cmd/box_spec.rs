@@ -1,16 +1,6 @@
-//! `min box spec`: what a box is created from.
-//!
-//! With no argument it shows what a project's box gets from the local Box
-//! Egress Proxy (BEP-038). It prints the proxy's root CA fingerprint, each
-//! broker grant with its upstream hosts and the `full` marker, each store
-//! reference, the resolved steering mode, and the `quic443` stance when it
-//! lets HTTP/3 past the proxy. The rows come from [`render`], which is pure.
-//!
-//! With an argument that names an entry of the project, it shows the
-//! entry's expanded spec, with the layer that set each value (BCLI-021).
-//! Else the argument is a box address, and it shows the spec stored for
-//! that box (BCLI-022). Every section of the spec shows, whether or not
-//! the host enforces it (BCLI-023).
+//! `min box spec`: the Box Egress Proxy rows of a project, the expanded spec of a project entry
+//! with the layer that set each value, or the spec stored for a box. Every section of the spec
+//! shows, whether or not the host enforces it. The proxy rows come from [`render`], which is pure.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -25,41 +15,27 @@ use boxes::core::bep::{
 use crate::output::ObjectType;
 use crate::{BoxSpecArgs, BoxSpecOutputFormat, GlobalArgs};
 
-/// What [`render`] reads.
 pub(crate) struct SpecInputs<'a> {
-    /// The SHA-256 fingerprint of the proxy's root certificate, as colon
-    /// separated hex pairs, or `None` when the proxy has not published it.
+    /// SHA-256 fingerprint of the proxy's root certificate as colon separated hex pairs, or `None`
+    /// when the proxy has not published it.
     pub root_fingerprint: Option<&'a str>,
-    /// The `network.bep` table of the expanded box entry, with
-    /// `[defaults.network.bep]` and the entry's own table merged in.
+    /// The `network.bep` table of the expanded entry, with `[defaults.network.bep]` merged in.
     pub bep: &'a BepSettings,
-    /// The `network.quic443` of the expanded box entry, `None` when not
-    /// declared.
     pub quic443: Option<Quic443>,
-    /// The `secrets` table of the expanded box entry.
     pub secrets: &'a SecretGrants,
-    /// Whether the client configuration sets the full-breadth
-    /// acknowledgement.
+    /// Whether the client configuration sets the full-breadth acknowledgement.
     pub acknowledged: bool,
-    /// The box's network mode, from `min box spec --network`, the same
-    /// mode `min session activate --network` gives the box it creates.
     pub network: boxes::NetworkMode,
-    /// The box's effective egress, as `min box start` sends it in the
-    /// create request: the project's egress with the egress flags applied.
-    /// `None` when neither declares egress.
+    /// The effective egress `min box start` sends: the project's egress with the egress flags
+    /// applied. `None` when neither declares egress.
     pub egress: Option<&'a boxes::EgressPolicy>,
-    /// Whether this host resolves the box's steered names, the same host
-    /// fact the box's creation reads (BEP-017, BEP-081):
-    /// `host_resolves_box_names` for this host and [`Self::network`]. On a
-    /// VM host it is true for `own_ip` and for `host_ip`.
+    /// Whether this host resolves the box's steered names, as `host_resolves_box_names` answers
+    /// for this host and [`Self::network`]. On a VM host it is true for `own_ip` and `host_ip`.
     pub box_zone_resolver: bool,
-    /// The GitHub module's upstream hosts.
     pub github_hosts: &'a [&'a str],
-    /// The client's `[secret-store-rules]`, merged and with refused rules
-    /// left out.
+    /// The client's `[secret-store-rules]`, merged and with refused rules left out.
     pub store_rules: &'a StoreRules,
-    /// The minimal.toml tables that set [`Self::secrets`] and
-    /// [`Self::bep`], which a refusal names.
+    /// The minimal.toml tables that set `secrets` and `bep`, which a refusal names.
     pub tables: BepTables<'a>,
 }
 
@@ -68,16 +44,10 @@ pub(crate) struct SpecInputs<'a> {
 /// # Errors
 ///
 /// [`boxes::core::bep::ActivationRefused`] (exit 3) with every refusal that `min box start`
-/// gives for the same spec, network, egress and host, then the store
-/// reference refusals of the start (BEP-034, BEP-036), and the writer's
-/// error.
+/// gives for the same inputs, then its store reference refusals, and the writer's error.
 pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> anyhow::Result<()> {
-    // BEP-057: every host is un-enrolled today.
-    // #2445: the preview runs the whole check that the start runs, with the
-    // same network, egress and host facts, so every refusal of the start
-    // is a refusal here, with exit 3.
-    // BEP-017: the resolver fact is the one creation reads, so the two
-    // agree.
+    // The preview runs the whole check that the start runs, with the same network, egress and
+    // host facts, so every refusal of the start is a refusal here, with exit 3.
     let host = HostFacts {
         full_breadth_acknowledged: inputs.acknowledged,
         box_zone_resolver: inputs.box_zone_resolver,
@@ -91,9 +61,8 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
         tables: inputs.tables,
     };
     check_activation(&spec, host, inputs.github_hosts)?;
-    // BEP-034, BEP-036: the start then checks each store reference against
-    // the deny set and the egress, so the preview does the same, in the
-    // same order.
+    // The start then checks each store reference against the deny set and the egress, in this
+    // order.
     let module_hosts = crate::config::store_module_hosts();
     check_store_references(
         inputs.secrets,
@@ -113,8 +82,7 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
     }
 
     match inputs.root_fingerprint {
-        // #2446: the fingerprint of the published root certificate, in the
-        // form `openssl x509 -noout -fingerprint -sha256` prints for it.
+        // The form `openssl x509 -noout -fingerprint -sha256` prints.
         Some(fingerprint) => writeln!(out, "root CA  certificate SHA256:{fingerprint}")?,
         None => writeln!(
             out,
@@ -133,7 +101,8 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
                 .map(String::as_str)
                 .filter(|scope| scope.starts_with("github:"))
                 .collect();
-            // An un-enrolled host mints every GitHub member `full` (BEP-005).
+            // Every host is un-enrolled (`HostFacts::LOCAL`), and an un-enrolled host mints every
+            // GitHub member `full`.
             writeln!(
                 out,
                 "grant  {}  full  {name}  hosts {}",
@@ -151,8 +120,7 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
         }
     }
     for reference in store_references(inputs.secrets) {
-        // BEP-038, BEP-063: the authorities the matching rule registers
-        // are the authorities the store handle carries.
+        // The authorities the matching rule registers are the ones the store handle carries.
         // A deny rule never redeems the reference, whatever authorities it
         // keeps, so the row says it is denied and lists no authorities.
         let item = reference.item();
@@ -177,8 +145,7 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
 
     let steering = inputs.bep.resolved_steering();
     writeln!(out, "steering  {}", steering.word())?;
-    // Networking §5.4: steering `off` with a GitHub grant is a warning, not
-    // a refusal, so the exit stays 0.
+    // Steering `off` with a GitHub grant is a warning, not a refusal, so the exit stays 0.
     if steering == Steering::Off {
         let grants: Vec<String> = inputs
             .secrets
@@ -200,13 +167,10 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
     Ok(())
 }
 
-/// `~/.minimal/bep/identity.json`, where the proxy publishes its keys.
 fn identity_path() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".minimal/bep/identity.json"))
 }
 
-/// The published root certificate's fingerprint, or `None` with a debug
-/// line saying why.
 pub(crate) fn root_fingerprint(path: Option<&Path>) -> Option<String> {
     let path = path?;
     match bep::publish::Identity::read(path)
@@ -220,11 +184,7 @@ pub(crate) fn root_fingerprint(path: Option<&Path>) -> Option<String> {
     }
 }
 
-/// `min box spec [<entry>|<box>]`: with no argument, the Box Egress Proxy
-/// rows of the project that `--repo-dir` names, else the current one
-/// (BEP-038). With an argument, the expanded spec of that entry of the
-/// project (BCLI-021), else the spec stored for the box it addresses
-/// (BCLI-022). The argument is never read as a directory.
+/// `min box spec [<entry>|<box>]`, written to stdout. The argument is never read as a directory.
 pub(crate) async fn cmd_box_spec(global: &GlobalArgs, args: BoxSpecArgs) -> anyhow::Result<()> {
     let mut out = Vec::new();
     box_spec_to(global, args, true, &mut out).await?;
@@ -259,16 +219,13 @@ pub(crate) async fn box_spec_to(
         )
 }
 
-/// The refusal of `min box spec` when the project's `minimal.toml` does
-/// not load. The command exits 3, the exit code of an invalid project file.
+/// The refusal of `min box spec` when the project's `minimal.toml` does not load.
 #[derive(Debug)]
 pub struct SpecFileInvalid {
-    /// Why the file did not load.
     pub error: mfile::Error,
 }
 
 impl SpecFileInvalid {
-    /// The exit code of the refusal.
     pub const EXIT_CODE: u8 = 3;
 }
 
@@ -305,7 +262,7 @@ pub(crate) async fn spec_name_reaches_no_box_off_executor(global: &GlobalArgs, n
 
 /// Whether `min box spec <name>`, run here, would not read the stored spec
 /// of the box named `name`: an entry of the project here has that name, so
-/// the command shows the entry (BCLI-022), or the project file here does not
+/// the command shows the entry, or the project file here does not
 /// load, so a name refuses. A box id reaches the box in either case.
 pub(crate) fn spec_name_reaches_no_box(global: &GlobalArgs, name: &str) -> bool {
     let project = global
@@ -341,7 +298,7 @@ async fn box_spec_render(
     out: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
     let Some(target) = args.target.clone() else {
-        // BCLI-021: the project form keeps only `--network`.
+        // The project form takes only `--network`.
         if let Some(flag) = given_override_flags(&args, false).first() {
             return Err(spec_flag_refusal(flag, "the project's proxy rows", "min box spec").into());
         }
@@ -396,7 +353,7 @@ async fn box_spec_render(
             };
         }
     };
-    // BCLI-022: an entry of the project first, else a box address.
+    // An entry of the project first, else a box address.
     let is_entry = entries.iter().any(|entry| entry.name == target)
         || (target == mfile::entry::DEFAULT_ENTRY_NAME
             && super::box_verbs::pick_start_entry(
@@ -491,8 +448,6 @@ fn project_file_bytes(project: &Path) -> anyhow::Result<Option<(PathBuf, Vec<u8>
     Ok(Some((root.to_path_buf(), bytes)))
 }
 
-/// `min box spec` with no argument: the Box Egress Proxy rows of the
-/// project (BEP-038).
 fn project_rows(global: &GlobalArgs, args: &BoxSpecArgs, out: &mut Vec<u8>) -> anyhow::Result<()> {
     let project = global
         .repo_dir
@@ -569,12 +524,9 @@ fn project_rows(global: &GlobalArgs, args: &BoxSpecArgs, out: &mut Vec<u8>) -> a
     )
 }
 
-/// The `network.bep`, `secrets` and `network.quic443` of an entry with an
-/// empty body of the `session` Box Type. The entry expands as `min box
-/// start` expands a picked entry: over `[defaults]`, `[defaults.session]`
-/// and the layers of the `session` type chain (BOX-048, BOX-064). Bare
-/// `min box spec` reads these when the project has no single session entry
-/// to expand.
+/// The `network.bep`, `secrets` and `network.quic443` of an empty-body entry of the `session` Box
+/// Type, expanded as `min box start` expands a picked entry. Bare `min box spec` reads these when
+/// the project has no single session entry.
 fn session_defaults_rows(
     project: &camino::Utf8Path,
 ) -> anyhow::Result<(BepSettings, SecretGrants, Option<Quic443>)> {
@@ -652,7 +604,7 @@ fn session_defaults_egress(project: &Path) -> anyhow::Result<crate::ProjectEgres
 /// The network mode and the effective egress that `min box start` gives
 /// the session box of `project`, with `--network` from `args`. The same
 /// helpers as the start resolve them, so the start and the preview check
-/// the grants against the same facts (#2445).
+/// the grants against the same facts.
 ///
 /// # Errors
 ///
@@ -670,7 +622,7 @@ fn project_network(
     let mut project_egress = match super::box_verbs::project_egress(project, None) {
         Ok(project_egress) => project_egress,
         // The bare form is read-only and never refuses for the session
-        // entry pick (D3598). With several session entries and no
+        // entry pick. With several session entries and no
         // `default`, it previews the egress of the empty-body session entry
         // that `session_defaults_rows` reads the grants from, so the check
         // sees the `[defaults.network]` and `[defaults.session.network]`
@@ -706,7 +658,7 @@ fn project_network(
     Ok((network.into(), policy.egress))
 }
 
-/// Writes the Box Egress Proxy rows for `secrets` (BEP-038) to `out`, for
+/// Writes the Box Egress Proxy rows for `secrets` to `out`, for
 /// a box of `network` with `egress` on this host. `read_rules` holds the client's
 /// `[secret-store-rules]` when the caller already read them, and the rows
 /// then do not read them again. `tables` holds the minimal.toml tables
@@ -723,7 +675,7 @@ fn proxy_rows(
     read_rules: Option<&StoreRules>,
     out: &mut dyn std::io::Write,
 ) -> anyhow::Result<()> {
-    // BEP-057: the client configuration is read only when a grant needs the
+    // The client configuration is read only when a grant needs the
     // acknowledgement, as the start reads it, so an entry with no narrow
     // grant never depends on config.toml.
     let acknowledged = secrets.values().any(SecretGrant::is_narrower_than_full)
@@ -762,14 +714,11 @@ fn proxy_rows(
     )
 }
 
-/// The network and the host fact the preview reads, for a host of `kind`:
-/// the box's `--network` mode, and whether the host resolves that box's
-/// steered names: the switch's DNS gate for `own_ip`, and the box's own
-/// steering answerer for `host_ip` (BEP-081). Creation reads the same fact
-/// for the same mode, so `min box spec --network <mode>` refuses what `min
-/// session activate --network <mode>` refuses. The preview itself reads
-/// the network through [`project_network`], which also applies the
-/// project's `network.mode`. The tests keep this form to check the flag.
+/// The network and the host fact the preview reads, for a host of `kind`: the box's `--network`
+/// mode, and whether the host resolves that box's steered names. Creation reads the same fact, so
+/// `min box spec --network <mode>` refuses what `min session activate --network <mode>` refuses.
+/// The preview itself reads the network through [`project_network`]. The tests use this form to
+/// check the flag.
 #[cfg(test)]
 pub(crate) fn preview_host(
     kind: paths::HostKind,
@@ -810,7 +759,7 @@ fn origin_label(origin: &mfile::expand::Origin, entry: &mfile::entry::BoxEntry) 
 }
 
 /// Where a refusal tells the person to edit `key` of `entry`'s expansion,
-/// with its minimal.toml table at `path` (BCLI-021). A value from
+/// with its minimal.toml table at `path`. A value from
 /// `[defaults]` or `[defaults.<type>]` names that table. A value from a
 /// selected loadout names that loadout, or "a selected loadout" when the
 /// report does not record which one. A value from a flag names the
@@ -827,7 +776,7 @@ pub(crate) fn setting_table(
 ) -> String {
     use mfile::expand::{Layer, ValueOrigin};
     let box_type = entry.box_type.as_deref().unwrap_or(boxes::SESSION_BOX_TYPE);
-    // A key below `network` has its own layer (gominimal/arch#188).
+    // A key below `network` has its own layer.
     let origin = match key.strip_prefix("network.") {
         Some(sub) => report.network.get(sub),
         None => match report.values.get(key) {
@@ -938,7 +887,7 @@ fn store_reference_ids(spec: &toml::Table) -> Vec<(String, String)> {
 }
 
 /// The client's `[secret-store-rules]` as expansion writes them into a
-/// store reference (BOX-071): each rule's `authorities`, and its `header`,
+/// store reference: each rule's `authorities`, and its `header`,
 /// `prefix` and `basic_auth` as `inject`, as the rule sets them.
 pub(crate) fn expansion_store_rules(
     rules: &StoreRules,
@@ -965,7 +914,7 @@ pub(crate) fn expansion_store_rules(
         .collect()
 }
 
-/// Expands `entry` over `layers` as a create sends it (BOX-071). When the
+/// Expands `entry` over `layers` as a create sends it. When the
 /// expanded spec has a `source = "store"` reference and `global` is given,
 /// the client's `[secret-store-rules]` are read once, set as
 /// [`mfile::expand::Layers::store_rules`], and the entry expands again, so
@@ -1005,31 +954,27 @@ pub(crate) fn expand_with_store_rules(
 }
 
 /// Something a selected loadout brought that the box left out, with the
-/// reason (BCLI-088).
+/// reason.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct LeftOut {
-    /// The loadout that brought it.
     loadout: String,
     /// What was left out: a service, or the loadout's egress lists.
     what: String,
-    /// Why the box left it out.
     reason: String,
 }
 
-/// An entry's expanded spec, the source of each value, and the proxy rows
-/// of an entry with a credentialed upstream.
 struct EntrySpec {
     entry: String,
     box_type: String,
     spec: toml::Table,
     sources: std::collections::BTreeMap<String, Vec<String>>,
-    /// The principal beside each value (BOX-238, BCLI-085), by the key
+    /// The principal beside each value, by the key
     /// `sources` uses: the project by its root, or the loadout by its name.
     /// A value from `[upstream]`, a built-in type's defaults or a flag has
     /// none.
     principals: std::collections::BTreeMap<String, Vec<mfile::expand::Principal>>,
-    /// What a selected loadout brought that the box left out, and why
-    /// (BOX-241, BCLI-088). The spec holds none of it.
+    /// What a selected loadout brought that the box left out, and why.
+    /// The spec holds none of it.
     left_out: Vec<LeftOut>,
     proxy_rows: Vec<String>,
     /// The names of the loadouts `min box start` selects for the entry, in
@@ -1037,9 +982,9 @@ struct EntrySpec {
     /// box, which selects no loadout.
     loadouts: Option<Vec<String>>,
     /// The expander's warnings about `env_vars` names that look like a
-    /// secret's (BOX-231). Only `min box spec` prints them (BCLI-084).
+    /// secret's. Only `min box spec` prints them.
     secret_name_warnings: Vec<mfile::expand::SecretNameWarning>,
-    /// The hints for a selected loadout's 0.7 keys (#3971) that a machine
+    /// The hints for a selected loadout's 0.7 keys that a machine
     /// `-o` format holds until the spec renders. Empty in the TOML format,
     /// which prints them as it reads the loadouts.
     held_hints: Vec<String>,
@@ -1051,8 +996,6 @@ struct EntrySpec {
     ca_warnings: Vec<String>,
 }
 
-/// `min box spec <entry>` (BCLI-021): the entry's expanded spec in the
-/// `-o` format, with the layer that set each value.
 fn entry_spec(
     global: &GlobalArgs,
     project: &Path,
@@ -1120,8 +1063,6 @@ fn entry_spec(
                 serde_json_lenient::to_value(&rendered.sources)
                     .context("Cannot encode the sources")?,
             );
-            // BCLI-085: the principal beside each value, by the key of
-            // `sources`.
             let principals: std::collections::BTreeMap<_, Vec<serde_json_lenient::Value>> =
                 rendered
                     .principals
@@ -1144,7 +1085,6 @@ fn entry_spec(
                         (key.clone(), list)
                     })
                     .collect();
-            // BCLI-088: what a loadout brought that the box left out, and why.
             doc.insert(
                 "left_out".to_owned(),
                 serde_json_lenient::to_value(&rendered.left_out)
@@ -1173,8 +1113,8 @@ fn entry_spec(
         }
     }
     mfile::print_diagnostics(None, None, &rendered.held_hints);
-    // BCLI-084, BOX-231: each warning goes to stderr, so stdout stays the
-    // spec in every `-o` format. No other command prints them.
+    // Each warning goes to stderr, so stdout stays the spec in every `-o` format. No other
+    // command prints them.
     for warning in &rendered.secret_name_warnings {
         eprintln!("warning: {warning}");
     }
@@ -1191,7 +1131,7 @@ fn entry_spec(
     Ok(())
 }
 
-/// The loadout hints (#3971) that `min box spec` prints as it reads the
+/// The loadout hints that `min box spec` prints as it reads the
 /// loadouts, and the ones it holds until the spec renders. The TOML format
 /// prints them at once, as the start does. A machine `-o` format holds
 /// them, so a failure puts no plain line on stderr.
@@ -1250,12 +1190,10 @@ fn expand_entry(
         .clone()
         .unwrap_or_else(|| boxes::SESSION_BOX_TYPE.to_owned());
     let overrides = &args.overrides;
-    // The box's loadout mode, read before any loadout as the start reads
-    // it, for a task entry too. A sealed box selects no loadout (BOX-171,
-    // BOX-173). Then the loadouts `min box start` or `min task run`
-    // selects, read from the same client config, before the expansion as
-    // the start reads them. A missing or malformed loadout fails here as
-    // it fails the start. `--no-loadouts` selects none (BCLI-075).
+    // The loadout mode and then the loadouts are read before the expansion, as `min box start`
+    // and `min task run` read them, for a task entry too. A sealed box selects no loadout, and
+    // `--no-loadouts` selects none. A missing or malformed loadout fails here as it fails the
+    // start.
     let loadout_mode = crate::loadouts::entry_loadout_gate(Some(&bytes), entry, &overrides.loadout)
         .map_err(invalid)?;
     let cfg = crate::config::read_client_config(global)?;
@@ -1280,13 +1218,13 @@ fn expand_entry(
         }
         Err(error) => error,
     })?;
-    // #3971: the hints for a loadout's 0.7 keys print as the start prints
+    // The hints for a loadout's 0.7 keys print as the start prints
     // them, on stderr, beside minimal.toml's legacy-table hints. A machine
     // `-o` format keeps stderr free of plain lines on a failure, so it holds
     // them until the spec renders, and a failure drops them.
     let (now, held_hints) = split_hints(args.output, &active.legacy_hints);
     mfile::print_diagnostics(None, None, &now);
-    // BOX-172: a loadout that sets `loadout_mode` fails the start, so it
+    // A loadout that sets `loadout_mode` fails the start, so it
     // fails the spec the same way.
     if let Some(loadout) = active.loadouts.iter().find(|l| l.sets_loadout_mode()) {
         return Err(invalid(mfile::Error::LoadoutSetsLoadoutMode {
@@ -1294,14 +1232,11 @@ fn expand_entry(
         })
         .into());
     }
-    // BCLI-077, BOX-064, BOX-183: each selected loadout is a layer of the
-    // expansion, with the user policy's var `ignore` list applied, as
-    // `min box start` builds its selected-loadouts layer. BOX-207: a
-    // variable name that is not POSIX-shaped, a 0.7 key's included, fails
-    // the start, so it fails the spec the same way.
-    // BOX-244, BCLI-088: the facts that decide whether a loadout's service
-    // fits the box are the creation's, so the render shows what a creation
-    // does. The network mode is the one a creation would settle on.
+    // Each selected loadout is a layer of the expansion, with the user policy's var `ignore` list
+    // applied, as `min box start` builds its selected-loadouts layer. A variable name that is not
+    // POSIX-shaped, a 0.7 key's included, fails the start, so it fails the spec the same way.
+    // The facts that decide whether a loadout's service fits the box are the creation's, and the
+    // network mode is the one a creation would settle on.
     let entry_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
     let early_mode: boxes::NetworkMode = match overrides.network {
         Some(flag) => flag.into(),
@@ -1330,7 +1265,7 @@ fn expand_entry(
         super::box_verbs::selected_need_native_store(&selected),
         &super::box_verbs::ProxyHost::this_host(),
     );
-    // BEP-104: the GitHub service of the box's own `uses` or a loadout's
+    // The GitHub service of the box's own `uses` or a loadout's
     // gives a grant only where the creation would, so the render shows what
     // a creation does.
     let uses: Vec<String> = entry_egress
@@ -1344,7 +1279,7 @@ fn expand_entry(
         Some(uses.as_slice()),
         &bep::signin::HostKeychain,
     );
-    // BEP-108: a rule that decides the sign-in for the project decides a
+    // A rule that decides the sign-in for the project decides a
     // loadout's GitHub grant in the render too. An undecided sign-in renders
     // as approved, because a start at a terminal asks for it.
     let mut approve = |_: &crate::credential_approval::Question| -> anyhow::Result<_> {
@@ -1378,10 +1313,9 @@ fn expand_entry(
             .map(|loadout| loadout.name().as_ref().to_owned())
             .collect(),
     );
-    // BOX-064, BOX-179: as `min box start` expands the whole spec, with
-    // the type chain's layers, so the loadout gate opens as the start's
-    // gate did, and with this process's value of each `inherit` name
-    // (BOX-183, BOX-184).
+    // The whole spec expands as `min box start` expands it, with the type chain's layers, so the
+    // loadout gate opens as the start's gate did, and with this process's value of each `inherit`
+    // name.
     layers.loadouts = loadout_layers;
     layers.service_facts = selected.service_facts;
     (layers.type_defaults, layers.type_constraints) = crate::entry_type_layers(&doc, entry);
@@ -1389,7 +1323,7 @@ fn expand_entry(
         .into_iter()
         .filter_map(|name| std::env::var(&name).ok().map(|value| (name, value)))
         .collect();
-    // BOX-071: the client's `[secret-store-rules]` write each store
+    // The client's `[secret-store-rules]` write each store
     // reference's `authorities` and `inject` into the expanded spec, as the
     // create writes them into the spec it sends. They are read once, only
     // for a spec with a store reference, and the proxy rows below use the
@@ -1428,7 +1362,7 @@ fn expand_entry(
     for (key, origin) in &expansion.report.values {
         sources.insert(key.clone(), origin_labels(origin, entry));
     }
-    // BCLI-077, BOX-180: each variable of `env_vars` names the one layer
+    // Each variable of `env_vars` names the one layer
     // whose value the merge kept, a selected loadout included.
     for (name, origin) in &expansion.report.env_vars {
         sources.insert(
@@ -1436,7 +1370,7 @@ fn expand_entry(
             vec![origin_label(origin, entry)],
         );
     }
-    // BCLI-076: with `--no-hooks` the spec carries no lifecycle hook, from
+    // With `--no-hooks` the spec carries no lifecycle hook, from
     // the project or from a loadout, as the start's stored spec does.
     if overrides.other.no_hooks {
         spec.remove("lifecycle_hooks");
@@ -1444,7 +1378,7 @@ fn expand_entry(
         principals
             .retain(|key, _| key != "lifecycle_hooks" && !key.starts_with("lifecycle_hooks."));
     }
-    // gominimal/arch#188: `network` merges by key, so each key below it
+    // `network` merges by key, so each key below it
     // names its own layer, and `network` names every layer that set one of
     // them, in layer order.
     let network_origins = network_sources(&expansion.report, entry);
@@ -1472,7 +1406,7 @@ fn expand_entry(
             }
         }
     }
-    // BCLI-021: the network that `min box start` sends with the same
+    // The network that `min box start` sends with the same
     // flags, from the functions it calls.
     let network_label = sources.get("network").cloned();
     let network_source = |key: &str| network_origins.get(key).cloned().unwrap_or_default();
@@ -1485,13 +1419,13 @@ fn expand_entry(
         activate.egress.clone_from(&overrides.egress);
         let (port_mappings, flags) = super::box_verbs::flag_network_overrides(&activate)?;
         let mut project_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
-        // gominimal/arch#200: as the start does, `--network none` drops the
+        // As the start does, `--network none` drops the
         // entry's `network.egress` and `network.ingress`.
         none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
             &mut project_egress,
             overrides.network,
         );
-        // #3238: as `min box start` sends them, the entry's `network.mode`
+        // As `min box start` sends them, the entry's `network.mode`
         // applies when no `--network` replaces it, and each `--ingress` adds
         // a mapping after the entry's `network.ingress`.
         let file_ingress = project_egress.ingress.take();
@@ -1519,14 +1453,14 @@ fn expand_entry(
             flags,
             activate.egress.deny_all_egress,
         );
-        // gominimal/arch#209: as `min box start` resolves them.
+        // As `min box start` resolves them.
         super::box_verbs::resolve_services(
             &project_egress.uses,
             mode,
             activate.egress.deny_all_egress,
             &mut egress,
         );
-        // BOX-240, BOX-241: what the selected loadouts bring, as the start
+        // What the selected loadouts bring, as the start
         // joins it after the box's own `uses`.
         super::box_verbs::resolve_loadout_network(
             &loadout_network,
@@ -1550,7 +1484,6 @@ fn expand_entry(
             project_egress.uses_layer,
         )
     };
-    // BCLI-088: what a loadout brought and the box left out, with the reason.
     let mut left_out: Vec<LeftOut> = loadout_services
         .iter()
         .filter_map(|service| {
@@ -1588,7 +1521,7 @@ fn expand_entry(
         .and_then(toml::Value::as_table)
         .cloned()
         .unwrap_or_default();
-    // gominimal/arch#209: a service's name is never in the spec. What it
+    // A service's name is never in the spec. What it
     // resolved to is in `network.egress`, with its source.
     network.remove("uses");
     sources.remove("network.uses");
@@ -1610,7 +1543,7 @@ fn expand_entry(
             if egress_flagged {
                 source.push(COMMAND_LINE.to_owned());
             }
-            // gominimal/arch#209: each name a service added, with the
+            // Each name a service added, with the
             // service and the table that named it in `uses`.
             let named_in = uses_layer.as_deref().unwrap_or(mfile::MFILE_NAME);
             let uses_principals = principals.get("network.uses").cloned().unwrap_or_default();
@@ -1622,7 +1555,6 @@ fn expand_entry(
                         None => uses_principals.clone(),
                     },
                 );
-                // BCLI-088: a host a loadout's service added names the loadout.
                 let label = match &added.loadout {
                     Some(loadout) => format!(
                         "the service {}, which the loadout {loadout} names",
@@ -1638,7 +1570,6 @@ fn expand_entry(
                     vec![label],
                 );
             }
-            // BCLI-088: each host and subnet a loadout's own lists added.
             for item in &loadout_items {
                 principals.insert(
                     format!("network.egress.{}[{}]", item.list, item.value),
@@ -1702,14 +1633,14 @@ fn expand_entry(
             }
         }
     }
-    // #2445: every session entry runs the start's whole check, with or
-    // without a grant, so a refusal of the start (BEP-010 needs no grant) is
+    // Every session entry runs the start's whole check, with or
+    // without a grant, so a refusal of the start is
     // a refusal here. `min task run` makes no such check, so a task entry is
-    // checked only for a credentialed grant, as before. Only a credentialed
+    // checked only for a credentialed grant. Only a credentialed
     // grant prints rows.
-    // BCLI-088: each grant names the layer, the loadout or the service that
+    // Each grant names the layer, the loadout or the service that
     // asked for it, and whether the project is approved, undecided or denied
-    // for its credential, by the tables that decide a creation (BEP-107).
+    // for its credential, by the tables that decide a creation.
     {
         use boxes::credential_rules::{CredentialAction, Table, decide};
         let uses_label = uses_layer.as_deref().unwrap_or(mfile::MFILE_NAME);
@@ -1828,14 +1759,10 @@ fn expand_entry(
     })
 }
 
-/// The refusal of `min box spec <box>` for a box created before Minimal
-/// 0.8, which has no stored spec. It names the box by its name, else its
-/// id, and gives the entry form of `min box spec` in the box's project:
-/// that form reads the entry from the project's `minimal.toml`, wherever
-/// the command runs, because `-C` names the project. Only a box whose
-/// entry is the session entry `default` is told that recreating it stores
-/// its spec: a box `min task run` creates for an interactive task stores
-/// none.
+/// The refusal of `min box spec <box>` for a box created before Minimal 0.8, which has no stored
+/// spec. The entry form it gives names the box's project with `-C`, so it works wherever it runs.
+/// Only a box whose entry is the session entry `default` is told that recreating it stores its
+/// spec, because a box `min task run` creates for an interactive task stores none.
 fn no_spec_before_0_8(record: &boxes::Record) -> String {
     let name = record.name.clone().unwrap_or_else(|| record.id.to_string());
     let entry = record
@@ -1856,8 +1783,6 @@ fn no_spec_before_0_8(record: &boxes::Record) -> String {
     )
 }
 
-/// `min box spec <box>` (BCLI-022): the spec stored for the box that
-/// `target` addresses, in `format`.
 async fn box_spec(
     global: &GlobalArgs,
     target: &str,
@@ -1890,7 +1815,7 @@ async fn box_spec(
     };
     let Some(mut stored) = stored else {
         tracing::info!(verb = "box spec", box_id = %id, outcome = "no stored spec");
-        // #3936: a box that a release before 0.8 created has no stored
+        // A box that a release before 0.8 created has no stored
         // spec. Its refusal names the box and the entry form.
         if let Some(record) = super::box_verbs::stored_box_record(&mut client, id).await?
             && record.created_before_0_8
@@ -1913,7 +1838,7 @@ async fn box_spec(
     let mut text = Vec::new();
     match format {
         BoxSpecOutputFormat::Toml => {
-            // BCLI-022, BOX-227, BOX-228: the box's name comes from its
+            // The box's name comes from its
             // record, never from its spec, so a renamed box shows its new
             // name. `[box] name` is only the name the entry asked for.
             let Some(record) = super::box_verbs::stored_box_record(&mut client, id).await? else {
@@ -1941,7 +1866,6 @@ async fn box_spec(
                     one_line_string(requested)
                 )?;
             }
-            // BCLI-022, BOX-179: each stored hook, with who declared it.
             if let Some(toml::Value::Array(hooks)) = spec.get("lifecycle_hooks") {
                 write_hook_list(hooks, &mut text)?;
             }
@@ -2126,7 +2050,7 @@ fn write_toml(
             .iter()
             .filter(|(path, _)| *path == key || path.starts_with(&prefix))
         {
-            // BCLI-088: an approval state is not a source, so it reads as
+            // An approval state is not a source, so it reads as
             // the state and not as "from" it.
             if path.ends_with(".approval") {
                 writeln!(out, "# {path}: {}", labels.join(", "))?;
@@ -2144,7 +2068,6 @@ fn write_toml(
     Ok(())
 }
 
-/// Writes `doc` as JSON or YAML.
 fn write_document(
     doc: &serde_json_lenient::Value,
     format: BoxSpecOutputFormat,
@@ -2190,7 +2113,6 @@ fn yaml_string(text: &str) -> String {
     }
 }
 
-/// Writes `value` as block YAML at `indent` spaces into `out`.
 fn write_yaml(value: &serde_json_lenient::Value, indent: usize, out: &mut String) {
     use serde_json_lenient::Value;
     let pad = " ".repeat(indent);
@@ -2237,7 +2159,7 @@ fn write_yaml(value: &serde_json_lenient::Value, indent: usize, out: &mut String
 }
 
 /// `facts` with the GitHub grant of `uses`, the box's own and its loadouts',
-/// decided as the creation decides it (BEP-104). An entry whose `uses` was
+/// decided as the creation decides it. An entry whose `uses` was
 /// not read takes no GitHub grant, and `keychain` is then not read.
 fn own_uses_facts(
     facts: mfile::expand::ServiceFacts,
@@ -2258,8 +2180,6 @@ mod tests {
     use super::*;
     use boxes::core::bep::{ActivationRefused, BepRefusal, GrantSource};
 
-    // BEP-104: the render takes the GitHub grant of the box's own `uses` as
-    // the creation does. With a sign-in held, any entry takes it.
     #[test]
     fn own_uses_facts_give_the_github_grant_of_the_uses() {
         use bep::signin::{Completed, Flow, Material, MemoryKeychain, store_sign_in};
@@ -2285,9 +2205,6 @@ mod tests {
         assert!(!own_uses_facts(facts, None, &keychain).github_grant);
     }
 
-    // #3971: `-o toml` prints a loadout's 0.7-key hints as it reads the
-    // loadouts, as the start does. `-o json` and `-o yaml` hold them until
-    // the spec renders, so a failure puts only its error on stderr.
     #[test]
     fn machine_formats_hold_the_loadout_hints() {
         let hints = vec!["hint: one".to_owned()];
@@ -2310,8 +2227,6 @@ mod tests {
         "codeload.github.com",
     ];
 
-    // BCLI-021: a value that a layer above the entry sets names that
-    // layer, because an edit to the entry's own table does not change it.
     #[test]
     fn setting_table_names_the_layer_above_the_entry() {
         use mfile::expand::{ExpansionReport, Layer, Origin, ValueOrigin};
@@ -2327,7 +2242,6 @@ mod tests {
         assert_eq!(table_for(Origin::loadout("gh")), "the loadout `gh`");
         assert_eq!(table_for(Origin::of(Layer::Loadouts)), "a selected loadout");
         assert_eq!(table_for(Origin::of(Layer::Overrides)), COMMAND_LINE);
-        // A layer below the entry names the entry's own table.
         assert_eq!(table_for(Origin::of(Layer::Entry)), "[tasks.ci.secrets]");
         assert_eq!(table_for(Origin::of(Layer::Upstream)), "[tasks.ci.secrets]");
         assert_eq!(table_for(Origin::of(Layer::Defaults)), "[defaults.secrets]");
@@ -2373,7 +2287,7 @@ mod tests {
     }
 
     /// An egress that admits every host of the GitHub set, so a GitHub
-    /// grant passes BEP-008.
+    /// grant passes the egress check.
     fn github_egress() -> boxes::EgressPolicy {
         boxes::EgressPolicy {
             allow_dns_hosts: Some(HOSTS.iter().map(|host| (*host).to_owned()).collect()),
@@ -2403,7 +2317,7 @@ mod tests {
                 secrets,
                 acknowledged,
                 // An own-address box on the VM host, whose switch resolves
-                // box names (BEP-017).
+                // box names.
                 network: boxes::NetworkMode::OwnIp,
                 egress: Some(&github_egress()),
                 box_zone_resolver: true,
@@ -2416,8 +2330,6 @@ mod tests {
         Ok(String::from_utf8(out).expect("utf-8"))
     }
 
-    /// BEP-038, BEP-063: a store reference prints the authorities its
-    /// matching rule registers, and only a rule for the same store matches.
     #[test]
     fn box_spec_lists_store_references_with_their_authorities() {
         let secrets =
@@ -2434,7 +2346,7 @@ mod tests {
             action: None,
         };
         // The egress admits the rule's authorities, so the start's store
-        // check (BEP-036) accepts the reference.
+        // check accepts the reference.
         let egress = boxes::EgressPolicy {
             allow_dns_hosts: Some(vec![
                 "api.anthropic.com".into(),
@@ -2474,7 +2386,6 @@ mod tests {
             "{text}"
         );
 
-        // A rule for another store does not match the reference.
         let other = StoreRules::from([("claude".to_string(), rule("vault"))]);
         let text = render_with(&other);
         assert!(
@@ -2484,7 +2395,6 @@ mod tests {
             "{text}"
         );
 
-        // A deny rule lists no authorities, even when it keeps some.
         let mut denied = rule("keychain");
         denied.action = Some(StoreAction::Deny);
         let text = render_with(&StoreRules::from([("claude".to_string(), denied)]));
@@ -2497,7 +2407,6 @@ mod tests {
         );
         assert!(!text.contains("api.anthropic.com"), "{text}");
 
-        // A rule with no store is a rule for the keychain.
         let mut native = rule("keychain");
         native.store = None;
         let text = render_with(&StoreRules::from([("claude".to_string(), native)]));
@@ -2506,7 +2415,6 @@ mod tests {
             "{text}"
         );
 
-        // A reference in another store names the store.
         let secrets = SecretGrants::from([("CLAUDE".to_string(), store_grant("vault", "claude"))]);
         let mut out = Vec::new();
         render(
@@ -2532,8 +2440,6 @@ mod tests {
             "{text}"
         );
 
-        // A broker scope is not a store reference. The preview refuses it,
-        // as box creation does.
         let secrets = SecretGrants::from([
             ("CLAUDE".to_string(), store_grant("vault", "claude")),
             ("OLD".to_string(), grant(&["claude"])),
@@ -2570,8 +2476,6 @@ mod tests {
         assert!(out.is_empty(), "no rows before the refusal");
     }
 
-    /// BEP-038: the root fingerprint, the upstream hosts per grant, the
-    /// steering mode and each store reference.
     #[test]
     fn box_spec_renders_ca_upstreams_steering_and_references() {
         let secrets = SecretGrants::from([
@@ -2589,8 +2493,6 @@ mod tests {
              quic443  allowed (HTTP/3 bypasses the proxy)\n"
         );
 
-        // No published root says so, and a project with no broker secret
-        // prints one line.
         let mut out = Vec::new();
         let bep = proxy_env();
         render(
@@ -2621,8 +2523,6 @@ mod tests {
             "This project declares no broker secret, so its box does not use the proxy.\n"
         );
 
-        // Networking §5.4: steering `off` with a GitHub grant writes one
-        // warning row after the `steering` row, and still renders.
         let off = BepSettings {
             steering: Some(Steering::Off),
             ..BepSettings::default()
@@ -2636,14 +2536,10 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches("warning  ").count(), 1, "{text}");
-        // `proxy_env` writes no warning.
         let text = rendered(&secrets, &proxy_env(), None, false).expect("renders");
         assert!(!text.contains("warning  "), "{text}");
     }
 
-    /// #2446, BEP-072: the root row is the fingerprint of the root
-    /// certificate the proxy published, read from its identity file. An
-    /// identity with no certificate reads as not published.
     #[test]
     fn box_spec_shows_the_root_certificate_fingerprint() {
         let der = b"0\x82\x01\x0a a root certificate's DER".to_vec();
@@ -2682,7 +2578,6 @@ mod tests {
         let first = text.lines().next().unwrap();
         assert_eq!(first, format!("root CA  certificate SHA256:{fingerprint}"));
         assert!(!text.contains("thumbprint"), "{text}");
-        // 32 bytes as uppercase hex pairs joined by colons.
         let hex = first.trim_start_matches("root CA  certificate SHA256:");
         assert_eq!(hex.split(':').count(), 32, "{hex}");
         assert!(
@@ -2693,13 +2588,11 @@ mod tests {
             "{hex}"
         );
 
-        // An identity with no certificate gives no fingerprint.
         identity.publish(&path).expect("publishes");
         assert_eq!(root_fingerprint(Some(&path)), None);
         assert_eq!(root_fingerprint(None), None);
     }
 
-    /// BEP-038: a `full` member is marked `full` beside its declared scope.
     #[test]
     fn box_spec_marks_full_breadth_member() {
         for scope in ["github:user-token", "github:repo:full"] {
@@ -2716,8 +2609,6 @@ mod tests {
         }
     }
 
-    /// BEP-038: the allowed stance is flagged whether `allow` was declared
-    /// or `auto` resolved to it, and a blocked stance prints no row.
     #[test]
     fn box_spec_flags_allowed_quic_stance_on_grant_box() {
         let secrets = SecretGrants::from([("GH_TOKEN".to_string(), grant(&["github:user-token"]))]);
@@ -2740,9 +2631,6 @@ mod tests {
         }
     }
 
-    /// BEP-057: with the acknowledgement in the client configuration, a
-    /// narrower grant renders `full` with the acknowledgement beside it.
-    /// Without it, `min box spec` refuses with exit 3.
     #[test]
     fn acknowledged_narrow_grant_renders_full() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2786,8 +2674,6 @@ mod tests {
         );
     }
 
-    /// #3936: `min box spec <box>` for a box created before Minimal 0.8
-    /// names the box and gives the entry form in the box's project.
     #[test]
     fn no_spec_before_0_8_names_the_box_and_the_entry_form() {
         let mut record: boxes::Record = serde_json_lenient::from_value(serde_json_lenient::json!({
@@ -2808,8 +2694,6 @@ mod tests {
              minimal.toml gives a new box from that entry. Recreating the box stores its spec."
         );
 
-        // No entry: a placeholder and no recreate sentence. No name: the
-        // id. A root with a space is quoted, so the command runs as written.
         record.entry = None;
         record.name = None;
         record.project_root = Some(paths::HostAbsPath::try_new("/home/dev/my app").unwrap());
@@ -2820,8 +2704,6 @@ mod tests {
              to see what the project's minimal.toml gives a new box from that entry."
         );
 
-        // A task's entry: no claim that recreating stores a spec, since an
-        // interactive task's box stores none.
         record.name = Some("task-check-all-9c1e".to_string());
         record.entry = Some("check_all".to_string());
         record.project_root = Some(paths::HostAbsPath::try_new("/home/dev/webapp").unwrap());
@@ -2833,9 +2715,6 @@ mod tests {
         );
     }
 
-    // BCLI-022: the box form lists the stored spec's `trusted_cas` and the
-    // `infrastructure_cas` its provider added, one comment line each, and
-    // a spec with neither list writes nothing.
     #[test]
     fn box_form_lists_trusted_and_infrastructure_cas() {
         use crate::trusted_cas::test_certs::root;
@@ -2889,10 +2768,6 @@ mod tests {
         );
     }
 
-    /// gominimal/minimal#4006: the lookup runs off the async executor. An
-    /// entry of the project with the box's name, or a project file that
-    /// does not load, sends `min box show` to the id. Any other name
-    /// reaches the box.
     #[tokio::test]
     async fn spec_name_lookup_runs_off_the_executor() {
         let project = tempfile::tempdir().expect("tempdir");
