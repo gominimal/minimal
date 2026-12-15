@@ -22141,6 +22141,50 @@ fn spec_refusal_code(error: &anyhow::Error) -> u8 {
     panic!("not a refusal with an exit code: {error:#}")
 }
 
+// The entry takes the default's `mode` and `ingress`, and its own `egress` wins whole. An entry that
+// sets `mode = "none"` drops the `egress` and `ingress` it inherits.
+#[tokio::test]
+async fn box_spec_defaults_session_network_merges_by_key() {
+    let (_project, global) = spec_project(
+        "[defaults.session.network]\nmode = \"own_ip\"\n\
+         egress = { allow_dns_hosts = [\"a.example\"] }\n\
+         ingress = [{ proto = \"tcp\", port = 8080 }]\n\n\
+         [sessions.dev]\nnetwork = { egress = { allow_dns_hosts = [\"b.example\"] } }\n\n\
+         [sessions.off]\nnetwork = { mode = \"none\" }\n",
+    );
+    let json = box_spec_text(&global, &["min", "box", "spec", "dev", "-o", "json"])
+        .await
+        .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    let network = &doc["spec"]["network"];
+    assert_eq!(network["mode"], "own_ip", "{json}");
+    assert_eq!(
+        network["egress"]["allow_dns_hosts"],
+        serde_json_lenient::json!(["b.example"]),
+        "{json}"
+    );
+    assert_eq!(
+        network["ingress"]["port_mappings"][0]["external_port"], 8080,
+        "{json}"
+    );
+    for key in ["network.mode", "network.ingress"] {
+        assert_eq!(
+            doc["sources"][key],
+            serde_json_lenient::json!(["[defaults.session]"]),
+            "{key}: {json}"
+        );
+    }
+
+    let json = box_spec_text(&global, &["min", "box", "spec", "off", "-o", "json"])
+        .await
+        .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    assert_eq!(doc["spec"]["network"]["mode"], "none", "{json}");
+    let network = doc["spec"]["network"].to_string();
+    assert!(!network.contains("a.example"), "{json}");
+    assert!(!network.contains("8080"), "{json}");
+}
+
 #[tokio::test]
 async fn box_spec_renders_formats_secrets_as_refs() {
     let (_project, global) = spec_project(

@@ -1,43 +1,19 @@
-//! Merge-time conflict-detection helpers extracted from [`super`].
+//! Merge-time conflict detection for vars, patches and packages.
 //!
-//! These fns are the *only* place per-domain merge rules live; they are
-//! called by `Composition::extend_from_wire`, `Composition::check_incoming_conflicts`,
-//! `contribution_to_pending`, and `Contribution::merge`.
+//! The checks run only on items that already passed the policy gate. Running them earlier would
+//! fire before the user's `ignore` policy could drop the offending contributors.
 
 use super::{Conflict, Provenanced, Source};
 
-// =====================================================================
-// Merge-time conflict detection helpers
-// =====================================================================
-//
-// These three small fns are the *only* place per-domain merge rules
-// live. Both [`compose_contribution`] (post-gate, per-side) and
-// [`Composition::extend_from_wire`] (post-gate cross-process) call
-// them on already-gated items. [`Contribution::merge`] does not
-// invoke them — running the checks pre-gate would fire before the
-// user's `ignore` policy could drop offending contributors. The
-// closure-driven extractors let one body serve every item type that
-// impls [`Provenanced`] — `ProvenancedVar` / `SessionVar` for vars,
-// `ProvenancedPatch` / `SessionPatch` for patches.
-//
-// O(n²) worst case, but allocates only on the conflict path: the
-// hot path is "no conflicts" and walks without building any
-// intermediate map. For the small batches typical here (≪100 items),
-// quadratic is cheaper than a `HashMap` allocation.
-
-/// Scan `items` for two entries that share a var name but disagree
-/// on the resolved value. The first such name found short-circuits
-/// the scan and emits a [`Conflict::VarValueMismatch`] listing every
-/// contribution under that name — including any agreeing duplicates,
-/// so the message shows the full picture.
+/// Finds two entries that share a var name but disagree on the resolved value.
 ///
-/// Returns `Ok(())` when every name has at most one distinct value
-/// (duplicate same-value entries are not conflicts).
+/// It takes an `IntoIterator`, not a slice, so an atomic merge can check a chain of its existing
+/// and incoming items before mutating either side, without allocating their union.
 ///
-/// Taking an `IntoIterator` (rather than `&[T]`) lets callers feed
-/// a chained iterator over two separate sources without first
-/// allocating the union — important for atomic merges where the
-/// helper runs *before* either side has been mutated.
+/// # Errors
+///
+/// [`Conflict::VarValueMismatch`] for the first such name, listing every contribution under it.
+/// Duplicates with the same value are not conflicts.
 pub(crate) fn check_var_mismatches<'a, T: Provenanced + 'a>(
     items: impl IntoIterator<Item = &'a T>,
     name: impl Fn(&T) -> &str,
@@ -53,11 +29,12 @@ pub(crate) fn check_var_mismatches<'a, T: Provenanced + 'a>(
         .map_or(Ok(()), Err)
 }
 
-/// Patch counterpart to [`check_var_mismatches`]. `dest` is the
-/// conflict key; `pattern` is the source-side representation that
-/// disagreement is checked against — the raw source pattern pre-gate,
-/// the resolved host path post-gate. Either way it stringifies into
-/// the [`Conflict::PatchSourceMismatch`] message.
+/// Patch counterpart to [`check_var_mismatches`]. `dest` is the conflict key and `pattern` is the
+/// source-side representation that disagreement is checked against.
+///
+/// # Errors
+///
+/// [`Conflict::PatchSourceMismatch`] for the first destination whose patches disagree.
 pub(crate) fn check_patch_mismatches<'a, T: Provenanced + 'a>(
     items: impl IntoIterator<Item = &'a T>,
     dest: impl Fn(&T) -> &paths::SandboxRelPath,
@@ -73,17 +50,13 @@ pub(crate) fn check_patch_mismatches<'a, T: Provenanced + 'a>(
         .map_or(Ok(()), Err)
 }
 
-/// Reject two patches whose destinations are prefixes of one another
-/// on a path-component boundary — `foo` vs `foo/bar` — since
-/// `materialize_patches_into_home` can't create the shorter as a
-/// file *and* the longer as `<shorter>/<tail>`. Caught here so the
-/// operator sees a compose-time conflict listing both contributors,
-/// rather than a mid-`FinalizeSession` `NotADirectory`/`IsADirectory`
-/// I/O error that leaves the session stuck in `Materializing`.
+/// Rejects two patches whose destinations are prefixes of one another on a path-component
+/// boundary, such as `foo` and `foo/bar`. `materialize_patches_into_home` cannot create the
+/// shorter as a file and the longer beneath it.
 ///
-/// O(n²) worst-case, matching the existing `check_patch_mismatches`
-/// shape — the batches this runs against are small (a few dozen at
-/// most in practice).
+/// # Errors
+///
+/// [`Conflict::PatchDestPrefixCollision`] naming both contributors.
 pub(crate) fn check_patch_prefix_collisions<'a, T: Provenanced + 'a>(
     items: impl IntoIterator<Item = &'a T> + Clone,
     dest: impl Fn(&T) -> &paths::SandboxRelPath,
@@ -94,10 +67,7 @@ pub(crate) fn check_patch_prefix_collisions<'a, T: Provenanced + 'a>(
         for b in &all[i + 1..] {
             let b_dest = dest(b);
             if a_dest == b_dest {
-                // Same-destination collisions are the
-                // `PatchSourceMismatch` case: same source is a dup
-                // (fine), different source is that other conflict
-                // (fires from `check_patch_mismatches`, not here).
+                // Same-destination collisions are `check_patch_mismatches`' case.
                 continue;
             }
             let (shorter, longer, shorter_src, longer_src) =
@@ -121,31 +91,22 @@ pub(crate) fn check_patch_prefix_collisions<'a, T: Provenanced + 'a>(
     Ok(())
 }
 
-/// True iff `shorter` is a component-boundary prefix of `longer`
-/// (both relative, equal-length is not a prefix — that would be
-/// same-destination, covered by `check_patch_mismatches`). Component
-/// boundary so `foo` doesn't wrongly match `foobar` (only `foo/bar`).
+/// Whether `shorter` is a proper prefix of `longer` on a component boundary, so `foo` matches
+/// `foo/bar` and not `foobar`.
 fn is_component_prefix(shorter: &camino::Utf8Path, longer: &camino::Utf8Path) -> bool {
     let mut s = shorter.components();
     let mut l = longer.components();
     loop {
         match (s.next(), l.next()) {
-            // Matched component: keep comparing the rest.
             (Some(a), Some(b)) if a == b => {}
-            // `shorter` has an unmatched component (differs here, or is
-            // the longer path), or both ran out at equal length — either
-            // way `shorter` is not a *proper* component prefix.
             (Some(_), _) | (None, None) => return false,
-            // `shorter` ran out while `longer` has more: proper prefix.
             (None, Some(_)) => return true,
         }
     }
 }
 
-/// Bucket `items` by `key`, preserving the order in which keys are
-/// first encountered. `O(n × distinct-keys)` — fine for the small
-/// batches typical here, and avoids the determinism / dependency
-/// cost of a `HashMap`.
+/// Buckets `items` by `key`, in the order the keys are first met, so the conflict reported first
+/// is deterministic.
 fn group_by_key<'a, T: 'a, K: PartialEq>(
     items: impl IntoIterator<Item = &'a T>,
     key: impl Fn(&'a T) -> K,
@@ -160,10 +121,7 @@ fn group_by_key<'a, T: 'a, K: PartialEq>(
     })
 }
 
-/// True when the items in `group` aren't unanimous on what
-/// `extract` returns. Compares every item against the first; bails
-/// on the first mismatch. An empty group is vacuously unanimous,
-/// so this avoids any precondition on `group_by_key`'s output shape.
+/// Whether the items in `group` differ on what `extract` returns. An empty group agrees.
 fn disagreement<T>(group: &[&T], extract: impl Fn(&T) -> &str) -> bool {
     let mut it = group.iter();
     let Some(first) = it.next().map(|x| extract(x)) else {
@@ -172,8 +130,6 @@ fn disagreement<T>(group: &[&T], extract: impl Fn(&T) -> &str) -> bool {
     it.any(|x| extract(x) != first)
 }
 
-/// Render every item in `group` as a `(Source, owned-value)` pair
-/// for embedding in a `Conflict`'s `contributions` field.
 fn collect_contributions<T: Provenanced>(
     group: Vec<&T>,
     extract: impl Fn(&T) -> &str,
@@ -184,22 +140,11 @@ fn collect_contributions<T: Provenanced>(
         .collect()
 }
 
-/// Stable in-place dedupe by string key — first occurrence wins,
-/// later duplicates are dropped. Used for packages, whose set
-/// semantics mean two contributors asking for the same package is
-/// not a conflict (there's no value to disagree on).
-///
-/// Not used for vars or patches: same-key same-value duplicates are
-/// harmless and kept (matches the prior "pure aggregation" behavior
-/// on the no-disagreement path).
+/// Removes later duplicates by string key, keeping the first. Used for packages, where two
+/// contributors asking for the same package do not conflict.
 pub(crate) fn dedupe_by_name<T>(items: &mut Vec<T>, name: impl Fn(&T) -> &str) {
-    // PERF: `seen` is `Vec<String>` (one allocation per unique key)
-    // rather than `Vec<&str>` borrowing from `items`. The borrow-tied
-    // shape fights `retain`'s `FnMut` requirements — its closure can't
-    // hold a borrow of `items` while `retain` itself owns one. The
-    // owned approach is the simplest version that compiles; for the
-    // small package sets we dedupe over (typically ≤ ~20), the
-    // allocation cost is irrelevant.
+    // `seen` owns its strings because `retain` holds `items` borrowed, so the closure cannot also
+    // borrow from it.
     let mut seen: Vec<String> = Vec::new();
     items.retain(|item| {
         let n = name(item);

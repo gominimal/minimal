@@ -103,20 +103,20 @@ const COMMAND_LINE_SIZE: usize = 2048;
 /// the guest kernel sees it, so [`BOOT_LINE_BUDGET`] keeps the whole line
 /// inside [`COMMAND_LINE_SIZE`]. minvmd is not the boot line's only writer.
 ///
-/// libkrun v1.19.4 (728df812, `vendor/libkrun/libkrun.lock`) composes the
+/// libkrun v1.19.8 (c4d283c2, `vendor/libkrun/libkrun.lock`) composes the
 /// line as minvmd's string, then `krun_env`, then `tsi_hijack`, then an
 /// epilog, each `insert_str` preceded by one space and checked against
 /// `CMDLINE_MAX_SIZE` by an `unwrap` that panics inside `krun_start_enter`
-/// (`src/vmm/src/builder.rs:584-595` and `:1050-1073`,
+/// (`src/vmm/src/builder.rs:599-610` and `:1087-1110`,
 /// `src/kernel/src/cmdline/mod.rs:94-100`: `len + more + space < capacity`).
 /// For the context minvmd builds (no `krun_set_exec`, `_workdir`, `_root`,
 /// `_rlimits` or `_env`; vsock ports and no virtio-net device, so TSI is
 /// implicit; no DHCP) that is:
 ///
 /// - `krun_env`, `" {} {} {} {} {}"` of five empty parts
-///   (`src/libkrun/src/lib.rs:2907-2914`): 5 bytes, 6 with its separator;
-/// - `tsi_hijack` (`builder.rs:1053`): 11 bytes;
-/// - the epilog `" -- "` with no args (`lib.rs:2915`, `builder.rs:1073`):
+///   (`src/libkrun/src/lib.rs:2986-2993`): 5 bytes, 6 with its separator;
+/// - `tsi_hijack` (`builder.rs:1090`): 11 bytes;
+/// - the epilog `" -- "` with no args (`lib.rs:2994`, `builder.rs:1110`):
 ///   5 bytes;
 ///
 /// 22 bytes on aarch64, whose `CMDLINE_MAX_SIZE` is 2048
@@ -483,8 +483,8 @@ impl VmConfig {
 ///
 /// - libkrun's `Cmdline` accepts only `' '..='~'` and `unwrap`s the insert,
 ///   so any other char — a UTF-8 multibyte, a C0 control — panics inside
-///   `krun_start_enter` and aborts minvmd (libkrun v1.19.4
-///   `src/kernel/src/cmdline/mod.rs:51-52`, `src/vmm/src/builder.rs:586`);
+///   `krun_start_enter` and aborts minvmd (libkrun v1.19.8
+///   `src/kernel/src/cmdline/mod.rs:51-52`, `src/vmm/src/builder.rs:601`);
 /// - the kernel's `next_arg` (`lib/cmdline.c`) splits on `isspace` outside
 ///   quotes, toggles quote state on every `"`, and strips a quote pair around
 ///   a value, so whitespace splits a value into further tokens and a `"`
