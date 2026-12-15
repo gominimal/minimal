@@ -1420,7 +1420,9 @@ pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<box
 /// a stop that starts after the container was reaped.
 #[derive(Debug, Default)]
 pub(crate) struct TaskContainers {
-    by_box: BTreeMap<(boxes::BoxId, u32), (std::sync::Arc<std::os::fd::OwnedFd>, Recorded)>,
+    /// By run and supervisor pid. A reaped supervisor's pid can go to a process of another run while
+    /// the first run still holds its record, so the pid alone names no record.
+    by_run: BTreeMap<(TaskRunId, u32), (std::sync::Arc<std::os::fd::OwnedFd>, Recorded)>,
     stopping: BTreeMap<boxes::BoxId, usize>,
     /// The task runs under way, by box and run number. `true` for a run
     /// that a stop of its box overtook: it records no container again.
@@ -1467,7 +1469,7 @@ impl TaskContainers {
         if self.runs.get(&run) == Some(&true) {
             return Err(TaskContainerRefused::BoxStopped);
         }
-        self.by_box.insert((run.id, supervisor), (pidfd, recorded));
+        self.by_run.insert((run, supervisor), (pidfd, recorded));
         // The run delivers an exit from now on, even once a stop has taken
         // this record: the stop waits for it.
         if self.runs.contains_key(&run) {
@@ -1479,7 +1481,7 @@ impl TaskContainers {
     /// Drops the record of task run `run`'s container `supervisor`, which
     /// was reaped. The run's exit stays pending until the run ends.
     fn forget(&mut self, run: TaskRunId, supervisor: u32) {
-        self.by_box.remove(&(run.id, supervisor));
+        self.by_run.remove(&(run, supervisor));
     }
 
     /// Ends task run `run`: its exit was delivered, or the run is gone.
@@ -1501,15 +1503,14 @@ impl TaskContainers {
         id: boxes::BoxId,
     ) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>, Recorded)> {
         let mut supervisors = Vec::new();
-        self.by_box
-            .retain(|(boxed, supervisor), (pidfd, recorded)| {
-                if *boxed == id {
-                    supervisors.push((*supervisor, std::sync::Arc::clone(pidfd), *recorded));
-                    false
-                } else {
-                    true
-                }
-            });
+        self.by_run.retain(|(run, supervisor), (pidfd, recorded)| {
+            if run.id == id {
+                supervisors.push((*supervisor, std::sync::Arc::clone(pidfd), *recorded));
+                false
+            } else {
+                true
+            }
+        });
         supervisors
     }
 
@@ -1535,7 +1536,7 @@ impl TaskContainers {
 
 /// The running boxes' task containers ([`TaskContainers`]).
 static TASK_CONTAINERS: std::sync::Mutex<TaskContainers> = std::sync::Mutex::new(TaskContainers {
-    by_box: BTreeMap::new(),
+    by_run: BTreeMap::new(),
     stopping: BTreeMap::new(),
     runs: BTreeMap::new(),
     exits_pending: BTreeMap::new(),
@@ -1615,9 +1616,9 @@ pub(crate) fn begin_task_run(id: boxes::BoxId) -> TaskRun {
 #[cfg(test)]
 pub(crate) fn task_containers_recorded(id: boxes::BoxId) -> usize {
     task_containers()
-        .by_box
+        .by_run
         .keys()
-        .filter(|(boxed, _)| *boxed == id)
+        .filter(|(run, _)| run.id == id)
         .count()
 }
 
@@ -1953,6 +1954,22 @@ mod namespace_tests {
         assert!(!record_host_address_box_namespace(id, child.id()));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    // BOX-013: a reaped supervisor's pid can go to another run of the box
+    // while the first run still holds its record.
+    #[test]
+    fn a_task_record_drops_only_its_own_runs_entry() {
+        let id = boxes::BoxId::mint();
+        let (first, second) = (TaskRunId { id, run: 1 }, TaskRunId { id, run: 2 });
+        let pid = std::process::id();
+        let mut containers = TaskContainers::default();
+        for run in [first, second] {
+            let pidfd = std::sync::Arc::new(pidfd_open(pid).unwrap());
+            containers.record(run, pid, pidfd, Recorded::Shim).unwrap();
+        }
+        containers.forget(first, pid);
+        assert_eq!(containers.take(id).len(), 1, "the second run's shim");
     }
 
     /// NET-070: a launch whose box has no PID namespace of its own to record
