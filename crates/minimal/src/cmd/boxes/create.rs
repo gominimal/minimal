@@ -2646,33 +2646,10 @@ pub(crate) struct ServiceHost {
     pub(crate) loadout: Option<String>,
 }
 
-/// A Service Library entry's host set (gominimal/arch#209): its hosts,
-/// the host of each authority its stored secret is sent to, and for a deep
-/// module's secret the module's host set, which the entry never restates.
-/// In the entry's order, each name once.
+/// A Service Library entry's host set (gominimal/arch#209), with the hosts
+/// of a deep module's secret.
 pub(crate) fn service_host_set(service: &boxes::core::services::Service) -> Vec<String> {
-    use boxes::core::services::ServiceSecret;
-    let mut hosts: Vec<String> = service.hosts.iter().map(|h| (*h).to_owned()).collect();
-    let secret_hosts: Vec<String> = match service.secret {
-        ServiceSecret::Store { authorities, .. } => authorities
-            .iter()
-            .map(|authority| authority.split(':').next().unwrap_or(authority).to_owned())
-            .collect(),
-        ServiceSecret::Module { module, .. } if module == bep::module::GITHUB.id => {
-            bep::module::GITHUB
-                .hosts
-                .iter()
-                .map(|authority| authority.host.to_owned())
-                .collect()
-        }
-        ServiceSecret::Module { .. } | ServiceSecret::None => Vec::new(),
-    };
-    for host in secret_hosts {
-        if !hosts.contains(&host) {
-            hosts.push(host);
-        }
-    }
-    hosts
+    boxes::core::services::service_host_set(service, bep::module::host_names)
 }
 
 /// Resolves the services a box `uses` against its effective egress, once,

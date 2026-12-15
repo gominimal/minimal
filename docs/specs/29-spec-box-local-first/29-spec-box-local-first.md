@@ -803,6 +803,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald an_in_box_task_runs_as_a_process_of_its_box_and_relays_its_exit_code
     verify: cargo nextest run -p minimald a_task_with_no_network_of_its_own_runs_in_the_box
     verify: cargo nextest run -p minimald a_task_with_the_boxs_network_runs_in_the_box
+    verify: cargo nextest run -p minimald a_task_with_the_boxs_services_runs_in_the_box
     verify: cargo nextest run -p minimald an_in_box_task_reads_an_empty_stdin_when_none_is_forwarded
     verify: cargo nextest run -p minimald an_in_box_task_that_leaves_a_job_running_ends_with_its_command
     verify: cargo nextest run -p minimald the_channel_serves_a_request_while_an_in_box_task_runs
@@ -828,7 +829,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald an_in_box_task_with_a_stricter_network_is_refused
     verify: cargo nextest run -p minimald a_task_with_a_stricter_network_is_refused
     verify: cargo nextest run -p minimald a_task_with_a_wider_network_or_an_ingress_is_refused
-    <!-- unwanted; stricter rules are refused as wider ones are, because the box cannot hold one of its processes to rules of its own. `mode`, `egress`, `quic443` and `credentialed_upstream` are compared with the record: the lists of `egress` as sets, an `egress` the task does not set equals only a box with no egress rules, and a box that sets no `quic443` runs with `auto`. Every other key is compared with the same key of the stored spec. Loadouts, flags and client configuration do not reach this expansion -->
+    <!-- unwanted; stricter rules are refused as wider ones are, because the box cannot hold one of its processes to rules of its own. `mode`, `egress`, `quic443` and `credentialed_upstream` are compared with the record: the lists of `egress` as sets, an `egress` the task does not set equals only a box with no egress rules, and a box that sets no `quic443` runs with `auto`. The stored spec carries no `uses`, so a task's `uses` is compared by what it gives a box: the hosts of its services are part of the task's `egress`, and their grants are among its secrets. Every other key is compared with the same key of the stored spec. Loadouts, flags and client configuration do not reach this expansion -->
   - IF the task declares a secret that the box's stored spec does not hold with the same settings, a `patch.dir` or `patch.file` entry, a `state_key` other than the stored spec's, or an empty `state_key` while the stored spec names one, THEN THE SYSTEM SHALL refuse the run with exit 2. The refusal SHALL name what the task declares and the host command that runs the task in a box of its own.
     tier:   T0
     verify: cargo nextest run -p minimald an_in_box_task_with_a_patch_or_a_secret_is_refused

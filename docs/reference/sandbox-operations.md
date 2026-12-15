@@ -139,6 +139,8 @@ refuses a task whose `network.mode` is `own_ip`. See
   that sets `egress` runs only in a box that has the same rules. Stricter
   rules and wider rules are both refused. A task that sets another `network`
   key and no `egress` runs only in a box that has no egress rules.
+  `network.uses` counts as the hosts and the secrets that its services give.
+  A task that names a service runs only in a box that has both.
 - sets `network.ingress`.
 - declares a secret that the box does not hold with the same settings.
 - declares a `patch.dir` or `patch.file` entry.

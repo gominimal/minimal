@@ -116,8 +116,9 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<Declared>, Stri
 /// - Network: the task sets no `network` key, or every key it sets has the
 ///   value the box runs with. `mode` and `egress` are compared with the box's
 ///   record, and an unset `egress` is equal only to a box with no egress
-///   rules. Any `ingress` is refused. Any other key must equal the same key
-///   of the box's stored spec.
+///   rules. Any `ingress` is refused. `uses` adds its services' hosts to the
+///   task's `egress` and their grants to its secrets. Any other key must
+///   equal the same key of the box's stored spec.
 /// - Secrets: the box's stored spec holds each secret the task declares, with
 ///   the same value.
 /// - Patches: the task declares no `patch.dir` or `patch.file` entry. The box
@@ -259,11 +260,14 @@ fn network_difference(network: &toml::Table, provided: Provided<'_>) -> Option<S
                 .to_owned(),
         );
     }
-    if !same_egress(network.get("egress"), provided.policy.egress.as_ref()) {
+    let egress = egress_with_services(network, provided.mode);
+    if !same_egress(egress.as_ref(), provided.policy.egress.as_ref()) {
         return Some("its `network.egress` rules are not the rules this box runs with".to_owned());
     }
     for (key, value) in network {
-        if matches!(key.as_str(), "mode" | "egress" | "ingress") {
+        // `uses` is compared by what it gives: its hosts are part of the egress above, and its
+        // grants are among the task's secrets.
+        if matches!(key.as_str(), "mode" | "egress" | "ingress" | "uses") {
             continue;
         }
         // The box's policy holds these two as typed fields, and its stored
@@ -296,6 +300,42 @@ fn network_difference(network: &toml::Table, provided: Provided<'_>) -> Option<S
         }
     }
     None
+}
+
+/// The task's `egress` table with the hosts of each service in `uses` added
+/// to `allow_dns_hosts`, as a box of `mode` gets them at its create.
+fn egress_with_services(network: &toml::Table, mode: boxes::NetworkMode) -> Option<toml::Value> {
+    let mut egress = network.get("egress").cloned();
+    let services = network
+        .get("uses")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .filter_map(boxes::core::services::service);
+    let admits_every_name = mode == boxes::NetworkMode::HostNet && egress.is_none();
+    if admits_every_name || mode == boxes::NetworkMode::NoNet {
+        return egress;
+    }
+    let normal = |host: &str| host.trim_end_matches('.').to_ascii_lowercase();
+    for host in services.flat_map(|service| {
+        boxes::core::services::service_host_set(service, bep::module::host_names)
+    }) {
+        let hosts = egress
+            .get_or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()?
+            .entry("allow_dns_hosts")
+            .or_insert_with(|| toml::Value::Array(Vec::new()))
+            .as_array_mut()?;
+        if !hosts
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .any(|have| normal(have) == normal(&host))
+        {
+            hosts.push(host.into());
+        }
+    }
+    egress
 }
 
 /// Whether the task's `egress` table gives the rules `ours`. Each list is
@@ -414,6 +454,42 @@ mod tests {
         "#;
         let network = own_ip(Some(&["a.example", "b.example"]));
         assert_eq!(check(file, &network, ""), None);
+    }
+
+    // A stored spec never carries `uses`: the box has the hosts and the grants its services gave.
+    #[test]
+    fn a_task_with_the_boxs_services_runs_in_the_box() {
+        let file = "[defaults]\nnetwork = { uses = [\"anthropic-api-key\"] }\n\
+                    [tasks.check]\nexec = \"true\"\n";
+        let mut secrets = toml::Table::new();
+        secrets.insert(
+            "secrets".to_owned(),
+            declared(file.as_bytes(), "check")
+                .expect("the entry expands")
+                .expect("the task is declared")
+                .settings["secrets"]
+                .clone(),
+        );
+        let grant = toml::to_string(&secrets).expect("the grant prints");
+        assert!(grant.contains("ANTHROPIC_API_KEY"), "{grant}");
+
+        let served = own_ip(Some(&["api.anthropic.com"]));
+        assert_eq!(check(file, &served, &grant), None);
+        let why = check(file, &served, "").expect("the box holds no grant");
+        assert!(
+            why.contains("declares the secret ANTHROPIC_API_KEY"),
+            "{why}"
+        );
+        for hosts in [None, Some(&["example.com"][..])] {
+            let why = check(file, &own_ip(hosts), &grant).expect("the box lacks the host");
+            assert!(why.contains("its `network.egress` rules"), "{why}");
+        }
+        // A `host_ip` box with no egress rules reaches every host.
+        let open = mfile::spec::SpecNetwork {
+            mode: boxes::NetworkMode::HostNet,
+            ..own_ip(None)
+        };
+        assert_eq!(check(file, &open, &grant), None);
     }
 
     #[test]
