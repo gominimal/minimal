@@ -14,6 +14,7 @@ use lcache::{Cache, CacheErr, DirCacheEntry, EntryMeta, LocalDir, MetaInner, Pen
 use op::{Runnable, SourceFetcher};
 use ot::OpTracker;
 use rcache::RemoteCache;
+use sandbox::config::LayerName;
 use tokio::sync::Semaphore;
 
 use crate::Error;
@@ -155,12 +156,11 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         state_hnd: &mut StateHandle<Self>,
     ) -> Result<Self::Artifact, Error> {
         let record_action_key = op::action_key::record_action_key_enabled();
-        let (dep_paths, dep_layers, breaker_build, cost, depended_on_by) = {
+        let (dep_layers, breaker_build, cost, depended_on_by) = {
             let s = state_hnd.lock().await;
-            let mut dep_layers = Vec::new();
             // Each layer keeps what it is (package, subset outputs, hash), so the sandbox can
             // link it by name: its path is a temporary directory when it was made in this run.
-            let dep_paths: Vec<(BuildSpecRef, Vec<String>, SpecHash, PathBuf)> = dependencies
+            let dep_layers: Vec<DepLayer> = dependencies
                 .into_iter()
                 .map(|dr| match s.get(&dr).unwrap() {
                     Deliverable {
@@ -172,19 +172,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                             Either::Left((pd, _meta)) => pd.path().to_path_buf(),
                             Either::Right(c) => c.path().to_path_buf(),
                         };
-                        if record_action_key {
-                            dep_layers.push(DepLayer::new(path.clone(), inner, a));
-                        }
-                        let (bsr, outputs, hash) = match inner {
-                            DeliverableInner::Build { bsr, spec_hash, .. }
-                            | DeliverableInner::CacheFill { bsr, spec_hash } => {
-                                (*bsr, Vec::new(), spec_hash.clone())
-                            }
-                            DeliverableInner::Subset {
-                                subset, spec_hash, ..
-                            } => (subset.from, subset.outputs.to_vec(), spec_hash.clone()),
-                        };
-                        (bsr, outputs, hash, path)
+                        DepLayer::new(path, inner, a)
                     }
                     _ => unreachable!(),
                 })
@@ -201,13 +189,10 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 };
             drop(s);
 
-            (dep_paths, dep_layers, breaker_build, cost, depended_on_by)
+            (dep_layers, breaker_build, cost, depended_on_by)
         };
-        let action_key_layers = if record_action_key {
-            Some(action_key_layers(shared_hnd, dep_layers).await)
-        } else {
-            None
-        };
+        let (override_deps, action_key_layers) =
+            named_dep_layers(shared_hnd, dep_layers, record_action_key).await;
 
         let shared_hnd2 = shared_hnd.clone();
         let artifact = async move {
@@ -231,13 +216,6 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 })
                 .ok();
             });
-            let override_deps = dep_paths
-                .into_iter()
-                .map(|(dep, outputs, hash, path)| {
-                    let name = op::layer_name(&shared.graph, &dep, Some(&outputs[..]), &hash);
-                    (name, path)
-                })
-                .collect();
             let mut b = op::SpecBuild {
                 override_deps: Some(override_deps),
                 spec: &bsr,
@@ -467,7 +445,7 @@ async fn with_tree_digest(artifact: Artifact) -> Artifact {
     }
 }
 
-/// A dependency layer of a build, as the action key needs it.
+/// A dependency layer of a build: where it is, what it is, and what the action key needs of it.
 struct DepLayer {
     path: PathBuf,
     bsr: BuildSpecRef,
@@ -505,23 +483,41 @@ impl DepLayer {
     }
 }
 
-/// What each dependency layer of a build is, by host path: the dependency's name, the outputs of
-/// a subset, and the layer's tree digest. A cache entry without a recorded digest gets one
-/// computed and recorded; a failure leaves the digest out, and the build then has no action key.
-async fn action_key_layers<SF: SourceFetcher + 'static>(
+/// Names each dependency layer of a build (`op::layer_name`). The sandbox links named layers in
+/// name order, and the action key records them in that order, so both use these names.
+///
+/// With `record` set, also gives each layer's tree digest, by name. A cache entry without a
+/// recorded digest gets one computed and recorded. A layer whose digest cannot be had is left
+/// out, and the build then has no action key.
+async fn named_dep_layers<SF: SourceFetcher + 'static>(
     shared_hnd: &SharedHandle<LocalBackend<SF>>,
     layers: Vec<DepLayer>,
-) -> HashMap<PathBuf, op::action_key::LayerIdent> {
+    record: bool,
+) -> (
+    Vec<(LayerName, PathBuf)>,
+    Option<HashMap<LayerName, String>>,
+) {
     let (cache, named) = {
         let shared = shared_hnd.inner().read().await;
         let named: Vec<_> = layers
             .into_iter()
-            .filter_map(|l| Some((shared.graph.get(&l.bsr)?.name.clone(), l)))
+            .map(|l| {
+                let name =
+                    op::layer_name(&shared.graph, &l.bsr, Some(&l.outputs[..]), &l.spec_hash);
+                (name, l)
+            })
             .collect();
-        (shared.cache.clone(), named)
+        (record.then(|| shared.cache.clone()), named)
+    };
+    let override_deps = named
+        .iter()
+        .map(|(name, layer)| (name.clone(), layer.path.clone()))
+        .collect();
+    let Some(cache) = cache else {
+        return (override_deps, None);
     };
 
-    let mut idents = HashMap::with_capacity(named.len());
+    let mut digests = HashMap::with_capacity(named.len());
     for (name, layer) in named {
         let tree_digest = match layer.recorded {
             Some(digest) => Some(digest),
@@ -532,30 +528,25 @@ async fn action_key_layers<SF: SourceFetcher + 'static>(
                     Ok(Ok(digest)) => Some(digest),
                     Ok(Err(err)) => {
                         tracing::warn!(
-                            package = %name,
+                            layer = %name,
                             error = %err,
                             "could not compute a cached layer's tree digest"
                         );
                         None
                     }
                     Err(err) => {
-                        tracing::warn!(package = %name, error = %err, "tree digest task failed");
+                        tracing::warn!(layer = %name, error = %err, "tree digest task failed");
                         None
                     }
                 }
             }
-            None => op::action_key::tree_digest_of_dir(layer.path.clone()).await,
+            None => op::action_key::tree_digest_of_dir(layer.path).await,
         };
-        idents.insert(
-            layer.path,
-            op::action_key::LayerIdent {
-                name,
-                outputs: layer.outputs,
-                tree_digest,
-            },
-        );
+        if let Some(digest) = tree_digest {
+            digests.insert(name, digest);
+        }
     }
-    idents
+    (override_deps, Some(digests))
 }
 
 impl<SF: SourceFetcher> LocalBackend<SF> {

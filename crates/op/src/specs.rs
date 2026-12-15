@@ -49,11 +49,10 @@ pub struct SpecBuild<'a, SF: crate::SourceFetcher> {
     /// the network, and it counts as workspace.
     pub patched: bool,
 
-    /// What each layer in `override_deps` is, by host path. When set, the build logs its box
-    /// manifest and action key ([crate::action_key]) once its box is configured. Shadow only:
-    /// nothing reads the key.
-    pub action_key_layers:
-        Option<std::collections::HashMap<PathBuf, crate::action_key::LayerIdent>>,
+    /// The tree digest of each layer in `override_deps`, by [LayerName]. When set, the build logs
+    /// its box manifest and action key ([crate::action_key]) once its box is configured, with
+    /// the layers in the order the sandbox links them. Shadow only: nothing reads the key.
+    pub action_key_layers: Option<std::collections::HashMap<LayerName, String>>,
 }
 
 impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {

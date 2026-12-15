@@ -10,9 +10,9 @@
 //! is skipped or reused because of one.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use sandbox::config::{Config, SandboxMapped};
+use sandbox::config::{Config, LayerName};
 
 /// The environment variable that turns on computing and logging the action key of each package
 /// build. It is on only when set to `1`.
@@ -43,7 +43,8 @@ pub struct LayerIdent {
     pub tree_digest: Option<String>,
 }
 
-/// A layer of a [BoxManifest]. `ident` is `None` for a layer the caller did not describe.
+/// A layer of a [BoxManifest]. `ident` is `None` for an unnamed layer, which only has a host
+/// path.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ManifestLayer {
     pub ident: Option<LayerIdent>,
@@ -137,17 +138,6 @@ fn put_bytes(h: &mut blake3::Hasher, bytes: &[u8]) {
     h.update(bytes);
 }
 
-/// The host paths of a box's rootfs layers in the order the sandbox links them: the order of
-/// [Config::rootfs], the set the sandbox walks. A file mapping, which the sandbox refuses as a
-/// layer, is `None`.
-fn layer_paths(config: &Config) -> impl Iterator<Item = Option<&Path>> {
-    config.rootfs.iter().map(|l| match &l.mapped {
-        SandboxMapped::Dir(p) => Some(p.as_path()),
-        SandboxMapped::TempDir(td) => Some(td.path()),
-        SandboxMapped::File(_) | SandboxMapped::FileCopy { .. } => None,
-    })
-}
-
 /// The digest of everything about a box besides its layers that a build can see: the command
 /// environment, the user and host names, the host paths bound read-only, and whether the
 /// internal mirror layer is linked. Its contents are not hashed, only its presence.
@@ -184,12 +174,17 @@ pub fn box_env_digest(config: &Config, cs_mirror: bool) -> String {
     format!("{VERSION_PREFIX}{}", h.finalize().to_hex())
 }
 
-/// The manifest of the box `config` describes, with each layer described by `layers`, keyed by
-/// the layer's host path.
+/// The manifest of the box `config` describes.
+///
+/// Its layers are [Config::rootfs] in iteration order, which is the order the sandbox links them
+/// (first writer wins), so the key covers the real link order. Each named layer is described by
+/// its [LayerName]: the package, the subset outputs, and its tree digest from `tree_digests`.
+/// Where a layer sits on the host plays no part. An unnamed layer is not described, so a box with
+/// one has no key.
 #[must_use]
 pub fn box_manifest(
     config: &Config,
-    layers: &HashMap<PathBuf, LayerIdent>,
+    tree_digests: &HashMap<LayerName, String>,
     arch: &str,
     own_digest: Option<blake3::Hash>,
     needs_dns: bool,
@@ -199,9 +194,15 @@ pub fn box_manifest(
         key_epoch: KEY_EPOCH,
         arch: arch.to_string(),
         own_digest: own_digest.map(|d| d.to_hex().to_string()),
-        layers: layer_paths(config)
-            .map(|p| ManifestLayer {
-                ident: p.and_then(|p| layers.get(p)).cloned(),
+        layers: config
+            .rootfs
+            .iter()
+            .map(|layer| ManifestLayer {
+                ident: layer.name.as_ref().map(|name| LayerIdent {
+                    name: name.package().to_string(),
+                    outputs: name.outputs().to_vec(),
+                    tree_digest: tree_digests.get(name).cloned(),
+                }),
             })
             .collect(),
         box_env_digest: box_env_digest(config, sandbox::cs_mirror_layer().is_some()),
@@ -230,6 +231,7 @@ pub async fn tree_digest_of_dir(path: PathBuf) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sandbox::config::SandboxMapped;
 
     fn ident(name: &str, digest: &str) -> LayerIdent {
         LayerIdent {
@@ -335,38 +337,82 @@ mod tests {
         assert_eq!(m.action_key(), Err(NoKey::OwnDigest));
     }
 
+    fn name(package: &str, outputs: &[&str], id: &str) -> LayerName {
+        LayerName::new(package, outputs.iter().copied(), id)
+    }
+
+    /// A box with `gawk`, `gawk[bin,man]` and `gawk-bootstrap` at the given host paths.
+    fn gawk_box(paths: [&str; 3]) -> Config {
+        let names = [
+            name("gawk-bootstrap", &[], "h2"),
+            name("gawk", &["man", "bin"], "h3"),
+            name("gawk", &[], "h1"),
+        ];
+        Config::new("pkg").with_named_rootfs(
+            names
+                .into_iter()
+                .zip(paths)
+                .map(|(n, p)| (n, SandboxMapped::Dir(PathBuf::from(p)))),
+        )
+    }
+
+    fn gawk_digests() -> HashMap<LayerName, String> {
+        HashMap::from([
+            (name("gawk", &[], "h1"), "v1:01".to_string()),
+            (name("gawk", &["bin", "man"], "h3"), "v1:03".to_string()),
+            (name("gawk-bootstrap", &[], "h2"), "v1:02".to_string()),
+        ])
+    }
+
     #[test]
     fn manifest_layers_follow_the_sandbox_link_order() {
-        let late = PathBuf::from("/cache/ff/layer");
-        let early = PathBuf::from("/cache/0a/layer");
-        let unknown = PathBuf::from("/cache/55/layer");
-        let config = Config::new("pkg").with_rootfs(
-            [late.clone(), unknown.clone(), early.clone()]
-                .into_iter()
-                .map(SandboxMapped::Dir),
-        );
-        let layers = HashMap::from([
-            (late.clone(), ident("late", "v1:0f")),
-            (early.clone(), ident("early", "v1:0a")),
-        ]);
+        let unnamed = PathBuf::from("/cache/55/layer");
+        let config = gawk_box(["/cache/00/layer", "/tmp/.tmpZZ", "/tmp/.tmpAA"])
+            .with_add_rootfs(SandboxMapped::Dir(unnamed));
+        let mut digests = gawk_digests();
+        digests.remove(&name("gawk-bootstrap", &[], "h2"));
 
-        let m = box_manifest(&config, &layers, "amd64/linux", None, false, false);
+        let m = box_manifest(&config, &digests, "amd64/linux", None, false, false);
 
-        let linked: Vec<_> = layer_paths(&config).collect();
-        assert_eq!(
-            linked,
-            vec![
-                Some(early.as_path()),
-                Some(unknown.as_path()),
-                Some(late.as_path())
-            ]
-        );
-        let names: Vec<_> = m
+        // Link order: unnamed layers first, then named layers by name, whatever their paths.
+        let described: Vec<_> = m
             .layers
             .iter()
-            .map(|l| l.ident.as_ref().map(|i| i.name.as_str()))
+            .map(|l| {
+                l.ident
+                    .as_ref()
+                    .map(|i| (i.name.as_str(), i.outputs.join(","), i.tree_digest.clone()))
+            })
             .collect();
-        assert_eq!(names, vec![Some("early"), None, Some("late")]);
+        assert_eq!(
+            described,
+            vec![
+                None,
+                Some(("gawk", String::new(), Some("v1:01".to_string()))),
+                Some(("gawk", "bin,man".to_string(), Some("v1:03".to_string()))),
+                Some(("gawk-bootstrap", String::new(), None)),
+            ]
+        );
+        assert_eq!(m.action_key(), Err(NoKey::OwnDigest));
+        let mut keyed = m.clone();
+        keyed.own_digest = Some("aa".repeat(32));
+        assert_eq!(keyed.action_key(), Err(NoKey::UnknownLayer(0)));
+        keyed.layers.remove(0);
+        assert_eq!(keyed.action_key(), Err(NoKey::LayerDigest(2)));
+    }
+
+    #[test]
+    fn the_key_does_not_follow_host_paths() {
+        let own = Some(blake3::hash(b"own"));
+        let cached = gawk_box(["/cache/00/layer", "/cache/01/layer", "/cache/02/layer"]);
+        let fresh = gawk_box(["/tmp/.tmpZZ-1", "/tmp/.tmpMM-1", "/tmp/.tmpAA-1"]);
+
+        let a = box_manifest(&cached, &gawk_digests(), "amd64/linux", own, false, false);
+        let b = box_manifest(&fresh, &gawk_digests(), "amd64/linux", own, false, false);
+
+        assert_eq!(a, b);
+        assert!(a.action_key().is_ok());
+        assert_eq!(a.action_key(), b.action_key());
     }
 
     #[test]
