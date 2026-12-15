@@ -1,0 +1,29 @@
+# run kani-2; tree 813557343f05dd12; verifier Kani Rust Verifier 0.68.0 (cargo plugin) (KANI-VERSION.txt in the run directory, as written)
+# evidence: the sha256 of each control's evidence text (controls.py), as the cut wrote it
+# verdict: the last verdict Kani printed for the harness on the control's copy; FAILED is the harness seeing the edit, and is written only with a failed check named (not_judged otherwise), of a run that ended by an exit of its own (interrupted otherwise)
+id	text	evidence	harness	features	verdict	failed
+ag-cPL2-DA10	tree 813557343f05dd12	bb5811de445f329f5267ee04256b85e69b5eaef8b6e2710026b3478080ba7cf1	dnsa::proofs::kani_a_written_answer_gives_its_address		FAILED	assertion failed: false
+ag-cPL2-DA11	tree 813557343f05dd12	6876c341fc44acdbecc682d82a6e2806a253e17352de732ba5f1eb9c14bdea96	dnsa::proofs::kani_only_capitals_are_lowered		FAILED	attempt to add with overflow
+ag-cPL2-DA11b	tree 813557343f05dd12	ec3571c81c6a1ba75b38473bb75feec8f0e7973f75fff13cbefcad2b316af114	dnsa::proofs::kani_only_capitals_are_lowered		FAILED	assertion failed: lower_byte(c) == want
+ag-cPL2-DA5	tree 813557343f05dd12	4aeb58bf3a2cefab727b563f3a115e0fc078a5932461d38b75b8d978133c437f	dnsa::proofs::kani_a_failed_answer_is_unread		FAILED	assertion failed: matches!(answer_addresses(&d), Answer::Unread(Unread::Failed))
+added:P-4	tree 813557343f05dd12	040fa4334332534468b9e3a2d93bdd3ad86b0321db7c4472d23087495073e845	dnsq::proofs::kani_the_second_question_decides		FAILED	assertion failed: got == question2(&d, ONE).is_some()
+added:P-8	tree 813557343f05dd12	9184288e8fcfa1ec8815eb90590c7225773666cf4104d0cd3875e7cb5ddde35f	dnsq::proofs::heavy::kani_a_bad_header_refuses	kani-full	FAILED	assertion failed: !zone_query(&d, &APEX)
+flow:13	tree 813557343f05dd12	675a2d6fd8537706e032ec061a70b2f341b6ecfe6de4effbcab1951e952683d8	flow::proofs::kani_key_injective		FAILED	assertion failed: p1 == p2 && c1 == c2 && b1 == b2
+added:V1-3	tree 813557343f05dd12	8f9152030f38fd97a1370b2c3bba1b9caf2f9802dd7fea08fa3bf6441d1c4836	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: reported == reference_dport(frame, r)
+frame2/c11	tree 813557343f05dd12	35bbb7d1bd51323e8ea716213ae7f87d1649fe2c9e5825e933cf543b82b3fdf4	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: reported == reference_dport(frame, r)
+frame:1	tree 813557343f05dd12	e016f977b31db5614948068d9614206a7f31bf02d0d5e211bbca3efdd5bdaa1f	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: false
+frame:10	tree 813557343f05dd12	a12b06dee4d025460b02eb36ca3d28023f8a236272248d9bf26b05dbab39df80	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: reported == reference_dport(frame, r)
+frame:13	tree 813557343f05dd12	ea7ea1a7d276bc84b90b207eceaf848c47d0d7fc4d9cce9d702317ebb9a6b37d	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: false
+frame:14	tree 813557343f05dd12	e428d0cd1ca60ab460cedaff5e8f2baeb1f9d5cd183329346cd565b7c750d767	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: false
+frame:15	tree 813557343f05dd12	5be4197c51c88b7e4d5f7b1f478be1b70cac885d279169e6b5bc5dad9ae9860b	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: eth_dst[..] == frame[..6] && eth_src[..] == frame[6..12]
+frame:2	tree 813557343f05dd12	49191f50e1f7b70b08755b6b213ed7eca2125db2fa9404f85767ccd4e52d2ca4	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: false
+frame:3	tree 813557343f05dd12	e8825d8a34f5f1e82679b101a2bb25b784785ba8e75bfaa50aeda0dbdf2e602d	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: false
+frame:4	tree 813557343f05dd12	ff7182a6ce4ee057c0de738843e8d77d92c321914d3d35a73c4a9cf2750d4284	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	index out of bounds: the length is less than or equal to the given index
+frame:5	tree 813557343f05dd12	d4a01980b881b42842120a3e386cb72be8e6588e485925ff72face5cc34bb0bd	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: reported == reference_dport(frame, r)
+pr1/c11	tree 813557343f05dd12	5cdc6ea2efc631effc9833fc2770cb0e706a970443ccdbac43b0640218285721	frame::proofs::kani_parse_frame_matches_the_reference		FAILED	assertion failed: reported == reference_dport(frame, r)
+plan:5	tree 813557343f05dd12	5ebf3808c2e9340c3a98b6cfbbde822778d61d748ccf9a8ea5a8d0d65e226538	plan::proofs::kani_plan_a1		FAILED	assertion failed: first % size == 0
+rebind:B2	tree 813557343f05dd12	563b32a3760114e344cf40c267123069ab63ae5844c0927a195cea17dd66f605	rebind::proofs::kani_rebind_agrees_with_the_ranges		FAILED	assertion failed: rebind(a, box_zone, &deny, &allow, &own) == want
+rebind:B7	tree 813557343f05dd12	b77e2eb4d1619be1ab8043a8e15b3fea724ef201dbd86d1a8f5969a36bee1800	rebind::proofs::kani_rebind_agrees_with_the_ranges		FAILED	assertion failed: rebind(a, box_zone, &deny, &allow, &own) == want
+slab:SL1	tree 813557343f05dd12	d9c89f2d7ebed40af8dea46c610d5654b53fe502a3feeb3f118bee0490ef34d4	slab::proofs::lower::c3_6_2		FAILED	assertion failed: below == (w < r)
+slab:SL2	tree 813557343f05dd12	31f7f2b4506919c7005c5b063b3bcdc70fceefced7d5e05f3ad4e7c6ecfa8749	slab::proofs::lower::c3_6_2		FAILED	unwinding assertion loop 0
+slab:SL5	tree 813557343f05dd12	5e1ff9b0150ef805c8ae823e57f0d0aac74213bff63befeebd1cb7e41a08f125	slab::proofs::readers::c3_6_2		FAILED	assertion failed: t.entry(row, key) == held

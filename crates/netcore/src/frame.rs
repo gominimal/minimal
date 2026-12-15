@@ -860,20 +860,25 @@ mod proofs {
             (Facts::Arp { .. } | Facts::Other(_), None) => {}
         }
         // An ARP packet's facts exactly when the frame is one, with its
-        // sender.
+        // sender and its Ethernet addresses.
         match (&facts, reference_arp(frame)) {
             (
                 Facts::Arp {
-                    sender_mac, sender, ..
+                    eth_dst,
+                    eth_src,
+                    sender_mac,
+                    sender,
                 },
                 Some((mac, addr)),
             ) => {
                 assert!(*sender_mac == mac && *sender == addr);
+                assert!(eth_dst[..] == frame[..6] && eth_src[..] == frame[6..12]);
             }
             (Facts::Arp { .. }, None) | (Facts::V4(_) | Facts::Other(_), Some(_)) => {
                 assert!(false);
             }
             (Facts::V4(_) | Facts::Other(_), None) => {}
         }
+        kani::cover!(true);
     }
 }

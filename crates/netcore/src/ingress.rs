@@ -1,5 +1,5 @@
-//! What a frame toward a box does to that box's tables, and the two cases in
-//! which it is not delivered.
+//! What a frame toward a box does to that box's tables, and the three cases
+//! in which it is not delivered.
 //!
 //! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
@@ -8,9 +8,10 @@
 //! the port gate is the in-VM relay's. What the host gate does on the way is
 //! record. A frame to a published port opens or refreshes a reply record; a
 //! connect to a port nothing publishes is noted so its refusal can be
-//! answered. Two frames are dropped: an opening packet from the egress
-//! proxy's address toward a published port, and a new flow the reply table
-//! has no room for.
+//! answered. Three frames are dropped: an opening packet from the egress
+//! proxy's address toward a published port, a new flow the reply table has
+//! no room for, and a frame the tables it is handed turn away as another
+//! box's.
 //!
 //! THEOREM IG1, for every box's tables and every frame toward it:
 //!   (a) a frame is dropped only as a proxy opening toward a published port,

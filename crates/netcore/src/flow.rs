@@ -3825,6 +3825,7 @@ mod proofs {
         if key(p1, c1, b1) == key(p2, c2, b2) {
             assert!(p1 == p2 && c1 == c2 && b1 == b2);
         }
+        kani::cover!(true);
     }
 
     /// The key, spelled with shifts where the code multiplies.
@@ -3837,6 +3838,7 @@ mod proofs {
     fn kani_flow_key_is_the_three_fields_side_by_side() {
         let c: Conversation = any_conversation();
         assert!(key(c.proto, c.client_port, c.box_port) == key2(c));
+        kani::cover!(true);
     }
 
     fn any_conversation() -> Conversation {
@@ -4482,6 +4484,7 @@ mod proofs {
                 #[kani::unwind(8)]
                 fn $name() {
                     let _ = victim_of(flows_shaped($cap, $m, $cap));
+                    kani::cover!(true);
                 }
             };
         }

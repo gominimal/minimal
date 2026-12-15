@@ -5,3 +5,5 @@ packages/linux_headers/linux-6.12.43.tar.xz filter=lfs diff=lfs merge=lfs -text
 # and controls.toml are not: they are read in review.
 crates/netcore-lock/VIEW.lock linguist-generated=true
 crates/netcore-lock/results/*.tsv linguist-generated=true
+# The list of netcore's Kani harnesses: written from Kani's own list, checked against it by the lane.
+scripts/kani-netcore-harnesses.txt linguist-generated=true

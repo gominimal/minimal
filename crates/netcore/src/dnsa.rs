@@ -3467,6 +3467,7 @@ mod proofs {
         let c: u8 = kani::any();
         let want = if c.is_ascii_uppercase() { c | 0x20 } else { c };
         assert!(lower_byte(c) == want);
+        kani::cover!(true);
     }
 
     /// Two and four bytes are read most significant first.
@@ -3477,6 +3478,7 @@ mod proofs {
         kani::assume(i <= 2);
         assert!(be16(&d, i) == u16::from_be_bytes([d[i], d[i + 1]]));
         assert!(be32(&d, i) == u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]));
+        kani::cover!(true);
     }
 
     /// Two names are the same exactly when they are the same bytes.
@@ -3510,6 +3512,7 @@ mod proofs {
             assert!(matches!(read_opening(&d[..n]), Err(Unread::Short)));
             n += 1;
         }
+        kani::cover!(true);
     }
 
     /// A header that passes with `records` records, the question
@@ -3546,6 +3549,7 @@ mod proofs {
                 }
             }
         }
+        kani::cover!(true);
     }
 
     /// A response code other than "no error" is unread as failed: the
@@ -3585,5 +3589,6 @@ mod proofs {
             Answer::Unread(_) => assert!(false),
             Answer::Read(g) => assert!(g.addrs.is_empty() && !g.more && !g.chain_cut),
         }
+        kani::cover!(true);
     }
 }

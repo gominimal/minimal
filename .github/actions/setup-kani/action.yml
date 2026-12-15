@@ -7,6 +7,17 @@ description: >-
 runs:
     using: composite
     steps:
+        # The bundle's digest, held once: the cache key below and the install's
+        # check both read it from this step, so the two cannot name different
+        # bundles. The key carries the whole digest, so a new digest is a new
+        # cache entry.
+        - name: Kani bundle digest
+          id: kani-bundle
+          shell: bash
+          run: |
+              # sha256 of kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz, the
+              # release asset of model-checking/kani tag kani-0.68.0.
+              echo "sha256=32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3" >>"$GITHUB_OUTPUT"
         - name: Cache Kani install
           id: kani-cache
           uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -15,14 +26,12 @@ runs:
                   ~/.cargo/bin/cargo-kani
                   ~/.cargo/bin/kani
                   ~/.kani
-              key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-32e2b484d73e
+              key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ steps.kani-bundle.outputs.sha256 }}
         - name: Install Kani
           if: steps.kani-cache.outputs.cache-hit != 'true'
           shell: bash
           env:
-              # sha256 of kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz, the
-              # release asset of model-checking/kani tag kani-0.68.0.
-              KANI_BUNDLE_SHA256: 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+              KANI_BUNDLE_SHA256: ${{ steps.kani-bundle.outputs.sha256 }}
           run: |
               set -euo pipefail
               if [ "$KANI_VERSION" != 0.68.0 ]; then
