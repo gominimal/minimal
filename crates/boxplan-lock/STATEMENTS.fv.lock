@@ -4,7 +4,7 @@ plan aee37ba756f506eda549bcf24bfc6ac36c2b275d73cf692bed73a5c019c2cbf2
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
 whole 5c47634aea89d43540188f85dca2b9d040ba405f132bdbb2491796a12c963312 README.md
-whole 139c2b71a8e499fbd9c12d7a00b0724a9606f4dae474cc61c2e6b6be48593373 axioms/AXIOMS.md
+whole 590e7cda7901114f84e80af746740408b0c897cea59879b746fbd9aea5c31f5f axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -10433,4 +10433,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole d2e0f5414f278765592cb640532613bd7d14a08f614c2f235867dc5b77d88c69 ../../scripts/verus.sh
+whole 20e2574678309f49cf2b612a8f7a390a33597b1df1929886c699d102fde32fa9 ../../scripts/verus.sh
