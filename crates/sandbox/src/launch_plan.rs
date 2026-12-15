@@ -27,7 +27,7 @@
 //!
 //! | `Config` field, or what `new_container` does | hakoniwa path | here |
 //! |---|---|---|
-//! | `rootfs` (the hardlinked tree) | `rootfs()`: its top-level directories, read-only | each top-level directory a read-only bind ([`Origin::Rootfs`]), each top-level link the same link in the root; one another mount covers exactly is left out, as it is hidden there; a top-level file is refused ([`Refusal::RootfsEntry`]), and so is a mount below a top-level link |
+//! | `rootfs` (the hardlinked tree) | `rootfs()`: its top-level directories, read-only | each top-level directory a read-only bind ([`Origin::Rootfs`]), each top-level link the same link in the root; one another mount covers exactly is left out, as it is hidden there; anything else at the top level is left out, as `rootfs()` leaves it; a mount below a top-level link is refused |
 //! | `/dev` | `devfsmount("/dev")`, then a devpts remount with `max=1024` | [`MountKind::Devices`]: the same six nodes, a devpts of its own with `mode=620,ptmxmode=666,max=1024` |
 //! | `/tmp` | `tmpfsmount("/tmp")` | a tmpfs, mode `1777` |
 //! | `/proc` | a procfs (hakoniwa's own) | [`MountKind::Proc`] |
@@ -60,7 +60,7 @@
 //! | network `host_ip` | the daemon's network namespace, the confined-families seal | the same: [`Network::Host`], and the same seal |
 //! | network `own_ip`, a tap built in the box (`TapSpec`) | a namespace of its own, a tap built there by hakoniwa with the plan's address, netmask, gateway and MTU, its descriptor handed to the provider | [`Network::OwnIp`]: the launch builds the tap in the box's namespace with the same four (named [`OWN_IP_TAP_NAME`]), hands the daemon its descriptor, and waits at its gate until the daemon has attached it; the confined-families seal |
 //! | network `own_ip` with no tap (a privileged daemon moves one in) | a namespace of its own, the tap moved in after the spawn | a namespace of its own with loopback ([`Network::None`]) and the confined-families seal, its program held at its gate ([`PlannedBox::tap_is_moved_in`]) while the caller's provider moves the tap in, as it does for hakoniwa; refused ([`Refusal::Network`]) when the caller holds no launch to attach |
-//! | a terminal (`set_session_leader`, a pty slave as stdio) | hakoniwa's session and controlling terminal, on the slave of a pty the daemon opened, bound at `/dev/console` | the same, given as [`BoxStreams::GivenTerminal`] ([`Streams::given_terminal`]), bound at `/dev/console` in the box's device directory by the launcher (boxplan's M7); a terminal of the box's own ([`BoxStreams::Terminal`]) is refused ([`Refusal::Terminal`]) |
+//! | a terminal (`set_session_leader`, a pty slave as stdio) | hakoniwa's session and controlling terminal, on the slave of a pty the daemon opened, bound at `/dev/console` | the same, given as [`BoxStreams::GivenTerminal`] ([`Streams::given_terminal`]), bound at `/dev/console` in the box's device directory by the launcher (boxplan's M7) |
 //! | a start gate (`Sandbox::hold_start`) | a FIFO in `/run` the closure waits on | the launcher's held gate, asked for with [`PlannedBox::with_held_gate`] and released by the daemon |
 //! | `set_session_leader_without_terminal` | `setsid` in the closure (without it the program stays in its parent's session) | the launcher always starts a session of its own |
 //! | `network` (a provider) | not read here; its post-spawn wiring is the caller's | the same through [`Sandbox::boxlaunch_spec_attaching`], given the provider's own [`PlannedLaunch`], which the caller attaches after the spawn; refused ([`Refusal::NetworkProvider`]) through [`Sandbox::boxlaunch_spec`] or with another provider's launch |
@@ -203,10 +203,6 @@ pub enum Refusal {
          launcher does not build"
     )]
     Network(String),
-    /// The box's streams are a terminal of its own; one the daemon made is
-    /// [`BoxStreams::GivenTerminal`].
-    #[error("the box launcher cannot launch this box yet: it asks for a terminal of its own")]
-    Terminal,
     /// A mount whose mount point lies inside `/dev` or `/proc`, which are
     /// not the launcher's to make points in.
     #[error(
@@ -275,10 +271,10 @@ pub enum Refusal {
     /// Two mounts at one target, of which at least one is no patch.
     #[error("the box launcher cannot launch this box yet: two mounts at {0}")]
     SharedTarget(String),
-    /// A top-level entry of the rootfs that is not a directory.
+    /// A top-level entry of the rootfs the launcher does not translate.
     #[error(
-        "the box launcher cannot launch this box yet: the rootfs has a {kind} at /{name}, and \
-         only its directories are translated"
+        "the box launcher cannot launch this box yet: the rootfs has a {kind} at /{name}, which \
+         the launcher does not translate"
     )]
     RootfsEntry {
         /// The entry's name.
@@ -338,9 +334,6 @@ pub enum BoxStreams {
     },
     /// The null device, three times.
     Null,
-    /// A terminal of the box's own. Refused in this slice
-    /// ([`Refusal::Terminal`]).
-    Terminal,
     /// The box end (the slave) of a terminal the daemon made, as hakoniwa's
     /// session boxes get one: the program's three streams, and its
     /// controlling terminal ([`Streams::given_terminal`]). The daemon keeps
@@ -844,9 +837,6 @@ impl<C: Channel> Sandbox<C> {
         cwd: Option<&str>,
         streams: BoxStreams,
     ) -> Result<PlannedBox, PlanError> {
-        if matches!(streams, BoxStreams::Terminal) {
-            return Err(Refusal::Terminal.into());
-        }
         // A box in a leaf sees its own cgroup at the conventional mountpoint,
         // which `new_container` makes in the rootfs too.
         if self.config.classifier_leaf.is_some() {
@@ -1090,7 +1080,6 @@ impl<C: Channel> Sandbox<C> {
             BoxStreams::GivenTerminal(end) => {
                 (Streams::given_terminal(end).map_err(planning)?, None)
             }
-            BoxStreams::Terminal => return Err(Refusal::Terminal.into()),
         };
 
         Ok(PlannedBox {
@@ -1388,12 +1377,9 @@ impl<C: Channel> Sandbox<C> {
                 rootfs_links.push((target, text.to_owned()));
                 continue;
             }
+            // `rootfs()` binds the directories and leaves the rest out.
             if !kind.is_dir() {
-                return Err(Refusal::RootfsEntry {
-                    name: name.to_owned(),
-                    kind: "file",
-                }
-                .into());
+                continue;
             }
             mounts.push(PlannedMount::bind(
                 target,
@@ -2667,23 +2653,6 @@ mod tests {
         assert_eq!(t.network, BoxNetwork::None);
     }
 
-    #[test]
-    fn a_terminal_is_refused() {
-        let (_tmp, sandbox) = make_sandbox(Config::new("plan-tty"), |_| {});
-        let result = sandbox.boxlaunch_spec(
-            &NetPlan::none(),
-            "probe",
-            [""; 0],
-            [("", ""); 0],
-            None,
-            BoxStreams::Terminal,
-        );
-        assert!(
-            matches!(result, Err(PlanError::Refused(Refusal::Terminal))),
-            "{result:?}"
-        );
-    }
-
     /// The box end of a terminal the daemon made is planned as the box's
     /// streams; the master end, the daemon's own, is refused by the launcher.
     #[test]
@@ -3377,17 +3346,13 @@ mod tests {
     }
 
     #[test]
-    fn a_top_level_file_in_the_rootfs_is_refused() {
+    fn a_top_level_file_in_the_rootfs_is_left_out() {
         let (_tmp, sandbox) = make_sandbox(Config::new("plan-rootfs-file"), |synth| {
             fs::write(synth.join("README"), "").unwrap();
         });
-        assert_eq!(
-            refusal(translate(&sandbox, &NetPlan::none())),
-            Refusal::RootfsEntry {
-                name: "README".to_owned(),
-                kind: "file",
-            }
-        );
+        let t = translate(&sandbox, &NetPlan::none()).unwrap();
+        assert_eq!(mount(&t, "/README"), None);
+        assert!(links(&t).iter().all(|(at, _)| *at != "/README"));
     }
 
     #[test]
@@ -5308,6 +5273,67 @@ int main(int argc, char **argv) {
             "{:?}",
             ran[0]
         );
+        assert_eq!(ran[0], ran[1]);
+    }
+
+    /// A file at the top of a box's rootfs is in neither launcher's box, and
+    /// the directories beside it are in both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_top_level_file_of_the_rootfs_is_in_neither_launchers_box() {
+        const SCRIPT: &str = "if [ -e /README ]; then echo a-file; else echo no-file; fi; \
+            cat /opt/beside";
+        let name = "a_top_level_file_of_the_rootfs_is_in_neither_launchers_box";
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return;
+        }
+        let Ok(shell) = fs::canonicalize("/bin/sh") else {
+            skip(name, "the host has no /bin/sh");
+            return;
+        };
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let dirs = tempfile::tempdir_in(&base_dir).unwrap();
+        let layer = dirs.path().join("layer");
+        fs::create_dir_all(layer.join("opt")).unwrap();
+        fs::write(layer.join("README"), "at the top\n").unwrap();
+        fs::write(layer.join("opt/beside"), "beside\n").unwrap();
+        let mut ran = Vec::new();
+        for launcher in [
+            crate::config::BoxLauncherChoice::Hakoniwa,
+            crate::config::BoxLauncherChoice::Boxlaunch,
+        ] {
+            let home = tempfile::tempdir_in(&base_dir).unwrap();
+            let mut sandbox = launchable("rootfs-file")
+                .with_launcher(launcher)
+                .with_rootfs(std::iter::once(SandboxMapped::Dir(layer.clone())))
+                .with_read_only_host_paths(["/usr", "/lib", "/lib64"].map(PathBuf::from))
+                .with_read_only_file(&shell, "/fetcher")
+                .with_plan(NetPlan::none())
+                .build(home.path().join("sandbox"), ())
+                .await
+                .expect("building the sandbox");
+            let invocation = crate::config::Invocation {
+                executable: "/fetcher".to_owned(),
+                args: vec!["-c".to_owned(), SCRIPT.to_owned()],
+                envs: std::collections::HashMap::default(),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let result = sandbox
+                .run_with_cancel(
+                    vec![invocation],
+                    Some(&mut out),
+                    Some(&mut err),
+                    crate::RunOptions::default(),
+                )
+                .await;
+            ran.push((
+                result.map_err(|e| e.to_string()),
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            ));
+        }
+        assert_eq!(ran[0].0, Ok(()), "{:?}", ran[0]);
+        assert_eq!(ran[0].1, "no-file\nbeside\n", "{:?}", ran[0]);
         assert_eq!(ran[0], ran[1]);
     }
 
