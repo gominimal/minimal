@@ -574,6 +574,7 @@ pub struct Config {
 pub struct IdSlot {
     number: u32,
     held: std::sync::Arc<dyn Send + Sync>,
+    lock: Option<std::sync::Arc<fs::File>>,
 }
 
 impl IdSlot {
@@ -581,7 +582,22 @@ impl IdSlot {
     /// is dropped.
     #[must_use]
     pub fn new(number: u32, held: std::sync::Arc<dyn Send + Sync>) -> Self {
-        Self { number, held }
+        Self {
+            number,
+            held,
+            lock: None,
+        }
+    }
+
+    /// The open of the slot's file whose lock keeps the slot from the
+    /// host's other processes, where this process locked one
+    /// ([`take_id_slot`]). A launch gives it to the box's supervisor, which
+    /// keeps the slot locked for as long as the box can run.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn lock(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd as _;
+        self.lock.as_deref().map(fs::File::as_fd)
     }
 
     /// The slot's number.
@@ -605,16 +621,16 @@ static HELD_SLOTS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new()
 /// Where the root processes of a host meet over the slots: a file for each
 /// slot, locked for as long as the slot is held.
 #[cfg(target_os = "linux")]
-const SLOT_LOCKS: &str = "/run/minimal-id-slots";
+pub(crate) const SLOT_LOCKS: &str = "/run/minimal-id-slots";
 
-/// A slot, held: dropping it frees the slot, and closes the file whose lock
-/// kept it from the host's other processes.
+/// A slot, held: dropping it frees the slot among this process's boxes. The
+/// file whose lock keeps it from the host's other processes is the
+/// [`IdSlot`]'s, and closes with its last copy.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct HeldSlot {
     number: u32,
     among: &'static std::sync::Mutex<Vec<u32>>,
-    _lock: Option<fs::File>,
 }
 
 #[cfg(target_os = "linux")]
@@ -667,14 +683,11 @@ fn take_slot_among(
             }
         };
         held.push(number);
-        return Some(IdSlot::new(
+        return Some(IdSlot {
             number,
-            std::sync::Arc::new(HeldSlot {
-                number,
-                among,
-                _lock: lock,
-            }),
-        ));
+            held: std::sync::Arc::new(HeldSlot { number, among }),
+            lock: lock.map(std::sync::Arc::new),
+        });
     }
 }
 
@@ -682,7 +695,7 @@ fn take_slot_among(
 /// slot's file holds it. The lock belongs to the open file: it is gone when
 /// the file is closed, and so with the process that held it.
 #[cfg(target_os = "linux")]
-fn lock_slot(dir: &Path, number: u32) -> std::io::Result<Option<fs::File>> {
+pub(crate) fn lock_slot(dir: &Path, number: u32) -> std::io::Result<Option<fs::File>> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     match fs::DirBuilder::new().mode(0o700).create(dir) {

@@ -1576,6 +1576,65 @@ fn a_running_box_holds_the_descriptors_the_kernel_plans() {
     drop(stray);
 }
 
+/// D8 in running code. The daemon here holds the lock of a slot's file and
+/// gives it to the launch: with the program running the supervisor holds
+/// the file and the program does not, and with this process's own copy
+/// closed the file stays locked until the box has ended.
+#[test]
+fn a_slots_lock_is_the_supervisors_for_as_long_as_the_box_runs() {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let name = "a_slots_lock_is_the_supervisors_for_as_long_as_the_box_runs";
+    let path = std::env::temp_dir().join(format!("boxlaunch-{}-slot", std::process::id()));
+    let locked_by_another = || {
+        let file = std::fs::File::create(&path).unwrap();
+        // SAFETY: flock on a descriptor this closure owns; it touches no
+        // memory.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+    };
+    let lock = std::fs::File::create(&path).unwrap();
+    // SAFETY: flock on a descriptor this test owns; it touches no memory.
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let spec = sleep_spec("30").with_slot_lock(lock.as_fd()).unwrap();
+    let Some(mut launching) = start(name, &spec) else {
+        return;
+    };
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    let planned = boxplan::fds::run(FdState::initial(true, true), fd_plan(false, false)).unwrap();
+    assert!(planned.as_planned(false));
+    assert!(planned.supervisor.slot_lock && !planned.launch.slot_lock);
+    let first = launching.first_pid().expect("the box has a first process");
+    let (pipes, pidfds, _) = planned_beyond_stdio(planned.supervisor);
+    let with_the_lock = (pipes, pidfds, vec![path.to_string_lossy().into_owned()]);
+    assert_eq!(
+        settled(launching.pid(), &with_the_lock),
+        with_the_lock,
+        "the supervisor's descriptors"
+    );
+    assert_eq!(
+        settled(first, &planned_beyond_stdio(planned.launch)),
+        planned_beyond_stdio(planned.launch),
+        "the program's descriptors"
+    );
+    drop(spec);
+    drop(lock);
+    assert!(locked_by_another(), "the supervisor holds the lock");
+    drop(launching);
+    let started = Instant::now();
+    while locked_by_another() && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!locked_by_another(), "the lock outlived the box");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A program that reads a line and says it on both of its outputs, then
 /// opens its output again by name, as a program does that writes to
 /// `/dev/stdout`: it says `again` through that when it may open it, and

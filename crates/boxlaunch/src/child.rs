@@ -81,6 +81,9 @@ pub(crate) struct ChildPlan {
     /// The write end of the pipe on which the supervisor tells the daemon
     /// which process is the box's first.
     pub(crate) info_w: libc::c_int,
+    /// The lock of the box's id slot, where the daemon holds one: the
+    /// supervisor keeps it and the launch closes it (boxplan's D8).
+    pub(crate) slot_lock: Option<libc::c_int>,
     /// The daemon's ends of the four pipes, closed first by number.
     pub(crate) daemon_ends: [libc::c_int; 4],
     /// The box's standard streams, by their numbers in the daemon, in the
@@ -98,7 +101,7 @@ pub(crate) struct ChildPlan {
     /// supervisor enters them through it and makes the command there.
     pub(crate) join: Option<RawJoin>,
     /// The descriptor ranges to close next ([`crate::protocol::stray_ranges`]).
-    pub(crate) strays: [Option<(u32, u32)>; 5],
+    pub(crate) strays: [Option<(u32, u32)>; 6],
     /// The program's path.
     pub(crate) path: *const libc::c_char,
     /// The program's argument vector, null-terminated.
@@ -711,10 +714,14 @@ impl ChildPlan {
         let pid = unsafe { libc::syscall(libc::SYS_clone3, args.as_ptr(), size_of_val(&args)) };
         if pid == 0 {
             // The launch holds neither the write end of the pipe it looks
-            // at, nor the lifeline, nor the pipe to the daemon about itself.
+            // at, nor the lifeline, nor the pipe to the daemon about itself,
+            // nor the lock of the box's slot.
             close(alive_write);
             close(self.lifeline_r);
             close(self.info_w);
+            if let Some(lock) = self.slot_lock {
+                close(lock);
+            }
             self.launch(alive_read);
         }
         if pid == -1 {
@@ -946,6 +953,16 @@ fn watch(
                     0_u32,
                 )
             };
+            // What this process holds for the box stays held until the
+            // box's processes are gone.
+            let mut ended = libc::pollfd {
+                fd: launch_pidfd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll reads and writes one pollfd on the stack, which
+            // outlives the call; async-signal-safe.
+            while unsafe { libc::poll(&raw mut ended, 1, -1) } == -1 && errno() == libc::EINTR {}
             leave(EXIT_LIFELINE_CLOSED);
         }
     }

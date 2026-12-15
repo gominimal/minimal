@@ -1035,6 +1035,15 @@ impl<C: Channel> Sandbox<C> {
         if let Some((base, len)) = translation.range {
             spec = spec.with_id_range(base, len);
         }
+        // The supervisor keeps the lock of the box's slot (boxplan's D8).
+        if let Some(lock) = self
+            .config
+            .id_slot
+            .as_ref()
+            .and_then(crate::config::IdSlot::lock)
+        {
+            spec = spec.with_slot_lock(lock).map_err(planning)?;
+        }
         // NET-079: every process of the box is born in its classifier leaf,
         // the supervisor first, so none of them is ever outside it.
         if let Some(leaf) = &translation.leaf {
@@ -5514,8 +5523,9 @@ int main(int argc, char **argv) {
     /// run: the script of its box.
     const OWN_RUN_SCRIPT: &str = "MINIMAL_TEST_OWN_TERMINAL_RUN";
 
-    /// The process of the two tests below: runs the script it is given in a
-    /// box on its own standard streams and exits with the run's code. Run by
+    /// The process of the three tests below: says which id slot it took, runs
+    /// the script it is given in a box on its own standard streams, and
+    /// exits with the run's code. Run by
     /// itself it does nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_process_that_runs_on_its_own_terminal() {
@@ -5538,13 +5548,18 @@ int main(int argc, char **argv) {
             args: vec!["-c".to_owned(), script],
             envs: std::collections::HashMap::default(),
         };
+        sandbox.config.id_slot = crate::config::take_id_slot();
+        if let Some(slot) = &sandbox.config.id_slot {
+            println!("slot {}", slot.number());
+        }
         let end = sandbox.run_launched_inheriting(&invocation).await.unwrap();
         std::process::exit(end.code);
     }
 
     /// Runs `script` in a box from a process of its own, whose standard
     /// streams are a terminal this test holds, and does `then` to the
-    /// terminal and the process once the terminal has shown `cue`. Gives how
+    /// terminal and the process once the terminal has shown `cue`, with what
+    /// it has shown so far. Gives how
     /// the process ended, what the terminal showed, and whether the terminal
     /// has the modes it had; `None` after saying why this host cannot run
     /// it.
@@ -5552,7 +5567,7 @@ int main(int argc, char **argv) {
         name: &str,
         script: &str,
         cue: &str,
-        then: impl FnOnce(&mut fs::File, &std::process::Child),
+        then: impl FnOnce(&mut fs::File, &std::process::Child, &str),
     ) -> Option<(std::process::ExitStatus, String, bool)> {
         use std::io::Read as _;
         use std::process::Stdio;
@@ -5622,7 +5637,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        then(&mut terminal, &process);
+        then(&mut terminal, &process, &String::from_utf8_lossy(&shown));
         let status = process.wait().unwrap();
         while let Ok(chunk) = heard.recv_timeout(Duration::from_millis(200)) {
             shown.extend_from_slice(&chunk);
@@ -5646,7 +5661,7 @@ int main(int argc, char **argv) {
             name,
             "echo waiting; exec sleep 30",
             "waiting",
-            |terminal, _| terminal.write_all(b"\x03").unwrap(),
+            |terminal, _, _| terminal.write_all(b"\x03").unwrap(),
         ) else {
             return;
         };
@@ -5665,7 +5680,7 @@ int main(int argc, char **argv) {
             name,
             "echo waiting; exec sleep 31337",
             "waiting",
-            |_, process| {
+            |_, process, _| {
                 // The program has to be the sleep before the process ends.
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 while !a_process_sleeps("31337") && std::time::Instant::now() < deadline {
@@ -5688,11 +5703,72 @@ int main(int argc, char **argv) {
         assert!(!a_process_sleeps("31337"));
     }
 
+    /// A root process killed during its run leaves its box's id slot locked
+    /// until the box is gone: the box's supervisor holds the lock too.
+    #[test]
+    fn a_killed_root_processes_slot_stays_locked_while_its_box_runs() {
+        use std::time::Duration;
+        let name = "a_killed_root_processes_slot_stays_locked_while_its_box_runs";
+        // Only root locks its slots.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let ran = run_from_a_process_on_a_terminal(
+            name,
+            "echo waiting; exec sleep 31339",
+            "waiting",
+            |_, process, shown| {
+                let slot: u32 = shown
+                    .lines()
+                    .find_map(|line| line.trim().rsplit_once("slot ")?.1.parse().ok())
+                    .unwrap_or_else(|| panic!("no slot named: {shown}"));
+                let locks = Path::new(crate::config::SLOT_LOCKS);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let program = loop {
+                    if let Some(program) = the_process_that_sleeps("31339") {
+                        break program;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "no program");
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                assert!(crate::config::lock_slot(locks, slot).unwrap().is_none());
+                let pid = libc::pid_t::try_from(process.id()).unwrap();
+                // SAFETY: kill takes no pointers; the pid is a child this
+                // test has not waited for.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                // The lock is had first and the program looked for after: a
+                // program still there then was there while its slot was
+                // free.
+                while crate::config::lock_slot(locks, slot).unwrap().is_none() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "slot {slot} stayed locked"
+                    );
+                    std::hint::spin_loop();
+                }
+                // SAFETY: kill with signal 0 sends nothing and takes no
+                // pointers.
+                let there = unsafe { libc::kill(program, 0) } == 0;
+                assert!(!there, "the slot was free under its box");
+            },
+        );
+        assert!(ran.is_some() || host_refuses().is_some());
+    }
+
     /// Whether some process of the host is `sleep` with this argument.
     fn a_process_sleeps(argument: &str) -> bool {
+        the_process_that_sleeps(argument).is_some()
+    }
+
+    /// A process of the host that is `sleep` with this argument.
+    fn the_process_that_sleeps(argument: &str) -> Option<libc::pid_t> {
         let sleep = format!("sleep\0{argument}\0");
-        fs::read_dir("/proc").unwrap().flatten().any(|entry| {
-            fs::read(entry.path().join("cmdline")).is_ok_and(|line| line == sleep.as_bytes())
+        fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
+            let line = fs::read(entry.path().join("cmdline")).ok()?;
+            (line == sleep.as_bytes())
+                .then(|| entry.file_name().to_str()?.parse().ok())
+                .flatten()
         })
     }
 
