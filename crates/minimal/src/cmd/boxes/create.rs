@@ -10015,7 +10015,9 @@ mod tests {
         )
         .unwrap();
         let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
-        let declared = crate::task::declared_task(root, "show", true).expect("a task");
+        let declared =
+            crate::task::declared_task(root, "show", crate::TypeFilter::TASK, "min task run")
+                .expect("a task");
         let checked = crate::task::run_command("min task run", "show", &declared, &[])
             .expect("the run resolves its command");
         assert_eq!(checked.argv[1..], ["base coreutils", "all"]);
