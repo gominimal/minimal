@@ -338,6 +338,32 @@ impl Cache<LocalDir> {
         self.inner().fs.path().join(subpath)
     }
 
+    /// The tree digest of the entry cached as `hash` (see [tree_digest()]): the one recorded in
+    /// its metadata, or else one computed now from its tree and then recorded, so a later call
+    /// reads it instead of walking the tree again.
+    ///
+    /// A failure to record the computed digest is logged, and the digest is still returned.
+    ///
+    /// # Errors
+    ///
+    /// The entry or its metadata is missing, or its tree cannot be walked.
+    pub fn tree_digest_of(&self, hash: &SpecHash) -> Result<String, CacheErr> {
+        let mut meta = self.read_meta(hash)?;
+        if let Some(digest) = meta.tree_digest {
+            return Ok(digest);
+        }
+        let digest = tree_digest(&self.entry_path(hash))?;
+        meta.tree_digest = Some(digest.clone());
+        if let Err(err) = meta.write(&self.inner().fs, hash) {
+            tracing::warn!(
+                hash = %hash.0.to_hex(),
+                error = %err,
+                "could not record the cache entry's tree digest"
+            );
+        }
+        Ok(digest)
+    }
+
     /// Invalidates (deletes) a directory cache entry with the given spec hash.
     pub fn invalidate_dir(&self, hash: &SpecHash) -> Result<(), CacheErr> {
         let p = self.entry_path(hash);
@@ -538,6 +564,35 @@ mod tests {
 
         let meta = EntryMeta::read(&cache.inner().fs, &key).unwrap();
         assert_eq!(meta.tree_digest.as_deref(), Some("v1:preset"));
+    }
+
+    #[test]
+    fn tree_digest_of_computes_a_missing_digest_once_and_records_it() {
+        let tmp_dir = TempDir::new().unwrap();
+        let cache = Cache::at_dir(tmp_dir.path()).unwrap();
+        let key = SpecHash(blake3::hash(b"digest on demand"));
+        pending_with_file(&cache, &key)
+            .finalize_with(EntryMeta::default(), false)
+            .unwrap();
+        assert_eq!(cache.read_meta(&key).unwrap().tree_digest, None);
+
+        let digest = cache.tree_digest_of(&key).unwrap();
+        assert_eq!(
+            digest,
+            tree_digest(cache.read_dir(&key).unwrap().path()).unwrap()
+        );
+        assert_eq!(cache.read_meta(&key).unwrap().tree_digest, Some(digest));
+    }
+
+    #[test]
+    fn tree_digest_of_a_missing_entry_is_an_error() {
+        let tmp_dir = TempDir::new().unwrap();
+        let cache = Cache::at_dir(tmp_dir.path()).unwrap();
+        assert!(
+            cache
+                .tree_digest_of(&SpecHash(blake3::hash(b"absent")))
+                .is_err()
+        );
     }
 
     #[test]

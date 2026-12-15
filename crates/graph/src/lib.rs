@@ -227,7 +227,7 @@ pub use loader::{ChainLoader, LayerCache, LayerCacheDir, SourceProvider};
 pub mod wire;
 
 mod spec_hasher;
-pub use spec_hasher::{ContainerHasher, SpecHasher};
+pub use spec_hasher::{ContainerHasher, SpecHasher, own_spec_digest};
 
 mod planner;
 pub use planner::Dep as PlannerDep;

@@ -109,6 +109,16 @@ impl<C: Channel> Drop for Sandbox<C> {
     }
 }
 
+/// The mirror directory a sandbox hardlinks into its rootfs root after its layers and its synth
+/// directory, so its contents appear at top-level paths such as /cargo-vendor and /goproxy. It is
+/// linked only with `MINIMAL_INTERNAL_CS_BUILD=1` and when the directory exists.
+#[must_use]
+pub fn cs_mirror_layer() -> Option<&'static Path> {
+    let cs_mirror = Path::new("/root/.cache/minimal/cs-mirror");
+    (std::env::var("MINIMAL_INTERNAL_CS_BUILD").as_deref() == Ok("1") && cs_mirror.exists())
+        .then_some(cs_mirror)
+}
+
 impl<C: Channel> Sandbox<C> {
     /// The working directory a command in this sandbox starts in, as an absolute path inside the
     /// sandbox.
@@ -161,11 +171,13 @@ impl<C: Channel> Sandbox<C> {
             .map_err(|e| Error::IO("create rootfs dir", rootfs.clone(), e))?;
         let hardlinking_start = SystemTime::now();
         // `layers`, in link order, identify the layer that won each recorded collision
-        // (`log_rootfs_collisions`).
+        // (`log_rootfs_collisions`), and `labels` name them in its log lines. The order is
+        // `Config::rootfs`'s, which puts named layers in name order, not host-path order.
         let mut collisions = common::LinkCollisions::recording();
         let mut layers: Vec<PathBuf> = Vec::with_capacity(config.rootfs.len() + 2);
+        let mut labels: Vec<String> = Vec::with_capacity(config.rootfs.len() + 2);
         for i in config.rootfs.iter() {
-            let layer = match i {
+            let layer = match &i.mapped {
                 config::SandboxMapped::Dir(p) => p.as_path(),
                 config::SandboxMapped::TempDir(td) => td.path(),
                 config::SandboxMapped::File(p) | config::SandboxMapped::FileCopy { src: p, .. } => {
@@ -173,23 +185,23 @@ impl<C: Channel> Sandbox<C> {
                 }
             };
             hardlink_dir_contents_counted(layer, &rootfs, &mut collisions)?;
+            labels.push(match &i.name {
+                Some(name) => name.to_string(),
+                None => layer_label(layer),
+            });
             layers.push(layer.to_path_buf());
         }
         let synth = base_dir.join("synth");
         hardlink_dir_contents_counted(&synth, &rootfs, &mut collisions)?;
+        labels.push(layer_label(&synth));
         layers.push(synth);
 
-        // With `MINIMAL_INTERNAL_CS_BUILD=1` and the mirror directory present, its contents are
-        // hardlinked into the rootfs root, so they appear at top-level paths such as /cargo-vendor
-        // and /goproxy.
-        if std::env::var("MINIMAL_INTERNAL_CS_BUILD").as_deref() == Ok("1") {
-            let cs_mirror = Path::new("/root/.cache/minimal/cs-mirror");
-            if cs_mirror.exists() {
-                hardlink_dir_contents_counted(cs_mirror, &rootfs, &mut collisions)?;
-                layers.push(cs_mirror.to_path_buf());
-            }
+        if let Some(cs_mirror) = cs_mirror_layer() {
+            hardlink_dir_contents_counted(cs_mirror, &rootfs, &mut collisions)?;
+            labels.push(layer_label(cs_mirror));
+            layers.push(cs_mirror.to_path_buf());
         }
-        log_rootfs_collisions(&collisions, &layers, &rootfs);
+        log_rootfs_collisions(&collisions, &layers, &labels, &rootfs);
         tracing::trace!("rootfs hardlinking took {:?}", hardlinking_start.elapsed());
 
         // Autotools and libtool default to lib64/ on aarch64. The usr/lib64 -> lib symlink makes
@@ -3176,15 +3188,37 @@ fn hardlink_dir_contents_counted(
         .map_err(Error::HardlinkFailed)
 }
 
+/// How a rootfs log line names a layer that has no [`config::LayerName`]: its directory's name.
+fn layer_label(layer: &Path) -> String {
+    layer.file_name().map_or_else(
+        || layer.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
 /// Logs the paths that more than one rootfs layer shipped: a WARN per differing path, then a
-/// summary that is INFO when some paths differ and DEBUG when all match.
-fn log_rootfs_collisions(c: &common::LinkCollisions, layers: &[PathBuf], rootfs: &Path) {
+/// summary that is INFO when some paths differ and DEBUG when all match. `labels` name
+/// `layers`, index for index: a package layer by its package and outputs.
+fn log_rootfs_collisions(
+    c: &common::LinkCollisions,
+    layers: &[PathBuf],
+    labels: &[String],
+    rootfs: &Path,
+) {
+    let label = |p: &Path| {
+        layers
+            .iter()
+            .position(|l| l == p)
+            .and_then(|i| labels.get(i))
+            .cloned()
+            .unwrap_or_else(|| p.display().to_string())
+    };
     for d in &c.differing {
         let winner = collision_winner(rootfs, layers, &d.rel);
         tracing::warn!(
             path = %d.rel.display(),
-            winner = winner.map(|w| w.display().to_string()).as_deref().unwrap_or("unknown"),
-            loser = %d.loser.display(),
+            winner = winner.map(label).as_deref().unwrap_or("unknown"),
+            loser = %label(d.loser.as_path()),
             why = d.why,
             "rootfs: two layers ship this path with different contents; the \
              first-linked file, the winner's, stays"
@@ -3199,11 +3233,7 @@ fn log_rootfs_collisions(c: &common::LinkCollisions, layers: &[PathBuf], rootfs:
             differ = c.differ,
             named = kept,
             unnamed = c.differ.saturating_sub(kept as u64),
-            layers = %layers
-                .iter()
-                .map(|l| l.file_name().map_or_else(|| l.display().to_string(), |n| n.to_string_lossy().into_owned()))
-                .collect::<Vec<_>>()
-                .join(","),
+            layers = %labels.join(","),
             "rootfs: paths shipped by more than one layer; the first-linked file stays"
         );
     } else if c.total() > 0 {
@@ -5532,6 +5562,88 @@ int main(void) {
         let sandbox = Sandbox::new(base.clone(), config, ());
         assert!(sandbox.is_ok(), "{:?}", sandbox.err());
         assert!(!base.join("rootfs").join("usr").exists());
+    }
+
+    /// Two layers ship `usr/bin/sh` with different contents, as `bash` and `bash-bootstrap` do.
+    /// Named, the layer that wins is the one whose name sorts first, whichever of the two has
+    /// the earlier host path. Unnamed, the host paths decide, which is what made a build's box
+    /// depend on the temporary directory a dependency was built in.
+    #[tokio::test]
+    async fn named_layers_pick_the_same_winner_whatever_their_host_paths() {
+        use crate::config::LayerName;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let layer = |dir: &str, contents: &[u8]| {
+            let root = tmp.path().join(dir);
+            fs::create_dir_all(root.join("usr").join("bin")).unwrap();
+            fs::write(root.join("usr").join("bin").join("sh"), contents).unwrap();
+            root
+        };
+        let bash = || LayerName::new("bash", std::iter::empty::<String>(), "h1");
+        let bootstrap = || LayerName::new("bash-bootstrap", std::iter::empty::<String>(), "h2");
+        // Each case puts `bash` at a host path that sorts after, then before, the bootstrap's.
+        let cases = [
+            (
+                layer("zz-bash", b"bash"),
+                layer("aa-boot", b"bash-bootstrap"),
+            ),
+            (
+                layer("aa-bash", b"bash"),
+                layer("zz-boot", b"bash-bootstrap"),
+            ),
+        ];
+        let base = tmp.path().join("boxes");
+        let sh_in = |sandbox: &Sandbox<()>| {
+            fs::read(sandbox.rootfs().join("usr").join("bin").join("sh")).unwrap()
+        };
+
+        let mut named = Vec::new();
+        let mut unnamed = Vec::new();
+        for (bash_dir, boot_dir) in &cases {
+            let config = Config::new("named-layers")
+                .with_isolated_wd(std::iter::empty())
+                .with_named_rootfs([
+                    (bootstrap(), SandboxMapped::Dir(boot_dir.clone())),
+                    (bash(), SandboxMapped::Dir(bash_dir.clone())),
+                ]);
+            let order: Vec<_> = config
+                .rootfs
+                .iter()
+                .map(|l| l.name.as_ref().map(|n| n.package().to_string()))
+                .collect();
+            assert_eq!(
+                order,
+                [Some("bash".to_string()), Some("bash-bootstrap".to_string())],
+                "named layers link in name order"
+            );
+            let sandbox = config
+                .build(&base, ())
+                .await
+                .expect("building the named-layer box");
+            named.push(sh_in(&sandbox));
+
+            let sandbox = Config::new("unnamed-layers")
+                .with_isolated_wd(std::iter::empty())
+                .with_rootfs(
+                    [
+                        SandboxMapped::Dir(boot_dir.clone()),
+                        SandboxMapped::Dir(bash_dir.clone()),
+                    ]
+                    .into_iter(),
+                )
+                .build(&base, ())
+                .await
+                .expect("building the unnamed-layer box");
+            unnamed.push(sh_in(&sandbox));
+        }
+        assert_eq!(
+            named,
+            [b"bash".to_vec(), b"bash".to_vec()],
+            "the layer named first wins wherever the layers sit on the host"
+        );
+        assert_ne!(
+            unnamed[0], unnamed[1],
+            "unnamed layers link in host-path order, so moving them changes the winner"
+        );
     }
 
     #[test]
