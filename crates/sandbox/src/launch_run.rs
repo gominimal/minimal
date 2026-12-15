@@ -38,12 +38,24 @@ pub struct LaunchEnd {
     pub reason: String,
 }
 
+impl LaunchEnd {
+    /// The signal of a terminal's interrupt or quit key, where that signal
+    /// ended the program.
+    #[must_use]
+    pub fn key_signal(&self) -> Option<i32> {
+        let signal = self.code - 128;
+        (self.exit_code.is_none() && matches!(signal, libc::SIGINT | libc::SIGQUIT))
+            .then_some(signal)
+    }
+}
+
 /// The account of a launcher box's end, in hakoniwa's terms, so everything
 /// that reads one today reads this the same.
 ///
 /// `status` is the supervisor's. `reading` is what the launch's status pipe
 /// said. `first` is the supervisor's own record of how the box's first
-/// process ended ([`boxlaunch::Launching::first_exit`]), which tells a
+/// process ended ([`boxlaunch::Launching::first_exit`], read with its
+/// init's report where it ran under one), which tells a
 /// program that exits 137 from one SIGKILL ended, and one that exits 113
 /// from a supervisor whose lifeline closed. The mapping:
 ///
@@ -420,6 +432,74 @@ fn launch_error(e: io::Error) -> Error {
     Error::IO("launching the box", PathBuf::new(), e)
 }
 
+/// How a box's program ended, read with the signal its init reported: the
+/// init exits with `128 + n` for a program signal `n` ended, which reads as
+/// an exit the program made, and its report says it was the signal. Any
+/// other report leaves the end as the supervisor said it.
+#[must_use]
+pub fn as_its_init_reported(
+    first: Option<boxlaunch::FirstExit>,
+    signal: Option<i32>,
+) -> Option<boxlaunch::FirstExit> {
+    match (first, signal) {
+        (Some(boxlaunch::FirstExit::Code(code)), Some(signal)) if code == 128 + signal => {
+            Some(boxlaunch::FirstExit::Signal(signal))
+        }
+        (first, _) => first,
+    }
+}
+
+/// The signal the box's init reported in `path`: `signal <n>`. `None` when
+/// the file is missing or empty, as it is for a program that exited by
+/// itself.
+///
+/// The file is in the box's `/run`, which the box's program can write, so
+/// it is read as untrusted input: a symbolic link is not followed, the open
+/// does not wait on a FIFO, anything but a regular file is refused, and at
+/// most [`INIT_END_REPORT_MAX`] bytes are read.
+#[must_use]
+pub fn read_init_end_signal(path: &std::path::Path) -> Option<i32> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut report = String::new();
+    file.take(INIT_END_REPORT_MAX)
+        .read_to_string(&mut report)
+        .ok()?;
+    let signal: i32 = report.trim().strip_prefix("signal ")?.parse().ok()?;
+    // Only a signal Linux has: a number the box made up never stands in
+    // for the program's exit code.
+    (1..=libc::SIGRTMAX()).contains(&signal).then_some(signal)
+}
+
+/// The most of the init's report that is read: `signal <n>` and a
+/// newline fit with room to spare.
+const INIT_END_REPORT_MAX: u64 = 32;
+
+/// Whether a box run on these streams has a terminal of its own
+/// ([`Sandbox::run_launched_on`]).
+fn all_terminals(input: &OwnedFd, output: &OwnedFd, error: &OwnedFd) -> bool {
+    input.is_terminal() && output.is_terminal() && error.is_terminal()
+}
+
+/// Ends this process with `signal`, taken as the kernel takes it by default.
+/// Returns where the signal is blocked.
+fn end_by(signal: i32) {
+    // SAFETY: `signal` and `raise` take no pointers; `SIG_DFL` is a
+    // disposition any signal may have.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
 impl<C: Channel> Sandbox<C> {
     /// The launcher this sandbox's boxes go to.
     #[must_use]
@@ -429,6 +509,10 @@ impl<C: Channel> Sandbox<C> {
 
     /// Runs one invocation in a box the box launcher starts, on this
     /// process's own standard streams ([`Sandbox::run_launched_on`]).
+    ///
+    /// Where the box had a terminal of its own and its interrupt or quit key
+    /// ended the program, the same signal ends this process, as the key ends
+    /// a process on the terminal itself.
     ///
     /// # Errors
     ///
@@ -445,7 +529,14 @@ impl<C: Channel> Sandbox<C> {
         let input = own(io::stdin().as_fd())?;
         let output = own(io::stdout().as_fd())?;
         let error = own(io::stderr().as_fd())?;
-        self.run_launched_on(invocation, input, output, error).await
+        let own_terminal = all_terminals(&input, &output, &error);
+        let end = self
+            .run_launched_on(invocation, input, output, error)
+            .await?;
+        if let Some(signal) = end.key_signal().filter(|_| own_terminal) {
+            end_by(signal);
+        }
+        Ok(end)
     }
 
     /// Runs one invocation in a box the box launcher starts, on a caller's
@@ -457,6 +548,12 @@ impl<C: Channel> Sandbox<C> {
     /// init ([`PlannedBox::with_program_under_init`]); otherwise it has the
     /// streams as they are and no controlling terminal. A sandbox with no
     /// id slot takes one of the process's ([`crate::config::take_id_slot`]).
+    ///
+    /// What differs from the hakoniwa run on a terminal: the terminal's keys
+    /// signal the box's program alone, where hakoniwa's box shares the
+    /// caller's terminal and the keys signal the caller too. A program that
+    /// handles the interrupt or quit key, or outlives a child the key
+    /// ended, runs on and its own end is the run's.
     ///
     /// # Errors
     ///
@@ -472,8 +569,7 @@ impl<C: Channel> Sandbox<C> {
         if self.config.id_slot.is_none() {
             self.config.id_slot = crate::config::take_id_slot();
         }
-        let (streams, relay) = if input.is_terminal() && output.is_terminal() && error.is_terminal()
-        {
+        let (streams, relay) = if all_terminals(&input, &output, &error) {
             let (terminal, relay) = crate::launch_terminal::start(input, output)
                 .map_err(|e| Error::IO("making the box's terminal", PathBuf::new(), e))?;
             (BoxStreams::GivenTerminal(terminal), Some(relay))
@@ -500,7 +596,8 @@ impl<C: Channel> Sandbox<C> {
             .map_err(plan_error)?;
         // On a terminal of its own the program runs under an init: its
         // terminal's signals then reach it as they reach any process.
-        let planned_box = if relay.is_some() {
+        let under_init = relay.is_some();
+        let planned_box = if under_init {
             planned_box
                 .with_program_under_init()
                 .map_err(launch_error)?
@@ -534,12 +631,12 @@ impl<C: Channel> Sandbox<C> {
         let (launching, status) = waited.map_err(|e| launch_error(io::Error::other(e)))?;
         let status = status.map_err(|e| Error::IO("waiting for the box", PathBuf::new(), e))?;
         telemetry.supervisor_exit(status, reading == Launch::Started);
-        Ok(launch_end(
-            status,
-            reading,
+        let init_end = under_init.then(|| self.init_end_report_path());
+        let first = as_its_init_reported(
             launching.first_exit(),
-            &program,
-        ))
+            init_end.as_deref().and_then(read_init_end_signal),
+        );
+        Ok(launch_end(status, reading, first, &program))
     }
 
     /// [`Sandbox::run_with_cancel`], with each invocation in a box the box
@@ -838,6 +935,46 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    /// An init's exit of `128 + n` with signal `n` reported is the signal's
+    /// end; with no report, or another signal's, it is the program's exit.
+    #[test]
+    fn an_inits_exit_is_the_signals_end_only_where_its_report_says_so() {
+        let exit = Some(FirstExit::Code(143));
+        assert_eq!(
+            as_its_init_reported(exit, Some(libc::SIGTERM)),
+            Some(FirstExit::Signal(libc::SIGTERM))
+        );
+        assert_eq!(as_its_init_reported(exit, None), exit);
+        assert_eq!(as_its_init_reported(exit, Some(libc::SIGKILL)), exit);
+        let killed = Some(FirstExit::Signal(libc::SIGKILL));
+        assert_eq!(as_its_init_reported(killed, Some(libc::SIGTERM)), killed);
+        assert_eq!(as_its_init_reported(None, Some(libc::SIGTERM)), None);
+    }
+
+    #[test]
+    fn only_an_interrupt_or_quit_that_ended_the_program_is_a_key_signal() {
+        let ended_by = |signal| {
+            launch_end(
+                exited(128 + signal),
+                Launch::Started,
+                Some(FirstExit::Signal(signal)),
+                "p",
+            )
+        };
+        assert_eq!(ended_by(libc::SIGINT).key_signal(), Some(libc::SIGINT));
+        assert_eq!(ended_by(libc::SIGQUIT).key_signal(), Some(libc::SIGQUIT));
+        assert_eq!(ended_by(libc::SIGTERM).key_signal(), None);
+        assert_eq!(ended_by(libc::SIGKILL).key_signal(), None);
+        // A program that exits 130 by itself was not interrupted.
+        let exited_130 = launch_end(
+            exited(130),
+            Launch::Started,
+            Some(FirstExit::Code(130)),
+            "p",
+        );
+        assert_eq!((exited_130.code, exited_130.key_signal()), (130, None));
     }
 
     #[test]

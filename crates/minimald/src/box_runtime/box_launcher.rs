@@ -70,30 +70,14 @@ pub(crate) fn boxlaunch_exit(
     }
 }
 
-/// How a box's program ended, read with the signal its init reported: the
-/// init exits with `128 + n` for a program signal `n` ended, which reads as
-/// an exit the program made, and its report says it was the signal. Any
-/// other report leaves the end as the supervisor said it.
-fn as_its_init_reported(
-    first: Option<boxlaunch::FirstExit>,
-    signal: Option<i32>,
-) -> Option<boxlaunch::FirstExit> {
-    match (first, signal) {
-        (Some(boxlaunch::FirstExit::Code(code)), Some(signal)) if code == 128 + signal => {
-            Some(boxlaunch::FirstExit::Signal(signal))
-        }
-        (first, _) => first,
-    }
-}
-
 /// How a box's first process ended, as its end is recorded: read with the
 /// report of its init at `init_end`, where it has one
-/// ([`as_its_init_reported`]), and otherwise as the supervisor said it.
+/// ([`sandbox::launch_run::as_its_init_reported`]), and otherwise as the supervisor said it.
 pub(crate) fn as_recorded(
     first: Option<boxlaunch::FirstExit>,
     init_end: Option<&std::path::Path>,
 ) -> Option<boxlaunch::FirstExit> {
-    as_its_init_reported(
+    sandbox::launch_run::as_its_init_reported(
         first,
         init_end.and_then(super::backend::read_init_end_signal),
     )
@@ -617,22 +601,6 @@ mod tests {
         assert_eq!(BoxLauncherChoice::default(), BoxLauncherChoice::Hakoniwa);
     }
 
-    use boxlaunch::FirstExit;
-    /// An init's exit of `128 + n` with signal `n` reported is the signal's
-    /// end; with no report, or another signal's, it is the program's exit.
-    #[test]
-    fn an_inits_exit_is_the_signals_end_only_where_its_report_says_so() {
-        let exit = Some(FirstExit::Code(143));
-        assert_eq!(
-            as_its_init_reported(exit, Some(libc::SIGTERM)),
-            Some(FirstExit::Signal(libc::SIGTERM))
-        );
-        assert_eq!(as_its_init_reported(exit, None), exit);
-        assert_eq!(as_its_init_reported(exit, Some(libc::SIGKILL)), exit);
-        let killed = Some(FirstExit::Signal(libc::SIGKILL));
-        assert_eq!(as_its_init_reported(killed, Some(libc::SIGTERM)), killed);
-        assert_eq!(as_its_init_reported(None, Some(libc::SIGTERM)), None);
-    }
     #[test]
     fn the_sandboxs_refusals_say_the_switch_is_on() {
         let said = sandbox_refusal(&sandbox::Refusal::NetworkProvider);
