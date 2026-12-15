@@ -1327,7 +1327,7 @@ async fn acquire_at(
     paths: AnswererPaths,
     shutdown: CancellationToken,
 ) {
-    let manager = state.sessions_manager().await;
+    let manager = state.box_manager().await;
     let registry = manager.hostnames();
     let track = publish_track_of(&registry);
     track.set_publishing(paths.marker.exists());
@@ -1387,7 +1387,7 @@ async fn acquire_at(
                     announce_publish(&published.holder, hook_port, channel, &node);
                 }
                 // The live bind a deny-all box's carve-out must name is the service's recorded one.
-                // The status and session replies name it too, because this daemon's hook port can
+                // The status and box replies name it too, because this daemon's hook port can
                 // be pinned elsewhere than where the service serves.
                 let service_bind = adopt_service_bind(
                     &state,
@@ -2061,7 +2061,7 @@ mod tests {
 
     use tracing_subscriber::fmt::MakeWriter;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     use super::super::DEFAULT_SUBNET;
     use super::super::dns::{DEFAULT_HOST_ID, is_host_answerable};
@@ -2097,17 +2097,17 @@ mod tests {
     /// loopback. With one, it is attached at a switch lease.
     fn registry(on_switch: bool) -> HostnameRegistry {
         let mut reg = HostnameRegistry::new(DEFAULT_HOST_ID, on_switch);
-        reg.register_host_net(SessionId::nil(), "web");
+        reg.register_host_net(BoxId::nil(), "web");
         if !on_switch {
             reg.publish_own_address(
-                SessionId::nil(),
+                BoxId::nil(),
                 "api",
                 Ipv4Addr::LOCALHOST,
                 std::collections::BTreeSet::new(),
             );
         }
         reg.report_own_address(
-            SessionId::nil(),
+            BoxId::nil(),
             "api",
             Ipv4Addr::new(100, 64, 0, 7),
             BTreeMap::new(),
@@ -2318,7 +2318,7 @@ mod tests {
     fn interim_answerer_answers_host_min_internal_at_loopback() {
         let mut reg = registry(false);
         reg.publish_own_address(
-            SessionId::nil(),
+            BoxId::nil(),
             "host",
             Ipv4Addr::new(127, 0, 0, 9),
             std::collections::BTreeSet::new(),
@@ -2862,12 +2862,12 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
         let channel = dir.path().join("answerer.sock");
         let marker = dir.path().join("minzoned.socket");
@@ -3001,12 +3001,12 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
         let channel = dir.path().join("answerer.sock");
         let marker = dir.path().join("minzoned.socket");
@@ -3073,12 +3073,12 @@ mod tests {
 
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "api");
+            .register_host_net(BoxId::nil(), "api");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if service
@@ -3108,12 +3108,12 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
         let channel = dir.path().join("answerer.sock");
         let marker = dir.path().join("minzoned.socket");
@@ -3235,7 +3235,7 @@ mod tests {
         // The mock launcher records the fact's per-box placement on attach, and only a running box has
         // the attrs the re-check filters on. The shell stays bound so the box keeps running.
         let channel = client.open_shell(id).await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let listed = manager.list().await.unwrap();
@@ -3374,12 +3374,12 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the absent channel and marker");
         let hook_port = free_udp_port();
         let status = AnswererStatus::starting();
@@ -3527,12 +3527,12 @@ mod tests {
         let server = crate::test_harness::TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let dir = tempfile::tempdir().expect("a tempdir for the channel that never comes");
         let hook_port = free_udp_port();
         let status = AnswererStatus::starting();
@@ -3763,11 +3763,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn row_registered_during_first_publish_reaches_answerer() {
         let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         registry
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
         let gate = Arc::new(tokio::sync::Notify::new());
         let (service, task, shutdown, _status, _dir) =
             drive_gated(&server, Arc::clone(&gate)).await;
@@ -3782,7 +3782,7 @@ mod tests {
         registry
             .write()
             .expect("the registry lock is held")
-            .register_host_net(SessionId::mint(), "api");
+            .register_host_net(BoxId::mint(), "api");
         gate.notify_one();
 
         let took = await_answer(
@@ -3809,14 +3809,14 @@ mod tests {
         // Longer than the 2 s the activate waits (`NAME_CHANGE_BOUND`).
         let stall = Duration::from_secs(3);
         let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         let gate = Arc::new(tokio::sync::Notify::new());
         let (service, task, shutdown, _status, _dir) =
             drive_gated_stalled(&server, Arc::clone(&gate), stall).await;
 
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
-            reg.register_host_net(SessionId::nil(), "web");
+            reg.register_host_net(BoxId::nil(), "web");
             reg.zone_change_waiter()
         };
         gate.notify_one();
@@ -3839,13 +3839,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn activated_box_name_answers_at_installed_answerer_on_return() {
         let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         let gate = Arc::new(tokio::sync::Notify::new());
         let (service, task, shutdown, status, _dir) = drive_gated(&server, Arc::clone(&gate)).await;
 
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
-            reg.register_host_net(SessionId::nil(), "web");
+            reg.register_host_net(BoxId::nil(), "web");
             reg.zone_change_waiter()
         };
         let released = {
@@ -3874,7 +3874,7 @@ mod tests {
 
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
-            reg.register_host_net(SessionId::mint(), "api");
+            reg.register_host_net(BoxId::mint(), "api");
             reg.zone_change_waiter()
         };
         assert!(
@@ -3896,12 +3896,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn destroyed_box_name_is_nxdomain_at_installed_answerer_on_return() {
         let server = crate::test_harness::TestServer::new().await;
-        let registry = server.state.sessions_manager().await.hostnames();
+        let registry = server.state.box_manager().await.hostnames();
         let stand_in = super::stand_in::InstalledStandIn::start(server.state.clone()).await;
 
         let waiter = {
             let mut reg = registry.write().expect("the registry lock is held");
-            reg.register_host_net(SessionId::nil(), "web");
+            reg.register_host_net(BoxId::nil(), "web");
             reg.zone_change_waiter()
         };
         assert!(waiter.wait(Duration::from_secs(2)).await);

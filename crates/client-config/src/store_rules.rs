@@ -1,5 +1,5 @@
 //! The client's `[secret-store-rules]`: each rule, the deny set it is checked
-//! against (BEP-034), and the consent its action asks for (BEP-035).
+//! against, and the consent its action asks for.
 //!
 //! `min` mints under these rules and `bep serve` redeems under them, so both
 //! read them through this crate.
@@ -9,7 +9,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// The injection headers no rule can name (BEP-034), lower case. A header
+/// The injection headers no rule can name, lower case. A header
 /// that starts with `proxy-` is refused too.
 pub const DENIED_HEADERS: [&str; 6] = [
     "host",
@@ -75,11 +75,9 @@ pub type StoreRules = BTreeMap<String, StoreRuleConfig>;
 pub struct StoreDenySet<'a> {
     /// The hosts of every configured deep module, such as the GitHub set.
     pub module_hosts: &'a [&'a str],
-    /// The domains of Minimal's own infrastructure: the infrastructure deny
-    /// set. A rule's authorities can name neither a domain here nor a name
-    /// under it. The caller passes `bep::ca::DENY_SET`, the one definition
-    /// of the set, so one list feeds the root's name constraints and this
-    /// check.
+    /// The domains of Minimal's own infrastructure. A rule's authorities can name neither a
+    /// domain here nor a name under it. The caller passes `bep::ca::DENY_SET`, which also feeds the
+    /// root's name constraints.
     pub infrastructure: &'a [&'a str],
     /// The identifiers of the GitHub sign-in item, which only the GitHub
     /// module can use.
@@ -99,12 +97,12 @@ impl StoreDenySet<'_> {
 /// Why a store rule was refused when the configuration was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreRuleRefusal {
-    /// BEP-034: an authority is a deep module's host or a name under it.
+    /// An authority is a deep module's host or a name under it.
     ModuleHost {
         /// The host, as the rule writes it.
         host: String,
     },
-    /// BEP-034: an authority is Minimal's own infrastructure.
+    /// An authority is Minimal's own infrastructure.
     MinimalInfrastructure {
         /// The host, as the rule writes it.
         host: String,
@@ -112,14 +110,14 @@ pub enum StoreRuleRefusal {
         /// `minimal.dev`.
         entry: String,
     },
-    /// BEP-034: the injection header is in the deny set.
+    /// The injection header is in the deny set.
     DeniedHeader {
         /// The header, as the rule writes it.
         header: String,
     },
-    /// BEP-034: the rule names the GitHub sign-in item.
+    /// The rule names the GitHub sign-in item.
     SignInItem,
-    /// BEP-034: a field is not in the shape the deny set can judge: an
+    /// A field is not in the shape the deny set can judge: an
     /// authority that is not a plain `host` or `host:port`, a header that is
     /// not an HTTP token, a prefix with a control character, or a
     /// `basic_auth` other than `user` or `password`.
@@ -212,7 +210,6 @@ impl fmt::Display for StoreRuleRefused {
                 );
             }
         };
-        // The task fixes this wording.
         write!(
             f,
             "The secret-store rule {rule} in {file} names {named}, which a secret can never \
@@ -296,7 +293,7 @@ fn store_rule_refusal(
 }
 
 /// Splits `rules`, read from `file`, into the rules that pass and the rules
-/// refused (BEP-034). Logs one debug line per refused rule, naming the rule
+/// refused. Logs one debug line per refused rule, naming the rule
 /// and why. The caller prints each refusal for the person.
 #[must_use]
 pub fn check_store_rules(
@@ -343,7 +340,7 @@ pub enum StoreConsent {
 }
 
 /// The consent for a reference that matches `rule`. `tty` says whether the
-/// client has a terminal. With no terminal, an `ask` rule denies (BEP-035).
+/// client has a terminal. With no terminal, an `ask` rule denies.
 #[must_use]
 pub fn store_consent(rule: &StoreRuleConfig, tty: bool) -> StoreConsent {
     match rule.action {

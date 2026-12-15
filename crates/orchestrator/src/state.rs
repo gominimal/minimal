@@ -23,37 +23,25 @@ use crate::ids::DeliverableRef;
 pub enum DeliverableInner {
     /// A BuildSpec that needs to be built.
     Build {
-        /// Which spec to build.
         bsr: BuildSpecRef,
-        /// The hash of the build.
         spec_hash: SpecHash,
         /// True if no cycle breakers are used.
         full_build: bool,
         /// The number of parallel build slots to take from the semaphore.
         cost: usize,
-        /// Which dependencies to be wired to the build.
-        /// Subsets are represented as pointers to a [Deliverable] with
-        /// a field `inner` of variant [DeliverableInner::Subset].
+        /// A subset dependency is a reference to its [DeliverableInner::Subset] deliverable.
         dependencies: Vec<DeliverableRef>,
     },
-    /// A subset that needs to be materialized.
-    ///
-    /// Subsets are just a selection of some of the outputs/files from a build.
+    /// A subset of a build's outputs that needs to be materialized.
     Subset {
-        /// The subset to materialize.
         subset: SubsetInput,
-        /// The hash of the subset.
         spec_hash: SpecHash,
         /// The build this subset depends on. May point to any kind of [Deliverable].
         build: DeliverableRef,
     },
-    /// Something that needs to be fetched from a cache.
-    ///
-    /// Note that `CacheFill` deliverables are generated for stuff thats in the local cache too.
+    /// Something that needs to be fetched from a cache, including entries in the local cache.
     CacheFill {
-        /// The spec being fetched.
         bsr: BuildSpecRef,
-        /// The cache key of the unit.
         spec_hash: SpecHash,
     },
 }
@@ -123,19 +111,13 @@ impl<'a> Display for DeliverableInnerDisplay<'a> {
 /// The runtime/action state regarding the creation of a [Deliverable].
 #[derive(Debug, Default)]
 pub enum DeliverableState<B: super::Backend> {
-    /// Nothing has yet happened to construct this deliverable.
     #[default]
     Pending,
-    /// A task has been started to construct this deliverable.
     InProgress(AbortHandle),
-    /// The task is complete, and the contained output [B::Artifact] can be used.
     Complete(B::Artifact),
 }
 
-/// A unit of work: Something that needs to be built, fetched, or materialized,
-///
-/// This is the core unit of action within the orchestration system. See [DeliverableInner] for
-/// the different kinds of work a deliverable can be.
+/// A unit of work: something to build, fetch, or materialize.
 #[derive(Debug)]
 pub struct Deliverable<B: super::Backend> {
     pub inner: DeliverableInner,
@@ -143,7 +125,6 @@ pub struct Deliverable<B: super::Backend> {
     pub depended_on_by: usize,
 }
 
-/// A wrapper type for all the underlying storage within a [State] object.
 #[derive(Debug)]
 pub(crate) struct StateInner<B: super::Backend> {
     pub(crate) deliverables: Arena<Deliverable<B>>,
@@ -236,7 +217,6 @@ impl<B: super::Backend> StateInner<B> {
             .iter()
             .filter_map(|(idx, d)| match d.state {
                 DeliverableState::Pending => {
-                    // Check all the dependencies are complete
                     let deps_satisfied = match &d.inner {
                         DeliverableInner::CacheFill { .. } => true,
                         DeliverableInner::Subset { build, .. } => matches!(
@@ -264,9 +244,6 @@ impl<B: super::Backend> StateInner<B> {
 }
 
 /// A cloneable, thread-safe handle to orchestrator state.
-///
-/// Be careful with what you do while holding the lock you get from `lock()`
-/// or `lock_for_deliverable()` - make sure you do your mutation and drop the lock.
 #[derive(Debug)]
 pub struct StateHandle<B: super::Backend>(Arc<Mutex<State<B>>>);
 
@@ -277,23 +254,19 @@ impl<B: super::Backend> Clone for StateHandle<B> {
 }
 
 impl<B: super::Backend> StateHandle<B> {
-    /// Returns true when all deliverables are complete or in an error state.
+    /// Returns true when every deliverable is complete.
     pub async fn done(&self) -> bool {
         let g = self.0.lock().await;
         let res = g.s.done();
         drop(g);
         res
     }
-    /// Takes the lock, allowing mutable access to [State].
-    ///
-    /// Drop the result as quickly as possible to yield the lock for other async tasks.
+    /// Takes the lock on [State]. Drop the guard promptly so other tasks can run.
     pub async fn lock<'a>(&'a self) -> MutexGuard<'a, State<B>> {
         self.0.lock().await
     }
 
-    /// Takes the lock, allowing mutable access to the given [Deliverable] under [State].
-    ///
-    /// Drop the result as quickly as possible to yield the lock for other async tasks.
+    /// Takes the lock on one [Deliverable] under [State]. Drop the guard promptly.
     pub async fn lock_for_deliverable<'a>(
         &'a self,
         dr: &DeliverableRef,
@@ -301,8 +274,7 @@ impl<B: super::Backend> StateHandle<B> {
         MutexGuard::map(self.0.lock().await, |s| s.get_mut(dr).unwrap())
     }
 
-    /// If there is only one remaining instance of [State], it unwraps the mutex and arc to
-    /// return that instance.
+    /// Returns the [State] if this is the last handle, and `None` otherwise.
     pub fn into_inner(self) -> Option<State<B>> {
         Arc::into_inner(self.0).map(Mutex::into_inner)
     }
@@ -364,7 +336,6 @@ impl<B: super::Backend> State<B> {
                                 } => {
                                     let fill_deliverable =
                                         inner.get_cached(&bsr).copied().unwrap_or_else(|| {
-                                            // No entry for fetching from the cache, populate it
                                             inner.insert(
                                                 None,
                                                 DeliverableInner::CacheFill {
@@ -379,7 +350,6 @@ impl<B: super::Backend> State<B> {
                                             let subset: SubsetInput = (bsr, outputs).into();
                                             inner.get_subset(&subset).copied().unwrap_or_else(
                                                 || {
-                                                    // No entry for that subset, populate it
                                                     inner.insert(
                                                         None,
                                                         DeliverableInner::Subset {
@@ -410,7 +380,6 @@ impl<B: super::Backend> State<B> {
                                             let subset: SubsetInput = (bsr, outputs).into();
                                             inner.get_subset(&subset).copied().unwrap_or_else(
                                                 || {
-                                                    // No entry for that subset, populate it
                                                     let subset_hash = graph.subset_hash(&subset);
                                                     inner.insert(
                                                         None,
@@ -433,8 +402,8 @@ impl<B: super::Backend> State<B> {
             }
         }
 
-        // So the planner ignores stuff that was requested which is fully provided by a cache.
-        // We need to represent those as cache fill events.
+        // The planner ignores requested packages that a cache fully provides, so they are added
+        // here as cache fills.
         Transitives::for_toplevels(graph, graph.top_levels.to_vec(), false)
             .iter()
             .for_each(|(bsr, dep)| {
@@ -442,7 +411,6 @@ impl<B: super::Backend> State<B> {
                     inner.builds_by_ref.contains_key(bsr) | inner.fills_by_ref.contains_key(bsr);
 
                 match &dep.outputs {
-                    // Full build
                     None => {
                         if bsr_represented {
                             // Already brought in
@@ -456,7 +424,6 @@ impl<B: super::Backend> State<B> {
                             );
                         }
                     }
-                    // Subset needed
                     Some(outputs) => {
                         let si: SubsetInput = (*bsr, outputs.clone()).into();
                         if inner.subsets_by_ref.contains_key(&si) {
@@ -476,7 +443,6 @@ impl<B: super::Backend> State<B> {
                                 },
                             );
                         } else {
-                            // Emit both the cache fill and the subset
                             let dr = inner.insert(
                                 None,
                                 DeliverableInner::CacheFill {
@@ -498,11 +464,7 @@ impl<B: super::Backend> State<B> {
                 }
             });
 
-        // Fill in depended_on_by: for each deliverable, count how many other
-        // deliverables (directly or indirectly) depend on it.
-        //
-        // Build a reverse adjacency list covering all dependency edges:
-        //   Build.dependencies -> each dep, and Subset.build -> its source.
+        // Fill in depended_on_by: the count of deliverables that transitively depend on each one.
         let mut reverse_deps: HashMap<Index, HashSet<Index>> = HashMap::new();
         for (idx, d) in inner.deliverables.iter() {
             match &d.inner {
@@ -517,8 +479,6 @@ impl<B: super::Backend> State<B> {
                 DeliverableInner::CacheFill { .. } => {}
             }
         }
-        // BFS from each deliverable through the reverse graph, counting
-        // all distinct deliverables reachable (= transitively dependent).
         for (idx, count) in inner
             .deliverables
             .iter()
@@ -568,7 +528,7 @@ impl<B: super::Backend> State<B> {
         self.s.get_mut(dr)
     }
 
-    /// Returns true when all deliverables are complete or in an error state.
+    /// Returns true when every deliverable is complete.
     pub fn done(&self) -> bool {
         self.s.done()
     }
@@ -620,7 +580,6 @@ mod tests {
             }
             .to_string(),
         );
-        // So we can see the actual error when parsing fails
         if let Some(e) = layer.as_ref().err().into_iter().next() {
             e.report_to_stderr();
             panic!("spec parsing failed");
@@ -748,7 +707,6 @@ mod tests {
             }
             .to_string(),
         );
-        // So we can see the actual error when parsing fails
         if let Some(e) = layer.as_ref().err().into_iter().next() {
             e.report_to_stderr();
             panic!("spec parsing failed");
@@ -759,8 +717,6 @@ mod tests {
         let planner: ExecPlan<()> = ExecPlan::new(&dp);
         let mut state = State::<()>::from_plan(&dp, planner).unwrap();
 
-        // runnable() should yield the build with no deps, but once
-        // thats done, it can yield the one that depends on that one.
         assert_eq!(
             state.runnable().map(|r| r.0).collect::<Vec<_>>(),
             vec![
@@ -791,7 +747,6 @@ mod tests {
             ]
         );
 
-        // Make sure done() works while we are at it.
         let top = *state
             .s
             .get_built(None, dp.by_name("top").unwrap())

@@ -2323,7 +2323,7 @@ mod tests {
         server.listen_on_uds(&ssh_sock).await;
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
-        let id = minimald::test_harness::create_configured_session(
+        let id = minimald::test_harness::create_configured_box(
             &mut daemon,
             "web",
             project.path().to_str().unwrap(),
@@ -2375,7 +2375,7 @@ mod tests {
         server.listen_on_uds(&ssh_sock).await;
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
-        let id = minimald::test_harness::create_configured_session(
+        let id = minimald::test_harness::create_configured_box(
             &mut daemon,
             "web",
             project.path().to_str().unwrap(),
@@ -2447,7 +2447,7 @@ mod tests {
         server.listen_on_uds(&ssh_sock).await;
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
-        let id = minimald::test_harness::create_configured_session(
+        let id = minimald::test_harness::create_configured_box(
             &mut daemon,
             "web",
             project.path().to_str().unwrap(),
@@ -2627,7 +2627,7 @@ mod tests {
         server.listen_on_uds(&ssh_sock).await;
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
-        let id = minimald::test_harness::create_configured_session(
+        let id = minimald::test_harness::create_configured_box(
             &mut daemon,
             "web",
             project.path().to_str().unwrap(),
@@ -2669,7 +2669,7 @@ mod tests {
         server.listen_on_uds(&ssh_sock).await;
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
-        let id = minimald::test_harness::create_configured_session(
+        let id = minimald::test_harness::create_configured_box(
             &mut daemon,
             "web",
             project.path().to_str().unwrap(),
@@ -2702,7 +2702,7 @@ mod tests {
         server.listen_on_uds(&ssh_sock).await;
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
-        let gone = minimald::test_harness::create_configured_session(
+        let gone = minimald::test_harness::create_configured_box(
             &mut daemon,
             "web",
             project.path().to_str().unwrap(),
@@ -2722,7 +2722,7 @@ mod tests {
             minimald_rpc::Errorable::Ok(_) => {}
             minimald_rpc::Errorable::Err { error } => panic!("the destroy failed: {error}"),
         }
-        let live = minimald::test_harness::create_configured_session(
+        let live = minimald::test_harness::create_configured_box(
             &mut daemon,
             "web",
             project.path().to_str().unwrap(),
@@ -2790,7 +2790,7 @@ mod tests {
         server.listen_on_uds(&ssh_sock).await;
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
-        let id = minimald::test_harness::create_configured_session(
+        let id = minimald::test_harness::create_configured_box(
             &mut daemon,
             "web",
             project.path().to_str().unwrap(),
@@ -2834,7 +2834,7 @@ mod tests {
         server.listen_on_uds(&ssh_sock).await;
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
-        let id = minimald::test_harness::create_configured_session(
+        let id = minimald::test_harness::create_configured_box(
             &mut daemon,
             "web",
             project.path().to_str().unwrap(),

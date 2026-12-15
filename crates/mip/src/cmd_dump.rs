@@ -170,8 +170,7 @@ pub async fn cmd_dump(args: DumpArgs, ctx: &mut Context) -> Result<(), Error> {
             );
             serde_json_lenient::to_writer_pretty(&w, &out_stacks).unwrap();
         }
-        // The `DumpKind` clap group is `required = true, multiple = false`,
-        // so exactly one of `--packages`/`--stacks` is ever set.
+        // The clap group is `required = true, multiple = false`.
         DumpKind { packages, stacks } => unreachable!(
             "dump requires exactly one of --packages/--stacks (packages={packages}, stacks={stacks})"
         ),
@@ -180,10 +179,8 @@ pub async fn cmd_dump(args: DumpArgs, ctx: &mut Context) -> Result<(), Error> {
     Ok(())
 }
 
-/// Selects the stacks to dump: keeps those matching the optional `--name`
-/// query (fuzzy unless `--exact`) and returns them sorted by name. Stacks are
-/// stored in a `HashMap`, so sorting keeps the dump output stable across runs
-/// — consumers regenerate the CLI reference from it.
+/// Sorted by name because stacks are stored in a `HashMap` and the CLI reference is regenerated
+/// from this output.
 fn select_stacks<'a>(
     stacks: impl Iterator<Item = &'a Stack>,
     name: Option<&str>,
@@ -266,12 +263,7 @@ fn pkg_ref_from_input(g: &Graph, i: &BuildDep, _c: &Cache) -> Result<PkgRef, Err
     }
 }
 
-/// Resolve the `--arch` flag into a [`Target`]. Delegates the string
-/// parsing to the shared `Arch::from_str` impl in common so the alias
-/// set (arm64/aarch64, amd64/x86_64) stays consistent with every other
-/// consumer. When the flag is absent, defaults to [`Target::host`]. OS
-/// is always Linux — dump consumers want per-arch evaluation of the
-/// same pkgs repo, not cross-OS.
+/// The OS is always Linux, because dump consumers want per-arch evaluation, not cross-OS.
 fn resolve_target(arch: Option<&str>) -> Result<Target, Error> {
     let Some(arch_str) = arch else {
         return Ok(Target::host());
@@ -309,12 +301,10 @@ mod tests {
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].name, "alpha");
 
-        // A substring that is only a subsequence of "alpha".
         let fuzzy = select_stacks(stacks.iter(), Some("alph"), false);
         assert_eq!(fuzzy.len(), 1);
         assert_eq!(fuzzy[0].name, "alpha");
 
-        // Exact match requires the whole name, so a partial misses.
         let missed = select_stacks(stacks.iter(), Some("alph"), true);
         assert!(missed.is_empty());
     }
@@ -339,9 +329,6 @@ mod tests {
 
     #[test]
     fn resolve_target_propagates_arch_parse_error() {
-        // String-to-arch parsing (and its error message) lives in
-        // common::target; this test confirms cmd_dump surfaces that
-        // error to the caller rather than silently eating it.
         let err = resolve_target(Some("riscv64")).unwrap_err();
         let msg = format!("{err}");
         assert!(

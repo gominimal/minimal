@@ -3,10 +3,10 @@
 
 use super::*;
 
-/// How a session process ended, as `hakoniwa` accounts for it.
+/// How a box process ended, as `hakoniwa` accounts for it.
 ///
 /// Kept alongside the portable exit code because the code alone cannot say
-/// whether a session *ended* or was *killed*: a clean `exit 0` and a SIGKILL
+/// whether a box *ended* or was *killed*: a clean `exit 0` and a SIGKILL
 /// both close every slave fd, both surface on the master as the same `EIO`,
 /// and both otherwise raise the same silent shell-exit prompt. This is what
 /// separates them, in the log and on the user's terminal.
@@ -36,7 +36,7 @@ impl ExitReason {
     }
 }
 
-/// A handle to a launched session process.
+/// A handle to a launched box process.
 ///
 /// Abstracts the process the [`Host`] supervises so its runtime loop can be
 /// driven against a real sandboxed process or a test double. `try_wait` and
@@ -91,7 +91,7 @@ pub(crate) trait ProcessBackend: Send + 'static {
     fn kill(&mut self) -> io::Result<()>;
     /// Logs the backend's account of an observed exit, `killed` saying whether
     /// the daemon itself had killed the process (see [`exit_log_level`]).
-    /// Called exactly once per session by [`HostProcess::record_exit`]; the
+    /// Called exactly once per box by [`HostProcess::record_exit`]; the
     /// default is silent, so a backend with nothing to say (the mock) need not
     /// implement it.
     fn log_exit(_reason: &ExitReason, _killed: bool) {}
@@ -205,7 +205,7 @@ impl<B: ProcessBackend> BoxProcess for HostProcess<B> {
 pub(crate) struct SandboxBackend {
     pub(super) child: hakoniwa::Child,
     /// The box's classifier leaf (NET-079), removed when this backend — and
-    /// so the session's last process — is dropped: a leaf does not outlive the
+    /// so the box's last process — is dropped: a leaf does not outlive the
     /// box it decided.
     pub(super) leaf: Option<sandbox::config::ClassifierLeaf>,
     /// Where the init the box's program runs under reports the signal that
@@ -321,7 +321,7 @@ impl ProcessBackend for SandboxBackend {
             .map_err(|e| io::Error::other(format!("kill failed: {e}")))
     }
 
-    /// Logs on every exit, not just the non-zero ones, exactly once per session
+    /// Logs on every exit, not just the non-zero ones, exactly once per box
     /// (gated by [`HostProcess::record_exit`]'s cache): `hakoniwa` caches the
     /// status, so a `wait` following a `try_wait` that already saw it would
     /// otherwise log the same death twice.
@@ -390,10 +390,10 @@ impl Drop for SandboxBackend {
         // box's last moments, because a SIGKILLed box's cgroup can refuse
         // its `rmdir` (`EBUSY`) for a few milliseconds after the reap while
         // the kernel empties it. A refusal at the first try would leak the
-        // leaf until a later launch of the same session id reclaimed it or
+        // leaf until a later launch of the same box id reclaimed it or
         // the daemon restarted, so the removal is retried briefly before it
         // is warned about; a leaf that still refuses is a warn and an empty
-        // directory — named by its session's id, so no later session can be
+        // directory — named by its box's id, so no later box can be
         // launched into it, and swept away at the next daemon start.
         if let Err(e) = remove_box_leaf_patiently(leaf.dir(), DROP_LEAF_REMOVAL_ATTEMPTS, |_| {
             std::thread::sleep(DROP_LEAF_REMOVAL_PAUSE)
@@ -445,5 +445,5 @@ pub(super) fn remove_box_leaf_patiently(
     sandbox::classifier::remove_box_leaf(leaf)
 }
 
-/// A launched session process backed by a sandboxed [`hakoniwa::Child`].
+/// A launched box process backed by a sandboxed [`hakoniwa::Child`].
 pub(crate) type SandboxProcess = HostProcess<SandboxBackend>;

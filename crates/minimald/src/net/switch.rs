@@ -466,7 +466,7 @@ async fn connect_switch_vsock(cid: u32, port: u32) -> io::Result<tokio_vsock::Vs
     })?
 }
 
-/// The DNS gate for the daemon's own relay. It has no session policy and is keyed to the switch's
+/// The DNS gate for the daemon's own relay. It has no box policy and is keyed to the switch's
 /// resolver and the daemon's address. It answers AAAA, HTTPS and SVCB lookups to the resolver with
 /// NODATA and forwards every other lookup. It serves every host-address box on the guest as well,
 /// because a frame cannot tell them apart. The guest runs without IPv6, so the AAAA answer loses
@@ -584,7 +584,7 @@ where
     // toward the box.
     let resets_rx = gate.as_ref().and_then(|gate| gate.take_resets());
     let box_resets_rx = gate.as_ref().and_then(|gate| gate.take_box_resets());
-    // A session relay publishes its gate under its lease so a sibling's relay can consult its
+    // A box relay publishes its gate under its lease so a sibling's relay can consult its
     // egress rules at connect time. The daemon's own relay publishes nothing.
     if let Some(gate) = &gate {
         register_live_gate(lease, gate);
@@ -992,7 +992,7 @@ struct LegacyHostNotice {
     /// The attached switch's own host alias, when the switch maps the literal as a second spelling
     /// of it ([`SwitchSubnet::documented_host_literal`]). `None` otherwise.
     switch_alias: Option<Ipv4Addr>,
-    /// The session gate's limiter, shared so one relay keeps one clock. The notice logs under its
+    /// The box gate's limiter, shared so one relay keeps one clock. The notice logs under its
     /// own rule key.
     limiter: Arc<PolicyWarnLimiter>,
 }
@@ -1047,7 +1047,7 @@ impl LegacyHostNotice {
 }
 
 /// The rejection notice for a frame whose source is not the relay's lease, rate-limited per lease,
-/// naming the session, the lease and the source.
+/// naming the box, the lease and the source.
 struct ForeignSourceReject {
     /// The lease the relay was attached with, the one source address its frames may carry.
     lease: Ipv4Addr,
@@ -1085,7 +1085,7 @@ impl ForeignSourceReject {
             return false;
         }
         tracing::warn!(
-            // A `&str` field renders quoted, like `PolicyWarnLimiter`'s `session_id`.
+            // A `&str` field renders quoted, like `PolicyWarnLimiter`'s `box_id`.
             session_id = self.label.as_str(),
             lease = %self.lease,
             source = %source,
@@ -1110,7 +1110,7 @@ static LIVE_GATES: LazyLock<Mutex<HashMap<Ipv4Addr, Weak<BoxGate>>>> =
 /// Sweep dead entries once the table crosses this many leases.
 const LIVE_GATES_SWEEP_AT: usize = 4096;
 
-/// Publishes a session relay's gate under its lease in [`LIVE_GATES`], sweeping
+/// Publishes a box relay's gate under its lease in [`LIVE_GATES`], sweeping
 /// dead entries first when the table is at its threshold.
 fn register_live_gate(lease: Ipv4Addr, gate: &Arc<BoxGate>) {
     let mut gates = LIVE_GATES.lock().expect("live gate table poisoned");
@@ -1248,7 +1248,7 @@ pub struct BoxGate {
     /// is allowed back in. An undeclared datagram, or one the relay answered itself, opens no
     /// window.
     conntrack: Arc<UdpConntrack>,
-    /// The target's switch IP, carried as the warning's `session_id` and as `switch_addr` on the
+    /// The target's switch IP, carried as the warning's `box_id` and as `switch_addr` on the
     /// relay's other log lines.
     label: String,
     /// Rate-limited emitter for dropped-frame warnings, keyed by box and rule, shared by both legs
@@ -1578,7 +1578,7 @@ impl BoxGate {
     /// with no declared ingress denies every new inbound connection and datagram but still receives
     /// replies to its own egress. One with no declared egress allows all.
     #[must_use]
-    pub fn for_session(
+    pub fn for_box(
         label: String,
         lease: Ipv4Addr,
         policy: &boxes::BoxPolicy,
@@ -1587,7 +1587,7 @@ impl BoxGate {
     ) -> Self {
         // With no listener state from the switch, steer with one that stays down, so a steered name
         // fails closed.
-        Self::for_session_steered(
+        Self::for_box_steered(
             label,
             None,
             lease,
@@ -1609,7 +1609,7 @@ impl BoxGate {
         self
     }
 
-    /// [`Self::for_session`] with the switch's shared state of the Box Egress Proxy's listener.
+    /// [`Self::for_box`] with the switch's shared state of the Box Egress Proxy's listener.
     /// When the box's steering resolves to `dns` or `both`, its DNS gate answers the credential
     /// module's names itself, with the proxy's address on this switch while `listener` reads live
     /// and SERVFAIL while it reads down.
@@ -1617,7 +1617,7 @@ impl BoxGate {
     /// `box_name` is the box's own name. Another box whose `allow_dns_hosts` lists
     /// `<box_name>.min.internal` reaches this box's lease by it.
     #[must_use]
-    pub(crate) fn for_session_steered(
+    pub(crate) fn for_box_steered(
         label: String,
         box_name: Option<&str>,
         lease: Ipv4Addr,
@@ -1751,7 +1751,7 @@ impl BoxGate {
     /// its switch address and its own name.
     fn offender(&self) -> super::policy::Offender<'_> {
         super::policy::Offender {
-            session_id: &self.label,
+            box_id: &self.label,
             box_name: self.box_name(),
         }
     }
@@ -2663,8 +2663,8 @@ impl BoxGate {
         Some(outcome)
     }
 
-    /// Ends the box's inbound-flow records, on ingress revocation and on session stop. A record is
-    /// an admission the box's own ingress earned, so it goes with that ingress and session. The
+    /// Ends the box's inbound-flow records, on ingress revocation and on box stop. A record is
+    /// an admission the box's own ingress earned, so it goes with that ingress and box. The
     /// at-cap counter stays.
     pub fn end_inbound_flows(&self) {
         self.flows.clear();
@@ -2715,7 +2715,7 @@ fn reply_tuple(pkt: &L4Packet) -> egress::FlowTuple {
     )
 }
 
-/// The session's reply-flow record: the table of inbound flows the ingress leg delivered, behind
+/// The box's reply-flow record: the table of inbound flows the ingress leg delivered, behind
 /// one mutex both legs share, with the two one-shot flags the log lines read. The table is the
 /// shared [`egress::ReplyFlows`], so the in-VM gate and the host gate hold the same bounds.
 struct ReplyFlowGate {
@@ -2879,13 +2879,13 @@ pub fn declared_request_ports(policy: Option<&boxes::BoxPolicy>) -> BTreeSet<u16
         .unwrap_or_default()
 }
 
-/// The compiled egress rules the relay decides a session's own outbound frames by, keyed to
+/// The compiled egress rules the relay decides a box's own outbound frames by, keyed to
 /// `subnet`'s resolver. `lease` is the one source address the box's frames may carry. The hostname
 /// proxy's caller check uses the same compilation.
 ///
-/// The Box Egress Proxy's address on `subnet` is compiled in for every session. A session with a
+/// The Box Egress Proxy's address on `subnet` is compiled in for every box. A box with a
 /// credentialed upstream has its lane admitted, the listener's address, port and protocol included.
-/// For any other session the relay drops every frame to that address ahead of the rules.
+/// For any other box the relay drops every frame to that address ahead of the rules.
 ///
 /// The switch's own addresses (gateway, host alias, node address, BEP peer) are subtracted from
 /// whatever the box's `egress.allow_subnets` admits, except the port-scoped openings: the
@@ -3062,7 +3062,7 @@ pub fn proxied_request_verdict(
         let by_name = match reason {
             DropReason::UndeclaredSubnet { .. } => live_gate(caller.lease())
                 .filter(|gate| !gate.box_names.is_empty())
-                .map(|gate| gate.box_names.contains(&box_zone_name(route.session()))),
+                .map(|gate| gate.box_names.contains(&box_zone_name(route.box_name()))),
             _ => None,
         };
         match by_name {
@@ -3554,7 +3554,7 @@ where
         // Inbound ingress gate. A bare SYN from another box is first judged by the source box's own
         // egress rules beside this target's ingress ones, and a refused connection goes no further.
         // A new TCP connection or unsolicited UDP datagram to a port the target did not declare is
-        // dropped, so a peer session or the daemon tap cannot reach undeclared listeners. A refused
+        // dropped, so a peer box or the daemon tap cannot reach undeclared listeners. A refused
         // SYN gets a reset so the peer's connect fails at once, and a UDP datagram stays a drop.
         // Replies to the box's own egress pass (TCP: ACK set, UDP: matched by the conntrack).
         if let Some(gate) = &gate
@@ -3776,7 +3776,7 @@ pub(crate) mod tests {
             credentialed_upstream: None,
             quic443: None,
         };
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "100.64.0.9".into(),
             Ipv4Addr::new(100, 64, 0, 9),
             &policy,
@@ -3861,7 +3861,7 @@ pub(crate) mod tests {
     /// revocation does. A port nobody declared, listened on or exposed stays refused.
     #[test]
     fn gate_admits_an_exposed_port_until_the_expose_is_revoked() {
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "100.64.0.10".into(),
             Ipv4Addr::new(100, 64, 0, 10),
             &boxes::BoxPolicy::default(),
@@ -3930,7 +3930,7 @@ pub(crate) mod tests {
             credentialed_upstream: None,
             quic443: None,
         };
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "100.64.0.9".into(),
             Ipv4Addr::new(100, 64, 0, 9),
             &policy,
@@ -3972,7 +3972,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn for_session_collects_tcp_internal_ports_only() {
+    fn for_box_collects_tcp_internal_ports_only() {
         let policy = boxes::BoxPolicy {
             ingress: Some(boxes::IngressPolicy {
                 port_mappings: vec![
@@ -3994,7 +3994,7 @@ pub(crate) mod tests {
             credentialed_upstream: None,
             quic443: None,
         };
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "100.64.0.9".into(),
             Ipv4Addr::new(100, 64, 0, 9),
             &policy,
@@ -4006,8 +4006,8 @@ pub(crate) mod tests {
         assert!(!gate.allowed.contains(&18080)); // external port is not the listener
         assert!(gate.udp_allowed.contains(&53)); // UDP internal port
         assert!(!gate.udp_allowed.contains(&80)); // the TCP mapping is not a UDP port
-        // A no-ingress own-IP session denies every new inbound connection/datagram.
-        let empty = BoxGate::for_session(
+        // A no-ingress own-IP box denies every new inbound connection/datagram.
+        let empty = BoxGate::for_box(
             "x".into(),
             Ipv4Addr::new(100, 64, 0, 9),
             &boxes::BoxPolicy::default(),
@@ -4139,7 +4139,7 @@ pub(crate) mod tests {
             credentialed_upstream: None,
             quic443: None,
         };
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             LEASE.to_string(),
             LEASE,
             &policy,
@@ -4251,7 +4251,7 @@ pub(crate) mod tests {
         let (sock_rx, sock_tx) = tokio::io::split(relay_side);
         let gate = policy
             .map(|policy| {
-                BoxGate::for_session_steered(
+                BoxGate::for_box_steered(
                     lease.to_string(),
                     name,
                     lease,
@@ -4553,7 +4553,7 @@ pub(crate) mod tests {
         // The hostname proxy's port the daemon asks for when none is pinned.
         let proxy_port = crate::net::proxy::DEFAULT_EGRESS_PROXY_PORT;
         let mut harness = spawn_test_relay_with(&covering, |gate| {
-            *gate = BoxGate::for_session(
+            *gate = BoxGate::for_box(
                 LEASE.to_string(),
                 LEASE,
                 &covering,
@@ -4957,7 +4957,7 @@ pub(crate) mod tests {
         let table = host_exposures_in(dir.path(), "[host-exposures.web]\nport = 8080\n");
         let named = host_exposure_policy(Some(vec!["host.min.internal"]), Vec::new());
         let subnet = SwitchSubnet::default();
-        let gate = BoxGate::for_session(LEASE.to_string(), LEASE, &named, subnet, None);
+        let gate = BoxGate::for_box(LEASE.to_string(), LEASE, &named, subnet, None);
         gate.use_host_exposures(table);
         let host = SocketAddrV4::new(subnet.host_alias(), 8080);
         let egress = |frame: &[u8]| gate.host_alias_egress(&egress::summarize(frame), frame);
@@ -5001,7 +5001,7 @@ pub(crate) mod tests {
             .expect("a carved switch maps the literal");
         let lease = Ipv4Addr::new(100, 64, 3, 9);
         let named = host_exposure_policy(Some(vec!["host.min.internal"]), Vec::new());
-        let gate = BoxGate::for_session(lease.to_string(), lease, &named, carved, None);
+        let gate = BoxGate::for_box(lease.to_string(), lease, &named, carved, None);
         gate.use_host_exposures(Arc::clone(&table));
         assert!(gate.record_host_flow((IPPROTO_TCP, 41000, 8080)));
         let from_host = host_flow_segment(
@@ -5082,7 +5082,7 @@ pub(crate) mod tests {
         drop(harness);
 
         // The hostname proxy holds the port the box's rules are compiled with.
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             LEASE.to_string(),
             LEASE,
             &named,
@@ -5422,7 +5422,7 @@ pub(crate) mod tests {
             .expect("the switch side stays open");
         assert_eq!(first, sentinel);
 
-        // `session_id`/`rule_matched` are string fields (rendered quoted),
+        // `box_id`/`rule_matched` are string fields (rendered quoted),
         // the rest render through `Display`.
         let logged = capture.contents();
         assert_eq!(
@@ -5819,7 +5819,7 @@ pub(crate) mod tests {
     /// frame the leg writes.
     #[test]
     fn in_vm_gate_refusal_matches_the_shared_builder() {
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             LEASE.to_string(),
             LEASE,
             &declared_ingress_80(),
@@ -6070,7 +6070,7 @@ pub(crate) mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             LEASE.to_string(),
             LEASE,
             &declared_ingress_80(),
@@ -6140,7 +6140,7 @@ pub(crate) mod tests {
     /// because its numbers are only the sender's claim.
     #[test]
     fn refused_resets_carry_the_two_shapes_and_only_held_flows() {
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             LEASE.to_string(),
             LEASE,
             &declared_ingress_80(),
@@ -6206,7 +6206,7 @@ pub(crate) mod tests {
     #[test]
     fn a_reset_is_never_answered_with_a_reset_and_spends_no_budget() {
         let capture = crate::test_harness::captured_log();
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             LEASE.to_string(),
             LEASE,
             &declared_ingress_80(),
@@ -6271,7 +6271,7 @@ pub(crate) mod tests {
     /// queueing or blocking.
     #[test]
     fn the_reset_channel_is_bounded_and_the_excess_is_dropped() {
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             LEASE.to_string(),
             LEASE,
             &declared_ingress_80(),
@@ -6301,7 +6301,7 @@ pub(crate) mod tests {
     #[test]
     fn the_shared_quota_spends_per_source_and_says_the_windows_count() {
         let capture = crate::test_harness::captured_log();
-        let mut gate = BoxGate::for_session(
+        let mut gate = BoxGate::for_box(
             LEASE.to_string(),
             LEASE,
             &declared_ingress_80(),
@@ -6940,7 +6940,7 @@ pub(crate) mod tests {
             |_| {},
         );
 
-        let id = boxes::SessionId::parse_str("00000000-0000-0000-0000-000000000163").unwrap();
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-000000000163").unwrap();
         let mut registry = crate::net::dns::HostnameRegistry::new("dev", true);
         registry.register_caller(id, "box-p", &caller_policy, SwitchSubnet::default(), None);
         registry.report_own_address(id, "box-p", CALLER, std::collections::BTreeMap::new());
@@ -7139,7 +7139,7 @@ pub(crate) mod tests {
             // SAFETY: as above; held so the tap side stays open and idle.
             let _box_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
             let gate = gated.then(|| {
-                Arc::new(BoxGate::for_session(
+                Arc::new(BoxGate::for_box(
                     lease.to_string(),
                     lease,
                     &boxes::BoxPolicy::default(),
@@ -7198,7 +7198,7 @@ pub(crate) mod tests {
             let _box_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
             let (relay_end, mut switch) = UnixStream::pair().expect("a stream pair");
             let (sock_rx, sock_tx) = relay_end.into_split();
-            let gate = Arc::new(BoxGate::for_session(
+            let gate = Arc::new(BoxGate::for_box(
                 lease.to_string(),
                 lease,
                 &boxes::BoxPolicy::default(),
@@ -7300,7 +7300,7 @@ pub(crate) mod tests {
         let alias = SwitchSubnet::default().host_alias();
         assert_eq!(alias, Ipv4Addr::new(100, 64, 255, 254));
 
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "100.64.0.9".into(),
             Ipv4Addr::new(100, 64, 0, 9),
             &boxes::BoxPolicy::default(),
@@ -7340,7 +7340,7 @@ pub(crate) mod tests {
             "the notice is rate-limited within the interval"
         );
 
-        let gate = BoxGate::for_session(
+        let gate = BoxGate::for_box(
             "100.64.0.10".into(),
             Ipv4Addr::new(100, 64, 0, 10),
             &boxes::BoxPolicy::default(),
@@ -7408,7 +7408,7 @@ pub(crate) mod tests {
                 quic443: None,
             },
         ] {
-            let gate = BoxGate::for_session(lease.to_string(), lease, &policy, carved, None);
+            let gate = BoxGate::for_box(lease.to_string(), lease, &policy, carved, None);
             let notice = LegacyHostNotice::for_gate(&gate, carved);
             assert_eq!(notice.literal, literal);
 
@@ -7439,7 +7439,7 @@ pub(crate) mod tests {
 
         let custom = SwitchSubnet::new(Ipv4Addr::new(10, 0, 0, 0), 24).unwrap();
         let notice = LegacyHostNotice::for_gate(
-            &BoxGate::for_session(
+            &BoxGate::for_box(
                 "10.0.0.9".into(),
                 Ipv4Addr::new(10, 0, 0, 9),
                 &boxes::BoxPolicy::default(),
@@ -7663,7 +7663,7 @@ pub(crate) mod tests {
         let holder = Ipv4Addr::new(100, 64, 77, 2);
         let peer = Ipv4Addr::new(100, 64, 77, 3);
         let policy = boxes::BoxPolicy::default();
-        let gate = Arc::new(BoxGate::for_session(
+        let gate = Arc::new(BoxGate::for_box(
             holder.to_string(),
             holder,
             &policy,
@@ -7676,7 +7676,7 @@ pub(crate) mod tests {
         assert!(live_gate(holder).is_none(), "a dead row answers nothing");
         assert!(!address_referenced(holder), "a dead row holds nothing");
 
-        let peer_gate = Arc::new(BoxGate::for_session(
+        let peer_gate = Arc::new(BoxGate::for_box(
             peer.to_string(),
             peer,
             &policy,
@@ -7704,7 +7704,7 @@ pub(crate) mod tests {
         let holder = Ipv4Addr::new(100, 64, 78, 2);
         let peer = Ipv4Addr::new(100, 64, 78, 3);
         let policy = boxes::BoxPolicy::default();
-        let peer_gate = Arc::new(BoxGate::for_session(
+        let peer_gate = Arc::new(BoxGate::for_box(
             peer.to_string(),
             peer,
             &policy,
@@ -7780,7 +7780,7 @@ pub(crate) mod tests {
         let holder = Ipv4Addr::new(100, 64, 79, 2);
         let peer = Ipv4Addr::new(100, 64, 79, 3);
         let policy = boxes::BoxPolicy::default();
-        let peer_gate = Arc::new(BoxGate::for_session(
+        let peer_gate = Arc::new(BoxGate::for_box(
             peer.to_string(),
             peer,
             &policy,
@@ -8029,7 +8029,7 @@ pub(crate) mod tests {
     }
 
     /// A reply-flow record ends at the box's FIN, at an RST from either end, at its window's edge,
-    /// and at revocation or session stop. The client's FIN is a half-close and ends nothing.
+    /// and at revocation or box stop. The client's FIN is a half-close and ends nothing.
     #[tokio::test]
     async fn reply_records_end_on_fin_rst_timeout_and_revocation() {
         let mut harness = spawn_test_relay_with(&deny_all_with_published_ports(), |gate| {
@@ -8491,7 +8491,7 @@ pub(crate) mod tests {
 
         /// The box's gate, steered with `listener`, at the default subnet.
         fn steered_box_gate(listener: ProxyListenerState) -> BoxGate {
-            BoxGate::for_session_steered(
+            BoxGate::for_box_steered(
                 "100.64.0.20".to_string(),
                 None,
                 Ipv4Addr::new(100, 64, 0, 20),
@@ -8794,7 +8794,7 @@ pub(crate) mod tests {
                 ..boxes::CredentialedUpstream::default()
             });
             let lease = Ipv4Addr::new(100, 64, 0, 21);
-            let gate = BoxGate::for_session_steered(
+            let gate = BoxGate::for_box_steered(
                 lease.to_string(),
                 None,
                 lease,
@@ -8880,7 +8880,7 @@ pub(crate) mod tests {
                     store_upstreams: Vec::new(),
                 });
                 let lease = Ipv4Addr::new(100, 64, 0, 30 + u8::try_from(index).expect("small"));
-                let gate = BoxGate::for_session_steered(
+                let gate = BoxGate::for_box_steered(
                     lease.to_string(),
                     None,
                     lease,
@@ -8930,7 +8930,7 @@ pub(crate) mod tests {
             for gate in [
                 steered_box_gate(listener),
                 // A gate built without the switch's state steers too.
-                BoxGate::for_session(
+                BoxGate::for_box(
                     "100.64.0.21".to_string(),
                     Ipv4Addr::new(100, 64, 0, 21),
                     &steered_policy(),

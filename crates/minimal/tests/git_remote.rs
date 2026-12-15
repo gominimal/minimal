@@ -4,7 +4,7 @@
 // The in-process daemon's async bodies are deep: rustc's default query depth (128) overflows
 // computing their layout.
 #![recursion_limit = "256"]
-use minimald::test_harness::{TestServer, create_configured_session};
+use minimald::test_harness::{TestServer, create_configured_box};
 
 async fn run_git(cwd: &std::path::Path, args: &[&str]) {
     let out = tokio::process::Command::new("git")
@@ -31,7 +31,7 @@ async fn git_push_through_min_binary_lands_commit_in_workspace() {
     server.listen_on_uds(&sock_dir.join("ssh.sock")).await;
 
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "git-push-target", "/tmp").await;
+    let session_id = create_configured_box(&mut client, "git-push-target", "/tmp").await;
 
     let helpers = tempfile::TempDir::new().unwrap();
     std::os::unix::fs::symlink(
@@ -130,7 +130,7 @@ async fn git_push_of_other_branch_leaves_workspace_on_current_branch() {
     server.listen_on_uds(&sock_dir.join("ssh.sock")).await;
 
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "git-push-other-branch", "/tmp").await;
+    let session_id = create_configured_box(&mut client, "git-push-other-branch", "/tmp").await;
 
     let helpers = tempfile::TempDir::new().unwrap();
     std::os::unix::fs::symlink(
@@ -192,7 +192,7 @@ async fn git_push_of_several_refs_syncs_only_the_current_branch() {
     server.listen_on_uds(&sock_dir.join("ssh.sock")).await;
 
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "git-push-several-refs", "/tmp").await;
+    let session_id = create_configured_box(&mut client, "git-push-several-refs", "/tmp").await;
 
     let helpers = tempfile::TempDir::new().unwrap();
     std::os::unix::fs::symlink(
@@ -259,7 +259,7 @@ async fn git_first_push_of_several_refs_checks_out_only_the_first() {
     server.listen_on_uds(&sock_dir.join("ssh.sock")).await;
 
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "git-first-push-several", "/tmp").await;
+    let session_id = create_configured_box(&mut client, "git-first-push-several", "/tmp").await;
 
     let helpers = tempfile::TempDir::new().unwrap();
     std::os::unix::fs::symlink(
@@ -319,7 +319,7 @@ async fn git_push_into_detached_head_moves_ref_and_says_so() {
     server.listen_on_uds(&sock_dir.join("ssh.sock")).await;
 
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "git-push-detached", "/tmp").await;
+    let session_id = create_configured_box(&mut client, "git-push-detached", "/tmp").await;
 
     let helpers = tempfile::TempDir::new().unwrap();
     std::os::unix::fs::symlink(
@@ -381,7 +381,7 @@ async fn git_ls_remote_of_a_session_without_a_repository_ends() {
     server.listen_on_uds(&sock_dir.join("ssh.sock")).await;
 
     let mut client = server.connect().await;
-    let session_id = create_configured_session(&mut client, "git-no-repo", "/tmp").await;
+    let session_id = create_configured_box(&mut client, "git-no-repo", "/tmp").await;
 
     let helpers = tempfile::TempDir::new().unwrap();
     std::os::unix::fs::symlink(
