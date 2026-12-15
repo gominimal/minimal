@@ -1462,6 +1462,66 @@ mod tests {
         );
     }
 
+    /// The variable that makes [`a_process_that_holds_a_slot`] hold one: the
+    /// directory of the locks.
+    #[cfg(target_os = "linux")]
+    const HOLDER_LOCKS: &str = "MINIMAL_TEST_SLOT_LOCKS";
+
+    /// The other process of the test below: takes a slot under the locks it
+    /// is given, says which, and holds it until its input ends. Run by
+    /// itself it does nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_holds_a_slot() {
+        static AMONG: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let Some(locks) = std::env::var_os(HOLDER_LOCKS) else {
+            return;
+        };
+        let held = super::take_slot_among(&AMONG, Some(Path::new(&locks))).unwrap();
+        println!("held {}", held.number());
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+    }
+
+    /// A slot is another process's only while that process lives: this one
+    /// passes it over, and takes it once the other is gone, though the
+    /// other was killed and let go of nothing itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slot_is_another_processes_only_while_that_process_lives() {
+        use std::io::BufRead as _;
+        static HERE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        static AFTER: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let dir = tempfile::TempDir::new().unwrap();
+        let locks = dir.path().join("slots");
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["config::tests::a_process_that_holds_a_slot", "--exact"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(HOLDER_LOCKS, &locks)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = std::io::BufReader::new(holder.stdout.take().unwrap());
+        let held = said
+            .lines()
+            .map_while(Result::ok)
+            .find(|line| line.contains("held "));
+        assert!(
+            held.as_deref().is_some_and(|line| line.ends_with("held 0")),
+            "{held:?}"
+        );
+        let here = super::take_slot_among(&HERE, Some(&locks)).unwrap();
+        assert_eq!(here.number(), 1);
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert_eq!(
+            super::take_slot_among(&AFTER, Some(&locks))
+                .unwrap()
+                .number(),
+            0
+        );
+    }
+
     /// Where the locks cannot be read no slot is given.
     #[cfg(target_os = "linux")]
     #[test]

@@ -5484,6 +5484,192 @@ int main(int argc, char **argv) {
         assert!(restored);
     }
 
+    /// The variable that makes [`a_process_that_runs_on_its_own_terminal`]
+    /// run: the script of its box.
+    const OWN_RUN_SCRIPT: &str = "MINIMAL_TEST_OWN_TERMINAL_RUN";
+
+    /// The process of the two tests below: runs the script it is given in a
+    /// box on its own standard streams and exits with the run's code. Run by
+    /// itself it does nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_process_that_runs_on_its_own_terminal() {
+        let Ok(script) = std::env::var(OWN_RUN_SCRIPT) else {
+            return;
+        };
+        let shell = fs::canonicalize("/bin/sh").unwrap();
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-own-terminal")
+            .with_isolated_wd(std::iter::empty())
+            .with_read_only_host_paths(["/usr", "/lib", "/lib64"].map(PathBuf::from))
+            .with_read_only_file(&shell, "/fetcher")
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let invocation = crate::config::Invocation {
+            executable: "/fetcher".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            envs: std::collections::HashMap::default(),
+        };
+        let end = sandbox.run_launched_inheriting(&invocation).await.unwrap();
+        std::process::exit(end.code);
+    }
+
+    /// Runs `script` in a box from a process of its own, whose standard
+    /// streams are a terminal this test holds, and does `then` to the
+    /// terminal and the process once the terminal has shown `cue`. Gives how
+    /// the process ended, what the terminal showed, and whether the terminal
+    /// has the modes it had; `None` after saying why this host cannot run
+    /// it.
+    fn run_from_a_process_on_a_terminal(
+        name: &str,
+        script: &str,
+        cue: &str,
+        then: impl FnOnce(&mut fs::File, &std::process::Child),
+    ) -> Option<(std::process::ExitStatus, String, bool)> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        use std::time::Duration;
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return None;
+        }
+        if fs::canonicalize("/bin/sh").is_err() {
+            skip(name, "the host has no /bin/sh");
+            return None;
+        }
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: both out-pointers are valid, and the name, termios and
+        // size pointers may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0, "{}", io::Error::last_os_error());
+        // SAFETY: openpty succeeded, so both are open descriptors this test
+        // owns and nothing else closes.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let local_modes = |terminal: &OwnedFd| {
+            let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: tcgetattr writes one termios into memory of that size
+            // on this stack, and filled it when it returns 0.
+            unsafe {
+                assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), modes.as_mut_ptr()), 0);
+                modes.assume_init().c_lflag
+            }
+        };
+        let before = local_modes(&slave);
+        let stream = || Stdio::from(slave.try_clone().unwrap());
+        let mut process = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("launch_plan::tests::a_process_that_runs_on_its_own_terminal")
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .env(OWN_RUN_SCRIPT, script)
+            .stdin(stream())
+            .stdout(stream())
+            .stderr(stream())
+            .spawn()
+            .unwrap();
+        let mut terminal = fs::File::from(master);
+        let mut reader = terminal.try_clone().unwrap();
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            while let Ok(count) = reader.read(&mut chunk)
+                && count > 0
+                && said.send(chunk[..count].to_vec()).is_ok()
+            {}
+        });
+        let mut shown = Vec::new();
+        while !String::from_utf8_lossy(&shown).contains(cue) {
+            match heard.recv_timeout(Duration::from_secs(60)) {
+                Ok(chunk) => shown.extend_from_slice(&chunk),
+                Err(_) => {
+                    let _ = process.kill();
+                    panic!("no {cue}: {}", String::from_utf8_lossy(&shown));
+                }
+            }
+        }
+        then(&mut terminal, &process);
+        let status = process.wait().unwrap();
+        while let Ok(chunk) = heard.recv_timeout(Duration::from_millis(200)) {
+            shown.extend_from_slice(&chunk);
+        }
+        let restored = local_modes(&slave) == before;
+        Some((
+            status,
+            String::from_utf8_lossy(&shown).into_owned(),
+            restored,
+        ))
+    }
+
+    /// The interrupt key that ends the program of a process's own run ends
+    /// the process by the same signal, and its terminal has its modes back.
+    #[test]
+    fn the_interrupt_key_ends_a_process_whose_run_it_ended() {
+        use std::io::Write as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        let name = "the_interrupt_key_ends_a_process_whose_run_it_ended";
+        let Some((status, shown, restored)) = run_from_a_process_on_a_terminal(
+            name,
+            "echo waiting; exec sleep 30",
+            "waiting",
+            |terminal, _| terminal.write_all(b"\x03").unwrap(),
+        ) else {
+            return;
+        };
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?} {shown}");
+        assert!(restored);
+    }
+
+    /// A process a signal ends during its run on a terminal leaves the
+    /// terminal with the modes it had, and its box ends with it.
+    #[test]
+    fn a_process_ended_during_its_run_on_a_terminal_leaves_it_as_it_was() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::time::Duration;
+        let name = "a_process_ended_during_its_run_on_a_terminal_leaves_it_as_it_was";
+        let Some((status, shown, restored)) = run_from_a_process_on_a_terminal(
+            name,
+            "echo waiting; exec sleep 31337",
+            "waiting",
+            |_, process| {
+                // The program has to be the sleep before the process ends.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !a_process_sleeps("31337") && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let pid = libc::pid_t::try_from(process.id()).unwrap();
+                // SAFETY: kill takes no pointers; the pid is a child this
+                // test has not waited for.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?} {shown}");
+        assert!(restored);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while a_process_sleeps("31337") && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!a_process_sleeps("31337"));
+    }
+
+    /// Whether some process of the host is `sleep` with this argument.
+    fn a_process_sleeps(argument: &str) -> bool {
+        let sleep = format!("sleep\0{argument}\0");
+        fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            fs::read(entry.path().join("cmdline")).is_ok_and(|line| line == sleep.as_bytes())
+        })
+    }
+
     /// A box whose spawn hook refuses it never runs its program: the run
     /// fails with the hook's error and nothing was written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
