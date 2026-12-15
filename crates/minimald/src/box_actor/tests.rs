@@ -15316,8 +15316,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     assert_eq!(record.signal, Some(libc::SIGTERM));
     assert_eq!(record.exit_code, None);
 
-    let mut events = manager.box_events(box_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, box_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17569,6 +17568,32 @@ async fn record_once_exited(
     .expect("the box ends as exited when its entrypoint returns")
 }
 
+/// The events of box `box_id`, read once an `exited` event is among
+/// them. A box's record says how it ended before the event is written, so
+/// one read after the record can come between the two.
+pub(crate) async fn events_once_exited(
+    manager: &crate::box_manager::BoxManagerHandle,
+    box_id: BoxId,
+) -> Vec<boxes::events::BoxEvent> {
+    let mut reader = manager.box_events(box_id).await.unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            events.extend(reader.read_new().unwrap());
+            if events
+                .iter()
+                .any(|e| e.kind == boxes::events::BoxEventType::Exited)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the box's end records an exited event");
+    events
+}
+
 // BOX-038: the entrypoint of an `until_complete` box returns with no client
 // attached, and the daemon ends the box by itself: the record is retained
 // and set to `exited` with the exit code, and an `exited` event carries the
@@ -17606,8 +17631,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
     );
     assert_eq!(record.exit_code, Some(0));
 
-    let mut events = manager.box_events(box_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, box_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17740,8 +17764,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_before_queued_e
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-    let mut events = manager.box_events(box_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, box_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17791,8 +17814,7 @@ async fn until_complete_exit_record_write_retries_after_failure() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-    let mut events = manager.box_events(box_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, box_id).await;
     assert!(
         events
             .iter()
@@ -18199,11 +18221,17 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
         b"out-1\x00\xff\x01err-1err-2".len(),
         "{logged:?}"
     );
-    assert!(
-        logged.windows(8).any(|w| w == b"out-1\x00\xff\x01"),
-        "{logged:?}"
-    );
-    assert!(logged.windows(5).any(|w| w == b"err-1"), "{logged:?}");
+    // The log takes the two streams as they arrive, so each write is whole
+    // in it, a stream's writes are in their order, and the writes of one
+    // stream may have the other's between them.
+    let at = |write: &[u8]| {
+        logged
+            .windows(write.len())
+            .position(|w| w == write)
+            .unwrap_or_else(|| panic!("{write:?} is whole in {logged:?}"))
+    };
+    assert!(at(b"out-1") < at(b"\x00\xff\x01"), "{logged:?}");
+    assert!(at(b"err-1") < at(b"err-2"), "{logged:?}");
 }
 
 // A task box whose entrypoint cannot launch fails the run with exit 125.
@@ -18237,8 +18265,7 @@ async fn a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start() {
         RecordState::Stopped(StopEnding::AtDaemonStart)
     );
     assert_eq!((record.exit_code, record.signal), (None, None));
-    let mut events = manager.box_events(id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -19660,6 +19687,24 @@ async fn exited_events(server: &TestServer, id: BoxId) -> Vec<boxes::events::Box
         .collect()
 }
 
+/// The `exited` events of box `id`, read once there are `want` of them,
+/// or after ten seconds. A box's record says how it ended before the event
+/// is written, so one read after the record can come between the two.
+async fn exited_events_once(
+    server: &TestServer,
+    id: BoxId,
+    want: usize,
+) -> Vec<boxes::events::BoxEvent> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let exited = exited_events(server, id).await;
+        if exited.len() >= want || tokio::time::Instant::now() >= deadline {
+            return exited;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 // BOX-037: an `until_complete` box that runs past its timeout gets SIGTERM
 // on every process in it, then SIGKILL on those still running after the
 // grace period. The record ends `exited` with `reason = "timeout"` and no
@@ -19719,7 +19764,7 @@ async fn until_complete_timeout_terms_then_kills_box_and_execs_reason_timeout() 
     assert_eq!(record.exit_code, None);
     assert_eq!(record.signal, None);
 
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 1).await;
     assert_eq!(exited.len(), 1, "{exited:?}");
     assert_eq!(exited[0].data["reason"], "timeout");
     assert!(!exited[0].data.contains_key("exit_code"));
@@ -19925,7 +19970,7 @@ async fn resumed_box_gets_its_full_timeout_again() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Timeout)
     );
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 2).await;
     assert_eq!(exited.len(), 2, "{exited:?}");
     assert!(
         exited.iter().all(|e| e.data["reason"] == "timeout"),
@@ -19965,7 +20010,7 @@ async fn timeout_record_read_failure_still_ends_box_reason_timeout() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Timeout)
     );
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 1).await;
     assert_eq!(exited.len(), 1, "{exited:?}");
     assert_eq!(exited[0].data["reason"], "timeout");
 }
