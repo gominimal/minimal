@@ -166,7 +166,8 @@ on_activate = { type = "inline", value = "cargo fetch >/dev/null 2>&1 || true" }
 The hook needs `cargo` in the box and egress to the hosts of crates.io. To
 allow them, add
 `egress = { allow_dns_hosts = ["index.crates.io", "static.crates.io"] }` to the
-entry's `network` key. `|| true` lets the box start when the fetch fails.
+entry's `network` key. For a Git dependency, add the host it comes from too.
+`|| true` lets the box start when the fetch fails.
 
 A hook is code from the project, so it runs only when your
 [user policy](../reference/user-policy.md#hooks--lifecycle-script-rules)
