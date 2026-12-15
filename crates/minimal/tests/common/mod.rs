@@ -47,6 +47,7 @@ impl TestDaemon {
             provider: None,
             no_input: false,
             vm: None,
+            verbose: false,
         }
     }
 }

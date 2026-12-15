@@ -109,6 +109,11 @@
 #   task_run_parity                  each task action form and setting gives
 #                                    the exit code and output written in the
 #                                    proof; refusals come before any box
+#   in_box_task_run_interrupt        an in-box `min task run` ended by
+#                                    Ctrl-C (SIGINT to its process group),
+#                                    SIGINT, SIGTERM or SIGHUP stops its
+#                                    task, and
+#                                    the next in-box run completes (#4284)
 #   task_network_inherits_session    a task box's network mode: native
 #                                    `min task run --network own_ip` cannot
 #                                    reach a host loopback listener, and a
@@ -125,6 +130,21 @@
 #                                    defaults.network: example.com reached,
 #                                    example.org refused at resolution
 #                                    (N176, gominimal/minimal#3990)
+#   box_start_attaches_a_box_entry   an attached min box start of a
+#                                    [boxes.*] entry, plain and with exec,
+#                                    reaches the box's shell
+#                                    (gominimal/minimal#4277)
+#   box_exit_names_the_exit          an exit that ends the box, from an
+#                                    attached start and from min box
+#                                    attach, names the box's exit code,
+#                                    and an attached exit copies a
+#                                    session's export
+#                                    (gominimal/minimal#4278, #4282, #4190)
+#   shell_exit_keeps_unpushed_commits
+#                                    the shell-exit prompt of a box with a
+#                                    commit no remote has lists it, and its
+#                                    Delete asks again and keeps the box on
+#                                    Enter (gominimal/minimal#4309)
 #   project_task_box_type            a [boxes] entry of a project Box Type
 #                                    that extends task runs by min task run
 #                                    and min box run, and its box takes
@@ -1136,6 +1156,18 @@ for row in json.load(sys.stdin):
         print(row["id"])'
 }
 
+# How a started box's name opens on this host (NET-142): the indented line
+# under the start's result line `Started <name>  session · <name>.min.internal`
+# in the stderr file $1, for the box $2, read piped, so with no mark. Prints
+# nothing when the result line is alone: the name opens at its address. A
+# numbered start's `→` steps are not this line.
+start_names_line() {
+  awk -v want="Started $2  " '
+    found { if ($0 ~ /^  / && $0 !~ /^  →/) { sub(/^  /, ""); print } exit }
+    index($0, want) == 1 { found = 1 }
+  ' "$1" 2>/dev/null || true
+}
+
 # The local host that `min host stop` stops: the name `min host list` prints
 # for this lane's daemon. A VM lane runs it in the default VM of the first
 # VM host, and the native lane on the first native host. A second daemon
@@ -1146,10 +1178,49 @@ else
   E2E_HOST="local0"
 fi
 
+# The port of the DNS service that answers box names for a host, from the
+# `Box names` line of `min host show <host>` (`answered on 127.0.0.1:<port>`).
+# $1 = the host, $E2E_HOST when empty. Prints nothing when the host names no
+# answerer that serves.
+host_dns_port() {
+  mnl host show "${1:-$E2E_HOST}" 2>/dev/null \
+    | sed -En 's/^ *Box names +.*answered on 127\.0\.0\.1:([0-9]+).*/\1/p' | head -n1
+}
+
+# host_dns_port through the wrapper $1 (`mnl`, or a proof's own), after a
+# `min ls` through it that starts the daemon when none runs: `min host show`
+# does not start one. The rest of the arguments are the host, as
+# host_dns_port takes it.
+warm_dns_port() {
+  local run="$1"
+  "$run" ls >/dev/null 2>&1 || true
+  "$run" host show "${2:-$E2E_HOST}" 2>/dev/null \
+    | sed -En 's/^ *Box names +.*answered on 127\.0\.0\.1:([0-9]+).*/\1/p' | head -n1
+}
+
+# The `Box names:` line at the end of a `min ls -o wide` listing: how a box
+# name opens on this machine. $1 = the listing, $2 = the VM whose line to
+# take when several VMs each have one (`Box names on VM <vm>:`); empty takes
+# the first line.
+ls_box_names_line() {
+  printf '%s\n' "$1" | grep -E '^Box names( on VM [^:]+)?: ' \
+    | { if [ -n "${2:-}" ]; then grep -F -- "Box names on VM $2: " || true; else cat; fi; } \
+    | head -n1 || true
+}
+
+# Every hostname proxy port the `Box names:` line of a `min ls -o wide`
+# listing names, space-separated: the ports after `the HTTP proxy on`.
+# $1 = the listing, $2 = the VM, as `ls_box_names_line` takes it.
+ls_proxy_ports() {
+  ls_box_names_line "$1" "${2:-}" | sed -n 's/.*the HTTP proxy on //p' \
+    | grep -oE '127\.0\.0\.1:[0-9]+' | cut -d: -f2 | tr '\n' ' ' | sed 's/ $//' || true
+}
+
 # The port this run's daemon serves its hostname proxy on: `hostname_proxy_port`
 # in `min host show $E2E_HOST -o json`, the port the daemon itself reports
-# (#3937 moved it there from `min ls --json`), with the HOSTNAME PROXY row's
-# text (NET-026) as the fallback only where the host gave none.
+# (#3937 moved it there from `min ls --json`), with the ports the `Box names:`
+# line of `min ls -o wide` names (NET-026) as the fallback only where the host
+# gave none.
 # The default is 7654 (DEFAULT_EGRESS_PROXY_PORT, crates/minimald/src/net/proxy.rs),
 # but an unpinned daemon whose default is busy — a dev box already running its
 # own minimald — selects a free port instead (NET-025), so every proof that
@@ -1160,10 +1231,10 @@ fi
 # PROXY_LS_OUT (the `min ls` output it read).
 # Retries for a few seconds first: the whole-lane run restarts the daemon
 # between proofs, and a stop-race must not read as a conflict. Returns 0 with
-# PROXY_PORT set; 1 when the row still says the proxy is not serving (a pinned
+# PROXY_PORT set; 1 when the listing still says the proxy is not serving (a pinned
 # port another process owns — the daemon retries that by design, so the caller
-# degrades or fails by lane); 2 when no row named an address at all; 3 when
-# the row names several ports and `min host show -o json` gave none to say
+# degrades or fails by lane); 2 when no line named an address at all; 3 when
+# the line names several ports and `min host show -o json` gave none to say
 # which one the daemon reports — said once and returned at once, since
 # waiting changes nothing about that.
 PROXY_PORT=""
@@ -1173,33 +1244,33 @@ proxy_port_from_ls() {
   PROXY_PORT=""
   PROXY_LS_OUT=""
   for try in 1 2 3 4 5; do
-    PROXY_LS_OUT="$(mnl ls 2>&1)"
+    PROXY_LS_OUT="$(mnl ls -o wide 2>&1)"
     case "$PROXY_LS_OUT" in
-      *"the hostname proxy is not serving"*) ;;
+      *"hostname proxy is not serving"*|*"hostname proxy: it isn't serving"*) ;;
       *)
         # The port the daemon itself reports (`hostname_proxy_port` in
-        # `min host show -o json`): on a VM lane the row also names every
-        # host port the VM host's proxy serves on (NET-154), and the first of
-        # those is not the one a box dials. The row's text is the fallback.
+        # `min host show -o json`): on a VM lane the `Box names:` line also
+        # names every host port the VM host's proxy serves on (NET-154), and
+        # the first of those is not the one a box dials. The line's text is
+        # the fallback.
         PROXY_PORT="$(mnl host show "$E2E_HOST" -o json 2>/dev/null | python3 -c '
 import json, sys
 port = json.load(sys.stdin).get("hostname_proxy_port")
 print(port if isinstance(port, int) else "")' 2>/dev/null || true)"
         case "$PROXY_PORT" in *[!0-9]*|"") PROXY_PORT="" ;; esac
-        # The text fallback takes the row's port only when the row names one:
-        # a row naming several (a VM host's served ports) is read through
+        # The text fallback takes the line's port only when the line names
+        # one: a line naming several (a VM host's served ports) is read through
         # `min host show -o json` alone, since the first listed is not the one
         # a box dials, and the run fails here rather than probe a port no box
         # dials.
         if [ -z "$PROXY_PORT" ]; then
           local row_ports
-          row_ports="$(printf '%s\n' "$PROXY_LS_OUT" | grep -F -- 'HOSTNAME PROXY' \
-            | grep -oE '127\.0\.0\.1:[0-9]+' | cut -d: -f2 | sort -u || true)"
+          row_ports="$(ls_proxy_ports "$PROXY_LS_OUT" | tr ' ' '\n' | sort -u || true)"
           case "$(printf '%s\n' "$row_ports" | grep -c .)" in
             1) PROXY_PORT="$row_ports" ;;
             0) ;;
             *)
-              echo "hostname proxy: the row names several ports ($(printf '%s' "$row_ports" | tr '\n' ' ')) and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one boxes dial; not guessing"
+              echo "hostname proxy: the Box names line names several ports ($(printf '%s' "$row_ports" | tr '\n' ' ')) and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one boxes dial; not guessing"
               ambiguous=1
               ;;
           esac
@@ -1213,7 +1284,7 @@ print(port if isinstance(port, int) else "")' 2>/dev/null || true)"
   if [ -z "$PROXY_PORT" ]; then
     [ -n "$ambiguous" ] && return 3
     case "$PROXY_LS_OUT" in
-      *"the hostname proxy is not serving"*) return 1 ;;
+      *"hostname proxy is not serving"*|*"hostname proxy: it isn't serving"*) return 1 ;;
     esac
     return 2
   fi
@@ -1225,12 +1296,12 @@ print(port if isinstance(port, int) else "")' 2>/dev/null || true)"
   return 0
 }
 
-# proxy_port_from_ls returned 3: the row names several ports and
+# proxy_port_from_ls returned 3: the line names several ports and
 # `min host show -o json` gave no reported one. Says so and fails; every caller of the
 # helper routes code 3 here so the transcript names the real cause, not "no
 # address".
 proxy_port_fail_unreported() {
-  echo "::error::'min ls' names several HOSTNAME PROXY ports for this run's daemon (a VM host's served ports), and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one its boxes dial"
+  echo "::error::'min ls -o wide' names several hostname proxy ports for this run's daemon (a VM host's served ports), and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one its boxes dial"
   echo "--- min ls ---"; printf '%s\n' "${1:-}"
   fail
 }
@@ -1618,7 +1689,7 @@ trap teardown EXIT
 fail() {
   echo "::group::session-e2e diagnostics"
   echo "--- activate stderr ---"; cat "$WORK/activate.err" 2>/dev/null || true
-  echo "--- min ls ---"; mnl ls 2>&1 || true
+  echo "--- min ls ---"; mnl ls -o wide 2>&1 || true
   echo "--- state dir ---"; find "$XDG_STATE_HOME" -type f 2>/dev/null | head -50
   find "$XDG_STATE_HOME" -type f \( -name '*.log' -o -name '*.toml' -o -name '*.json' \) 2>/dev/null \
     | while read -r f; do echo "--- $f (tail) ---"; tail -40 "$f"; done
@@ -1746,7 +1817,7 @@ box_row_end_record() {
 # Exiting a box's shell ends the box (BOX-038): no prompt asks to keep or
 # delete it, and the box stays listed as `exited`, with the shell's exit
 # code. Asserts that for box $1 (an id or a name): it is listed, and
-# `min box show` reads `State: exited` and `Exit code: $2`. $3 names the
+# `min box show -o json` reads state `exited` and exit_code $2. $3 names the
 # leg for the error. The attach returns when the shell exits, and the
 # daemon writes the record as it ends the box, so this polls for a moment.
 # $4, when set, is the wrapper that reaches the box's daemon, in place of
@@ -1758,9 +1829,9 @@ assert_box_exited() {
 box_exited_check() {
   local box="$1" want="$2" leg="$3" via="${4:-mnl}" shown="" state="" code="" i
   for i in $(seq 1 20); do
-    shown="$("$via" box show "$box" </dev/null 2>&1)" || shown=""
-    state="$(printf '%s\n' "$shown" | sed -n 's/^State: *//p' | tr -d '\r')"
-    code="$(printf '%s\n' "$shown" | sed -n 's/^Exit code: *//p' | tr -d '\r')"
+    shown="$("$via" box show "$box" -o json </dev/null 2>"$WORK/box-show-json.err")" || shown=""
+    state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
+    code="$(printf '%s\n' "$shown" | jq -r '.exit_code // empty' 2>/dev/null || true)"
     if [ "$state" = exited ] && [ "$code" = "$want" ]; then
       echo "$leg: the box ended with its shell, listed as exited with exit code $code (BOX-038)"
       return 0
@@ -1856,7 +1927,7 @@ box_ids 2>/dev/null | grep -Fqx "$sid" \
 
 # Warm: the daemon is up; a second CLI call must succeed without respawning.
 t0=$(now_ms)
-mnl ls >/dev/null 2>&1 || { echo "::error::warm 'min ls' failed"; fail; }
+mnl ls -o wide >/dev/null 2>&1 || { echo "::error::warm 'min ls' failed"; fail; }
 t1=$(now_ms)
 echo "warm 'min ls': $((t1 - t0))ms"
 
@@ -2389,8 +2460,8 @@ if [ $((t1 - t0)) -ge 10000 ]; then
 fi
 echo "min box stop: an idle session box stopped after $((t1 - t0))ms"
 for i in $(seq 1 20); do
-  shown="$(mnl box show "$stop_sid" </dev/null 2>&1)" || shown=""
-  state="$(printf '%s\n' "$shown" | sed -n 's/^State: *//p' | tr -d '\r')"
+  shown="$(mnl box show "$stop_sid" -o json </dev/null 2>"$WORK/box-show-json.err")" || shown=""
+  state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
   [ "$state" = stopped ] && break
   sleep 0.5
 done
@@ -2492,15 +2563,19 @@ if [ $((t1 - t0)) -ge 10000 ]; then
 fi
 echo "min box stop: a detached box with no shell stopped after $((t1 - t0))ms"
 for i in $(seq 1 20); do
-  shown="$(mnl box show "$idle_sid" </dev/null 2>&1)" || shown=""
-  state="$(printf '%s\n' "$shown" | sed -n 's/^State: *//p' | tr -d '\r')"
+  shown="$(mnl box show "$idle_sid" -o json </dev/null 2>"$WORK/box-show-json.err")" || shown=""
+  state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
   [ "$state" = stopped ] && break
   sleep 0.5
 done
-signal="$(printf '%s\n' "$shown" | sed -n 's/^Signal: *//p' | tr -d '\r')"
-if [ "$state" != stopped ] || [ "$signal" != "-" ]; then
-  echo "::error::box $idle_sid is '${state:-<none>}' with signal '${signal:-<none>}' after 'min box stop' (expected stopped with no signal: the box had no shell to signal)"
+# The document names the signal, `null` here: a missing key or another
+# value fails the proof.
+signal="$(printf '%s\n' "$shown" | jq -c '.signal' 2>/dev/null || true)"
+if [ "$state" != stopped ] \
+  || ! printf '%s\n' "$shown" | jq -e 'has("signal") and .signal == null' >/dev/null 2>&1; then
+  echo "::error::box $idle_sid is '${state:-<none>}' with signal '${signal:-<none>}' after 'min box stop' (expected stopped with \"signal\": null: the box had no shell to signal)"
   echo "--- min box show $idle_sid ---"; printf '%s\n' "$shown"
+  echo "--- its stderr ---"; cat "$WORK/box-show-json.err" 2>/dev/null || true
   fail
 fi
 mnl box rm --force "$idle_sid" </dev/null >"$WORK/box-stop-unstarted-rm.out" 2>&1 || {
@@ -3785,7 +3860,7 @@ proof_host_ip_deny_all() {
     # a hardlink cannot cross filesystems).
     hida_cache="$WORK/hida-cache"
     if ! RUST_LOG="$hida_rust_log" XDG_CACHE_HOME="$hida_cache" \
-        mnl ls >/dev/null 2>"$WORK/hida-warm.err"; then
+        mnl ls -o wide >/dev/null 2>"$WORK/hida-warm.err"; then
       echo "::error::this case's daemon did not come up under its own filter and its own empty package cache"
       cat "$WORK/hida-warm.err" 2>/dev/null || true
       fail
@@ -3976,14 +4051,13 @@ proof_host_ip_deny_all() {
     # ---- the surfaces: the daemon's answerer and the hostname proxy, the
     # two host-loopback listeners this box's connections are about to meet —
     # printed because they are what the verdicts below are read against.
-    hida_ls="$(mnl ls 2>"$WORK/hida-ls.err" || true)"
-    hida_answerer_line="$(printf '%s\n' "$hida_ls" | grep -F -- 'DNS SERVICE' | head -n1 || true)"
+    hida_ls="$(mnl ls -o wide 2>"$WORK/hida-ls.err" || true)"
+    hida_answerer_line="$(mnl host show "$E2E_HOST" 2>/dev/null | grep -E -- '^ *Box names +.*answered on ' | head -n1 || true)"
     if [ -z "$hida_answerer_line" ]; then
-      echo "::error::min ls reports no DNS SERVICE line: the daemon's answerer never came up, so the resolver this box is given is an address with nothing behind it"
+      echo "::error::min host show $E2E_HOST names no address that answers box names: the daemon's answerer never came up, so the resolver this box is given is an address with nothing behind it"
       fail
     fi
-    hida_proxy_port="$(printf '%s\n' "$hida_ls" \
-      | sed -n 's/^HOSTNAME PROXY: *listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+    hida_proxy_port="$(ls_proxy_ports "$hida_ls" | awk '{ print $1 }')"
     if [ -z "$hida_proxy_port" ]; then
       echo "::error::min ls did not name the port the hostname proxy listens on"
       fail
@@ -4368,7 +4442,7 @@ proof_host_ip_deny_all() {
   # declaration, and the advisory NET-079 owes a native host that cannot
   # decide per box.
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
-  if ! RUST_LOG="$hida_rust_log" mnl ls >/dev/null 2>"$WORK/hida-unwarm.err"; then
+  if ! RUST_LOG="$hida_rust_log" mnl ls -o wide >/dev/null 2>"$WORK/hida-unwarm.err"; then
     echo "::error::the unenforced half's daemon did not come up under this case's record filter"
     cat "$WORK/hida-unwarm.err" 2>/dev/null || true
     fail
@@ -4781,7 +4855,7 @@ proof_daemon_fetch_under_deny_all_host_address_box() {
   net080_rust_log="warn,minimald::exec=info,minimald::net::classifier=info,minimald::box_runtime=info"
   net080_cache="$WORK/net080-cache"
   if ! RUST_LOG="$net080_rust_log" XDG_CACHE_HOME="$net080_cache" \
-      mnl ls >/dev/null 2>"$WORK/net080-warm.err"; then
+      mnl ls -o wide >/dev/null 2>"$WORK/net080-warm.err"; then
     echo "::error::this proof's daemon did not come up under its own filter and its own empty package cache"
     cat "$WORK/net080-warm.err" 2>/dev/null || true
     fail
@@ -5221,7 +5295,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # The box declares reach to every address: it is the live control for the
   # declared box's refusal below, and a bare own-address box now has the
   # deny-all default (NET-074), so it could not be one.
-  boxreg_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --detach \
+  boxreg_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --verbose --detach \
     --no-input --name e2e-box-reg --network own_ip --allow-subnets 0.0.0.0/0 \
     2>"$WORK/boxreg-activate.err")" || {
     echo "::error::'min session start --network own_ip' (no provider flag) failed"
@@ -5495,7 +5569,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # is what the listing can be checked against.
   boxreg_ctrlc_gone=""
   for _ in $(seq 1 80); do
-    if ! mnl ls 2>/dev/null | grep -Fq "e2e-box-ctrlc"; then
+    if ! mnl ls -o wide 2>/dev/null | grep -Fq "e2e-box-ctrlc"; then
       boxreg_ctrlc_gone=1
       break
     fi
@@ -5503,7 +5577,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   done
   if [ -z "$boxreg_ctrlc_gone" ]; then
     echo "::error::the interrupted activation's session survived the Ctrl-C (still listed)"
-    mnl ls 2>/dev/null || true
+    mnl ls -o wide 2>/dev/null || true
     fail
   fi
   echo "Ctrl-C: the row is withdrawn and the half-built session is gone"
@@ -5514,7 +5588,7 @@ proof_own_ip_box_registers_with_the_vm_host_without_a_provider_flag() {
   # register request carries the expanded declaration verbatim, so the row
   # the VM host daemon holds for this box is the declared one the host gate
   # decides by.
-  boxreg_declared_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --detach --no-input \
+  boxreg_declared_sid="$(cd "$BOXREG_SEED_DIR" && RUST_LOG="warn,minvmd=debug" mnl session start --verbose --detach --no-input \
     --name e2e-box-declared --network own_ip \
     --allow-subnets 203.0.113.0/24 \
     --allow-dns-hosts example.com \
@@ -5719,7 +5793,7 @@ proof_vm_host_row_read_tracks_create_and_destroy() {
   VHR_SEED_DIR="$(hook_mktemp /tmp/mnlhr.XXXXXX)"
   hook_seed_preamble > "$VHR_SEED_DIR/minimal.toml"
   mkdir "$VHR_SEED_DIR/.git"
-  vhr_sid="$(cd "$VHR_SEED_DIR" && mnl session start --detach --no-input \
+  vhr_sid="$(cd "$VHR_SEED_DIR" && mnl session start --verbose --detach --no-input \
     --name "$vhr_name" --network own_ip \
     --allow-subnets 10.0.0.0/8 --allow-protocols tcp \
     2>"$WORK/vhr-activate.err")" || {
@@ -6017,13 +6091,15 @@ chmod +x "$fi_stubbin/wget"
 
 if (
   # The install itself, into the fresh home: the same command a user runs,
-  # over the stub transport. MINIMAL_BIN pins the prefix the installer and
+  # with -v, over the stub transport. -v keeps the per-component rows the
+  # proofs below read (the switch-binary row): without it the installer
+  # prints only its closing card. MINIMAL_BIN pins the prefix the installer and
   # the daemon's binary probe both resolve (~/.local/bin under the fresh
   # HOME is the default anyway; explicit so a stray env cannot redirect it).
   HOME="$fi_home" MINIMAL_BIN="$fi_home/.local/bin" \
   PATH="$fi_stubbin:$PATH" \
   MINIMAL_OVERRIDE_INSTALLER_BUCKET="$fi_bucket_host" \
-    sh "$ROOT/scripts/install.sh" >"$fi_out" 2>&1 || {
+    sh "$ROOT/scripts/install.sh" -v >"$fi_out" 2>&1 || {
       echo "::error::the fresh install failed"
       echo "--- install output ---"; cat "$fi_out" 2>/dev/null || true
       exit 1
@@ -6402,15 +6478,13 @@ fresh_install_range_lands_on_macos() {
 
   # The box's own address: the zone answerer's A record for its name.
   for _ in $(seq 1 40); do
-    frm_ans_port="$(mnl ls 2>/dev/null \
-      | sed -En 's/^DNS SERVICE:.* on 127\.0\.0\.1:([0-9]+) \(UDP\).*/\1/p' \
-      | head -n1)"
+    frm_ans_port="$(warm_dns_port mnl)"
     [ -n "$frm_ans_port" ] && break
     sleep 0.25
   done
   if [ -z "$frm_ans_port" ]; then
-    echo "::error::'min ls' carries no DNS SERVICE line after min finalize-install, so the box's address cannot be asked for"
-    mnl ls 2>&1 | head -40 || true
+    echo "::error::'min host show $E2E_HOST' names no address that answers box names after min finalize-install, so the box's address cannot be asked for"
+    mnl host show "$E2E_HOST" 2>&1 | head -40 || true
     fail
   fi
   frm_addr="$(zone_answerer_a "$frm_ans_port" "$frm_name.min.internal" 2>"$WORK/fi-range-ans.err")" || true
@@ -6449,7 +6523,7 @@ fresh_install_range_lands_on_macos() {
   done
 
   # The listing shows the address the zone answers for the box (T110).
-  mnl ls >"$WORK/fi-range-ls.out" 2>&1 || true
+  mnl ls -o wide >"$WORK/fi-range-ls.out" 2>&1 || true
   if ! grep -F -- "$frm_name" "$WORK/fi-range-ls.out" | grep -qF -- " $frm_addr "; then
     echo "::error::'min ls' does not show $frm_addr on the $frm_name row, the address the zone answers for it"
     cat "$WORK/fi-range-ls.out" 2>/dev/null || true
@@ -6638,6 +6712,8 @@ STUB
 
   if (
     # ---- the fresh install --------------------------------------------------
+    # -v keeps the switch-binary row the checks below read; without it the
+    # installer prints only its closing card.
     # The $PATH read below (SC2031) is meant to see the lane's PATH: the
     # loopback-publish proof's subshell swap never reaches this proof, so
     # nothing is lost.
@@ -6645,13 +6721,13 @@ STUB
     HOME="$np_home" MINIMAL_BIN="$np_home/.local/bin" \
       PATH="$np_stubbin:$PATH" \
       MINIMAL_OVERRIDE_INSTALLER_BUCKET="$np_bucket_host" \
-      sh "$ROOT/scripts/install.sh" >"$np_out" 2>&1 || {
+      sh "$ROOT/scripts/install.sh" -v >"$np_out" 2>&1 || {
       echo "::error::the fresh install failed"
       echo "--- install output ---"
       cat "$np_out" 2>/dev/null || true
       exit 1
     }
-    echo "step: sh scripts/install.sh (fresh HOME, mock bucket) → exit 0"
+    echo "step: sh scripts/install.sh -v (fresh HOME, mock bucket) → exit 0"
     if [ "$np_want_switch" -eq 1 ]; then
       grep -qE 'switch-binary +verified +[^ ]*/bin/gvproxy-min' "$np_out" || {
         echo "::error::the install output does not name the switch binary it verified"
@@ -6738,7 +6814,7 @@ STUB
     # INFO records (the expose record the own-IP half prints below) while
     # the CLI's own stdout stays quiet for the session-id extraction.
     # Command-local, never exported.
-    RUST_LOG=info mnl ls >/dev/null 2>"$np_root/autospawn.err" || {
+    RUST_LOG=info mnl ls -o wide >/dev/null 2>"$np_root/autospawn.err" || {
       echo "::error::the installed pair's daemon did not come up"
       echo "--- stderr ---"
       cat "$np_root/autospawn.err" 2>/dev/null || true
@@ -7331,28 +7407,27 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   # `mnlt-abc123`. mktemp fills the template with letters and digits only.
   TASK_PROJECT_LABEL="$(basename "$TASK_SEED_DIR" | tr 'A-Z._' 'a-z--')"
 
-  # task_kept_check <task> <stderr file>: the run's stderr names the kept
-  # box `<project>-<task>`, with a `-<n>` only when that derived name is
-  # taken (BCLI-070), `min ls` lists it, and `min box rm` removes it. The
+  # task_kept_check <task> <stderr file>: the run's result line names the
+  # kept box `<project>-<task>` (`· box <name>`), with a `-<n>` only when
+  # that derived name is taken (BCLI-070), `min ls` lists it, and
+  # `min box rm` removes it. The
   # box can still read running for a moment after the run returns, so the
   # rm is retried briefly before it counts as a failure.
   task_kept_check() {
     local tk_task="$1" tk_err="$2" tk_name tk_ls tk_i
-    tk_name="$(grep -oE "Kept box $TASK_PROJECT_LABEL-$tk_task(-[0-9]+)?" "$tk_err" | head -n1)"
-    tk_name="${tk_name#Kept box }"
+    tk_name="$(grep -oE "(Kept|·) box $TASK_PROJECT_LABEL-$tk_task(-[0-9]+)?" "$tk_err" | head -n1)"
+    tk_name="${tk_name##* box }"
     if [ -z "$tk_name" ]; then
       echo "::error::'min task run $tk_task' did not name its kept box $TASK_PROJECT_LABEL-${tk_task}[-<n>]"
       echo "--- task stderr ---"; cat "$tk_err" 2>/dev/null || true
       fail
     fi
-    grep -q "min box rm $tk_name" "$tk_err" \
-      || { echo "::error::kept-box line does not name 'min box rm $tk_name'"; cat "$tk_err"; fail; }
-    # Capture-then-glob, never `mnl ls | grep -q`: grep's early exit SIGPIPEs
+    # Capture-then-glob, never `mnl ls -o wide | grep -q`: grep's early exit SIGPIPEs
     # the ls under pipefail and the check would read wrong.
-    tk_ls="$(mnl ls 2>/dev/null)"
+    tk_ls="$(mnl ls -o wide 2>/dev/null)"
     if [[ "$tk_ls" != *"$tk_name"* ]]; then
       echo "::error::task box $tk_name not listed after 'min task run $tk_task'"
-      mnl ls 2>&1 || true
+      mnl ls -o wide 2>&1 || true
       fail
     fi
     for tk_i in $(seq 1 20); do
@@ -7366,7 +7441,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
       fi
       sleep 0.5
     done
-    tk_ls="$(mnl ls 2>/dev/null)"
+    tk_ls="$(mnl ls -o wide 2>/dev/null)"
     if [[ "$tk_ls" == *"$tk_name"* ]]; then
       echo "::error::task box $tk_name still listed after 'min box rm'"
       fail
@@ -7374,7 +7449,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   }
 
   # The loop: run → the task's output on stdout → exit 0 → the task box
-  # ended and kept, removable with the `min box rm` the run names (BOX-038).
+  # ended and kept, removable with `min box rm` (BOX-038).
   t0=$(now_ms)
   task_out="$(cd "$TASK_SEED_DIR" && mnl task run e2e-echo 2>"$WORK/task-run.err")"
   rc=$?
@@ -7392,8 +7467,8 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "--- task stderr ---"; cat "$WORK/task-run.err" 2>/dev/null || true
     fail
   fi
-  # The run keeps its box: the kept line names it, `min ls` still lists
-  # it, and the `min box rm` the line names removes it.
+  # The run keeps its box: the result line names it, `min ls` still lists
+  # it, and `min box rm` removes it.
   task_kept_check e2e-echo "$WORK/task-run.err"
   echo "task run loop: output + kept box + rm OK ($((t1 - t0))ms)"
 
@@ -7444,9 +7519,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   ti_pid=$!
   ti_name=""
   for _ in $(seq 1 120); do
-    ti_name="$(grep -o 'Running task e2e-sleep in box [^ .]*' "$WORK/task-int.err" 2>/dev/null \
+    ti_name="$(grep -o 'Running e2e-sleep in box [^ .]*' "$WORK/task-int.err" 2>/dev/null \
       | head -n1)"
-    ti_name="${ti_name#Running task e2e-sleep in box }"
+    ti_name="${ti_name#Running e2e-sleep in box }"
     [ -n "$ti_name" ] && break
     sleep 0.5
   done
@@ -7466,11 +7541,11 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "--- task stderr ---"; cat "$WORK/task-int.err" 2>/dev/null || true
     fail
   fi
-  ti_row="$(mnl ls 2>/dev/null | grep -F "$ti_name" || true)"
+  ti_row="$(mnl ls -o wide 2>/dev/null | grep -F "$ti_name" || true)"
   if [[ "$ti_row" != *stopped* ]]; then
     echo "::error::interrupted task box $ti_name is not listed as stopped: '$ti_row'"
     echo "--- task stderr ---"; cat "$WORK/task-int.err" 2>/dev/null || true
-    mnl ls 2>&1 || true
+    mnl ls -o wide 2>&1 || true
     fail
   fi
   # --force: off a terminal, the gate for changed files refuses a stopped box.
@@ -7498,9 +7573,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   ts_pid=$!
   ts_name=""
   for _ in $(seq 1 120); do
-    ts_name="$(grep -o 'Running task e2e-stoptask in box [^ .]*' "$WORK/task-stop.err" 2>/dev/null \
+    ts_name="$(grep -o 'Running e2e-stoptask in box [^ .]*' "$WORK/task-stop.err" 2>/dev/null \
       | head -n1)"
-    ts_name="${ts_name#Running task e2e-stoptask in box }"
+    ts_name="${ts_name#Running e2e-stoptask in box }"
     [ -n "$ts_name" ] && break
     sleep 0.5
   done
@@ -7565,9 +7640,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   # `min ls` prints only the state; `min box show` prints the exit code the
   # record keeps.
-  ts_shown="$(mnl box show "$ts_name" </dev/null 2>&1)" || ts_shown=""
-  ts_state="$(printf '%s\n' "$ts_shown" | sed -n 's/^State: *//p' | tr -d '\r')"
-  ts_code="$(printf '%s\n' "$ts_shown" | sed -n 's/^Exit code: *//p' | tr -d '\r')"
+  ts_shown="$(mnl box show "$ts_name" -o json </dev/null 2>"$WORK/box-show-json.err")" || ts_shown=""
+  ts_state="$(printf '%s\n' "$ts_shown" | jq -r '.state // empty' 2>/dev/null || true)"
+  ts_code="$(printf '%s\n' "$ts_shown" | jq -r '.exit_code // empty' 2>/dev/null || true)"
   if [ "$ts_state" != stopped ] || [ "$ts_code" != 0 ]; then
     echo "::error::stopped task box $ts_name is recorded as state '${ts_state:-<none>}', exit code '${ts_code:-<none>}' (expected stopped, 0)"
     echo "--- min box show $ts_name ---"; printf '%s\n' "$ts_shown"
@@ -7575,6 +7650,84 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   task_kept_check e2e-stoptask "$WORK/task-stop.err"
   echo "task run box-stop: task container signalled, run exits 0, record kept OK"
+
+  # A task whose command installs no SIGTERM handler ends on the stop's
+  # SIGTERM at once (gominimal/minimal#4174). The task's command is the box's
+  # first process, under a small init: as the first process itself, a
+  # program with no handler ignores SIGTERM, and the stop ran its whole 10 s
+  # grace and ended it with SIGKILL, 137. The stop now returns well inside
+  # the grace, and the run exits 143.
+  tn_env=()
+  # shellcheck disable=SC2031
+  if [ -n "$E2E_NATIVE_SWITCH_DIR" ] && [ "${MINIMAL_BIN:-}" = "$E2E_LANE_MINIMAL_BIN" ]; then
+    tn_env=(env "MINIMAL_BIN=$E2E_NATIVE_SWITCH_DIR")
+  fi
+  # shellcheck disable=SC2086
+  (cd "$TASK_SEED_DIR" \
+    && exec ${tn_env[@]+"${tn_env[@]}"} min ${E2E_MINIMAL_ARGS:-} task run e2e-sleep \
+      >"$WORK/task-term.out" 2>"$WORK/task-term.err") &
+  tn_pid=$!
+  tn_name=""
+  for _ in $(seq 1 120); do
+    tn_name="$(grep -o 'Running e2e-sleep in box [^ .]*' "$WORK/task-term.err" 2>/dev/null \
+      | head -n1)"
+    tn_name="${tn_name#Running e2e-sleep in box }"
+    [ -n "$tn_name" ] && break
+    sleep 0.5
+  done
+  if [ -z "$tn_name" ]; then
+    echo "::error::'min task run e2e-sleep' did not name its box"
+    cat "$WORK/task-term.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  # Long enough for the task's sleep to be running.
+  sleep 3
+  t0=$(now_ms)
+  if ! mnl box stop "$tn_name" </dev/null >"$WORK/task-term-stop.out" 2>"$WORK/task-term-stop.err"; then
+    echo "::error::'min box stop $tn_name' failed while the task was running"
+    cat "$WORK/task-term-stop.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  t1=$(now_ms)
+  if [ $((t1 - t0)) -ge 5000 ]; then
+    echo "::error::'min box stop $tn_name' of a task with no SIGTERM handler returned after $((t1 - t0))ms (expected less than 5 s: the task ends on SIGTERM, not on the SIGKILL after the 10 s grace)"
+    cat "$WORK/task-term-stop.err" 2>/dev/null || true
+    kill "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  tn_deadline=$((SECONDS + 60))
+  while kill -0 "$tn_pid" 2>/dev/null && [ "$SECONDS" -lt "$tn_deadline" ]; do
+    sleep 0.5
+  done
+  if kill -0 "$tn_pid" 2>/dev/null; then
+    echo "::error::'min task run e2e-sleep' was still running 60s after 'min box stop $tn_name'"
+    kill "$tn_pid" 2>/dev/null || true
+    wait "$tn_pid" 2>/dev/null || true
+    fail
+  fi
+  wait "$tn_pid"
+  rc=$?
+  if [ "$rc" -ne 143 ]; then
+    echo "::error::'min task run e2e-sleep' exited $rc after 'min box stop' (expected 143: ended by SIGTERM)"
+    echo "--- task stderr ---"; cat "$WORK/task-term.err" 2>/dev/null || true
+    fail
+  fi
+  # 143 is the same for a program that SIGTERM ended and for one that exited
+  # 143 itself. The record says which: the stop's signal, and no exit code
+  # (BOX-011, BOX-013).
+  tn_json="$(mnl box show "$tn_name" -o json </dev/null 2>"$WORK/task-term-show.err")" || tn_json=""
+  tn_signal="$(printf '%s' "$tn_json" | jq -r '.signal' 2>/dev/null)"
+  tn_code="$(printf '%s' "$tn_json" | jq -r '.exit_code' 2>/dev/null)"
+  if [ "$tn_signal" != 15 ] || [ "$tn_code" != null ]; then
+    echo "::error::stopped task box $tn_name records signal '${tn_signal:-<none>}' and exit code '${tn_code:-<none>}' (expected signal 15 and no exit code)"
+    echo "--- min box show $tn_name -o json ---"; printf '%s\n' "$tn_json"
+    cat "$WORK/task-term-show.err" 2>/dev/null || true
+    fail
+  fi
+  mnl box rm --force "$tn_name" </dev/null >/dev/null 2>&1 || true
+  echo "task run box-stop: a task with no SIGTERM handler stopped after $((t1 - t0))ms, run exits 143, record holds signal 15 OK"
 
   # The step that ran a declared task inside a running session is gone: the
   # CLI no longer has that verb, and no box verb replaces it yet.
@@ -7633,12 +7786,12 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     || { echo "::error::unknown-task error does not list the declared tasks"; cat "$WORK/task-unknown.err" 2>/dev/null || true; fail; }
 
   # The hidden bare `min run <task>` is gone (BCLI-011): `run` is no longer
-  # a subcommand, so clap refuses it as unrecognized.
+  # a subcommand, so min refuses it as a command it does not have.
   if mnl run e2e-echo >/dev/null 2>"$WORK/task-alias.err"; then
     echo "::error::removed 'min run' unexpectedly succeeded"
     fail
   fi
-  grep -q "unrecognized subcommand 'run'" "$WORK/task-alias.err" \
+  grep -q "No command run" "$WORK/task-alias.err" \
     || { echo "::error::removed 'min run' error does not say 'run' is not a subcommand"; cat "$WORK/task-alias.err" 2>/dev/null || true; fail; }
 
   # env_vars inherit crosses the VM boundary: the client reads the value out
@@ -7718,6 +7871,512 @@ allow = ["E2E_INHERIT_MARKER"]'
 fi
 }
 
+# gominimal/minimal#4179: a stopped box whose files match what it started
+# with, but which made a commit that no remote has, is not removed by a
+# headless `min box rm`: it exits 2, says the box has commits not pushed to
+# any remote, names the commit, and keeps the box. Two ways a commit leaves
+# no changed file: on a detached HEAD, and on a branch ahead of its remote.
+# The project is a real git repository with one commit, which the box
+# starts with and which does not count.
+proof_box_rm_refuses_commits_made_in_the_box() {
+  echo "::group::box rm: a stopped box that made commits no remote has is refused headless, naming them (#4179)"
+  local cm_seed cm_kind cm_cmd cm_subject cm_out cm_sid cm_name cm_files_sid cm_mode cm_head rc listed
+  cm_seed="$(hook_mktemp /tmp/mnlcm.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[defaults.session]\npackages = ["base", "coreutils", "git"]\n'
+  } > "$cm_seed/minimal.toml"
+  if ! git -C "$cm_seed" init -q -b main \
+    || ! git -C "$cm_seed" add -A \
+    || ! git -C "$cm_seed" -c user.name=e2e -c user.email=e2e@example.invalid \
+      -c commit.gpgsign=false commit -qm "e2e start"; then
+    echo "::error::could not make the git repository the box starts from"
+    rm -rf "$cm_seed"
+    fail
+  fi
+  for cm_kind in detached ahead; do
+    case "$cm_kind" in
+      detached)
+        cm_subject="e2e detached work"
+        cm_cmd="git checkout -q --detach && git commit -q --allow-empty -m '$cm_subject'"
+        ;;
+      ahead)
+        cm_subject="e2e ahead work"
+        cm_cmd="git init -q --bare /tmp/e2e-remote.git && git remote add origin /tmp/e2e-remote.git \
+&& git push -q -u origin main && git commit -q --allow-empty -m '$cm_subject'"
+        ;;
+    esac
+    cm_out="$(cd "$cm_seed" && mnl session start --detach --no-input --name "e2e-rm-commits-$cm_kind" \
+      </dev/null 2>"$WORK/rm-commits-$cm_kind.start.err")" || {
+      echo "::error::'min session start' for the $cm_kind commit leg failed"
+      cat "$WORK/rm-commits-$cm_kind.start.err" 2>/dev/null || true
+      rm -rf "$cm_seed"
+      fail
+    }
+    cm_sid="$(printf '%s\n' "$cm_out" | tail -n1 | tr -d '\r')"
+    if ! mnl box exec "$cm_sid" -- sh -c "git config --global --add safe.directory '*' \
+&& export GIT_AUTHOR_NAME=e2e GIT_AUTHOR_EMAIL=e2e@example.invalid \
+GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
+      </dev/null >"$WORK/rm-commits-$cm_kind.git.out" 2>&1; then
+      echo "::error::the $cm_kind commit could not be made in box $cm_sid"
+      cat "$WORK/rm-commits-$cm_kind.git.out" 2>/dev/null || true
+      mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$cm_seed"
+      fail
+    fi
+    mnl box stop "$cm_sid" </dev/null >"$WORK/rm-commits-$cm_kind.stop.out" 2>&1 || {
+      echo "::error::'min box stop $cm_sid' failed"
+      cat "$WORK/rm-commits-$cm_kind.stop.out" 2>/dev/null || true
+      mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$cm_seed"
+      fail
+    }
+    mnl box rm "$cm_sid" </dev/null >/dev/null 2>"$WORK/rm-commits-$cm_kind.rm.err"
+    rc=$?
+    listed="$(box_ids 2>/dev/null || true)"
+    # The daemon counts the commits with git, so the leg needs git in the
+    # daemon's host on every lane, the VM guest included, and every lane
+    # names the commit.
+    if [ "$rc" -ne 2 ] \
+      || ! grep -q -- "has commits not pushed to any remote" "$WORK/rm-commits-$cm_kind.rm.err" \
+      || ! grep -Fq -- "  $cm_subject" "$WORK/rm-commits-$cm_kind.rm.err" \
+      || ! grep -q -- "--force" "$WORK/rm-commits-$cm_kind.rm.err" \
+      || ! printf '%s\n' "$listed" | grep -Fqx "$cm_sid"; then
+      echo "::error::headless 'min box rm $cm_sid' of a stopped box with a $cm_kind commit no remote has exited $rc (expected 2, a refusal that names the commit '$cm_subject' and --force, and the box kept)"
+      cat "$WORK/rm-commits-$cm_kind.rm.err" 2>/dev/null || true
+      mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$cm_seed"
+      fail
+    fi
+    echo "box rm refused a stopped box with a $cm_kind commit no remote has, naming the commit ($min_daemon) OK"
+    # gominimal/minimal#4276: `min box prune` makes the same check, so it
+    # keeps a box that holds work and names it with that work, in the dry
+    # run and in the prune itself: this box with its commit, and a second
+    # box whose only work is a file it never committed. Once, on the
+    # detached leg: a prune acts on every stopped box on the host, so the
+    # leg runs it as few times as it can.
+    if [ "$cm_kind" = detached ]; then
+      cm_name="e2e-rm-commits-$cm_kind"
+      cm_files_sid=""
+      cm_cleanup() {
+        mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 || true
+        [ -n "$cm_files_sid" ] && { mnl box rm --force "$cm_files_sid" </dev/null >/dev/null 2>&1 || true; }
+        rm -rf "$cm_seed"
+      }
+      cm_out="$(cd "$cm_seed" && mnl session start --detach --no-input --name e2e-rm-files \
+        </dev/null 2>"$WORK/rm-files.start.err")" \
+        || { echo "::error::'min session start' for the changed-file box failed"; cat "$WORK/rm-files.start.err" 2>/dev/null || true; cm_cleanup; fail; }
+      cm_files_sid="$(printf '%s\n' "$cm_out" | tail -n1 | tr -d '\r')"
+      mnl box exec "$cm_files_sid" -- sh -c 'echo unsaved > e2e-unsaved.txt' </dev/null >/dev/null 2>"$WORK/rm-files.write.err" \
+        || { echo "::error::could not write a file in box $cm_files_sid"; cat "$WORK/rm-files.write.err" 2>/dev/null || true; cm_cleanup; fail; }
+      mnl box stop "$cm_files_sid" </dev/null >/dev/null 2>"$WORK/rm-files.stop.err" \
+        || { echo "::error::'min box stop $cm_files_sid' failed"; cat "$WORK/rm-files.stop.err" 2>/dev/null || true; cm_cleanup; fail; }
+      # The `--yes` prune is not scoped to these two boxes: it removes
+      # every other stopped box on the host that holds no work, under the
+      # state dir `mnl` uses. Run this script on your own machine and it
+      # removes your clean stopped boxes too.
+      for cm_mode in dry-run yes; do
+        mnl box prune "--$cm_mode" </dev/null >"$WORK/rm-commits-prune-$cm_mode.out" 2>&1
+        rc=$?
+        listed="$(box_ids 2>/dev/null || true)"
+        case "$cm_mode" in
+          dry-run) cm_head="^Would keep [0-9]* box" ;;
+          yes) cm_head="^Kept [0-9]* box" ;;
+        esac
+        if [ "$rc" -ne 0 ] \
+          || ! grep -q -- "$cm_head" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "  $cm_name" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "      $cm_subject" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "  e2e-rm-files" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! grep -Fqx -- "      A e2e-unsaved.txt" "$WORK/rm-commits-prune-$cm_mode.out" \
+          || ! printf '%s\n' "$listed" | grep -Fqx "$cm_sid" \
+          || ! printf '%s\n' "$listed" | grep -Fqx "$cm_files_sid"; then
+          echo "::error::'min box prune --$cm_mode' exited $rc (expected 0, the box $cm_name kept and named with its commit '$cm_subject', the box e2e-rm-files kept and named with 'A e2e-unsaved.txt', and both still listed)"
+          cat "$WORK/rm-commits-prune-$cm_mode.out" 2>/dev/null || true
+          cm_cleanup
+          fail
+        fi
+      done
+      mnl box rm --force "$cm_files_sid" </dev/null >/dev/null 2>&1 \
+        || { echo "::error::'min box rm --force $cm_files_sid' failed"; cm_cleanup; fail; }
+      echo "box prune kept a stopped box with a commit no remote has and one with a changed file, naming each one's work, in the dry run and the prune ($min_daemon) OK"
+    fi
+    mnl box rm --force "$cm_sid" </dev/null >/dev/null 2>&1 \
+      || { echo "::error::'min box rm --force $cm_sid' failed"; rm -rf "$cm_seed"; fail; }
+  done
+  rm -rf "$cm_seed"
+  echo "::endgroup::"
+}
+
+# gominimal/minimal#4309: the shell-exit prompt makes the same check as
+# `min box rm`. A session whose entry sets lifetime = "until_stopped", so
+# that its shell's exit asks what to do with it, holds one commit that no
+# remote has and no changed file. The prompt lists the commit and never
+# says nothing will be lost, and its Delete asks again with keeping the box
+# first. The issue's steps: `exit`, Down and Enter on the prompt, then Enter
+# on the question. The box is kept, and `min box rm` still refuses it for
+# the commit.
+proof_shell_exit_keeps_unpushed_commits() {
+if [ -z "$SEED_DIR" ] && [ -z "$SEEDED_MFILE" ]; then
+  echo "::notice::shell-exit commit proof skipped: $PROJECT_DIR has its own minimal.toml, and this proof runs only in a project that the script seeds"
+  return 0
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  not_run shell_exit_keeps_unpushed_commits "python3 is not on PATH, and the prompt is answered on a real pty through scripts/e2e-attach-pty.py"
+  return 0
+fi
+echo "::group::shell-exit prompt: Delete of a box with a commit no remote has asks again and keeps it (#4309)"
+local kc_seed kc_out kc_sid="" kc_rc kc_answers listed
+local kc_name="e2e-exit-keeps-commits" kc_subject="e2e precious work"
+kc_seed="$(hook_mktemp /tmp/mnlkc.XXXXXX)"
+kc_cleanup() {
+  if [ -n "$kc_sid" ]; then
+    mnl box rm --force "$kc_sid" </dev/null >/dev/null 2>&1 || true
+  fi
+  rm -rf "$kc_seed"
+}
+{
+  hook_seed_preamble
+  printf '\n[defaults.session]\npackages = ["base", "coreutils", "git"]\n'
+  printf '\n[sessions.e2e-kc.box]\nlifetime = "until_stopped"\n'
+} > "$kc_seed/minimal.toml"
+if ! git -C "$kc_seed" init -q -b main \
+  || ! git -C "$kc_seed" add -A \
+  || ! git -C "$kc_seed" -c user.name=e2e -c user.email=e2e@example.invalid \
+    -c commit.gpgsign=false commit -qm "e2e start"; then
+  echo "::error::could not make the git repository the box starts from"
+  kc_cleanup
+  fail
+fi
+kc_out="$(cd "$kc_seed" && mnl session start e2e-kc --detach --no-input --name "$kc_name" \
+  </dev/null 2>"$WORK/kc-start.err")" || {
+  echo "::error::'min session start e2e-kc --detach --name $kc_name' failed"
+  cat "$WORK/kc-start.err" 2>/dev/null || true
+  kc_cleanup
+  fail
+}
+kc_sid="$(printf '%s\n' "$kc_out" | tail -n1 | tr -d '\r')"
+if ! mnl box exec "$kc_sid" -- sh -c "git config --global --add safe.directory '*' \
+&& export GIT_AUTHOR_NAME=e2e GIT_AUTHOR_EMAIL=e2e@example.invalid \
+GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid \
+&& git commit -q --allow-empty -m '$kc_subject'" \
+  </dev/null >"$WORK/kc-git.out" 2>&1; then
+  echo "::error::the commit could not be made in box $kc_sid"
+  cat "$WORK/kc-git.out" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+# Each answer waits for its dialog to render: the prompt, then the question
+# its Delete asks.
+kc_answers="$(printf '%s\n' \
+  'What would you like to do with this session?|down enter' \
+  'Delete it anyway?|enter')"
+# The attach's exit status is not what #4309 is about, so it is not pinned.
+# The driver still fails when a dialog never showed or the attach hung.
+# shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+E2E_PTY_COMMANDS="exit" E2E_PTY_ANSWERS="$kc_answers" E2E_PTY_EXPECT_EXIT=any \
+  python3 "$ROOT/scripts/e2e-attach-pty.py" - min ${E2E_MINIMAL_ARGS:-} box attach "$kc_name" \
+  >"$WORK/kc-attach.out" 2>"$WORK/kc-attach.err"
+kc_rc=$?
+if [ "$kc_rc" -ne 0 ] \
+  || ! grep -qF "1 commit not pushed to any remote:" "$WORK/kc-attach.out" \
+  || ! grep -qF "  $kc_subject" "$WORK/kc-attach.out" \
+  || ! grep -qF "Delete, losing the work listed above" "$WORK/kc-attach.out" \
+  || ! grep -qF "Delete it anyway? The work listed above cannot be recovered." "$WORK/kc-attach.out" \
+  || grep -qF "nothing will be lost" "$WORK/kc-attach.out" \
+  || grep -qF "No files changed since activation." "$WORK/kc-attach.out" \
+  || grep -qF "Deleting session..." "$WORK/kc-attach.out"; then
+  echo "::error::the shell-exit prompt of $kc_name did not list the commit '$kc_subject' and ask again before its Delete, or an answer found no dialog or the attach hung (driver exit $kc_rc)"
+  echo "--- transcript ---"; cat "$WORK/kc-attach.out" 2>/dev/null || true
+  echo "--- stderr ---"; cat "$WORK/kc-attach.err" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+listed="$(box_ids 2>/dev/null || true)"
+if ! printf '%s\n' "$listed" | grep -Fqx "$kc_sid"; then
+  echo "::error::$kc_name is gone after Delete and Enter on the question: the prompt deleted a box with a commit no remote has"
+  echo "--- transcript ---"; cat "$WORK/kc-attach.out" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+echo "the shell-exit prompt listed the commit and kept the box OK"
+# The commit is still in the kept box: `min box rm` refuses it for that
+# commit, as it refuses any box with one.
+mnl box stop "$kc_sid" </dev/null >/dev/null 2>&1 || true
+mnl box rm "$kc_sid" </dev/null >/dev/null 2>"$WORK/kc-rm.err"
+kc_rc=$?
+if [ "$kc_rc" -ne 2 ] || ! grep -Fq -- "  $kc_subject" "$WORK/kc-rm.err"; then
+  echo "::error::'min box rm $kc_sid' after the prompt kept the box exited $kc_rc (expected 2, a refusal that names the commit '$kc_subject')"
+  cat "$WORK/kc-rm.err" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+echo "the kept box still holds the commit, and min box rm refuses it OK"
+kc_cleanup
+echo "::endgroup::"
+}
+
+# gominimal/minimal#4284: an in-box `min task run` that a signal ends stops
+# its task, and the next in-box run starts. Before the fix the task ran on
+# in its own container, and the box's channel, which serves one request at
+# a time, held every later in-box run until it hung. Four legs: Ctrl-C
+# (SIGINT to the run's whole process group, its socat included), and
+# SIGINT, SIGTERM and SIGHUP to the `min` process alone, which leave its socat to
+# the helper's trap. The task writes a beat file in /workbench each second,
+# so its end shows on every lane, a VM lane's guest included: the beat
+# stops changing. `set -m` gives the background run its own process group,
+# and keeps the SIGINT a non-interactive shell would make it ignore.
+proof_in_box_task_run_interrupt() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  echo "::group::in-box task run interrupt: the task stops and the next run starts (#4284)"
+  local ib_seed ib_out ib_sid ib_leg ib_rc ib_want ib_greet rc
+  ib_seed="$(hook_mktemp /tmp/mnlib.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[defaults.session]\npackages = ["base", "coreutils"]\n'
+    # shellcheck disable=SC2016 # $n is the task's, expanded in its sandbox
+    printf '\n[tasks.slow]\nbash = "n=0; while :; do n=$((n+1)); echo $n > /workbench/.e2e-beat; sleep 1; done"\n'
+    printf '\n[tasks.greet]\necho = "E2E-GREET-OK"\n'
+  } > "$ib_seed/minimal.toml"
+  mkdir "$ib_seed/.git"
+  ib_out="$(cd "$ib_seed" && mnl session start --detach --no-input --name e2e-inbox-int \
+    </dev/null 2>"$WORK/inbox-int-start.err")" || {
+    echo "::error::'min session start' for the in-box task run interrupt proof failed"
+    cat "$WORK/inbox-int-start.err" 2>/dev/null || true
+    rm -rf "$ib_seed"
+    fail
+  }
+  ib_sid="$(printf '%s\n' "$ib_out" | tail -n1 | tr -d '\r')"
+  for ib_leg in ctrl-c sigint sigterm sighup; do
+    case "$ib_leg" in
+      ctrl-c | sigint) ib_want=130 ;;
+      sigterm) ib_want=143 ;;
+      sighup) ib_want=129 ;;
+    esac
+    # The leg is the script's $1, and the box's shell sends its signal.
+    # shellcheck disable=SC2016 # expanded in the box's shell
+    mnl box exec --timeout 180s "$ib_sid" -- bash -c '
+set -m
+cd /workbench || exit 90
+rm -f .e2e-beat
+min task run slow >/tmp/e2e-slow.out 2>/tmp/e2e-slow.err </dev/null &
+p=$!
+for _ in $(seq 1 240); do [ -s .e2e-beat ] && break; sleep 0.5; done
+if ! [ -s .e2e-beat ]; then
+  echo "NO-BEAT"; cat /tmp/e2e-slow.err; kill -KILL "$p"; exit 91
+fi
+case "$1" in
+  ctrl-c) kill -INT -- "-$p" ;;
+  sigint) kill -INT "$p" ;;
+  sigterm) kill -TERM "$p" ;;
+  sighup) kill -HUP "$p" ;;
+esac
+wait "$p"
+echo "RC=$?"
+deadline=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$deadline" ]; do
+  b1="$(cat .e2e-beat)"; sleep 3; b2="$(cat .e2e-beat)"
+  if [ "$b1" = "$b2" ]; then echo "TASK-GONE"; exit 0; fi
+done
+echo "TASK-RUNS"
+cat /tmp/e2e-slow.err
+' bash "$ib_leg" </dev/null >"$WORK/inbox-int-$ib_leg.out" 2>&1
+    ib_rc="$(grep -o '^RC=[0-9]*' "$WORK/inbox-int-$ib_leg.out" | head -n1)"
+    if [ "$ib_rc" != "RC=$ib_want" ] || ! grep -qx 'TASK-GONE' "$WORK/inbox-int-$ib_leg.out"; then
+      echo "::error::an in-box 'min task run slow' ended by $ib_leg exited '${ib_rc#RC=}' (expected $ib_want), or its task kept running (expected TASK-GONE)"
+      cat "$WORK/inbox-int-$ib_leg.out" 2>/dev/null || true
+      mnl box rm --force "$ib_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$ib_seed"
+      fail
+    fi
+    # The next in-box run starts and completes. Before the fix it waited
+    # behind the task that ran on, until this timeout ended it with 124.
+    ib_greet="$(mnl box exec --timeout 90s "$ib_sid" -- bash -c 'cd /workbench && min task run greet' \
+      </dev/null 2>"$WORK/inbox-int-$ib_leg-greet.err")"
+    rc=$?
+    if [ "$rc" -ne 0 ] || [[ "$ib_greet" != *E2E-GREET-OK* ]]; then
+      echo "::error::the in-box 'min task run greet' after the $ib_leg leg exited $rc (expected 0 and E2E-GREET-OK)"
+      printf '%s\n' "$ib_greet"
+      cat "$WORK/inbox-int-$ib_leg-greet.err" 2>/dev/null || true
+      mnl box rm --force "$ib_sid" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$ib_seed"
+      fail
+    fi
+    echo "in-box task run $ib_leg: exit $ib_want, task stopped, next run completes OK"
+  done
+  mnl box rm --force "$ib_sid" </dev/null >/dev/null 2>&1 || true
+  rm -rf "$ib_seed"
+  echo "::endgroup::"
+fi
+}
+
+# gominimal/minimal#4279: `min box stop` of a box still being created is
+# refused, and the create finishes. An `on_activate` hook that sleeps holds
+# the box `materializing` for the length of the sleep, the window in which
+# the stop lands: the start runs in the background, and the stop is sent
+# once `min box list` reads the box as `pending` or `materializing`. The stop
+# exits non-zero, says the box is still being created, and prints no
+# `Stopped` line. The start then finishes, the box runs with no ending in its
+# events, and a stop after the start stops it. If the start's finish beats
+# the stop, the stop is a correct stop: the box must then end stopped, with
+# its stop in its events, and the proof runs again with a 40 s hold. A box
+# that runs after a `Stopped` line is the bug, and a second lost race fails
+# the proof rather than passing it unexercised. The hold cannot be a release
+# file: the hook runs inside the box, which nothing on the host can write to
+# before it runs.
+proof_box_stop_while_creating_is_refused() {
+  echo "::group::box stop: a box still being created is refused, and the start finishes (#4279)"
+  local sc_seed sc_name sc_pid sc_rc sc_state sc_seen rc i sc_hold sc_try
+  sc_name="e2e-stop-creating"
+  for sc_try in 1 2; do
+  # The hold is the window in which the stop must land. A stop that the
+  # start's own finish beat is answered as a stop, which is correct; the
+  # second try holds the box longer, and a repeat of the race fails. Both
+  # holds stay under the 60 s default limit of an activation hook: a hook that
+  # sleeps for the whole limit fails the start it is meant to hold open.
+  if [ "$sc_try" -eq 1 ]; then sc_hold=20; else sc_hold=40; fi
+  sc_seed="$(hook_mktemp /tmp/mnlsc.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[defaults.session]\npackages = ["base", "coreutils"]\n'
+    printf '\n[[defaults.session.lifecycle_hooks]]\n'
+    printf 'description = "e2e slow activation"\n'
+    printf 'on_activate = { type = "inline", value = "sleep %s" }\n' "$sc_hold"
+  } > "$sc_seed/minimal.toml"
+  mkdir "$sc_seed/.git"
+  hook_allow "$sc_seed"
+
+  (cd "$sc_seed" && mnl session start --detach --no-input --name "$sc_name" \
+    </dev/null >"$WORK/stop-creating.start.out" 2>"$WORK/stop-creating.start.err") &
+  sc_pid=$!
+
+  # Wait for the box to be listed while it is still being created. The poll
+  # reads the list, not `min box show`: a `min box show` sent while the
+  # activation hook runs does not answer until the hook ends, so it would
+  # hold the stop back until the create is over.
+  sc_seen=""
+  for i in $(seq 1 600); do
+    sc_state="$(mnl box list --all -o json </dev/null 2>/dev/null \
+      | jq -r --arg n "$sc_name" '.[] | select(.name == $n) | .state // empty' 2>/dev/null || true)"
+    case "$sc_state" in
+      pending | materializing) sc_seen="$sc_state"; break ;;
+      running | stopped | exited) break ;;
+    esac
+    if ! kill -0 "$sc_pid" 2>/dev/null; then break; fi
+    sleep 0.2
+  done
+  if [ -z "$sc_seen" ]; then
+    # The poll never saw the create: its finish beat the first look, the
+    # same lost race as an accepted stop. Retry once with the longer hold.
+    if [ "$sc_try" -eq 1 ]; then
+      echo "box $sc_name was never listed as pending or materializing (last state '${sc_state:-<none>}'). Trying again with a 40s hold"
+      wait "$sc_pid" || true
+      mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$sc_seed"
+      continue
+    fi
+    echo "::error::box $sc_name was never listed as pending or materializing before its start ended (last state '${sc_state:-<none>}')"
+    wait "$sc_pid" || true
+    cat "$WORK/stop-creating.start.err" 2>/dev/null || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+
+  mnl box stop "$sc_name" </dev/null >"$WORK/stop-creating.stop.out" 2>"$WORK/stop-creating.stop.err"
+  rc=$?
+  if [ "$rc" -eq 0 ] && grep -q "Stopped $sc_name." "$WORK/stop-creating.stop.out"; then
+    # The stop was accepted. That is correct only if the create had already
+    # finished: then the box ends stopped, its stop is in its events, and the
+    # start does not bring it back. A box that runs after a Stopped line is
+    # the #4279 bug.
+    wait "$sc_pid" || true
+    sc_state="$(mnl box show "$sc_name" -o json </dev/null 2>/dev/null | jq -r '.state // empty' 2>/dev/null || true)"
+    if [ "$sc_state" != stopped ] \
+      || ! mnl box events "$sc_name" -o jsonl </dev/null >"$WORK/stop-creating.events" 2>"$WORK/stop-creating.events.err" \
+      || ! grep -q '"exited"' "$WORK/stop-creating.events"; then
+      echo "::error::'min box stop $sc_name' printed Stopped, but the box is '${sc_state:-<none>}' with no recorded stop (the #4279 bug)"
+      cat "$WORK/stop-creating.stop.out" "$WORK/stop-creating.events" "$WORK/stop-creating.events.err" 2>/dev/null || true
+      mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+      rm -rf "$sc_seed"
+      fail
+    fi
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    if [ "$sc_try" -eq 2 ]; then
+      echo "::error::the start of $sc_name finished before the stop reached it twice, even with a ${sc_hold}s hold, so the refusal was never exercised"
+      fail
+    fi
+    echo "the start of $sc_name finished before the stop reached it; the stop was a correct stop. Trying again with a 40s hold"
+    continue
+  fi
+  if [ "$rc" -ne 2 ] \
+    || grep -q "Stopped" "$WORK/stop-creating.stop.out" "$WORK/stop-creating.stop.err" \
+    || ! grep -q "is still being created, so it was not stopped" "$WORK/stop-creating.stop.err"; then
+    echo "::error::'min box stop $sc_name' of a $sc_seen box exited $rc (expected exit 2, a refusal that says the box is still being created, and no Stopped line)"
+    cat "$WORK/stop-creating.stop.out" "$WORK/stop-creating.stop.err" 2>/dev/null || true
+    wait "$sc_pid" || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  echo "box stop refused the $sc_seen box: $(head -n1 "$WORK/stop-creating.stop.err")"
+
+  wait "$sc_pid"
+  sc_rc=$?
+  if [ "$sc_rc" -ne 0 ] || ! grep -q "Started $sc_name" "$WORK/stop-creating.start.err"; then
+    echo "::error::the start of $sc_name exited $sc_rc after the refused stop (expected 0 and its Started line)"
+    cat "$WORK/stop-creating.start.err" 2>/dev/null || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  sc_state="$(mnl box show "$sc_name" -o json </dev/null 2>/dev/null | jq -r '.state // empty' 2>/dev/null || true)"
+  if [ "$sc_state" != running ]; then
+    echo "::error::box $sc_name is '${sc_state:-<none>}' after its start finished (expected running)"
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  if ! mnl box events "$sc_name" -o jsonl </dev/null >"$WORK/stop-creating.events" 2>"$WORK/stop-creating.events.err"; then
+    echo "::error::'min box events $sc_name' failed, so the proof cannot check that the refused stop wrote no ending"
+    cat "$WORK/stop-creating.events.err" 2>/dev/null || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  if grep -q '"exited"' "$WORK/stop-creating.events"; then
+    echo "::error::box $sc_name has an exited event, though the only stop was refused"
+    mnl box events "$sc_name" </dev/null 2>&1 || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+
+  if ! mnl box stop "$sc_name" </dev/null >"$WORK/stop-creating.stop2.out" 2>&1 \
+    || ! grep -q "Stopped $sc_name." "$WORK/stop-creating.stop2.out"; then
+    echo "::error::'min box stop $sc_name' of the running box failed"
+    cat "$WORK/stop-creating.stop2.out" 2>/dev/null || true
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  sc_state="$(mnl box show "$sc_name" -o json </dev/null 2>/dev/null | jq -r '.state // empty' 2>/dev/null || true)"
+  if [ "$sc_state" != stopped ]; then
+    echo "::error::box $sc_name is '${sc_state:-<none>}' after its stop (expected stopped)"
+    mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 || true
+    rm -rf "$sc_seed"
+    fail
+  fi
+  mnl box rm --force "$sc_name" </dev/null >/dev/null 2>&1 \
+    || { echo "::error::'min box rm --force $sc_name' failed"; rm -rf "$sc_seed"; fail; }
+  rm -rf "$sc_seed"
+  echo "box stop of a box still being created refused, and the start finished ($min_daemon) OK"
+  break
+  done
+  echo "::endgroup::"
+}
+
 # Task run parity: each action form and setting of a declared task, run
 # with `min task run`, gives the exit code, stdout and stderr written here.
 # The task's command is its box's first process: stdout is the command's
@@ -7780,6 +8439,24 @@ bash = "mkdir -p out && echo EXPORTED > out/e2e-p.txt"
 
 [[tasks.e2e-p-export.file_exports]]
 path = "out/e2e-p.txt"
+
+[tasks.e2e-p-export-git]
+bash = "mkdir -p .git/hooks site/sub && echo evil > .git/hooks/post-checkout && echo page > site/index.html && ln -sfn ../../.git site/sub/link"
+
+[[tasks.e2e-p-export-git.file_exports]]
+path = "site"
+
+[tasks.e2e-p-export-up]
+bash = "mkdir -p lk && echo a > lk/a.txt && ln -sfn .. lk/up"
+
+[[tasks.e2e-p-export-up.file_exports]]
+path = "lk"
+
+[tasks.e2e-p-export-abs]
+bash = "mkdir -p abs && echo a > abs/a.txt && ln -sfn /etc abs/etc"
+
+[[tasks.e2e-p-export-abs.file_exports]]
+path = "abs"
 
 [tasks.e2e-p-timeout]
 timeout = 1
@@ -7849,8 +8526,8 @@ EOF
     shift
     (cd "$tr_dir" && mnl task run "$@" <"${TP_STDIN:-/dev/null}" >"$WORK/tp.out" 2>"$WORK/tp.err")
     tp_rc=$?
-    tr_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/tp.err" | head -n1)"
-    tp_box="${tr_box#Kept box }"
+    tr_box="$(grep -oE '(Kept|·) box [A-Za-z0-9-]+' "$WORK/tp.err" | head -n1)"
+    tp_box="${tr_box##* box }"
     if [ -n "$tp_box" ]; then
       mnl box rm --force "$tp_box" </dev/null >/dev/null 2>&1 || true
     fi
@@ -7941,6 +8618,26 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
     || tp_fail "the file_exports path out/e2e-p.txt did not come back to the project"
   echo "task run parity e2e-p-export: file_exports OK"
 
+  # gominimal/minimal#4198: an export follows a link only inside its own
+  # folder and never into a `.git` folder, on every provider. Each task
+  # exits 0, so its refused export ends the run with 125, names why, and
+  # writes nothing on the host: not the box's git hooks, not a copy of the
+  # project, not the box's /etc. The box's file server may refuse to read
+  # /etc at all, so the last line names the export and no reason.
+  for tp_link in "git:site:it leads into a git folder." \
+    "up:lk:a link in it leads outside it." \
+    "abs:abs:"; do
+    tp_task="e2e-p-export-${tp_link%%:*}"
+    tp_path="${tp_link#*:}"; tp_path="${tp_path%%:*}"
+    rm -rf "${TP_DIR:?}/$tp_path"
+    tp_run "$TP_DIR" "$tp_task"
+    { [ "$tp_rc" = 125 ] \
+      && grep -qF "Export $tp_path was not copied: ${tp_link##*:}" "$WORK/tp.err" \
+      && [ ! -e "$TP_DIR/$tp_path" ]; } \
+      || tp_fail "$tp_task: a link out of the export's folder or into .git was not refused with exit 125, its line, and nothing written at $tp_path"
+    echo "task run parity $tp_task: the export's link refused, nothing written OK"
+  done
+
   printf 'piped-line\n' > "$WORK/tp.in"
   TP_STDIN="$WORK/tp.in"
   tp_expect 0 "piped-line" e2e-p-stdin
@@ -7995,7 +8692,7 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   echo "task run parity: argument refusal names the verb typed OK"
 
   # cmdcmd and an empty exec are refused with exit 3 before any box exists.
-  tp_ls_before="$(mnl ls 2>/dev/null | grep -c 'e2e-p-' || true)"
+  tp_ls_before="$(mnl ls -o wide 2>/dev/null | grep -c 'e2e-p-' || true)"
   tp_run "$TP_CMD_DIR" e2e-p-cmdcmd
   # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
   { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
@@ -8008,7 +8705,7 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
     && grep -qF 'Task e2e-p-empty has an empty `exec`' "$WORK/tp.err" \
     && grep -qF 'Set `exec` or `bash` for e2e-p-empty in minimal.toml.' "$WORK/tp.err"; } \
     || tp_fail "a task with an empty exec was not refused with exit 3 and the empty-exec text"
-  [ "$(mnl ls 2>/dev/null | grep -c 'e2e-p-' || true)" = "$tp_ls_before" ] \
+  [ "$(mnl ls -o wide 2>/dev/null | grep -c 'e2e-p-' || true)" = "$tp_ls_before" ] \
     || tp_fail "a refused task run left a box in 'min ls'"
   echo "task run parity: cmdcmd and empty exec refused before create OK"
 
@@ -8031,13 +8728,12 @@ fi
 # entry opens, and the host_ip box can. Then the task box's egress rules:
 # with no rules an own-IP task run reaches no external name (NET-074), and
 # a task whose entry declares `mode = "own_ip"` and one allowed name
-# reaches that name and not another. The own-IP and host_ip legs (the
-# task-run ones too: `min task run` refuses own_ip on a VM host) are
-# native-only: on a VM lane a task self-allocates a switch address the
-# host-side table holds no row for, so the egress gate drops its traffic
-# (NET-085, until NET-138 registers every box), and the listener is on the
-# CI host while every task runs in the guest. So a VM lane asserts nothing
-# here: it prints the known_gap line and no OK line. Own seeded project (the
+# reaches that name and not another. The own-IP and host_ip legs, the
+# task-run ones too, are native-only. The task runs here write no box
+# name, and on a VM host `min task run` refuses own_ip for a run with no
+# written name. The listener is on the CI host while every task runs in
+# the guest, so the loopback legs prove nothing there. So a VM lane
+# asserts nothing here: it prints the known_gap line and no OK line. Own seeded project (the
 # shared seed declares no tasks), switch-gated like the own-IP proofs above
 # (a task in an own-IP session needs the tap the switch carries):
 # MINVMD_GVPROXY_BIN on a VM lane, E2E_NATIVE_SWITCH on the native one.
@@ -8177,10 +8873,10 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   tn_rm_kept() {
     local tn_kept
     # The run names the box, or gives its id when it cannot read the name.
-    tn_kept="$(grep -Eo "Kept box (${2:-e2e-tn-loopback}-[0-9]+|[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12})" "$1" | head -n1)"
-    tn_kept="${tn_kept#Kept box }"
+    tn_kept="$(grep -Eo "(Kept|·) box (${2:-e2e-tn-loopback}-[0-9]+|[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12})" "$1" | head -n1)"
+    tn_kept="${tn_kept##* box }"
     if [ -z "$tn_kept" ]; then
-      echo "::warning::no 'Kept box' line in $1; the task-run box, if any, stays until teardown"
+      echo "::warning::no line naming the kept box in $1; the task-run box, if any, stays until teardown"
       return 0
     fi
     for _ in $(seq 1 20); do
@@ -8302,7 +8998,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   tn_own_proven=1
   else
-    known_gap task_network_inherits_session "own-IP/host_ip task legs on a VM lane: a task self-allocates a switch address the host-side table holds no row for, so the egress gate drops its traffic (NET-085, closed by NET-138); the host listener is also unreachable from the guest"
+    known_gap task_network_inherits_session "own-IP/host_ip task legs on a VM lane: these task runs write no box name, and min task run refuses own_ip on a VM host for a run with no written name; the host listener is also unreachable from the guest"
   fi
 
   kill "$TN_LISTENER_PID" 2>/dev/null || true
@@ -8436,6 +9132,203 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   else
     echo "project Box Type network proof INCOMPLETE (both verbs start the entry and its policy names the type's egress; enforcement unverified: example.com did not answer, skipped as weather)"
   fi
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# An attached `min box start` of a `[boxes.*]` entry reaches the box's shell
+# (gominimal/minimal#4277). The seed declares two entries of the built-in
+# `box` type, each with `pty_enabled = true`: `e2e-bsa` with no run
+# command, so its box runs its login shell on the terminal, and `e2e-bsx`
+# with `exec = "bash --noprofile -l"`, the shape the issue reported. Each
+# start runs on a REAL pty with no --detach, so it chains into the attach.
+# Before the fix that attach looked the box up among session boxes only,
+# and failed "No box named <id>" with exit 4. A marker the shell builds
+# with printf must come back through the terminal (the typed text never
+# holds it, so its echo cannot pass), the detach chord must end the attach
+# with exit 0, and the box must still be listed.
+proof_box_start_attaches_a_box_entry() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    not_run box_start_attaches_a_box_entry "python3 is not on PATH, and the attached start drives a real pty through scripts/e2e-attach-pty.py"
+  else
+  echo "::group::attached min box start of a [boxes.*] entry (#4277)"
+  local bsa_seed bsa_out bsa_sid bsa_entry
+  bsa_seed="$(hook_mktemp /tmp/mnlbsa.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[boxes.e2e-bsa]\npty_enabled = true\n'
+    printf '\n[boxes.e2e-bsx]\npty_enabled = true\nexec = "bash --noprofile -l"\n'
+  } > "$bsa_seed/minimal.toml"
+  mkdir "$bsa_seed/.git"
+  # $1: a box name. Prints the id of the box with that name, or nothing.
+  bsa_named_id() {
+    mnl box list --all -o json </dev/null | python3 -c 'import json, sys
+for row in json.load(sys.stdin):
+    if row.get("name") == sys.argv[1] and row.get("id"):
+        print(row["id"])' "$1"
+  }
+  bsa_cleanup() {
+    local name id
+    for name in e2e-bsa-run e2e-bsx-run; do
+      id="$(bsa_named_id "$name" 2>/dev/null || true)"
+      [ -n "$id" ] && { mnl box rm --force "$id" </dev/null >/dev/null 2>&1 || true; }
+    done
+    rm -rf "$bsa_seed"
+  }
+  for bsa_entry in e2e-bsa e2e-bsx; do
+    # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+    bsa_out="$(cd "$bsa_seed" && E2E_PTY_COMMANDS='printf "BOX_START_%s\n" ATTACHED_OK' \
+      E2E_PTY_DETACH=1 E2E_PTY_READY=BOX_START_ATTACHED_OK \
+      python3 "$ROOT/scripts/e2e-attach-pty.py" - \
+        min ${E2E_MINIMAL_ARGS:-} box start "$bsa_entry" --name "$bsa_entry-run" \
+        2>"$WORK/$bsa_entry.err")" || {
+      echo "::error::the attached 'min box start $bsa_entry' did not end with exit 0 (#4277)"
+      echo "--- transcript ---"; printf '%s\n' "$bsa_out"
+      echo "--- stderr ---"; cat "$WORK/$bsa_entry.err" 2>/dev/null || true
+      bsa_cleanup
+      fail
+    }
+    if [[ "$bsa_out" != *BOX_START_ATTACHED_OK* ]] || [[ "$bsa_out" == *"No box named"* ]]; then
+      echo "::error::the attached 'min box start $bsa_entry' did not reach the box's shell (#4277)"
+      echo "--- transcript ---"; printf '%s\n' "$bsa_out"
+      bsa_cleanup
+      fail
+    fi
+    bsa_sid="$(bsa_named_id "$bsa_entry-run" 2>/dev/null || true)"
+    if [ -z "$bsa_sid" ]; then
+      echo "::error::the box $bsa_entry-run is not listed after the attached start detached"
+      bsa_cleanup
+      fail
+    fi
+    echo "min box start $bsa_entry: attached to box $bsa_sid, its shell answered, and the detach left it listed"
+  done
+  bsa_cleanup
+  echo "attached min box start of a [boxes.*] entry OK (a plain entry and one with exec: each start attached to its box-type box, the shell answered, and the detach left the box listed)"
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# An exit that ends the box names how the box exited (gominimal/minimal#4278,
+# #4282). The seed declares `e2e-bxe`, a `[boxes.*]` entry whose run command
+# is a login bash on the box's terminal, the shape pc's RC3 runs reported.
+# Three attaches, each on a real pty, each leaving with `exit <code>`:
+#   1. an attached `min box start` that exits 7;
+#   2. `min box attach` to a box a `--detach` start made, that exits 3;
+#   3. `min box attach` again, which starts that exited box anew, and exits 0;
+#   4. an attached `min session start` of `e2e-bxs`, a session entry with a
+#      file export, whose shell writes the file and exits 0 (#4190).
+# Each must end with exit 0, print "<box> exited with code <code>." on the
+# terminal, never "which is still running", and leave the box listed as
+# exited with that code at once, not after the record's lag. The fourth
+# must also copy the exported file to the project, with its content.
+proof_box_exit_names_the_exit() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    not_run box_exit_names_the_exit "python3 is not on PATH, and the attaches drive a real pty through scripts/e2e-attach-pty.py"
+  else
+  echo "::group::an exit that ends the box names its code (#4278, #4282)"
+  local bxe_seed
+  bxe_seed="$(hook_mktemp /tmp/mnlbxe.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[boxes.e2e-bxe]\npty_enabled = true\nexec = "bash --noprofile -l"\n'
+    printf '\n[sessions.e2e-bxs]\nfile_exports = ["e2e-bxe-notes.md"]\n'
+  } > "$bxe_seed/minimal.toml"
+  mkdir "$bxe_seed/.git"
+  # $1: a box name. Prints "<id> <state> <exit_code>" for the box with that
+  # name, or nothing.
+  bxe_row() {
+    mnl box list --all -o json </dev/null | python3 -c 'import json, sys
+for row in json.load(sys.stdin):
+    if row.get("name") == sys.argv[1] and row.get("id"):
+        print(row["id"], row.get("state"), row.get("exit_code"))' "$1"
+  }
+  bxe_cleanup() {
+    local name row
+    for name in e2e-bxe-a e2e-bxe-b e2e-bxs-a; do
+      row="$(bxe_row "$name" 2>/dev/null || true)"
+      [ -n "$row" ] && { mnl box rm --force "${row%% *}" </dev/null >/dev/null 2>&1 || true; }
+    done
+    rm -rf "$bxe_seed"
+  }
+  # Lines the next attach's shell runs before its exit, if any.
+  bxe_before_exit=""
+  # $1: a step's name. $2: the box. $3: the code its shell exits with.
+  # The rest: the command to run on the pty. Sets bxe_out to the transcript.
+  bxe_attach_exits() {
+    local step="$1" box="$2" code="$3" out row
+    shift 3
+    # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+    out="$(cd "$bxe_seed" && E2E_PTY_COMMANDS="printf \"BXE_%s\\n\" READY${bxe_before_exit:+
+$bxe_before_exit}
+exit $code" python3 "$ROOT/scripts/e2e-attach-pty.py" - "$@" 2>"$WORK/bxe-$step.err")" || {
+      echo "::error::$step: the attach did not end with exit 0 when the box's shell exited with $code"
+      echo "--- transcript ---"; printf '%s\n' "$out"
+      echo "--- stderr ---"; cat "$WORK/bxe-$step.err" 2>/dev/null || true
+      bxe_cleanup
+      fail
+    }
+    if [[ "$out" != *BXE_READY* ]]; then
+      echo "::error::$step: the attach did not reach the box's shell"
+      echo "--- transcript ---"; printf '%s\n' "$out"
+      bxe_cleanup
+      fail
+    fi
+    if [[ "$out" != *"$box exited with code $code."* ]] || [[ "$out" == *"still running"* ]]; then
+      echo "::error::$step: the attach did not say '$box exited with code $code.' (#4278, #4282)"
+      echo "--- transcript ---"; printf '%s\n' "$out"
+      bxe_cleanup
+      fail
+    fi
+    row="$(bxe_row "$box" 2>/dev/null || true)"
+    if [ "${row#* }" != "exited $code" ]; then
+      echo "::error::$step: right after the attach, $box lists as '${row#* }', want 'exited $code'"
+      bxe_cleanup
+      fail
+    fi
+    bxe_out="$out"
+    echo "$step: '$box exited with code $code.' printed, the attach exited 0, and $box lists as exited $code"
+  }
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  bxe_attach_exits "attached start" e2e-bxe-a 7 \
+    min ${E2E_MINIMAL_ARGS:-} box start e2e-bxe --name e2e-bxe-a
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  (cd "$bxe_seed" && mnl box start e2e-bxe --name e2e-bxe-b --detach </dev/null >"$WORK/bxe-detach.out" 2>&1) || {
+    echo "::error::'min box start e2e-bxe --detach' failed"
+    cat "$WORK/bxe-detach.out" 2>/dev/null || true
+    bxe_cleanup
+    fail
+  }
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  bxe_attach_exits "attach after a detached start" e2e-bxe-b 3 \
+    min ${E2E_MINIMAL_ARGS:-} box attach e2e-bxe-b
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  bxe_attach_exits "attach that starts the exited box again" e2e-bxe-b 0 \
+    min ${E2E_MINIMAL_ARGS:-} box attach e2e-bxe-b
+  # #4190: the attach that saw the box end copies its export. The shell
+  # builds the content with printf, so the typed text never holds it.
+  rm -f "$bxe_seed/e2e-bxe-notes.md"
+  bxe_before_exit="printf 'NOTES_%s\\n' COPIED > e2e-bxe-notes.md"
+  # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+  bxe_attach_exits "attached session start with a file export" e2e-bxs-a 0 \
+    min ${E2E_MINIMAL_ARGS:-} session start e2e-bxs --name e2e-bxs-a
+  bxe_before_exit=""
+  if [ "$(cat "$bxe_seed/e2e-bxe-notes.md" 2>/dev/null)" != NOTES_COPIED ] \
+    || [[ "$bxe_out" != *"copied e2e-bxe-notes.md"* ]]; then
+    echo "::error::the attached exit did not copy e2e-bxe-notes.md to the project with its content (#4190)"
+    echo "--- transcript ---"; printf '%s\n' "$bxe_out"
+    echo "--- the project's file ---"; cat "$bxe_seed/e2e-bxe-notes.md" 2>/dev/null || echo "(absent)"
+    bxe_cleanup
+    fail
+  fi
+  echo "attached session start with a file export: 'copied e2e-bxe-notes.md' printed, and the file reached the project with its content"
+  bxe_cleanup
+  echo "an exit that ends the box names its code OK (an attached start, an attach after a detached start, an attach that starts the exited box again, and an attached session start: each printed the box's exit code, exited 0, and left the box listed as exited; the session's export reached the project)"
   echo "::endgroup::"
   fi
 fi
@@ -9495,7 +10388,7 @@ fi
 # And the daemon must come back: the next command autospawns a fresh one rather
 # than hanging on (or erroring against) the one just stopped — the user-visible
 # half of #730.
-mnl ls >/dev/null 2>&1 \
+mnl ls -o wide >/dev/null 2>&1 \
   || { echo "::error::'minimal ls' after 'minimal stop' did not restart the daemon"; fail; }
 
 # The hooks staged before the stop must have survived it. This daemon never
@@ -9672,14 +10565,12 @@ proof_local_range_reserved_by_privileged_step() {
   # command runs (the same warm the native-resolution proof uses).
   range_port=""
   for _ in $(seq 1 40); do
-    range_port="$(mnl ls 2>/dev/null \
-      | sed -n 's/^DNS SERVICE: *listening on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    range_port="$(warm_dns_port mnl)"
     [ -n "$range_port" ] && break
     sleep 0.25
   done
   if [ -z "$range_port" ]; then
-    echo "::error::the daemon's zone answerer never came up (no DNS SERVICE line in min ls)"
+    echo "::error::the daemon's zone answerer never came up (min host show names no address that answers box names)"
     fail
   fi
 
@@ -9882,8 +10773,11 @@ proof_local_range_reserved_by_privileged_step() {
     fail
   fi
   # The range is present and the box is off the interim, so its ports
-  # answer at its own address: the host line reads the own-address form.
-  if ! grep -qF -- "names: $RANGE_NAME-2.min.internal opens at its name on this machine" "$range2_err"; then
+  # answer at its own address: the result line names the address and no
+  # line under it names the proxy as the path (NET-142).
+  range2_opens="$(start_names_line "$range2_err" "$RANGE_NAME-2")"
+  if ! grep -qF -- "Started $RANGE_NAME-2  session · $RANGE_NAME-2.min.internal" "$range2_err" \
+    || case "$range2_opens" in *"HTTP proxy"*|*"resolves on this machine"*|*"not serving"*) true ;; *) false ;; esac; then
     echo "::error::a session started after the range step does not say its box opens at its name on this machine (the host probe must read present, and the box must be off the 127.0.0.1 interim)"
     echo "--- second activate stderr ---"; cat "$range2_err" 2>/dev/null || true
     fail
@@ -10262,9 +11156,7 @@ proof_native_resolution_without_proxy_env() {
   # degradation is this same race, read from the other end).
   native_port=""
   for _ in $(seq 1 40); do
-    native_port="$(mnl ls 2>/dev/null \
-      | sed -n 's/^DNS SERVICE: *listening on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    native_port="$(warm_dns_port mnl)"
     [ -n "$native_port" ] && break
     sleep 0.25
   done
@@ -10277,7 +11169,7 @@ proof_native_resolution_without_proxy_env() {
       echo "::endgroup::"
       return 0
     fi
-    echo "::error::the daemon's zone answerer never came up (no DNS SERVICE line in min ls)"
+    echo "::error::the daemon's zone answerer never came up (min host show names no address that answers box names)"
     fail
   fi
 
@@ -10585,9 +11477,8 @@ proof_native_resolution_without_proxy_env() {
 #   * `min ls` names the VM host daemon as the zone's answerer (NET-138): on
 #     a VM-backed host the zone is the host's to answer, the guest daemon
 #     starts no answerer, and the CLI reads the host answerer's state from
-#     minvmd's control socket — never through the guest — and prints the
-#     DNS SERVICE line from it: the VM host daemon answering this VM's
-#     box names, or another VM host daemon answering them.
+#     minvmd's control socket — never through the guest — and `min host
+#     show` prints the address that answers this VM's box names from it.
 #   * The VM host daemon's answerer answers real zone names on the host, and
 #     dig reads the wire a host resolver would, at the port the answerer's
 #     own start record names — the listener it holds, or the machine's
@@ -10641,24 +11532,25 @@ proof_native_resolution_from_host_answerer_on_vm_host() {
   # an export, and `minvmd` is the daemon's crate, so the CLI's own stdout
   # stays quiet.
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true # a standalone run has no daemon yet
-  if ! RUST_LOG="warn,minvmd=info" mnl ls >/dev/null 2>&1; then
+  if ! RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>&1; then
     echo "::error::'min ls' could not bring this VM lane's daemon up (the host answerer serves beside it)"
     fail
   fi
 
-  # NET-138, the host half as the CLI surfaces it: `min ls` reads the
+  # NET-138, the host half as the CLI surfaces it: `min host show` reads the
   # answerer's state from the VM host daemon's control socket and names the
-  # zone's answerer — the in-VM daemon owns none. Capture-then-grep, never
-  # `mnl ls | grep`: grep's early exit SIGPIPEs the CLI.
-  host_answerer_ls="$(mnl ls 2>/dev/null || true)"
+  # address that answers the zone — the in-VM daemon owns none.
+  # Capture-then-grep, never `mnl host show | grep`: grep's early exit
+  # SIGPIPEs the CLI.
+  host_answerer_ls="$(mnl host show "$E2E_HOST" 2>/dev/null || true)"
   if ! printf '%s\n' "$host_answerer_ls" \
-      | grep -qE -- "DNS SERVICE: +(this VM's host daemon answers its|another VM host daemon answers this VM's) box names on 127\.0\.0\.1:"; then
-    echo "::error::min ls does not name the VM host daemon as the zone's answerer — the line the CLI reads from minvmd's control socket is missing"
-    echo "--- min ls ---"; printf '%s\n' "$host_answerer_ls"
+      | grep -qE -- "^ *Box names +<box>\.min\.internal, answered on 127\.0\.0\.1:[0-9]+"; then
+    echo "::error::min host show $E2E_HOST does not name the address that answers box names — the line the CLI reads from minvmd's control socket is missing"
+    echo "--- min host show ---"; printf '%s\n' "$host_answerer_ls"
     fail
   fi
-  echo "min ls names the VM host daemon as the zone's answerer (NET-138):"
-  printf '%s\n' "$host_answerer_ls" | grep -- 'DNS SERVICE' | sed 's/^/  /'
+  echo "min host show names the VM host daemon's answerer (NET-138):"
+  printf '%s\n' "$host_answerer_ls" | grep -- 'Box names' | sed 's/^/  /'
 
   # The VM host daemon's own log candidates, newest first: the answerer is a
   # host process, so its start record sits beside the daemon's in minvmd's
@@ -10934,7 +11826,7 @@ for row in json.load(open(sys.argv[1])):
       if [ "$ha_status" != NOERROR ] || [ -n "$ha_addr" ]; then
         echo "::error::without the reserved range the host-address box $ha_name.min.internal must answer NODATA (NOERROR, no address); got status '${ha_status:-no reply}' and address '${ha_addr:-none}'"
         echo "--- dig ---"; printf '%s\n' "$ha_reply"
-        echo "--- min ls ---"; mnl ls 2>&1 || true
+        echo "--- min ls ---"; mnl ls -o wide 2>&1 || true
         fail
       fi
       echo "$ha_name.min.internal answers NODATA: the node's binds are not mirrored without the reserved range"
@@ -10955,7 +11847,7 @@ for row in json.load(open(sys.argv[1])):
       echo "::error::the host-address box $ha_name.min.internal answers no address at 127.0.0.1:$host_answerer_port after 30 s"
       echo "--- dig (comments) ---"
       dig +time=2 +tries=1 "@127.0.0.1" -p "$host_answerer_port" "$ha_name.min.internal" A 2>&1 || true
-      echo "--- min ls ---"; mnl ls 2>&1 || true
+      echo "--- min ls ---"; mnl ls -o wide 2>&1 || true
       fail
     fi
     case "$ha_addr" in
@@ -10989,7 +11881,7 @@ for row in json.load(open(sys.argv[1])):
     if [ "$ha_body" != "$ha_name" ]; then
       echo "::error::http://$ha_name.min.internal:$ha_port/ at the node's address $ha_node did not open $ha_name's page with no proxy setting (got: '${ha_body}')"
       echo "--- curl stderr ---"; cat "$WORK/answerer-ha-curl.err" 2>/dev/null || true
-      echo "--- min ls ---"; mnl ls 2>&1 || true
+      echo "--- min ls ---"; mnl ls -o wide 2>&1 || true
       fail
     fi
     echo "http://$ha_name.min.internal:$ha_port/ opens $ha_name's page at $ha_node with no proxy setting"
@@ -11045,7 +11937,7 @@ proof_host_address_names_and_host_alias() {
   }
   han_fail() {
     han_print_logs
-    echo "--- min ls ---"; mnl ls 2>&1 || true
+    echo "--- min ls ---"; mnl ls -o wide 2>&1 || true
     mnl box rm --force "$han_name" >/dev/null 2>&1 || true
     fail
   }
@@ -11059,24 +11951,23 @@ proof_host_address_names_and_host_alias() {
     # warn. Take the VM down and let the one command that autospawns it carry
     # minvmd at info, as the answerer case does.
     mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
-    if ! RUST_LOG="warn,minvmd=info" mnl ls >/dev/null 2>&1; then
+    if ! RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>&1; then
       echo "::error::'min ls' could not bring this VM lane's daemon up"
       fail
     fi
     han_dns_port=""
     for _ in $(seq 1 40); do
-      han_ls="$(mnl ls 2>/dev/null || true)"
-      han_dns_port="$(printf '%s\n' "$han_ls" | grep -- 'DNS SERVICE' \
-        | sed -n 's/.*box names on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+      han_ls="$(mnl host show "$E2E_HOST" 2>/dev/null || true)"
+      han_dns_port="$(warm_dns_port mnl)"
       [ -n "$han_dns_port" ] && break
       sleep 0.5
     done
     if [ -z "$han_dns_port" ]; then
-      echo "::error::min ls names no answerer port on 127.0.0.1 for this VM's box names"
-      echo "--- min ls ---"; printf '%s\n' "${han_ls:-}"
+      echo "::error::min host show names no answerer port on 127.0.0.1 for this VM's box names"
+      echo "--- min host show ---"; printf '%s\n' "${han_ls:-}"
       fail
     fi
-    echo "answerer: 127.0.0.1:$han_dns_port (from min ls)"
+    echo "answerer: 127.0.0.1:$han_dns_port (from min host show)"
     # The node's binds are mirrored only while the host carries the reserved
     # range: all of 127/8 on Linux, and on macOS only after
     # `min finalize-install` aliased it onto lo0.
@@ -11436,9 +12327,7 @@ proof_box_name_resolves_natively_without_proxy() {
   # it cannot race the listener the daemon spawns beside it.
   bn_port=""
   for _ in $(seq 1 40); do
-    bn_port="$(bn_warm ls 2>/dev/null \
-      | sed -n 's/^DNS SERVICE: *listening on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    bn_port="$(warm_dns_port bn_warm)"
     [ -n "$bn_port" ] && break
     sleep 0.25
   done
@@ -11452,7 +12341,7 @@ proof_box_name_resolves_natively_without_proxy() {
       echo "::endgroup::"
       return 0
     fi
-    echo "::error::the daemon's zone answerer never came up (no DNS SERVICE line in min ls)"
+    echo "::error::the daemon's zone answerer never came up (min host show names no address that answers box names)"
     fail
   fi
 
@@ -11475,8 +12364,8 @@ proof_box_name_resolves_natively_without_proxy() {
   # The surface the activation reports — printed, not asserted: before the
   # advisory's command runs it is the proxy's surface, and the verdict the
   # command is about to move is the second box's to report (NET-018).
-  bn_surface="$(grep -F -- 'names: ' "$bn_err" 2>/dev/null | head -n1 || true)"
-  echo "activate reported the surface: ${bn_surface:-<none>}"
+  bn_surface="$(start_names_line "$bn_err" "$BN_WEB_NAME")"
+  echo "activate reported the surface: ${bn_surface:-<the address alone>}"
 
   # Polls the pair of records that own a box's address — the finalize lease
   # and the name registration — into bn_box_ip / bn_box_reg, asserting both:
@@ -11640,7 +12529,7 @@ proof_box_name_resolves_natively_without_proxy() {
   bn_degrade() {
     echo "::warning::box names resolving natively SKIPPED — $1"
     bn_second_box
-    echo "--- min ls ---"; mnl ls 2>&1 || true
+    echo "--- min ls ---"; mnl ls -o wide 2>&1 || true
     mnl box rm --force "$bn_api_sid" >/dev/null 2>&1 || true
     bn_release_record "$BN_API_NAME" "$bn_api_ip"
     mnl box rm --force "$bn_sid" >/dev/null 2>&1 || true
@@ -11762,23 +12651,23 @@ proof_box_name_resolves_natively_without_proxy() {
   # ---- NET-018: the second box's activate reports the verdict -------------
   bn_second_box
   # The box publishes at its own leased address (asserted below), so its
-  # host line reads the own-address form, never the 127.0.0.1 fallback form.
-  bn_api_surface="$(grep -F -- 'opens at its name on this machine' \
+  # result line names the address and no line under it names the proxy or
+  # the 127.0.0.1 fallback form: the name opens at its address (NET-142).
+  bn_api_surface="$(grep -F -- "Started $BN_API_NAME  session · $BN_API_NAME.min.internal" \
     "$bn_api_err" 2>/dev/null | head -n1 || true)"
   if [ -z "$bn_api_surface" ]; then
-    echo "::error::the second box's activate does not say its box opens at its name on this machine (NET-018) — the command ran, so the verdict must have moved"
+    echo "::error::the second box's activate does not name the box and its address on its result line (NET-142)"
     echo "--- activate stderr ---"; cat "$bn_api_err" 2>/dev/null || true
     fail
   fi
-  echo "activate reported the surface (NET-018): $bn_api_surface"
-  # The activate line is the one host line, naming the box (NET-142). That
-  # the hostname proxy still serves beside native DNS (NET-019) is `min
-  # ls`'s to say, on its BOX NAMES row, asserted below.
-  case "$bn_api_surface" in
-    "names: $BN_API_NAME.min.internal opens at its name on this machine"*) ;;
-    *)
-      echo "::error::the second box's activate line is not the one host line naming the box (NET-142)"
-      echo "--- surface line ---"; printf '%s\n' "$bn_api_surface"
+  bn_api_opens="$(start_names_line "$bn_api_err" "$BN_API_NAME")"
+  echo "activate reported the surface (NET-018): $bn_api_surface${bn_api_opens:+ / $bn_api_opens}"
+  # That the hostname proxy still serves beside native DNS (NET-019) is
+  # `min ls`'s to say, on its `Box names:` line, asserted below.
+  case "$bn_api_opens" in
+    *"HTTP proxy"*|*"resolves on this machine"*|*"not serving"*)
+      echo "::error::the second box's activate does not say its box opens at its name on this machine (NET-018) — the command ran, so the verdict must have moved"
+      echo "--- activate stderr ---"; cat "$bn_api_err" 2>/dev/null || true
       fail
       ;;
   esac
@@ -11855,29 +12744,28 @@ proof_box_name_resolves_natively_without_proxy() {
   bn_expose_record "$BN_API_NAME" "$bn_api_ip"
 
   # ---- NET-018/NET-019: what `min ls` reports beside the live boxes -------
-  bn_ls="$(mnl ls 2>&1 || true)"
+  bn_ls="$(mnl ls -o wide 2>&1 || true)"
   echo "--- min ls ---"; printf '%s\n' "$bn_ls"
-  bn_surface_line="$(printf '%s\n' "$bn_ls" | grep -F -- 'BOX NAMES:' | head -n1 || true)"
-  # Both boxes stand at their own addresses, so no box is on the fallback
-  # and the row reads the own-address form, as the activate line did.
+  bn_surface_line="$(ls_box_names_line "$bn_ls")"
+  # The host resolves box names natively, so the line names the DNS service
+  # that answers them, as the activate line did.
   case "$bn_surface_line" in
-    *"<box>.min.internal opens at its name on this machine"*) ;;
+    *"<box>.min.internal through the DNS service on 127.0.0.1:"*) ;;
     *)
-      echo "::error::min ls's BOX NAMES line does not say box names open at their names on this machine (NET-018)"
-      echo "--- BOX NAMES line ---"; printf '%s\n' "$bn_surface_line"
+      echo "::error::min ls's Box names line does not say box names resolve through the DNS service on this machine (NET-018)"
+      echo "--- Box names line ---"; printf '%s\n' "$bn_surface_line"
       fail
       ;;
   esac
   case "$bn_surface_line" in
-    *"the HTTP proxy at 127.0.0.1:"*) ;;
+    *"the HTTP proxy on 127.0.0.1:"*) ;;
     *)
-      echo "::error::min ls's BOX NAMES line does not name the HTTP proxy that still serves (NET-019)"
-      echo "--- BOX NAMES line ---"; printf '%s\n' "$bn_surface_line"
+      echo "::error::min ls's Box names line does not name the HTTP proxy that still serves (NET-019)"
+      echo "--- Box names line ---"; printf '%s\n' "$bn_surface_line"
       fail
       ;;
   esac
-  bn_proxy_port="$(printf '%s\n' "$bn_ls" \
-    | sed -n 's/^HOSTNAME PROXY: *listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+  bn_proxy_port="$(ls_proxy_ports "$bn_ls" | awk '{ print $1 }')"
   if [ -z "$bn_proxy_port" ]; then
     echo "::error::min ls did not name the port the hostname proxy listens on"
     fail
@@ -12282,6 +13170,21 @@ for row in json.load(open(sys.argv[1])):
     asr_dump_log "$ASR_STATE2_DIR"
     fail
   }
+  # The port `min host show` names answers the box's name with the box's
+  # own address, as `min box show -o json` reports it: Minimal's DNS answers
+  # there, not another program that holds the port.
+  asr_expect_box_address() {
+    # $1: the CLI function. $2: the box id. $3: the box's name.
+    local addr
+    addr="$("$1" box show "$2" -o json 2>/dev/null | python3 -c '
+import json, sys
+print(json.load(sys.stdin).get("loopback_address") or "")' 2>/dev/null || true)"
+    if [ -z "$addr" ]; then
+      echo "::error::min box show $2 -o json reports no loopback_address for $3, so no answer can be checked against it"
+      fail
+    fi
+    asr_expect_a "$3" "$addr"
+  }
   asr_expect_nx() {
     # $1: name.
     local _i reply=""
@@ -12331,7 +13234,7 @@ for row in json.load(open(sys.argv[1])):
     # $1: which daemon, for the error.
     local _i
     for _i in 1 2 3; do
-      if RUST_LOG="warn,minvmd=info" mnl ls >/dev/null 2>"$WORK/asr-up.err"; then
+      if RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>"$WORK/asr-up.err"; then
         return 0
       fi
       sleep 2
@@ -12538,53 +13441,55 @@ for row in json.load(open(sys.argv[1])):
   fi
   echo "  node A released the port and publishes to the manager-held service over $asr_channel"
   asr_expect_a e2e-asr-a.min.internal "$asr_a_ip"
-  # The hook probe's own answer, as `min ls` prints it: Minimal's DNS
-  # service answers this VM's box names. Capture-then-grep (grep's early
-  # exit would SIGPIPE the CLI).
+  # The hook probe's own answer, as `min host show` prints it: the service
+  # answers this VM's box names on the hook port. Capture-then-grep (grep's
+  # early exit would SIGPIPE the CLI).
   local asr_ls=""
   for _ in $(seq 1 20); do
-    asr_ls="$(mnl ls 2>/dev/null || true)"
+    asr_ls="$(mnl host show "$E2E_HOST" 2>/dev/null || true)"
     case "$asr_ls" in
-      *"Minimal's DNS service answers this VM's box names on 127.0.0.1:"*) break ;;
+      *"answered on 127.0.0.1:$asr_port"*) break ;;
     esac
     sleep 0.5
   done
   case "$asr_ls" in
-    *"Minimal's DNS service answers this VM's box names on 127.0.0.1:"*)
-      printf '%s\n' "$asr_ls" | grep -F -- 'DNS SERVICE' | sed 's/^/  /'
+    *"answered on 127.0.0.1:$asr_port"*)
+      printf '%s\n' "$asr_ls" | grep -F -- 'Box names' | sed 's/^/  /'
       ;;
     *)
-      echo "::error::min ls does not say Minimal's DNS service answers this VM's box names after the handover"
-      echo "--- min ls ---"; printf '%s\n' "$asr_ls"
+      echo "::error::min host show does not say 127.0.0.1:$asr_port answers this VM's box names after the handover"
+      echo "--- min host show ---"; printf '%s\n' "$asr_ls"
       fail
       ;;
   esac
+  asr_expect_box_address mnl "$asr_a_sid" e2e-asr-a.min.internal
 
   # ---- 3. node B follows the handover onto the service ----------------------
   # B's connection to A's interim closed with the release; with the marker
   # now present it reconnects to the machine-global channel only. Its own
-  # `min ls` says so: the start info line names the first answerer only, so
-  # the re-publish is read from B's status, not its log.
+  # `min host show` says so: the start info line names the first answerer
+  # only, so the re-publish is read from B's status, not its log.
   local asr_b_ls=""
   for _ in $(seq 1 60); do
-    asr_b_ls="$(mnl2 ls 2>/dev/null || true)"
+    asr_b_ls="$(mnl2 host show "$E2E_HOST" 2>/dev/null || true)"
     case "$asr_b_ls" in
-      *"Minimal's DNS service answers this VM's box names on 127.0.0.1:"*) break ;;
+      *"answered on 127.0.0.1:$asr_port"*) break ;;
     esac
     sleep 0.5
   done
   case "$asr_b_ls" in
-    *"Minimal's DNS service answers this VM's box names on 127.0.0.1:"*)
+    *"answered on 127.0.0.1:$asr_port"*)
       echo "  node B re-published to the manager-held service after the handover"
-      printf '%s\n' "$asr_b_ls" | grep -F -- 'DNS SERVICE' | sed 's/^/  /'
+      printf '%s\n' "$asr_b_ls" | grep -F -- 'Box names' | sed 's/^/  /'
       ;;
     *)
       echo "::error::node B never re-published to the manager-held answerer service after the handover"
-      echo "--- min ls (node B) ---"; printf '%s\n' "$asr_b_ls"
+      echo "--- min host show (node B) ---"; printf '%s\n' "$asr_b_ls"
       asr_dump_log "$ASR_STATE2_DIR"
       fail
       ;;
   esac
+  asr_expect_box_address mnl2 "$asr_b_sid" e2e-asr-b.min.internal
   if [ "$(asr_count "$ASR_STATE2_DIR" 'holds the host loopback')" != 0 ]; then
     echo "::error::node B hosted the answerer itself"
     asr_dump_log "$ASR_STATE2_DIR"
@@ -12861,7 +13766,7 @@ proof_native_answerer_survives_session_stop() {
     # $1: the CLI function. $2: which node, for the error.
     local _i
     for _i in 1 2 3; do
-      if RUST_LOG="$nasr_log_filter" "$1" ls >/dev/null 2>"$WORK/nasr-up.err"; then
+      if RUST_LOG="$nasr_log_filter" "$1" ls -o wide >/dev/null 2>"$WORK/nasr-up.err"; then
         return 0
       fi
       sleep 2
@@ -13205,7 +14110,7 @@ proof_native_names_answer_on_time() {
   nnat_hosts_before="$(nnat_count 'holds the host loopback answerer port itself')"
   native_switch_daemon
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
-  if ! RUST_LOG="$nnat_log_filter" mnl ls >/dev/null 2>"$WORK/nnat-up.err"; then
+  if ! RUST_LOG="$nnat_log_filter" mnl ls -o wide >/dev/null 2>"$WORK/nnat-up.err"; then
     echo "::error::'min ls' could not bring the daemon up"
     cat "$WORK/nnat-up.err" 2>/dev/null || true
     fail
@@ -13437,7 +14342,8 @@ proof_native_names_answer_on_time() {
 #      up pinned to that port (--hostname-proxy-port), and both activate
 #      and `min ls` must say what failed, whose fault it is, and what
 #      clears it — the daemon's bind report, remedy included — once each:
-#      activate on its `names:` line, `min ls` on its HOSTNAME PROXY row.
+#      activate on the line under its result line, `min ls` on its
+#      warning line on stderr.
 #   B. Recovery without a restart (NET-021, NET-022). Free the port; the
 #      daemon's own retry loop binds it, `min ls` stops naming the cause and
 #      prints the listening line on the SAME daemon process — asserted
@@ -13627,7 +14533,7 @@ s.close()' "$1"
 
   # ---- the VM branch: only beat C exists there ----------------------------
   if [ "$min_daemon" = minvmd ]; then
-    mnl ls >/dev/null 2>&1 || true # a standalone run: make sure the VM is up
+    mnl ls -o wide >/dev/null 2>&1 || true # a standalone run: make sure the VM is up
     RECOVER_SWITCH_SOCK="$XDG_STATE_HOME/minimal/providers/local-minvmd0/gvproxy-switch.sock"
     for _ in $(seq 1 120); do
       [ -S "$RECOVER_SWITCH_SOCK" ] && break
@@ -13768,21 +14674,22 @@ while True:
          fail; }
   recover_sid="$(printf '%s\n' "$recover_sid" | tail -n1 | tr -d '\r')"
 
-  # NET-020: activate prints the cause once, on its `names:` line, in place
-  # of the line's resolution clause. No warning line of its own.
+  # NET-020: activate prints the cause once, on the line under its result
+  # line, in place of how the name opens (NET-142). No warning line of its
+  # own.
   recover_activate_err="$(cat "$WORK/recover-activate.err" 2>/dev/null || true)"
-  recover_names_line="$(grep -F -- 'names: ' "$WORK/recover-activate.err" 2>/dev/null | head -n1 || true)"
+  recover_names_line="$(start_names_line "$WORK/recover-activate.err" e2e-recover)"
   case "$recover_names_line" in
-    "names: "*": the hostname proxy is not serving: "*"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*) ;;
+    "the hostname proxy is not serving: "*"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*) ;;
     *)
-      echo "::error::activate against the held port did not name the reason and the remedy on its names: line (NET-020)"
+      echo "::error::activate against the held port did not name the reason and the remedy on the line under its result line (NET-020)"
       echo "--- activate stderr ---"; cat "$WORK/recover-activate.err" 2>/dev/null || true
       fail
       ;;
   esac
   case "$recover_activate_err" in
     *"warning: the hostname proxy is not serving"*)
-      echo "::error::activate printed the old stderr warning line beside its names: line (NET-020)"
+      echo "::error::activate printed the old stderr warning line beside its result line (NET-020)"
       echo "--- activate stderr ---"; printf '%s\n' "$recover_activate_err"
       fail
       ;;
@@ -13795,23 +14702,32 @@ while True:
   fi
   echo "activate named the cause once:"; printf '%s\n' "$recover_names_line" | sed 's/^/  /'
 
-  # NET-020: `min ls` prints the cause on its HOSTNAME PROXY row, on stdout,
-  # and nothing about it on stderr.
-  recover_ls_out="$(mnl ls 2>"$WORK/recover-ls.err")"
-  recover_proxy_row="$(printf '%s\n' "$recover_ls_out" | grep -F -- 'HOSTNAME PROXY:' \
-    | grep -F -- 'not serving' | head -n1 || true)"
+  # NET-020: `min ls` prints the cause once, as the warning line on stderr
+  # above the list, and its `Box names:` line names no proxy that does not
+  # serve.
+  recover_ls_out="$(mnl ls -o wide 2>"$WORK/recover-ls.err")"
+  recover_proxy_row="$(grep -E -- "hostname proxy( is not serving|: it isn't serving)" \
+    "$WORK/recover-ls.err" 2>/dev/null | head -n1 || true)"
   case "$recover_proxy_row" in
-    "HOSTNAME PROXY:  the hostname proxy is not serving: "*"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*"Minimal retries on its own. Run \`min ls\` again to check.") ;;
+    *"could not bind 127.0.0.1:$RECOVER_PIN"*"Remedy: free the listen address"*) ;;
     *)
-      echo "::error::min ls against the held port did not name the reason and the remedy on its HOSTNAME PROXY row (NET-020)"
+      echo "::error::min ls against the held port did not name the reason and the remedy on its warning line (NET-020)"
       echo "--- min ls stdout ---"; printf '%s\n' "$recover_ls_out"
       echo "--- min ls stderr ---"; cat "$WORK/recover-ls.err" 2>/dev/null || true
       fail
       ;;
   esac
-  if grep -F -q -- 'the hostname proxy is not serving' "$WORK/recover-ls.err" 2>/dev/null; then
-    echo "::error::min ls printed the hostname proxy's cause on stderr as well as on its HOSTNAME PROXY row (NET-020)"
+  recover_cause_count="$(grep -c -F -- "could not bind 127.0.0.1:$RECOVER_PIN" "$WORK/recover-ls.err" 2>/dev/null || true)"
+  if [ "${recover_cause_count:-0}" != 1 ] \
+      || printf '%s\n' "$recover_ls_out" | grep -qF -- "could not bind 127.0.0.1:$RECOVER_PIN"; then
+    echo "::error::min ls did not print the hostname proxy's cause exactly once, on its warning line (NET-020)"
+    echo "--- min ls stdout ---"; printf '%s\n' "$recover_ls_out"
     echo "--- min ls stderr ---"; cat "$WORK/recover-ls.err" 2>/dev/null || true
+    fail
+  fi
+  if [ -n "$(ls_proxy_ports "$recover_ls_out")" ]; then
+    echo "::error::min ls's Box names line names a hostname proxy port while the proxy is not serving (NET-020)"
+    echo "--- min ls stdout ---"; printf '%s\n' "$recover_ls_out"
     fail
   fi
   printf '%s\n' "$recover_proxy_row" | sed 's/^/  /'
@@ -13867,12 +14783,11 @@ while True:
   # warning gone AND the listening line on the pinned port.
   recover_cleared=""
   for recover_try in $(seq 1 90); do
-    recover_ls_after="$(mnl ls 2>&1)"
-    recover_port_now="$(printf '%s\n' "$recover_ls_after" | grep -F -- 'HOSTNAME PROXY' \
-      | grep -oE '127\.0\.0\.1:[0-9]+' | head -n1 | cut -d: -f2 || true)"
+    recover_ls_after="$(mnl ls -o wide 2>&1)"
+    recover_port_now="$(ls_proxy_ports "$recover_ls_after" | awk '{ print $1 }')"
     if [ "$recover_port_now" = "$RECOVER_PIN" ]; then
       case "$recover_ls_after" in
-        *"the hostname proxy is not serving"*) ;; # the row still names the cause: keep polling
+        *"hostname proxy is not serving"*|*"hostname proxy: it isn't serving"*) ;; # the warning still names the cause: keep polling
         *) recover_cleared=1; break ;;
       esac
     fi
@@ -13884,7 +14799,7 @@ while True:
     fail
   fi
   echo "min ls cleared the warning after ${recover_try} one-second poll(s); it now reads:"
-  printf '%s\n' "$recover_ls_after" | grep -E -- 'HOSTNAME PROXY|DNS SERVICE' | sed 's/^/  /'
+  ls_box_names_line "$recover_ls_after" | sed 's/^/  /'
 
   recover_pid_after="$(recover_pids_for "hostname-proxy-port $RECOVER_PIN" | head -n1)"
   if [ "$recover_pid_after" != "$recover_pid_before" ]; then
@@ -13993,23 +14908,21 @@ while True:
   # reports it.
   recover_ls2=""
   for _ in $(seq 1 60); do
-    if recover_ls2="$(mnl2 ls 2>&1)"; then break; fi
+    if recover_ls2="$(mnl2 ls -o wide 2>&1)"; then break; fi
     sleep 0.5
   done
   recover_port2=""
   if [ -n "$recover_ls2" ]; then
-    recover_port2="$(printf '%s\n' "$recover_ls2" | grep -F -- 'HOSTNAME PROXY' \
-      | grep -oE '127\.0\.0\.1:[0-9]+' | head -n1 | cut -d: -f2 || true)"
+    recover_port2="$(ls_proxy_ports "$recover_ls2" | awk '{ print $1 }')"
   fi
   for _ in $(seq 1 60); do
     [ -n "$recover_port2" ] && break
-    recover_ls2="$(mnl2 ls 2>&1)"
-    recover_port2="$(printf '%s\n' "$recover_ls2" | grep -F -- 'HOSTNAME PROXY' \
-      | grep -oE '127\.0\.0\.1:[0-9]+' | head -n1 | cut -d: -f2 || true)"
+    recover_ls2="$(mnl2 ls -o wide 2>&1)"
+    recover_port2="$(ls_proxy_ports "$recover_ls2" | awk '{ print $1 }')"
     sleep 0.5
   done
   if [ -z "$recover_port2" ]; then
-    echo "::error::the second daemon never reported a HOSTNAME PROXY port (NET-026)"
+    echo "::error::the second daemon never reported a hostname proxy port on the Box names line of min ls -o wide (NET-026)"
     echo "--- min ls output ---"; printf '%s\n' "${recover_ls2:-<none>}"
     fail
   fi
@@ -14116,15 +15029,15 @@ while True:
 # The hostname proxy comes back by itself once its port frees, end to end
 # (NET-020, NET-021, NET-022). Another program holds the proxy's port before
 # the daemon starts. The box still starts. `min session start` names the
-# cause once, on its `names:` line, and `min ls` names it once. Then the
-# holder exits, and with no restart the box opens by its name through the
-# proxy on the same port. A second activate after the recovery names that
-# port on its `names:` line, as `min ls` does.
+# cause once, on the line under its result line, and `min ls` names it once.
+# Then the holder exits, and with no restart the box opens by its name
+# through the proxy on the same port. A second activate after the recovery
+# names that port on the line under its result line, as `min ls` does.
 #
-# The `min ls` row that names the cause is the HOSTNAME PROXY row on every
-# lane, as NET-020 says. On a VM lane the BOX NAMES row does not repeat the
-# cause. After the recovery the cause is gone from every row, and the
-# HOSTNAME PROXY row names the port on both lanes.
+# The `min ls` line that names the cause is its warning line on stderr on
+# every lane, as NET-020 says. The `Box names:` line does not name a proxy
+# that does not serve. After the recovery the cause is gone, and the
+# `Box names:` line names the port on both lanes.
 #
 # Lanes: on a VM lane (E2E_VM) the case pins the VM's proxy port with
 # MINVMD_NODE_PROXY_PORT, so the VM starts with its proxy down and the VM
@@ -14286,11 +15199,11 @@ while True:
   prf_sid="$(printf '%s\n' "$prf_sid" | tail -n1 | tr -d '\r')"
   echo "box: $prf_sid ($prf_name) started while the port was held"
 
-  prf_line="$(grep -F -- 'names: ' "$WORK/prf-activate.err" 2>/dev/null | head -n1 || true)"
+  prf_line="$(start_names_line "$WORK/prf-activate.err" "$prf_name")"
   case "$prf_line" in
-    "names: "*"the hostname proxy is not serving: "*"127.0.0.1:$prf_pin"*) ;;
+    "the hostname proxy is not serving: "*"127.0.0.1:$prf_pin"*) ;;
     *)
-      echo "::error::activate did not name the held port $prf_pin as the cause on its names: line (NET-020)"
+      echo "::error::activate did not name the held port $prf_pin as the cause under its result line (NET-020)"
       echo "--- activate stderr ---"; cat "$WORK/prf-activate.err" 2>/dev/null || true
       prf_restore_env; fail ;;
   esac
@@ -14298,7 +15211,7 @@ while True:
     case "$prf_line" in
       *"holds 127.0.0.1:$prf_pin. It starts serving by itself when the port is free."*) ;;
       *)
-        echo "::error::activate's names: line does not name who holds 127.0.0.1:$prf_pin (NET-021)"
+        echo "::error::activate's line under its result line does not name who holds 127.0.0.1:$prf_pin (NET-021)"
         printf '%s\n' "$prf_line"
         prf_restore_env; fail ;;
     esac
@@ -14311,43 +15224,39 @@ while True:
   fi
   echo "activate (port held), matched once: $prf_line"
 
-  # The row that names the cause: HOSTNAME PROXY on every lane (NET-020).
-  local prf_cause_row="HOSTNAME PROXY:"
+  # The line that names the cause: the warning on stderr above the list, on
+  # every lane (NET-020).
   prf_row=""
   for _ in $(seq 1 30); do
-    prf_ls="$(mnl ls 2>"$WORK/prf-ls.err" || true)"
-    prf_row="$(printf '%s\n' "$prf_ls" | grep -F -- "$prf_cause_row" \
-      | grep -F -- 'the hostname proxy is not serving' | grep -F -- "127.0.0.1:$prf_pin" | head -n1 || true)"
+    prf_ls="$(mnl ls -o wide 2>"$WORK/prf-ls.err" || true)"
+    prf_row="$(grep -E -- "hostname proxy( is not serving|: it isn't serving)" "$WORK/prf-ls.err" 2>/dev/null \
+      | grep -F -- "127.0.0.1:$prf_pin" | head -n1 || true)"
     [ -n "$prf_row" ] && break
     sleep 1
   done
   if [ -z "$prf_row" ]; then
-    echo "::error::min ls does not name the held port $prf_pin on its ${prf_cause_row%:} row (NET-020)"
+    echo "::error::min ls does not name the held port $prf_pin on its warning line (NET-020)"
     echo "--- min ls ---"; printf '%s\n' "$prf_ls"
+    echo "--- min ls stderr ---"; cat "$WORK/prf-ls.err" 2>/dev/null || true
     prf_restore_env; fail
   fi
   if [ "$min_daemon" = minvmd ]; then
     case "$prf_row" in
       *"holds 127.0.0.1:$prf_pin."*) ;;
       *)
-        echo "::error::min ls's ${prf_cause_row%:} row does not name who holds 127.0.0.1:$prf_pin (NET-021)"
+        echo "::error::min ls's warning line does not name who holds 127.0.0.1:$prf_pin (NET-021)"
         printf '%s\n' "$prf_row"
         prf_restore_env; fail ;;
     esac
-    prf_count="$(printf '%s\n' "$prf_ls" | grep -c -F -- "holds 127.0.0.1:$prf_pin." || true)"
+    prf_count="$( { printf '%s\n' "$prf_ls"; cat "$WORK/prf-ls.err" 2>/dev/null; } | grep -c -F -- "holds 127.0.0.1:$prf_pin." || true)"
     if [ "${prf_count:-0}" != 1 ]; then
       echo "::error::min ls printed the proxy's cause ${prf_count:-0} times, not once (NET-020)"
       echo "--- min ls ---"; printf '%s\n' "$prf_ls"
       prf_restore_env; fail
     fi
-    if printf '%s\n' "$prf_ls" | grep -F -- 'BOX NAMES:' | grep -qF -- "127.0.0.1:$prf_pin"; then
-      echo "::error::min ls's BOX NAMES row repeats the cause on 127.0.0.1:$prf_pin (NET-020)"
-      echo "--- min ls ---"; printf '%s\n' "$prf_ls"
-      prf_restore_env; fail
-    fi
   fi
-  if printf '%s\n' "$prf_ls" | grep -F -- 'HOSTNAME PROXY:' | grep -qF -- "listening on 127.0.0.1:$prf_pin"; then
-    echo "::error::min ls names 127.0.0.1:$prf_pin as listening while another program holds it"
+  if ls_proxy_ports "$prf_ls" | tr ' ' '\n' | grep -qx -- "$prf_pin"; then
+    echo "::error::min ls's Box names line names 127.0.0.1:$prf_pin as the proxy while another program holds it"
     printf '%s\n' "$prf_ls"
     prf_restore_env; fail
   fi
@@ -14425,35 +15334,36 @@ while True:
     echo "::error::$prf_name.min.internal did not open through 127.0.0.1:$prf_pin within 90 s after the port freed (NET-022); last status '${prf_code:-<none>}'"
     echo "--- curl stderr ---"; cat "$WORK/prf-curl.err" 2>/dev/null || true
     echo "--- body ---"; cat "$WORK/prf-body.out" 2>/dev/null || true
-    echo "--- min ls ---"; mnl ls 2>&1 || true
+    echo "--- min ls ---"; mnl ls -o wide 2>&1 || true
     echo "--- daemon log since the case began ---"; prf_case_log | tail -n 40
     prf_restore_env; fail
   fi
   echo "proxy: GET http://$prf_name.min.internal:$prf_box_port/ via 127.0.0.1:$prf_pin -> HTTP $prf_code $(head -c 40 "$WORK/prf-body.out" 2>/dev/null || true), ${prf_served} ms after the port freed"
 
-  # After the recovery the cause is gone from every row, the one that held
-  # it included, and the HOSTNAME PROXY row names the port. On a VM lane
-  # the listing reads the VM host daemon's state, so give it a few seconds
-  # to catch up with the proxy that already served.
+  # After the recovery the cause is gone from the listing, its warning line
+  # included, and the Box names line names the port. On a VM lane the
+  # listing reads the VM host daemon's state, so give it a few seconds to
+  # catch up with the proxy that already served.
   prf_row=""
   for _ in $(seq 1 10); do
-    prf_ls="$(mnl ls 2>&1 || true)"
-    prf_row="$(printf '%s\n' "$prf_ls" | grep -F -- 'HOSTNAME PROXY:' \
-      | grep -F -- "listening on 127.0.0.1:$prf_pin" | head -n1 || true)"
+    prf_ls="$(mnl ls -o wide 2>&1 || true)"
+    prf_row=""
+    if ls_proxy_ports "$prf_ls" | tr ' ' '\n' | grep -qx -- "$prf_pin"; then
+      prf_row="$(ls_box_names_line "$prf_ls")"
+    fi
     if [ -n "$prf_row" ] \
-      && ! printf '%s\n' "$prf_ls" | grep -qF -- 'the hostname proxy is not serving'; then
+      && ! printf '%s\n' "$prf_ls" | grep -qE -- "hostname proxy( is not serving|: it isn't serving)"; then
       break
     fi
     sleep 1
   done
-  if printf '%s\n' "$prf_ls" | grep -qF -- 'the hostname proxy is not serving'; then
-    echo "::error::min ls still names the cause on its $(printf '%s\n' "$prf_ls" \
-      | grep -F -- 'the hostname proxy is not serving' | head -n1 | cut -d: -f1) row after the proxy serves (NET-022)"
+  if printf '%s\n' "$prf_ls" | grep -qE -- "hostname proxy( is not serving|: it isn't serving)"; then
+    echo "::error::min ls still names the cause after the proxy serves (NET-022)"
     printf '%s\n' "$prf_ls"
     prf_restore_env; fail
   fi
   if [ -z "$prf_row" ]; then
-    echo "::error::min ls does not name 127.0.0.1:$prf_pin as listening on its HOSTNAME PROXY row after the proxy serves (NET-022)"
+    echo "::error::min ls does not name 127.0.0.1:$prf_pin as the proxy on its Box names line after the proxy serves (NET-022)"
     printf '%s\n' "$prf_ls"
     prf_restore_env; fail
   fi
@@ -14467,23 +15377,30 @@ while True:
     echo "daemon pid unchanged ($prf_pid_before): no restart"
   fi
 
-  # A box that starts after the recovery names the recovered port on its
-  # names: line, as `min ls` does.
+  # A box that starts after the recovery names the recovered port on the
+  # line under its result line, as `min ls` does, unless native DNS opens
+  # the name at its address, when the result line is alone (NET-142).
   prf_sid2="$(cd "$PRF_SEED_DIR" && mnl session start --detach --no-input \
     --name "$prf_name2" 2>"$WORK/prf-activate2.err")" \
     || { echo "::error::'min session start' failed after the proxy recovered"
          cat "$WORK/prf-activate2.err" 2>/dev/null || true
          prf_restore_env; fail; }
   prf_sid2="$(printf '%s\n' "$prf_sid2" | tail -n1 | tr -d '\r')"
-  prf_line="$(grep -F -- 'names: ' "$WORK/prf-activate2.err" 2>/dev/null | head -n1 || true)"
+  prf_line="$(start_names_line "$WORK/prf-activate2.err" "$prf_name2")"
   case "$prf_line" in
     *"the hostname proxy is not serving"*)
-      echo "::error::activate after the recovery still names the cause on its names: line (NET-022)"
+      echo "::error::activate after the recovery still names the cause under its result line (NET-022)"
       cat "$WORK/prf-activate2.err" 2>/dev/null || true
       prf_restore_env; fail ;;
-    "names: "*"127.0.0.1:$prf_pin"*) ;;
+    *"127.0.0.1:$prf_pin"*) ;;
+    ""|"finish setup: min finalize-install")
+      grep -qF -- "Started $prf_name2  session · $prf_name2.min.internal" "$WORK/prf-activate2.err" || {
+        echo "::error::activate after the recovery printed no result line naming $prf_name2"
+        cat "$WORK/prf-activate2.err" 2>/dev/null || true
+        prf_restore_env; fail; }
+      ;;
     *)
-      echo "::error::activate after the recovery does not name the proxy on 127.0.0.1:$prf_pin on its names: line"
+      echo "::error::activate after the recovery does not name the proxy on 127.0.0.1:$prf_pin under its result line"
       echo "--- activate stderr ---"; cat "$WORK/prf-activate2.err" 2>/dev/null || true
       prf_restore_env; fail ;;
   esac
@@ -14965,27 +15882,25 @@ proof_published_proxy_routes_from_host() {
   fi
 
   # The port the VM's node proxy is published on, on the HOST's loopback —
-  # the one line `min ls` prints for exactly this purpose. With one VM the
-  # line names none; with several, each line carries its VM's name padded
-  # into a column. The parse keys on `listening on` so it takes either
-  # spelling, `-E` for one syntax across GNU sed and the macOS lane's BSD sed.
+  # the `Box names:` line `min ls -o wide` ends with names it after
+  # `the HTTP proxy on`. With one VM the line names none; with several, each
+  # VM has a line of its own, and the last is taken.
   pubp_line=""
   for _ in $(seq 1 40); do
-    pubp_ls="$(mnl ls 2>&1)"
-    pubp_line="$(printf '%s\n' "$pubp_ls" | grep -F 'HOSTNAME PROXY:' | tail -n1)"
+    pubp_ls="$(mnl ls -o wide 2>&1)"
+    pubp_line="$(printf '%s\n' "$pubp_ls" | grep -E '^Box names( on VM [^:]+)?: .*the HTTP proxy on ' | tail -n1 || true)"
     [ -n "$pubp_line" ] && break
     sleep 0.25
   done
   if [ -z "$pubp_line" ]; then
-    echo "::error::'min ls' printed no HOSTNAME PROXY line, so no published proxy port exists to route this host's requests through"
+    echo "::error::'min ls -o wide' names no hostname proxy on its Box names line, so no published proxy port exists to route this host's requests through"
     echo "--- min ls ---"; printf '%s\n' "$pubp_ls"
     fail
   fi
   echo "published proxy: $pubp_line"
-  pubp_port="$(printf '%s\n' "$pubp_line" \
-    | sed -En 's/^HOSTNAME PROXY: .*listening on 127\.0\.0\.1:([0-9]+) .*/\1/p')"
+  pubp_port="$(ls_proxy_ports "$pubp_line" | awk '{ print $1 }')"
   if [ -z "$pubp_port" ]; then
-    echo "::error::the HOSTNAME PROXY line names no loopback port: '$pubp_line'"
+    echo "::error::the Box names line names no loopback port for the proxy: '$pubp_line'"
     fail
   fi
 
@@ -15154,7 +16069,7 @@ bep_live_gate() {
     unset MINVMD_BEP_STUB
     mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
     minvmd stop >/dev/null 2>&1 || true
-    if ! mnl ls >/dev/null 2>"$WORK/bep-live-up.err"; then
+    if ! mnl ls -o wide >/dev/null 2>"$WORK/bep-live-up.err"; then
       echo "::error::the daemon did not start for $1"
       cat "$WORK/bep-live-up.err" 2>/dev/null || true
       fail
@@ -15254,8 +16169,8 @@ proof_task_first_connection_finds_its_lane() {
     echo "--- stderr ---"; cat "$WORK/$fc_case.err" 2>/dev/null || true
     fail
   fi
-  fc_box="$(grep -o 'Running task e2e-first-conn in box [^ .]*' "$WORK/$fc_case.err" 2>/dev/null | head -n1)"
-  fc_box="${fc_box#Running task e2e-first-conn in box }"
+  fc_box="$(grep -o 'Running e2e-first-conn in box [^ .]*' "$WORK/$fc_case.err" 2>/dev/null | head -n1)"
+  fc_box="${fc_box#Running e2e-first-conn in box }"
   [ -n "$fc_box" ] && mnl box rm --force "$fc_box" </dev/null >/dev/null 2>&1 || true
   rm -rf "$GRANT_SEED_DIR"; GRANT_SEED_DIR=""
   echo "task first connection proof OK (the task's first command reached the proxy)"
@@ -15267,9 +16182,9 @@ proof_task_first_connection_finds_its_lane() {
 # grant runs headless with no sign-in prompt. The task's command sees
 # GH_TOKEN as a sealed value and NODE_EXTRA_CA_CERTS set to the box's added
 # CAs, no plaintext token appears in its output, and `git ls-remote` of a
-# github.com repository succeeds through the proxy. A task box applies no
-# network.bep, so its steering is dns and it gets no proxy variables. A run
-# on a VM host refuses own_ip, so both runs use host_ip. A VM host that
+# github.com repository succeeds through the proxy. The tasks declare no
+# network.bep, so their steering is dns and they get no proxy variables.
+# Both runs use host_ip. A VM host that
 # decides per box refuses a host_ip allow list, so the runs declare none,
 # and a host_ip box with no egress section admits every name. The
 # repository is E2E_BEP_PRIVATE_REPO when set, else a public one. A twin task with no grant sees no GH_TOKEN, and
@@ -15306,8 +16221,8 @@ proof_bep_task_run_with_a_brokered_secret() {
     --network host_ip --credentialed-upstream \
     e2e-bep-task </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
   tb_rc=$?
-  tb_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
-  tb_box="${tb_box#Kept box }"
+  tb_box="$(grep -oE '(Kept|·) box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
+  tb_box="${tb_box##* box }"
   [ -n "$tb_box" ] && mnl box rm --force "$tb_box" </dev/null >/dev/null 2>&1
   # The output holds the sealed value, so a failure prints stderr and the
   # proof's own findings only.
@@ -15348,8 +16263,8 @@ proof_bep_task_run_with_a_brokered_secret() {
     --network host_ip \
     e2e-bep-task-nogrant </dev/null >"$WORK/$tb_case.out" 2>"$WORK/$tb_case.err")
   tb_rc=$?
-  tb_box="$(grep -oE 'Kept box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
-  tb_box="${tb_box#Kept box }"
+  tb_box="$(grep -oE '(Kept|·) box [A-Za-z0-9-]+' "$WORK/$tb_case.err" | head -n1)"
+  tb_box="${tb_box##* box }"
   [ -n "$tb_box" ] && mnl box rm --force "$tb_box" </dev/null >/dev/null 2>&1
   if [ "$tb_rc" -ne 0 ]; then
     echo "::error::'min task run e2e-bep-task-nogrant' exited $tb_rc (expected 0)"
@@ -15998,7 +16913,8 @@ proof_bep_store_reference_end_to_end() {
     echo "::error::'min secret list' printed the stored value"
     sr_fail
   fi
-  if ! printf '%s\n' "$sr_out" | grep -F -A2 -- "$sr_id" | grep -qE -- "^ +authorities: +$sr_host\$"; then
+  # The table's row: NAME, then SENT TO (#4006).
+  if ! printf '%s\n' "$sr_out" | awk -v id="$sr_id" -v host="$sr_host" '$1 == id && $2 == host { found = 1 } END { exit !found }'; then
     echo "::error::'min secret list' has no row for $sr_id with the authority $sr_host"
     echo "--- min secret list ---"; printf '%s\n' "$sr_out"
     sr_fail
@@ -16667,9 +17583,9 @@ proof_bep_signing_rotation_keeps_running_box_working() {
       fi
       echo "rotation: $sr_out"
       # The same box, under the same id: the rotation re-created nothing.
-      # Capture-then-glob, never `mnl ls | grep -q`: grep's early exit
+      # Capture-then-glob, never `mnl ls -o wide | grep -q`: grep's early exit
       # SIGPIPEs the pipeline under pipefail and fails a healthy box.
-      sr_ls="$(mnl ls </dev/null 2>/dev/null)"
+      sr_ls="$(mnl ls -o wide </dev/null 2>/dev/null)"
       sr_ls="${sr_ls//$'\r'/}"
       if [[ "$sr_ls" != *"$SR_SID"* ]]; then
         echo "::error::'min ls' does not list the grant box $SR_SID after the rotation"
@@ -17149,7 +18065,7 @@ proof_bep_dns_steering_fails_closed_end_to_end() {
   mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true
   minvmd stop >/dev/null 2>&1 || true
   if ! RUST_LOG="$RUST_LOG,minimald::net::switch=debug,minimald::net::dns_gate=debug" \
-    mnl ls >/dev/null 2>"$WORK/$ds_case.up.err"; then
+    mnl ls -o wide >/dev/null 2>"$WORK/$ds_case.up.err"; then
     echo "::error::the daemon did not start for $ds_case"
     cat "$WORK/$ds_case.up.err" 2>/dev/null || true
     fail
@@ -17971,8 +18887,8 @@ proof_bep_host_ip_grant_box_reaches_the_proxy_lane() {
   bep_hi_activate e2e-bep-hostip-lane || bep_hi_fail
   hl_sid="$BEP_HI_ID"
   rm -rf "${GRANT_SEED_DIR:?}"; GRANT_SEED_DIR=""
-  hl_shown="$(mnl box show e2e-bep-hostip-lane </dev/null 2>&1)" || hl_shown=""
-  hl_id="$(printf '%s\n' "$hl_shown" | sed -n 's/^ID: *//p' | tr -d '\r' | head -n1)"
+  hl_shown="$(mnl box show e2e-bep-hostip-lane -o json </dev/null 2>"$WORK/box-show-json.err")" || hl_shown=""
+  hl_id="$(printf '%s\n' "$hl_shown" | jq -r '.id // empty' 2>/dev/null || true)"
   if [ -z "$hl_id" ]; then
     echo "::error::'min box show e2e-bep-hostip-lane' shows no box id for the host_ip grant box"
     printf '%s\n' "$hl_shown"
@@ -18359,7 +19275,7 @@ rt_leg_cohort() {
     return 0
   fi
   co_sock="$XDG_STATE_HOME/minimal/providers/local-minimald0/ssh.sock"
-  mnl ls >/dev/null 2>&1 || { echo "::error::the daemon did not start for $co_leg"; fail; }
+  mnl ls -o wide >/dev/null 2>&1 || { echo "::error::the daemon did not start for $co_leg"; fail; }
   # shellcheck disable=SC2024
   if ! sudo -n "$ROOT/scripts/install-host-classifier.sh" --user "$(id -un)" \
       --place-listener "$co_sock" >"$WORK/$RT_CASE.place.out" 2>&1; then
@@ -18825,7 +19741,7 @@ proof_bep_host_ip_cohort_blocks_udp_443() {
   # ---- the daemon, up under a filter that keeps the classifier's and the
   # launcher's INFO records, then placed in the slice's daemon leaf.
   cq_rust_log="warn,minimald::net::classifier=info,minimald::box_runtime=info,minimald::box_actor=info"
-  if ! RUST_LOG="$cq_rust_log" mnl ls >/dev/null 2>"$WORK/$cq_case.warm.err"; then
+  if ! RUST_LOG="$cq_rust_log" mnl ls -o wide >/dev/null 2>"$WORK/$cq_case.warm.err"; then
     echo "::error::the daemon for $cq_case did not come up under its record filter"
     cat "$WORK/$cq_case.warm.err" 2>/dev/null || true
     cq_fail
@@ -21587,8 +22503,8 @@ PY
 #     The address itself is the host's own word for where the box is
 #     published: the zone answerer's A record for the box's name
 #     (NET-010/NET-127), the address the host-side forwarders bind, asked
-#     for straight at the answerer's own port — the one `min ls` reports as
-#     `DNS SERVICE`, which the guest daemon binds and the VM host's
+#     for straight at the answerer's own port — the one `min host show`
+#     names on its `Box names` line, which the guest daemon binds and the VM host's
 #     forwarders publish on the host loopback — with no OS resolver hook in
 #     the way. The box-registry record's `loopback_address` is a different
 #     allocation the forwarders do not bind at (#1908), so the leg does not
@@ -21930,16 +22846,14 @@ proof_unpublished_port_refused_on_vm_host() {
   # that did not run.
   upr_ans_port=""
   for _ in $(seq 1 40); do
-    upr_ans_port="$(mnl ls 2>/dev/null \
-      | sed -n 's/^DNS SERVICE:.*listening on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    upr_ans_port="$(warm_dns_port mnl)"
     [ -n "$upr_ans_port" ] && break
     sleep 0.25
   done
   upr_addr_leg=""
   upr_ans_addr=""
   if [ -z "$upr_ans_port" ]; then
-    upr_addr_leg="skipped (no zone answerer on record for this VM host: 'min ls' carries no DNS SERVICE line, so the host's own word for where the box is published cannot be asked for)"
+    upr_addr_leg="skipped (no zone answerer on record for this VM host: 'min host show' names no address that answers box names, so the host's own word for where the box is published cannot be asked for)"
     echo "host address leg: SKIPPED ($upr_addr_leg)"
   elif ! upr_ans_addr="$(zone_answerer_a "$upr_ans_port" \
        "$upr_t_name.min.internal" 2>"$WORK/upr-ans.err")"; then
@@ -25616,8 +26530,8 @@ arm=running verdict=$hrf_verdict source_port=$hrf_port"
     cat "$WORK/hrf-stop.out" "$WORK/hrf-stop.err" 2>/dev/null || true
     hrf_fail
   fi
-  hrf_shown="$(mnl box show "$hrf_name" </dev/null 2>&1)" || hrf_shown=""
-  hrf_state="$(printf '%s\n' "$hrf_shown" | sed -n 's/^State: *//p' | tr -d '\r')"
+  hrf_shown="$(mnl box show "$hrf_name" -o json </dev/null 2>"$WORK/box-show-json.err")" || hrf_shown=""
+  hrf_state="$(printf '%s\n' "$hrf_shown" | jq -r '.state // empty' 2>/dev/null || true)"
   echo "min box stop $hrf_name -> state '${hrf_state:-<none>}'"
   HRF_EXPECTED="the same probe dropped within 30 s of 'min box stop $hrf_name' (the reconcile timer), with ${hrf_bound} s allowed for the read and the probe"
   if ! hrf_probe_until dropped; then
@@ -25646,8 +26560,8 @@ arm=stopped verdict=$hrf_verdict source_port=$hrf_port after=${hrf_elapsed}s"
   fi
   hrf_state=""
   for _ in $(seq 1 20); do
-    hrf_shown="$(mnl box show "$hrf_name" </dev/null 2>&1)" || hrf_shown=""
-    hrf_state="$(printf '%s\n' "$hrf_shown" | sed -n 's/^State: *//p' | tr -d '\r')"
+    hrf_shown="$(mnl box show "$hrf_name" -o json </dev/null 2>"$WORK/box-show-json.err")" || hrf_shown=""
+    hrf_state="$(printf '%s\n' "$hrf_shown" | jq -r '.state // empty' 2>/dev/null || true)"
     [ "$hrf_state" = running ] && break
     sleep 0.5
   done
@@ -25973,7 +26887,7 @@ proof_min_internal_names_through_proxy() {
   #    — has it taken. This run's daemon does not fight for it: an unpinned
   #    daemon whose default is busy selects a free port (NET-025) and reports
   #    the one it serves as `hostname_proxy_port` in `min host show -o json`
-  #    (the HOSTNAME PROXY row's text, NET-026, is the fallback). Every
+  #    (the `Box names:` line of `min ls -o wide`, NET-026, is the fallback). Every
   #    probe below goes through THAT port, read here, never through the
   #    literal default: a request sent to :7654 on such a host reaches the
   #    other daemon, which knows nothing about this run's boxes and answers
@@ -25988,7 +26902,7 @@ proof_min_internal_names_through_proxy() {
   proxy_ls_out="$PROXY_LS_OUT"
   [ "$proxy_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$proxy_ls_out"
   if [ "$proxy_bind_taken" -eq 2 ]; then
-    echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
+    echo "::error::'min ls -o wide' names no hostname proxy address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
     echo "--- min ls ---"; printf '%s\n' "${proxy_ls_out:-}"
     fail
   fi
@@ -26735,7 +27649,7 @@ proof_own_ip_deny_all_box_answers_published_port() {
     echo "--- min ls ---"; printf '%s\n' "$da_ls_out"
     fail
   elif [ "$da_bind_taken" -ne 0 ]; then
-    echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the proxy leg through (NET-026)"
+    echo "::error::'min ls -o wide' names no hostname proxy address for this run's daemon, so there is no proxy port to send the proxy leg through (NET-026)"
     echo "--- min ls ---"; printf '%s\n' "$da_ls_out"
     fail
   fi
@@ -27175,7 +28089,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     elif [ -n "${E2E_VM:-}" ]; then
       mnl host stop "$E2E_HOST" --force >/dev/null 2>&1 || true # a standalone run has no daemon yet
       PO_SAVED_RUST_LOG="${RUST_LOG:-}" # the filter is command-local; restore exactly
-      if ! RUST_LOG="warn,minvmd=info" mnl ls >/dev/null 2>&1; then
+      if ! RUST_LOG="warn,minvmd=info" mnl ls -o wide >/dev/null 2>&1; then
         echo "::error::'min ls' could not bring this VM lane's daemon up (this half reads the egress gate's revocation records off it)"
         fail
       fi
@@ -27268,7 +28182,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
       echo "--- min ls ---"; printf '%s\n' "$po_ls"
       fail
     elif [ "$po_bind_taken" -ne 0 ]; then
-      echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the by-name leg through (NET-026)"
+      echo "::error::'min ls -o wide' names no hostname proxy address for this run's daemon, so there is no proxy port to send the by-name leg through (NET-026)"
       echo "--- min ls ---"; printf '%s\n' "$po_ls"
       fail
     fi
@@ -27387,12 +28301,10 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     # by-name request, no retry behind it — through the shipped hostname
     # proxy must already carry the box's own answer. The proxy is the name
     # surface every lane has, so this leg runs wherever the half runs.
-    po_proxy_port="$(printf '%s\n' "$po_ls" \
-      | sed -n 's/^HOSTNAME PROXY: *listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+    po_proxy_port="$(ls_proxy_ports "$po_ls" | awk '{ print $1 }')"
     if [ -z "$po_proxy_port" ]; then
-      po_ls="$(mnl ls 2>&1 || true)"
-      po_proxy_port="$(printf '%s\n' "$po_ls" \
-        | sed -n 's/^HOSTNAME PROXY: *listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' | head -n1)"
+      po_ls="$(mnl ls -o wide 2>&1 || true)"
+      po_proxy_port="$(ls_proxy_ports "$po_ls" | awk '{ print $1 }')"
     fi
     if [ -z "$po_proxy_port" ]; then
       echo "::error::min ls did not name the port the hostname proxy listens on"
@@ -27540,9 +28452,9 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
       fail
     fi
     echo "detach: the attached shell read $PO_MARKER and left by the detach chord"
-    # Capture-then-glob, never `mnl ls | grep -q`: grep's early exit SIGPIPEs
+    # Capture-then-glob, never `mnl ls -o wide | grep -q`: grep's early exit SIGPIPEs
     # the ls under pipefail and the leftover check would falsely pass.
-    po_ls_after="$(mnl ls 2>/dev/null)"
+    po_ls_after="$(mnl ls -o wide 2>/dev/null)"
     if [[ "$po_ls_after" != *"$PO_BOX_NAME"* ]]; then
       echo "::error::the box is gone after the detach — a box must outlive the client that walked away (NET-015)"
       fail
@@ -27910,7 +28822,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
       fail
     fi
     echo "detach: the attached shell read $PO_OUTLIVE_MARKER and left by the detach chord"
-    po_out_ls="$(mnl ls 2>/dev/null)"
+    po_out_ls="$(mnl ls -o wide 2>/dev/null)"
     if [[ "$po_out_ls" != *"$PO_OUTLIVE_NAME"* ]]; then
       echo "::error::the box is gone after the detach — a box must outlive the client that walked away (NET-015)"
       fail
@@ -28021,7 +28933,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
       fail
     fi
     echo "run: the task is inside its box and printed $PO_RUN_MARKER"
-    po_task_ls="$(mnl ls 2>/dev/null)"
+    po_task_ls="$(mnl ls -o wide 2>/dev/null)"
     # A task box with no requested name is `<project>-<task>` (BOX-211),
     # with a `-<n>` only when that name is taken (BCLI-070). Match the whole
     # name: the bare `e2e-port-run` tail names no box, so `min box show` on
@@ -28046,7 +28958,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     # The box ends when its command exits, and keeps its record (BOX-038):
     # NET-131's "end the box" is the box leaving `running`, not leaving the
     # listing. So the wait reads the box's state the way `box_exited_check`
-    # does — the `State:` and `Exit code:` lines of `min box show` — and
+    # does — the state and exit_code of `min box show -o json` — and
     # passes on an ended state (`exited`, or `stopped`), never while the box
     # is still `running`. The task is `echo; sleep 5`, and the daemon keeps
     # the entrypoint alive through the client's death, so its exit code is 0.
@@ -28056,7 +28968,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     po_task_code=""
     po_task_show=""
     for _ in $(seq 1 90); do
-      po_task_ls_now="$(mnl ls 2>/dev/null)"
+      po_task_ls_now="$(mnl ls -o wide 2>/dev/null)"
       # An EMPTY listing is no answer at all: an `mnl ls` that answers nothing
       # — the daemon momentarily busy ending the very box this wait reads,
       # say — is no verdict on the box's state. Only a listing that says
@@ -28064,9 +28976,9 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
       # the last listing that did answer for the failure arm.
       if [ -n "$po_task_ls_now" ]; then
         po_task_ls="$po_task_ls_now"
-        po_task_show="$(mnl box show "$po_task_box" </dev/null 2>&1)" || po_task_show=""
-        po_task_state="$(printf '%s\n' "$po_task_show" | sed -n 's/^State: *//p' | tr -d '\r')"
-        po_task_code="$(printf '%s\n' "$po_task_show" | sed -n 's/^Exit code: *//p' | tr -d '\r')"
+        po_task_show="$(mnl box show "$po_task_box" -o json </dev/null 2>"$WORK/box-show-json.err")" || po_task_show=""
+        po_task_state="$(printf '%s\n' "$po_task_show" | jq -r '.state // empty' 2>/dev/null || true)"
+        po_task_code="$(printf '%s\n' "$po_task_show" | jq -r '.exit_code // empty' 2>/dev/null || true)"
         case "$po_task_state" in
           exited|stopped)
             po_box_ended=1
@@ -28571,7 +29483,7 @@ proof_listen_published_port_reaches_peer_and_host() {
   LP_SEED_DIR="$(hook_mktemp /tmp/mnllp.XXXXXX)"
   hook_seed_preamble > "$LP_SEED_DIR/minimal.toml"
   mkdir "$LP_SEED_DIR/.git"
-  lp_sid="$(cd "$LP_SEED_DIR" && mnl session start --detach --no-input \
+  lp_sid="$(cd "$LP_SEED_DIR" && mnl session start --verbose --detach --no-input \
     --name "$lp_target_name" --network own_ip \
     --ingress "$lp_ctl_port:$lp_ctl_port" \
     --dynamic-ingress "$lp_stance" --dynamic-range "$lp_lo-$lp_hi" \
@@ -28668,31 +29580,25 @@ proof_listen_published_port_reaches_peer_and_host() {
   echo "listen: socat also serves the OUT-OF-RANGE port $lp_out_port inside the box — the stance does not allow it, so nothing may publish it"
 
   # The host answerer's own port, read the way the proofs around this one
-  # read it: the DNS SERVICE line of `min ls`, whose spelling is the
-  # target's own — a host-native daemon prints "listening on
-  # 127.0.0.1:PORT (UDP)", while the VM-backed target this case's own-address
-  # box needs names the port in the line the CLI renders from the VM host
-  # daemon's answerer state ("this VM's host daemon answers its box names
-  # on 127.0.0.1:PORT (UDP)", or the registered form) — so both spellings
-  # read here. A target
+  # read it: the `Box names` line of `min host show`, which names it as
+  # "answered on 127.0.0.1:PORT" on a host-native daemon and on the
+  # VM-backed target this case's own-address box needs. A target
   # that names no port has no word for where its boxes are published, and the
   # host legs below are WHERE-skipped on it, never failed: the peer legs
   # carry the case's enforcement assertions without it.
   lp_ans_why=""
   lp_ans_port=""
   for _ in $(seq 1 40); do
-    lp_ans_port="$(mnl ls 2>/dev/null \
-      | sed -n 's/^DNS SERVICE:.*on 127\.0\.0\.1:\([0-9][0-9]*\) (UDP).*/\1/p' \
-      | head -n1)"
+    lp_ans_port="$(warm_dns_port mnl)"
     [ -n "$lp_ans_port" ] && break
     sleep 0.25
   done
   if [ -z "$lp_ans_port" ]; then
-    lp_ans_why="no zone answerer on record for this host: 'min ls' carries no DNS SERVICE line naming a port, so the host's own word for where the box is published cannot be asked for"
+    lp_ans_why="no zone answerer on record for this host: 'min host show' names no address that answers box names, so the host's own word for where the box is published cannot be asked for"
     echo "host legs: SKIPPED ($lp_ans_why)"
-    echo "--- min ls (DNS SERVICE lines) ---"
-    lp_ans_ls="$(mnl ls 2>/dev/null || true)"
-    printf '%s\n' "$lp_ans_ls" | grep -F 'DNS SERVICE' | sed 's/^/  /' || true
+    echo "--- min host show ---"
+    lp_ans_ls="$(mnl host show "$E2E_HOST" 2>/dev/null || true)"
+    printf '%s\n' "$lp_ans_ls" | sed 's/^/  /' || true
   fi
 
   # WHERE-gated like the answerer's port above it: without the box's
@@ -29194,7 +30100,7 @@ eib_vm_ask_legs() {
     box_seed="$(hook_mktemp /tmp/mnleva.XXXXXX)"
     hook_seed_preamble > "$box_seed/minimal.toml"
     mkdir "$box_seed/.git"
-    if ! (cd "$box_seed" && mnl session start --detach --no-input \
+    if ! (cd "$box_seed" && mnl session start --verbose --detach --no-input \
         --name "$1" --network own_ip \
         --dynamic-ingress ask --dynamic-range "$lo-$hi" \
         2>"$WORK/eib-vm-$1-activate.err") >"$WORK/eib-vm-$1-activate.out"; then
@@ -29460,9 +30366,9 @@ exit" \
   fi
   local shown="" state="" shown_id=""
   for _ in $(seq 1 20); do
-    shown="$(mnl box show "$name" </dev/null 2>&1)" || shown=""
-    state="$(printf '%s\n' "$shown" | sed -n 's/^State: *//p' | tr -d '\r')"
-    shown_id="$(printf '%s\n' "$shown" | sed -n 's/^ID: *//p' | tr -d '\r')"
+    shown="$(mnl box show "$name" -o json </dev/null 2>"$WORK/box-show-json.err")" || shown=""
+    state="$(printf '%s\n' "$shown" | jq -r '.state // empty' 2>/dev/null || true)"
+    shown_id="$(printf '%s\n' "$shown" | jq -r '.id // empty' 2>/dev/null || true)"
     [ "$state" = running ] && [ "$shown_id" = "$sid" ] && break
     sleep 0.5
   done
@@ -29673,7 +30579,7 @@ proof_expose_from_inside_box() {
     EIB_ALLOW_SEED_DIR="$(hook_mktemp /tmp/mnlevm.XXXXXX)"
     hook_seed_preamble > "$EIB_ALLOW_SEED_DIR/minimal.toml"
     mkdir "$EIB_ALLOW_SEED_DIR/.git"
-    eib_allow_sid="$(cd "$EIB_ALLOW_SEED_DIR" && mnl session start --detach --no-input \
+    eib_allow_sid="$(cd "$EIB_ALLOW_SEED_DIR" && mnl session start --verbose --detach --no-input \
       --name "$eib_allow_name" --network own_ip \
       --dynamic-ingress allow --dynamic-range "$eib_lo-$eib_hi" \
       2>"$WORK/eib-vm-allow-activate.err")" || {
@@ -29982,7 +30888,7 @@ proof_expose_from_inside_box() {
       EIB_TWO_SEED_DIR="$(hook_mktemp /tmp/mnlevt.XXXXXX)"
       hook_seed_preamble > "$EIB_TWO_SEED_DIR/minimal.toml"
       mkdir "$EIB_TWO_SEED_DIR/.git"
-      eib_two_sid="$(cd "$EIB_TWO_SEED_DIR" && eib_two_mn session start --detach --no-input \
+      eib_two_sid="$(cd "$EIB_TWO_SEED_DIR" && eib_two_mn session start --verbose --detach --no-input \
         --name "$eib_two_name" --network own_ip \
         --dynamic-ingress allow --dynamic-range "$eib_lo-$eib_hi" \
         2>"$WORK/eib-vm-two-activate.err")" || {
@@ -30885,7 +31791,7 @@ proof_proxy_refuses_like_direct() {
     echo "--- min ls ---"; printf '%s\n' "${par_ls_out:-}"
     fail
   elif [ "$par_bind_taken" -ne 0 ]; then
-    echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
+    echo "::error::'min ls -o wide' names no hostname proxy address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
     echo "--- min ls ---"; printf '%s\n' "${par_ls_out:-}"
     fail
   fi
@@ -31836,6 +32742,9 @@ STUB
 # install check below and the start-line values alike. A genuinely fresh
 # install has it unset, so drop it (this subshell only, like the
 # installed-pair env swap the drive helper's callers scope before the call).
+# The install runs with -v: the callers read its per-component rows (the
+# image rows and the switch-binary row), which the installer prints with -v
+# only.
 run_mock_bucket_install() {
   local rmi_home="$1" rmi_bucket_host="$2" rmi_stubbin="$3" rmi_out="$4" rmi_label="$5"
   unset XDG_DATA_HOME
@@ -31845,7 +32754,7 @@ run_mock_bucket_install() {
   HOME="$rmi_home" MINIMAL_BIN="$rmi_home/.local/bin" \
     PATH="$rmi_stubbin:$PATH" \
     MINIMAL_OVERRIDE_INSTALLER_BUCKET="$rmi_bucket_host" \
-    sh "$ROOT/scripts/install.sh" >"$rmi_out" 2>&1 || {
+    sh "$ROOT/scripts/install.sh" -v >"$rmi_out" 2>&1 || {
       echo "::error::$rmi_label"
       echo "--- install log ---"; cat "$rmi_out" 2>/dev/null || true
       exit 1
@@ -32373,23 +33282,22 @@ proof_two_named_vms_on_one_machine() {
     min ${E2E_MINIMAL_ARGS:-} --vm "$tw_name" "$@"
   }
 
-  # The host port one VM's hostname proxy published, read from a `min ls`
-  # listing's discovery line: `HOSTNAME PROXY:  <vm> listening on
-  # 127.0.0.1:<port>`. awk's field compare, not a substring: the VM column
-  # is padded, and one VM's name can be a prefix of another's. A listing
-  # with only one VM up has no VM column (`HOSTNAME PROXY:  listening on
-  # 127.0.0.1:<port>`); that row is read only when $3 is `scoped` — the
-  # caller listed with `--vm $1`, so the lone row is that VM's own. An
-  # unscoped listing's lone row belongs to whichever VM is up.
+  # The host port one VM's hostname proxy published, read from the
+  # `Box names on VM <vm>:` line a `min ls -o wide` listing with several VMs
+  # ends with: the first port after `the HTTP proxy on`. A listing with only
+  # one VM up has one `Box names:` line that names no VM; that line is read
+  # only when $3 is `scoped` — the caller listed with `--vm $1`, so the lone
+  # line is that VM's own. An unscoped listing's lone line belongs to
+  # whichever VM is up.
   two_vm_ls_proxy_port() {
-    printf '%s\n' "${2:-}" | awk -v vm="$1" -v scoped="${3:-}" \
-      '$1 == "HOSTNAME" && $2 == "PROXY:" && $3 == vm && $4 == "listening" {
-         sub(/^127\.0\.0\.1:/, "", $6); print $6; exit
-       }
-       scoped == "scoped" && $1 == "HOSTNAME" && $2 == "PROXY:" && $3 == "listening" {
-         sub(/^127\.0\.0\.1:/, "", $5); single = $5
-       }
-       END { if (single != "") print single }' | head -n1
+    local port
+    port="$(ls_proxy_ports "${2:-}" "$1" | awk '{ print $1 }')"
+    if [ -z "$port" ] && [ "${3:-}" = scoped ]; then
+      port="$(printf '%s\n' "${2:-}" | grep -E '^Box names: ' | head -n1 \
+        | sed -n 's/.*the HTTP proxy on //p' | grep -oE '127\.0\.0\.1:[0-9]+' \
+        | head -n1 | cut -d: -f2 || true)"
+    fi
+    printf '%s\n' "$port" | grep . || true
   }
 
   # One request from the HOST through one VM's published proxy port — the
@@ -32526,7 +33434,7 @@ proof_two_named_vms_on_one_machine() {
         fi
       fi
       echo "--- the session's ls row (its status) ---"
-      "$runner" ls 2>/dev/null | grep -F -- "$sid" || true
+      "$runner" ls -o wide 2>/dev/null | grep -F -- "$sid" || true
       echo "--- the box's /usr/bin (first entries) ---"
       "$runner" box exec "$sid" -- bash -c 'ls /usr/bin' 2>&1 | head -n 20 || true
       fail
@@ -32733,7 +33641,7 @@ proof_two_named_vms_on_one_machine() {
   two_vm_diag_forwarders both-up
 
   # ---- NET-057: one listing, both VMs, every box attributed ----------------
-  tw_ls="$(mnl ls 2>"$WORK/two-vm-ls.err")" \
+  tw_ls="$(mnl ls -o wide 2>"$WORK/two-vm-ls.err")" \
     || { echo "::error::'min ls' — no flag — failed on a two-VM host"
          echo "--- stderr ---"; cat "$WORK/two-vm-ls.err" 2>/dev/null || true
          fail; }
@@ -32770,7 +33678,7 @@ if hosts.get(b) != vm + ".local-minvmd0":
   tw_port_a="$(two_vm_ls_proxy_port default "$tw_ls")"
   tw_port_b="$(two_vm_ls_proxy_port "$tw_name" "$tw_ls")"
   if [ -z "$tw_port_a" ] || [ -z "$tw_port_b" ]; then
-    echo "::error::min ls did not report a HOSTNAME PROXY port for each VM — each VM's proxy must publish on a host port of its own, and the listing says which is whose (NET-059)"
+    echo "::error::min ls -o wide did not report a hostname proxy port for each VM on its Box names lines — each VM's proxy must publish on a host port of its own, and the listing says which is whose (NET-059)"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls"
     fail
   fi
@@ -32952,11 +33860,12 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
          echo "--- min ls stdout ---"; printf '%s\n' "$tw_ls_pre"
          echo "--- min ls stderr ---"; cat "$WORK/two-vm-ls-pre.err" 2>/dev/null || true
          fail; }
-  # `min ls` is `min box list --all` (#3937): the box's id is the first
-  # column, and with `-o wide` a box on VM <vm> names `<vm>.<host>` in its
+  # `min ls` is `min box list --all` (#3937): with `-o wide` the box's id
+  # is a column of its row, and a box on VM <vm> names `<vm>.<host>` in its
   # HOST column.
   if ! printf '%s\n' "$tw_ls_pre" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
-       '$1 == sid { for (i = 2; i <= NF; i++) if (index($i, vm ".") == 1) found = 1 }
+       '{ hit = 0; for (j = 1; j <= NF; j++) if ($j == sid) hit = 1 }
+        hit { for (i = 1; i <= NF; i++) if (index($i, vm ".") == 1) found = 1 }
         END { exit !found }'; then
     echo "::error::box B is not in the listing right before the stop — the stopped-VM beats below need a box that WAS listed, or its vanishing would prove nothing about the stop"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls_pre"
@@ -33010,7 +33919,8 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   # before the stop: the VM host daemon keeps a box with no row in its
   # persisted records until the box's destroy, whatever its name hold does.
   if ! printf '%s\n' "$tw_ls_after" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
-       '$1 == sid { for (i = 2; i <= NF; i++) { if ($i == "stopped") s = 1; if (index($i, vm ".") == 1) v = 1 } }
+       '{ hit = 0; for (j = 1; j <= NF; j++) if ($j == sid) hit = 1 }
+        hit { for (i = 1; i <= NF; i++) { if ($i == "stopped") s = 1; if (index($i, vm ".") == 1) v = 1 } }
         END { exit !(s && v) }'; then
     echo "::error::min ls does not list box B as a stopped box on the stopped VM $tw_name (NET-152)"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls_after"
@@ -33209,13 +34119,13 @@ while True:
   tw_redrawn=""
   for _ in $(seq 1 60); do
     # `--vm`: a bare `min ls` would autospawn the stopped default VM.
-    tw_redrawn="$(two_vm_ls_proxy_port "$tw_name" "$(two_vm_mn ls 2>/dev/null || true)" scoped)"
+    tw_redrawn="$(two_vm_ls_proxy_port "$tw_name" "$(two_vm_mn ls -o wide 2>/dev/null || true)" scoped)"
     [ -n "$tw_redrawn" ] && break
     sleep 1
   done
   if [ -z "$tw_redrawn" ] || [ "$tw_redrawn" = "$tw_held" ]; then
     echo "::error::the named VM's hostname proxy is not serving on a port other than the held $tw_held (got '${tw_redrawn:-<none>}') (T93)"
-    two_vm_mn ls 2>&1 || true
+    two_vm_mn ls -o wide 2>&1 || true
     fail
   fi
   tw_skip="$(two_vm_log_since "$tw_log" "$tw_log_lines" \
@@ -33257,7 +34167,7 @@ while True:
   tw_pin_ls=""
   tw_pin_serving=""
   for _ in $(seq 1 60); do
-    tw_pin_ls="$(two_vm_mn ls 2>&1 || true)"
+    tw_pin_ls="$(two_vm_mn ls -o wide 2>&1 || true)"
     tw_pin_serving="$(two_vm_ls_proxy_port "$tw_name" "$tw_pin_ls" scoped)"
     [ -n "$tw_pin_serving" ] && break
     case "$tw_pin_ls" in
@@ -33328,7 +34238,7 @@ while True:
 #   * the named VM boots while the default VM holds the hostname proxy's
 #     preferred port, so its proxy serves on a substitute port. Once the
 #     default VM stops and frees the preferred port, the named VM takes it
-#     back, and its `HOSTNAME PROXY` row lists both ports. A request through
+#     back, and its `Box names:` line lists both ports. A request through
 #     each port reaches the box.
 #   * a stopped VM's boxes stay in `min ls`, each `stopped` (NET-152).
 #   * inside a box, `min net expose --public` and an expose outside the
@@ -33448,17 +34358,19 @@ proof_ls_and_box_commands_tell_the_truth() {
   }
 
   # The cells of one box's row in a `min ls -o wide` table, as
-  # `VM|ADDRESS|STATE|EGRESS`. The VM is read from the HOST cell: the default
+  # `VM|ADDRESS|STATE|EGRESS`, the posture read from the NETWORK column. The VM is read from the HOST cell: the default
   # VM is the host local-minvmd0, and a named VM is <vm>.local-minvmd0. The
   # columns are cut at the header's own offsets (a header column is the
   # text between runs of two spaces), so a cell with spaces in it
-  # (`deny-all (default)`) stays whole.
+  # (`deny-all (default)`) stays whole. The wide header starts with ID.
   lt_ls_cells() {
     printf '%s\n' "$2" | python3 -c '
 import re, sys
 name = sys.argv[1]
 lines = sys.stdin.read().splitlines()
-header = next((l for l in lines if l.startswith("ID ") and "EGRESS" in l), None)
+def is_header(l):
+    return l.lstrip().startswith(("ID ", "NAME ")) and "NETWORK" in l
+header = next((l for l in lines if is_header(l)), None)
 if header is None:
     sys.exit(0)
 cols = [(m.group(0), m.start()) for m in re.finditer(r"\S+(?: \S+)*", header)]
@@ -33475,21 +34387,20 @@ def vm(host):
         return "default"
     return host[: -len(".local-minvmd0")] if host.endswith(".local-minvmd0") else host
 for row in lines:
-    if row is header or "  " not in row:
+    if is_header(row) or "  " not in row:
         continue
     if cell(row, "NAME") == name:
-        print("|".join([vm(cell(row, "HOST")), cell(row, "ADDRESS"), cell(row, "STATE"), cell(row, "EGRESS")]))
+        print("|".join([vm(cell(row, "HOST")), cell(row, "ADDRESS"), cell(row, "STATE"), cell(row, "NETWORK")]))
         break
 ' "$1"
   }
 
-  # Every port one VM's `HOSTNAME PROXY` row names, space-separated. An
-  # unscoped listing with two VMs names the VM as the row's third field. A
-  # listing scoped with `--vm` has one row and no VM field.
+  # Every proxy port one VM's `Box names:` line names, space-separated. An
+  # unscoped listing with two VMs has a `Box names on VM <vm>:` line for
+  # each. A listing scoped with `--vm` has one `Box names:` line, read with
+  # an empty VM.
   lt_proxy_ports() {
-    printf '%s\n' "$2" | awk -v vm="$1" '
-      $1 == "HOSTNAME" && $2 == "PROXY:" && ($3 == vm || vm == "") && /listening on/ { print; exit }
-    ' | grep -oE '127\.0\.0\.1:[0-9]+' | sed 's/^127\.0\.0\.1://' | tr '\n' ' ' | sed 's/ $//'
+    ls_proxy_ports "$2" "$1"
   }
 
   # One request from the host through a published proxy port to the box's
@@ -33731,7 +34642,7 @@ for row in lines:
   lt_want_line "the unknown-box refusal says no box has the name" \
     "No box named $lt_nobody." "$LT_ERR"
   lt_want_line "the unknown-box refusal names the command that lists every box" \
-    "Run \`min box list --all\` to see the boxes of every project." "$LT_ERR"
+    "→ min ls    list the boxes of every project" "$LT_ERR"
 
   # ---- the expose refusals inside the box ---------------------------------
   lt_run expose-public lt_mn box exec "$lt_b_sid" -- bash -c "/usr/bin/min net expose --public $lt_port"
@@ -33749,7 +34660,7 @@ $LT_ERR"
   local lt_port_default lt_ports_named
   lt_port_default="$(lt_proxy_ports default "$lt_ls" | awk '{ print $1 }')"
   lt_ports_named="$(lt_proxy_ports "$lt_vm" "$lt_ls")"
-  echo "check: HOSTNAME PROXY ports with both VMs up: default '${lt_port_default:-<none>}', $lt_vm '${lt_ports_named:-<none>}'"
+  echo "check: hostname proxy ports with both VMs up: default '${lt_port_default:-<none>}', $lt_vm '${lt_ports_named:-<none>}'"
   if [ -z "$lt_port_default" ] || [ -z "$lt_ports_named" ]; then
     echo "::error::min ls does not name a hostname proxy port for each VM"
     printf '%s\n' "$lt_ls"
@@ -33778,7 +34689,7 @@ $LT_ERR"
   # The watcher probes every 5 s. Allow several probes before the verdict.
   local lt_both="" lt_scoped=""
   for _ in $(seq 1 24); do
-    lt_scoped="$(lt_mn ls 2>/dev/null || true)"
+    lt_scoped="$(lt_mn ls -o wide 2>/dev/null || true)"
     lt_ports_named="$(lt_proxy_ports "" "$lt_scoped")"
     if [[ " $lt_ports_named " == *" $lt_port_default "* ]] \
        && [[ " $lt_ports_named " == *" $lt_substitute "* ]]; then
@@ -33786,13 +34697,13 @@ $LT_ERR"
     fi
     sleep 2.5
   done
-  echo "run: min --vm $lt_vm ls -> HOSTNAME PROXY ports '${lt_ports_named:-<none>}'"
+  echo "run: min --vm $lt_vm ls -> hostname proxy ports '${lt_ports_named:-<none>}'"
   if [ -z "$lt_both" ]; then
     echo "::error::VM $lt_vm did not list both its substitute port $lt_substitute and the freed preferred port $lt_port_default"
     printf '%s\n' "$lt_scoped"
     lt_fail
   fi
-  lt_want_line "the HOSTNAME PROXY row names both ports" "127.0.0.1:$lt_port_default" "$lt_scoped"
+  lt_want_line "the Box names line names both ports" "127.0.0.1:$lt_port_default" "$lt_scoped"
   lt_route "$lt_port_default" "the preferred port, taken back"
   lt_route "$lt_substitute" "the substitute port, still serving"
   lt_save_logs
@@ -34377,16 +35288,14 @@ proof_macos_box_opens_by_name_and_proxy() {
 
   # The box's address (the zone's A record for its name) and the proxy port.
   for _ in $(seq 1 40); do
-    mo_ls="$(mnl ls 2>/dev/null || true)"
-    mo_ans_port="$(printf '%s\n' "$mo_ls" \
-      | sed -En 's/^DNS SERVICE:.* on 127\.0\.0\.1:([0-9]+) \(UDP\).*/\1/p' | head -n1)"
-    mo_proxy_port="$(printf '%s\n' "$mo_ls" \
-      | sed -En 's/^HOSTNAME PROXY: .*listening on 127\.0\.0\.1:([0-9]+).*/\1/p' | head -n1)"
+    mo_ls="$(mnl ls -o wide 2>/dev/null || true)"
+    mo_ans_port="$(host_dns_port)"
+    mo_proxy_port="$(ls_proxy_ports "$mo_ls" | awk '{ print $1 }')"
     [ -n "$mo_ans_port" ] && [ -n "$mo_proxy_port" ] && break
     sleep 0.25
   done
   if [ -z "$mo_ans_port" ] || [ -z "$mo_proxy_port" ]; then
-    echo "::error::'min ls' names no DNS SERVICE port or no HOSTNAME PROXY port (got '${mo_ans_port:-<none>}' and '${mo_proxy_port:-<none>}')"
+    echo "::error::'min host show' names no DNS service port or 'min ls -o wide' names no hostname proxy port (got '${mo_ans_port:-<none>}' and '${mo_proxy_port:-<none>}')"
     printf '%s\n' "$mo_ls" | head -40
     fail
   fi
@@ -34495,7 +35404,7 @@ while True:
     echo "::error::the refusal does not name port $mo_declared, its holder ($mo_want_holder) and the --ingress remedy"
     fail
   fi
-  mo_ls="$(mnl ls 2>/dev/null || true)"
+  mo_ls="$(mnl ls -o wide 2>/dev/null || true)"
   if [[ "$mo_ls" == *"$mo_name_b"* ]]; then
     echo "::error::the refused activation left box $mo_name_b behind in 'min ls'"
     printf '%s\n' "$mo_ls" | head -40
@@ -34596,14 +35505,14 @@ proof_host_stop_stops_boxes_then_daemon_and_vm() {
   # The stop kept each record: the next command boots the VM again, and
   # each box is listed as stopped.
   for hs_box in "$hs_a" "$hs_b"; do
-    hs_state="$(mnl box show "$hs_box" </dev/null 2>"$hs_dir/show-$hs_box.err" \
-      | sed -n 's/^State: *//p' | tr -d '\r')"
+    hs_state="$(mnl box show "$hs_box" -o json </dev/null 2>"$hs_dir/show-$hs_box.err" \
+      | jq -r '.state // empty' 2>/dev/null || true)"
     if [ "$hs_state" != stopped ]; then
       echo "::error::box $hs_box is not listed as stopped after the host stop (state '${hs_state:-<none>}')"
       cat "$hs_dir/show-$hs_box.err" 2>/dev/null || true
       fail
     fi
-    echo "check: $hs_box: State: stopped"
+    echo "check: $hs_box: state stopped"
   done
 
   mnl box rm --force "$hs_a" >/dev/null 2>&1 || true
@@ -34634,8 +35543,14 @@ case "${1:-}" in
     proof_own_ip_egress_declared_and_enforced
     proof_task_run
     proof_task_run_parity
+    proof_in_box_task_run_interrupt
+    proof_box_rm_refuses_commits_made_in_the_box
+    proof_shell_exit_keeps_unpushed_commits
+    proof_box_stop_while_creating_is_refused
     proof_task_network_inherits_session
     proof_project_box_type_network
+    proof_box_start_attaches_a_box_entry
+    proof_box_exit_names_the_exit
     proof_project_task_box_type
     proof_hooks
     proof_skip_scaffold
@@ -34761,8 +35676,9 @@ case "${1:-}" in
     # rely on the lane's daemon or the host's packet filter as it found them.
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
-  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | task_network_inherits_session | hooks \
-    | project_box_type_network | project_task_box_type \
+  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
+    | project_box_type_network | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+    | shell_exit_keeps_unpushed_commits \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -34845,8 +35761,9 @@ case "${1:-}" in
   *)
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
-    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity task_network_inherits_session hooks"
-    echo "         project_box_type_network project_task_box_type"
+    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
+    echo "         project_box_type_network box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "         shell_exit_keeps_unpushed_commits"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"

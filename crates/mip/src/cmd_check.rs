@@ -60,7 +60,6 @@ pub async fn cmd_check(args: CheckArgs, ctx: &mut Context) -> Result<(), Error> 
 
     let all_graph = ctx.graph_from_all_packages();
 
-    // Download packages if the graph compiles + we are going to check packages.
     if let Ok(g) = all_graph.as_ref()
         && ctx.use_remote_cache()
         && args.kind.check_packages()

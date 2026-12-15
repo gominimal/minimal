@@ -290,8 +290,11 @@ pub struct Answer {
 /// What the question tells the person (BEP-108).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
-    /// The question and what an approval lets the box do.
+    /// The question on its first line, then, indented, who asks for the
+    /// credential, for which hosts, and what an approval lets the box do.
     pub text: String,
+    /// The project as the answers name it.
+    pub project_name: String,
     /// What the person is told about a remembered answer.
     pub remember_text: String,
     /// Whether the person can have the answer remembered. Not under a rule
@@ -709,41 +712,57 @@ pub fn approve(
         let rule_asks = matches!(decision.source, Source::Rule { .. });
         let can_remember = nameable && !rule_asks;
         let keeps_approval = can_remember && tables.keeps_approval;
-        let holds = format!(
-            "The credential{} {}",
-            if variables.len() == 1 { "" } else { "s" },
-            list_of(variables)
+        // The project as the question names it: the last part of the root a
+        // remembered answer names.
+        let project_name = shown_root.file_name().map_or_else(
+            || shown_root.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
         );
-        let who = if asker.who.is_empty() {
-            String::new()
+        let github = is_github_sign_in(credential);
+        let thing = if github {
+            "your GitHub sign-in".to_owned()
         } else {
-            format!(" {} asked for it.", asker.who)
+            describe(credential, false)
         };
-        let hosts = if asker.hosts.is_empty() {
-            String::new()
+        let mut lines = Vec::new();
+        let vars = list_of(variables);
+        let asks = if asker.who.is_empty() {
+            format!("The box asks for it ({vars})")
         } else {
-            format!(
-                " Its service would add the hosts {}.",
-                asker.hosts.join(", ")
-            )
+            format!("{} asks for it ({vars})", capitalised(&asker.who))
         };
+        if asker.hosts.is_empty() {
+            lines.push(format!("{asks}."));
+        } else {
+            lines.push(format!("{asks},"));
+            lines.push(format!("for {}.", hosts_phrase(&asker.hosts, github)));
+        }
+        if github && widened {
+            lines.push(
+                "It is your whole GitHub sign-in: this host is not enrolled, so min cannot \
+                 narrow it to the scopes the file declares."
+                    .to_owned(),
+            );
+        }
+        lines.push(if github {
+            "Code in the box can then act as you on GitHub.".to_owned()
+        } else {
+            format!("Code in the box can then {}.", effect(credential))
+        });
+        if shown_root != &project.root {
+            lines.push(format!(
+                "A remembered answer names {}, the root of this worktree's repository.",
+                shown_root.display()
+            ));
+        }
+        let mut text = format!("Give boxes in {project_name} {thing}?");
+        for line in &lines {
+            text.push_str("\n  ");
+            text.push_str(line);
+        }
         let question = Question {
-            text: format!(
-                "{holds} {verb} {what}.{who}{hosts} Approve it for the project {project}? \
-                 An approval lets the code in the box {effect}.{worktree}",
-                verb = if variables.len() == 1 { "is" } else { "are" },
-                what = describe(credential, widened),
-                project = project.root.display(),
-                effect = effect(credential),
-                worktree = if shown_root == &project.root {
-                    String::new()
-                } else {
-                    format!(
-                        " A remembered answer names {}, the root of this worktree's repository.",
-                        shown_root.display()
-                    )
-                },
-            ),
+            text,
+            project_name,
             remember_text: if rule_asks {
                 format!(
                     "{} asks for this credential at every creation, so no answer is kept.",
@@ -762,8 +781,8 @@ pub fn approve(
                 )
             } else {
                 format!(
-                    "A remembered answer applies to later creations in {} for this credential, \
-                     and min writes it to {}.",
+                    "\"Don't ask again\" keeps your answer for this credential for the later \
+                     boxes in {}: min writes it to {}.",
                     shown_root.display(),
                     tables.policy_path.display()
                 )
@@ -800,18 +819,21 @@ pub fn approve(
 /// A terminal that gives no answer.
 pub fn ask_at_terminal(question: &Question) -> anyhow::Result<Answer> {
     use anyhow::Context as _;
-    eprintln!("{}", question.text);
-    eprintln!("{}", question.remember_text);
+    // A remembered answer's place is in the choices' words. The note prints
+    // only where the choices cannot say it: no answer is kept, or a yes is.
+    if !question.can_remember || question.keeps_approval {
+        eprintln!("{}", question.remember_text);
+    }
     let choices = answer_choices(question);
     let picked = inquire::Select::new(
-        "Approve this credential?",
-        choices.iter().map(|c| c.0).collect(),
+        &question.text,
+        choices.iter().map(|c| c.0.clone()).collect(),
     )
     .raw_prompt()
     .context("min did not read the answer from the terminal")?;
     let (_, approve, remember) = choices
         .get(picked.index)
-        .copied()
+        .cloned()
         .context("the terminal gave an answer that is not a choice")?;
     Ok(Answer { approve, remember })
 }
@@ -819,18 +841,60 @@ pub fn ask_at_terminal(question: &Question) -> anyhow::Result<Answer> {
 /// The choices the question offers, each with its label, whether it
 /// approves and whether it is remembered. "No" comes first. A question with
 /// no place to keep an answer offers no remembered choice, and one that
-/// keeps a yes offers no yes for this box only.
-fn answer_choices(question: &Question) -> Vec<(&'static str, bool, bool)> {
+/// keeps a yes offers no yes for this box only. A remembered yes applies to
+/// every box of the project.
+fn answer_choices(question: &Question) -> Vec<(String, bool, bool)> {
+    let project = &question.project_name;
     [
-        ("No", false, false),
-        ("No, and remember", false, true),
-        ("Yes, for this box only", true, false),
-        ("Yes, and remember", true, true),
+        ("No".to_owned(), false, false),
+        (
+            format!("No, and don't ask again for {project}"),
+            false,
+            true,
+        ),
+        ("Yes, for this box only".to_owned(), true, false),
+        (format!("Yes, for every box in {project}"), true, true),
     ]
     .into_iter()
     .filter(|(_, _, remember)| question.can_remember || !remember)
     .filter(|(_, approve, remember)| !(question.keeps_approval && *approve && !remember))
     .collect()
+}
+
+/// Whether `credential` is the person's GitHub sign-in, which the question
+/// names in those words.
+fn is_github_sign_in(credential: &Credential) -> bool {
+    matches!(
+        credential,
+        Credential::Broker { mode, scopes }
+            if mode == "user" && scopes == &["github:user-token".to_owned()]
+    )
+}
+
+/// `text` with its first letter upper case.
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// The hosts a question names: the first two, then how many more.
+fn hosts_phrase(hosts: &[String], github: bool) -> String {
+    let kind = if github { "GitHub hosts" } else { "hosts" };
+    match hosts {
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, rest @ ..] => {
+            let more = if rest.len() == 1 {
+                kind.trim_end_matches('s').to_owned()
+            } else {
+                kind.to_owned()
+            };
+            format!("{a}, {b} and {} more {more}", rest.len())
+        }
+        [] => String::new(),
+    }
 }
 
 /// Report a remembered answer that was not saved: the lines to add, on
@@ -1062,8 +1126,15 @@ mod tests {
             "{}",
             question.remember_text
         );
-        let labels: Vec<&str> = answer_choices(question).iter().map(|c| c.0).collect();
-        assert_eq!(labels, ["No", "No, and remember", "Yes, and remember"]);
+        let labels: Vec<String> = answer_choices(question).into_iter().map(|c| c.0).collect();
+        assert_eq!(
+            labels,
+            [
+                "No",
+                "No, and don't ask again for app",
+                "Yes, for every box in app"
+            ]
+        );
         let written = std::fs::read_to_string(&f.policy).unwrap();
         assert!(written.contains("project = \"/work/app\""), "{written}");
         assert!(written.contains("action = \"allow\""), "{written}");
@@ -1175,13 +1246,17 @@ mod tests {
         let f = Fixture::new("", "");
         let (_, questions, _) = f.run(true, Some(YES));
         let text = &questions[0].text;
-        assert!(text.contains("/work/app"), "{text}");
-        assert!(text.contains("NPM_TOKEN"), "{text}");
+        // The question names the project and the credential on its first
+        // line, then who asks for it and what it lets the box do (#4006).
         assert!(
-            text.contains("the item npm in the keychain store"),
+            text.starts_with("Give boxes in app the item npm in the keychain store?\n"),
             "{text}"
         );
-        assert!(text.contains("lets the code in the box"), "{text}");
+        assert!(text.contains("NPM_TOKEN"), "{text}");
+        assert!(
+            text.contains("\n  Code in the box can then use the item npm"),
+            "{text}"
+        );
         // A narrowed credential and a wider one are different questions.
         let grant = |scopes: &[&str]| SecretGrant {
             source: GrantSource::Broker,
@@ -1241,7 +1316,7 @@ mod tests {
         let f = Fixture::new("", "");
         let (_, questions, _) = f.run(true, Some(YES));
         let text = &questions[0].remember_text;
-        assert!(text.contains("later creations in /work/app"), "{text}");
+        assert!(text.contains("later boxes in /work/app"), "{text}");
         assert!(text.contains("for this credential"), "{text}");
         assert!(text.contains(&f.policy.display().to_string()), "{text}");
     }
@@ -1417,7 +1492,7 @@ mod tests {
         let askers = std::collections::BTreeMap::from([(
             "NPM_ALIAS".to_owned(),
             Asker {
-                who: "the loadout tool, through its service npm,".into(),
+                who: "the tool loadout's npm service".into(),
                 loadout: Some("tool".into()),
                 hosts: vec!["registry.npmjs.org".into()],
             },
@@ -1437,7 +1512,10 @@ mod tests {
         )
         .unwrap();
         assert!(text.contains("NPM_ALIAS and NPM_TOKEN"), "{text}");
-        assert!(text.contains("the loadout tool"), "{text}");
+        assert!(
+            text.contains("The tool loadout's npm service asks for it (NPM_ALIAS and NPM_TOKEN)"),
+            "{text}"
+        );
         assert!(text.contains("registry.npmjs.org"), "{text}");
         // Off a terminal the refusal names the loadout flag.
         let err = approve(
@@ -1501,13 +1579,14 @@ mod tests {
         )
         .unwrap();
         assert!(
-            text.contains("your whole GitHub sign-in (`full`)"),
+            text.starts_with("Give boxes in app your GitHub sign-in?\n"),
             "{text}"
         );
         assert!(
-            text.contains("wider than the scopes the file declares"),
+            text.contains("It is your whole GitHub sign-in: this host is not enrolled"),
             "{text}"
         );
+        assert!(text.contains("the scopes the file declares"), "{text}");
     }
 
     #[test]

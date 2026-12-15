@@ -10,7 +10,7 @@ common pattern for building software.
 
 You define a stack in a [Nickel](https://nickel-lang.org/) file at
 `stacks/<stack name>/stack.ncl`, in your codebase or in any layer of your
-[software supply chain](../concepts/software-supply-chain.md). The `stacks/`
+[software supply chain](../concepts/supply-chain-and-sandboxing.md). The `stacks/`
 directory of a layer is always beside the
 [`minimal.toml`](./minimal-dot-toml.md) file at the base of the layer. A
 layer that defines no stacks does not need the directory.

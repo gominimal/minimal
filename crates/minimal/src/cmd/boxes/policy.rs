@@ -18,8 +18,8 @@ pub fn deny_all_default_notice(phase: boxes::EgressDefaultPhase) -> Option<&'sta
         boxes::EgressDefaultPhase::Announced => None,
         boxes::EgressDefaultPhase::InForce => Some(
             "This box can reach no external address: a --network own_ip box with no egress \
-             rules gets the deny-all default. To allow outbound traffic, activate a new \
-             session with --allow-subnets or --allow-dns-hosts, for example \
+             rules gets the deny-all default. To allow outbound traffic, start a new \
+             box with --allow-subnets or --allow-dns-hosts, for example \
              --allow-dns-hosts github.com.",
         ),
     }

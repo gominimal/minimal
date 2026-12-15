@@ -1,0 +1,9 @@
+{
+  "schema": "min/v1/host",
+  "name": "local-minvmd0",
+  "provider": "local-minvmd",
+  "state": "running",
+  "socket": "/state/local-minvmd0/ssh.sock",
+  "daemon_version": "0.8.0-rc2",
+  "hostname_proxy_port": 7654
+}

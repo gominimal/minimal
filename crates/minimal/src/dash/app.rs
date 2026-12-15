@@ -883,8 +883,8 @@ fn created_status(
     if egress_deny_all_default {
         status.push_str(
             "; This box can reach no external address: a --network own_ip box with no \
-             egress rules gets the deny-all default. To allow outbound traffic, activate a \
-             new session with --allow-subnets or --allow-dns-hosts, for example \
+             egress rules gets the deny-all default. To allow outbound traffic, start a new \
+             box with --allow-subnets or --allow-dns-hosts, for example \
              --allow-dns-hosts github.com.",
         );
     }
@@ -2031,16 +2031,23 @@ fn attach_and_resume(
         });
     match result {
         Ok(status) => {
-            model.status = Some(match status.code() {
-                Some(0) => "detached".to_string(),
-                _ => format!("attach ended: {status}"),
-            });
+            model.status = Some(attach_ended_status(&status));
             status.code()
         }
         Err(e) => {
             model.status = Some(format!("error: attach failed: {e:#}"));
             None
         }
+    }
+}
+
+/// The dashboard's status line after an attach ended with ssh's `status`.
+fn attach_ended_status(status: &std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(0) => "detached".to_string(),
+        // The box's entrypoint returned, which ended the box (#4278).
+        Some(crate::ENTRYPOINT_ENDED_ATTACH) => "exited".to_string(),
+        _ => format!("attach ended: {status}"),
     }
 }
 
@@ -2135,6 +2142,17 @@ impl Drop for TerminalGuard {
 mod tests {
     use super::*;
     use crate::dash::rpc::HostData;
+
+    // #4278: an attach whose box's entrypoint ended the box reads
+    // "exited", not "detached".
+    #[test]
+    fn dash_attach_status_names_an_exited_box() {
+        use std::os::unix::process::ExitStatusExt;
+        let ended = |code: i32| attach_ended_status(&std::process::ExitStatus::from_raw(code << 8));
+        assert_eq!(ended(0), "detached");
+        assert_eq!(ended(crate::ENTRYPOINT_ENDED_ATTACH), "exited");
+        assert_eq!(ended(254), "attach ended: exit status: 254");
+    }
 
     // BOX-171, BOX-175: a dashboard create in a project whose session entry
     // is sealed selects no loadout, so a broken default loadout is never
@@ -2231,7 +2249,8 @@ mod tests {
         assert_eq!(
             lines
                 .iter()
-                .filter(|l| l.as_str() == "warning: unknown fields in task lint: colour")
+                .filter(|l| l.starts_with("warning: ")
+                    && l.ends_with(": unknown key colour in [tasks.lint] (ignored)."))
                 .count(),
             1,
             "the warning, once: {lines:?}"
@@ -2252,7 +2271,7 @@ mod tests {
         let status = model.status.clone().unwrap_or_default();
         assert!(status.starts_with("session created; hint: "), "{status}");
         assert!(
-            status.contains("; warning: unknown fields in task lint: colour"),
+            status.contains(": unknown key colour in [tasks.lint] (ignored)."),
             "{status}"
         );
         assert!(!status.contains('\n'), "one status line: {status:?}");
@@ -2445,8 +2464,8 @@ mod tests {
         assert!(
             status.ends_with(
                 "; This box can reach no external address: a --network own_ip box with no \
-                 egress rules gets the deny-all default. To allow outbound traffic, activate \
-                 a new session with --allow-subnets or --allow-dns-hosts, for example \
+                 egress rules gets the deny-all default. To allow outbound traffic, start \
+                 a new box with --allow-subnets or --allow-dns-hosts, for example \
                  --allow-dns-hosts github.com."
             ),
             "{status}"

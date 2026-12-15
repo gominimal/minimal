@@ -1536,7 +1536,7 @@ pub struct Record {
     /// client's `BoxConfig::ends_with_run`). The box's actor clears it
     /// when a task run starts the box's entrypoint (T43), so from then on
     /// a restart keeps the box's record (BOX-038). Read only by the resume
-    /// (`resume_active_sessions`, which runs on Linux only, so on other
+    /// (`resume_active_boxes`, which runs on Linux only, so on other
     /// hosts the mark is written and never read). Defaults to `false` for
     /// every record that predates the field.
     ///
@@ -1578,8 +1578,8 @@ pub struct Record {
 
     /// The Box Type this box was created as (BOX-001): the type its
     /// received spec names, such as a project type built on
-    /// [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else the creating verb's
-    /// type for a create that sends no spec. Daemon-owned: the create
+    /// [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else [`SESSION_BOX_TYPE`]
+    /// for a create that sends no spec. Daemon-owned: the create
     /// stamps it, after admission checked the spec's built-in root
     /// (BOX-160). `None` for a record that predates the field.
     #[serde(default)]
@@ -2146,7 +2146,7 @@ pub mod box_name {
 
     /// The exit code of a name that a written-name check refuses
     /// (BOX-007): the code the BOX spec gives a name that breaks a rule.
-    pub const NAME_RULE_EXIT_CODE: i32 = 3;
+    pub const NAME_RULE_EXIT_CODE: i32 = 2;
 
     /// The rule a written name breaks (BOX-007).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2811,7 +2811,7 @@ pub mod box_name {
             for (bad, rule) in cases {
                 let refusal = check_written_name(bad).expect_err(bad);
                 assert_eq!(refusal.rule, rule, "{bad:?}");
-                assert_eq!(refusal.exit_code(), 3, "{bad:?}");
+                assert_eq!(refusal.exit_code(), 2, "{bad:?}");
                 let text = refusal.to_string();
                 assert!(NameRuleRefusal::is_text(&text), "{text}");
                 assert!(!text.contains('\n'), "{text:?}");
@@ -2839,7 +2839,7 @@ pub mod box_name {
             let odd = named(2, "self", BoxState::Active);
             let refusal = check_rename(&[me.clone(), odd], me.id, "self").unwrap_err();
             assert!(matches!(refusal, RenameRefusal::NameRule(_)), "{refusal:?}");
-            assert_eq!(refusal.exit_code(), 3);
+            assert_eq!(refusal.exit_code(), 2);
 
             for status in [
                 BoxState::Stopped,

@@ -30,10 +30,17 @@
 # `package_version` test (crates/common/tests/package_version.rs) and `just
 # check-version`, so drift fails the PR that introduces it, not the release:
 #
-#   1. strictly greater than the newest v* tag (pre-release tags included:
-#      after `v0.6.0-rc1` is cut, `0.6.0-rc1` must become `0.6.0-rc2` or
-#      `0.6.0`);
-#   2. at least the version the commits since the last release require,
+#   1. strictly greater than the newest v* tag on its own X.Y line, the line
+#      of package.version's core (pre-release tags included: after
+#      `v0.6.0-rc1` is cut, `0.6.0-rc1` must become `0.6.0-rc2` or `0.6.0`).
+#      A line with no tag yet compares against the newest tag overall. "Newest"
+#      is git's version order, so package.version must also equal no tag on
+#      its line;
+#   2. when any tag is on a line above package.version's, the rev must be on
+#      package.version's line: the newest tag it reaches (pre-release tags
+#      included) is on that line, and its history shared with the newest tag
+#      ends at or before that tag;
+#   3. at least the version the commits since the last release require,
 #      comparing cores, so a declared `0.6.0-rc1` satisfies a required `0.6.0`.
 #      Declaring MORE than required (a deliberate minor over a fix-only range)
 #      is allowed; declaring less is the drift this catches.
@@ -182,16 +189,16 @@ base_tag="$(semver_tags --merged "$REV" | grep -v -- '-' | sed -n '1p' || true)"
 [ -n "$base_tag" ] || die "no released v* tag (vX.Y.Z) reachable from $REV in $REPO — nothing to derive from (shallow clone? actions/checkout needs fetch-depth: 0)"
 base_version="${base_tag#v}"
 
-# Newest SemVer tag overall, pre-releases included, for the strictly-greater
-# check. Deliberately NOT scoped to tags reachable from the rev (unlike the
-# range base above): tags are one namespace for the whole repository, and a
-# release must exceed every version ever tagged, whatever branch it was cut
-# from — a version below an existing tag would publish as a downgrade and an
-# equal one is a tag collision at publish. A tag on an unmerged branch that sits above
-# package.version therefore fails --check on purpose: main's declared next
-# release is genuinely wrong until it is bumped past it.
+# Newest SemVer tag overall, pre-releases included. Not scoped to tags
+# reachable from the rev (unlike the range base above): tags are one namespace
+# for the whole repository, so a tag on an unmerged branch still counts.
 newest_tag="$(semver_tags | sed -n '1p' || true)"
-newest_version="${newest_tag#v}"
+
+# line_of <version> — the X.Y of a version's core.
+line_of() {
+    local c="${1%%[-+]*}"
+    printf '%s\n' "${c%.*}"
+}
 
 # --- The walk ----------------------------------------------------------------
 #
@@ -281,7 +288,7 @@ done < <(git -C "$REPO" log --no-merges --reverse --format=$'%H\x1f%s\x1f%b\x1e'
 
 # --- The next version --------------------------------------------------------
 
-IFS=. read -r major minor patch <<<"$base_version"
+IFS=. read -r major minor patch <<<"${base_version%%+*}"
 case "$level" in
     major) next="$((major + 1)).0.0" ;;
     minor) next="$major.$((minor + 1)).0" ;;
@@ -344,8 +351,46 @@ case "$MODE" in
         [ -n "$package_version" ] || die "could not extract package.version from $CARGO_TOML"
         is_semver "$package_version" || die "package.version '$package_version' in $CARGO_TOML is not SemVer"
 
-        if [ "$(semver_cmp "$package_version" "$newest_version")" != gt ]; then
-            die "package.version $package_version is not strictly greater than the newest tag $newest_tag — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
+        line="$(line_of "$package_version")"
+        # The newest is git's first, which can rank below package.version
+        # under SemVer while an older tag equals it (`-rc10` sorts above
+        # `-rc2`), so every tag on the line is also checked for equality.
+        line_tag="" equal_tag=""
+        while IFS= read -r t; do
+            [ "$(line_of "${t#v}")" = "$line" ] || continue
+            [ -n "$line_tag" ] || line_tag="$t"
+            if [ "$(semver_cmp "$package_version" "${t#v}")" = eq ]; then equal_tag="$t"; fi
+        done < <(semver_tags)
+        if [ -n "$line_tag" ]; then
+            against="the newest tag $line_tag on line $line"
+        else
+            against="the newest tag $newest_tag (no tag on line $line yet)"
+        fi
+        cmp_tag="${line_tag:-$newest_tag}"
+        if [ "$(semver_cmp "$package_version" "${cmp_tag#v}")" != gt ]; then
+            die "package.version $package_version is not strictly greater than $against — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
+        fi
+        if [ -n "$equal_tag" ]; then
+            die "package.version $package_version equals the existing tag $equal_tag — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
+        fi
+        reach_tag="$(semver_tags --merged "$REV" | sed -n '1p' || true)"
+        # A branch that forked from the newer line's history after this line's
+        # tag (main before a merge-back) can reach only this line's tags too.
+        # After criss-cross merges the shared history has several best merge
+        # bases, and plain merge-base names only one of them, so every base
+        # must be in this line's tag.
+        forks="$(git -C "$REPO" merge-base --all "$REV" "$newest_tag" || true)"
+        shared_on_line=""
+        if [ -n "$forks" ]; then
+            shared_on_line=yes
+            for fork in $forks; do
+                git -C "$REPO" merge-base --is-ancestor "$fork" "$reach_tag" || shared_on_line=""
+            done
+        fi
+        if [ "$(semver_cmp "$(line_of "${newest_tag#v}").0" "$line.0")" = gt ] \
+            && { [ "$(line_of "${reach_tag#v}")" != "$line" ] \
+                || [ -z "$shared_on_line" ]; }; then
+            die "package.version $package_version is not strictly greater than the newest tag $newest_tag, and $REV is not on the $line release line — $CARGO_TOML must declare the NEXT release (the commits since $base_tag require at least $next)"
         fi
         declared_core="${package_version%%-*}"
         declared_core="${declared_core%%+*}"
@@ -367,7 +412,7 @@ case "$MODE" in
             esac
             die "package.version $package_version is behind the commits since $base_tag, which require a $level bump to at least $next ($reason) — bump $CARGO_TOML"
         fi
-        printf 'next-version: package.version %s satisfies the %d commit(s) since %s (%s bump, at least %s) and is greater than the newest tag %s\n' \
-            "$package_version" "$n_commits" "$base_tag" "$level" "$next" "$newest_tag"
+        printf 'next-version: package.version %s satisfies the %d commit(s) since %s (%s bump, at least %s) and is greater than %s\n' \
+            "$package_version" "$n_commits" "$base_tag" "$level" "$next" "$against"
         ;;
 esac

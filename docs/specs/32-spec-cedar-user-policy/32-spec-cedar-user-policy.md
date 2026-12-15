@@ -5,7 +5,7 @@ owner: evanspearman
 epic: gominimal/inbox#1231
 arch: https://github.com/gominimal/arch/blob/327e1b57d16b31ae1f4249cb317e3bd5b22e98b8/architecture.md
 arch_sha: "327e1b57d16b31ae1f4249cb317e3bd5b22e98b8"
-updated: 2026-11-16
+updated: 2026-12-07
 ---
 
 # UPOL — Cedar user policy
@@ -16,9 +16,11 @@ The user policy decides what a box can take from the user's machine and what it 
 
 After this change, the user policy is a Cedar file that `min` reads on the client. A rule names a principal and the action it takes. The principal is a project, a loadout, or a package from an upstream other than gominimal/pkgs. The rule also names the item that the principal asks for. A rule can also name the box the request is for. A rule can pin a principal to a hash of its contents, so a change makes `min` ask again. The user approves lifecycle hooks one at a time, by name. A sensitive item enters a box only when every principal in that box can coexist with it. The CLI, its prompt, its headless refusal and `min task run` use the same policy. The daemon applies the client's verdicts. `min` converts an existing TOML policy on a best-effort basis, and a fresh install gets a default policy.
 
-In this spec, an **activation** is every `min` command that creates a box, `min task run` included. A requirement that fails or refuses an activation also fails or refuses the task that `min task run` starts.
+Release 0.8 adds network settings and credentials to what a box can carry. A box can now hold a credential. It can open egress to a host or a subnet. It can publish an ingress port and share the host network. It can also trust a CA certificate. A project, a loadout or a service can ask for each of these. The user policy decides them as it decides a host file. A request names a principal, an action and the item. Every principal in the box must be able to coexist with the item. With `@effect("ask")`, a rule makes `min` ask even when a `permit` matches the request. The approval of a credential for a project (BEP-105 to 108) is a rule in this policy. It is not a table of its own.
 
-`min` runs **interactively** when the user passes neither `--no-prompt` nor the global `--no-input` flag, and `min` has a terminal. `--no-prompt` belongs to the commands that activate a box and is not a flag of `min task run`. For `min task run`, only the global `--no-input` flag or a missing terminal makes `min` non-interactive. A prompt in this spec appears only when `min` runs interactively, and UPOL-106 to 108 state what happens otherwise.
+In this spec, an **activation** is the start of a box by any `min` command, whatever the box's Box Type. A restart and a resume of a stopped box are activations. A requirement applies to every box. None follows the Box Type, and a rule can tell boxes apart with `context.box.type`.
+
+`min` runs **interactively** when the user passes neither `--no-prompt` nor the global `--no-input` flag, and `min` has a terminal. `--no-prompt` is a flag of every command that starts a box (UPOL-137). A prompt in this spec appears only when `min` runs interactively, and UPOL-106 to 108 state what happens otherwise.
 
 **Success:** a rule can name one principal or one box of a project, and then decides no request from any other principal or box. This holds for every request that the policy governs, which means host files, host variables, box variables, box files, the host paths that a task mounts read-write, lifecycle hooks and packages. A pinned approval asks again when the principal's files change. A host file or host variable enters a box only when every principal in the box can coexist with it. `min task run` follows the same policy.
 
@@ -135,7 +137,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   <!-- Acceptance criteria, for the EARS step:
        - `min` reads loadouts only from `<config>/minimal/loadouts/`. No loadout skips a gate because of its directory.
        - A rule such as `permit(principal == Loadout::"<path>", action, resource);` permits every request from that loadout. A matching `forbid` still wins.
-       - `docs/concepts/loadouts.md` and `docs/reference/user-policy.md` show the trust rule, with and without a pin.
+       - `docs/how-to/loadouts.md` and `docs/reference/user-policy.md` show the trust rule, with and without a pin.
   -->
 - AS A user with no loadouts configured. I WANT the orientation banner and the shaped prompt to come with `min` itself, not from a built-in loadout. SO THAT a box with no loadouts does not make a user-policy request, also under `--no-prompt`.
   <!-- Acceptance criteria, for the EARS step:
@@ -224,6 +226,70 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
        - `box_entry` in `crates/minimal/src/cmd/boxes/create.rs` decides each inherited variable before it reads the value from the environment, as S6 requires.
   -->
 
+- AS A user. I WANT to mark a `forbid` rule as "ask" so `min` asks me about a request although a `permit` rule matches it. SO THAT I can keep a standing question on an item that I otherwise approve, such as a credential.
+  <!-- Acceptance criteria, for the EARS step:
+       - `@effect("ask")` is a second value of the annotation that S2 introduces for "ignore". A matching `forbid` rule with it gives the request the outcome Undecided.
+       - A plain `forbid` rule beats an ask rule, an ask rule beats an ignore rule, and an ignore rule beats a `permit`. The order for one request is Denied, then Undecided by ask, then Ignored, then Allowed.
+       - The prompt for a request that an ask rule holds offers no permanent allow and no permanent ignore, because the ask rule would still match. The headless refusal prints no rule to paste for the same reason. It names the ask rule instead.
+       - The Kani harness for the outcome mapping covers the ask mark.
+  -->
+- AS A user. I WANT a rule to decide whether a box can access a credential, separately for each project. SO THAT a project, a loadout or a service cannot put a credential of mine in a box whose code it controls without my approval.
+  <!-- Acceptance criteria, for the EARS step:
+       - A credential is a `[secrets]` entry that a box holds: a broker grant, a store reference or a `client_env` value. It is an `accessBoxCredential` request on `BoxCredential::"<id>"`. The ids are `broker:<mode>:<scopes>`, `store:<store>:<item>` and `client_env:<name>`. The scopes are sorted and joined with commas. A narrowed grant and a wider grant of one credential have different ids, so a rule for one never decides the other.
+       - The principal is the project, whether the project, a loadout or a service asked for the credential. A linked worktree is a project of its own, with its own id, and asks again. `context.box` names the box's entry, as S3 states.
+       - A `client_env` credential makes this request and no `readHostVariable` request.
+       - The consent of a store item, which has no project, is a rule with no principal scope on the item: a `forbid` for deny, or a `forbid` with `@effect("ask")`.
+       - A rule for a credential is an ordinary rule. It can name one project, match many project paths with `like`, or name no principal. No check at load limits its principal.
+       - The trust rule of S16 covers credentials, as it covers every action of the project.
+       - `min` mints no sealed member and sends no store reference for a credential until the request and every coexist request on it are Allowed.
+       - The user holds the credential before `min` decides or asks. Otherwise `min` refuses as BEP-104 states.
+       - `--yes` never answers the question about a credential, never answers a request that an ask rule holds, and does not show the trust prompt. For a credential or an ask rule the command fails with exit 2. It answers an undecided network or certificate request as allow once, with or without a rule for the principal, and writes no rule. `--no-prompt` overrides it. A denial exits 5. An undecided request with no prompt exits 2.
+       - `min task run` decides the same request with the project as principal and the task in `context.box`.
+       - The prompt says which project and which credential it asks about, and what an approval lets the code in the box do with the credential, at the breadth of the grant.
+  -->
+- AS A user. I WANT a rule to decide each host and subnet that a project, a loadout or a service opens in a box's egress. SO THAT a tool that I install cannot open a connection from the box that I did not choose.
+  <!-- Acceptance criteria, for the EARS step:
+       - Each host or subnet that a project or a selected loadout adds, and each host that a service of `network.uses` adds, is a `setBoxEgress` request on `BoxEgress::"host:<name>"` or `BoxEgress::"subnet:<cidr>"`. The attributes are `kind` and `value`. Egress to every address is the subnet `0.0.0.0/0`, so a rule can match it.
+       - The principal is the project or the loadout that adds the item. For a service it is the project or the loadout that names the service. Spec 29 BOX-238 reports it for each value.
+       - A value from a command-line flag, `[upstream]`, the defaults of a built-in Box Type or the client configuration has no principal and makes no request. A flag is the user's own act.
+       - `min` decides a loadout's requests before the loadout's lists join the box's egress, as S7 states for variables.
+       - An Ignored item leaves out only that host or subnet. The service's other hosts and its grant stay.
+       - An undecided request prompts, and every principal in the box takes part in a coexist request on the item, as S8 states for host files.
+  -->
+- AS A user. I WANT a rule to decide the ports that a box publishes. SO THAT a project cannot expose a service from a box on my machine without my approval.
+  <!-- Acceptance criteria, for the EARS step:
+       - Each static port mapping of the project's expanded entry is a `setBoxIngress` request on `BoxIngress::"<proto>/<external port>:<internal port>"`, with kind `mapping`.
+       - A dynamic range with the stance `allow` or `ask` is a request on `BoxIngress::"<proto>/<from>-<to>"`, with kind `range` and the stance in an attribute. A range with no stance, or with `deny`, makes no request.
+       - A loadout cannot set ingress (BOX-239), so the principal is the project.
+       - The prompt that `min` shows when a process in a running box listens on a port (NET-016) is a separate control and stays.
+  -->
+- AS A user. I WANT a rule to decide whether a box shares the host's network. SO THAT a project cannot reach services on my machine's loopback address or local network without my approval.
+  <!-- Acceptance criteria, for the EARS step:
+       - A box whose expanded network mode is `host_ip`, set by a project layer, makes a `setBoxNetworkMode` request on `BoxNetworkMode::"host_ip"`, with the project as principal. The modes `none` and `own_ip` make no request. A mode that no project layer sets has no principal and makes no request.
+       - A loadout cannot set `mode` (BOX-239).
+       - A coexist request goes to every principal in the box, so a loadout that holds a secret can refuse a box that shares the host network.
+  -->
+- AS A user. I WANT a rule to decide each CA certificate that a project or a loadout asks a box to trust. SO THAT a loadout cannot add a trust anchor to my box without my approval.
+  <!-- Acceptance criteria, for the EARS step:
+       - Each certificate in `trusted_cas` of a project or a selected loadout (BOX-167) is a `setBoxCertificate` request on `BoxCertificate::"<SHA-256 fingerprint>"`. The attributes are `subject` and `issuer`. The `trusted_cas` of the client configuration is the user's own act and makes no request.
+       - A `file` source is also a `readHostFile` request on the file, with the same principal. A `keychain` or `pem` source makes no further request.
+       - This story is not in the epic. The author confirmed it for 0.8 while this spec was written.
+  -->
+- AS A user who answers a prompt or reads a refusal about a credential, a host, a port, the host network or a certificate. I WANT the same outcomes, prompts and refusals as for a host file. SO THAT I learn one policy and not five.
+  <!-- Acceptance criteria, for the EARS step:
+       - The outcomes, the prompt, the permanent rules, the trust prompt and the headless refusal of S2, S14, S16 and S17 apply to every request in the five stories above.
+       - Each of these items needs both its request and every coexist request Allowed before it takes effect in the box.
+       - The verdict that `min` returns to the daemon has one entry for each egress item, ingress item, network mode and certificate, and the daemon refuses a box whose verdict has no entry for a declared one, as S9a states for patch files. A credential has no entry, because `min` decides it before it mints, and the daemon never receives one that is not Allowed.
+       - A task box gets the same requests as a session box. The policy does not treat the two Box Types differently.
+  -->
+- AS A user with an existing `user_policy.toml` that has a `[credential-rules]` table. I WANT `min policy convert` to convert those rules to Cedar rules. SO THAT my approved projects stay approved.
+  <!-- Acceptance criteria, for the EARS step:
+       - A rule that names a project becomes a rule with `principal == Project::"<root>"`. A rule that names none becomes a `forbid` with no principal scope.
+       - An `allow` becomes a `permit`, a `deny` a `forbid` and an `ask` a `forbid` with `@effect("ask")`.
+       - No `action_for_unspecified` default becomes a rule. Each appears as a comment that holds the suggested rule, as S19 states. A default of `ask` needs the comment because an organization's default of `allow` decides a request that no user rule matches.
+       - The default policy for a new user shows commented examples of the new rules.
+  -->
+
 ## Requirements
 
 - **UPOL-001** THE SYSTEM SHALL read the user policy from `user_policy.cedar` in the config directory that `min dirs` prints, which is `<config>/minimal`.
@@ -246,11 +312,11 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_resource_string_attributes
 
-- **UPOL-006** IF the user policy file does not parse or does not match the schema THEN THE SYSTEM SHALL stop every `min` command that starts a box, including `min task run`, with exit 3, and print an error that names the policy file and the line, and quotes the error text that Cedar reports.
+- **UPOL-006** IF the user policy file does not parse or does not match the schema THEN THE SYSTEM SHALL stop every `min` command that starts a box with exit 3, and print an error that names the policy file and the line, and quotes the error text that Cedar reports.
   tier:     T0
   verify:   just test-one upol_invalid_policy_fails_activation
 
-- **UPOL-007** IF a rule has an `@effect` annotation whose value is not `"ignore"` THEN THE SYSTEM SHALL fail the load with exit 3 and a message that names the file, the line and the value.
+- **UPOL-007** IF a rule has an `@effect` annotation whose value is neither `"ignore"` nor `"ask"` THEN THE SYSTEM SHALL fail the load with exit 3 and a message that names the file, the line and the value.
   tier:     T0
   verify:   just test-one upol_unknown_effect_fails_load
 
@@ -262,31 +328,31 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T2
   verify:   just test-one upol_outcome_allow
   property: for every Allow answer without an evaluation error, the request gets the outcome Allowed.
-  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with or without the ignore mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
+  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with the ignore mark, the ask mark or no mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
 
 - **UPOL-010** WHEN Cedar answers Deny, at least one `forbid` rule matches, every matching `forbid` rule carries `@effect("ignore")`, and no policy fails to evaluate THE SYSTEM SHALL give the request the outcome Ignored. IF no other request for the same item has the outcome Denied THEN THE SYSTEM SHALL leave the item out and continue the activation. Otherwise it SHALL fail the activation, as UPOL-155 states for a patched file.
   tier:     T2
   verify:   just test-one upol_outcome_ignored
   property: for every Deny with at least one matched rule, all matched rules marked ignore, and no evaluation error, the request gets the outcome Ignored.
-  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with or without the ignore mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
+  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with the ignore mark, the ask mark or no mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
 
-- **UPOL-011** WHEN Cedar answers Deny and a matching `forbid` rule carries no `@effect("ignore")` THE SYSTEM SHALL give the request the outcome Denied and fail the activation with exit 5.
+- **UPOL-011** WHEN Cedar answers Deny and a matching `forbid` rule carries no `@effect` annotation THE SYSTEM SHALL give the request the outcome Denied and fail the activation with exit 5.
   tier:     T2
   verify:   just test-one upol_outcome_denied
-  property: for every Deny with at least one matched rule not marked ignore, the request gets the outcome Denied.
-  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with or without the ignore mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
+  property: for every Deny with at least one matched rule that carries no mark, the request gets the outcome Denied.
+  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with the ignore mark, the ask mark or no mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
 
 - **UPOL-012** WHEN Cedar answers Deny, no rule matches the request, and no policy fails to evaluate THE SYSTEM SHALL give the request the outcome Undecided, and, while `min` runs interactively, ask the user unless another request for the same item has the outcome Ignored or Denied.
   tier:     T2
   verify:   just test-one upol_outcome_undecided
   property: for every Deny with no matched rule and no evaluation error, the request gets the outcome Undecided.
-  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with or without the ignore mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
+  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with the ignore mark, the ask mark or no mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
 
 - **UPOL-013** IF any policy fails to evaluate for a request THEN THE SYSTEM SHALL give the request the outcome Denied, whatever the other policies answer.
   tier:     T2
   verify:   just test-one upol_evaluation_error_denies
   property: for every answer with an evaluation error, the request gets the outcome Denied, whatever else matched.
-  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with or without the ignore mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
+  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with the ignore mark, the ask mark or no mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
 
 - **UPOL-014** IF a policy fails to evaluate for a request THEN THE SYSTEM SHALL name that policy's `@id` in the error, when the policy has one.
   tier:     T0
@@ -364,20 +430,20 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_content_hash_changes_with_files
 
-- **UPOL-033** THE SYSTEM SHALL compute the content hash of a principal before the first gate that needs it, on the activation path and on the task path.
+- **UPOL-033** THE SYSTEM SHALL compute the content hash of a principal before the first gate that needs it, on every path that starts a box.
   tier:     T0
   verify:   just test-one upol_content_hash_before_first_gate
 
-- **UPOL-170** WHEN `min` uploads or stages the files of a principal for a box THE SYSTEM SHALL stage and upload exactly the bytes that the gate hashed. `min` reads each file once into one snapshot, computes the content hash from that snapshot, and sends or stages the bytes of that same snapshot. IF `min` cannot take the snapshot THEN THE SYSTEM SHALL fail the activation or the task. A second hash before the read does not meet this requirement, because the file can change between the hash and the read.
+- **UPOL-170** WHEN `min` uploads or stages the files of a principal for a box THE SYSTEM SHALL stage and upload exactly the bytes that the gate hashed. `min` reads each file once into one snapshot, computes the content hash from that snapshot, and sends or stages the bytes of that same snapshot. IF `min` cannot take the snapshot THEN THE SYSTEM SHALL fail the activation. A second hash before the read does not meet this requirement, because the file can change between the hash and the read.
   tier:     T1
   verify:   just test-one upol_staged_files_match_gated_hash
-  property: for every change to the files of a principal between the gate and the use, the bytes that enter the box are the bytes of the snapshot that the gate hashed, or the activation or the task fails.
+  property: for every change to the files of a principal between the gate and the use, the bytes that enter the box are the bytes of the snapshot that the gate hashed, or the activation fails.
 
 - **UPOL-178** WHEN `min` uploads or stages a symlink of a principal for a box THE SYSTEM SHALL stage the target text that UPOL-029 hashed, and not the contents of the file that the link points to.
   tier:     T0
   verify:   just test-one upol_staged_symlink_is_target_text
 
-- **UPOL-034** IF `min` cannot read a file of a principal while it computes the content hash THEN THE SYSTEM SHALL fail the activation or the task.
+- **UPOL-034** IF `min` cannot read a file of a principal while it computes the content hash THEN THE SYSTEM SHALL fail the activation.
   tier:     T0
   verify:   just test-one upol_unreadable_file_fails
 
@@ -561,8 +627,9 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   verify:   just test-one upol_docs_show_hook_name
 
 - **UPOL-067** THE SYSTEM SHALL state in the release notes of the release that adds the user policy that hook declarations require `name`.
-  tier:     none
-  verify:   none, the release notes exist only when the release is cut, and no file in the tree holds them before then (gominimal/inbox#1231 S10)
+  tier:     T0
+  verify:   just test-one upol_release_notes_state_hook_name
+  <!-- ubiquitous; the test reads the release notes when the release is cut, and fails the release if they lack the statement (gominimal/inbox#1231 S10) -->
 
 - **UPOL-068** WHEN `min` activates a box THE SYSTEM SHALL decide one `executeLifecycleHook` request on `LifecycleHook::"<source>#<hook>:<event>"` for each event of each hook, before any hook runs, with the declaring loadout or the project as principal.
   tier:     T0
@@ -633,7 +700,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_empty_project_no_input_succeeds
 
-- **UPOL-085** WHEN the user policy asks the user about a request THE SYSTEM SHALL offer allow once, ignore once, abort, allow permanently, ignore permanently and deny permanently.
+- **UPOL-085** WHEN the user policy asks the user about a request, except for a request that UPOL-184 or UPOL-235 covers and a question that UPOL-229 restricts, THE SYSTEM SHALL offer allow once, ignore once, abort, allow permanently, ignore permanently and deny permanently.
   tier:     T0
   verify:   just test-one upol_prompt_choices
 
@@ -688,7 +755,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_prompt_first_request
 
-- **UPOL-095** WHILE `min` runs interactively, WHEN a loadout or a project makes an Undecided request and no rule has `principal == <that principal>` in its scope THE SYSTEM SHALL ask about the principal with the trust prompt before it asks about the request.
+- **UPOL-095** WHILE `min` runs interactively and the user did not pass `--yes`, WHEN a loadout or a project makes an Undecided request and no rule has `principal == <that principal>` in its scope THE SYSTEM SHALL ask about the principal with the trust prompt before it asks about the request.
   tier:     T0
   verify:   just test-one upol_trust_prompt_for_new_principal
 
@@ -737,11 +804,11 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_headless_no_trust_prompt
 
-- **UPOL-107** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided and no other request for the same item has the outcome Ignored or Denied THEN THE SYSTEM SHALL fail with exit 2 and print an error that says `min` cannot ask because it has no prompt, and says the user can run it again with a terminal or add a rule to `<config>/minimal/user_policy.cedar`.
+- **UPOL-107** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask`, no `ask` of the organization's table holds it and BEP-108 does not leave the grant of the credential out THEN THE SYSTEM SHALL fail with exit 2 and print an error that says `min` cannot ask because it has no prompt, and says the user can run it again with a terminal or add a rule to `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_headless_undecided_fails
 
-- **UPOL-108** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided and no other request for the same item has the outcome Ignored or Denied THEN THE SYSTEM SHALL print one ready-to-paste Cedar rule for each such Undecided request and name `<config>/minimal/user_policy.cedar`.
+- **UPOL-108** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided, UPOL-230 does not answer it, no `@effect("ask")` rule matches it, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask`, no `ask` of the organization's table holds it and BEP-108 does not leave the grant of the credential out THEN THE SYSTEM SHALL print one ready-to-paste Cedar rule for each such Undecided request and name `<config>/minimal/user_policy.cedar`.
   tier:     T0
   verify:   just test-one upol_headless_prints_rules
 
@@ -810,7 +877,7 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_convert_marks_file_unreviewed
 
-- **UPOL-165** IF `user_policy.cedar` has the comment line that marks it as unreviewed THEN THE SYSTEM SHALL stop every `min` command that starts a box, including `min task run`, with exit 3, and print an error that names the policy file and says that it has TOML rules that were not converted. The error also tells the user to review the commented rules and delete the marker line.
+- **UPOL-165** IF `user_policy.cedar` has the comment line that marks it as unreviewed THEN THE SYSTEM SHALL stop every `min` command that starts a box with exit 3, and print an error that names the policy file and says that it has TOML rules that were not converted. The error also tells the user to review the commented rules and delete the marker line.
   tier:     T0
   verify:   just test-one upol_unreviewed_policy_refuses
 
@@ -855,120 +922,75 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_default_policy_examples
 
-- **UPOL-132** WHEN `min task run` runs a task whose `env_vars` inherit a value from the host THE SYSTEM SHALL decide a `readHostVariable` request for each one, with the project as principal and the task's entry name in `context.box.name`, before it reads the value.
+- **UPOL-136** IF in-box `min run` starts a box whose entry inherits a value from the host or declares a patch that mounts a host path THEN THE SYSTEM SHALL refuse it with exit 2 and a message that says the box reads host values or mounts host files and names the host command that starts it, such as `min task run <task>`.
   tier:     T0
-  verify:   just test-one upol_task_host_variable_request
+  verify:   just test-one upol_in_box_run_refuses_host_items
 
-- **UPOL-133** WHEN `min task run` runs a task with a literal variable THE SYSTEM SHALL decide a `setBoxVariable` request for it.
+- **UPOL-137** THE SYSTEM SHALL accept the `--no-prompt` flag on every `min` command that starts a box, `min task run` included, and give it the effect that UPOL-106 to 108 state.
   tier:     T0
-  verify:   just test-one upol_task_literal_variable_request
+  verify:   just test-one upol_every_box_command_accepts_no_prompt
 
-- **UPOL-134** WHEN a task's `readHostVariable` request has the outcome Allowed THE SYSTEM SHALL put the value into the task only after every coexist request on it, for every principal in the task's box, has the outcome Allowed.
+- **UPOL-138** WHEN a box declares a read-only patch that mounts an absolute host path THE SYSTEM SHALL decide a `readHostFile` request on `HostFile::"<declared path>"`, and on the canonical path when the declared path or a directory on it is a symlink, with the project as principal and the box in `context.box`, and name the patch as allowed in the verdict only when every one of those requests has the outcome Allowed.
+  tier:     T0
+  verify:   just test-one upol_mounted_patch_read_request
+
+- **UPOL-158** WHEN a box declares a read-only patch that mounts a host directory THE SYSTEM SHALL decide a `readHostFile` request on each file under the directory and on the canonical path of the directory when it differs, with the project as principal and the box in `context.box`, and name the patch as allowed in the verdict only when the request on the directory and every request on a file under it have the outcome Allowed.
+  tier:     T0
+  verify:   just test-one upol_mounted_patch_dir_descendant_requests
+
+- **UPOL-159** IF a file under the directory of a read-only patch that a box mounts has the outcome Denied THEN THE SYSTEM SHALL refuse the activation with exit 5 and print an error that names the directory, the file, the project, and the `@id` of the rule that refused it, or its position in the file when the rule has no `@id`.
+  tier:     T0
+  verify:   just test-one upol_mounted_patch_dir_descendant_denied
+
+- **UPOL-163** THE SYSTEM SHALL let a box read under the directory of a read-only patch that it mounts only the files that the verdict allowed, including when the directory gains, replaces or links a file after `min` decided.
   tier:     T1
-  verify:   just test-one upol_task_variable_coexist
-  property: for every list of coexist outcomes for a task, of any length, the value enters the task only when every outcome equals Allowed.
+  verify:   just test-one upol_mounted_patch_dir_only_allowed_files
+  property: for every set of files under the directory when `min` decides and every change to the directory afterwards, every file that the box can read is a file that the verdict allowed.
 
-- **UPOL-135** WHEN `min task run` decides a request THE SYSTEM SHALL evaluate rules pinned to the project's `sha256` against the project's current content hash.
+- **UPOL-139** WHEN a box declares a read-write patch that mounts an absolute host path THE SYSTEM SHALL decide a `readHostFile` request and a `writeHostFile` request on it, and on its canonical path when the declared path or a directory on it is a symlink, and mount it only when every one of those requests has the outcome Allowed.
   tier:     T0
-  verify:   just test-one upol_task_pinned_rules
+  verify:   just test-one upol_mounted_patch_read_write_requests
 
-- **UPOL-136** IF in-box `min run` runs a task whose `env_vars` inherit a host value THEN THE SYSTEM SHALL refuse the task with exit 2 and a message that says the task reads variables from the host and names `min task run <task>`.
+- **UPOL-172** WHEN a box declares a read-write patch that mounts a host directory THE SYSTEM SHALL decide a `readHostFile` request and a `writeHostFile` request on each file under the directory, with the project as principal and the box in `context.box`, and name the patch as allowed in the verdict only when the requests on the directory and every request on a file under it have the outcome Allowed.
   tier:     T0
-  verify:   just test-one upol_in_box_run_refuses_host_variables
+  verify:   just test-one upol_mounted_patch_rw_dir_descendant_requests
 
-- **UPOL-137** WHEN `min task run` needs a decision on a request THE SYSTEM SHALL show the same prompts and the same no-prompt error as when `min` starts a box, and write permanent answers to `user_policy.cedar`. `min task run` has no `--no-prompt` flag. It fails without a prompt when the user passes the global `--no-input` flag or `min` has no terminal.
-  tier:     T0
-  verify:   just test-one upol_task_path_same_gate
-
-- **UPOL-138** WHEN a task declares a read-only patch key with an absolute host path THE SYSTEM SHALL decide a `readHostFile` request on `HostFile::"<declared path>"`, and on the canonical path when the declared path or a directory on it is a symlink, with the project as principal and the task in `context.box`, and name the key as allowed in the verdict only when every one of those requests has the outcome Allowed.
-  tier:     T0
-  verify:   just test-one upol_task_patch_read_request
-
-- **UPOL-158** WHEN a task declares a read-only patch key whose host path is a directory THE SYSTEM SHALL decide a `readHostFile` request on each file under the directory and on the canonical path of the directory when it differs, with the project as principal and the task in `context.box`, and name the key as allowed in the verdict only when the request on the directory and every request on a file under it have the outcome Allowed.
-  tier:     T0
-  verify:   just test-one upol_task_patch_dir_descendant_requests
-
-- **UPOL-159** IF a file under the directory of a task's read-only patch key has the outcome Denied THEN THE SYSTEM SHALL refuse the task with exit 5 and print an error that names the directory, the file, the project, and the `@id` of the rule that refused it, or its position in the file when the rule has no `@id`.
-  tier:     T0
-  verify:   just test-one upol_task_patch_dir_descendant_denied
-
-- **UPOL-163** THE SYSTEM SHALL let a task read under the directory of a read-only patch key only the files that the verdict allowed, including when the directory gains, replaces or links a file after `min` decided.
+- **UPOL-173** THE SYSTEM SHALL let a process in a box create or replace a file beneath a read-write patch directory that the box mounts only at a path for which a `writeHostFile` request on the host path of the file and a `writeBoxFile` request on the path where the box mounts it both have the outcome Allowed, decided before the write takes effect. The verdict cannot name a path that does not exist when `min` decides. So the daemon asks `min` for both decisions when a process first creates or replaces the path, and holds the write until `min` answers. `min` decides the two requests as it decides any request, and asks the user while it runs interactively. The daemon refuses the write when `min` does not answer or when either outcome is not Allowed. The write takes effect on that path, resolved beneath the patch directory without following a symlink on it. IF a directory entry on the path is a symlink, or is not the directory that the decision named, when the write takes effect THEN THE SYSTEM SHALL refuse the write.
   tier:     T1
-  verify:   just test-one upol_task_patch_dir_only_allowed_files
-  property: for every set of files under the directory when `min` decides and every change to the directory afterwards, every file that the task can read is a file that the verdict allowed.
+  verify:   just test-one upol_mounted_patch_rw_dir_new_file_gated
+  property: for every file that a process in the box creates or replaces beneath the directory after `min` decided, the write takes effect only at the path whose `writeHostFile` request on the host path and `writeBoxFile` request on the box path both have the outcome Allowed, and a directory entry that a process replaces after the decision never redirects the write to another path.
 
-- **UPOL-139** WHEN a task declares a read-write patch key with an absolute host path THE SYSTEM SHALL decide a `readHostFile` request and a `writeHostFile` request on it, and on its canonical path when the declared path or a directory on it is a symlink, and mount it only when every one of those requests has the outcome Allowed.
-  tier:     T0
-  verify:   just test-one upol_task_patch_read_write_requests
-
-- **UPOL-172** WHEN a task declares a read-write patch key whose host path is a directory THE SYSTEM SHALL decide a `readHostFile` request and a `writeHostFile` request on each file under the directory, with the project as principal and the task in `context.box`, and name the key as allowed in the verdict only when the requests on the directory and every request on a file under it have the outcome Allowed.
-  tier:     T0
-  verify:   just test-one upol_task_patch_rw_dir_descendant_requests
-
-- **UPOL-173** THE SYSTEM SHALL let a task create or replace a file beneath a read-write patch key directory only at a path for which a `writeHostFile` request on the host path of the file and a `writeBoxFile` request on the path where the task mounts it in the box both have the outcome Allowed, decided before the write takes effect. The verdict cannot name a path that does not exist when `min` decides. So the daemon asks `min` for both decisions when the task first creates or replaces the path, and holds the write until `min` answers. `min` decides the two requests as it decides any request, and asks the user while it runs interactively. The daemon refuses the write when `min` does not answer or when either outcome is not Allowed. The write takes effect on that path, resolved beneath the key directory without following a symlink on it. IF a directory entry on the path is a symlink, or is not the directory that the decision named, when the write takes effect THEN THE SYSTEM SHALL refuse the write.
+- **UPOL-177** THE SYSTEM SHALL let a box read under the directory of a read-write patch that it mounts only the files for which a `readHostFile` request had the outcome Allowed when `min` decided, and the files that a process in the box itself created beneath the directory under UPOL-173. This holds when the directory gains, replaces or links a file after `min` decided.
   tier:     T1
-  verify:   just test-one upol_task_patch_rw_dir_new_file_gated
-  property: for every file that a task creates or replaces beneath the directory after `min` decided, the write takes effect only at the path whose `writeHostFile` request on the host path and `writeBoxFile` request on the box path both have the outcome Allowed, and a directory entry that a task replaces after the decision never redirects the write to another path.
+  verify:   just test-one upol_mounted_patch_rw_dir_only_allowed_reads
+  property: for every set of files under the directory when `min` decides and every change to the directory afterwards, every file that the box can read is a file whose `readHostFile` request the verdict allowed, or a file that a process in the box created under UPOL-173.
 
-- **UPOL-177** THE SYSTEM SHALL let a task read under the directory of a read-write patch key only the files for which a `readHostFile` request had the outcome Allowed when `min` decided, and the files that the task itself created beneath the directory under UPOL-173. This holds when the directory gains, replaces or links a file after `min` decided.
+- **UPOL-179** WHEN a box declares a patch that mounts a host file THE SYSTEM SHALL include in the verdict the canonical path of the file that `min` decided on. The verdict includes the device and inode of that file. The daemon SHALL open the declared path once when it mounts the patch, without following a symlink that appeared after the decision, and mount that open file only when its canonical path and its device and inode equal those in the verdict. The daemon SHALL refuse the activation when the opened file differs.
   tier:     T1
-  verify:   just test-one upol_task_patch_rw_dir_only_allowed_reads
-  property: for every set of files under the directory when `min` decides and every change to the directory afterwards, every file that the task can read is a file whose `readHostFile` request the verdict allowed, or a file that the task created under UPOL-173.
+  verify:   just test-one upol_mounted_file_bound_to_verdict_path
+  property: for every mounted file and every change to the path or to a directory on it between the decision and the mount, the daemon mounts the file whose canonical path, device and inode the verdict names, from the file it opened, or refuses the activation.
 
-- **UPOL-179** WHEN a task declares a patch key whose kind is `file` THE SYSTEM SHALL include in the verdict the canonical path of the file that `min` decided on. The verdict includes the device and inode of that file. The daemon SHALL open the declared path once when it mounts the key, without following a symlink that appeared after the decision, and mount that open file only when its canonical path and its device and inode equal those in the verdict. The daemon SHALL refuse the task when the opened file differs.
-  tier:     T1
-  verify:   just test-one upol_task_file_key_bound_to_verdict_path
-  property: for every file key and every change to the path or to a directory on it between the decision and the mount, the daemon mounts the file whose canonical path, device and inode the verdict names, from the file it opened, or refuses the task.
-
-- **UPOL-140** WHEN a task declares a patch key under `~/` THE SYSTEM SHALL not make a request for it.
+- **UPOL-140** WHEN a box declares a patch that mounts a host path under `~/` THE SYSTEM SHALL not make a request for it.
   tier:     T0
-  verify:   just test-one upol_task_home_patch_no_request
+  verify:   just test-one upol_mounted_home_patch_no_request
 
 - **UPOL-166** THE SYSTEM SHALL describe in the user-policy reference the `writeBoxFile` gate on the path where each patch places a file in the box, and not state that no rule matches the `dest` of a patch.
   tier:     T0
   verify:   just test-one upol_reference_describes_write_box_file
 
-- **UPOL-157** WHEN a task declares a patch key with an absolute host path THE SYSTEM SHALL decide a `writeBoxFile` request on `BoxFile::"<path where the task mounts the key in the box>"`, with the project as principal and the task in `context.box`, and, when the key is a directory, on the path in the box of each file beneath it when `min` decides. THE SYSTEM SHALL name the key as allowed in the verdict only when those requests and its other requests have the outcome Allowed.
+- **UPOL-157** WHEN a box declares a patch that mounts an absolute host path THE SYSTEM SHALL decide a `writeBoxFile` request on `BoxFile::"<path where the box mounts the patch>"`, with the project as principal and the box in `context.box`, and, when the patch is a directory, on the path in the box of each file beneath it when `min` decides. THE SYSTEM SHALL name the patch as allowed in the verdict only when those requests and its other requests have the outcome Allowed.
   tier:     T0
-  verify:   just test-one upol_task_patch_write_box_file_request
+  verify:   just test-one upol_mounted_patch_write_box_file_request
 
-- **UPOL-141** WHEN `min task run` starts a task that declares patches THE SYSTEM SHALL send the daemon a verdict that names each allowed key with its kind and mode, and each dropped key.
-  tier:     T0
-  verify:   just test-one upol_task_patch_verdict_sent
-
-- **UPOL-142** THE SYSTEM SHALL mount for a task only the patch keys that the verdict allows.
+- **UPOL-174** IF the daemon activates a box without a verdict, or the verdict omits a lifecycle hook and event, a package from a non-default upstream, a patch file or a mounted host path that the box declares, or an entry has a different kind or mode from the declared item, or a package entry names a `locked_commit` that differs from the commit that the daemon installs, THEN THE SYSTEM SHALL refuse the activation with an error, even when the package id matches. The daemon applies only the items that the verdict names as allowed.
   tier:     T2
-  verify:   just test-one upol_task_mounts_only_allowed_keys
-  property: for every set of declared patch keys and every verdict, the daemon mounts only keys the verdict allows with the same kind and mode, and refuses the task when the verdict is missing, omits a declared key, or differs in kind or mode.
-  harness:  kani_task_patch_verdict_fails_closed, exhaustive to an unwind bound of 4, which covers up to 3 declared keys and 3 verdict entries with every kind and mode. Requires the check to be a pure function over the declared keys and the verdict, comparing keys by exact equality, separate from the mount.
+  verify:   just test-one upol_box_verdict_fails_closed
+  property: for every set of declared hook events, non-default packages, patch files and mounted host paths, and every verdict, the daemon applies only the items that the verdict names as allowed with the same kind and mode. It refuses the activation when the verdict is missing, has no entry for a declared item, or names a package at a different `locked_commit` from the one it installs. An item that the verdict names as Ignored is left out without failing the activation, as UPOL-063, UPOL-156 and UPOL-073 state. An item that the verdict names as Denied makes the daemon refuse the activation, as UPOL-072 states for a hook.
+  harness:  kani_box_verdict_fails_closed, exhaustive to an unwind bound of 4, which covers up to 3 declared items and 3 verdict entries of each kind, with every kind and mode of a mounted path. Requires the check to be a pure function over the declared items and the verdict, comparing items by exact equality, separate from the apply.
 
-- **UPOL-143** IF a task declares patches and the daemon did not receive a verdict, or the task declares a key that the verdict does not name, or a key whose kind or mode differs from the verdict THEN THE SYSTEM SHALL refuse the task.
-  tier:     T2
-  verify:   just test-one upol_task_patch_verdict_fails_closed
-  property: for every set of declared patch keys and every verdict, the daemon mounts only keys the verdict allows with the same kind and mode, and refuses the task when the verdict is missing, omits a declared key, or differs in kind or mode.
-  harness:  kani_task_patch_verdict_fails_closed, exhaustive to an unwind bound of 4, which covers up to 3 declared keys and 3 verdict entries with every kind and mode. Requires the check to be a pure function over the declared keys and the verdict, comparing keys by exact equality, separate from the mount.
-
-- **UPOL-174** IF the daemon activates a session box without a verdict, or the verdict omits a lifecycle hook and event, a package from a non-default upstream or a patch file that the box declares, or an entry has a different kind from the declared item, or a package entry names a `locked_commit` that differs from the commit that the daemon installs, THEN THE SYSTEM SHALL refuse the activation with an error, even when the package id matches. The daemon applies only the items that the verdict names as allowed.
-  tier:     T2
-  verify:   just test-one upol_session_verdict_fails_closed
-  property: for every set of declared hook events, non-default packages and patch files, and every verdict, the daemon applies only the items that the verdict names as allowed with the same kind. It refuses the activation when the verdict is missing, has no entry for a declared item, or names a package at a different `locked_commit` from the one it installs. An item that the verdict names as Ignored is left out without failing the activation, as UPOL-063, UPOL-156 and UPOL-073 state. An item that the verdict names as Denied makes the daemon refuse the activation, as UPOL-072 states for a hook.
-  harness:  kani_session_verdict_fails_closed, exhaustive to an unwind bound of 4, which covers up to 3 declared items and 3 verdict entries of each kind. Requires the check to be a pure function over the declared items and the verdict, comparing items by exact equality, separate from the apply.
-
-- **UPOL-176** WHEN the daemon asks `min` for a verdict on a session box THE SYSTEM SHALL return one entry for each lifecycle hook and event, each package from a non-default upstream and each patch file that the daemon named, whether the outcome is Allowed, Ignored or Denied. Each package entry names the package's upstream, name and `locked_commit`.
+- **UPOL-176** WHEN the daemon asks `min` for a verdict on a box THE SYSTEM SHALL return one entry for each lifecycle hook and event, each package from a non-default upstream, each patch file and each mounted host path that the daemon named, with the outcome Allowed, Ignored or Denied. An entry for a mounted host path names its kind and mode, and each dropped one. UPOL-217 adds the entries for egress, ingress, the network mode and certificates. Each package entry names the package's upstream, name and `locked_commit`.
   tier:     T0
-  verify:   just test-one upol_session_verdict_covers_every_item
-
-- **UPOL-144** IF in-box `min run` runs a task that declares patches THEN THE SYSTEM SHALL refuse the task with exit 2 and a message that says the task mounts host files and names `min task run <task>`.
-  tier:     T0
-  verify:   just test-one upol_in_box_run_refuses_patches
-
-- **UPOL-145** WHEN a task lists a package from a non-default upstream THE SYSTEM SHALL decide an `installPackage` request on it, with the project as principal, before the daemon installs it.
-  tier:     T0
-  verify:   just test-one upol_task_install_package_request
-
-- **UPOL-146** THE SYSTEM SHALL install for a task no package from a non-default upstream that the verdict does not allow.
-  tier:     T0
-  verify:   just test-one upol_task_installs_only_allowed_packages
+  verify:   just test-one upol_box_verdict_covers_every_item
 
 - **UPOL-147** WHEN an activation meets an inherited variable THE SYSTEM SHALL decide its `readHostVariable` request before it reads the value from the environment.
   tier:     T0
@@ -982,6 +1004,248 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
   tier:     T0
   verify:   just test-one upol_specs_10_11_follow_policy
 
+- **UPOL-182** THE SYSTEM SHALL accept an `@effect("ask")` annotation on a `forbid` rule.
+  tier:     T0
+  verify:   just test-one upol_ask_effect_accepted
+
+- **UPOL-183** WHEN Cedar answers Deny, at least one matching `forbid` rule carries `@effect("ask")`, no matching `forbid` rule carries no `@effect` annotation, and no policy fails to evaluate THE SYSTEM SHALL give the request the outcome Undecided, whether or not a matching `forbid` rule also carries `@effect("ignore")`.
+  tier:     T2
+  verify:   just test-one upol_outcome_ask_beats_ignore
+  property: for every Deny with at least one matched rule that has the ask mark, no matched rule without a mark, and no evaluation error, the request gets the outcome Undecided, whatever other matched rules have the ignore mark.
+  harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with the ignore mark, the ask mark or no mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
+
+- **UPOL-184** WHILE `min` runs interactively and the user did not pass `--yes`, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
+  tier:     T0
+  verify:   just test-one upol_ask_rule_prompt_choices
+
+- **UPOL-185** WHILE `min` runs interactively and the user did not pass `--yes`, WHEN a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` THE SYSTEM SHALL name in the prompt the `@id` of each such rule, or its position in the file when the rule has no `@id`.
+  tier:     T0
+  verify:   just test-one upol_ask_rule_prompt_names_rule
+
+- **UPOL-186** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, IF a request has the outcome Undecided because a matching `forbid` rule carries `@effect("ask")`, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` and BEP-108 does not leave the grant of the credential out THEN THE SYSTEM SHALL fail with exit 2 and print an error. The error says `min` cannot ask because it has no prompt. It names the `@id` of each such rule, or its position in the file when the rule has no `@id`. It also says the user can run the command again with a terminal, or change or remove the rule in `<config>/minimal/user_policy.cedar`.
+  tier:     T0
+  verify:   just test-one upol_ask_rule_headless_fails_naming_rule
+
+- **UPOL-187** WHILE the user passes `--no-prompt` to a command that accepts it or the global `--no-input` flag, or `min` has no terminal, THE SYSTEM SHALL NOT print a ready-to-paste rule for a request that an `@effect("ask")` rule matches.
+  tier:     T0
+  verify:   just test-one upol_ask_rule_headless_prints_no_rule
+  <!-- a `permit` rule that the user pastes would not change the outcome, because the ask rule still matches -->
+
+- **UPOL-188** THE SYSTEM SHALL identify a credential that a box holds as `BoxCredential::"<id>"`, where the id is `broker:<mode>:<scopes>` with the scope names in sorted order joined by commas, `store:<store>:<item>`, or `client_env:<name>`, and give it the String attribute `source` equal to `broker`, `store` or `client_env`, with `mode` and `scopes` (a `Set<String>`) for a broker grant, `store` and `item` for a store reference, and `name` for a `client_env` value.
+  tier:     T0
+  verify:   just test-one upol_credential_entity_ids_and_attributes
+
+- **UPOL-189** WHEN a box needs a `[secrets]` credential THE SYSTEM SHALL decide an `accessBoxCredential` request on it, with the project as principal and the box's entry in `context.box`, whether the project, a loadout or a service asked for the credential.
+  tier:     T0
+  verify:   just test-one upol_credential_access_request_project_principal
+
+- **UPOL-190** THE SYSTEM SHALL decide a `client_env` credential through its `accessBoxCredential` request alone and make no `readHostVariable` request for it.
+  tier:     T0
+  verify:   just test-one upol_client_env_credential_no_read_host_variable
+
+- **UPOL-191** THE SYSTEM SHALL check that the user holds the credential of a grant before it decides the `accessBoxCredential` request for it.
+  tier:     T0
+  verify:   just test-one upol_missing_credential_refused_before_decision
+  <!-- without the order, `min` can ask the user to approve a credential and then refuse because none exists (BEP-104, BEP-108) -->
+
+- **UPOL-192** WHEN the user passes `--yes`, no other request for the same item has the outcome Ignored or Denied, BEP-108 does not leave the grant of the credential out, and either the decision of UPOL-234 for an `accessBoxCredential` request is `ask` or a `coexistWithBoxCredential` request has the outcome Undecided THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-107 states for a run with no prompt.
+  tier:     T0
+  verify:   just test-one upol_yes_flag_does_not_answer_credential_prompt
+
+- **UPOL-230** WHEN the user passes `--yes` to a command that activates a box and an egress, ingress, network mode or certificate request, or a coexist request on one of them, has the outcome Undecided because no rule matches it THE SYSTEM SHALL answer it as allow once, and write no rule.
+  tier:     T0
+  verify:   just test-one upol_yes_flag_answers_network_prompts_once
+
+- **UPOL-231** WHEN the user passes `--yes`, a matching `@effect("ask")` rule holds a request, no other request for the same item has the outcome Ignored or Denied, and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask`, THE SYSTEM SHALL NOT answer it, and SHALL fail with exit 2 as UPOL-186 states.
+  tier:     T0
+  verify:   just test-one upol_yes_flag_does_not_answer_ask_rule
+  <!-- ubiquitous; the user wrote the ask rule to keep the question. A credential keeps its own rule in UPOL-192 -->
+
+- **UPOL-232** WHEN the user passes `--yes` and UPOL-095 would ask about a principal with the trust prompt THE SYSTEM SHALL NOT show the trust prompt, and SHALL write no trust rule.
+  tier:     T0
+  verify:   just test-one upol_yes_flag_skips_trust_prompt
+  <!-- event-driven; a trust answer writes a standing rule for every action of the principal, and `--yes` is a flag for one run. The request then goes on as UPOL-230 and UPOL-192 state: an egress, ingress, network mode or certificate request gets allow once, and a credential request, or a coexist request on a credential, fails with exit 2. The trust prompt goes for the whole run, so a host-file, variable or hook request that `--yes` does not answer is asked without the trust choice. That is intended, because a trust answer is a standing rule and `--yes` is for one run -->
+
+- **UPOL-238** WHEN `min` restarts or resumes a box THE SYSTEM SHALL decide again every request that the box makes, under the policy as it stands, with the principals that the box record names, and apply the outcomes to that run as it does at creation. An `allow once` answer holds for that run only. A box item whose request is not Allowed in that run, a credential included, does not take effect in it, and the sealed values of an earlier run are not used for it. THE SYSTEM SHALL limit this to what a start applies: mounts, network items, credentials and start hooks. A restarted box keeps its disk, so a host file copied into it, a package installed in it and a certificate trusted in it by an earlier run stay until the user removes them.
+  tier:     T0
+  verify:   just test-one upol_restart_decides_requests_again
+  <!-- event-driven; decided 2026-12-14 on the review of 2026-12-12. Today a restart and a resume send one RPC with no approval and no mint, so an allow once would otherwise hold for the whole life of an `until_stopped` box, and a `forbid` that the user writes later would never reach it. The box record keeps the outcomes of the creation (UPOL-115), and the content of a principal can differ at the restart, so a pinned rule is evaluated against the hash then (UPOL-025). Store consent is read again at each redemption (BEP-097) -->
+
+- **UPOL-233** WHERE the user passes `--no-prompt` with `--yes` THE SYSTEM SHALL answer no request with `--yes`.
+  tier:     T0
+  verify:   just test-one upol_no_prompt_overrides_yes_flag
+  <!-- optional-feature; `--no-prompt` is the stricter flag -->
+
+- **UPOL-234** WHEN an `accessBoxCredential` request has an outcome from the user policy THE SYSTEM SHALL decide the credential with the organization's table as BEP-107 states, and give the request the effective outcome of that decision. A `deny` of the organization's table gives Denied, whatever the user outcome. An `ask` of the organization's table gives Undecided and a question, unless the user outcome is Denied or Ignored. An `allow` of the organization's table, or no table, leaves the user outcome as it is, except that an Undecided user outcome that no rule holds (no rule matched the request) gives Allowed under an organization `allow`. An Undecided outcome that a matching `@effect("ask")` rule holds stays Undecided, so the question stays, as BEP-107 states. THE SYSTEM SHALL ask the user only when the effective outcome is Undecided because the decision is `ask`.
+  tier:     T0
+  verify:   just test-one upol_credential_effective_outcome_consults_organization_table
+  <!-- event-driven; the organization's table is out of scope here, and BEP-107 states how the two decide together: a deny of either holds against everything, then an ask of either, then an allow of either. An organization `allow` with no user rule allows with no question. A user Ignored outcome is final unless the organization's table denies. UPOL-107, 108, 184 to 186, 192, 195, 196, 198, 199, 226, 227 and 229 read this effective outcome for a credential and the user outcome for every other item -->
+
+- **UPOL-235** WHEN `min` asks the user about an `accessBoxCredential` request because the organization's table decides `ask`, and no `@effect("ask")` rule of the user's policy matches it, THE SYSTEM SHALL offer only allow once, ignore once, abort and deny permanently.
+  tier:     T0
+  verify:   just test-one upol_organization_ask_prompt_choices
+  <!-- event-driven; a `permit` that the user writes would not change the outcome, because the organization's `ask` still holds. This is the reason of UPOL-184 -->
+
+- **UPOL-195** WHEN an `accessBoxCredential`, `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` or `setBoxCertificate` request has the outcome Allowed, or for a credential the effective outcome Allowed of UPOL-234, THE SYSTEM SHALL decide the matching `coexistWithBoxCredential`, `coexistWithBoxEgress`, `coexistWithBoxIngress`, `coexistWithBoxNetworkMode` or `coexistWithBoxCertificate` request on that item for each principal in the box: the project, each loadout and each package from a non-default upstream.
+  tier:     T1
+  verify:   just test-one upol_network_credential_coexist_requests_for_every_principal
+  property: for every box, every credential, egress item, ingress item, network mode and certificate that has the outcome Allowed gets one coexist request for each principal in the box.
+
+- **UPOL-196** THE SYSTEM SHALL let a credential, an egress item, an ingress item, a network mode or a certificate that has a request take effect in a box only when its request and every coexist request on it have the outcome Allowed. For a credential, the outcome of its request is the effective outcome of UPOL-234.
+  tier:     T1
+  verify:   just test-one upol_network_credential_needs_request_and_coexist
+  property: for every set of outcomes for the request and the coexist requests on an item, of any length, the item takes effect only when every outcome equals Allowed, and the activation fails when any outcome equals Denied.
+  <!-- ubiquitous; a value with no request (UPOL-206, UPOL-212) needs no outcome to take effect, and it has the outcome Allowed in the verdict (UPOL-217). It has no coexist request either, because the user's own act or a default that no principal set is not a principal's setting -->
+
+- **UPOL-197** IF a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Denied THEN THE SYSTEM SHALL exit 5 and print an error that says the box did not start, names the project, loadout or package that asked, names the item, and names the `@id` of the rule that refused it, or its position in the file when the rule has no `@id`.
+  tier:     T0
+  verify:   just test-one upol_network_credential_denied_names
+
+- **UPOL-198** WHEN a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Ignored and no request on the same item has the outcome Denied, and, for a credential, the decision of UPOL-234 is not `deny`, THE SYSTEM SHALL leave the item out and continue the activation.
+  tier:     T0
+  verify:   just test-one upol_network_credential_ignored_left_out
+
+- **UPOL-199** WHILE `min` runs interactively, WHEN a request or a coexist request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided and no other request on the item has the outcome Ignored or Denied and, for an `accessBoxCredential` request, the decision of UPOL-234 is `ask` THE SYSTEM SHALL ask the user with a prompt that names the item and the principal of each request that the question covers, unless the user passed `--yes` (UPOL-230, UPOL-192).
+  tier:     T0
+  verify:   just test-one upol_network_credential_prompt_names_principal_and_item
+
+- **UPOL-229** WHILE `min` runs interactively, WHEN a request on a credential, an egress item, an ingress item, a network mode or a certificate has the outcome Undecided or Allowed, at least two requests among it and its coexist requests have the outcome Undecided, and no coexist request has the outcome Ignored or Denied when `min` decides it as if the request were Allowed THE SYSTEM SHALL ask one question for the item and each request that has the outcome Undecided, and apply the answer to all of them, unless the user passed `--yes` (UPOL-230). An `accessBoxCredential` request joins the question only when the decision of UPOL-234 is `ask`; a coexist request keeps its own outcome in the count and in the guard. WHERE a matching `@effect("ask")` rule or the `ask` of the organization's table holds any request that the question covers, THE SYSTEM SHALL offer only the choices of UPOL-184 and UPOL-235.
+  tier:     T0
+  verify:   just test-one upol_network_credential_one_prompt_per_item
+  <!-- event-driven; the request and the coexist action stay separate so that a user can write a policy for each. In practice an approval of an item needs the coexist approval of each principal, so one question covers both. `min` decides the coexist requests first, as if the request were Allowed, so that a Denied or Ignored coexist request settles the item before the user answers. An allow once is for the request and for each coexist request. An allow permanently writes one `permit` for each of them. A deny permanently writes one `forbid` on the request when the request itself is Undecided and is in the question, and none on a coexist request; when the request is Allowed and only coexist requests are Undecided, it writes one `forbid` on each covered coexist request, scoped to the principal of that request, and none on the initial request. The choices of UPOL-184 and UPOL-235 apply to the whole question when an ask rule or the organization's `ask` holds any request in it, so no answer writes a permanent `permit` for that request. UPOL-085 does not apply to such a question, and UPOL-085 names the exception -->
+
+- **UPOL-200** WHEN `min` asks the user about an `accessBoxCredential` request THE SYSTEM SHALL say in the prompt which project and which credential it asks about, and what an approval lets the code in the box do with the credential, at the breadth of the grant.
+  tier:     T0
+  verify:   just test-one upol_credential_prompt_states_project_credential_and_effect
+  <!-- event-driven; printed text, on the terminal only. The wording is left to the implementation. A narrowed grant and a wider grant are different questions (UPOL-188) -->
+
+- **UPOL-201** THE SYSTEM SHALL identify an egress item as `BoxEgress::"host:<name>"` or `BoxEgress::"subnet:<cidr>"`, and give it the String attributes `kind`, equal to `host` or `subnet`, and `value`, equal to the name or the CIDR prefix, so that a rule can match egress to every address as the subnet `0.0.0.0/0`.
+  tier:     T0
+  verify:   just test-one upol_egress_entity_ids_and_attributes
+
+- **UPOL-202** WHEN a project or a selected loadout adds a host or a subnet to the egress of a box THE SYSTEM SHALL decide a `setBoxEgress` request on each added item, with that project or loadout as principal.
+  tier:     T0
+  verify:   just test-one upol_egress_item_set_request
+
+- **UPOL-203** WHEN a service that `network.uses` of a project or of a selected loadout names adds a host to the egress of a box THE SYSTEM SHALL decide a `setBoxEgress` request on that host, with the project or the loadout that names the service as principal.
+  tier:     T0
+  verify:   just test-one upol_service_host_set_request
+
+- **UPOL-204** THE SYSTEM SHALL decide each selected loadout's `setBoxEgress` requests before the box starts, and give each host and subnet that a loadout adds its own verdict.
+  tier:     T0
+  verify:   just test-one upol_loadout_egress_decided_before_start
+
+- **UPOL-205** IF a `setBoxEgress` request on a host that a service added has the outcome Ignored THEN THE SYSTEM SHALL keep the host in the expanded spec, send it to the daemon as an Ignored verdict (UPOL-216), and leave out that host only. The service's other hosts and its credential stay unless their own decisions leave them out (UPOL-198, UPOL-226).
+  tier:     T0
+  verify:   just test-one upol_ignored_service_host_leaves_rest
+  <!-- unwanted; an Ignored network item stays declared in the stored spec, and the verdict marks it, as for a hook, a package and a patch file. The daemon leaves it out and refuses a box whose verdict has no entry for it (UPOL-218). `min box spec` then does not depend on the user's policy, and a restart decides the item again (UPOL-238) -->
+
+- **UPOL-206** THE SYSTEM SHALL make no `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` or `setBoxCertificate` request for a value that comes from a command-line flag, from `[upstream]`, from the defaults of a built-in Box Type or from the client configuration. A credential from any of those sources still makes an `accessBoxCredential` request and its coexist requests, for the project that the box runs in.
+  tier:     T0
+  verify:   just test-one upol_principal_less_values_make_no_request
+  <!-- ubiquitous; a command-line flag is the user's own act, and the other three layers have no project or loadout behind them (spec 29 BOX-238). A credential is different: it is a grant that puts a secret in a box, so every source gets the request and the coexist requests for the project of the box (UPOL-227, BEP-105) -->
+
+- **UPOL-207** THE SYSTEM SHALL identify an ingress item as `BoxIngress::"<proto>/<external port>:<internal port>"` for a static port mapping, with the String attribute `kind` equal to `mapping` and the attributes `proto`, `external_port` and `internal_port`, and as `BoxIngress::"<proto>/<from>-<to>"` for a range of ports that a process in the box can publish by listening (`dynamic_allowed_range`), with `kind` equal to `range` and the attributes `proto`, `from`, `to` and `stance`.
+  tier:     T0
+  verify:   just test-one upol_ingress_entity_ids_and_attributes
+
+- **UPOL-208** WHEN the expanded entry of a project declares a static port mapping THE SYSTEM SHALL decide a `setBoxIngress` request on it, with the project as principal.
+  tier:     T0
+  verify:   just test-one upol_ingress_mapping_set_request
+
+- **UPOL-209** WHEN the expanded entry of a project gives the range of ports that a listening process can publish the stance `allow` or `ask` THE SYSTEM SHALL decide a `setBoxIngress` request on the range, with the project as principal and the stance in the `stance` attribute.
+  tier:     T0
+  verify:   just test-one upol_ingress_dynamic_range_set_request
+  <!-- event-driven; this request decides whether the project may open the range at creation. The stance `ask` keeps its own question at the time a process in the box publishes a port (`min net expose`), and that question is not a policy request. The stance `deny` opens nothing, so it makes no request -->
+
+- **UPOL-210** THE SYSTEM SHALL identify the host network mode as `BoxNetworkMode::"host_ip"`, with the String attribute `name` equal to the id.
+  tier:     T0
+  verify:   just test-one upol_network_mode_entity
+
+- **UPOL-211** WHEN a project layer sets the network mode of a box to `host_ip` THE SYSTEM SHALL decide a `setBoxNetworkMode` request on `BoxNetworkMode::"host_ip"`, with the project as principal.
+  tier:     T0
+  verify:   just test-one upol_host_ip_mode_set_request
+
+- **UPOL-212** THE SYSTEM SHALL make no `setBoxNetworkMode` request for the modes `none` and `own_ip`.
+  tier:     T0
+  verify:   just test-one upol_narrower_modes_make_no_request
+
+- **UPOL-213** THE SYSTEM SHALL identify a CA certificate that a box trusts as `BoxCertificate::"<SHA-256 fingerprint of the certificate, in lower-case hexadecimal>"`, with the String attributes `subject` and `issuer`.
+  tier:     T0
+  verify:   just test-one upol_certificate_entity_and_attributes
+
+- **UPOL-214** WHEN a project or a selected loadout names a certificate in `trusted_cas` THE SYSTEM SHALL decide a `setBoxCertificate` request on it, with that project or loadout as principal.
+  tier:     T0
+  verify:   just test-one upol_trusted_ca_set_request
+
+- **UPOL-215** WHEN a `trusted_cas` entry of a project or a loadout names a file THE SYSTEM SHALL decide a `readHostFile` request on the file, with that project or loadout as principal.
+  tier:     T0
+  verify:   just test-one upol_trusted_ca_file_read_request
+
+- **UPOL-228** THE SYSTEM SHALL NOT make a request beyond the `setBoxCertificate` request for a `trusted_cas` item whose source is `keychain` or `pem`.
+  tier:     T0
+  verify:   just test-one upol_trusted_ca_keychain_and_pem_make_no_extra_request
+  <!-- ubiquitous; a certificate is public, the expansion refuses a source that holds anything else (BOX-064), and the certificate enters the box only when its `setBoxCertificate` request has the outcome Allowed. A `file` source differs: `min` reads a file before it knows what it holds, so UPOL-215 decides the read first -->
+
+- **UPOL-216** WHEN an egress item, an ingress item, a network mode or a certificate has the outcome Ignored THE SYSTEM SHALL send it to the daemon as an Ignored verdict, and keep it in the box record as UPOL-115 states for other Ignored items.
+  tier:     T0
+  verify:   just test-one upol_ignored_network_items_in_verdict_and_record
+
+- **UPOL-217** WHEN `min` returns its verdicts to the daemon THE SYSTEM SHALL carry one entry for each egress item, ingress item, network mode and certificate that the box declares, with the outcome Allowed, Ignored or Denied. A value that makes no request (UPOL-206, UPOL-212) has the outcome Allowed.
+  tier:     T0
+  verify:   just test-one upol_verdict_covers_network_and_certificate_items
+
+- **UPOL-218** IF the daemon activates a box and the verdict has no entry for an egress item, an ingress item, a network mode or a certificate that the box declares THEN THE SYSTEM SHALL refuse the activation with an error, and apply only the items that the verdict names as Allowed.
+  tier:     T0
+  verify:   just test-one upol_network_verdict_fails_closed
+
+- **UPOL-219** WHEN `min policy convert` converts a `[credential-rules]` rule that names a project THE SYSTEM SHALL write a rule with `principal == Project::"<resolved root>"`, `action == Action::"accessBoxCredential"` and `resource == BoxCredential::"<id>"`, as a `permit` for an allow, a `forbid` for a deny and a `forbid` with `@effect("ask")` for an ask.
+  tier:     T0
+  verify:   just test-one upol_convert_credential_rule_with_project
+  <!-- event-driven; the resolved root is the main root of a repository. Today a linked worktree takes the rule of its main repository. UPOL-017 identifies a project by its canonical root, so after the conversion every worktree of an approved project asks again, and an unattended one fails with exit 2 (BEP-107). UPOL-225 says so in the release notes -->
+
+- **UPOL-220** WHEN `min policy convert` converts a `[credential-rules]` rule that does not name a project THE SYSTEM SHALL write a `forbid` rule with no principal scope, and with `@effect("ask")` for an ask.
+  tier:     T0
+  verify:   just test-one upol_convert_credential_rule_without_project
+
+- **UPOL-221** WHEN `min policy convert` meets an `action_for_unspecified` of `allow`, `deny` or `ask` in `[credential-rules]` THE SYSTEM SHALL write it into the output file as a comment that holds the suggested rule, and say in the comment what the rule does and what the default did. For `ask`, the comment says that a default of `allow` in an organization's table decides a request that no rule of the user's policy matches. For `allow`, it says that the suggested rule approves every credential for every project, which is the risk that BEP-106 names. For `deny`, it says that the suggested rule refuses every credential that no rule approves.
+  tier:     T0
+  verify:   just test-one upol_convert_unspecified_default_writes_comment
+  <!-- event-driven; a request that no rule matches is Undecided, and the user's policy has no vote for it (BEP-107). An organization's `allow` default then decides it with no question, so the user's old default of `ask` would stop working without a sign. UPOL-121 writes every default that `min policy convert` does not convert as a comment, and the user reviews it (UPOL-164). The suggested rule for `ask` is a `forbid` with `@effect("ask")` and an `unless` condition that lists each project and credential pair that has a rule of its own. A `permit` for a listed pair has no effect on a plain ask rule, so the rule must not match the pair. The other credentials of the same project keep the question. The suggested rule for `allow` is a `permit` with no principal scope, and for `deny` a `forbid` with an `unless` condition. All three defaults are legal in the user's table today. Review of this spec, 2026-12-12, asked that each be a requirement -->
+
+- **UPOL-222** THE SYSTEM SHALL write into the default policy commented examples of a rule that approves a credential for one project, a rule that asks about a credential, a rule on an egress host or subnet, a rule on an ingress port and a rule on the `host_ip` network mode.
+  tier:     T0
+  verify:   just test-one upol_default_policy_network_credential_examples
+
+- **UPOL-223** THE SYSTEM SHALL describe in the user-policy reference the `accessBoxCredential`, `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` and `setBoxCertificate` actions with their coexist actions and the `@effect("ask")` annotation, warn that a rule on `accessBoxCredential` has no limit on its principal and can approve a credential for whatever a pattern matches later, and warn that only the fingerprint identifies a certificate, because its `subject` and `issuer` are text that the certificate's author chose, so a rule that matches on them can be met by an imitation.
+  tier:     T0
+  verify:   just test-one upol_reference_describes_network_credential_actions
+
+- **UPOL-236** WHEN `min` asks the user about a `setBoxCertificate` request, a `setBoxEgress` request on a subnet that covers every address, or a `setBoxNetworkMode` request for `host_ip` THE SYSTEM SHALL say in the prompt what an approval lets the box do: that the holder of the certificate's key can pass for any site to code in the box, that the box can reach every address, or that the box shares the host's network.
+  tier:     T0
+  verify:   just test-one upol_prompt_states_what_certificate_subnet_and_host_ip_allow
+  <!-- event-driven; UPOL-200 requires this for a credential. A SHA-256 fingerprint, or a subnet, tells the user nothing about what trusting it permits. The wording is left to the implementer -->
+
+- **UPOL-237** THE SYSTEM SHALL describe in spec 28 the `--yes` and `--no-prompt` flags on `min box start`, `min box run` and `min session start`, and state that a command that starts a box accepts both.
+  tier:     T0
+  verify:   just test-one upol_spec28_describes_yes_and_no_prompt_flags
+  <!-- ubiquitous; the tree has `--yes` on no command that starts a box and `--no-prompt` only on the retired `session activate`, so UPOL-137 and UPOL-230 to 232 name flags that no command accepts until spec 28 states them (gominimal/inbox#1296) -->
+
+- **UPOL-225** THE SYSTEM SHALL state in the release notes of the release that adds these requests that a project with a credential, egress, ingress, the `host_ip` mode or a trusted certificate asks once for each item, and that a restart or a resume decides the requests again. It SHALL also say that a project or a loadout that the user trusted before the release now has these approvals, because its trust rule covers every action, that a default of `ask` in an organization's `[credential-rules]` table now holds against a rule of the user's policy that allows, so a project that was allowed with no question starts to ask at every creation, and that a linked worktree of an approved project asks again because it is its own project.
+  tier:     T0
+  verify:   just test-one upol_release_notes_state_network_approvals
+  <!-- ubiquitous; the test reads the release notes when the release is cut, and fails the release if they lack the statement (gominimal/inbox#1231) -->
+
+- **UPOL-226** WHEN a credential has the outcome Ignored and the decision of UPOL-234 is not `deny` THE SYSTEM SHALL leave the credential out and keep it in the box record as UPOL-115 states for other Ignored items.
+  tier:     T0
+  verify:   just test-one upol_ignored_credential_in_box_record
+
+- **UPOL-227** THE SYSTEM SHALL NOT mint a sealed member or send a store reference for a credential until its `accessBoxCredential` request, at its effective outcome of UPOL-234, and every coexist request on it have the outcome Allowed.
+  tier:     T1
+  verify:   just test-one upol_credential_minted_only_when_allowed
+  property: for every set of outcomes for the request and the coexist requests on a credential, of any length, `min` mints a member for it only when every outcome equals Allowed.
+  <!-- ubiquitous; the daemon never sees a credential that was not Allowed, because `min` approves the credentials of a creation before it mints (crates/minimal/src/cmd/boxes/create.rs, crates/minimal/src/mint.rs). UPOL-217 and 218 cover the items that the daemon applies -->
+
 ## Non-goals
 
 - A command that explains a decision or lists rules by principal. The epic lists it in its Negotiable section (gominimal/inbox#1231) and leaves the choice to the implementer. UPOL-112 already names the deciding rule.
@@ -990,10 +1254,13 @@ In this spec, an **activation** is every `min` command that creates a box, `min 
 - A `name` on the hook examples in the architecture of record: gominimal/arch#179.
 - `[package-file-rules]` gates the files that package programs read and write on the client at run time. No action in this policy covers it, so it stays in the architecture of record.
 - `mip run` and its patch gate. The project plans to remove `mip run`, so this spec does not move its gate to Cedar. The gate that exists today is gominimal/inbox#1128, closed with gominimal/minimal#3158.
-- Package host mappings on the task path: gominimal/inbox#902.
-- Whether tasks pick up `default_loadouts`: gominimal/inbox#781. Until that changes, UPOL-134 runs the coexist check for those loadouts.
+- Package host mappings for a box that has a task: gominimal/inbox#902.
+- Whether tasks pick up `default_loadouts`: gominimal/inbox#781. The requirements apply to the principals that a box's expanded entry carries, so they hold whichever way that issue ends.
 - The command that replaces `min session run <box> <task>`, and its gate: gominimal/minimal#3216. Spec 28 BCLI-042 removes `min session run`.
-- `@effect` values other than `"ignore"`: the epic limits the annotation to `"ignore"`, and UPOL-007 refuses the rest.
+- `@effect` values other than `"ignore"` and `"ask"`. The epic limits the annotation to `"ignore"`. This spec adds `"ask"` (UPOL-182), and UPOL-007 refuses the rest.
+- Organization-level credential and consent rules. Organization policy is out of scope for this spec, and `[credential-rules]` in an organization configuration stays where it is.
+- What `min` does with a permanent answer when it cannot write the policy file: [spec 33](../33-spec-client-file-writes/33-spec-client-file-writes.md) and BEP-108 state it.
+- The settings `deny_subnets`, `allow_protocols` and `[network.bep]`. They narrow reach or steer traffic to the credential proxy. None of them opens a connection from the box, so none makes a request.
 
 ## Non-functional requirements
 
@@ -1013,11 +1280,11 @@ The epic, gominimal/inbox#1231, and the design it links decide the shape of the 
 
 **Exit codes come from the architecture of record.** A denial exits 5. An undecided request with no prompt exits 2. A policy that does not load exits 3. The epic gives one code, exit 3 for an undecided loadout patch read with no terminal (S22). This spec uses exit 2 there, so one situation has one code (UPOL-107). The [exit-code table](https://github.com/gominimal/arch/blob/327e1b57d16b31ae1f4249cb317e3bd5b22e98b8/architecture.md#exit-codes) in the architecture of record gives them. Leaving them open was the alternative. This spec did not take it, because a script then cannot tell a denial from a missing terminal. The table had no row for two refusals. A `user_policy.toml` with no `user_policy.cedar` exits 3, because it is a configuration to fix. An in-box `min run` that must come from the host exits 2, as an operation its context does not admit. Exit 5 for all three was the alternative. This spec did not take it, because it mixes "fix your setup" with "your rule said no".
 
-**A policy that does not load stops requests, not repairs.** UPOL-006 fails every activation and every `min task run`. UPOL-150 keeps `min policy convert` and `min policy hash` working, because a user needs them to fix the file. Stopping every `min` command was the alternative, and it blocks that repair.
+**A policy that does not load stops requests, not repairs.** UPOL-006 fails every activation. UPOL-150 keeps `min policy convert` and `min policy hash` working, because a user needs them to fix the file. Stopping every `min` command was the alternative, and it blocks that repair.
 
 **One side of a symlink ignored, the other undecided.** `min` leaves the file out at once, with no prompt (UPOL-042). Asking first was the alternative. The answer cannot change the result, so the prompt is a question the user cannot act on. The outcome lattice already has this order. Denied comes before Ignored, and Ignored comes before undecided.
 
-**Tasks follow the epic's criteria, not the wider story.** S21a's story says "every way of running a task". Its criteria cover `min task run`, with a refusal for in-box `min run`. The requirements follow the criteria. A requirement that binds every future way of running a task was the alternative. This spec did not take it. The replacement for `min session run` (gominimal/minimal#3216) does not exist yet, and no test can check the requirement.
+**The stories name tasks and sessions, and the requirements name boxes.** The epic's stories for tasks (S21a, S21b) and sessions say task or session, and this spec keeps their text. A requirement applies to every box that has the setting the story describes, so a way of starting a box that does not exist yet is gated as the others are, with no new requirement.
 
 **The rule for changing the hash is a non-functional requirement.** UPOL-149 says that a change to the hash computation uses a new header version and releases as a breaking release. It is at `tier: none`, because no test can see a future change today. Dropping it was the alternative, since the test for UPOL-025 fails on any change anyway. The spec keeps it so that the intent stays written down.
 
@@ -1026,31 +1293,55 @@ The epic, gominimal/inbox#1231, and the design it links decide the shape of the 
 - The outcome mapping (UPOL-009 to 013) is at T2. The whole gate rests on this decision. A test can run every case of a pure function over a summary of Cedar's answer. T1 and one test per row were the alternatives.
 - The content hash (UPOL-030, 032) stays at T0, on hand-built trees. A property test that compares the result with `git write-tree` was the alternative. It was not taken, so a mismatch with git on an unusual tree can pass the tests.
 - Coexist (UPOL-054, 055) is at T1. A property test over principal outcome lists of any length checks that the item enters only when all have the outcome Allowed. The symlink pair stays at T0, because its 16 combinations fit in one test. The existing Kani harnesses on the outcome lattice in the policy crate prove its laws.
-- The hook run, the matching and rule width, the holding of host values, and the read-and-write check on a patched file (UPOL-071, 043, 086, 092, 052, 053, 134, 155, 163, 167, 170, 173, 177, 179) are at T1. Each one states a universal over events, paths, requests or orderings, and a property test ranges over them.
+- The hook run, the matching and rule width, the holding of host values, and the read-and-write check on a patched file (UPOL-071, 043, 086, 092, 052, 053, 155, 163, 167, 170, 173, 177, 179) are at T1. Each one states a universal over events, paths, requests or orderings, and a property test ranges over them.
 - The file edits (UPOL-091, 102) are at T1. A user's own formatting is where an edit goes wrong, and fixed files do not explore it.
 - The glob conversion (UPOL-120, 125) is at T1. It compares `globset` with Cedar's `like` on generated globs and paths, which makes "converts exactly" a checked claim.
-- The daemon's checks on task mounts and on a session's verdict (UPOL-142, 143, 174) are at T2. Each is a fail-closed control over a small, bounded input. T1 and one test per refusal case were the alternatives.
+- The daemon's check of a box's verdict, which covers hooks, packages, patch files and mounted host paths (UPOL-174), is at T2. Each is a fail-closed control over a small, bounded input. T1 and one test per refusal case were the alternatives.
 
 The entry-point requirements (UPOL-038, 044, 047, 060, 068, 152, 157) stay at T0. Each one wires one entry point to its request, so a test for each entry point is the check. UPOL-009 to 013 prove at T2 the universal that every request takes effect only when Allowed.
 
 No requirement is at T3. This repository has no Lean project, and nobody can extract Cedar's evaluator. Kani already covers the one pure core worth a proof.
 
-**A missing verdict is an error.** UPOL-176 requires `min` to answer for every item the daemon asked about, and UPOL-174 gives a session the fail-closed check that UPOL-143 gives a task. On main, the daemon drops a hook that the verdict does not name and passes its packages through with no verdict, so a rewrite can lose either behaviour with no test to catch it. A verdict with no entry for an item means that `min` and the daemon disagree about the box. The daemon treats that as an error. It does not read the omission as a drop. Keeping the drop for hooks was the alternative. Packages from the default upstream are outside the verdict, because the user policy does not govern them.
+**A missing verdict is an error.** UPOL-176 requires `min` to answer for every item the daemon asked about, and UPOL-174 gives every box one fail-closed check for hooks, packages, patch files and mounted host paths. On main, the daemon drops a hook that the verdict does not name and passes its packages through with no verdict, so a rewrite can lose either behaviour with no test to catch it. A verdict with no entry for an item means that `min` and the daemon disagree about the box. The daemon treats that as an error. It does not read the omission as a drop. Keeping the drop for hooks was the alternative. Packages from the default upstream are outside the verdict, because the user policy does not govern them.
 
-**The daemon checks the identity of a mounted file.** UPOL-179 binds a file key to the canonical path, device and inode that `min` decided on, and the daemon checks them on the file that it opened, which is the file that it mounts. Trusting the check in `min` alone was the alternative. A path can point at a different file between the decision and the mount, which is the same gap that UPOL-163 closes for a directory. A hash of the contents was the other alternative. It refuses a task whenever a file changes legitimately before the mount, and a log file does. It also leaves a swapped file with equal contents indistinguishable from the approved one. The device and inode bind to the file, not to the text of its path. The check needs the daemon to run on the host that holds the file.
+**The daemon checks the identity of a mounted file.** UPOL-179 binds a file key to the canonical path, device and inode that `min` decided on, and the daemon checks them on the file that it opened, which is the file that it mounts. Trusting the check in `min` alone was the alternative. A path can point at a different file between the decision and the mount, which is the same gap that UPOL-163 closes for a directory. A hash of the contents was the other alternative. It refuses a box whenever a file changes legitimately before the mount, and a log file does. It also leaves a swapped file with equal contents indistinguishable from the approved one. The device and inode bind to the file, not to the text of its path. The check needs the daemon to run on the host that holds the file.
 
-**New files in a read-write directory are decided as the task creates them.** UPOL-173 has the daemon ask `min` for each new path, because the verdict cannot name a path that does not exist yet. Refusing every new file was the alternative. It makes a read-write directory useless for the output of a task. A rule with a `like` condition on the directory, such as `resource.path like "<directory>/*"`, allows a whole tree and avoids a prompt for each file.
+**New files in a read-write directory are decided as a process in the box creates them.** UPOL-173 has the daemon ask `min` for each new path, because the verdict cannot name a path that does not exist yet. Refusing every new file was the alternative. It makes a read-write directory useless for the output of a box's processes. A rule with a `like` condition on the directory, such as `resource.path like "<directory>/*"`, allows a whole tree and avoids a prompt for each file.
 
-**A rule on the path of a file in the box.** UPOL-152 to 157 add the `writeBoxFile` action, which the epic's S5b states. It is the file counterpart of `setBoxVariable`, so a rule can forbid a patch from writing a file such as `.bashrc` in the box whatever its source. A patch never writes through a symlink in the box (UPOL-171), so the request always names the file that the daemon writes. Gating only the source of a patch was the alternative, and it leaves the `dest` that the user-policy reference warns about without a rule. Task patches use the path where the task mounts the key. UPOL-140 still leaves a key under `~/` without a request.
+**A rule on the path of a file in the box.** UPOL-152 to 157 add the `writeBoxFile` action, which the epic's S5b states. It is the file counterpart of `setBoxVariable`, so a rule can forbid a patch from writing a file such as `.bashrc` in the box whatever its source. A patch never writes through a symlink in the box (UPOL-171), so the request always names the file that the daemon writes. Gating only the source of a patch was the alternative, and it leaves the `dest` that the user-policy reference warns about without a rule. A mounted patch uses the path where the box mounts it. UPOL-140 still leaves a key under `~/` without a request.
 
-**Generality:** the gate holds for any host `min` creates a box on, because `min` decides every request before a host receives a value. The daemon side, which applies the verdicts and checks task mounts, is the same daemon on every host. No test can use a remote host today, and no requirement here depends on one.
+**`ask` is an effect of a `forbid` rule.** UPOL-182 to 187. A `forbid` rule wins over a `permit`, so a `forbid` with `@effect("ask")` gives the order that BEP-107 asks for without new machinery. A plain `forbid` beats an ask rule, and an ask rule beats an ignore rule. Silent ignoring defeats the question that the user wrote the rule to keep. Under an ask rule the prompt offers only one-time answers and a permanent deny, because a new `permit` does not change the outcome. For the same reason the headless refusal names the ask rule and does not print a rule to paste. A separate `ask` outcome in the lattice was the alternative. This spec did not take it, because Undecided already means "ask the user" at every prompt and in every refusal.
+
+**A box accesses a credential and does not read it.** UPOL-188 to 192. A broker grant or a store reference reaches the box as a sealed handle. The proxy injects the secret, and the code in the box never reads it. The question is whether a box can access the credential. So the action is `accessBoxCredential` and the resource is `BoxCredential`. A `client_env` value is the exception, because the box gets a copy of it. It takes the same action. The principal is the project, whoever asked for the grant. BEP-105 states that a grant gives a credential to the code that runs in the box. A linked worktree is a project of its own, so it asks again. BEP-107's old rule, that a worktree takes the approval of its repository, does not carry over. The trust prompt (UPOL-095) makes the second answer cheap. The trust rule of UPOL-099 gives a trusted principal full access, and credentials are part of it. A rule for a credential has no special limit at load, because the policy does not single out one action. The alternatives were to exclude credentials from the trust rule, and to refuse a `permit` with a pattern (BEP-106). This spec did not take them. A user who wants a standing question writes an `@effect("ask")` rule. A `client_env` credential makes the credential request alone (UPOL-190). A second `readHostVariable` request will ask the user twice about one value.
+
+**The consent of a store item is a rule with no principal.** BEP-094 and BEP-097 give an item a consent of `allow`, `ask` or `deny` that has no project. The first release of `[credential-rules]` accepts only `ask` and `deny` for it. A `forbid` rule with no principal scope on `BoxCredential::"store:<store>:<item>"` does the same in Cedar. `@effect("ask")` is the `ask`. An `allow` of the consent has no rule, because with no rule the project approval decides. A separate `StoreItem` resource was the alternative. This spec did not take it, because it asks the user two questions about one thing.
+
+**Network settings are requests, with coexist.** UPOL-195 to 215 and 229 to 231. The settings that open a way from the box to the network, or from the network to the box, are `setBoxEgress`, `setBoxIngress` and `setBoxNetworkMode`. They follow `setBoxVariable`: the principal defines a setting in the box. Each has a coexist action, as a host file has. So a loadout that holds a secret can refuse a box that shares the host network or opens egress to a host. The coexist check on host values covers the way out of a box only indirectly, and a rule on the egress item states the intent. Egress to every address is the subnet `0.0.0.0/0` after expansion, so no separate kind exists for it. Only `host_ip` is a request, because `none` and `own_ip` are narrower. Spec 29 BOX-238 already names the principal of each value. UPOL-206 gives a value with no principal no request. A command-line flag is the user's own act, and the other layers have no project or loadout behind them. The request and the coexist action stay separate, so a user can write an elaborate policy. In practice an approval needs the coexist approvals, so one question covers both (UPOL-229). The flag `--yes` answers a network request once and never a credential or an ask rule, and it skips the trust prompt (UPOL-192, UPOL-230 to UPOL-233). One flag can therefore approve egress to every address, the `host_ip` mode and a CA certificate for any principal. The user accepted that trade-off, because the flag is the user's own act for one run and writes no rule.
+
+**An Ignored item leaves out that item.** UPOL-205. A service adds several hosts and a credential. If the user ignores one host, the rest of the service stays in place. A user who wants none of it ignores the credential and the hosts. Dropping the whole service on one Ignored host was the alternative. This spec did not take it, because it hides the reach of a rule.
+
+**The verdict covers the network items, and `min` gates the credentials.** UPOL-216 to 218 and 226 to 227. The daemon applies egress, ingress, the network mode and the trust store, so UPOL-174 and UPOL-176 extend to them, at T0. A credential never reaches the daemon as a value. `min` decides it before it mints a sealed member, so the enforcement is that `min` mints nothing until the credential has the outcome Allowed (UPOL-227). A daemon check on credentials was the alternative. The daemon has no policy decision for a credential today, and a check there needs a new channel. UPOL-174 has a Kani harness for its check. The same harness for these items is a later change, after the set of items settles.
+
+**`trusted_cas` is in 0.8.** UPOL-213 to 215 and 228. A loadout can add a trust anchor (BOX-167), and no gate decides it today. The epic does not list it. The author asked for it to stay.
+
+**An approval is for one run of what a start applies.** UPOL-238. A restart and a resume decide the requests again, so an allow once for a mount, a network item, a credential or a start hook holds for one run, and a `forbid` that the user writes later reaches those items at the box's next start. The box keeps its disk, so what an earlier run copied in, installed or trusted stays until the user removes it, and the policy does not undo it. Deciding at creation and keeping the outcomes in the box record was the alternative. It leaves an allow once in force for the life of an `until_stopped` box. The cost is that a restart needs the policy and, while `min` runs interactively, a prompt.
+
+**An organization's default is a vote.** BEP-107 counts the `action_for_unspecified` of the organization's table wherever no rule of the table speaks. A default of `ask` then holds against a rule of the user's policy that allows, and UPOL-235 offers no permanent allow. Today a rule's allow outranks a default's ask (`crates/client-config/src/credential_rules.rs`). The change is decided, and UPOL-225 states it in the release notes. Letting a default speak only where no rule of either side does was the alternative.
+
+**Every box is a box.** The policy does not follow the Box Type of a box, so no requirement names a session or a task. A requirement states a setting of the box, such as a patch that mounts a host path read-write, and applies to every box that has it. UPOL-132 to 135, 141 to 146 and 193 restated for a task what other requirements state for any box, so they are retired, and UPOL-174 and 176 carry the verdict for every box. A box gets the same credential and network requests whatever its Box Type. This follows the naming rule in AGENTS.md. The settings of a box decide its behaviour. The name of its Box Type does not. A rule can still tell the boxes apart with `context.box.type`.
+
+**Documentation and the amendments are checked as the design paragraph above says.** The user-policy reference describes the new actions, resources, ids and the ask annotation. Specs 24 and 29 carry the amendments that follow from this spec. As the design paragraph above decides, these documents are requirements: UPOL-223 states the reference page for the new actions and the warning on a credential rule, UPOL-225 states the release notes, and the amendments to specs 24 and 29 stay in the text of those specs. A test that reads the page checks each one.
+
+**The verification tier of the new requirements.** UPOL-183 is at T2, with the outcome mapping that it extends. UPOL-195, 196 and 227 are at T1, as UPOL-053 and 054 are for host values. The entry-point requirements stay at T0, for the reason that the section above gives.
+
+**Generality:** the gate holds for any host `min` creates a box on, because `min` decides every request before a host receives a value. The daemon side, which applies the verdicts and checks mounted paths, is the same daemon on every host. No test can use a remote host today, and no requirement here depends on one.
 
 ## Security considerations
 
 This policy is the client-side control for trust boundary TB1 in the [threat model](https://github.com/gominimal/arch/blob/327e1b57d16b31ae1f4249cb317e3bd5b22e98b8/architecture.md#threat-model) (client host and box: loadout patches and prompts). It mitigates AT7 (a malicious `minimal.toml`) and AT8 (a malicious or over-broad loadout). gominimal/arch#178 moves the architecture's wording for both from `[loadout-file-rules]` to this policy.
 
 - **Invariant:** THE SYSTEM SHALL let a request that the user policy governs take effect only when the request has the outcome Allowed. It can also take effect when the user approves it at the prompt.
-  enforced by: `min`, which maps Cedar's answer to an outcome before any item enters a box, and the daemon, which applies only the verdicts `min` returns and refuses a task or a session activation whose verdict is missing or does not name a declared item.
+  enforced by: `min`, which maps Cedar's answer to an outcome before any item enters a box, and the daemon, which applies only the verdicts `min` returns and refuses an activation whose verdict is missing or does not name a declared item.
   covered by: UPOL-174, UPOL-176, UPOL-009, UPOL-010, UPOL-011, UPOL-012, UPOL-038, UPOL-044, UPOL-047, UPOL-060, UPOL-068, UPOL-071, UPOL-152, UPOL-155, UPOL-157, UPOL-167, UPOL-170
 
 - **Invariant:** THE SYSTEM SHALL give the outcome Denied to a request for which any policy fails to evaluate.
@@ -1058,12 +1349,12 @@ This policy is the client-side control for trust boundary TB1 in the [threat mod
   covered by: UPOL-013
 
 - **Invariant:** THE SYSTEM SHALL keep a host value or a host file on the client until every principal in the box can coexist with it.
-  enforced by: `min`, which holds loadout and task host values until it knows every principal.
-  covered by: UPOL-052, UPOL-053, UPOL-054, UPOL-134
+  enforced by: `min`, which holds host values until it knows every principal.
+  covered by: UPOL-052, UPOL-053, UPOL-054
 
-- **Invariant:** THE SYSTEM SHALL mount for a task no host path that the verdict from `min` does not allow, with the same kind and mode.
-  enforced by: the daemon, which refuses the task when the verdict is missing or does not match.
-  covered by: UPOL-142, UPOL-143, UPOL-163, UPOL-173, UPOL-177, UPOL-179
+- **Invariant:** THE SYSTEM SHALL mount in a box no host path that the verdict from `min` does not allow, with the same kind and mode.
+  enforced by: the daemon, which refuses the activation when the verdict is missing or does not match.
+  covered by: UPOL-174, UPOL-163, UPOL-173, UPOL-177, UPOL-179
 
 - **Invariant:** THE SYSTEM SHALL match every rule against the path or name that the request names, with no expansion that a principal can influence.
   enforced by: rules that hold absolute paths, with no `~/` or `$NAME` expansion at evaluation time.
@@ -1072,6 +1363,10 @@ This policy is the client-side control for trust boundary TB1 in the [threat mod
 - **Invariant:** THE SYSTEM SHALL write from a request prompt no rule wider than the request.
   enforced by: the prompt. It writes a rule with the exact principal, action and resource. The trust prompt is the one exception. The epic accepts it as a security trade-off.
   covered by: UPOL-086, UPOL-092
+
+- **Invariant:** THE SYSTEM SHALL apply an item in a box only when its request and every coexist request on it have the outcome Allowed, or when the user approved them at the prompt. An item is a credential, an egress item, an ingress item, a network mode or a certificate.
+  enforced by: `min` decides each request before the item enters the box. It mints a credential only after the credential has the outcome Allowed. The daemon refuses a box whose verdict has no entry for a declared egress item, ingress item, network mode or certificate.
+  covered by: UPOL-195, UPOL-196, UPOL-217, UPOL-218, UPOL-227
 
 ## Open questions
 

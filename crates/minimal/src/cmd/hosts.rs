@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::output::{self, ObjectType, OutputMode, Rendered};
 use crate::client;
-use crate::{GlobalArgs, HostShowArgs, HostStopArgs, Provider, ProviderListArgs};
+use crate::{GlobalArgs, HostListArgs, HostShowArgs, HostStopArgs, Provider, ProviderListArgs};
 
 /// The hint `--provider local-minimald` prints on stderr after the command
 /// ends (BCLI-046).
@@ -52,8 +52,8 @@ const KVM_DEVICE: &str = "/dev/kvm";
 /// Open [`KVM_DEVICE`] for reading and writing, as a VM boot does. `Ok` is
 /// the test of whether this user may open KVM: a user outside the `kvm`
 /// group gets a permission error from a device that exists.
-#[cfg(target_os = "linux")]
-pub(crate) fn open_kvm_device() -> std::io::Result<()> {
+#[cfg(all(test, target_os = "linux"))]
+fn open_kvm_device() -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -110,6 +110,139 @@ fn kvm_usable() -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
+/// The group that owns the KVM device on a Linux host.
+pub(crate) const KVM_GROUP: &str = "kvm";
+
+/// Whether a process started under the `kvm` group opens the KVM device
+/// when this process cannot. That is so when `open` failed for lack of
+/// permission, the device (`device_gid`, `device_mode`) gives its group
+/// read and write, and `group` (the `/etc/group` text) names that group
+/// `kvm` and lists `user` in it. The login began before the user joined
+/// the group, so it does not hold the membership yet.
+pub(crate) fn kvm_opens_under_group(
+    open: &std::io::Result<()>,
+    group: &str,
+    user: &str,
+    device_gid: u32,
+    device_mode: u32,
+) -> bool {
+    open.as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        && device_mode & 0o060 == 0o060
+        && kvm_group_lists(group, user) == Some(device_gid)
+}
+
+/// The gid of the `kvm` group when `group` (the `/etc/group` text) lists
+/// `user` as a member of it.
+pub(crate) fn kvm_group_lists(group: &str, user: &str) -> Option<u32> {
+    if user.is_empty() {
+        return None;
+    }
+    group.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let named = fields.next() == Some(KVM_GROUP);
+        let gid = fields.nth(1)?.parse().ok()?;
+        let listed = fields.next()?.split(',').any(|member| member == user);
+        (named && listed).then_some(gid)
+    })
+}
+
+/// How the KVM device answers this process, and what the `kvm` group
+/// would change.
+#[derive(Debug)]
+pub(crate) struct KvmAccess {
+    /// The result of the probe ([`kvm_usable_at`]).
+    pub open: std::io::Result<()>,
+    /// The group database lists this user in the `kvm` group.
+    pub listed: bool,
+    /// [`kvm_opens_under_group`] for this user and this host's device.
+    pub under_group: bool,
+}
+
+/// This host's [`KvmAccess`].
+#[cfg(target_os = "linux")]
+pub(crate) fn kvm_access() -> KvmAccess {
+    use std::os::unix::fs::MetadataExt as _;
+    let open = kvm_usable();
+    if open.is_ok() {
+        return KvmAccess {
+            open,
+            listed: false,
+            under_group: false,
+        };
+    }
+    let user = nix::unistd::User::from_uid(nix::unistd::getuid())
+        .ok()
+        .flatten()
+        .map(|user| user.name)
+        .unwrap_or_default();
+    let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let under_group = std::fs::metadata(KVM_DEVICE).is_ok_and(|device| {
+        kvm_opens_under_group(&open, &group, &user, device.gid(), device.mode())
+    });
+    KvmAccess {
+        open,
+        listed: kvm_group_lists(&group, &user).is_some(),
+        under_group,
+    }
+}
+
+/// No KVM outside Linux.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn kvm_access() -> KvmAccess {
+    KvmAccess {
+        open: kvm_usable(),
+        listed: false,
+        under_group: false,
+    }
+}
+
+/// The first executable `sg` on `PATH`, the program that runs a command
+/// under a group the group database gives the user.
+fn sg_on_path() -> Option<PathBuf> {
+    sg_in(std::env::split_paths(&std::env::var_os("PATH")?))
+}
+
+/// The first absolute one of `dirs` that holds a regular file `sg` with an
+/// execute bit. An empty or relative entry names the current directory,
+/// which can be a project, so it is skipped.
+fn sg_in(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    dirs.filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("sg"))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// The `sg` program to start the VM host daemon with, when only the `kvm`
+/// group opens the KVM device ([`KvmAccess::under_group`]). `None` when the
+/// device opens for this process, when the group would not open it, or
+/// when this host has no `sg`.
+pub(crate) fn kvm_group_start() -> Option<PathBuf> {
+    kvm_access().under_group.then(sg_on_path).flatten()
+}
+
+/// Whether the VM provider's device runs VMs for this user: for this
+/// process ([`kvm_usable`]), or for a daemon started under the `kvm` group
+/// ([`kvm_group_start`]).
+pub(crate) fn kvm_runs_vms() -> std::io::Result<()> {
+    kvm_runs_vms_over(kvm_access(), sg_on_path)
+}
+
+/// [`kvm_runs_vms`] over the device's answer and the `sg` lookup, which is
+/// made only when the `kvm` group would open the device.
+fn kvm_runs_vms_over(
+    access: KvmAccess,
+    sg: impl FnOnce() -> Option<PathBuf>,
+) -> std::io::Result<()> {
+    if access.under_group && sg().is_some() {
+        return Ok(());
+    }
+    access.open
+}
+
 /// How a command with no `--provider` came to its provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefaultProvider {
@@ -163,7 +296,7 @@ pub fn resolve_default_provider(global: &mut GlobalArgs) -> anyhow::Result<()> {
         std::env::var(PROVIDER_ENV).ok(),
         || Ok(crate::config::read_config_parts(&path)?.0.provider),
         &path,
-        kvm_usable,
+        kvm_runs_vms,
     )?;
     VM_CHOSEN_BY_KVM.store(
         chosen == DefaultProvider::VmByKvm,
@@ -217,7 +350,7 @@ pub(crate) fn default_provider_over(
 /// its provider only because `/dev/kvm` runs VMs and the native provider
 /// still has boxes or a running daemon ([`native_boxes_notice`]).
 pub const NATIVE_BOXES_NOTICE: &str = "note: min uses the VM provider by default because \
-     /dev/kvm opens for you. The native provider still has boxes or a running daemon, which \
+     /dev/kvm can run VMs for you. The native provider still has boxes or a running daemon, which \
      this command did not reach. To list them, run min --provider local ls. To keep using the \
      native provider, set MIN_PROVIDER=local or put provider = \"local\" in config.toml.";
 
@@ -442,6 +575,15 @@ fn named_vms(host_dir: &Path, instance: u32) -> std::io::Result<Vec<LocalHost>> 
         if vm == paths::DEFAULT_VM_NAME || paths::validate_vm_name(&vm).is_err() {
             continue;
         }
+        // The VM host daemon keeps its admission audit log in `audit` in
+        // the same directory. That directory holds no VM: a VM's directory
+        // holds its socket or its lock (gominimal/minimal#4006).
+        if vm == HOST_AUDIT_DIR
+            && !entry.path().join(paths::SSH_SOCK_FILE).exists()
+            && !entry.path().join(paths::MINVMD_LOCK_FILE).exists()
+        {
+            continue;
+        }
         // The ssh host alias, `<vm>.local-minvmd<N>`: the name `min box
         // list` prints for the same host, and one no other host can have.
         let Some(name) = paths::ssh_host_alias(&entry.path()) else {
@@ -458,6 +600,10 @@ fn named_vms(host_dir: &Path, instance: u32) -> std::io::Result<Vec<LocalHost>> 
     }
     Ok(vms)
 }
+
+/// The directory a VM host daemon keeps its admission audit log in, beside
+/// its sockets (`minvmd`'s `audit/box-admissions.log`).
+const HOST_AUDIT_DIR: &str = "audit";
 
 /// One line for each VM host whose named VMs were not read: the host, the
 /// directory that could not be read, and why. `min host list` prints them
@@ -539,14 +685,72 @@ pub struct HostRow {
 impl Rendered for HostRow {
     const TYPE: ObjectType = ObjectType::Host;
     fn text(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        write_host_table(out, std::slice::from_ref(self))
+    }
+}
+
+/// Writes `rows` as the `min host list` table, in plain words: see
+/// [`write_host_table_in`].
+///
+/// # Errors
+///
+/// `out` fails.
+pub fn write_host_table(out: &mut dyn Write, rows: &[HostRow]) -> std::io::Result<()> {
+    write_host_table_in(out, rows, crate::human_output::Style::plain())
+}
+
+/// Writes `rows` as the `min host list` table: `HOST`, `PROVIDER` and
+/// `STATE`, each column as wide as its widest cell, so a long host name
+/// never pushes a row out of line (gominimal/minimal#4006). In `style`, a
+/// running host is `● running` in green, and a stopped one `○ stopped`,
+/// dim.
+///
+/// # Errors
+///
+/// `out` fails.
+pub fn write_host_table_in(
+    out: &mut dyn Write,
+    rows: &[HostRow],
+    style: crate::human_output::Style,
+) -> std::io::Result<()> {
+    use crate::human_output::Tone;
+    let name_width = rows
+        .iter()
+        .map(|row| {
+            crate::human_output::escape_controls(&row.name)
+                .chars()
+                .count()
+        })
+        .chain(["HOST".len()])
+        .max()
+        .unwrap_or_default();
+    let provider_width = rows
+        .iter()
+        .map(|row| row.provider.len())
+        .chain(["PROVIDER".len()])
+        .max()
+        .unwrap_or_default();
+    writeln!(
+        out,
+        "{:<name_width$}  {:<provider_width$}  STATE",
+        "HOST", "PROVIDER"
+    )?;
+    for row in rows {
+        let running = row.state == HostState::Running;
+        let tone = match row.state {
+            HostState::Running => Tone::Good,
+            HostState::Stopped => Tone::Dim,
+            HostState::Unreachable => Tone::Bad,
+        };
+        let state = style.tone(tone, &style.marked(running, row.state.label()));
         writeln!(
             out,
-            "{:<16} {:<14} {}",
-            self.name,
-            self.provider,
-            self.state.label()
-        )
+            "{:<name_width$}  {:<provider_width$}  {state}",
+            crate::human_output::escape_controls(&row.name),
+            row.provider,
+        )?;
     }
+    Ok(())
 }
 
 /// `min host show <host>`.
@@ -568,21 +772,15 @@ pub struct HostDetail {
 impl Rendered for HostDetail {
     const TYPE: ObjectType = ObjectType::Host;
     fn text(&self, out: &mut dyn Write) -> std::io::Result<()> {
-        writeln!(out, "Host:            {}", self.name)?;
-        writeln!(out, "Provider:        {}", self.provider)?;
-        writeln!(out, "State:           {}", self.state.label())?;
-        writeln!(out, "Socket:          {}", self.socket.display())?;
-        match (&self.daemon_version, self.state) {
-            (Some(version), _) => writeln!(out, "Daemon version:  {version}"),
-            (None, HostState::Stopped) => writeln!(
-                out,
-                "Daemon version:  unknown, because the daemon is not running"
-            ),
-            (None, _) => writeln!(
-                out,
-                "Daemon version:  unknown, because the daemon did not answer"
-            ),
-        }
+        write!(
+            out,
+            "{}",
+            host_show_text(
+                self,
+                &HostFacts::default(),
+                crate::human_output::Style::plain()
+            )
+        )
     }
 }
 
@@ -611,10 +809,19 @@ impl Rendered for ProviderRow {
 /// # Errors
 ///
 /// The state directory cannot be read, or `out` fails.
-pub async fn cmd_host_list(global: &GlobalArgs, out: &mut dyn Write) -> anyhow::Result<()> {
+pub async fn cmd_host_list(
+    global: &GlobalArgs,
+    args: &HostListArgs,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
     let hosts = local_hosts(global.minimal_dir.as_deref())?;
+    let json = args.output == Some(crate::HostListOutputFormat::Json);
     if hosts.is_empty() {
-        writeln!(out, "No local host on this machine yet.")?;
+        if json {
+            output::write_objects(out, OutputMode::Json, &Vec::<HostRow>::new())?;
+        } else {
+            writeln!(out, "No local host on this machine yet.")?;
+        }
         return Ok(());
     }
     // Probe every host at once, so N unresponsive hosts cost one
@@ -629,8 +836,11 @@ pub async fn cmd_host_list(global: &GlobalArgs, out: &mut dyn Write) -> anyhow::
             state,
         })
         .collect();
-    writeln!(out, "{:<16} {:<14} STATE", "HOST", "PROVIDER")?;
-    output::write_objects(out, OutputMode::Text, &rows)?;
+    if json {
+        output::write_objects(out, OutputMode::Json, &rows)?;
+        return Ok(());
+    }
+    write_host_table_in(out, &rows, crate::human_output::Style::for_stdout())?;
     for note in unread_vm_notes(&hosts) {
         writeln!(out, "{note}")?;
     }
@@ -666,13 +876,167 @@ pub async fn cmd_host_show(
         daemon_version,
         hostname_proxy_port,
     };
-    let mode = if json {
-        OutputMode::Json
+    if json {
+        output::write_object(out, OutputMode::Json, &detail)?;
+        return Ok(());
+    }
+    let facts = if state == HostState::Running {
+        host_facts(host).await
     } else {
-        OutputMode::Text
+        HostFacts::default()
     };
-    output::write_object(out, mode, &detail)?;
+    write!(
+        out,
+        "{}",
+        host_show_text(&detail, &facts, crate::human_output::Style::for_stdout())
+    )?;
     Ok(())
+}
+
+/// What `min host show` reads from a running host beside its state, the
+/// way `min ls -o wide` reads it: the daemon's listing and, on a VM host,
+/// the VM host daemon's answerer status.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct HostFacts {
+    /// The daemon's listing, `None` when it did not answer in time.
+    pub(crate) listing: Option<minimald_rpc::ListSessionsResponse>,
+    /// The answerer status beside the host's socket, `None` when there is
+    /// no control socket or it did not answer.
+    pub(crate) answerer: Option<minimald_rpc::AnswererStatusReply>,
+}
+
+async fn host_facts(host: &LocalHost) -> HostFacts {
+    let read = async {
+        let mut client = client::Client::probe(&host.socket()).await.ok()?;
+        match client.oneshot_rpc::<minimald_rpc::ListSessions>(()).await {
+            Ok(resp) => Some(resp),
+            Err(e) => {
+                tracing::debug!(host = %host.name, "ListSessions failed: {e:#}");
+                None
+            }
+        }
+    };
+    let listing = tokio::time::timeout(client::PROBE_TIMEOUT, read)
+        .await
+        .ok()
+        .flatten();
+    let answerer = crate::cmd::session::vm_host_answerer_status_at(
+        crate::cmd::session::control_sock_beside(&host.socket()),
+    )
+    .await;
+    HostFacts { listing, answerer }
+}
+
+/// Where a host answers box names, and where its hostname proxy serves or
+/// why it does not, in the words `min host show` and the footer of
+/// `min ls -o wide` print. Each is `None` when the host gave no fact for
+/// it.
+pub(crate) fn host_name_facts(
+    listing: Option<&minimald_rpc::ListSessionsResponse>,
+    answerer: Option<&minimald_rpc::AnswererStatusReply>,
+) -> (Option<String>, Option<String>) {
+    use minimald_rpc::ZoneAnswererStatus;
+    let names = format!("<box>.{}", crate::resolver::ZONE);
+    let box_names = match answerer.map(|reply| &reply.answerer) {
+        Some(
+            ZoneAnswererStatus::Holder { port }
+            | ZoneAnswererStatus::Registered { port }
+            | ZoneAnswererStatus::ManagerHeld { port },
+        ) => Some(format!("{names}, answered on 127.0.0.1:{port}")),
+        Some(ZoneAnswererStatus::PortHeldNoChannel { port }) => Some(format!(
+            "not answered: another program holds 127.0.0.1:{port} (UDP)"
+        )),
+        // The answerer is starting, and the port the listing still records
+        // may be free, so no line claims it.
+        Some(ZoneAnswererStatus::Starting) => None,
+        // No reply, or an older daemon's proxy state, which names no fact
+        // of the answerer: the listing's port, when it is bound.
+        _ => listing
+            .filter(|listing| listing.answerer_bound)
+            .and_then(|listing| listing.zone_answerer_port)
+            .map(|port| format!("{names}, answered on 127.0.0.1:{port}")),
+    };
+    // An older daemon carries the proxy's failure in the answerer state
+    // itself, with no sibling. The sibling comes first when both are there.
+    let proxy_down = answerer.and_then(|reply| {
+        reply.proxy_down.clone().or(match &reply.answerer {
+            ZoneAnswererStatus::ProxyNotServing { port, cause } => Some(minimald_rpc::ProxyDown {
+                port: *port,
+                cause: cause.clone(),
+            }),
+            _ => None,
+        })
+    });
+    let proxy = match proxy_down.as_ref() {
+        Some(down) => Some(crate::resolver::proxy_down_line(down)),
+        None => match listing {
+            Some(listing) => match (
+                listing.hostname_routing_unavailable.as_deref(),
+                listing.hostname_proxy_port,
+            ) {
+                (Some(reason), _) => Some(format!("not serving: {reason}")),
+                (None, Some(port)) => Some(format!("127.0.0.1:{port} opens {names} in a browser")),
+                (None, None) => None,
+            },
+            None => None,
+        },
+    };
+    (box_names, proxy)
+}
+
+/// `min host show`'s text (Karl's ruling on gominimal/minimal#4211): the
+/// host's name in bold, its provider, its state with its mark, green when
+/// it runs, and its daemon's version, then aligned lines for where box
+/// names are answered, the hostname proxy, the resources its boxes share,
+/// and its socket. A line the host gave no fact for is left out.
+pub(crate) fn host_show_text(
+    detail: &HostDetail,
+    facts: &HostFacts,
+    style: crate::human_output::Style,
+) -> String {
+    use crate::human_output::Tone;
+    let running = detail.state == HostState::Running;
+    let tone = match detail.state {
+        HostState::Running => Tone::Good,
+        HostState::Stopped => Tone::Dim,
+        HostState::Unreachable => Tone::Bad,
+    };
+    let daemon = match (&detail.daemon_version, detail.state) {
+        (Some(version), _) => format!("daemon {version}"),
+        (None, HostState::Stopped) => "daemon not running".to_owned(),
+        (None, _) => "daemon did not answer".to_owned(),
+    };
+    let mut text = format!(
+        "{}  {} · {} · {daemon}\n",
+        style.bold(&crate::human_output::escape_controls(&detail.name)),
+        detail.provider,
+        style.tone(tone, &style.marked(running, detail.state.label())),
+    );
+    let (box_names, proxy) = host_name_facts(facts.listing.as_ref(), facts.answerer.as_ref());
+    let listing = facts.listing.as_ref();
+    let resources = listing.and_then(|listing| {
+        let pool = listing.resource_pool.as_ref()?;
+        let cpus = if pool.cpu_cores == 1 { "CPU" } else { "CPUs" };
+        let count = listing.sessions.len();
+        let boxes = if count == 1 { "box" } else { "boxes" };
+        Some(format!(
+            "{} {cpus}, {} shared by {count} {boxes}",
+            pool.cpu_cores,
+            crate::cmd::list::format_memory(pool.memory_bytes),
+        ))
+    });
+    let lines = [
+        ("Box names", box_names),
+        ("Proxy", proxy),
+        ("Resources", resources),
+        ("Socket", Some(detail.socket.display().to_string())),
+    ];
+    for (label, value) in lines {
+        if let Some(value) = value {
+            text.push_str(&format!("  {label:<9}   {value}\n"));
+        }
+    }
+    text
 }
 
 /// The port `host`'s daemon reports its hostname proxy on, from its
@@ -710,6 +1074,15 @@ pub(crate) fn named_host<'a>(hosts: &'a [LocalHost], name: &str) -> anyhow::Resu
         msg.push_str(&note);
     }
     Err(LocalHostNotFound { message: msg }.into())
+}
+
+/// [`named_host`], for the `min` binary's tests of the error it gives.
+#[doc(hidden)]
+pub fn named_host_for_tests<'a>(
+    hosts: &'a [LocalHost],
+    name: &str,
+) -> anyhow::Result<&'a LocalHost> {
+    named_host(hosts, name)
 }
 
 /// `min host start` or `min host stop` of a name that no local host has.
@@ -1108,6 +1481,104 @@ mod default_provider_tests {
         assert_eq!(absent, DefaultProvider::Native);
     }
 
+    /// The `kvm` group opens the device for a daemon started under it only
+    /// when the open failed for lack of permission, the device's group is
+    /// `kvm` with read and write, and the group database lists the user.
+    #[test]
+    fn kvm_group_opens_the_device_for_a_login_that_predates_the_membership() {
+        let denied = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let group = "root:x:0:\nkvm:x:990:bob,alice\nkvmx:x:991:carol\n";
+        assert!(kvm_opens_under_group(
+            &denied(),
+            group,
+            "alice",
+            990,
+            0o20660
+        ));
+        assert_eq!(kvm_group_lists(group, "bob"), Some(990));
+        for (open, user, gid, mode, why) in [
+            (Ok(()), "alice", 990, 0o660, "the device opens already"),
+            (denied(), "carol", 990, 0o660, "kvm does not list the user"),
+            (denied(), "", 990, 0o660, "no user name reads"),
+            (
+                denied(),
+                "alice",
+                36,
+                0o660,
+                "another group owns the device",
+            ),
+            (denied(), "alice", 990, 0o600, "the group has no access"),
+            (
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                "alice",
+                990,
+                0o660,
+                "there is no device",
+            ),
+        ] {
+            assert!(
+                !kvm_opens_under_group(&open, group, user, gid, mode),
+                "{why}"
+            );
+        }
+        assert_eq!(kvm_group_lists(group, "carol"), None);
+        assert_eq!(kvm_group_lists("kvm:x:990:\n", "alice"), None);
+    }
+
+    /// An `sg` with no execute bit is skipped for a later one on the path.
+    #[test]
+    fn sg_lookup_skips_a_file_that_cannot_execute() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (plain, runs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (dir, mode) in [(&plain, 0o644), (&runs, 0o755)] {
+            let sg = dir.path().join("sg");
+            std::fs::write(&sg, b"").unwrap();
+            std::fs::set_permissions(&sg, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let dirs = || [plain.path().to_path_buf(), runs.path().to_path_buf()];
+        assert_eq!(sg_in(dirs().into_iter()), Some(runs.path().join("sg")));
+        assert_eq!(sg_in(dirs().into_iter().take(1)), None);
+    }
+
+    /// An empty or relative `PATH` entry names the current directory, and
+    /// an `sg` there is never taken.
+    #[test]
+    fn sg_lookup_skips_a_relative_path_entry() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let here = tempfile::tempdir().unwrap();
+        let sg = here.path().join("sg");
+        std::fs::write(&sg, b"").unwrap();
+        std::fs::set_permissions(&sg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let name = here.path().file_name().unwrap();
+        let relative = PathBuf::from("..").join(name);
+        assert!(here.path().join(&relative).join("sg").exists());
+        assert_eq!(sg_in([PathBuf::new(), relative].into_iter()), None);
+        assert_eq!(sg_in([here.path().to_path_buf()].into_iter()), Some(sg));
+    }
+
+    /// The provider default is the VM provider when `/dev/kvm` refuses this
+    /// login, the `kvm` group would open it and the host has `sg`. Without
+    /// `sg`, or without the group, it stays the native provider.
+    #[test]
+    fn a_login_that_predates_the_kvm_group_defaults_to_the_vm_provider() {
+        let access = |under_group| KvmAccess {
+            open: denied(),
+            listed: under_group,
+            under_group,
+        };
+        let sg = || Some(PathBuf::from("/usr/bin/sg"));
+        let path = Path::new("/c/config.toml");
+        let chosen = |access, sg: fn() -> Option<PathBuf>| {
+            default_provider_over(None, no_config, path, || kvm_runs_vms_over(access, sg)).unwrap()
+        };
+        assert_eq!(chosen(access(true), sg), DefaultProvider::VmByKvm);
+        assert_eq!(chosen(access(true), || None), DefaultProvider::Native);
+        assert_eq!(
+            chosen(access(false), || panic!("sg is not looked up")),
+            DefaultProvider::Native
+        );
+    }
+
     /// `MIN_PROVIDER` wins over the config key, and the config key wins
     /// over the KVM probe. Neither is read past the input that decides.
     #[test]
@@ -1201,7 +1672,7 @@ mod default_provider_tests {
     fn native_boxes_notice_names_both_ways_back() {
         assert_eq!(
             NATIVE_BOXES_NOTICE,
-            "note: min uses the VM provider by default because /dev/kvm opens for you. The \
+            "note: min uses the VM provider by default because /dev/kvm can run VMs for you. The \
              native provider still has boxes or a running daemon, which this command did not \
              reach. To list them, run min --provider local ls. To keep using the native \
              provider, set MIN_PROVIDER=local or put provider = \"local\" in config.toml."
@@ -1236,5 +1707,73 @@ mod default_provider_tests {
         if let Err(error) = kvm_usable_at(Path::new(KVM_DEVICE)) {
             assert_ne!(error.raw_os_error(), Some(nix::libc::EINVAL), "{error}");
         }
+    }
+
+    fn host_rows() -> Vec<HostRow> {
+        vec![
+            HostRow {
+                name: "local-minvmd0".into(),
+                provider: LocalProvider::LocalMinvmd.name(),
+                state: HostState::Running,
+            },
+            HostRow {
+                name: "a-long-vm-name.local-minvmd0".into(),
+                provider: LocalProvider::LocalMinvmd.name(),
+                state: HostState::Stopped,
+            },
+        ]
+    }
+
+    /// gominimal/minimal#4006: a long host name widens its column, so the
+    /// PROVIDER and STATE columns stay in line on every row.
+    #[test]
+    fn host_list_columns_fit_long_names() {
+        let mut out = Vec::new();
+        write_host_table(&mut out, &host_rows()).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "HOST                          PROVIDER      STATE\n\
+             local-minvmd0                 local-minvmd  running\n\
+             a-long-vm-name.local-minvmd0  local-minvmd  stopped\n"
+        );
+    }
+
+    /// gominimal/minimal#4006: on a terminal a running host is a green
+    /// `● running` and a stopped one a dim `○ stopped`. `NO_COLOR` keeps
+    /// the marks, and a pipe keeps only the words.
+    #[test]
+    fn host_list_state_colour() {
+        let render = |style| {
+            let mut out = Vec::new();
+            write_host_table_in(&mut out, &host_rows(), style).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            render(crate::human_output::Style::forced(true, true)),
+            "HOST                          PROVIDER      STATE\n\
+             local-minvmd0                 local-minvmd  \x1b[32m● running\x1b[0m\n\
+             a-long-vm-name.local-minvmd0  local-minvmd  \x1b[2m○ stopped\x1b[0m\n"
+        );
+        assert_eq!(
+            render(crate::human_output::Style::forced(true, false)),
+            "HOST                          PROVIDER      STATE\n\
+             local-minvmd0                 local-minvmd  ● running\n\
+             a-long-vm-name.local-minvmd0  local-minvmd  ○ stopped\n"
+        );
+        assert_eq!(
+            render(crate::human_output::Style::plain()),
+            "HOST                          PROVIDER      STATE\n\
+             local-minvmd0                 local-minvmd  running\n\
+             a-long-vm-name.local-minvmd0  local-minvmd  stopped\n"
+        );
+    }
+
+    /// gominimal/minimal#4006: `min host list -o json`, byte for byte.
+    #[test]
+    fn json_output_fixture_host_list() {
+        let mut out = Vec::new();
+        output::write_objects(&mut out, OutputMode::Json, &host_rows()).unwrap();
+        crate::cmd::output::json_fixtures::assert_fixture("host-list.json", &out);
     }
 }
