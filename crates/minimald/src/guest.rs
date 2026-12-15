@@ -329,7 +329,7 @@ fn raw_mount(
 
 /// Enter the generic upstream guest rootfs from the initramfs. Mounts the rootfs
 /// block `device` (ext4, read-only), brings up the pseudo-filesystems +
-/// a writable tmpfs (for session state) inside it, then chroots in.
+/// a writable tmpfs (for box state) inside it, then chroots in.
 ///
 /// NOTE: The rootfs at the time this function is called is expected to be the initramfs.
 /// If it is instead another filesystem, then its memory will not be reclaimed.
@@ -346,7 +346,7 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
     raw_mount("tmpfs", &format!("{NEWROOT}/run"), "tmpfs", 0)?;
     // The upstream rootfs is mounted read-only, but `/tmp` must be writable: the
     // remote-cache staging (`tempfile`, default `/tmp`) and much else assume it.
-    // Without this a session build fails with EROFS fetching its packages.
+    // Without this a box build fails with EROFS fetching its packages.
     raw_mount("tmpfs", &format!("{NEWROOT}/tmp"), "tmpfs", 0)?;
     // devpts for PTYs. The devtmpfs /dev/ptmx and a plain devpts mount can resolve to different
     // devpts instances, so the master and slave never connect and the pty fails with EIO. Mount
@@ -394,7 +394,7 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
     // step inside the VM can fix, and a host-address box run unenforced here would speak with the
     // VM's address and no verdict. Boot continues so the daemon serves the modes that need no
     // classification, the failure is logged at error level, and `box_runtime` refuses a
-    // host-address session on it.
+    // host-address box on it.
     let cgroup2 = format!("{NEWROOT}/sys/fs/cgroup");
     if let Err(e) = std::fs::create_dir_all(&cgroup2) {
         tracing::error!(
@@ -767,7 +767,7 @@ pub fn quiesce_state_volume(mountpoint: &str) -> std::io::Result<()> {
     // complete on the ro transition (clearing `INCOMPAT_RECOVER`) despite
     // read-open fds and bound sockets (e.g. the gvproxy switch socket in the
     // state dir), and it succeeds whenever a plain unmount would. A *write*-open
-    // fd (e.g. a session-spawned process that outlived the drain, reparented to
+    // fd (e.g. a box-spawned process that outlived the drain, reparented to
     // pid-1) defeats it; then the journal stays dirty — logged with the holders
     // below, bounded by the replay backstop.
     //
@@ -1052,12 +1052,12 @@ fn set_nofile_limit(soft: libc::rlim_t, hard: libc::rlim_t) -> std::io::Result<(
 /// The VM-wide kernel settings the microVM's init writes at boot, as paths under `/proc/sys` and
 /// the values written to them.
 ///
-/// Every box maps onto the daemon's one kernel uid, so these are shared by all the sessions on the
+/// Every box maps onto the daemon's one kernel uid, so these are shared by all the boxes on the
 /// VM, and the kernel defaults are sized for one user:
 ///
 /// * inotify. Every watcher in every box charges the same per-uid counters, which default to 128
-///   instances and a watch count scaled to 1% of guest RAM. One session's watchers would exhaust
-///   them for every other session. The new values are ceilings, not reservations: a watch costs
+///   instances and a watch count scaled to 1% of guest RAM. One box's watchers would exhaust
+///   them for every other box. The new values are ceilings, not reservations: a watch costs
 ///   about 1 KiB of kernel memory on 64-bit only while it exists, charged to the memory cgroup of
 ///   the box holding it.
 /// * the kernel log. With `dmesg_restrict` at 0 any box can read the VM's kernel log, which names

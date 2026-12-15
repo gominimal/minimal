@@ -3,18 +3,18 @@ use super::*;
 /// The hand to publish instead of `127.0.0.1` when the verdict now vouches for it, or `None` to
 /// keep `published`. Called under the registry's write lock, so the verdict and the name are read
 /// together with the publish that follows. Only a publish standing at the interim with a hand
-/// behind it moves, and never over a name another session holds.
+/// behind it moves, and never over a name another box holds.
 pub(super) fn promote_interim_to_hand(
     reg: &crate::net::dns::HostnameRegistry,
     book: &crate::net::dns::LoopbackLeaseBook,
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     name: &str,
     published: Option<std::net::Ipv4Addr>,
     handed: Option<std::net::Ipv4Addr>,
 ) -> Option<std::net::Ipv4Addr> {
     match (published, handed) {
         (Some(std::net::Ipv4Addr::LOCALHOST), Some(hand))
-            if book.vouches_for(hand) && !reg.name_held_by_another(session_id, name) =>
+            if book.vouches_for(hand) && !reg.name_held_by_another(box_id, name) =>
         {
             Some(hand)
         }
@@ -31,7 +31,7 @@ const NAME_CHANGE_BOUND: std::time::Duration = std::time::Duration::from_secs(2)
 #[cfg(target_os = "linux")]
 async fn await_name_change(
     waiter: crate::net::dns::ZoneChangeWaiter,
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
     name: &str,
     change: &str,
 ) {
@@ -39,7 +39,7 @@ async fn await_name_change(
     if !waiter.wait(NAME_CHANGE_BOUND).await {
         tracing::warn!(
             component = crate::net::answerer::COMPONENT,
-            session_id = %session_id,
+            session_id = %box_id,
             session_name = name,
             generation,
             change,
@@ -55,7 +55,7 @@ impl BoxActor {
     /// An `OwnIp` PTask routes once the attach path has reported its lease, so at spawn this
     /// registers nothing. A rename or re-finalize re-registers against the reported lease, carrying
     /// the ports the ingress declaration publishes: an empty set, and so deny-all, when the box
-    /// declares no ingress, which matches its own relay gate. A `NoNet` PTask and a `Draft` session
+    /// declares no ingress, which matches its own relay gate. A `NoNet` PTask and a `Draft` box
     /// register nothing.
     ///
     /// An `OwnIp` PTask is also recorded as the caller a proxied request from it is checked
@@ -81,7 +81,7 @@ impl BoxActor {
         // transition (see [`crate::net::hostname_proxy_serving_port`]) so a registration racing the
         // proxy's detached startup cannot compile a stale seeded port into the node's opening. Only
         // a registration that may wait (`wait_for_verdict`) waits for it, because the others run
-        // inside the manager's own message handling, where a wait would park every other session.
+        // inside the manager's own message handling, where a wait would park every other box.
         // They read the port only if it is already settled and fail closed otherwise. The switch
         // lock is dropped before the registry is taken, so no path holds both.
         let (subnet, settled_port, unsettled) = {
@@ -101,7 +101,7 @@ impl BoxActor {
             }
             boxes::NetworkMode::OwnIp if unsettled => {
                 // Logged so the missing opening is visible: the caller check has no node-address
-                // opening until the session re-registers (a rename, a re-finalize, a restart).
+                // opening until the box re-registers (a rename, a re-finalize, a restart).
                 tracing::info!(
                     session = %record.id,
                     "the hostname proxy is not serving yet; this session's \
@@ -120,7 +120,7 @@ impl BoxActor {
             boxes::NetworkMode::OwnIp => {
                 // Finalize publishes the box's declaration at a host loopback address of its own:
                 // the one the VM host daemon handed the box's registration, one an earlier finalize
-                // published (the registry keeps it by the stable session id), or else a lease from
+                // published (the registry keeps it by the stable box id), or else a lease from
                 // the answerer. A grant withheld for a fault (a spent pool, an unreadable record)
                 // publishes nothing and registers no name. A grant withheld for the host's surface
                 // (an absent range, a verdict still walking) publishes at the `127.0.0.1` interim.
@@ -201,7 +201,7 @@ impl BoxActor {
                 // The landing stores the verdict before its sweep takes the registry, so either the
                 // sweep sees this publish and moves it, or this re-read sees the verdict. The box
                 // cannot have been destroyed meanwhile, because a destroy runs through this
-                // session's own mailbox.
+                // box's own mailbox.
                 let published = match promote_interim_to_hand(
                     &reg,
                     &self.loopback,
@@ -276,11 +276,11 @@ impl BoxActor {
         }
         // The activating finalize returns once the installed answerer serves the name. Only a
         // registration that may wait does, because the others run inside the manager's message
-        // handling, where a wait parks every other session.
+        // handling, where a wait parks every other box.
         if wait_for_verdict && let Some(waiter) = name_change {
             await_name_change(waiter, record.id, &name, "registration").await;
         }
-        // The cross-record collision report, at session start like the port collision report above.
+        // The cross-record collision report, at box start like the port collision report above.
         // The daemon's own start report cannot cover a grant that another state root's daemon makes
         // after this one booted. Outside the registry's lock, because it reads the answerer's
         // record under its lock file and the kernel's socket table, and no DNS answer should wait
@@ -299,7 +299,7 @@ impl BoxActor {
     /// With `wait_for_verdict` (the box's first finalize) a pending verdict is waited for, bounded
     /// by the daemon's one verdict deadline
     /// ([`crate::net::dns::LoopbackLeaseBook::await_vouch_for`]), so the name publishes once at its
-    /// final address instead of moving under clients a live session already has. A verdict that
+    /// final address instead of moving under clients a live box already has. A verdict that
     /// lands absent, or a deadline that passes first, answers "not vouched". Without it the verdict
     /// is read as it stands. An unvouched hand logs one warn line naming the box and both
     /// addresses, and not again for a box already standing at the interim (`stood_on_interim`). The
@@ -380,7 +380,7 @@ impl BoxActor {
         record: &Record,
         name: &str,
     ) -> Option<std::net::Ipv4Addr> {
-        let namespace = crate::net::dns::LeaseNamespace::Box { session: record.id };
+        let namespace = crate::net::dns::LeaseNamespace::Box { box_id: record.id };
         let granted = self.loopback.grant(namespace);
         match granted {
             crate::net::dns::LoopbackGrant::Granted(address) => {
@@ -441,7 +441,7 @@ impl BoxActor {
     /// pool.
     #[cfg(target_os = "linux")]
     pub(super) fn release_loopback_address(&self, record: &Record, name: &str) {
-        let namespace = crate::net::dns::LeaseNamespace::Box { session: record.id };
+        let namespace = crate::net::dns::LeaseNamespace::Box { box_id: record.id };
         if let Some(address) = self.loopback.release(namespace) {
             tracing::info!(
                 session_id = %record.id,
@@ -464,7 +464,7 @@ impl BoxActor {
             )
     }
 
-    /// Withdraws this session's PTask hostname and, when the session is ending for good, drops its
+    /// Withdraws this box's PTask hostname and, when the box is ending for good, drops its
     /// publish and grant, so neither the registry nor the answerer's record outlives the box.
     ///
     /// `for_good` is for the destroy paths alone. The rename path passes `false` and re-registers
@@ -474,8 +474,8 @@ impl BoxActor {
     /// a restarted daemon re-derives the grant the box held.
     ///
     /// Gated on [`Self::owns_hostname_route`] because the registry is keyed by name alone. An
-    /// ungated deregister from a session that never registered (`Draft`, or a non-routable mode)
-    /// could withdraw an unrelated session's route that shares the derived name.
+    /// ungated deregister from a box that never registered (`Draft`, or a non-routable mode)
+    /// could withdraw an unrelated box's route that shares the derived name.
     ///
     /// The registry's lock is never held across the answerer's record, the same rule as
     /// [`Self::lease_loopback_address`]. The registry's rows go first under the write lock alone,
@@ -501,7 +501,7 @@ impl BoxActor {
                 let (_, hand_overs) = reg.unpublish_own_address(record.id);
                 reg.forget_own_address(record.id);
                 // Each shared-address port this box held has a new holder of record, a running box
-                // before a stopped one. The registry sends each hand-over to the sessions manager,
+                // before a stopped one. The registry sends each hand-over to the box manager,
                 // which has the new holder bind its forward if its box is running. Otherwise it
                 // binds at its next attach.
                 for hand_over in hand_overs {
@@ -584,7 +584,7 @@ impl BoxActor {
 
         // Re-register whichever name stuck (the new one on success, the old
         // one if the write was refused) so a failed rename never strands the
-        // session without a route.
+        // box without a route.
         #[cfg(target_os = "linux")]
         self.register_hostname(
             match &written {

@@ -1,6 +1,6 @@
 use super::*;
 
-/// Why this host refuses the unprivileged user namespace every session sandbox needs, with the
+/// Why this host refuses the unprivileged user namespace every box sandbox needs, with the
 /// fix to run. `None` when nothing is visible.
 ///
 /// Probed at failure time because the sysctls take effect live, so a startup verdict could be
@@ -42,9 +42,9 @@ pub(super) fn with_userns_hint(
 impl BoxActor {
     /// Builds the launcher that mints a session host: the real sandboxed shell.
     #[cfg(not(test))]
-    pub(super) async fn session_launcher(
+    pub(super) async fn box_launcher(
         &mut self,
-        session: BoxHandle,
+        box_handle: BoxHandle,
         record: &Record,
         spec: box_runtime::LaunchSpec,
         attach_env: box_runtime::AttachEnv,
@@ -57,7 +57,7 @@ impl BoxActor {
         let network_mode = record.network;
         // The gate enforces the effective egress, while the record keeps the declaration
         // untouched for the strict `GetSessionPolicy` reply.
-        let policy = effective_session_policy(
+        let policy = effective_box_policy(
             &record.policy,
             record.network,
             boxes::EGRESS_DEFAULT_PHASE,
@@ -95,7 +95,7 @@ impl BoxActor {
             box_addresses: record.box_addresses,
             composition: self.composition(),
             // Weak, so in-sandbox `min build` does not keep the actor alive past teardown.
-            session: session.downgrade(),
+            box_handle: box_handle.downgrade(),
             for_hooks,
             classifier_root: std::path::PathBuf::from(sandbox::classifier::TREE_ROOT),
             classifier_mountinfo: None,
@@ -114,9 +114,9 @@ impl BoxActor {
     /// Test stand-in for the production launcher. It returns a different launcher type, and
     /// `BoxLauncher` is not object-safe, so the two cannot share one function.
     #[cfg(test)]
-    pub(super) async fn session_launcher(
+    pub(super) async fn box_launcher(
         &mut self,
-        _session: BoxHandle,
+        _box_handle: BoxHandle,
         record: &Record,
         spec: box_runtime::LaunchSpec,
         attach_env: box_runtime::AttachEnv,

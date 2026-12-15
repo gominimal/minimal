@@ -64,7 +64,7 @@ impl HostIpEnforcementFact {
     }
 }
 
-/// The cell every surface that shows a session reads. It starts as `none` with no cause, the
+/// The cell every surface that shows a box reads. It starts as `none` with no cause, the
 /// state of a daemon that has not read its host. The lock is held only to swap or copy the
 /// fact.
 pub(super) static HOST_IP_ENFORCEMENT_FACT: std::sync::Mutex<HostIpEnforcementFact> =
@@ -395,7 +395,7 @@ pub(crate) async fn re_read_if_moved(
 }
 
 /// Creates the classifier leaf this session's host-address box is placed in, named by the
-/// session's id, under the tree the privileged step installs on a native host
+/// box's id, under the tree the privileged step installs on a native host
 /// (`scripts/install-host-classifier.sh`) and the guest daemon mounts for itself.
 ///
 /// The tree has to be real first, on the host's cgroup2 and in the guest with `nsdelegate`, or the
@@ -406,26 +406,26 @@ pub(crate) async fn re_read_if_moved(
 /// write on write permission to the common ancestor of source and destination, which is the
 /// root-owned mount root above the tree for a daemon still in `user.slice`.
 /// [`sandbox::classifier::probe_child_placement`] performs the migration with a throwaway child
-/// first, so an unplaceable session is decided at the launch and not by a box that dies with `127`
+/// first, so an unplaceable box is decided at the launch and not by a box that dies with `127`
 /// in a closure whose stderr reaches no log.
 ///
 /// `Ok(None)` means this host places no box: the tree is absent, or the daemon cannot place a
 /// child in it. The box then runs unenforced.
 ///
-/// `Err` means the leaf exists but is another session's, because two sessions in one leaf would
+/// `Err` means the leaf exists but is another box's, because two boxes in one leaf would
 /// decide both their verdicts together.
 pub(super) async fn create_session_leaf(
     root: &std::path::Path,
     mountinfo: Option<&str>,
     guest: bool,
-    session_id: &boxes::SessionId,
-    session_name: &str,
+    box_id: &boxes::BoxId,
+    box_name: &str,
     verdict: sandbox::config::Verdict,
     can_decide_per_box: bool,
 ) -> io::Result<Option<sandbox::config::ClassifierLeaf>> {
     if !sandbox::classifier::tree_is_real(root, mountinfo, guest) {
         tracing::info!(
-            session = session_name,
+            session = box_name,
             tree = sandbox::classifier::TREE_ROOT,
             install = %sandbox::classifier::install_hint(),
             "this host has no classifier tree to place a box in; the session's \
@@ -467,7 +467,7 @@ pub(super) async fn create_session_leaf(
             ),
         };
         tracing::info!(
-            session = session_name,
+            session = box_name,
             error = %e,
             daemon_cgroup = ?sandbox::classifier::own_cgroup_path(),
             install = %sandbox::classifier::install_hint(),
@@ -476,11 +476,11 @@ pub(super) async fn create_session_leaf(
         );
         return Ok(None);
     }
-    match create_or_reclaim_box_leaf(root, session_id, verdict) {
+    match create_or_reclaim_box_leaf(root, box_id, verdict) {
         Ok((leaf, reclaimed)) => {
             if reclaimed {
                 tracing::info!(
-                    session = session_name,
+                    session = box_name,
                     leaf = %leaf.display(),
                     "reclaimed this session's empty classifier leaf — a leftover a \
                      daemon death left behind; the kernel's rmdir emptiness test \
@@ -491,7 +491,7 @@ pub(super) async fn create_session_leaf(
             // `per_box` only when the host can decide per box.
             if can_decide_per_box {
                 tracing::info!(
-                    session = session_name,
+                    session = box_name,
                     classifier = verdict.dir_name(),
                     leaf = %leaf.display(),
                     host_ip_enforcement = %HostIpEnforcement::PerBox.machine_str(),
@@ -501,7 +501,7 @@ pub(super) async fn create_session_leaf(
                 );
             } else {
                 tracing::info!(
-                    session = session_name,
+                    session = box_name,
                     classifier = verdict.dir_name(),
                     leaf = %leaf.display(),
                     host_ip_enforcement = %HostIpEnforcement::None.machine_str(),
@@ -517,18 +517,18 @@ pub(super) async fn create_session_leaf(
         // deployment state, not a fault, so it logs at info.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!(
-                session = session_name,
+                session = box_name,
                 install = %sandbox::classifier::install_hint(),
                 "the classifier tree is not installed on this host; \
                  the session's box runs unenforced",
             );
             Ok(None)
         }
-        // A leaf named by this session's id that survives the reclaim is another session's.
+        // A leaf named by this box's id that survives the reclaim is another box's.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
         Err(e) => {
             tracing::warn!(
-                session = session_name,
+                session = box_name,
                 error = %e,
                 "creating the session's classifier leaf; the box runs unenforced",
             );
@@ -537,21 +537,21 @@ pub(super) async fn create_session_leaf(
     }
 }
 
-/// Creates the session's classifier leaf, reclaiming a leftover empty one.
+/// Creates the box's classifier leaf, reclaiming a leftover empty one.
 ///
 /// The sweep at daemon start cannot take a leaf made after it ran, such as one left by a daemon
 /// that died between creating it and spawning the box into it. The kernel's emptiness test tells a
-/// leftover from another session's leaf: the `rmdir` in [`sandbox::classifier::remove_box_leaf`]
+/// leftover from another box's leaf: the `rmdir` in [`sandbox::classifier::remove_box_leaf`]
 /// is refused while the cgroup holds a process.
 ///
 /// Returns the leaf and whether it was a reclaimed leftover. Split out of [`create_session_leaf`]
 /// so tests can drive it over a stand-in tree.
 pub(super) fn create_or_reclaim_box_leaf(
     root: &std::path::Path,
-    session_id: &boxes::SessionId,
+    box_id: &boxes::BoxId,
     verdict: sandbox::config::Verdict,
 ) -> io::Result<(std::path::PathBuf, bool)> {
-    let id = session_id.to_string();
+    let id = box_id.to_string();
     match sandbox::classifier::create_box_leaf(root, &id, verdict) {
         Ok(leaf) => Ok((leaf, false)),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -564,7 +564,7 @@ pub(super) fn create_or_reclaim_box_leaf(
                         std::io::ErrorKind::AlreadyExists,
                         format!(
                             "another session holds this one's classifier leaf \
-                             ({session_id}): the leaf this launch found still exists \
+                             ({box_id}): the leaf this launch found still exists \
                              and its rmdir — the kernel's own test that a cgroup \
                              holds no process — refused ({refused}), so the launch \
                              is refused rather than placing this box in another \
@@ -1003,14 +1003,14 @@ impl BoxNamespace {
 /// holder of a connection's socket is named by its PID namespace ([`BoxProcesses`]).
 #[derive(Debug, Default)]
 pub(crate) struct BoxNamespaces {
-    by_box: BTreeMap<boxes::SessionId, BoxNamespace>,
+    by_box: BTreeMap<boxes::BoxId, BoxNamespace>,
 }
 
 impl BoxNamespaces {
     /// Records `namespace` as the PID namespace of box `id`, whose
     /// supervisor is `supervisor`. A later launch of the same box replaces
     /// the record.
-    fn record(&mut self, id: boxes::SessionId, supervisor: u32, namespace: (u64, u64)) {
+    fn record(&mut self, id: boxes::BoxId, supervisor: u32, namespace: (u64, u64)) {
         self.by_box.retain(|_, recorded| recorded.runs());
         self.by_box.insert(
             id,
@@ -1022,14 +1022,14 @@ impl BoxNamespaces {
     }
 
     /// Drops the record of box `id`.
-    fn forget(&mut self, id: boxes::SessionId) {
+    fn forget(&mut self, id: boxes::BoxId) {
         self.by_box.remove(&id);
     }
 
     /// The running box whose PID namespace is `namespace`, if one is. Each
     /// record of a box that stopped is dropped first, so a namespace the
     /// kernel freed and gave to another process names no box.
-    fn owner(&mut self, namespace: (u64, u64)) -> Option<boxes::SessionId> {
+    fn owner(&mut self, namespace: (u64, u64)) -> Option<boxes::BoxId> {
         self.by_box.retain(|_, recorded| recorded.runs());
         self.by_box
             .iter()
@@ -1060,7 +1060,7 @@ fn host_address_namespaces() -> std::sync::MutexGuard<'static, BoxNamespaces> {
 /// daemon's PID namespace (the test launcher's plain process) records
 /// nothing, because that namespace holds every process of the host. A
 /// namespace that cannot be read records nothing too.
-pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor: u32) -> bool {
+pub(crate) fn record_host_address_box_namespace(id: boxes::BoxId, supervisor: u32) -> bool {
     let own = namespace_id(std::path::Path::new("/proc/self/ns/pid"));
     let boxed = namespace_id(std::path::Path::new(&format!(
         "/proc/{supervisor}/ns/pid_for_children"
@@ -1092,7 +1092,7 @@ pub(crate) fn record_host_address_box_namespace(id: boxes::SessionId, supervisor
 /// is one the hostname proxy cannot tell from a process outside every box,
 /// so the launch fails closed rather than run it unattributed.
 pub(crate) fn require_host_address_box_namespace(
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     supervisor: u32,
 ) -> std::io::Result<()> {
     if record_host_address_box_namespace(id, supervisor) {
@@ -1112,7 +1112,7 @@ pub(crate) fn require_host_address_box_namespace(
 /// The running host-address box whose PID namespace is `namespace`, the
 /// `(device, inode)` of a process's `/proc/<pid>/ns/pid`. `None`
 /// when no running host-address box runs in it.
-pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::SessionId> {
+pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> {
     host_address_namespaces().owner(namespace)
 }
 
@@ -1135,8 +1135,8 @@ pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<box
 /// ([`TaskRun`]), so a stop waits for that delivery before it signals the box's own processes.
 #[derive(Debug, Default)]
 pub(crate) struct TaskContainers {
-    by_box: BTreeMap<(boxes::SessionId, u32), std::sync::Arc<std::os::fd::OwnedFd>>,
-    stopping: BTreeMap<boxes::SessionId, usize>,
+    by_box: BTreeMap<(boxes::BoxId, u32), std::sync::Arc<std::os::fd::OwnedFd>>,
+    stopping: BTreeMap<boxes::BoxId, usize>,
     /// The task runs under way, by box and run number. `true` for a run
     /// that a stop of its box overtook: it records no container again.
     runs: BTreeMap<TaskRunId, bool>,
@@ -1147,7 +1147,7 @@ pub(crate) struct TaskContainers {
 /// One task run of a box ([`begin_task_run`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskRunId {
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     run: u64,
 }
 
@@ -1190,13 +1190,13 @@ impl TaskContainers {
 
     /// Whether a task run of box `id` spawned a container and has not
     /// delivered its exit yet.
-    fn exit_pending(&self, id: boxes::SessionId) -> bool {
+    fn exit_pending(&self, id: boxes::BoxId) -> bool {
         self.exits_pending.keys().any(|run| run.id == id)
     }
 
     /// Takes every task container record of box `id`, so the stop that
     /// signals them cannot race a second take.
-    fn take(&mut self, id: boxes::SessionId) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>)> {
+    fn take(&mut self, id: boxes::BoxId) -> Vec<(u32, std::sync::Arc<std::os::fd::OwnedFd>)> {
         let mut supervisors = Vec::new();
         self.by_box.retain(|(boxed, supervisor), pidfd| {
             if *boxed == id {
@@ -1211,7 +1211,7 @@ impl TaskContainers {
 
     /// Marks a stop of box `id` as under way. It overtakes every task run
     /// of the box under way now.
-    fn begin_stop(&mut self, id: boxes::SessionId) {
+    fn begin_stop(&mut self, id: boxes::BoxId) {
         *self.stopping.entry(id).or_default() += 1;
         for (_, overtaken) in self.runs.iter_mut().filter(|(run, _)| run.id == id) {
             *overtaken = true;
@@ -1219,7 +1219,7 @@ impl TaskContainers {
     }
 
     /// Marks a stop of box `id` as over.
-    fn end_stop(&mut self, id: boxes::SessionId) {
+    fn end_stop(&mut self, id: boxes::BoxId) {
         if let std::collections::btree_map::Entry::Occupied(mut stops) = self.stopping.entry(id) {
             *stops.get_mut() -= 1;
             if *stops.get() == 0 {
@@ -1285,14 +1285,14 @@ impl Drop for TaskRun {
 /// A run of box `id` that no stop waits on: no [`TaskRun`] holds it, so
 /// its records mark no exit as pending. For tests of the signalling alone.
 #[cfg(test)]
-pub(crate) fn untracked_task_run(id: boxes::SessionId) -> TaskRunId {
+pub(crate) fn untracked_task_run(id: boxes::BoxId) -> TaskRunId {
     TaskRunId { id, run: u64::MAX }
 }
 
 /// Starts a task run of box `id`. Drop it once the run's exit is delivered.
 /// A run started while a stop of the box is under way records no container,
 /// during that stop or after it.
-pub(crate) fn begin_task_run(id: boxes::SessionId) -> TaskRun {
+pub(crate) fn begin_task_run(id: boxes::BoxId) -> TaskRun {
     static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let key = TaskRunId {
         id,
@@ -1309,7 +1309,7 @@ pub(crate) fn begin_task_run(id: boxes::SessionId) -> TaskRun {
 
 /// How many task containers box `id` has recorded and no stop has taken.
 #[cfg(test)]
-pub(crate) fn task_containers_recorded(id: boxes::SessionId) -> usize {
+pub(crate) fn task_containers_recorded(id: boxes::BoxId) -> usize {
     task_containers()
         .by_box
         .keys()
@@ -1319,7 +1319,7 @@ pub(crate) fn task_containers_recorded(id: boxes::SessionId) -> usize {
 
 /// Whether a task run of box `id` spawned a container and has not
 /// delivered its exit yet ([`TaskRun`]).
-pub(crate) fn task_exit_pending(id: boxes::SessionId) -> bool {
+pub(crate) fn task_exit_pending(id: boxes::BoxId) -> bool {
     task_containers().exit_pending(id)
 }
 
@@ -1328,7 +1328,7 @@ pub(crate) fn task_exit_pending(id: boxes::SessionId) -> bool {
 #[derive(Debug)]
 #[must_use = "dropping the stop lets the box record task containers again at once"]
 pub(crate) struct TaskStop {
-    id: boxes::SessionId,
+    id: boxes::BoxId,
 }
 
 impl Drop for TaskStop {
@@ -1513,7 +1513,7 @@ impl TaskContainer {
 
 /// Starts a stop of box `id`: until the returned [`TaskStop`] is
 /// dropped, [`record_task_container`] refuses the box.
-pub(crate) fn begin_task_stop(id: boxes::SessionId) -> TaskStop {
+pub(crate) fn begin_task_stop(id: boxes::BoxId) -> TaskStop {
     task_containers().begin_stop(id);
     TaskStop { id }
 }
@@ -1521,7 +1521,7 @@ pub(crate) fn begin_task_stop(id: boxes::SessionId) -> TaskStop {
 /// Takes every task container of box `id`: the containers
 /// `min box stop` signals before the box's own processes, so the task's
 /// TERM trap runs and its exit code reaches the box's record.
-pub(crate) fn take_task_containers(id: boxes::SessionId) -> Vec<TaskContainer> {
+pub(crate) fn take_task_containers(id: boxes::BoxId) -> Vec<TaskContainer> {
     let taken = task_containers().take(id);
     taken
         .into_iter()
@@ -1594,7 +1594,7 @@ mod namespace_tests {
 
     #[test]
     fn owner_by_pid_namespace_without_classifier_leaf_drops_at_stop() {
-        let id = boxes::SessionId::parse_str("00000000-0000-0000-0000-0000000000c1").unwrap();
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-0000000000c1").unwrap();
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -1632,7 +1632,7 @@ mod namespace_tests {
     /// A plain child shares this process's namespace, which is the case the launcher must refuse.
     #[test]
     fn owner_by_pid_namespace_without_classifier_leaf_refuses_unrecorded_launch() {
-        let id = boxes::SessionId::parse_str("00000000-0000-0000-0000-0000000000c2").unwrap();
+        let id = boxes::BoxId::parse_str("00000000-0000-0000-0000-0000000000c2").unwrap();
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()

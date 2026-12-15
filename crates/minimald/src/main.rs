@@ -122,7 +122,7 @@ enum Command {
     Completions(CompletionsArgs),
     /// Runs the minimald server in the foreground.
     Run(ListenArgs),
-    /// Internal: join a session's namespaces and run a program there.
+    /// Internal: join a box's namespaces and run a program there.
     ///
     /// Not a supported command line — this is the daemon re-execing itself to
     /// power launching a process in existing namespaces.
@@ -866,8 +866,8 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         }
     }
 
-    // Sweep the empty leaves a dead daemon left behind, so a leaf named by a session's id is never
-    // mistaken for a leftover its next launch could take. A leaf that still holds a session
+    // Sweep the empty leaves a dead daemon left behind, so a leaf named by a box's id is never
+    // mistaken for a leftover its next launch could take. A leaf that still holds a box
     // refuses its own removal and stays, which is the emptiness the sweep tests by.
     match sandbox::classifier::sweep_box_leaves(tree_root) {
         Ok(swept) if swept.is_empty() => {}
@@ -941,7 +941,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     // state pointed at an unmounted /var/lib/minimal would land on the read-only rootfs.
     //
     // A mount failure is terminal: emit MOUNT_FAILED instead of READY and park. Nothing
-    // substitutes the /run/minimal tmpfs, because session state has no host copy and a silent
+    // substitutes the /run/minimal tmpfs, because box state has no host copy and a silent
     // fallback would serve READY over a VM that loses everything on stop.
     let mut state_volume_mounted = false;
     if let Some(dev) = cli.listen_args().unwrap().mk_mount_state_volume.clone() {
@@ -1294,7 +1294,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
 
         // Widen the receive window before anything connects: `__vsock_create` copies
         // `buffer_size` from the listening socket onto every socket it accepts, so this one call
-        // covers every session. Best effort: a failure leaves the default window.
+        // covers every box. Best effort: a failure leaves the default window.
         match set_vsock_rx_window(&listener, VSOCK_RX_WINDOW_BYTES) {
             Ok(effective) if effective >= VSOCK_RX_WINDOW_BYTES => {
                 tracing::debug!(bytes = effective, "raised the vsock receive window");

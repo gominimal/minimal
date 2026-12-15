@@ -3,7 +3,7 @@ use paths::DaemonAbsPath;
 use super::*;
 use std::time::Duration;
 
-use crate::box_actor::tests::{fake_forwarder, fake_report_door, finalize_dynamic_ingress_session};
+use crate::box_actor::tests::{fake_forwarder, fake_report_door, finalize_dynamic_ingress_box};
 use crate::test_harness::{TestServer, captured_log};
 
 const DEFAULT_SIZE: WinSize = WinSize {
@@ -169,7 +169,7 @@ async fn a_shell_exit_reaches_the_binding_with_the_reaped_exit_reason() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -225,7 +225,7 @@ async fn a_stalled_binding_does_not_wedge_the_host_loop() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -363,7 +363,7 @@ impl FloodedAttach {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::SessionId::nil(),
+                box_id: boxes::BoxId::nil(),
                 composition: None,
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -842,7 +842,7 @@ async fn a_shell_exit_hands_the_binding_the_codes_that_leave_mouse_mode() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -884,7 +884,7 @@ async fn a_shell_exit_hands_the_binding_the_codes_that_leave_mouse_mode() {
     );
 }
 
-/// The host emits only the unwind codes for modes this session set. `\x1b[?1049l` is not inert on
+/// The host emits only the unwind codes for modes this box set. `\x1b[?1049l` is not inert on
 /// a terminal in the normal buffer, so it stays off the wire for a session that never left it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unwind_codes_narrow_to_what_the_screen_actually_set() {
@@ -901,7 +901,7 @@ async fn unwind_codes_narrow_to_what_the_screen_actually_set() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -949,7 +949,7 @@ async fn a_kill_tells_the_binding_nothing() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -992,7 +992,7 @@ async fn reap_log_host(name: &str) -> (Host<MockProcess, ()>, HostHandle) {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1328,9 +1328,9 @@ fn a_kill_after_an_unreaped_outside_kill_leaves_the_exit_unrequested() {
 
 /// Layers in increasing precedence: baseline, inherited, composition, connection.
 #[test]
-fn layer_session_env_precedence() {
+fn layer_box_env_precedence() {
     let sv = |k: &str, v: &str| (k.to_string(), v.to_string());
-    let env = layer_session_env(
+    let env = layer_box_env(
         vec![sv("LANG", "C"), sv("NAME", "box-1")],
         vec![sv("LANG", "de_DE.UTF-8"), sv("TZ", "Europe/Berlin")],
         vec![
@@ -1355,8 +1355,8 @@ fn layer_session_env_precedence() {
 #[test]
 fn a_composed_shell_reaches_the_layered_env() {
     let sv = |k: &str, v: &str| (k.to_string(), v.to_string());
-    let without = layer_session_env(
-        session_baseline_env("box-1", None),
+    let without = layer_box_env(
+        box_baseline_env("box-1", None),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1367,8 +1367,8 @@ fn a_composed_shell_reaches_the_layered_env() {
         "nothing but a composition may name the session's shell",
     );
 
-    let with = layer_session_env(
-        session_baseline_env("box-1", None),
+    let with = layer_box_env(
+        box_baseline_env("box-1", None),
         Vec::new(),
         vec![sv("SHELL", "/usr/bin/fish")],
         Vec::new(),
@@ -1423,9 +1423,9 @@ async fn write_connection_env_renders_every_form() {
 }
 
 #[test]
-fn layer_session_env_seeds_baseline_banner() {
-    let env = layer_session_env(
-        session_baseline_env("api-server-4f2a", Some("default")),
+fn layer_box_env_seeds_baseline_banner() {
+    let env = layer_box_env(
+        box_baseline_env("api-server-4f2a", Some("default")),
         vec![],
         vec![],
         vec![],
@@ -1492,8 +1492,8 @@ fn layer_session_env_seeds_baseline_banner() {
 /// shows the negotiated chord rather than the default.
 #[test]
 fn connection_layer_seeds_negotiated_detach_hint() {
-    let env = layer_session_env(
-        session_baseline_env("box-1", None),
+    let env = layer_box_env(
+        box_baseline_env("box-1", None),
         vec![],
         vec![],
         vec![(
@@ -1511,15 +1511,15 @@ fn connection_layer_seeds_negotiated_detach_hint() {
 /// fallbacks render.
 #[test]
 fn baseline_env_omits_loadouts_var_when_display_unknown() {
-    let env = layer_session_env(session_baseline_env("box-1", None), vec![], vec![], vec![]);
+    let env = layer_box_env(box_baseline_env("box-1", None), vec![], vec![], vec![]);
     assert!(!env.contains_key("MINIMAL_LOADOUTS"));
     assert!(env.contains_key("MINIMAL_SESSION_NAME"));
 }
 
 #[test]
 fn composed_prompt_command_overrides_baseline_banner() {
-    let env = layer_session_env(
-        session_baseline_env("box-1", Some("helix, fish")),
+    let env = layer_box_env(
+        box_baseline_env("box-1", Some("helix, fish")),
         vec![],
         vec![(
             "PROMPT_COMMAND".to_string(),
@@ -1647,7 +1647,7 @@ async fn get_attrs_tracks_title_and_io_times() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1717,7 +1717,7 @@ async fn kill_tears_down_host_and_reaps_process() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1810,7 +1810,7 @@ async fn exit_releases_the_network() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1843,7 +1843,7 @@ async fn exit_releases_the_network() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn detach_keystroke_holds_the_session_and_network() {
+async fn detach_keystroke_holds_the_box_and_network() {
     let torn_down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (host, handle) = Host::build(
         MockLauncher::with_net_guard(Box::new(RecordingNetGuard {
@@ -1860,7 +1860,7 @@ async fn detach_keystroke_holds_the_session_and_network() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -1952,7 +1952,7 @@ async fn stale_binding_generation_input_is_discarded() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -2026,7 +2026,7 @@ impl BoxLauncher for SealingMockLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::SessionId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2079,7 +2079,7 @@ impl BoxLauncher for GatedMockLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::SessionId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2125,7 +2125,7 @@ async fn the_host_holds_a_program_s_gate_until_asked_to_release_it() {
         archives_dir: std::env::temp_dir(),
         holds_host_row: false,
         ends_with_entrypoint: false,
-        session_id: boxes::SessionId::nil(),
+        box_id: boxes::BoxId::nil(),
         composition: Some(bare_composition()),
         connection_env: ConnectionEnv::new(),
         #[cfg(target_os = "linux")]
@@ -2183,7 +2183,7 @@ impl BoxLauncher for GatedTerminalLauncher {
     async fn launch(
         self,
         _guest: bool,
-        _session_id: boxes::SessionId,
+        _box_id: boxes::BoxId,
         _name: String,
         _username: String,
         _paths: BoxPaths,
@@ -2229,7 +2229,7 @@ impl GatedTerminalLauncher {
 }
 
 /// A command on the terminal that an attach starts is released after the attach's binding is in
-/// place, as the box actor releases it (`mint_session_host`). The host reads the terminal before
+/// place, as the box actor releases it (`mint_box_host`). The host reads the terminal before
 /// it reports the end, so a program that prints and exits at once still reaches the client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_terminal_program_released_after_the_attach_reaches_the_client() {
@@ -2434,11 +2434,11 @@ async fn a_released_terminal_program_s_output_reaches_the_client_before_its_end(
     let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
 }
 
-/// A hook joins the session's namespaces rather than being forked from the filtered shell, so
+/// A hook joins the box's namespaces rather than being forked from the filtered shell, so
 /// without the none-box seal it would be unfiltered and could open sockets, `AF_VSOCK` to the host
 /// included, from inside a sealed box. `hook_plan` is where the seal has to arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hook_injections_carry_the_session_s_none_box_seal() {
+async fn hook_injections_carry_the_box_s_none_box_seal() {
     for (sealing, expected) in [(true, true), (false, false)] {
         let (mut host, _handle) = Host::build(
             SealingMockLauncher {
@@ -2455,7 +2455,7 @@ async fn hook_injections_carry_the_session_s_none_box_seal() {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::SessionId::nil(),
+                box_id: boxes::BoxId::nil(),
                 composition: Some(bare_composition()),
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -2467,7 +2467,7 @@ async fn hook_injections_carry_the_session_s_none_box_seal() {
 
         // The stand-in shell forks its child a moment after `spawn` returns, so the leader may not
         // exist on the first ask. A real session runs hooks long after launch. The wait is bounded
-        // so a session that can never plan fails instead of hanging.
+        // so a box that can never plan fails instead of hanging.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let plan = loop {
             if let Some(plan) = host.hook_plan(crate::hooks::HookEvent::Attach) {
@@ -2869,9 +2869,9 @@ fn which_undecided_host_address_boxes_are_refused_and_with_what_words() {
 
 /// A leaf a fresh launch finds is either a leftover from a daemon death the start sweep could not
 /// have seen (the daemon died between creating the leaf and spawning the box into it) or another
-/// session's. The `rmdir` in [`sandbox::classifier::remove_box_leaf`] tells them apart: a cgroup
+/// box's. The `rmdir` in [`sandbox::classifier::remove_box_leaf`] tells them apart: a cgroup
 /// holding a process cannot be removed, so a leftover that goes was nobody's and one that stays
-/// belongs to a session the daemon no longer knows. Over a stand-in tree the modelled kernel files
+/// belongs to a box the daemon no longer knows. Over a stand-in tree the modelled kernel files
 /// stand in for the members.
 #[test]
 fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
@@ -2879,7 +2879,7 @@ fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
     let cohort = tree.path().join(sandbox::classifier::BOXES_DIR);
     let subtree = cohort.join(sandbox::config::DENY_DIR);
     std::fs::create_dir_all(&subtree).expect("the cohort directory and its subtree");
-    let id = boxes::SessionId::nil();
+    let id = boxes::BoxId::nil();
     // One verdict for the whole proof: the reclaim is the same code path in
     // either subtree, and a box's verdict is fixed at create.
     let verdict = sandbox::config::Verdict::Deny;
@@ -2909,7 +2909,7 @@ fn a_leftover_leaf_is_reclaimed_but_a_held_one_refuses_the_launch() {
 
     // Over a real tree the kernel refuses the rmdir while the cgroup holds a process. Over this
     // stand-in the modelled procs file stands in for the members. The launch is refused rather
-    // than placing this box in another session's cgroup.
+    // than placing this box in another box's cgroup.
     model_cgroup_files(&leaf);
     let held = super::create_or_reclaim_box_leaf(tree.path(), &id, verdict)
         .expect_err("a leaf another session holds is not taken over");
@@ -3295,7 +3295,7 @@ fn launcher_with(
         own_address: None,
         box_addresses: None,
         composition: None,
-        session: crate::box_actor::WeakBoxHandle::dangling(),
+        box_handle: crate::box_actor::WeakBoxHandle::dangling(),
         for_hooks: false,
         // A launch over a stand-in tree overrides both of these: the host's own mount table covers
         // no stand-in tree, so over it every stand-in reads as unconfined.
@@ -3365,7 +3365,7 @@ async fn guest_launch_refuses_only_the_unplaced_host_address_box() {
             Duration::from_secs(30),
             launcher.launch(
                 guest,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 "refusal-proof".to_string(),
                 "guest".to_string(),
                 test_paths(),
@@ -3572,7 +3572,7 @@ async fn unenforcing_native_host_runs_host_ip_box_unenforced() {
             Duration::from_secs(30),
             launcher.launch(
                 false,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -3722,7 +3722,7 @@ async fn a_native_launch_over_either_probe_cause_runs_records_none_and_advises()
             Duration::from_secs(30),
             launcher.launch(
                 false,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -3811,7 +3811,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         None,
     );
     let state = tempfile::tempdir().expect("a state dir for the daemon's context");
-    let session_id = boxes::SessionId::parse_str("e2ea79c1-0000-4000-8000-000000000001")
+    let box_id = boxes::BoxId::parse_str("e2ea79c1-0000-4000-8000-000000000001")
         .expect("a session id the proof names its box by");
 
     super::set_host_ip_enforcement_fact(&crate::net::classifier::Decision::undecidable(
@@ -3825,7 +3825,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         Duration::from_secs(30),
         launcher.launch(
             false,
-            session_id,
+            box_id,
             "race-proof-before".to_string(),
             "user".to_string(),
             test_paths(),
@@ -3851,7 +3851,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         Duration::from_secs(30),
         launcher.launch(
             false,
-            session_id,
+            box_id,
             "race-proof-after".to_string(),
             "user".to_string(),
             test_paths(),
@@ -3892,7 +3892,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
     );
 
     assert!(
-        !sandbox::classifier::box_leaf(&root, &session_id.to_string(), Verdict::Allow).exists(),
+        !sandbox::classifier::box_leaf(&root, &box_id.to_string(), Verdict::Allow).exists(),
         "the refused launch allocated no leaf for the box: {}",
         root.display()
     );
@@ -3921,7 +3921,7 @@ async fn launch_refuses_unenforceable_host_ip_declaration_after_host_gains_per_b
         Duration::from_secs(30),
         launcher.launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             "race-proof-plain".to_string(),
             "user".to_string(),
             test_paths(),
@@ -3992,7 +3992,7 @@ async fn the_unenforced_record_fires_on_every_launch_and_carries_the_field() {
             launcher_in(NetworkMode::HostNet, state.path()).launch(
                 // Native, because a guest's unplaced host-address box is refused, not advised.
                 false,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -4056,13 +4056,13 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
         launcher.classifier_mountinfo = Some(String::new());
     };
 
-    let mut session_launcher = launcher_in(NetworkMode::HostNet, state.path());
-    tree_less(&mut session_launcher);
-    let session_launch = tokio::time::timeout(
+    let mut box_launcher = launcher_in(NetworkMode::HostNet, state.path());
+    tree_less(&mut box_launcher);
+    let box_launch = tokio::time::timeout(
         Duration::from_secs(30),
-        session_launcher.launch(
+        box_launcher.launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             SESSION.to_string(),
             "user".to_string(),
             test_paths(),
@@ -4071,7 +4071,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
     )
     .await
     .expect("the launch decides within its timeout");
-    drop(session_launch);
+    drop(box_launch);
     let logged = capture.contents();
     assert!(
         logged
@@ -4087,7 +4087,7 @@ async fn a_hook_launch_does_not_advise_unenforced_placement() {
         Duration::from_secs(30),
         hook_launcher.launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             HOOK.to_string(),
             "user".to_string(),
             test_paths(),
@@ -4259,7 +4259,7 @@ async fn a_guests_refused_host_address_box_is_refused_and_not_advised() {
             Duration::from_secs(30),
             launcher.launch(
                 true,
-                boxes::SessionId::nil(),
+                boxes::BoxId::nil(),
                 name.to_string(),
                 "user".to_string(),
                 test_paths(),
@@ -4411,13 +4411,13 @@ async fn dynamic_ingress_box(
     name: &str,
     mode: Option<boxes::DynamicIngress>,
     range: Option<(u16, u16)>,
-) -> (boxes::SessionId, crate::box_actor::BoxHandle) {
-    let manager = server.state.sessions_manager().await;
+) -> (boxes::BoxId, crate::box_actor::BoxHandle) {
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     let id =
-        finalize_dynamic_ingress_session(client, name, ASK_SWITCH, ASK_LOOPBACK, mode, range).await;
+        finalize_dynamic_ingress_box(client, name, ASK_SWITCH, ASK_LOOPBACK, mode, range).await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .unwrap_or_else(|| panic!("the {name} box should resolve"));
@@ -5193,7 +5193,7 @@ async fn expose_ask_after_detaching_is_refused_by_the_live_host() {
     );
     assert!(closed, "the channel should close after the detach chord");
 
-    // A dead host would take the session's no-host shortcut and answer the same words, so check
+    // A dead host would take the box's no-host shortcut and answer the same words, so check
     // the host is live.
     tokio::time::timeout(Duration::from_secs(5), handle.get_attrs())
         .await
@@ -5593,12 +5593,12 @@ async fn expose_ask_prompts_attached_human() {
 async fn expose_ask_yes_admits_the_port_at_the_box_gate() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // An address no other test's box uses: the live-gate table is
     // process-wide.
     let switch = std::net::Ipv4Addr::new(100, 64, 128, 92);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "askgate",
         switch,
@@ -5608,11 +5608,11 @@ async fn expose_ask_yes_admits_the_port_at_the_box_gate() {
     )
     .await;
     let handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the asking box resolves");
-    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_box(
         "askgate".to_string(),
         switch,
         &boxes::BoxPolicy::default(),
@@ -5864,12 +5864,12 @@ async fn expose_unrecordable_allow_is_refused_and_deny_still_refuses() {
     let capture = captured_log();
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
     // An address no other test's box uses: the live-gate table is
     // process-wide, and this test's point is the gate's own state.
     let switch = std::net::Ipv4Addr::new(100, 64, 128, 93);
-    let web = finalize_dynamic_ingress_session(
+    let web = finalize_dynamic_ingress_box(
         &mut client,
         "web",
         switch,
@@ -5879,12 +5879,12 @@ async fn expose_unrecordable_allow_is_refused_and_deny_still_refuses() {
     )
     .await;
     let web_handle = manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
         .await
         .unwrap()
         .expect("the allowing box resolves");
     let (_db, db_handle) = dynamic_ingress_box(&server, &mut client, "db", None, None).await;
-    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_session(
+    let gate = std::sync::Arc::new(crate::net::switch::BoxGate::for_box(
         "web".to_string(),
         switch,
         &boxes::BoxPolicy::default(),
@@ -6391,7 +6391,7 @@ async fn ask_expose_without_a_binding_answers_no_one() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -6448,7 +6448,7 @@ fn per_launch_guest_reading_uses_the_held_listener() {
 
 async fn attach_live_shell(
     client: &mut crate::test_harness::TestClient,
-    web: boxes::SessionId,
+    web: boxes::BoxId,
 ) -> russh::Channel<russh::client::Msg> {
     let mut channel = client.open_shell(web).await;
     channel.data_bytes(b"hello\n".to_vec()).await.unwrap();
@@ -7257,7 +7257,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
     };
     let connection_env = place_launch_deliveries(
         &mut attach_env,
-        boxes::SessionId::nil(),
+        boxes::BoxId::nil(),
         &[boxes::SealedDelivery {
             variable: "GH_TOKEN".to_string(),
             sealed: SEALED.to_string(),
@@ -7276,7 +7276,7 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env,
             #[cfg(target_os = "linux")]
@@ -7305,21 +7305,21 @@ async fn sealed_value_is_placed_in_its_grant_variable_only() {
     }
 
     let output = host
-        .command_in_session("sh", ["-c", "printenv GH_TOKEN"], Default::default())
+        .command_in_box("sh", ["-c", "printenv GH_TOKEN"], Default::default())
         .expect("a host-side command under test")
         .output()
         .expect("printenv runs");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), SEALED);
 
     let mut env = ConnectionEnv::new();
-    place_sealed_deliveries(&mut env, boxes::SessionId::nil(), &[]);
+    place_sealed_deliveries(&mut env, boxes::BoxId::nil(), &[]);
     assert!(env.is_empty(), "{env:?}");
 
     // A name that is not a variable name places nothing: it would be
     // shell code in the file the box's shell sources.
     place_sealed_deliveries(
         &mut env,
-        boxes::SessionId::nil(),
+        boxes::BoxId::nil(),
         &[boxes::SealedDelivery {
             variable: "X=1; touch /tmp/owned #".to_string(),
             sealed: SEALED.to_string(),
@@ -7340,7 +7340,7 @@ fn sealed_value_reaches_the_shell_launch_environment() {
     };
     let kept = place_launch_deliveries(
         &mut attach_env,
-        boxes::SessionId::nil(),
+        boxes::BoxId::nil(),
         &[boxes::SealedDelivery {
             variable: "GH_TOKEN".to_string(),
             sealed: SEALED.to_string(),
@@ -7355,8 +7355,8 @@ fn sealed_value_reaches_the_shell_launch_environment() {
         "{:?}",
         attach_env.connection
     );
-    let env = layer_session_env(
-        session_baseline_env("box-1", None),
+    let env = layer_box_env(
+        box_baseline_env("box-1", None),
         attach_env.inherited.clone(),
         vec![("GH_TOKEN".to_string(), "from-the-composition".to_string())],
         attach_env.connection.clone(),
@@ -7370,7 +7370,7 @@ fn sealed_value_reaches_the_shell_launch_environment() {
         connection: vec![("TERM".to_string(), "xterm-256color".to_string())],
         entrypoint: vec![],
     };
-    let kept = place_launch_deliveries(&mut plain, boxes::SessionId::nil(), &[]);
+    let kept = place_launch_deliveries(&mut plain, boxes::BoxId::nil(), &[]);
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(
         plain.connection,
@@ -7407,8 +7407,8 @@ fn argv_entrypoint_env(
     let git_env = crate::box_actor::bep_git_helper::launch_git_config_env(home, first, sealed);
     connection.extend(git_env);
     let entrypoint = without_connection_names(attach_env.entrypoint, &connection);
-    let mut env = layer_session_env(
-        session_baseline_env("box-1", None),
+    let mut env = layer_box_env(
+        box_baseline_env("box-1", None),
         attach_env.inherited,
         composition_vars,
         connection,
@@ -7566,7 +7566,7 @@ fn an_argv_entrypoint_gets_the_box_connection_environment() {
     let home = tempfile::tempdir().unwrap();
     crate::box_actor::bep_git_helper::install(home.path(), &[delivery]).unwrap();
 
-    let id = boxes::SessionId::mint();
+    let id = boxes::BoxId::mint();
     entrypoint_env::stage(
         id,
         vec![
@@ -7666,8 +7666,8 @@ fn trust_env_points_at_bundle_and_cas() {
 // own value and the others still reach the box.
 #[test]
 fn trust_env_keeps_a_spec_value() {
-    let mut env = layer_session_env(
-        session_baseline_env("box", None),
+    let mut env = layer_box_env(
+        box_baseline_env("box", None),
         Vec::new(),
         vec![("SSL_CERT_FILE".to_string(), "/spec/roots.pem".to_string())],
         Vec::new(),
@@ -7696,7 +7696,7 @@ fn launch_cas_come_from_the_stored_spec() {
         ..trusting.clone()
     };
 
-    let mut record = stored_record(boxes::SessionId::nil());
+    let mut record = stored_record(boxes::BoxId::nil());
     assert!(launch_trust_cas(&record, None).is_empty());
     assert!(launch_trust_cas(&record, Some(&plain)).is_empty());
     let cas = launch_trust_cas(&record, Some(&trusting));
@@ -7999,7 +7999,7 @@ fn launcher_starts_session_and_task_entrypoints_from_spec_without_logging_args()
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        let span = launch_span(boxes::SessionId::nil(), "dev", &entrypoint);
+        let span = launch_span(boxes::BoxId::nil(), "dev", &entrypoint);
         let _entered = span.enter();
         tracing::info!("inside the launch");
     });
@@ -8117,7 +8117,7 @@ async fn a_failed_launch_marks_and_explains_its_span_and_the_span_closes_with_th
     let entrypoint = LaunchEntrypoint::Shell;
 
     let ok = launch_in_span(
-        launch_span(boxes::SessionId::nil(), "dev", &entrypoint),
+        launch_span(boxes::BoxId::nil(), "dev", &entrypoint),
         async { Ok::<_, io::Error>(7) },
     )
     .await;
@@ -8133,7 +8133,7 @@ async fn a_failed_launch_marks_and_explains_its_span_and_the_span_closes_with_th
     );
 
     let failed = launch_in_span(
-        launch_span(boxes::SessionId::nil(), "dev", &entrypoint),
+        launch_span(boxes::BoxId::nil(), "dev", &entrypoint),
         async { Err::<(), _>(io::Error::other("no such file: /usr/bin/bash")) },
     )
     .await;
@@ -8207,7 +8207,7 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
         .and_spec(launch(Some(session), false))
         .launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             "dev".to_string(),
             "user".to_string(),
             test_paths(),
@@ -8234,7 +8234,7 @@ async fn launcher_starts_session_and_task_entrypoints_from_spec() {
         .and_spec(launch(Some(Arc::new(echo)), false))
         .launch(
             false,
-            boxes::SessionId::nil(),
+            boxes::BoxId::nil(),
             "lint".to_string(),
             "user".to_string(),
             test_paths(),
@@ -8269,7 +8269,7 @@ async fn until_complete_host() -> (Host<MockProcess, ()>, HostHandle) {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: true,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -8405,8 +8405,8 @@ struct StoredBox {
     _tmp: tempfile::TempDir,
     dir: boxes::store::BoxDir,
     paths: BoxPaths,
-    id: boxes::SessionId,
-    parent: boxes::SessionId,
+    id: boxes::BoxId,
+    parent: boxes::BoxId,
 }
 
 impl StoredBox {
@@ -8416,7 +8416,7 @@ impl StoredBox {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = DaemonAbsPath::try_new(tmp.path().to_str().unwrap()).unwrap();
         let mut loader = boxes::store::DiskLoader::new(root).unwrap();
-        let parent = boxes::SessionId::mint();
+        let parent = boxes::BoxId::mint();
         let key = loader.create(stored_record(parent)).unwrap();
         let object = loader.get(&key).unwrap();
         let paths = BoxPaths {
@@ -8456,7 +8456,7 @@ impl StoredBox {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: self.id,
+            box_id: self.id,
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -8511,9 +8511,9 @@ impl StoredBox {
     }
 }
 
-fn stored_record(parent: boxes::SessionId) -> boxes::Record {
+fn stored_record(parent: boxes::BoxId) -> boxes::Record {
     boxes::Record {
-        id: boxes::SessionId::nil(),
+        id: boxes::BoxId::nil(),
         name: Some("logged".to_string()),
         username: None,
         project_path: paths::HostAbsPath::try_new("/p").unwrap(),
@@ -9362,9 +9362,9 @@ async fn no_switch_box_reports_expose_decision_by_id() {
     }
     let handle = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the web box should resolve");
@@ -9456,7 +9456,7 @@ fn host_ip_box_on_vm_host_gets_the_proxy_variables() {
 async fn create_task_box_for_run(
     client: &mut crate::test_harness::TestClient,
     argv: &[&str],
-) -> boxes::SessionId {
+) -> boxes::BoxId {
     use minimald_rpc::{
         ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, Errorable, FinalizeSession,
         FinalizeSessionRequest,
@@ -9472,7 +9472,6 @@ async fn create_task_box_for_run(
         mfile::spec::SpecFlags::default(),
     );
     let mut req = crate::test_harness::create_session_req("check", "/tmp");
-    req.config.creating_verb = minimald_rpc::CreatingVerb::Task;
     req.config.ends_with_run = true;
     req.spec = Some(serde_json_lenient::to_value(&spec).expect("a spec serializes"));
     let id = client.call::<CreateSession>(&req).await.unwrap().id;
@@ -9498,10 +9497,7 @@ async fn create_task_box_for_run(
     id
 }
 
-async fn read_box_output(
-    client: &mut crate::test_harness::TestClient,
-    id: boxes::SessionId,
-) -> String {
+async fn read_box_output(client: &mut crate::test_harness::TestClient, id: boxes::BoxId) -> String {
     use minimald_rpc::{ReadLogRequest, ReadLogUpdate};
     use tokio::io::AsyncWriteExt as _;
 
@@ -9592,7 +9588,7 @@ async fn task_box_exits_with_code_and_output_after_client_drop() {
     let _ = run.await;
     std::fs::write(&mark, b"").unwrap();
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let record = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let record = manager
@@ -9615,12 +9611,11 @@ async fn task_box_exits_with_code_and_output_after_client_drop() {
     );
     assert_eq!(record.exit_code, Some(3));
 
-    let mut events = manager.box_events(id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = crate::box_actor::tests::events_once_exited(&manager, id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
-        .unwrap_or_else(|| panic!("the end records an exited event: {events:?}"));
+        .expect("the events hold an exited event");
     assert_eq!(exited.data["reason"], "exit");
     assert_eq!(exited.data["exit_code"], 3);
 
@@ -9684,7 +9679,7 @@ async fn stop_while_attached_ends_binding_without_shell_exit_prompt() {
                 archives_dir: std::env::temp_dir(),
                 holds_host_row: false,
                 ends_with_entrypoint: false,
-                session_id: boxes::SessionId::nil(),
+                box_id: boxes::BoxId::nil(),
                 composition: None,
                 connection_env: ConnectionEnv::new(),
                 #[cfg(target_os = "linux")]
@@ -9765,7 +9760,7 @@ async fn an_exec_and_a_hook_into_a_placed_box_join_its_leaf() {
             archives_dir: std::env::temp_dir(),
             holds_host_row: false,
             ends_with_entrypoint: false,
-            session_id: boxes::SessionId::nil(),
+            box_id: boxes::BoxId::nil(),
             composition: None,
             connection_env: ConnectionEnv::new(),
             #[cfg(target_os = "linux")]
@@ -9809,7 +9804,7 @@ async fn an_exec_and_a_hook_into_a_placed_box_join_its_leaf() {
         hook.host_ip_enforced,
         "a hook into a host-address box takes the UDP 443 check"
     );
-    assert_eq!(hook.box_id, host.session_id.to_string());
+    assert_eq!(hook.box_id, host.box_id.to_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9860,7 +9855,7 @@ async fn restart_records_restart_reason_before_start() {
         minimald_rpc::Errorable::Err { error } => panic!("FinalizeSession failed: {error}"),
     }
 
-    let manager = server.state.sessions_manager().await;
+    let manager = server.state.box_manager().await;
     let events = || async { manager.box_events(id).await.unwrap().read_new().unwrap() };
     let record_state = || async {
         manager
@@ -9876,7 +9871,7 @@ async fn restart_records_restart_reason_before_start() {
     let by_restart =
         |event: &BoxEvent| event.data.get("stopped_by").and_then(|v| v.as_str()) == Some("restart");
     manager
-        .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+        .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the box resolves")

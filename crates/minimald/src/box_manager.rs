@@ -5,7 +5,7 @@ use crate::{
     box_runtime::HostAttrs,
     store::{BoxRecordHandle, RecordPredicate, Store, StoreHandle},
 };
-use boxes::SessionId;
+use boxes::BoxId;
 use boxes::events::{BoxEvent, BoxEventType, EventData};
 use paths::DaemonAbsPath;
 #[cfg(target_os = "linux")]
@@ -27,10 +27,10 @@ use composables::{
 };
 pub use handle::{BoxControl, BoxManagerHandle, WeakBoxManagerHandle};
 
-/// A short summary of the metadata of a session.
+/// A short summary of the metadata of a box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxInfo {
-    pub id: SessionId,
+    pub id: BoxId,
     pub name: Option<String>,
     /// The absolute host path the session was built from.
     pub project_path: paths::HostAbsPath,
@@ -38,10 +38,10 @@ pub struct BoxInfo {
     pub attrs: Option<HostAttrs>,
 }
 
-/// A key you can use to identify a session.
+/// A key you can use to identify a box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxKeyPredicate {
-    Id(SessionId),
+    Id(BoxId),
     Name(String),
 }
 
@@ -137,7 +137,7 @@ fn create_classifier_tree() -> (std::path::PathBuf, Option<String>) {
 // launch decision.
 async fn create_host_ip_fact(
     network: boxes::NetworkMode,
-    session_name: &str,
+    box_name: &str,
 ) -> crate::box_runtime::HostIpEnforcementFact {
     if !matches!(network, boxes::NetworkMode::HostNet) {
         return crate::box_runtime::host_ip_enforcement_fact();
@@ -153,7 +153,7 @@ async fn create_host_ip_fact(
     {
         let fact = crate::box_runtime::host_ip_enforcement_fact();
         tracing::info!(
-            session_name,
+            session_name = box_name,
             reread = true,
             host_fact = %fact.enforcement.machine_str(),
             cause = fact.cause.map(crate::net::classifier::Cause::detail),
@@ -171,7 +171,7 @@ async fn create_host_ip_fact(
         )
     ) {
         tracing::info!(
-            session_name,
+            session_name = box_name,
             reread = false,
             host_fact = %stored.enforcement.machine_str(),
             "host-address create answered from the stored classifier fact"
@@ -188,7 +188,7 @@ async fn create_host_ip_fact(
         Ok((_, decision)) => {
             let fact = crate::box_runtime::host_ip_enforcement_fact();
             tracing::info!(
-                session_name,
+                session_name = box_name,
                 reread = true,
                 host_fact = %fact.enforcement.machine_str(),
                 cause = decision.cause().map(crate::net::classifier::Cause::detail),
@@ -199,7 +199,7 @@ async fn create_host_ip_fact(
         }
         Err(e) => {
             tracing::warn!(
-                session_name,
+                session_name = box_name,
                 reread = false,
                 error = %e,
                 "host-address create could not re-read the classifier fact, \
@@ -210,16 +210,28 @@ async fn create_host_ip_fact(
     }
 }
 
-/// Assembles a [`boxes::Record`] and validates its policy, so a policy incompatible with the
-/// network mode fails with `InvalidInput` before anything reaches the store. The `id` is `nil`
-/// because the store mints the box id at `create` time. The caller derives `parent` from the
-/// creating connection, never from the request.
+/// Assemble a [`boxes::Record`] from the out-of-band session
+/// config and the SSH-supplied username, then validate its policy.
+/// Returns `Err(io::InvalidInput)` if the policy is incompatible
+/// with the network mode — so an invalid box is never
+/// written to the store. The `id` field is left as `nil`; the store
+/// mints the record's box id at `create` time.
+///
+/// The `CreateSession` handler always persists the record as
+/// `Pending`; the session actor's create flow promotes it to
+/// `Active` once composition finalizes.
+///
+/// The daemon stamps the box's type, parent and project root here
+///: `box_type` is the type the create read, `parent` is `parent`, which
+/// the caller derives from the creating connection and never from the
+/// request, and `project_root` is the project root the client resolved,
+/// or the project path when an older client sends no root.
 fn build_record(
     config: minimald_rpc::BoxConfig,
     username: Option<String>,
     status: boxes::BoxState,
     box_type: &str,
-    parent: Option<SessionId>,
+    parent: Option<BoxId>,
 ) -> Result<boxes::Record, std::io::Error> {
     // A delivery's variable is written into the box's environment and into the file its shell
     // sources, so a name that is not a POSIX variable name is refused before the store.
@@ -235,7 +247,7 @@ fn build_record(
         ));
     }
     let record = boxes::Record {
-        id: SessionId::nil(),
+        id: BoxId::nil(),
         name: config.name,
         username,
         // A client that sends no root falls back to the working path.
@@ -308,7 +320,7 @@ struct CreateSessionMsg {
     username: Option<String>,
     /// The creating connection's liveness, see [`BoxManagerHandle::create_session_by`].
     creator: Option<std::sync::Weak<()>>,
-    responder: Responder<SessionId>,
+    responder: Responder<BoxId>,
 }
 
 /// A create that carries the spec the client sent on its request.
@@ -330,7 +342,7 @@ struct CreateBoxMsg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldNameRefusal {
     pub(crate) name: String,
-    pub(crate) holder: SessionId,
+    pub(crate) holder: BoxId,
     /// The holder's name, with the case it was given.
     pub(crate) holder_name: String,
     /// The holder's state word (`running`, `stopped`, ...).
@@ -554,7 +566,7 @@ impl BoxManagerHandle {
         spec: Option<serde_json_lenient::Value>,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-    ) -> Result<SessionId, BoxManagerError> {
+    ) -> Result<BoxId, BoxManagerError> {
         self.send_create_box(config, spec, false, username, creator, None)
             .await
     }
@@ -568,7 +580,7 @@ impl BoxManagerHandle {
         spec: Option<serde_json_lenient::Value>,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-    ) -> Result<SessionId, BoxManagerError> {
+    ) -> Result<BoxId, BoxManagerError> {
         self.send_create_box(config, spec, true, username, creator, None)
             .await
     }
@@ -585,7 +597,7 @@ impl BoxManagerHandle {
         creator: Option<std::sync::Weak<()>>,
     ) -> Result<
         (
-            SessionId,
+            BoxId,
             crate::box_runtime::HostIpEnforcementFact,
             CreatedName,
         ),
@@ -611,7 +623,7 @@ impl BoxManagerHandle {
         fact: Option<
             tokio::sync::oneshot::Sender<(crate::box_runtime::HostIpEnforcementFact, CreatedName)>,
         >,
-    ) -> Result<SessionId, BoxManagerError> {
+    ) -> Result<BoxId, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self
@@ -679,10 +691,7 @@ impl BoxManagerHandle {
     /// The record id of each box in `listed`, in order. A listing reports a record's `box_id`
     /// where it has one (a VM guest's differs from its `id`), so each id resolves as a `box_id`
     /// first and as an `id` second. An id no record names stays as it is.
-    pub async fn record_ids(
-        &self,
-        listed: &[SessionId],
-    ) -> Result<Vec<SessionId>, BoxManagerError> {
+    pub async fn record_ids(&self, listed: &[BoxId]) -> Result<Vec<BoxId>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self.sender.send(ManagerMessage::Listing(send)).await;
@@ -706,7 +715,7 @@ impl BoxManagerHandle {
     /// reads back here. `None` for an id no retained record names. It starts no actor.
     pub async fn show_box(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<Option<minimald_rpc::ShowBoxResponse>, BoxManagerError> {
         use tracing::Instrument as _;
         let span = tracing::info_span!(
@@ -767,7 +776,7 @@ impl BoxManagerHandle {
     /// not hold up other requests. `None` when the box cannot be measured, and the log names the
     /// box and the error.
     async fn box_disk_bytes(&self, record: &boxes::Record) -> Option<u64> {
-        let box_id = record.box_id.unwrap_or(record.id);
+        let registered_box_id = record.box_id.unwrap_or(record.id);
         let (send, recv) = Responder::channel();
         // A send error means the manager is gone: the recv fails as well.
         let _ = self
@@ -795,7 +804,7 @@ impl BoxManagerHandle {
             Ok(bytes) => Some(bytes),
             Err(error) => {
                 tracing::warn!(
-                    box_id = %box_id,
+                    box_id = %registered_box_id,
                     session_id = %record.id,
                     %error,
                     "box disk: the disk the box holds cannot be measured; it has no figure"
@@ -858,7 +867,7 @@ impl BoxManagerHandle {
     /// `InvalidData` for a spec file that is not JSON.
     pub async fn get_box_spec(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<Option<Option<serde_json_lenient::Value>>, BoxManagerError> {
         use tracing::Instrument as _;
         let span = tracing::info_span!(
@@ -907,10 +916,7 @@ impl BoxManagerHandle {
     }
 
     /// Resolves `id` as a record's `box_id` first and as its `id` second.
-    async fn retained_record(
-        &self,
-        id: SessionId,
-    ) -> Result<Option<boxes::Record>, BoxManagerError> {
+    async fn retained_record(&self, id: BoxId) -> Result<Option<boxes::Record>, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
         let _ = self.sender.send(ManagerMessage::Records(send)).await;
@@ -936,7 +942,7 @@ impl BoxManagerHandle {
     /// the error the stop or the delete ended on.
     pub async fn reap_box(
         &self,
-        id: SessionId,
+        id: BoxId,
         force: bool,
     ) -> Result<minimald_rpc::ReapBoxResponse, BoxManagerError> {
         if self.in_shutdown.is_cancelled() {
@@ -1080,12 +1086,7 @@ impl BoxManagerHandle {
     /// failure does not fail the reap, and the log names it. Answers with the box that took the
     /// row, or `None`.
     #[cfg(target_os = "linux")]
-    async fn hand_over_name(
-        &self,
-        reaped: SessionId,
-        reaped_box: SessionId,
-        name: &str,
-    ) -> Option<SessionId> {
+    async fn hand_over_name(&self, reaped: BoxId, reaped_box: BoxId, name: &str) -> Option<BoxId> {
         let (send, recv) = Responder::channel();
         // A send error means the manager is gone: the recv fails as well.
         let _ = self
@@ -1116,7 +1117,7 @@ impl BoxManagerHandle {
     pub async fn prune_boxes(
         &self,
         older_than: Option<std::time::Duration>,
-        parent: Option<SessionId>,
+        parent: Option<BoxId>,
         force: bool,
     ) -> Result<minimald_rpc::PruneBoxesResponse, BoxManagerError> {
         self.prune_boxes_at(older_than, parent, force, std::time::SystemTime::now())
@@ -1138,7 +1139,7 @@ impl BoxManagerHandle {
         // The store keys a box's actor by its record's id, which differs
         // from `box_id` for a retained VM record.
         let check = async {
-            match self.get_session(BoxKeyPredicate::Id(record.id)).await {
+            match self.get_box(BoxKeyPredicate::Id(record.id)).await {
                 Ok(Some(handle)) => handle.workspace_at_risk().await,
                 Ok(None) | Err(_) => minimald_rpc::SessionDeltaResponse::Unavailable,
             }
@@ -1179,7 +1180,7 @@ impl BoxManagerHandle {
         older_than: std::time::Duration,
         now: std::time::SystemTime,
     ) -> bool {
-        let box_id = record.box_id.unwrap_or(record.id);
+        let registered_box_id = record.box_id.unwrap_or(record.id);
         let events = match self.box_events(record.id).await {
             Ok(mut reader) => reader.read_new(),
             Err(error) => Err(error),
@@ -1188,7 +1189,7 @@ impl BoxManagerHandle {
             Ok(events) => events,
             Err(error) => {
                 tracing::info!(
-                    box_id = %box_id,
+                    box_id = %registered_box_id,
                     session_id = %record.id,
                     %error,
                     "prune: the box's events cannot be read; the age selector skips it"
@@ -1200,7 +1201,7 @@ impl BoxManagerHandle {
             Some(ended) => now.duration_since(ended).is_ok_and(|age| age >= older_than),
             None => {
                 tracing::info!(
-                    box_id = %box_id,
+                    box_id = %registered_box_id,
                     session_id = %record.id,
                     "prune: the box has no exited event; the age selector skips it"
                 );
@@ -1213,7 +1214,7 @@ impl BoxManagerHandle {
     pub(crate) async fn prune_boxes_at(
         &self,
         older_than: Option<std::time::Duration>,
-        parent: Option<SessionId>,
+        parent: Option<BoxId>,
         force: bool,
         now: std::time::SystemTime,
     ) -> Result<minimald_rpc::PruneBoxesResponse, BoxManagerError> {
@@ -1278,7 +1279,7 @@ impl BoxManagerHandle {
     async fn prune_candidates(
         &self,
         older_than: Option<std::time::Duration>,
-        parent: Option<SessionId>,
+        parent: Option<BoxId>,
         now: std::time::SystemTime,
     ) -> Result<Vec<boxes::Record>, BoxManagerError> {
         let (send, recv) = Responder::channel();
@@ -1313,7 +1314,7 @@ impl BoxManagerHandle {
     pub async fn preview_prune(
         &self,
         older_than: Option<std::time::Duration>,
-        parent: Option<SessionId>,
+        parent: Option<BoxId>,
         force: bool,
     ) -> Result<minimald_rpc::PreviewPruneResponse, BoxManagerError> {
         self.preview_prune_at(older_than, parent, force, std::time::SystemTime::now())
@@ -1324,7 +1325,7 @@ impl BoxManagerHandle {
     pub(crate) async fn preview_prune_at(
         &self,
         older_than: Option<std::time::Duration>,
-        parent: Option<SessionId>,
+        parent: Option<BoxId>,
         force: bool,
         now: std::time::SystemTime,
     ) -> Result<minimald_rpc::PreviewPruneResponse, BoxManagerError> {
@@ -1389,7 +1390,7 @@ fn is_ended(record: &boxes::Record) -> bool {
 /// Whether `record` is a prune candidate: `stopped` or `exited`, and matching `parent` when one is
 /// given. The `older_than` selector needs the record's events, so
 /// [`BoxManagerHandle::prune_boxes_at`] checks it after this one.
-fn prune_matches(record: &boxes::Record, parent: Option<SessionId>) -> bool {
+fn prune_matches(record: &boxes::Record, parent: Option<BoxId>) -> bool {
     if !is_ended(record) {
         return false;
     }
@@ -1405,7 +1406,7 @@ fn ended_at(events: &[BoxEvent]) -> Option<std::time::SystemTime> {
         .map(|event| std::time::UNIX_EPOCH + std::time::Duration::from_millis(event.ts))
 }
 
-fn still_being_created_stop_refusal(id: SessionId) -> String {
+fn still_being_created_stop_refusal(id: BoxId) -> String {
     format!(
         "Box `{id}` {} Run `min box stop {id}` again once `min ls` shows it running.",
         minimald_rpc::STILL_BEING_CREATED_STOP_MARK
@@ -1413,7 +1414,7 @@ fn still_being_created_stop_refusal(id: SessionId) -> String {
 }
 
 /// The refusal for an id no retained record names.
-fn unknown_box(id: SessionId) -> BoxManagerError {
+fn unknown_box(id: BoxId) -> BoxManagerError {
     std::io::Error::new(
         NotFound,
         format!(
@@ -1426,7 +1427,7 @@ fn unknown_box(id: SessionId) -> BoxManagerError {
 
 /// A record as a listing reports it. A `stopped` or `exited` record whose stored ending is not a
 /// known state reports its status with the stored `reason`, `exit_code` and `signal` as they
-/// are. `pty_enabled` is whether the box has a terminal ([`record_has_pty`]). `type_root` is the
+/// are. `pty_enabled` is whether the box has a terminal ([`box_has_pty`]). `type_root` is the
 /// built-in type its type is built on ([`listed_type_root`]).
 fn box_listing_entry(
     record: &boxes::Record,
@@ -1481,22 +1482,28 @@ fn box_listing_entry(
     }
 }
 
-/// Whether a box has a terminal, as a resume reads it: its stored spec sets `io.pty_enabled`. A
-/// box filed with no spec goes by its Box Type, and a session has a terminal.
-pub(crate) fn record_has_pty(record: &boxes::Record, stored_spec: Option<&[u8]>) -> bool {
-    match stored_spec {
-        Some(bytes) => crate::box_runtime::stored_spec_sets_pty(bytes),
-        None => record
-            .box_type
-            .as_deref()
-            .is_none_or(|box_type| box_type == boxes::SESSION_BOX_TYPE),
-    }
+/// Whether a box has a terminal: its stored spec sets
+/// `io.pty_enabled`, as the PTY check of a resume reads it. A box
+/// filed with no spec has one, whatever its Box Type: every launch of such
+/// a box starts its login shell on a terminal.
+pub(crate) fn box_has_pty(stored_spec: Option<&[u8]>) -> bool {
+    stored_spec.is_none_or(crate::box_runtime::stored_spec_sets_pty)
+}
+
+/// Whether a listing shows a box with a terminal: [`box_has_pty`], and
+/// also a box whose stored spec is not JSON. An attach to that box then
+/// reaches the launch, which refuses with the read error.
+fn listed_box_has_pty(stored_spec: Option<&[u8]>) -> bool {
+    stored_spec.is_none_or(|bytes| {
+        serde_json_lenient::from_slice::<serde_json_lenient::Value>(bytes).is_err()
+            || crate::box_runtime::stored_spec_sets_pty(bytes)
+    })
 }
 
 /// What a listing reads from a box's stored spec beside its record.
 #[derive(Debug, Clone)]
 pub(crate) struct ListedTraits {
-    /// See [`record_has_pty`].
+    /// See [`box_has_pty`].
     pub pty: bool,
     /// See [`stored_spec_lifetime`].
     pub lifetime: Option<String>,
@@ -1517,9 +1524,7 @@ pub(crate) fn listed_type_root(
         return Some(root.to_owned());
     }
     let spec = serde_json_lenient::from_slice::<serde_json_lenient::Value>(stored_spec?).ok()?;
-    spec_type_root(&spec, box_type)
-        .ok()
-        .map(|(_, root)| root.to_owned())
+    spec_type_root(&spec).ok().map(|(_, root)| root.to_owned())
 }
 
 /// The `box.lifetime` a box's stored spec sets, such as `until_stopped`. `None` for a box filed
@@ -1677,167 +1682,37 @@ impl std::fmt::Display for UnknownRootRefusal {
 
 impl std::error::Error for UnknownRootRefusal {}
 
-/// What a create's spec states that the creating verb does not admit. A start creates a box with
-/// a terminal. A run creates a box with no terminal that runs a command until it completes.
+/// The refusal of a create whose spec does not set `io.pty_enabled`
+///. Every later reading of the box's terminal, at a launch, an
+/// attach, a run or a resume, reads that key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VerbMismatch {
-    /// The spec does not state `io.pty_enabled`.
-    PtyUnstated,
-    /// A start's spec runs a command and sets `io.pty_enabled` to `false`.
-    RunCommand,
-    /// A start's spec sets `io.pty_enabled` to `false`.
-    NoTerminal,
-    /// A run's spec sets `io.pty_enabled` to `true`.
-    Terminal,
-    /// A run's spec runs no command.
-    NoRunCommand,
-    /// A run's spec sets `box.lifetime` to `until_stopped`.
-    UntilStopped,
-}
+pub(crate) struct PtyUnstatedRefusal;
 
-impl From<mfile::spec::VerbMismatch> for VerbMismatch {
-    fn from(mismatch: mfile::spec::VerbMismatch) -> Self {
-        use mfile::spec::VerbMismatch as M;
-        match mismatch {
-            M::RunCommand => Self::RunCommand,
-            M::NoTerminal => Self::NoTerminal,
-            M::Terminal => Self::Terminal,
-            M::NoRunCommand => Self::NoRunCommand,
-            M::UntilStopped => Self::UntilStopped,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct VerbAttributes(mfile::spec::VerbAttributes);
-
-impl VerbAttributes {
-    /// The box runs a command when `execution.exec` is set, and, for a spec with no
-    /// `[execution]`, when its root `root` implies one.
-    fn of_spec(spec: &serde_json_lenient::Value, root: &str) -> Self {
-        let runs_command = match spec.get("execution") {
-            Some(execution) => execution.get("exec").is_some_and(|exec| !exec.is_null()),
-            None => mfile::spec::implied_runs_command(root),
-        };
-        let until_stopped = spec
-            .get("box")
-            .and_then(|b| b.get("lifetime"))
-            .and_then(serde_json_lenient::Value::as_str)
-            == Some("until_stopped");
-        Self(mfile::spec::VerbAttributes {
-            pty_enabled: spec
-                .get("io")
-                .and_then(|io| io.get("pty_enabled"))
-                .and_then(serde_json_lenient::Value::as_bool),
-            runs_command,
-            lifetime: if until_stopped {
-                mfile::spec::Lifetime::UntilStopped
-            } else {
-                mfile::spec::Lifetime::UntilComplete
-            },
-        })
-    }
-
-    /// The first attribute `verb` does not admit. A spec must state `io.pty_enabled`.
-    fn mismatch(self, verb: minimald_rpc::CreatingVerb) -> Option<VerbMismatch> {
-        if self.0.pty_enabled.is_none() {
-            return Some(VerbMismatch::PtyUnstated);
-        }
-        let verb = match verb {
-            minimald_rpc::CreatingVerb::Session => mfile::spec::CreateVerb::Start,
-            minimald_rpc::CreatingVerb::Task => mfile::spec::CreateVerb::Run,
-        };
-        verb.mismatch(&self.0).map(VerbMismatch::from)
-    }
-}
-
-/// The refusal of a create whose spec's attributes the creating verb does not admit. The check
-/// reads the spec's attributes, never its type, so it holds for every box.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerbAttributeRefusal {
-    /// What the spec states that the verb does not admit.
-    pub(crate) mismatch: VerbMismatch,
-    /// The entry the spec names, when it names one.
-    pub(crate) entry: Option<String>,
-    /// Whether the other verb admits the spec.
-    pub(crate) other_verb_fits: bool,
-}
-
-impl VerbAttributeRefusal {
+impl PtyUnstatedRefusal {
     pub(crate) const EXIT_CODE: i32 = RootConstraintRefusal::EXIT_CODE;
 
-    pub(crate) fn exit_code(&self) -> i32 {
-        Self::EXIT_CODE
+    /// The refusal of `spec`, or `None` when it sets `io.pty_enabled` to
+    /// `true` or `false`.
+    fn of(spec: &serde_json_lenient::Value) -> Option<Self> {
+        spec.get("io")
+            .and_then(|io| io.get("pty_enabled"))
+            .and_then(serde_json_lenient::Value::as_bool)
+            .is_none()
+            .then_some(Self)
     }
 }
 
-impl std::fmt::Display for VerbAttributeRefusal {
+impl std::fmt::Display for PtyUnstatedRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let situation = match self.mismatch {
-            VerbMismatch::PtyUnstated => "The box spec does not set `io.pty_enabled`.",
-            VerbMismatch::RunCommand => {
-                "The box spec runs a command and sets `io.pty_enabled` to `false`. A start \
-                 creates a box that runs a command only with a terminal."
-            }
-            VerbMismatch::NoTerminal => {
-                "The box spec sets `io.pty_enabled` to `false`. \
-                 A start creates only boxes with a terminal."
-            }
-            VerbMismatch::Terminal => {
-                "The box spec sets `io.pty_enabled` to `true`. \
-                 A run creates only boxes with no terminal."
-            }
-            VerbMismatch::NoRunCommand => {
-                "The box spec runs no command. A run creates only boxes that run one."
-            }
-            VerbMismatch::UntilStopped => {
-                "The box spec sets `box.lifetime` to `until_stopped`. \
-                 A run creates only boxes whose lifetime is `until_complete`."
-            }
-        };
-        write!(f, "{situation} No box was created.")?;
-        if !self.other_verb_fits {
-            return Ok(());
-        }
-        let entry = self.entry.as_deref().unwrap_or("<entry>");
-        match self.mismatch {
-            VerbMismatch::RunCommand | VerbMismatch::NoTerminal => {
-                write!(f, " Run `min box run {entry}` to run it.")
-            }
-            VerbMismatch::Terminal | VerbMismatch::NoRunCommand | VerbMismatch::UntilStopped => {
-                write!(f, " Run `min box start {entry}` to start it.")
-            }
-            VerbMismatch::PtyUnstated => Ok(()),
-        }
+        f.write_str(
+            "The box spec does not set `io.pty_enabled` to `true` or `false`. \
+             Set it to `true` for a box with a terminal, or to `false` for a box with none. \
+             No box was created.",
+        )
     }
 }
 
-impl std::error::Error for VerbAttributeRefusal {}
-
-/// `None` when `verb` admits the spec's attributes, and when the spec names no built-in root,
-/// which [`root_constraint_refusal`] refuses.
-fn verb_attribute_refusal(
-    spec: &serde_json_lenient::Value,
-    verb: minimald_rpc::CreatingVerb,
-    verb_type: &str,
-) -> Option<VerbAttributeRefusal> {
-    use minimald_rpc::CreatingVerb;
-    let (_, root) = spec_type_root(spec, verb_type).ok()?;
-    let attributes = VerbAttributes::of_spec(spec, root);
-    let mismatch = attributes.mismatch(verb)?;
-    let other = match verb {
-        CreatingVerb::Session => CreatingVerb::Task,
-        CreatingVerb::Task => CreatingVerb::Session,
-    };
-    Some(VerbAttributeRefusal {
-        mismatch,
-        entry: spec
-            .get("entry")
-            .and_then(serde_json_lenient::Value::as_str)
-            .map(str::to_owned),
-        other_verb_fits: attributes.mismatch(other).is_none(),
-    })
-}
+impl std::error::Error for PtyUnstatedRefusal {}
 
 /// The refusal of a create whose spec's type is built on a built-in type
 /// that this release does not create boxes of.
@@ -1877,11 +1752,8 @@ impl std::error::Error for UnsupportedRootRefusal {}
 
 /// `None` when the root is supported, and when the spec names no built-in root, which
 /// [`root_constraint_refusal`] refuses.
-fn unsupported_root_refusal(
-    spec: &serde_json_lenient::Value,
-    verb_type: &str,
-) -> Option<UnsupportedRootRefusal> {
-    let (box_type, root) = spec_type_root(spec, verb_type).ok()?;
+fn unsupported_root_refusal(spec: &serde_json_lenient::Value) -> Option<UnsupportedRootRefusal> {
+    let (box_type, root) = spec_type_root(spec).ok()?;
     (!mfile::expand::is_expandable_root(root)).then_some(UnsupportedRootRefusal { box_type, root })
 }
 
@@ -1930,21 +1802,21 @@ impl ProjectionDigests {
         }
     }
 
-    fn record(&self, span: &tracing::Span, session_name: &str) {
+    fn record(&self, span: &tracing::Span, box_name: &str) {
         let client = self.client_word();
         let daemon = self.daemon.as_deref().unwrap_or("none");
         span.record("client_projection_digest", client);
         span.record("daemon_projection_digest", daemon);
         match &self.unprojected {
             Some(why) => tracing::warn!(
-                session_name,
+                session_name = box_name,
                 client_projection_digest = client,
                 daemon_projection_digest = daemon,
                 reason = %why,
                 "the daemon computed no projection digest for the box spec"
             ),
             None => tracing::info!(
-                session_name,
+                session_name = box_name,
                 client_projection_digest = client,
                 daemon_projection_digest = daemon,
                 policy = PROJECTION_POLICY_NONE,
@@ -1954,12 +1826,12 @@ impl ProjectionDigests {
     }
 }
 
-/// The client's digest from `config`, and the daemon's recomputed from `spec`. A spec that names
-/// no type is of `verb_type`.
+/// The projection digests of a create: the client's from
+/// `config`, and the daemon's recomputed from `spec`, the spec the create
+/// carries.
 fn projection_digests(
     config: &minimald_rpc::BoxConfig,
     spec: Option<&serde_json_lenient::Value>,
-    verb_type: &str,
 ) -> ProjectionDigests {
     let client = match config.client_projection_digest() {
         None => ClientDigest::Absent,
@@ -1972,7 +1844,7 @@ fn projection_digests(
             ClientDigest::Malformed
         }
     };
-    let (daemon, unprojected) = match spec.map(|s| mfile::projection::spec_digest(s, verb_type)) {
+    let (daemon, unprojected) = match spec.map(mfile::projection::spec_digest) {
         None => (None, None),
         Some(Ok(digest)) => (Some(digest), None),
         Some(Err(why)) => (None, Some(why.to_string())),
@@ -2151,9 +2023,11 @@ fn is_projection_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The spec's `box.type` and the built-in type it is built on. A built-in type is its own root,
-/// and the root of a project type is `type.root`. A spec with no `box.type` is of `verb_type`,
-/// the type the creating verb files the box under.
+/// The spec's Box Type and the built-in type it is built on: the
+/// type is `box.type`. A built-in type is its own root (Gatehouse §6.3.2),
+/// so the root of a built-in `box.type` is the type itself, and the root
+/// of a project type is `type.root`. A spec with no `box.type` has the
+/// built-in type `box`, as an entry that sets no type has.
 ///
 /// # Errors
 ///
@@ -2162,14 +2036,13 @@ fn is_projection_digest(digest: &str) -> bool {
 /// `type.root`.
 fn spec_type_root(
     spec: &serde_json_lenient::Value,
-    verb_type: &str,
 ) -> Result<(String, &'static str), UnknownRootRefusal> {
     let text =
         |v: &serde_json_lenient::Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
     let box_type = spec
         .get("box")
         .and_then(|b| b.get("type"))
-        .map_or_else(|| verb_type.to_owned(), text);
+        .map_or_else(|| boxes::UNTYPED_BOX_TYPE.to_owned(), text);
     let type_root = spec.get("type").and_then(|t| t.get("root")).map(text);
     if let Some(builtin_type) = mfile::box_types::builtin(&box_type) {
         return match type_root {
@@ -2193,13 +2066,6 @@ fn spec_type_root(
             builtin_type: None,
         }),
     }
-}
-
-/// The type the `spec` names, else `verb_type` for a create with no spec or a spec that names no
-/// type.
-fn record_box_type(spec: Option<&serde_json_lenient::Value>, verb_type: &str) -> String {
-    spec.and_then(|spec| spec_type_root(spec, verb_type).ok())
-        .map_or_else(|| verb_type.to_owned(), |(box_type, _)| box_type)
 }
 
 /// The values a constraint that is not a table admits: a list's items, or the value itself.
@@ -2251,34 +2117,28 @@ fn first_excluded(
 /// Checks a create's spec against the constraints of its type's built-in root. A flat setting is
 /// checked at its flat key and under each section that carries it.
 ///
-/// A spec with no `box.type` is of `verb_type`: the type the creating verb stamps for a create,
-/// and the record's type for a start from a stored spec ([`stored_spec_root_refusal`]).
-///
 /// # Errors
 ///
 /// [`AdmissionRootRefusal::UnknownRoot`] when the spec names a type with no built-in root, and
 /// [`AdmissionRootRefusal::Constraint`] for the first value a constraint excludes.
-fn root_constraint_refusal(
-    spec: &serde_json_lenient::Value,
-    verb_type: &str,
-) -> Result<(), AdmissionRootRefusal> {
-    let (box_type, root) =
-        spec_type_root(spec, verb_type).map_err(AdmissionRootRefusal::UnknownRoot)?;
+fn root_constraint_refusal(spec: &serde_json_lenient::Value) -> Result<(), AdmissionRootRefusal> {
+    let (box_type, root) = spec_type_root(spec).map_err(AdmissionRootRefusal::UnknownRoot)?;
     builtin_root_refusal(spec, box_type, root)
 }
 
-/// The admission check for a start from a box's stored spec. It runs
-/// [`root_constraint_refusal`] with the record's type in place of the creating verb's, so a start
-/// is refused wherever a create of that spec would be.
+/// The admission check of BOX-160 for a start from a box's stored spec
+///: `spec`, the stored spec as its caller parsed it,
+/// goes through [`root_constraint_refusal`], the check a create of the
+/// same spec meets. A start is refused wherever a create of that spec
+/// would be.
 ///
 /// # Errors
 ///
 /// Why the stored spec breaks its type's built-in root, worded for a start rather than a create.
 pub(crate) fn stored_spec_root_refusal(
     spec: &serde_json_lenient::Value,
-    record_type: &str,
 ) -> Result<(), std::io::Error> {
-    let why = match root_constraint_refusal(spec, record_type) {
+    let why = match root_constraint_refusal(spec) {
         Ok(()) => return Ok(()),
         Err(AdmissionRootRefusal::Constraint(refusal)) => format!(
             "The settings it was created with set `{key}` to `{value}`, and a {kind} \
@@ -2569,15 +2429,19 @@ fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) 
     }
 }
 
-/// The exit code of a create that admission refused, when the error carries one of the refusals
-/// above, a name that breaks a naming rule, or a host-address declaration this host cannot
-/// enforce. `None` for any other error.
+/// The exit code of a create that the admission check of BOX-160 refused:
+/// the error carries a [`RootConstraintRefusal`] or an
+/// [`UnknownRootRefusal`]. A [`PtyUnstatedRefusal`] and an
+/// [`UnsupportedRootRefusal`] give their exit codes too. So do a [`ProjectNameRefusal`], a
+/// requested name that breaks a naming rule, a host-address
+/// declaration this host cannot enforce (exit 3) and a
+/// [`TrustedCaRefusal`]. `None` for any other error.
 pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
     let inner = error.get_ref()?;
     let code = if let Some(refusal) = inner.downcast_ref::<RootConstraintRefusal>() {
         refusal.exit_code()
-    } else if let Some(refusal) = inner.downcast_ref::<VerbAttributeRefusal>() {
-        refusal.exit_code()
+    } else if inner.is::<PtyUnstatedRefusal>() {
+        PtyUnstatedRefusal::EXIT_CODE
     } else if let Some(refusal) = inner.downcast_ref::<UnsupportedRootRefusal>() {
         refusal.exit_code()
     } else if inner.is::<ProjectNameRefusal>() {
@@ -2611,71 +2475,71 @@ enum ManagerMessage {
     GetRecord(BoxKeyPredicate, Responder<Option<boxes::Record>>),
     /// The retained box's on-disk object, so an events read runs off the mainloop. `None` for an
     /// id no retained record names.
-    EventsSource(SessionId, Responder<Option<boxes::store::DiskBox>>),
+    EventsSource(BoxId, Responder<Option<boxes::store::DiskBox>>),
     /// The record and the on-disk object of the box `id`, read under one teardown check. `None`
     /// for an id no record names, and for a box being torn down, as for
     /// [`GetRecord`](Self::GetRecord). It never starts an actor.
     EndedSource(
-        SessionId,
+        BoxId,
         Responder<Option<(boxes::Record, boxes::store::DiskBox)>>,
     ),
-    GetSession(BoxKeyPredicate, Responder<Option<BoxHandle>>),
-    /// The handle of the session's live actor, if it has one. Unlike
-    /// [`GetSession`](Self::GetSession) it never starts an actor, so a stopped box stays without
+    GetBox(BoxKeyPredicate, Responder<Option<BoxHandle>>),
+    /// The handle of the box's live actor, if it has one. Unlike
+    /// [`GetBox`](Self::GetBox) it never starts an actor, so a stopped box stays without
     /// one. Linux only, like the publish-move receiver that asks it. On macOS minimald runs
     /// inside the Linux guest.
     #[cfg(target_os = "linux")]
-    GetRunning(SessionId, Responder<Option<BoxHandle>>),
-    /// Snapshot a running session's terminal screen. It never starts an actor, and a session
+    GetRunning(BoxId, Responder<Option<BoxHandle>>),
+    /// Snapshot a running session's terminal screen. It never starts an actor, and a box
     /// with no live host answers `None`.
     GetScreen(
         BoxKeyPredicate,
         Responder<Option<minimald_rpc::ScreenSnapshot>>,
     ),
-    /// Read a session's persisted composition snapshot. It never starts an actor, so inspecting
-    /// a stopped session leaves it stopped.
+    /// Read a box's persisted composition snapshot. It never starts an actor, so inspecting
+    /// a stopped box leaves it stopped.
     GetComposition(
         BoxKeyPredicate,
         Responder<Option<boxes::core::compose::Composition>>,
     ),
-    /// How many session actors are live. Test-only, so a test can check that a read started no
+    /// How many box actors are live. Test-only, so a test can check that a read started no
     /// actor.
     #[cfg(test)]
     RunningCount(Responder<usize>),
-    /// The ids of the live session actors, in the order the `running` map holds them. Test-only.
+    /// The ids of the live box actors, in the order the `running` map holds them. Test-only.
     #[cfg(test)]
-    RunningIds(Responder<Vec<SessionId>>),
+    RunningIds(Responder<Vec<BoxId>>),
     CreateSession(Box<CreateSessionMsg>),
     CreateBox(Box<CreateBoxMsg>),
-    /// Destroy a session. With `true`, only if it has not finished activating (`None` when it
+    /// Destroy a box. With `true`, only if it has not finished activating (`None` when it
     /// was kept).
-    DeleteSession(SessionId, bool, Responder<Option<Vec<String>>>),
+    DeleteBox(BoxId, bool, Responder<Option<Vec<String>>>),
     /// Reap the box `id` only if its record is `stopped` or `exited` and no resume of it is in
     /// flight. Otherwise it refuses and leaves the box as it is. A reap otherwise runs the box's
     /// `on_destroy` hooks and releases its address and name like a destroy.
-    ReapEnded(SessionId, Responder<ReapEnd>),
+    ReapEnded(BoxId, Responder<ReapEnd>),
     /// Releases the name row of a reaped box, if its teardown left it, and registers the row for
     /// the next retained box with the name. The successor is picked here, among the boxes not
     /// being removed. A no-op for the successor when another box took the row since, or when a
     /// resume of a box with that name is in flight.
     #[cfg(target_os = "linux")]
-    HandOverName(NameHandOver, Responder<Option<SessionId>>),
+    HandOverName(NameHandOver, Responder<Option<BoxId>>),
     Shutdown(bool, Responder<Result<(), ()>>),
     /// Bring up the actor of every `Active` record whose box owns a name, so a restarted daemon
-    /// routes the names of the sessions it restored. Answers with how many actors it started.
+    /// routes the names of the boxes it restored. Answers with how many actors it started.
     #[cfg(target_os = "linux")]
     ResumeActive(Responder<usize>),
     /// The box, other than the one named by the id, that holds the name a resume asks for, or
     /// `None`. A `None` claims the name for the id until [`Self::ReleaseNameClaim`]. Read from the
     /// store and the claims alone, so it never waits on an actor.
-    RunningNameHolder(SessionId, String, Responder<Option<NameHolder>>),
+    RunningNameHolder(BoxId, String, Responder<Option<NameHolder>>),
     /// Fire-and-forget: drop the name claim of a resume that ended. A no-op for an id with no
     /// claim.
-    ReleaseNameClaim(SessionId),
-    /// Fire-and-forget: drop the `running` entry for a session whose actor terminated on its own.
+    ReleaseNameClaim(BoxId),
+    /// Fire-and-forget: drop the `running` entry for a box whose actor terminated on its own.
     /// A no-op for an id already removed. Ids are never reused, so a stale evict cannot remove a
     /// fresh actor.
-    Evict(SessionId),
+    Evict(BoxId),
 }
 
 impl ManagerMessage {
@@ -2688,7 +2552,7 @@ impl ManagerMessage {
             Self::GetRecord(..) => "GetRecord",
             Self::EventsSource(..) => "EventsSource",
             Self::EndedSource(..) => "EndedSource",
-            Self::GetSession(..) => "GetSession",
+            Self::GetBox(..) => "GetSession",
             #[cfg(target_os = "linux")]
             Self::GetRunning(..) => "GetRunning",
             Self::GetScreen(..) => "GetScreen",
@@ -2700,7 +2564,7 @@ impl ManagerMessage {
             Self::CreateSession(..) => "CreateSession",
             // Traces and the trace tests see one span kind for every create.
             Self::CreateBox(..) => "CreateSession",
-            Self::DeleteSession(..) => "DeleteSession",
+            Self::DeleteBox(..) => "DeleteSession",
             Self::ReapEnded(..) => "ReapEnded",
             #[cfg(target_os = "linux")]
             Self::HandOverName(..) => "HandOverName",
@@ -2717,26 +2581,26 @@ impl ManagerMessage {
 /// Routes session operations to per-session [`BoxActor`] actors, spawning them as needed.
 #[derive(Debug)]
 pub struct BoxManager {
-    /// Cancelled once a shutdown proceeds, before any session is stopped.
+    /// Cancelled once a shutdown proceeds, before any box is stopped.
     /// Shared with every [`BoxManagerHandle`], so a command the shutdown ends
     /// can tell (see [`BoxManagerHandle::is_shutting_down`]).
     in_shutdown: CancellationToken,
     receiver: crate::traced::Receiver<ManagerMessage>,
     /// The live session actors, keyed by box id. A box id is a `UUIDv7` and orders by its bytes,
     /// so the map iterates in creation order, which is the order shutdown stops them in.
-    running: BTreeMap<SessionId, BoxHandle>,
-    /// Sessions whose teardown runs on a task of its own (`DeleteSession`):
+    running: BTreeMap<BoxId, BoxHandle>,
+    /// Sessions whose teardown runs on a task of its own (`DeleteBox`):
     /// out of `running`, their record on disk until the task deletes it. The
     /// resolver reads such a session as gone, so an attach, a listing's
     /// bring-up or a second destroy in that window starts no second actor and
     /// runs no `on_destroy` hook twice. A task removes its id as it ends.
-    tearing_down: Arc<std::sync::Mutex<BTreeSet<SessionId>>>,
+    tearing_down: Arc<std::sync::Mutex<BTreeSet<BoxId>>>,
     /// The names that resumes in flight claimed, keyed by the resuming box.
     /// Each box has its own actor, so two stopped boxes that
     /// share a name can resume at once. The name check claims the name, and
     /// a later check for that name finds the claim, so at most one of them
     /// writes `running`. The resume releases its claim when it ends.
-    name_claims: BTreeMap<SessionId, String>,
+    name_claims: BTreeMap<BoxId, String>,
     /// The teardown tasks, joined by `Shutdown` before the state volume is
     /// quiesced: a hook still running or a record delete still in flight
     /// would otherwise race the unmount.
@@ -2746,8 +2610,8 @@ pub struct BoxManager {
     /// A weak handle to this manager, for downstream actors that send it operations.
     weak_self: WeakBoxManagerHandle,
 
-    /// Daemon-scoped mctx state cloned into each session actor. The caller keeps its own handle
-    /// for housekeeping that runs outside any session.
+    /// Daemon-scoped mctx state cloned into each box actor. The caller keeps its own handle
+    /// for housekeeping that runs outside any box.
     daemon_ctx: Arc<mctx::DaemonContext>,
 
     minimal_state_dir: DaemonAbsPath,
@@ -2779,7 +2643,7 @@ pub struct BoxManager {
 }
 
 impl BoxManager {
-    /// Launches a sessions manager managing sessions in
+    /// Launches a box manager managing boxes in
     /// the given minimal state dir. `home` is where it looks for the
     /// node-local proxy's published identity.
     pub async fn init(
@@ -2883,7 +2747,7 @@ impl BoxManager {
         let (hostnames, loopback) = {
             // The sweep's race guard reads this stamp: a grant another daemon on this host makes
             // after it is never this sweep's to free, even if the liveness snapshot below predates
-            // that grant's session.
+            // that grant's box.
             let daemon_start = crate::net::dns::unix_now_secs();
             let switch = net_switch.lock().await;
             let transport = switch.transport();
@@ -2945,7 +2809,7 @@ impl BoxManager {
             // The record lives under the state root every daemon instance on this host shares. An
             // unreadable record withholds grants, and an absent range grants nothing.
             let book = crate::net::dns::LoopbackLeaseBook::open(&minimal_state_dir, verdict)?;
-            let swept = book.release_dead_boxes(&live_session_ids(&store).await?, daemon_start);
+            let swept = book.release_dead_boxes(&live_box_ids(&store).await?, daemon_start);
             if !swept.is_empty() {
                 tracing::info!(
                     addresses = ?swept,
@@ -2973,7 +2837,7 @@ impl BoxManager {
                 // that frees dead boxes' lines. It holds only `Arc`s, so a daemon that shuts down
                 // mid-walk leaves it to land on a closed book, where grants withhold.
                 //
-                // The walk blocks on the book's flock and the registry's std `RwLock`, as a session
+                // The walk blocks on the book's flock and the registry's std `RwLock`, as a box
                 // actor's `lease_loopback_address` does on the same runtime. Both are bounded by
                 // short critical sections, and `spawn_blocking` would not shorten the wait.
                 //
@@ -3019,8 +2883,8 @@ impl BoxManager {
         };
         let weak_self = handle.downgrade();
         // Each shared-address port the registry hands to a new holder is passed to that box's
-        // session, which binds the port's forward if the box is running. This runs off the
-        // registry's lock and off the session that made the hand-over, which may be the destroyed
+        // box, which binds the port's forward if the box is running. This runs off the
+        // registry's lock and off the box that made the hand-over, which may be the destroyed
         // holder this manager is still waiting on.
         #[cfg(target_os = "linux")]
         {
@@ -3056,9 +2920,7 @@ impl BoxManager {
                     );
                     crate::exec::adopt_trace(&span, caller.or(lifetime));
                     let bind = async {
-                        let holder = manager
-                            .get_session(BoxKeyPredicate::Id(hand_over.holder))
-                            .await;
+                        let holder = manager.get_box(BoxKeyPredicate::Id(hand_over.holder)).await;
                         if let Ok(Some(holder)) = holder {
                             holder
                                 .bind_handed_port(hand_over.address, hand_over.port)
@@ -3072,7 +2934,7 @@ impl BoxManager {
             let serve = tracing::Instrument::instrument(serve, lifelong);
             root.in_scope(|| crate::traced::spawn(serve));
         }
-        // Each move of a box's publish is passed to that box's session, which binds its declared
+        // Each move of a box's publish is passed to that box's box, which binds its declared
         // ports at the new address and moves the forwards its `min net expose` bound at the old
         // one. Only a live actor is asked. The landing moves stopped boxes too, and a box with no
         // actor has no forward to move, so its next attach binds at the new address.
@@ -3107,7 +2969,7 @@ impl BoxManager {
                     );
                     crate::exec::adopt_trace(&span, caller.or(lifetime));
                     let rebind = async {
-                        if let Ok(Some(holder)) = manager.running_session(moved.holder).await {
+                        if let Ok(Some(holder)) = manager.running_box(moved.holder).await {
                             let ports = moved.hand_overs.iter().map(|hand_over| hand_over.port);
                             holder
                                 .publish_moved(moved.from, moved.to, ports.collect())
@@ -3313,7 +3175,7 @@ impl RangeWalk {
             crate::net::dns::LoopbackGrant::Granted(address) => address,
             crate::net::dns::LoopbackGrant::RecordUnavailable => {
                 // A daemon that went down mid-walk has closed its book, and the manager stops every
-                // session before it closes, so nothing is left to publish an interim for. An
+                // box before it closes, so nothing is left to publish an interim for. An
                 // unreadable record lands here too. Neither says anything about the host's range.
                 tracing::debug!(
                     grant = ?crate::net::dns::LoopbackGrant::RecordUnavailable,
@@ -3403,8 +3265,8 @@ impl RangeWalk {
 /// and otherwise a grant the answerer just leased.
 #[cfg(target_os = "linux")]
 pub(crate) struct InterimUpgrade {
-    /// The session whose box the move re-publishes.
-    pub(crate) session: SessionId,
+    /// The box the move re-publishes.
+    pub(crate) box_id: BoxId,
     /// The box name the move re-registers.
     pub(crate) name: String,
     /// The ports the box's declaration publishes.
@@ -3456,9 +3318,9 @@ fn land_range_verdict(
         crate::net::dns::RangeVerdict::Absent => {
             // One registry lock across the sweep, so no answer reads a half-moved table.
             let mut reg = registry.write().expect("hostname registry lock poisoned");
-            for (session, name, from, ports) in reg.own_publishes_in_reserved_range() {
+            for (box_id, name, from, ports) in reg.own_publishes_in_reserved_range() {
                 tracing::warn!(
-                    session_id = %session,
+                    session_id = %box_id,
                     session_name = &name,
                     from = %from,
                     to = %Ipv4Addr::LOCALHOST,
@@ -3468,8 +3330,8 @@ fn land_range_verdict(
                      publish — name and route with it — moves to the \
                      127.0.0.1 interim",
                 );
-                reg.publish_own_address(session, &name, Ipv4Addr::LOCALHOST, ports.clone());
-                reg.register_own_ip(session, &name, ports);
+                reg.publish_own_address(box_id, &name, Ipv4Addr::LOCALHOST, ports.clone());
+                reg.register_own_ip(box_id, &name, ports);
             }
             // The node's lease stays in the book, so the next present landing grants the same
             // address back.
@@ -3518,7 +3380,7 @@ pub(crate) fn draw_interim_upgrades(
         if let Some(hand) = publish.hand {
             if book.vouches_for(hand) {
                 drawn.push(InterimUpgrade {
-                    session: publish.session,
+                    box_id: publish.box_id,
                     name: publish.name,
                     ports: publish.ports,
                     address: hand,
@@ -3528,17 +3390,17 @@ pub(crate) fn draw_interim_upgrades(
             continue;
         }
         match book.grant(crate::net::dns::LeaseNamespace::Box {
-            session: publish.session,
+            box_id: publish.box_id,
         }) {
             crate::net::dns::LoopbackGrant::Granted(address) => drawn.push(InterimUpgrade {
-                session: publish.session,
+                box_id: publish.box_id,
                 name: publish.name,
                 ports: publish.ports,
                 address,
                 hand: false,
             }),
             granted => tracing::warn!(
-                session_id = %publish.session,
+                session_id = %publish.box_id,
                 session_name = &publish.name,
                 grant = ?granted,
                 action = "loopback-lease-withheld",
@@ -3552,7 +3414,7 @@ pub(crate) fn draw_interim_upgrades(
 
 /// The present landing's second half: re-publish one drawn box at the address it was drawn, under
 /// the write lock, and only if the box still exists. The draw ran outside every registry lock, so
-/// the box may have been destroyed, its name taken over by a rename or a later session, or its
+/// the box may have been destroyed, its name taken over by a rename or a later box, or its
 /// publish moved off the interim by its own next registration. Names are first-writer-owned, so
 /// any of those means the move publishes nothing. Returns `true` when the move was made and
 /// `false` when it was discarded.
@@ -3570,7 +3432,7 @@ pub(crate) fn draw_interim_upgrades(
 /// address.
 ///
 /// The re-check is a runtime one because the landing runs on the walk's own spawned task, not
-/// through the manager's mailbox or a session actor's, so a destroy can land anywhere between the
+/// through the manager's mailbox or a box actor's, so a destroy can land anywhere between the
 /// draw and this apply.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_interim_upgrade(
@@ -3582,14 +3444,14 @@ pub(crate) fn apply_interim_upgrade(
     // no other registration can slip between the check and the publish.
     let (applied, publish_gone) = {
         let mut reg = registry.write().expect("hostname registry lock poisoned");
-        let standing = reg.published_own_address(upgrade.session);
-        let box_still_exists = reg.name_held_by(upgrade.session, &upgrade.name)
+        let standing = reg.published_own_address(upgrade.box_id);
+        let box_still_exists = reg.name_held_by(upgrade.box_id, &upgrade.name)
             && standing == Some(Ipv4Addr::LOCALHOST);
         let applied = if !box_still_exists {
             false
         } else {
             tracing::warn!(
-                session_id = %upgrade.session,
+                session_id = %upgrade.box_id,
                 session_name = &upgrade.name,
                 from = %Ipv4Addr::LOCALHOST,
                 to = %upgrade.address,
@@ -3599,15 +3461,15 @@ pub(crate) fn apply_interim_upgrade(
                  own hand for a handed box, a grant the answerer leased it"
             );
             reg.publish_own_address(
-                upgrade.session,
+                upgrade.box_id,
                 &upgrade.name,
                 upgrade.address,
                 upgrade.ports.clone(),
             );
-            reg.register_own_ip(upgrade.session, &upgrade.name, upgrade.ports.clone());
+            reg.register_own_ip(upgrade.box_id, &upgrade.name, upgrade.ports.clone());
             // A running box bound its forwards at the interim, so its actor binds each port again
             // at the new address and moves the ports its `min net expose` published.
-            reg.hand_over_moved_publish(upgrade.session, Ipv4Addr::LOCALHOST);
+            reg.hand_over_moved_publish(upgrade.box_id, Ipv4Addr::LOCALHOST);
             true
         };
         (applied, standing.is_none())
@@ -3621,11 +3483,11 @@ pub(crate) fn apply_interim_upgrade(
         None
     } else {
         book.release(crate::net::dns::LeaseNamespace::Box {
-            session: upgrade.session,
+            box_id: upgrade.box_id,
         })
     };
     tracing::warn!(
-        session_id = %upgrade.session,
+        session_id = %upgrade.box_id,
         session_name = &upgrade.name,
         from = %Ipv4Addr::LOCALHOST,
         to = %upgrade.address,
@@ -3638,14 +3500,14 @@ pub(crate) fn apply_interim_upgrade(
     false
 }
 
-/// The ids of every session record the store holds. The store lives under the shared state root,
+/// The ids of every box record the store holds. The store lives under the shared state root,
 /// so every daemon on the host reads the same set. A grant is therefore dead exactly when its
-/// session is gone from the store ([`crate::net::dns::LoopbackLeaseBook::release_dead_boxes`]),
+/// box is gone from the store ([`crate::net::dns::LoopbackLeaseBook::release_dead_boxes`]),
 /// however many daemons are running.
 #[cfg(target_os = "linux")]
-async fn live_session_ids(
+async fn live_box_ids(
     store: &crate::store::StoreHandle,
-) -> Result<BTreeSet<SessionId>, std::io::Error> {
+) -> Result<BTreeSet<BoxId>, std::io::Error> {
     let mut live = BTreeSet::new();
     for handle in store.handles().await? {
         live.insert(*handle.id());
@@ -3708,7 +3570,7 @@ async fn reap_unresumable_records(
 /// `PR_SET_PDEATHSIG`), so a starting daemon finds no process in any box. A record marked to end
 /// with its run is left to the resume, which destroys it.
 ///
-/// [`BoxManager::init`] calls this before [`BoxManager::resume_active_sessions`], so that resume
+/// [`BoxManager::init`] calls this before [`BoxManager::resume_active_boxes`], so that resume
 /// finds no orphaned `running` record to bring back.
 pub(crate) async fn stop_orphaned_running_records(
     store: &crate::store::StoreHandle,
@@ -3762,7 +3624,7 @@ pub(crate) struct NameHolder {
     /// The name the box answers to.
     pub(crate) name: String,
     /// The box's id.
-    pub(crate) id: SessionId,
+    pub(crate) id: BoxId,
     /// `true` when the box does not run yet, and its own resume claimed the
     /// name. `false` when its record reads `running`.
     pub(crate) resuming: bool,
@@ -3781,7 +3643,7 @@ impl BoxManagerHandle {
     /// `ConnectionRefused` while the daemon shuts down, or the store's error.
     pub(crate) async fn running_name_holder(
         &self,
-        id: SessionId,
+        id: BoxId,
         name: String,
     ) -> Result<Option<NameHolder>, BoxManagerError> {
         if self.in_shutdown.is_cancelled() {
@@ -3806,7 +3668,7 @@ impl BoxManagerHandle {
 
     /// Drops the name claim that [`Self::running_name_holder`] made for `id`.
     /// A no-op when `id` holds no claim or the manager is gone.
-    pub(crate) async fn release_name_claim(&self, id: SessionId) {
+    pub(crate) async fn release_name_claim(&self, id: BoxId) {
         // A send error means the manager is gone, and its claims with it.
         let _ = self.sender.send(ManagerMessage::ReleaseNameClaim(id)).await;
     }
@@ -3821,11 +3683,7 @@ impl BoxManagerHandle {
     /// `NotFound` for an id no record names, `InvalidInput` for a box still being
     /// created or already stopped, `ConnectionRefused` while the daemon shuts down, or
     /// the error the stop itself ended on.
-    pub async fn stop_box(
-        &self,
-        id: SessionId,
-        force: bool,
-    ) -> Result<StopAnswer, BoxManagerError> {
+    pub async fn stop_box(&self, id: BoxId, force: bool) -> Result<StopAnswer, BoxManagerError> {
         self.stop_box_answer(id, force, crate::box_actor::STOP_GRACE)
             .await
     }
@@ -3837,7 +3695,7 @@ impl BoxManagerHandle {
     #[cfg(test)]
     pub(crate) async fn stop_box_with_grace(
         &self,
-        id: SessionId,
+        id: BoxId,
         force: bool,
         grace: std::time::Duration,
     ) -> Result<boxes::core::record::StopEnding, BoxManagerError> {
@@ -3857,7 +3715,7 @@ impl BoxManagerHandle {
     /// records `outcome` as `stopped` or `already_exited`.
     pub(crate) async fn stop_box_answer(
         &self,
-        id: SessionId,
+        id: BoxId,
         force: bool,
         grace: std::time::Duration,
     ) -> Result<StopAnswer, BoxManagerError> {
@@ -3880,7 +3738,7 @@ impl BoxManagerHandle {
 
     async fn stop_box_answer_inner(
         &self,
-        id: SessionId,
+        id: BoxId,
         force: bool,
         grace: std::time::Duration,
     ) -> Result<StopAnswer, BoxManagerError> {
@@ -3959,15 +3817,15 @@ impl BoxManagerHandle {
         #[cfg(test)]
         stop_dispatch_seam::reached(id).await;
         tracing::info!(session_id = %id, force, "stop: dispatching to the session");
-        let session = self.get_session(BoxKeyPredicate::Id(id)).await;
+        let box_handle = self.get_box(BoxKeyPredicate::Id(id)).await;
         // The entrypoint can return between the read above and here, and its actor then ends the
         // box as `exited`. A handle given out after that is a fresh actor with no host, whose stop
         // would write a second ending over the first. Reading the record again keeps the first.
         if let Some(answer) = self.ended_while_stopping(id).await {
             return Ok(answer);
         }
-        let session = session?.ok_or_else(unknown)?;
-        match session.stop_box(force, grace).await {
+        let box_handle = box_handle?.ok_or_else(unknown)?;
+        match box_handle.stop_box(force, grace).await {
             Ok(ending) => {
                 tracing::info!(
                     session_id = %id,
@@ -3987,7 +3845,7 @@ impl BoxManagerHandle {
 
     /// The answer for a stop of `id` when the record says the box already ended. `None` while the
     /// box still runs, or when the record cannot be read.
-    async fn ended_while_stopping(&self, id: SessionId) -> Option<StopAnswer> {
+    async fn ended_while_stopping(&self, id: BoxId) -> Option<StopAnswer> {
         let record = self.get_record(BoxKeyPredicate::Id(id)).await.ok()??;
         let answer = match record.state().ok()? {
             boxes::core::record::RecordState::Stopped(ending) => StopAnswer::Stopped(ending),
@@ -4025,7 +3883,7 @@ impl BoxManagerHandle {
     /// the daemon shuts down. The start's error when the start failed.
     pub(crate) async fn resume_detached(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<bool, crate::box_actor::AttachError> {
         use crate::box_actor::AttachError;
 
@@ -4053,7 +3911,7 @@ impl BoxManagerHandle {
         let username = record.username.clone().unwrap_or_else(|| "user".into());
         tracing::info!(box_id = %id, "resume: dispatching a detached resume to the box");
         let box_handle = self
-            .get_session(BoxKeyPredicate::Id(id))
+            .get_box(BoxKeyPredicate::Id(id))
             .await
             .map_err(AttachError::LoadoutFailed)?
             .ok_or_else(unknown)?;
@@ -4070,7 +3928,7 @@ impl BoxManagerHandle {
     /// the box as it was. [`RestartError::Failed`] with `NotFound` for an id
     /// no record names, `ConnectionRefused` while the daemon shuts down, or
     /// the error the start ended on, which leaves the box `stopped`.
-    pub(crate) async fn restart_box(&self, id: SessionId) -> Result<bool, RestartError> {
+    pub(crate) async fn restart_box(&self, id: BoxId) -> Result<bool, RestartError> {
         self.restart_box_with_grace(id, crate::box_actor::STOP_GRACE)
             .await
     }
@@ -4080,7 +3938,7 @@ impl BoxManagerHandle {
     /// checks, the stop and the start in its message loop.
     pub(crate) async fn restart_box_with_grace(
         &self,
-        id: SessionId,
+        id: BoxId,
         grace: std::time::Duration,
     ) -> Result<bool, RestartError> {
         if self.in_shutdown.is_cancelled() {
@@ -4106,28 +3964,25 @@ impl BoxManagerHandle {
             .ok_or_else(unknown)?;
         let username = record.username.clone().unwrap_or_else(|| "user".into());
         tracing::info!(session_id = %id, "restart: dispatching to the session");
-        let session = self
-            .get_session(BoxKeyPredicate::Id(id))
+        let box_handle = self
+            .get_box(BoxKeyPredicate::Id(id))
             .await
             .map_err(RestartError::Failed)?
             .ok_or_else(unknown)?;
-        session.restart_box(username, grace).await
+        box_handle.restart_box(username, grace).await
     }
 
     /// The state and directories of the box `id` when the box is stopped
     /// or exited, read from the store with no actor started.
     /// Answers `None` for an id no record names, for a box being torn
     /// down, and for a box that is not ended: that box has, or can get,
-    /// an actor through [`Self::get_session`].
+    /// an actor through [`Self::get_box`].
     ///
     /// # Errors
     ///
     /// A store error, or `InvalidData` for a record whose state this
     /// build cannot read.
-    pub(crate) async fn ended_box(
-        &self,
-        id: SessionId,
-    ) -> Result<Option<EndedBox>, BoxManagerError> {
+    pub(crate) async fn ended_box(&self, id: BoxId) -> Result<Option<EndedBox>, BoxManagerError> {
         // One manager message reads both, so a delete cannot start between the two reads.
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
@@ -4172,17 +4027,17 @@ pub(crate) mod stop_dispatch_seam {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use boxes::SessionId;
+    use boxes::BoxId;
     use tokio::sync::oneshot;
 
     type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-    static PAUSED: Mutex<Option<HashMap<SessionId, Pause>>> = Mutex::new(None);
+    static PAUSED: Mutex<Option<HashMap<BoxId, Pause>>> = Mutex::new(None);
 
     /// Pauses the next stop of `id` at its dispatch. Answers a receiver
     /// that fires when the stop reaches the pause, and the sender that
     /// releases it.
-    pub(crate) fn pause(id: SessionId) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(crate) fn pause(id: BoxId) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (reached_tx, reached_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         PAUSED
@@ -4194,7 +4049,7 @@ pub(crate) mod stop_dispatch_seam {
     }
 
     /// Waits here when a test paused the stop of `id`.
-    pub(super) async fn reached(id: SessionId) {
+    pub(super) async fn reached(id: BoxId) {
         let paused = PAUSED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4250,9 +4105,9 @@ pub(crate) struct EndedBox {
 /// Per-session deadline for the host probes behind [`ManagerMessage::List`] and
 /// [`ManagerMessage::GetScreen`].
 ///
-/// The manager's mainloop is serial and is the entry point for every session RPC, so it must never
-/// wait on a session without a bound. A session that misses the deadline reports no `attrs` and no
-/// screen, as a session with no running host does. It equals the session actor's bound on the same
+/// The manager's mainloop is serial and is the entry point for every box RPC, so it must never
+/// wait on a box without a bound. A box that misses the deadline reports no `attrs` and no
+/// screen, as a box with no running host does. It equals the box actor's bound on the same
 /// probes so the two hops cannot drift apart.
 const HOST_PROBE_TIMEOUT: std::time::Duration = crate::box_actor::HOST_PROBE_TIMEOUT;
 
@@ -4280,11 +4135,11 @@ impl BoxManager {
     /// Resolves the predicate to a live session actor, spawning one from the on-disk record if the
     /// session is known but not running.
     ///
-    /// The store is consulted before the running map so a session mid-self-teardown (its actor
+    /// The store is consulted before the running map so a box mid-self-teardown (its actor
     /// deleted the record but has not been evicted yet) resolves to `None` rather than a dying
     /// handle. Record status does not gate resolution: a `Pending` record is brought up without its
     /// lost compose state as an unconfigured `Draft`.
-    async fn resolve_session(
+    async fn resolve_box(
         &mut self,
         pred: BoxKeyPredicate,
     ) -> Result<Option<BoxHandle>, BoxManagerError> {
@@ -4297,35 +4152,35 @@ impl BoxManager {
         let Some(handle) = self.store.find(pred.into()).await? else {
             return Ok(None);
         };
-        let session_id = *handle.id();
+        let box_id = *handle.id();
         // The record outlives the actor by the length of its teardown task, and a session in that
         // window is gone. This is checked before `running` because a cleanup destroy leaves its
-        // actor there while it decides whether to keep the session, and a handle given out
+        // actor there while it decides whether to keep the box, and a handle given out
         // meanwhile would queue behind that destroy.
         if self
             .tearing_down
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&session_id)
+            .contains(&box_id)
         {
             return Ok(None);
         }
-        if let Some(h) = self.running.get(&session_id) {
+        if let Some(h) = self.running.get(&box_id) {
             return Ok(Some(h.clone()));
         }
         // The find above is an await, so a teardown can delete the record and leave the
         // tearing-down set before the check that follows it. The actor then fails to read a record
-        // that is gone, which is "no such session", not an error.
-        let h = match BoxActor::run(self.session_config(handle)).await {
+        // that is gone, which is "no such box", not an error.
+        let h = match BoxActor::run(self.box_config(handle)).await {
             Ok(h) => h,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        self.running.insert(session_id, h.clone());
+        self.running.insert(box_id, h.clone());
         Ok(Some(h))
     }
 
-    /// Whether the session that answers to `name` is in the tearing-down set. `None` when no
+    /// Whether the box that answers to `name` is in the tearing-down set. `None` when no
     /// record answers to it any more. A store error reads as `Some(false)`.
     async fn name_is_being_destroyed(&self, name: &str) -> Option<bool> {
         match self
@@ -4349,9 +4204,9 @@ impl BoxManager {
     ///
     /// [`BoxManager::init`] already set each record whose processes are gone to `stopped`, so this
     /// resume skips it. What it still finds `Active` is a record whose box is still live, plus a
-    /// run's box, which it destroys. A session's name is registered when its actor starts
+    /// run's box, which it destroys. A box's name is registered when its actor starts
     /// ([`BoxActor::run`]), and otherwise an actor starts only when an RPC first names the
-    /// session, so until then the name of an active session answers NXDOMAIN and the proxy has no
+    /// session, so until then the name of an active box answers NXDOMAIN and the proxy has no
     /// route for it.
     ///
     /// A resumed box with an own address its VM handed it (`record.box_addresses`) also gets its
@@ -4365,13 +4220,13 @@ impl BoxManager {
     ///
     /// A record whose box name is already routed for another session is not resumed, because
     /// [`crate::net::dns::HostnameRegistry`] lets the later registration take the route over and a
-    /// restart must not move a name between sessions. The check keys on the session id, since two
-    /// restored sessions can share one registry name (two unnamed sessions whose project
+    /// restart must not move a name between boxes. The check keys on the box id, since two
+    /// restored boxes can share one registry name (two unnamed boxes whose project
     /// directories share a basename), a pair the store's name-uniqueness check never sees. That
     /// record keeps the lazy path. A record that cannot be read, or whose actor fails to start, is
     /// logged and skipped.
     #[cfg(target_os = "linux")]
-    async fn resume_active_sessions(&mut self) -> Result<usize, BoxManagerError> {
+    async fn resume_active_boxes(&mut self) -> Result<usize, BoxManagerError> {
         if self.in_shutdown.is_cancelled() {
             return Ok(0);
         }
@@ -4383,14 +4238,14 @@ impl BoxManager {
         let mut handles = self.store.handles().await?;
         handles.sort_by_key(|handle| *handle.id());
         for handle in handles {
-            let session_id = *handle.id();
+            let box_id = *handle.id();
             // A session being torn down has a record that outlives its actor.
-            if self.running.contains_key(&session_id)
+            if self.running.contains_key(&box_id)
                 || self
                     .tearing_down
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(&session_id)
+                    .contains(&box_id)
             {
                 continue;
             }
@@ -4398,7 +4253,7 @@ impl BoxManager {
                 Ok(record) => record,
                 Err(error) => {
                     tracing::warn!(
-                        session_id = %session_id,
+                        session_id = %box_id,
                         %error,
                         "resume: could not read the session record; its name stays \
                          unregistered until an RPC names the session",
@@ -4415,24 +4270,24 @@ impl BoxManager {
             // name another box routes. The hooks run off the manager's message handling because
             // each can take up to its timeout. The actor stays in `running` until they end, so an
             // RPC naming the box in that window, such as the surviving run client's
-            // `DeleteSession`, reaches this actor rather than bringing up a second one.
+            // `DeleteBox`, reaches this actor rather than bringing up a second one.
             //
             // TODO: a restart should set a run's orphaned `running` record to `stopped` and keep
             // it, as `stop_orphaned_running_records` does for every other box, not destroy it.
             if record.ends_with_run {
                 tracing::info!(
-                    session_id = %session_id,
+                    session_id = %box_id,
                     session_name = record.name.as_deref().unwrap_or("<anonymous>"),
                     "resume: destroying a run's box instead of resuming it \
                      (its run ended with the daemon)",
                 );
-                let actor = self.start_box_teardown(session_id, &handle, false).await;
+                let actor = self.start_box_teardown(box_id, &handle, false).await;
                 let manager = self.weak_self.clone();
                 crate::traced::spawn_detached(
                     tracing::info_span!(
                         parent: None,
                         "resume_run_owned_teardown",
-                        session_id = %session_id
+                        session_id = %box_id
                     ),
                     async move {
                         match Self::finish_box_teardown(actor, handle).await {
@@ -4446,11 +4301,11 @@ impl BoxManager {
                                 }
                                 // A manager-initiated teardown does not evict itself.
                                 if let Some(manager) = manager.upgrade() {
-                                    manager.evict(session_id).await;
+                                    manager.evict(box_id).await;
                                 }
                             }
                             // The destroy ended the actor, but its record is still on disk. The
-                            // closed actor stays in `running`, so a later `DeleteSession` reaches
+                            // closed actor stays in `running`, so a later `DeleteBox` reaches
                             // it, its destroy answers `Ok` with no hooks run, and the fallback
                             // record delete removes the record. Evicting the actor or spawning a
                             // second teardown would let that delete bring up a fresh actor that
@@ -4480,10 +4335,10 @@ impl BoxManager {
                 .hostnames
                 .read()
                 .expect("hostname registry lock poisoned")
-                .hostname_held_by_another(session_id, &name)
+                .hostname_held_by_another(box_id, &name)
             {
                 tracing::warn!(
-                    session_id = %session_id,
+                    session_id = %box_id,
                     session_name = &name,
                     owner,
                     action = "hostname-collision",
@@ -4492,8 +4347,8 @@ impl BoxManager {
                 );
                 continue;
             }
-            match BoxActor::run(self.session_config(handle)).await {
-                Ok(session) => {
+            match BoxActor::run(self.box_config(handle)).await {
+                Ok(box_handle) => {
                     // An own-address box's host carries its shuttle, and with it the row's first
                     // frame, the lease announcement its attach sends (`net::switch`). That frame
                     // stands the reloaded row and binds the declared ingress. The host is detached
@@ -4501,16 +4356,16 @@ impl BoxManager {
                     if matches!(record.network, boxes::NetworkMode::OwnIp)
                         && record.box_addresses.is_some()
                     {
-                        let session = session.clone();
+                        let box_handle = box_handle.clone();
                         let username = record.username.clone().unwrap_or_else(|| "user".into());
                         crate::traced::spawn_detached(
                             tracing::info_span!(
                                 parent: None,
                                 "resume_own_ip_host",
-                                session_id = %session_id
+                                session_id = %box_id
                             ),
                             async move {
-                                if let Err(error) = session.ensure_host(username).await {
+                                if let Err(error) = box_handle.ensure_host(username).await {
                                     tracing::warn!(
                                         %error,
                                         "resume: could not launch the own-address \
@@ -4521,11 +4376,11 @@ impl BoxManager {
                             },
                         );
                     }
-                    self.running.insert(session_id, session);
+                    self.running.insert(box_id, box_handle);
                     resumed += 1;
                 }
                 Err(error) => tracing::warn!(
-                    session_id = %session_id,
+                    session_id = %box_id,
                     session_name = &name,
                     %error,
                     "resume: could not start the session's actor; its name stays \
@@ -4545,7 +4400,7 @@ impl BoxManager {
     /// running box that holds the name, so it fails the check and the resume is refused.
     async fn running_name_holder(
         &self,
-        id: SessionId,
+        id: BoxId,
         name: &str,
     ) -> Result<Option<NameHolder>, BoxManagerError> {
         let tearing_down = self
@@ -4599,7 +4454,7 @@ impl BoxManager {
     /// one name, the later one sees the claim of the earlier one.
     async fn claim_name(
         &mut self,
-        id: SessionId,
+        id: BoxId,
         name: String,
     ) -> Result<Option<NameHolder>, BoxManagerError> {
         // A box that a removal tears down must not start again: the removal's destroy can be
@@ -4649,14 +4504,14 @@ impl BoxManager {
     /// actor must not take over another box's name.
     async fn start_box_teardown(
         &mut self,
-        id: SessionId,
+        id: BoxId,
         handle: &BoxRecordHandle,
         registers_name: bool,
     ) -> Option<BoxHandle> {
         if let Some(hnd) = self.running.get(&id) {
             return Some(hnd.clone());
         }
-        let mut config = self.session_config(handle.clone());
+        let mut config = self.box_config(handle.clone());
         config.registers_name = registers_name;
         match BoxActor::run(config).await {
             Ok(hnd) => {
@@ -4704,9 +4559,9 @@ impl BoxManager {
         }
     }
 
-    /// The spawn-time config for a session actor backing `record`. The create and
+    /// The spawn-time config for a box actor backing `record`. The create and
     /// bring-up-from-disk paths share it so they hand their actors the same dependencies.
-    fn session_config(&self, record: BoxRecordHandle) -> BoxActorConfig {
+    fn box_config(&self, record: BoxRecordHandle) -> BoxActorConfig {
         BoxActorConfig {
             minimal_state_dir: self.minimal_state_dir.clone(),
             minimal_cache_dir: self.minimal_cache_dir.clone(),
@@ -4757,7 +4612,7 @@ impl BoxManager {
         creator: Option<std::sync::Weak<()>>,
     ) -> Result<
         (
-            SessionId,
+            BoxId,
             crate::box_runtime::HostIpEnforcementFact,
             CreatedName,
         ),
@@ -4939,21 +4794,14 @@ impl BoxManager {
                 refusal,
             ));
         }
-        // The daemon re-checks the spec against its root's constraints, whatever the client
-        // checked. A spec with no `box.type` is checked as the creating verb's type, so leaving the
-        // type out skips nothing.
-        let verb_type = match config.creating_verb {
-            minimald_rpc::CreatingVerb::Session => boxes::SESSION_BOX_TYPE,
-            minimald_rpc::CreatingVerb::Task => boxes::TASK_BOX_TYPE,
-        };
+        // The daemon re-checks the spec against its root's
+        // constraints at admission, whatever the client checked. The
+        // refusal comes before the record exists, so it leaves nothing.
         let session_name = config
             .name
             .as_deref()
             .unwrap_or(crate::rpc::ANONYMOUS_SESSION);
-        match spec
-            .as_ref()
-            .map(|spec| root_constraint_refusal(spec, verb_type))
-        {
+        match spec.as_ref().map(root_constraint_refusal) {
             Some(Err(AdmissionRootRefusal::Constraint(refusal))) => {
                 span.record("refusal", tracing::field::display(&refusal));
                 tracing::info!(
@@ -4989,10 +4837,7 @@ impl BoxManager {
         }
         // The daemon refuses a root this release does not create boxes of, whatever the client
         // checked.
-        if let Some(refusal) = spec
-            .as_ref()
-            .and_then(|spec| unsupported_root_refusal(spec, verb_type))
-        {
+        if let Some(refusal) = spec.as_ref().and_then(unsupported_root_refusal) {
             span.record("refusal", tracing::field::display(&refusal));
             tracing::info!(
                 session_name,
@@ -5006,20 +4851,15 @@ impl BoxManager {
                 refusal,
             ));
         }
-        // A start creates a box with a terminal that runs no command, and a run a box with no
-        // terminal that runs a command to completion. The check reads the spec's attributes, so it
-        // holds for every type.
-        if let Some(refusal) = spec
-            .as_ref()
-            .and_then(|spec| verb_attribute_refusal(spec, config.creating_verb, verb_type))
-        {
+        // Every spec states whether its box has a terminal. What
+        // the box may then do follows that setting, its entrypoint and its
+        // lifetime, where an attach, a run or a resume reads them.
+        if let Some(refusal) = spec.as_ref().and_then(PtyUnstatedRefusal::of) {
             span.record("refusal", tracing::field::display(&refusal));
             tracing::info!(
                 session_name,
-                verb = ?config.creating_verb,
-                mismatch = ?refusal.mismatch,
-                exit_code = refusal.exit_code(),
-                "refused a create: the box spec's attributes do not fit the creating verb"
+                exit_code = PtyUnstatedRefusal::EXIT_CODE,
+                "refused a create: the box spec does not set io.pty_enabled"
             );
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -5031,7 +4871,7 @@ impl BoxManager {
         config
             .attrs
             .remove(minimald_rpc::DAEMON_PROJECTION_DIGEST_ATTR);
-        let digests = projection_digests(&config, spec.as_ref(), verb_type);
+        let digests = projection_digests(&config, spec.as_ref());
         // A client value that is not a digest in form is not stored. A client digest is stored only
         // beside a daemon digest, because with no spec or an unprojectable spec there is nothing to
         // compare it with.
@@ -5061,10 +4901,22 @@ impl BoxManager {
                 refusal,
             ));
         }
-        // The record's type is the one the received spec names. With no spec, or a spec that names
-        // no type, it is the creating verb's type. Admission above refused a spec with no built-in
-        // root, so the spec's type always has one.
-        let box_type = record_box_type(spec.as_ref(), verb_type);
+        // This host is not enrolled, so the create evaluates no
+        // policy against the projection. The span's `policy` field says so.
+        // The spec is checked before the record exists, so a
+        // refused spec leaves no record, id or name behind.
+        // The record's type is the one the received spec names,
+        // such as a project type built on `session` or `task`. Admission
+        // above refused a spec with no built-in root, so the spec's type
+        // always has one. A create with no spec files a `session`: the
+        // daemon starts that box's login shell on a terminal.
+        let box_type = spec
+            .as_ref()
+            .and_then(|spec| spec_type_root(spec).ok())
+            .map_or_else(
+                || boxes::SESSION_BOX_TYPE.to_owned(),
+                |(box_type, _)| box_type,
+            );
         // The proxy's interception anchor joins the stored spec's `infrastructure_cas` after the
         // digest check, because the projection never holds it. With no spec it stays on the record.
         let mut spec = spec;
@@ -5202,7 +5054,7 @@ impl BoxManager {
         } else {
             let handle = match create(record).await {
                 Ok(handle) => handle,
-                // The name may be held by a session whose destroy is still running. Say so, rather
+                // The name may be held by a box whose destroy is still running. Say so, rather
                 // than report a plain collision the user cannot see in `min ls`.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // The teardown runs beside this mainloop, so a record gone at the re-read was a
@@ -5239,15 +5091,15 @@ impl BoxManager {
             };
             (handle, created_name)
         };
-        let session_id = *handle.id();
-        let box_id = session_id;
-        let parent_field = parent.map_or_else(|| "none".to_string(), |p: SessionId| p.to_string());
+        let box_id = *handle.id();
+        let registered_box_id = box_id;
+        let parent_field = parent.map_or_else(|| "none".to_string(), |p: BoxId| p.to_string());
         let span = tracing::Span::current();
-        span.record("box_id", tracing::field::display(box_id));
+        span.record("box_id", tracing::field::display(registered_box_id));
         span.record("parent", parent_field.as_str());
         tracing::info!(
-            session_id = %session_id,
-            box_id = %box_id,
+            session_id = %box_id,
+            box_id = %registered_box_id,
             box_type = %box_type,
             parent = %parent_field,
             project_root = ?project_root.as_ref().map(paths::HostAbsPath::as_str),
@@ -5266,7 +5118,7 @@ impl BoxManager {
         };
         if let Err(e) = write_box_event(&object, BoxEventType::Created, EventData::new()) {
             tracing::warn!(
-                session_id = %session_id,
+                session_id = %box_id,
                 error = %e,
                 "could not write the box's created event; deleting the record"
             );
@@ -5281,7 +5133,7 @@ impl BoxManager {
             match stored {
                 Ok(path) => {
                     tracing::info!(
-                        session_id = %session_id,
+                        session_id = %box_id,
                         spec_bytes = bytes.len(),
                         spec_path = %path.as_str(),
                         lifecycle_hooks = ?stored_hooks,
@@ -5289,7 +5141,7 @@ impl BoxManager {
                     );
                     for section in &unenforced {
                         tracing::warn!(
-                            session_id = %session_id,
+                            session_id = %box_id,
                             section = ?section,
                             "the box spec carries a section this daemon does not \
                              enforce; the box is created without it"
@@ -5298,7 +5150,7 @@ impl BoxManager {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        session_id = %session_id,
+                        session_id = %box_id,
                         error = %e,
                         "could not store the box spec; deleting the record"
                     );
@@ -5306,7 +5158,7 @@ impl BoxManager {
                         && del_err.kind() != NotFound
                     {
                         tracing::warn!(
-                            session_id = %session_id,
+                            session_id = %box_id,
                             error = %del_err,
                             "failed to delete the session record after the spec \
                              was not stored; it will linger until it is deleted explicitly",
@@ -5317,12 +5169,12 @@ impl BoxManager {
             }
         }
 
-        let mut seed = self.session_config(handle.clone());
+        let mut seed = self.box_config(handle.clone());
         seed.creator = creator;
         match BoxActor::run(seed).await {
-            Ok(session) => {
-                self.running.insert(session_id, session);
-                Ok((session_id, host_ip_fact, created_name))
+            Ok(box_handle) => {
+                self.running.insert(box_id, box_handle);
+                Ok((box_id, host_ip_fact, created_name))
             }
             // The actor never started, so no one else will delete the record. Best-effort: the
             // client needs the spawn error, and a leftover `Pending` record is inert and only costs
@@ -5332,7 +5184,7 @@ impl BoxManager {
                     && del_err.kind() != NotFound
                 {
                     tracing::warn!(
-                        session_id = %session_id,
+                        session_id = %box_id,
                         error = %del_err,
                         "failed to delete the session record after a create \
                          failure; it will linger until it is deleted explicitly",
@@ -5458,7 +5310,7 @@ impl BoxManager {
             ManagerMessage::List(r) => {
                 let running = &self.running;
                 let store = &self.store;
-                // A session being torn down is gone here as it is to the
+                // A box being torn down is gone here as it is to the
                 // resolver: its record outlives its actor only by the length
                 // of the teardown task.
                 let tearing_down = self
@@ -5531,22 +5383,23 @@ impl BoxManager {
                             continue;
                         }
                         let record = handle.record().await?;
-                        // A spec that cannot be read leaves the Box Type
-                        // to go by, as for a box filed with no spec, so a
-                        // session still lists with its terminal.
+                        // A spec that cannot be read from the store lists
+                        // as a box with a terminal, as a box filed with no
+                        // spec does. An attach then reaches the launch,
+                        // which refuses with the read error.
                         let stored = match handle.object().await.and_then(|o| o.load_spec()) {
                             Ok(stored) => stored,
                             Err(error) => {
                                 tracing::warn!(
                                     session_id = %record.id,
                                     %error,
-                                    "could not read the box's stored spec; terminal taken from its box type"
+                                    "could not read the box's stored spec; the box lists with a terminal"
                                 );
                                 None
                             }
                         };
                         let traits = ListedTraits {
-                            pty: record_has_pty(&record, stored.as_deref()),
+                            pty: listed_box_has_pty(stored.as_deref()),
                             lifetime: stored_spec_lifetime(stored.as_deref()),
                             type_root: listed_type_root(&record, stored.as_deref()),
                         };
@@ -5604,7 +5457,7 @@ impl BoxManager {
             }
             #[cfg(target_os = "linux")]
             ManagerMessage::ResumeActive(r) => {
-                r.handle(self.resume_active_sessions()).await;
+                r.handle(self.resume_active_boxes()).await;
             }
             ManagerMessage::RunningNameHolder(id, name, r) => {
                 r.handle(self.claim_name(id, name)).await;
@@ -5619,7 +5472,7 @@ impl BoxManager {
             }
             #[cfg(test)]
             ManagerMessage::RunningIds(r) => {
-                let ids: Vec<SessionId> = self.running.keys().copied().collect();
+                let ids: Vec<BoxId> = self.running.keys().copied().collect();
                 r.handle(async move { Ok::<_, BoxManagerError>(ids) }).await;
             }
             ManagerMessage::GetComposition(pred, r) => {
@@ -5639,10 +5492,10 @@ impl BoxManager {
                 })
                 .await;
             }
-            // Get the session actor for the predicate, starting it
-            // if the session is known but not running.
-            ManagerMessage::GetSession(pred, r) => {
-                r.handle(self.resolve_session(pred)).await;
+            // Get the box actor for the predicate, starting it
+            // if the box is known but not running.
+            ManagerMessage::GetBox(pred, r) => {
+                r.handle(self.resolve_box(pred)).await;
             }
             #[cfg(target_os = "linux")]
             ManagerMessage::GetRunning(id, r) => {
@@ -5650,7 +5503,7 @@ impl BoxManager {
                 r.handle(async move { Ok::<_, BoxManagerError>(running) })
                     .await;
             }
-            // Snapshot a running session's screen without starting its
+            // Snapshot a running box's screen without starting its
             // actor. A name resolves through the store to its id, then the
             // `running` map answers only for live actors.
             ManagerMessage::GetScreen(pred, r) => {
@@ -5685,7 +5538,7 @@ impl BoxManager {
                             .await;
                         });
                     }
-                    // Unknown session, or known but not running: answered
+                    // Unknown box, or known but not running: answered
                     // here, since neither touches a host.
                     other => r.handle(async move { other.map(|_| None) }).await,
                 }
@@ -5728,7 +5581,7 @@ impl BoxManager {
                     });
                 responder.handle(async move { created }).await;
             }
-            ManagerMessage::DeleteSession(id, only_if_unfinalized, r) => {
+            ManagerMessage::DeleteBox(id, only_if_unfinalized, r) => {
                 self.destroy_box(id, only_if_unfinalized, r).await;
             }
             // Reaps a stopped or exited box: the state check and
@@ -5747,7 +5600,7 @@ impl BoxManager {
             }
             ManagerMessage::Shutdown(force, r) => {
                 r.handle(async {
-                    // Busy sessions (a `Draft` awaiting its verdict, or a live host) block an
+                    // Busy boxes (a `Draft` awaiting its verdict, or a live host) block an
                     // unforced shutdown. Idle actors do not, or a create-and-disconnect client
                     // would wedge unforced shutdowns forever.
                     if !force {
@@ -5766,7 +5619,7 @@ impl BoxManager {
                         hnd.stop().await;
                     }
                     self.running.clear();
-                    // Teardowns in flight (`DeleteSession` runs them on tasks of their own) end
+                    // Teardowns in flight (`DeleteBox` runs them on tasks of their own) end
                     // before the volume is quiesced, or a hook mid-run or a record delete mid-write
                     // would race the unmount. The wait is as long as the slowest teardown: a
                     // claimed actor reaches its `Destroy` only after the message it is in, so one
@@ -5810,7 +5663,7 @@ impl BoxManager {
     /// package-graph clone.
     async fn delete_box(
         &mut self,
-        id: SessionId,
+        id: BoxId,
         only_if_unfinalized: bool,
         r: Responder<Option<Vec<String>>>,
     ) {
@@ -5845,9 +5698,9 @@ impl BoxManager {
                 return;
             }
         };
-        // A destroy only for an unfinished session goes to a live actor unclaimed: the actor
+        // A destroy only for an unfinished box goes to a live actor unclaimed: the actor
         // decides after any finalize ahead of it in its mailbox, and evicts itself if it destroys.
-        // An idle session has no finalize in flight, so its record answers: a finished one is kept,
+        // An idle box has no finalize in flight, so its record answers: a finished one is kept,
         // an unfinished one takes the unconditional path below.
         if only_if_unfinalized {
             let busy = self
@@ -5872,10 +5725,10 @@ impl BoxManager {
             if let Some(hnd) = self.running.get(&id).cloned() {
                 // In the tearing-down set until the actor answers, as an unconditional destroy is
                 // for its whole teardown: a second destroy is refused rather than queued behind
-                // this one, a listing skips the session rather than reading a record the actor may
+                // this one, a listing skips the box rather than reading a record the actor may
                 // be deleting, and a resolve finds nothing. The actor stays in `running`,
-                // unclaimed, because the session may be kept, so the set is what hides it. A kept
-                // session leaves the set with the answer.
+                // unclaimed, because the box may be kept, so the set is what hides it. A kept
+                // box leaves the set with the answer.
                 let tearing_down = Arc::clone(&self.tearing_down);
                 let handle = handle.clone();
                 tearing_down
@@ -5893,7 +5746,7 @@ impl BoxManager {
                             let answer = hnd.destroy_if_unfinalized().await?;
                             // As on the unconditional path, a dead actor can read as destroyed
                             // without having deleted its record. Only a destroyed answer removes a
-                            // leftover, because a kept session's record is the session. `NotFound`
+                            // leftover, because a kept box's record is the box. `NotFound`
                             // is the already-deleted case.
                             if answer.is_some()
                                 && let Err(e) = handle.delete().await
@@ -5905,7 +5758,7 @@ impl BoxManager {
                         }
                         .await;
                         // Out of the set before the answer goes out, so a caller that reads the
-                        // record or the listing on the reply does not find a kept session still
+                        // record or the listing on the reply does not find a kept box still
                         // hidden.
                         drop(release);
                         r.handle(async { answer }).await;
@@ -5929,7 +5782,7 @@ impl BoxManager {
                 }
             }
         }
-        // One teardown per session: a second destroy that lands
+        // One teardown per box: a second destroy that lands
         // while the first runs is refused rather than brought up
         // as a fresh actor whose hooks would run again.
         let tearing_down = Arc::clone(&self.tearing_down);
@@ -5951,8 +5804,8 @@ impl BoxManager {
             .await;
             return;
         }
-        // Teardown belongs to the actor, so an idle session gets one brought up: its `on_destroy`
-        // hooks run on this path, and a session whose actor was reaped (every session, after a
+        // Teardown belongs to the actor, so an idle box gets one brought up: its `on_destroy`
+        // hooks run on this path, and a box whose actor was reaped (every box, after a
         // daemon restart) would otherwise skip them silently. Claimed here, brought up and torn
         // down on a task of its own, because the mainloop awaits neither the actor's start (a
         // record and composition read) nor its destroy (hooks), so a listing served meanwhile
@@ -5960,7 +5813,7 @@ impl BoxManager {
         let claimed = self.running.remove(&id);
         let seed = match claimed {
             Some(_) => None,
-            None => Some(self.session_config(handle.clone())),
+            None => Some(self.box_config(handle.clone())),
         };
         let in_shutdown = self.in_shutdown.clone();
         let span = tracing::Span::current();
@@ -5972,7 +5825,7 @@ impl BoxManager {
                     id,
                 };
                 r.handle(async {
-                    // A shutdown that began after this destroy was accepted: an idle session is not
+                    // A shutdown that began after this destroy was accepted: an idle box is not
                     // brought up now, because shutdown waits on this task. The destroy is refused
                     // and the record stays for the next start.
                     if seed.is_some() && in_shutdown.is_cancelled() {
@@ -6046,10 +5899,7 @@ impl BoxManager {
     /// go on. A box that is not `stopped` or `exited`, or whose resume is
     /// in flight, is refused. An unknown id, and a shutdown, answer `None`:
     /// [`Self::delete_box`] refuses them with its own error.
-    async fn reap_refusal(
-        &self,
-        id: SessionId,
-    ) -> Result<Option<BoxManagerError>, BoxManagerError> {
+    async fn reap_refusal(&self, id: BoxId) -> Result<Option<BoxManagerError>, BoxManagerError> {
         use boxes::core::record::RecordState;
         if self.in_shutdown.is_cancelled() {
             return Ok(None);
@@ -6093,9 +5943,9 @@ impl BoxManager {
 #[derive(Debug)]
 pub(crate) struct NameHandOver {
     /// The manager key of the reaped box.
-    reaped: SessionId,
+    reaped: BoxId,
     /// The reaped box's `box_id`, for the daemon log.
-    reaped_box: SessionId,
+    reaped_box: BoxId,
     /// The name whose row the reaped box held before its teardown.
     name: String,
 }
@@ -6106,7 +5956,7 @@ pub(crate) struct NameHandOver {
 /// order of `boxes::resolve_on_host` and the store's `find_by_name`. Only a
 /// box with a network that owns a name is a holder.
 #[cfg(target_os = "linux")]
-fn name_successor(records: &[boxes::Record], reaped: SessionId, name: &str) -> Option<SessionId> {
+fn name_successor(records: &[boxes::Record], reaped: BoxId, name: &str) -> Option<BoxId> {
     use boxes::core::record::RecordState;
     let holders = || {
         records.iter().filter(|record| {
@@ -6139,7 +5989,7 @@ fn name_successor(records: &[boxes::Record], reaped: SessionId, name: &str) -> O
 /// and the name whose row the box held before the destroy.
 #[derive(Debug)]
 pub(crate) struct ReapEnd {
-    /// The destroy's answer, as [`ManagerMessage::DeleteSession`] gives it.
+    /// The destroy's answer, as [`ManagerMessage::DeleteBox`] gives it.
     hook_failures: Option<Vec<String>>,
     /// The box's name, when it held the name's row in the hostname
     /// registry before the destroy.
@@ -6150,7 +6000,7 @@ impl BoxManager {
     /// The reap half of [`ManagerMessage::ReapEnded`]: notes whether the
     /// box holds its name's row, and then destroys it as
     /// [`Self::delete_box`] does.
-    async fn reap_ended(&mut self, id: SessionId, r: Responder<ReapEnd>) {
+    async fn reap_ended(&mut self, id: BoxId, r: Responder<ReapEnd>) {
         #[cfg(target_os = "linux")]
         let held_name = self.held_name(id).await;
         #[cfg(not(target_os = "linux"))]
@@ -6181,7 +6031,7 @@ impl BoxManager {
         }
     }
 
-    /// The destroy that [`ManagerMessage::DeleteSession`] asks for: as
+    /// The destroy that [`ManagerMessage::DeleteBox`] asks for: as
     /// [`Self::delete_box`], and then, when the destroyed box held its
     /// name's row, the row goes to the next retained box with that name, as
     /// a reap hands it over. The destroy answers after
@@ -6189,7 +6039,7 @@ impl BoxManager {
     /// `successor`, or `none`.
     async fn destroy_box(
         &mut self,
-        id: SessionId,
+        id: BoxId,
         only_if_unfinalized: bool,
         r: Responder<Option<Vec<String>>>,
     ) {
@@ -6201,7 +6051,7 @@ impl BoxManager {
         #[cfg(target_os = "linux")]
         let held = self.held_name_of_box(id).await;
         #[cfg(not(target_os = "linux"))]
-        let held: Option<(SessionId, String)> = None;
+        let held: Option<(BoxId, String)> = None;
         let Some((destroyed_box, name)) = held else {
             span.record("successor", tracing::field::display("none"));
             tracing::Instrument::instrument(self.delete_box(id, only_if_unfinalized, r), span)
@@ -6255,7 +6105,7 @@ impl BoxManager {
     /// The `box_id` and name of box `id`, when the box holds that name's
     /// row in the hostname registry.
     #[cfg(target_os = "linux")]
-    async fn held_name_of_box(&self, id: SessionId) -> Option<(SessionId, String)> {
+    async fn held_name_of_box(&self, id: BoxId) -> Option<(BoxId, String)> {
         let handle = self.store.find(RecordPredicate::Id(id)).await.ok()??;
         let record = handle.record().await.ok()?;
         let name = crate::box_actor::registry_name(&record);
@@ -6269,7 +6119,7 @@ impl BoxManager {
     /// The name of box `id`, when the box holds that name's row in the
     /// hostname registry.
     #[cfg(target_os = "linux")]
-    async fn held_name(&self, id: SessionId) -> Option<String> {
+    async fn held_name(&self, id: BoxId) -> Option<String> {
         let handle = self.store.find(RecordPredicate::Id(id)).await.ok()??;
         let record = handle.record().await.ok()?;
         let name = crate::box_actor::registry_name(&record);
@@ -6288,7 +6138,7 @@ impl BoxManager {
     /// other message of the manager lands between them. Answers with the
     /// box that took the row, or `None` when no box did.
     #[cfg(target_os = "linux")]
-    async fn hand_over_reaped_name(&mut self, hand_over: NameHandOver) -> Option<SessionId> {
+    async fn hand_over_reaped_name(&mut self, hand_over: NameHandOver) -> Option<BoxId> {
         let NameHandOver {
             reaped,
             reaped_box,
@@ -6354,7 +6204,7 @@ impl BoxManager {
     /// the name as a resume's bring-up does. Answers whether `successor`
     /// holds the row afterwards.
     #[cfg(target_os = "linux")]
-    async fn hand_over_name(&mut self, successor: SessionId) -> bool {
+    async fn hand_over_name(&mut self, successor: BoxId) -> bool {
         use boxes::core::record::RecordState;
         let removing = self
             .tearing_down
@@ -6459,7 +6309,7 @@ impl BoxManager {
                 registry.mark_stopped(successor);
             }
         } else {
-            match BoxActor::run(self.session_config(handle)).await {
+            match BoxActor::run(self.box_config(handle)).await {
                 Ok(hnd) => {
                     self.running.insert(successor, hnd);
                 }
@@ -6499,7 +6349,7 @@ const REAP_RESUME_POLL: std::time::Duration = std::time::Duration::from_millis(5
 /// The refusal of a reap of a `stopped` or `exited` box whose resume is in
 /// flight.
 #[derive(Debug)]
-struct ResumePending(SessionId);
+struct ResumePending(BoxId);
 
 impl std::fmt::Display for ResumePending {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -6524,12 +6374,12 @@ fn is_resume_pending(error: &BoxManagerError) -> bool {
 /// Deletes a record whose create failed before its id reached the caller.
 /// Best-effort: the create's own error is what the caller sees.
 async fn discard_new_record(handle: crate::store::BoxRecordHandle, why: &str) {
-    let session_id = *handle.id();
+    let box_id = *handle.id();
     if let Err(e) = handle.delete().await
         && e.kind() != NotFound
     {
         tracing::warn!(
-            session_id = %session_id,
+            session_id = %box_id,
             error = %e,
             why,
             "failed to delete the session record after a create failure; \
@@ -6598,7 +6448,7 @@ pub mod export_data {
 pub(crate) struct ExportClaimEntry {
     /// The record id of the box.
     #[serde(rename = "box")]
-    pub box_id: SessionId,
+    pub box_id: BoxId,
     /// The end the export was granted for.
     pub end: u64,
     /// The export's path, as the spec declares it.
@@ -6775,7 +6625,7 @@ impl BoxManagerHandle {
     /// end: the count of its `exited` events.
     async fn ended_box_events(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<(boxes::Record, BoxEventsReader, Vec<BoxEvent>, u64), BoxManagerError> {
         let Some(record) = self.retained_record(id).await? else {
             return Err(unknown_box(id));
@@ -6802,7 +6652,7 @@ impl BoxManagerHandle {
     /// be read.
     pub async fn claim_exports(
         &self,
-        id: SessionId,
+        id: BoxId,
         paths: &[String],
         holder: &std::sync::Weak<()>,
     ) -> Result<minimald_rpc::ClaimExportsResponse, BoxManagerError> {
@@ -6997,7 +6847,7 @@ impl BoxManagerHandle {
     #[cfg(test)]
     pub(crate) async fn export_claim_entries(
         &self,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<Vec<ExportClaimEntry>, BoxManagerError> {
         let reader = self.box_events(id).await?;
         read_export_claims(&reader.object)
@@ -7017,7 +6867,7 @@ pub struct BoxEventsReader {
 
 impl BoxEventsReader {
     /// The id of the box whose events this reads.
-    pub fn box_id(&self) -> SessionId {
+    pub fn box_id(&self) -> BoxId {
         use boxes::store::BoxObject as _;
         self.object.record().id
     }
@@ -7088,7 +6938,7 @@ impl BoxManagerHandle {
     /// # Errors
     ///
     /// `NotFound` if no retained record names `id`.
-    pub async fn box_events(&self, id: SessionId) -> Result<BoxEventsReader, BoxManagerError> {
+    pub async fn box_events(&self, id: BoxId) -> Result<BoxEventsReader, BoxManagerError> {
         // Subscribe first: an event written between the lookup and the
         // first read then wakes the follower.
         let written = EVENTS_WRITTEN.subscribe();
@@ -7131,8 +6981,8 @@ fn log_teardown_join(joined: Result<(), tokio::task::JoinError>) {
 /// Removes a session from the manager's tearing-down set when its teardown
 /// task ends, however it ends.
 struct TearingDown {
-    set: Arc<std::sync::Mutex<BTreeSet<SessionId>>>,
-    id: SessionId,
+    set: Arc<std::sync::Mutex<BTreeSet<BoxId>>>,
+    id: BoxId,
 }
 
 impl Drop for TearingDown {
@@ -7294,7 +7144,7 @@ mod create_stamp_tests {
         DaemonAbsPath::try_new(p.to_str().unwrap()).unwrap()
     }
 
-    /// A manager over fresh state and cache directories, its sessions on
+    /// A manager over fresh state and cache directories, its boxes on
     /// the mock launcher, so no create here starts a real box.
     async fn manager() -> (TempDir, TempDir, BoxManagerHandle) {
         let state = TempDir::new().unwrap();
@@ -7337,7 +7187,7 @@ mod create_stamp_tests {
             hooks_enabled: true,
             ends_with_run: false,
             attrs: [
-                ("parent".to_string(), SessionId::mint().to_string()),
+                ("parent".to_string(), BoxId::mint().to_string()),
                 ("box_type".to_string(), "task".to_string()),
             ]
             .into_iter()
@@ -7353,7 +7203,7 @@ mod create_stamp_tests {
     }
 
     /// The bytes of the spec file beside the record of box `id`, if any.
-    fn stored_spec(state: &TempDir, id: SessionId) -> Option<Vec<u8>> {
+    fn stored_spec(state: &TempDir, id: BoxId) -> Option<Vec<u8>> {
         for dir in std::fs::read_dir(state.path().join("sessions")).unwrap() {
             let dir = dir.unwrap().path();
             let Ok(record) = std::fs::read_to_string(dir.join("record.json")) else {
@@ -7452,10 +7302,10 @@ mod create_stamp_tests {
             .unwrap();
         assert_eq!(mngr.get_box_spec(id).await.unwrap(), Some(None));
 
-        assert_eq!(mngr.get_box_spec(SessionId::mint()).await.unwrap(), None);
+        assert_eq!(mngr.get_box_spec(BoxId::mint()).await.unwrap(), None);
     }
 
-    async fn record(mngr: &BoxManagerHandle, id: SessionId) -> boxes::Record {
+    async fn record(mngr: &BoxManagerHandle, id: BoxId) -> boxes::Record {
         mngr.get_record(BoxKeyPredicate::Id(id))
             .await
             .unwrap()
@@ -7492,28 +7342,35 @@ mod create_stamp_tests {
         }
     }
 
+    /// A create with no spec files a `session` with a terminal,
+    /// whatever the request's `creating_verb` says: this daemon does not
+    /// read that field.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn legacy_create_path_records_type_from_creating_verb() {
+    async fn create_with_no_spec_files_a_session_with_a_terminal() {
         let (_state, _cache, mngr) = manager().await;
-        for (name, verb, expected) in [
-            (
-                "by-session",
-                minimald_rpc::CreatingVerb::Session,
-                boxes::SESSION_BOX_TYPE,
-            ),
-            (
-                "by-task",
-                minimald_rpc::CreatingVerb::Task,
-                boxes::TASK_BOX_TYPE,
-            ),
+        for (name, verb) in [
+            ("verb-session", minimald_rpc::CreatingVerb::Session),
+            ("verb-task", minimald_rpc::CreatingVerb::Task),
         ] {
             let mut config = config(name, "/home/dev/proj");
             config.creating_verb = verb;
             let id = mngr.create_session(config, None).await.unwrap();
-            assert_eq!(record(&mngr, id).await.box_type.as_deref(), Some(expected));
+            assert_eq!(
+                record(&mngr, id).await.box_type.as_deref(),
+                Some(boxes::SESSION_BOX_TYPE),
+                "{name}"
+            );
+            let listed = mngr.list_boxes(None).await.unwrap();
+            let entry = listed.iter().find(|entry| entry.box_id == id).unwrap();
+            assert!(entry.pty_enabled, "{entry:?}");
         }
     }
 
+    /// A create whose spec names a project type records that
+    /// type, and the stored spec keeps it with its built-in root. A listing
+    /// reports the root, so the type nouns list the box (owner
+    /// ruling 2026-12-03, gominimal/minimal#3997). A built-in type is its
+    /// own root, and a spec that names no type has the built-in type `box`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_records_the_project_type_its_spec_names() {
         let (state, _cache, mngr) = manager().await;
@@ -7528,38 +7385,26 @@ mod create_stamp_tests {
             if let Some(root) = root {
                 spec["type"] = serde_json_lenient::json!({"root": root});
             }
-            // A start's box has a terminal and a run's has none; with no
-            // `[execution]`, a `task` root implies a run command.
+            // A `task` root constrains `pty_enabled` to `false`, and a
+            // `session` root to `true`.
             let pty = root.unwrap_or(box_type) != "task";
             spec["io"] = serde_json_lenient::json!({"pty_enabled": pty});
             spec
         };
         let mut created = Vec::new();
-        for (name, verb, box_type, root) in [
-            (
-                "netsess-box",
-                minimald_rpc::CreatingVerb::Session,
-                "netsess",
-                Some("session"),
-            ),
-            (
-                "ci-box",
-                minimald_rpc::CreatingVerb::Task,
-                "ci",
-                Some("task"),
-            ),
-            (
-                "plain-session",
-                minimald_rpc::CreatingVerb::Session,
-                "session",
-                None,
-            ),
+        for (name, box_type, root) in [
+            ("netsess-box", "netsess", Some("session")),
+            ("ci-box", "ci", Some("task")),
+            ("plain-session", "session", None),
         ] {
-            let mut config = config(name, "/home/dev/proj");
-            config.creating_verb = verb;
             let sent = spec(box_type, root);
             let id = mngr
-                .create_box_with_spec(config, Some(sent.clone()), None, None)
+                .create_box_with_spec(
+                    config(name, "/home/dev/proj"),
+                    Some(sent.clone()),
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -7573,10 +7418,22 @@ mod create_stamp_tests {
             assert_eq!(stored, sent, "{name}");
             created.push((id, root.unwrap_or(box_type)));
         }
-        let mut legacy = config("legacy-task", "/home/dev/proj");
-        legacy.creating_verb = minimald_rpc::CreatingVerb::Task;
-        let legacy = mngr.create_session(legacy, None).await.unwrap();
-        created.push((legacy, boxes::TASK_BOX_TYPE));
+        let mut typeless = spec("session", None);
+        typeless["box"] = serde_json_lenient::json!({});
+        let typeless = mngr
+            .create_box_with_spec(
+                config("typeless", "/home/dev/proj"),
+                Some(typeless),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            record(&mngr, typeless).await.box_type.as_deref(),
+            Some(boxes::UNTYPED_BOX_TYPE)
+        );
+        created.push((typeless, boxes::UNTYPED_BOX_TYPE));
 
         let listed = mngr.list_boxes(None).await.unwrap();
         for (id, root) in created {
@@ -7586,24 +7443,23 @@ mod create_stamp_tests {
                 .expect("the box is listed");
             assert_eq!(entry.type_root.as_deref(), Some(root), "{entry:?}");
             assert!(entry.is_of_type_noun(root), "{entry:?}");
-            let other = if root == boxes::SESSION_BOX_TYPE {
-                boxes::TASK_BOX_TYPE
-            } else {
-                boxes::SESSION_BOX_TYPE
-            };
-            assert!(!entry.is_of_type_noun(other), "{entry:?}");
+            for other in [boxes::SESSION_BOX_TYPE, boxes::TASK_BOX_TYPE] {
+                assert_eq!(entry.is_of_type_noun(other), other == root, "{entry:?}");
+            }
         }
     }
 
+    /// A spec of the built-in type `box`, with a terminal
+    /// or with a command and none, files a record of the type `box`
+    /// whose listed root is `box`. Neither type noun matches it, the
+    /// daemon's digest equals the client's, and a start from the stored
+    /// spec passes admission.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_records_box_type_and_root_for_typeless_entry() {
-        use minimald_rpc::{CreatingVerb, DAEMON_PROJECTION_DIGEST_ATTR};
+        use minimald_rpc::DAEMON_PROJECTION_DIGEST_ATTR;
         let (state, _cache, mngr) = manager().await;
         let mut created = Vec::new();
-        for (name, verb, pty, exec) in [
-            ("shell", CreatingVerb::Session, true, None),
-            ("job", CreatingVerb::Task, false, Some("make")),
-        ] {
+        for (name, pty, exec) in [("shell", true, None), ("job", false, Some("make"))] {
             let mut sent = serde_json_lenient::json!({
                 "v": 0,
                 "entry": name,
@@ -7617,17 +7473,16 @@ mod create_stamp_tests {
             }
             let table: toml::Table =
                 serde_json_lenient::from_value(sent.clone()).expect("the spec is a table");
-            let facts = mfile::projection::TypeFacts::of_spec(&table, boxes::SESSION_BOX_TYPE)
+            let facts = mfile::projection::TypeFacts::of_spec(&table)
                 .expect("the client projects the spec");
             assert_eq!((facts.name.as_str(), facts.root.as_str()), ("box", "box"));
             let client = mfile::projection::project(&table, &facts).digest();
             let mut config = config(name, "/home/dev/proj");
-            config.creating_verb = verb;
             config.set_client_projection_digest(client.clone());
             let id = mngr
                 .create_box_with_spec(config, Some(sent), None, None)
                 .await
-                .unwrap_or_else(|e| panic!("{name}: the verb admits the spec: {e}"));
+                .unwrap_or_else(|e| panic!("{name}: admission takes the spec: {e}"));
             let filed = record(&mngr, id).await;
             assert_eq!(filed.box_type.as_deref(), Some("box"), "{name}");
             assert_eq!(
@@ -7640,7 +7495,7 @@ mod create_stamp_tests {
             );
             let stored: serde_json_lenient::Value =
                 serde_json_lenient::from_slice(&stored_spec(&state, id).unwrap()).unwrap();
-            stored_spec_root_refusal(&stored, boxes::UNTYPED_BOX_TYPE)
+            stored_spec_root_refusal(&stored)
                 .unwrap_or_else(|e| panic!("{name}: a start from the stored spec: {e}"));
             created.push(id);
         }
@@ -7656,115 +7511,99 @@ mod create_stamp_tests {
         }
     }
 
-    /// The check reads attributes, never the type: a `task` spec with no `[execution]` runs a
-    /// command through the entrypoint its root implies, so a run admits it.
+    /// Admission reads a spec's settings and never the request's
+    /// `creating_verb`. Every pairing of a terminal, a command and a
+    /// lifetime that the spec's root allows is filed, under either value of
+    /// the field, and the record's type is the spec's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn create_refuses_a_spec_whose_attributes_break_the_verb() {
+    async fn create_admits_a_spec_whatever_the_creating_verb() {
         use minimald_rpc::CreatingVerb::{Session, Task};
         let (_state, _cache, mngr) = manager().await;
-        let spec = |box_type: &str,
-                    pty: Option<bool>,
-                    exec: Option<Option<&str>>,
-                    lifetime: Option<&str>| {
+        let spec = |box_type: &str, pty: bool, exec: Option<&str>, lifetime: &str| {
             let mut spec = serde_json_lenient::json!({
                 "v": 0,
                 "entry": "check",
-                "box": {"type": box_type},
+                "box": {"type": box_type, "lifetime": lifetime},
+                "io": {"pty_enabled": pty},
+                "execution": {},
                 "install": {"packages": []},
                 "network": {"mode": "host_ip"},
             });
-            if let Some(pty) = pty {
-                spec["io"] = serde_json_lenient::json!({"pty_enabled": pty});
-            }
-            match exec {
-                Some(Some(command)) => {
-                    spec["execution"] = serde_json_lenient::json!({"exec": [command]});
-                }
-                Some(None) => spec["execution"] = serde_json_lenient::json!({}),
-                None => {}
-            }
-            if let Some(lifetime) = lifetime {
-                spec["box"]["lifetime"] = serde_json_lenient::json!(lifetime);
+            if let Some(command) = exec {
+                spec["execution"] = serde_json_lenient::json!({"exec": [command]});
             }
             spec
         };
-        for (name, verb, sent, message) in [
+        let mut n = 0;
+        for (box_type, pty, exec, lifetime) in [
+            ("box", false, Some("make"), "until_complete"),
+            ("box", false, None, "until_complete"),
+            ("box", false, Some("make"), "until_stopped"),
+            ("box", true, None, "until_stopped"),
+            ("box", true, Some("make"), "until_complete"),
+            ("session", true, None, "until_complete"),
+            ("session", true, Some("make"), "until_complete"),
+            ("task", false, Some("make"), "until_complete"),
+        ] {
+            for verb in [Session, Task] {
+                n += 1;
+                let name = format!("box-{n}");
+                let mut config = config(&name, "/home/dev/proj");
+                config.creating_verb = verb;
+                let sent = spec(box_type, pty, exec, lifetime);
+                let id = mngr
+                    .create_box_with_spec(config, Some(sent.clone()), None, None)
+                    .await
+                    .unwrap_or_else(|err| panic!("{verb:?} {sent}: {err}"));
+                assert_eq!(
+                    record(&mngr, id).await.box_type.as_deref(),
+                    Some(box_type),
+                    "{verb:?} {sent}"
+                );
+            }
+        }
+    }
+
+    /// A create whose spec does not set `io.pty_enabled` to `true`
+    /// or `false` is refused with exit 3, and files no record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_refuses_a_spec_that_does_not_state_its_terminal() {
+        let (_state, _cache, mngr) = manager().await;
+        for (name, io) in [
+            ("no-io", None),
+            ("no-key", Some(serde_json_lenient::json!({}))),
             (
-                "start-runs-command",
-                Session,
-                spec("box", Some(false), Some(Some("make")), None),
-                "The box spec runs a command and sets `io.pty_enabled` to `false`. A start \
-                 creates a box that runs a command only with a terminal. No box was created. \
-                 Run `min box run check` to run it.",
-            ),
-            (
-                "start-no-terminal",
-                Session,
-                spec("box", Some(false), Some(None), None),
-                "The box spec sets `io.pty_enabled` to `false`. A start creates only boxes \
-                 with a terminal. No box was created.",
-            ),
-            (
-                "task-as-session",
-                Session,
-                spec("task", Some(false), None, None),
-                "The box spec runs a command and sets `io.pty_enabled` to `false`. A start \
-                 creates a box that runs a command only with a terminal. No box was created. \
-                 Run `min box run check` to run it.",
-            ),
-            (
-                "run-terminal",
-                Task,
-                spec("box", Some(true), Some(None), None),
-                "The box spec sets `io.pty_enabled` to `true`. A run creates only boxes \
-                 with no terminal. No box was created. Run `min box start check` to start it.",
-            ),
-            (
-                "run-no-command",
-                Task,
-                spec("box", Some(false), Some(None), None),
-                "The box spec runs no command. A run creates only boxes that run one. \
-                 No box was created.",
-            ),
-            (
-                "session-as-task",
-                Task,
-                spec("session", Some(true), None, None),
-                "The box spec sets `io.pty_enabled` to `true`. A run creates only boxes \
-                 with no terminal. No box was created. Run `min box start check` to start it.",
-            ),
-            (
-                "run-until-stopped",
-                Task,
-                spec(
-                    "box",
-                    Some(false),
-                    Some(Some("make")),
-                    Some("until_stopped"),
-                ),
-                "The box spec sets `box.lifetime` to `until_stopped`. A run creates only \
-                 boxes whose lifetime is `until_complete`. No box was created.",
-            ),
-            (
-                "pty-unstated",
-                Task,
-                spec("box", None, Some(Some("make")), None),
-                "The box spec does not set `io.pty_enabled`. No box was created.",
+                "not-a-bool",
+                Some(serde_json_lenient::json!({"pty_enabled": "yes"})),
             ),
         ] {
-            let mut config = config(name, "/home/dev/proj");
-            config.creating_verb = verb;
+            let mut sent = serde_json_lenient::json!({
+                "v": 0,
+                "entry": "check",
+                "box": {"type": "box"},
+                "execution": {"exec": ["make"]},
+                "install": {"packages": []},
+                "network": {"mode": "host_ip"},
+            });
+            if let Some(io) = io {
+                sent["io"] = io;
+            }
             let err = mngr
-                .create_box_with_spec(config, Some(sent), None, None)
+                .create_box_with_spec(config(name, "/home/dev/proj"), Some(sent), None, None)
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{name}");
-            let refusal = err
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<VerbAttributeRefusal>())
-                .unwrap_or_else(|| panic!("{name}: a verb attribute refusal: {err}"));
-            assert_eq!(refusal.exit_code(), 3);
-            assert_eq!(refusal.to_string(), message, "{name}");
+            assert!(
+                err.get_ref().is_some_and(|e| e.is::<PtyUnstatedRefusal>()),
+                "{name}: {err}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "The box spec does not set `io.pty_enabled` to `true` or `false`. \
+                 Set it to `true` for a box with a terminal, or to `false` for a box with none. \
+                 No box was created.",
+                "{name}"
+            );
             assert_eq!(admission_refusal(&err), Some(3), "{name}");
             assert!(
                 mngr.get_record(BoxKeyPredicate::Name(name.to_string()))
@@ -7773,46 +7612,6 @@ mod create_stamp_tests {
                     .is_none(),
                 "{name}: a refused create files no record"
             );
-        }
-
-        for (name, verb, sent) in [
-            ("task-implied", Task, spec("task", Some(false), None, None)),
-            ("ci-implied", Task, {
-                let mut sent = spec("ci", Some(false), None, None);
-                sent["type"] = serde_json_lenient::json!({"root": "task"});
-                sent
-            }),
-            (
-                "box-run",
-                Task,
-                spec("box", Some(false), Some(Some("make")), None),
-            ),
-            (
-                "box-start",
-                Session,
-                spec("box", Some(true), Some(None), Some("until_stopped")),
-            ),
-            (
-                "session-implied",
-                Session,
-                spec("session", Some(true), None, None),
-            ),
-            (
-                "start-runs-command-pty",
-                Session,
-                spec("box", Some(true), Some(Some("make")), None),
-            ),
-            (
-                "session-exec",
-                Session,
-                spec("session", Some(true), Some(Some("make")), None),
-            ),
-        ] {
-            let mut config = config(name, "/home/dev/proj");
-            config.creating_verb = verb;
-            mngr.create_box_with_spec(config, Some(sent), None, None)
-                .await
-                .unwrap_or_else(|err| panic!("{name}: the verb admits the spec: {err}"));
         }
     }
 
@@ -7848,10 +7647,8 @@ mod create_stamp_tests {
             if let Some(root) = root {
                 sent["type"] = serde_json_lenient::json!({"root": root});
             }
-            let mut config = config(name, "/home/dev/proj");
-            config.creating_verb = minimald_rpc::CreatingVerb::Task;
             let err = mngr
-                .create_box_with_spec(config, Some(sent), None, None)
+                .create_box_with_spec(config(name, "/home/dev/proj"), Some(sent), None, None)
                 .await
                 .unwrap_err();
             let refusal = err
@@ -7959,10 +7756,10 @@ mod ended_box_tests {
 
     /// Creates the box `name` and activates it with the `on_destroy` hook
     /// `body`.
-    async fn active_box(mngr: &BoxManagerHandle, name: &str, body: String) -> SessionId {
+    async fn active_box(mngr: &BoxManagerHandle, name: &str, body: String) -> BoxId {
         let id = mngr.create_session(config(name), None).await.unwrap();
         let handle = mngr
-            .get_session(BoxKeyPredicate::Id(id))
+            .get_box(BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the new box resolves");
@@ -8023,7 +7820,7 @@ mod ended_box_tests {
 
         let (send, deleted) = Responder::channel();
         mngr.sender
-            .send(ManagerMessage::DeleteSession(id, false, send))
+            .send(ManagerMessage::DeleteBox(id, false, send))
             .await
             .expect("the manager takes the delete");
         assert!(

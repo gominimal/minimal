@@ -11,7 +11,7 @@ use std::sync::Arc;
 // `AttrValue` here, so this path and `graph::SetupForPackages` classify an entry through one
 // definition.
 use boxes::{
-    SessionId,
+    BoxId,
     core::compose::ComposeOptions,
     daemon::composer::{ComposeOutcome, SessionComposer},
     wire::request::{WireBoxEntry, WireContribution},
@@ -29,7 +29,7 @@ struct PackageAttrs {
 
 /// Credential-class mappings are dropped (see `TODO(secrets)`) and `read_only` is ignored. An
 /// entry that does not decode is an error, not a skip: this extractor feeds a credential filter,
-/// so an entry nobody can classify must never reach the session.
+/// so an entry nobody can classify must never reach the box.
 fn extract_package_attrs(b: &graph::BuildSpec) -> Result<PackageAttrs, std::io::Error> {
     Ok(PackageAttrs {
         state_wiring: extract_state_wiring(b)?,
@@ -255,7 +255,7 @@ pub(crate) fn build_composables(
 
     // The packages this project puts in every session: `[session] packages`, `[stack]`
     // build and runtime packages, and the graph-level `Stack`'s lists. They feed `top_level_names`
-    // for the closure walk and the effective Session block, so they land in the sandbox.
+    // for the closure walk and the effective Box block, so they land in the sandbox.
     //
     // When the client sent the box's expanded entry, the entry is the only source of the
     // project's `[session]` items. The client already expanded a `[session]` table into a session
@@ -572,7 +572,7 @@ pub(crate) fn run_composer(
         })?;
     }
     composer
-        .compose(SessionId::nil(), ComposeOptions::default())
+        .compose(BoxId::nil(), ComposeOptions::default())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))
 }
 

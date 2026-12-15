@@ -1,6 +1,6 @@
 //! Housekeeping the daemon runs on its own clock: cache cleaning and trimming the state volume.
 //!
-//! A clean runs [`op::CleanCache`] with every live session's packages held back. The data volume
+//! A clean runs [`op::CleanCache`] with every live box's packages held back. The data volume
 //! is mounted without `discard`, so in the microVM each clean is followed by an `FITRIM`
 //! ([`guest::trim_state_volume`](crate::guest::trim_state_volume)), and the trim also runs alone
 //! every [`TRIM_INTERVAL`]. [`Maintenance::mainloop`] takes requests one at a time, so two cleans
@@ -68,8 +68,8 @@ impl Maintenance {
                     Some(MaintenanceMessage::CleanNow { older_than, events, responder }) => {
                         let older_than = older_than.unwrap_or(UNUSED_FOR);
                         // A clean is daemon-internal work: give it a span of its own, so the
-                        // session-manager messages it sends (List, then GetSession per active
-                        // session) are its children instead of a root trace each.
+                        // box-manager messages it sends (List, then GetBox per active
+                        // box) are its children instead of a root trace each.
                         let report = tracing::Instrument::instrument(
                             clean(&self.state, older_than, events),
                             tracing::info_span!("maintenance.clean", trigger = "request"),
@@ -180,11 +180,11 @@ async fn clean(
     older_than: Duration,
     relay: Option<event_chan::UnboundedSender<CleanEvent>>,
 ) -> Result<CleanReport, std::io::Error> {
-    let sessions = state.sessions_manager().await;
+    let box_manager = state.box_manager().await;
 
     // Everything not in the keep set is a deletion candidate, so a partial answer is unusable: if
-    // any session cannot say what it needs, skip the clean.
-    let keep = match sessions.needed_packages().await {
+    // any box cannot say what it needs, skip the clean.
+    let keep = match box_manager.needed_packages().await {
         Ok(keep) => keep,
         Err(error) => {
             tracing::warn!(
@@ -343,11 +343,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn clean_keeps_what_a_session_needs_and_drops_the_rest() {
+    async fn clean_keeps_what_a_box_needs_and_drops_the_rest() {
         let (_dir, state, maintenance) = daemon().await;
 
-        let mngr = state.sessions_manager().await;
-        let _id = crate::box_manager::tests::active_session_needing(&mngr, "sess", "pkg-a").await;
+        let mngr = state.box_manager().await;
+        let _id = crate::box_manager::tests::active_box_needing(&mngr, "sess", "pkg-a").await;
         let needed: Vec<SpecHash> = mngr.needed_packages().await.unwrap().into_iter().collect();
         assert_eq!(needed.len(), 1, "the session needs its one package");
 
@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn clean_runs_with_no_sessions() {
+    async fn clean_runs_with_no_boxes() {
         let (_dir, state, maintenance) = daemon().await;
         let cache = state.daemon_context().await.local_cache();
         write_entry(&cache, &SpecHash::from_bytes([1; 32]));

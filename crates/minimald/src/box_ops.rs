@@ -312,7 +312,7 @@ enum Op {
 #[allow(dead_code)]
 pub struct SideOp {
     id: uuid::Uuid,
-    session: WeakBoxHandle,
+    box_handle: WeakBoxHandle,
 
     op: Op,
 
@@ -346,9 +346,9 @@ impl SideOp {
         }
     }
 
-    /// Only the session actor may call this.
+    /// Only the box actor may call this.
     pub(crate) async fn spawn_build(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         box_name: String,
         rebuild: bool,
         pkgs: Vec<String>,
@@ -357,7 +357,7 @@ impl SideOp {
     ) -> Result<(Self, mpsc::Receiver<BuildUpdate>), std::io::Error> {
         let (tx, rx) = mpsc::channel(buffer);
         let sop = Self::new_build(
-            session,
+            box_handle,
             box_name,
             rebuild,
             pkgs,
@@ -369,7 +369,7 @@ impl SideOp {
     }
 
     async fn new_build(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         box_name: String,
         rebuild: bool,
         pkgs: Vec<String>,
@@ -445,7 +445,7 @@ impl SideOp {
         Ok(Self {
             id: uuid::Uuid::now_v7(),
             cancel,
-            session,
+            box_handle,
             op: Op::Build {
                 packages: pkgs,
                 rebuild,
@@ -455,20 +455,20 @@ impl SideOp {
         })
     }
 
-    /// Only the session actor may call this.
+    /// Only the box actor may call this.
     pub(crate) async fn spawn_check(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         opts: CheckOpts,
         ctx: Context,
         buffer: usize,
     ) -> Result<(Self, mpsc::Receiver<CheckUpdate>), std::io::Error> {
         let (tx, rx) = mpsc::channel(buffer);
-        let sop = Self::new_check(session, opts, ctx, vec![CheckSink::Structured(tx)]).await?;
+        let sop = Self::new_check(box_handle, opts, ctx, vec![CheckSink::Structured(tx)]).await?;
         Ok((sop, rx))
     }
 
     async fn new_check(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         opts: CheckOpts,
         ctx: Context,
         sinks: Vec<CheckSink>,
@@ -585,16 +585,16 @@ impl SideOp {
         Ok(Self {
             id: uuid::Uuid::now_v7(),
             cancel,
-            session,
+            box_handle,
             op: Op::Check { opts, inner },
             handle,
         })
     }
 
     /// `buffer` bounds the queued updates, and a subscriber that stops draining stalls the
-    /// assembly. Only the session actor may call this.
+    /// assembly. Only the box actor may call this.
     pub(crate) async fn spawn_materialize(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         box_name: String,
         opts: MaterializeOpts,
         ctx: Context,
@@ -602,7 +602,7 @@ impl SideOp {
     ) -> Result<(Self, mpsc::Receiver<MaterializeUpdate>), std::io::Error> {
         let (tx, rx) = mpsc::channel(buffer);
         let sop = Self::new_materialize(
-            session,
+            box_handle,
             box_name,
             opts,
             ctx,
@@ -616,7 +616,7 @@ impl SideOp {
     /// rather than through a channel it has yet to be handed. The cancel token stops the package
     /// build only, because assembly is not interruptible.
     async fn new_materialize(
-        session: WeakBoxHandle,
+        box_handle: WeakBoxHandle,
         box_name: String,
         opts: MaterializeOpts,
         ctx: Context,
@@ -758,7 +758,7 @@ impl SideOp {
         Ok(Self {
             id: uuid::Uuid::now_v7(),
             cancel,
-            session,
+            box_handle,
             op: Op::Materialize { opts, inner },
             handle,
         })

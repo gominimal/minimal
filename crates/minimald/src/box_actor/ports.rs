@@ -354,7 +354,7 @@ impl BoxActor {
             None => {
                 crate::traced::spawn(async move {
                     let answer = host.ask_expose(port).await;
-                    // A session that already went away has already answered
+                    // A box that already went away has already answered
                     // its pending asks fail-closed (`stop_running`), so a
                     // handle that will not promote is the normal end of a
                     // late answer.
@@ -385,7 +385,7 @@ impl BoxActor {
     /// nobody-is-attached refusal.
     pub(super) async fn resume_ask(&mut self, id: AskId, port: u16, answer: AskEnd) {
         let Some(position) = self.pending_asks.iter().position(|ask| ask.id == id) else {
-            // The ask already ended another way (the session answered it fail-closed on its way
+            // The ask already ended another way (the box answered it fail-closed on its way
             // down) or the asker went away. Nothing is waiting on this answer and no decision
             // changes. Logged at info because an answer the audit cannot account for explains the
             // port that did not publish.
@@ -1360,7 +1360,7 @@ impl BoxActor {
         let Some(switch_address) = switch_address else {
             return;
         };
-        let session_name = record
+        let box_name = record
             .name
             .as_deref()
             .unwrap_or(crate::rpc::ANONYMOUS_SESSION);
@@ -1380,7 +1380,7 @@ impl BoxActor {
                 Err(error) => {
                     tracing::warn!(
                         session_id = %record.id,
-                        session_name,
+                        session_name = box_name,
                         port,
                         %from,
                         %to,
@@ -1413,7 +1413,7 @@ impl BoxActor {
             {
                 tracing::warn!(
                     session_id = %record.id,
-                    session_name,
+                    session_name = box_name,
                     port,
                     %from,
                     %error,
@@ -1426,7 +1426,7 @@ impl BoxActor {
             }
             tracing::info!(
                 session_id = %record.id,
-                session_name,
+                session_name = box_name,
                 port,
                 %from,
                 %to,
@@ -1456,7 +1456,7 @@ impl BoxActor {
         }
     }
 
-    /// Records on this session's record the published ports this launch
+    /// Records on this box's record the published ports this launch
     /// bound forwards for, when they differ from what the last
     /// launch recorded.
     #[cfg(target_os = "linux")]

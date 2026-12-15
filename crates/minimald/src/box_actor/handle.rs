@@ -51,15 +51,15 @@ impl BoxHandle {
         )
     }
 
-    /// Whether this session is being destroyed. Set after the destroy hooks run and before the host
+    /// Whether this box is being destroyed. Set after the destroy hooks run and before the host
     /// is stopped, so a command the destroy ends can see why.
     #[must_use]
     pub fn is_destroying(&self) -> bool {
         self.1.is_cancelled()
     }
 
-    /// Cancelled when this session's destroy starts. Cancelling this child token does not destroy
-    /// the session.
+    /// Cancelled when this box's destroy starts. Cancelling this child token does not destroy
+    /// the box.
     #[must_use]
     pub fn destroy_signal(&self) -> CancellationToken {
         self.1.child_token()
@@ -196,7 +196,7 @@ impl BoxHandle {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
         })
     }
-    /// `None` for a session without a host, a dead host, or a host that misses
+    /// `None` for a box without a host, a dead host, or a host that misses
     /// [`HOST_PROBE_TIMEOUT`]. Reads the host slot, not the mailbox, because an actor parked in a
     /// long message would otherwise hold every `min ls` for the full probe deadline.
     pub async fn get_attrs(&self) -> Option<HostAttrs> {
@@ -268,7 +268,7 @@ impl BoxHandle {
     }
 
     /// Awaits the hooks so a departing binding does not race its own teardown. A dead actor has no
-    /// session to run them against and is ignored.
+    /// box to run them against and is ignored.
     pub async fn run_detach_hooks(&self) {
         let (send, recv) = oneshot::channel();
         let _ = self.0.send(BoxMessage::RunDetachHooks(send)).await;
@@ -375,7 +375,7 @@ impl BoxHandle {
 
     /// Continues a parked port-publish ask with the human's answer, or its absence. Sent by the
     /// task [`BoxActor::route_ask`] spawned. A message that does not land is the normal end of a
-    /// late answer, because a stopped session answered its asks fail-closed.
+    /// late answer, because a stopped box answered its asks fail-closed.
     pub(crate) async fn ask_answered(&self, id: AskId, port: u16, answer: impl Into<AskEnd>) {
         let answer = answer.into();
         #[expect(
@@ -649,14 +649,14 @@ impl BoxHandle {
         recv.await.unwrap_or(Ok(Some(Vec::new())))
     }
 
-    /// Launches a host with nothing bound to it if the session has none running.
+    /// Launches a host with nothing bound to it if the box has none running.
     ///
     /// For callers that need the session's sandbox rather than its terminal: an SSH exec runs
     /// inside the sandbox, so the session process whose namespaces it joins has to exist.
     ///
     /// # Errors
     ///
-    /// [`AttachError::SessionPending`] on a session that is not yet `Active`,
+    /// [`AttachError::BoxPending`] on a session that is not yet `Active`,
     /// and [`AttachError::SpawnFailed`] if the host cannot be launched or the
     /// session actor is gone.
     pub async fn ensure_host(
@@ -676,7 +676,7 @@ impl BoxHandle {
         }
     }
 
-    /// Registers a forward relay so the session aborts it at teardown. The outcome is ignored
+    /// Registers a forward relay so the box aborts it at teardown. The outcome is ignored
     /// because a send error means the actor is gone and the forward ends with it.
     pub async fn track_forward(&self, forward: tokio::task::AbortHandle) {
         let _ = self.0.send(BoxMessage::TrackForward(forward)).await;

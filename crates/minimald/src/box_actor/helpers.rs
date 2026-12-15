@@ -1,5 +1,5 @@
 //! Patch materialization, lifecycle-hook running and logging, composition loading, name
-//! registration, and the inherited-environment builder for [`super`]'s session implementation.
+//! registration, and the inherited-environment builder for [`super`]'s box implementation.
 
 use super::*;
 
@@ -36,11 +36,11 @@ pub(crate) async fn materialize_patches_into_home(
     Ok(())
 }
 
-/// Runs the session's hooks for `event` and logs what each one did.
+/// Runs the box's hooks for `event` and logs what each one did.
 ///
-/// Returns an empty list when the session has no composition or no live host, because there is
+/// Returns an empty list when the box has no composition or no live host, because there is
 /// no sandbox for a hook to enter. That is not an error, and teardown must proceed.
-pub(super) async fn run_session_hooks(
+pub(super) async fn run_box_hooks(
     inner: &BoxInner,
     record: &BoxRecordHandle,
     event: crate::hooks::HookEvent,
@@ -68,13 +68,13 @@ pub(super) async fn run_session_hooks(
     };
     let name = registry_name(object.record());
     let ctx = crate::hooks::HookContext {
-        session_id: *record.id(),
-        session_name: &name,
+        box_id: *record.id(),
+        box_name: &name,
         composition,
         hooks_dir: object.hooks_path(),
         workspace: object.workspace_path(),
     };
-    // Teardown hooks share one budget so they cannot hold a session open. Setup hooks run
+    // Teardown hooks share one budget so they cannot hold a box open. Setup hooks run
     // unbounded (see [`crate::hooks::run_hooks`]).
     let budget = event.is_teardown().then_some(TEARDOWN_HOOK_BUDGET);
     let outcomes = crate::hooks::run_hooks(
@@ -91,11 +91,11 @@ pub(super) async fn run_session_hooks(
 
 /// Emits one record per hook run. Failures are warnings and carry the captured output, which is
 /// usually the only explanation of why the hook failed.
-pub(crate) fn log_hook_outcomes(session: &str, outcomes: &[crate::hooks::HookOutcome]) {
+pub(crate) fn log_hook_outcomes(box_name: &str, outcomes: &[crate::hooks::HookOutcome]) {
     for o in outcomes {
         if o.failed() {
             tracing::warn!(
-                session,
+                session = box_name,
                 event = o.event,
                 declared_by = %o.declared_by,
                 status = ?o.status,
@@ -104,7 +104,7 @@ pub(crate) fn log_hook_outcomes(session: &str, outcomes: &[crate::hooks::HookOut
             );
         } else {
             tracing::info!(
-                session,
+                session = box_name,
                 event = o.event,
                 declared_by = %o.declared_by,
                 "lifecycle hook ran",
@@ -181,7 +181,7 @@ pub(crate) fn registry_name(record: &Record) -> String {
 /// The server-side `AcceptEnv` allowlist: `LANG`, `LC_*` and `TZ`. Everything else the client
 /// set on the channel is control plumbing read by the daemon and must not leak into the shell
 /// environment.
-pub(crate) fn inherited_session_env(
+pub(crate) fn inherited_box_env(
     channel_env: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     channel_env

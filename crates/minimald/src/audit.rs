@@ -174,7 +174,7 @@ pub(crate) async fn try_append_capped(
     record: &DecisionRecord,
     cap: u64,
 ) -> std::io::Result<()> {
-    // One append at a time across every session's actor: the rotation is an open, stat, rename,
+    // One append at a time across every box's actor: the rotation is an open, stat, rename,
     // reopen sequence on the shared log (see [`APPEND`]). Held until the line is flushed, so no
     // append reads the size of a file another is mid-rotation on.
     let _append = APPEND.lock().await;

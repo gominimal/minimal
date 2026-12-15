@@ -496,8 +496,8 @@ async fn silent_client_is_dropped_after_the_handshake_deadline() {
 }
 
 #[tokio::test]
-async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
-    use crate::test_harness::{create_configured_session, create_session_req};
+async fn dropping_a_connection_reaps_only_its_unfinalized_boxes() {
+    use crate::test_harness::{create_configured_box, create_session_req};
     use minimald_rpc::{CreateSession, GetSessionRecord, GetSessionRecordRequest};
 
     let dir = TempDir::new().unwrap();
@@ -511,7 +511,7 @@ async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
             .ok()
             .expect("create pending session")
             .id;
-        let active = create_configured_session(&mut client, "finalized", "/tmp").await;
+        let active = create_configured_box(&mut client, "finalized", "/tmp").await;
         (pending, active)
     };
 
@@ -550,13 +550,13 @@ async fn dropping_a_connection_reaps_only_its_unfinalized_sessions() {
     let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
 }
 
-/// The reap of an unfinalized session is a child of the CreateSession `rpc` span, in the client's
+/// The reap of an unfinalized box is a child of the CreateSession `rpc` span, in the client's
 /// trace, and so is the record read it sends. In the file log it stays under `conn`.
 ///
 /// Driven through `Server::run`, because the teardown reap lives in its accept loop and
 /// `TestServer::connect` does not run it.
 #[tokio::test]
-async fn the_reap_of_an_unfinalized_session_joins_its_creators_trace() {
+async fn the_reap_of_an_unfinalized_box_joins_its_creators_trace() {
     use crate::test_harness::{SpanLog, create_session_req};
     use minimald_rpc::CreateSession;
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -650,9 +650,9 @@ async fn attach_from_elsewhere_between_a_creators_close_and_its_reap_is_refused(
         .id;
     let (parked, release) = reap_seam::hold(id);
     let working = state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(box_manager::BoxKeyPredicate::Id(id))
+        .get_box(box_manager::BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("session should resolve")
@@ -1326,12 +1326,12 @@ async fn proxy_listens_on_configured_port() {
 
     let backend = spawn_backend_saying("live").await;
     state
-        .sessions_manager()
+        .box_manager()
         .await
         .hostnames()
         .write()
         .unwrap()
-        .register_host_net(::boxes::SessionId::nil(), "web");
+        .register_host_net(::boxes::BoxId::nil(), "web");
     let authority = format!("web.min.internal:{backend}");
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -1403,12 +1403,12 @@ async fn proxy_auto_selects_free_port() {
 
     let backend = spawn_backend_saying("selected").await;
     state
-        .sessions_manager()
+        .box_manager()
         .await
         .hostnames()
         .write()
         .unwrap()
-        .register_host_net(::boxes::SessionId::nil(), "web");
+        .register_host_net(::boxes::BoxId::nil(), "web");
     let authority = format!("web.min.internal:{backend}");
     let routed = proxy_get(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound),
@@ -2259,7 +2259,7 @@ fn refused_ports(log: &str) -> Vec<u16> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn local_zone_routes_on_an_instance_scoped_registry() {
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
 
     let dir = TempDir::new().unwrap();
     let state = ServerStateHandle::new(test_config(&dir), None)
@@ -2271,11 +2271,11 @@ async fn local_zone_routes_on_an_instance_scoped_registry() {
         "a daemon's instance id is its own, not the shared label"
     );
 
-    let registry = state.sessions_manager().await.hostnames();
+    let registry = state.box_manager().await.hostnames();
     registry
         .write()
         .unwrap()
-        .register_host_net(SessionId::nil(), "web");
+        .register_host_net(BoxId::nil(), "web");
 
     let read = registry.read().unwrap();
     assert!(read.resolve("web.min.internal:8080").is_some());
@@ -2300,7 +2300,7 @@ async fn two_daemons_route_hostnames_concurrently() {
     use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr};
 
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
 
     // `in_microvm` makes a registry route an own-IP box to its reported address, not to the one
     // loopback address every native box would share.
@@ -2336,16 +2336,16 @@ async fn two_daemons_route_hostnames_concurrently() {
     spawn_backend_on(SocketAddr::new(IpAddr::V4(lease_a), published), "daemon-a").await;
     spawn_backend_on(SocketAddr::new(IpAddr::V4(lease_b), published), "daemon-b").await;
 
-    let registry_a = a.sessions_manager().await.hostnames();
-    let registry_b = b.sessions_manager().await.hostnames();
+    let registry_a = a.box_manager().await.hostnames();
+    let registry_b = b.box_manager().await.hostnames();
     registry_a.write().unwrap().report_own_address(
-        SessionId::nil(),
+        BoxId::nil(),
         "web",
         lease_a,
         BTreeMap::from([(80, published)]),
     );
     registry_b.write().unwrap().report_own_address(
-        SessionId::nil(),
+        BoxId::nil(),
         "web",
         lease_b,
         BTreeMap::from([(80, published)]),
@@ -2668,7 +2668,7 @@ async fn a_microvm_daemon_attaches_to_the_host_switch_s_own_subnet() {
 async fn answerer_starts_and_serves_the_zone_on_loopback() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
     use hickory_proto::op::{Message, ResponseCode};
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::{RData, RecordType};
@@ -2690,11 +2690,11 @@ async fn answerer_starts_and_serves_the_zone_on_loopback() {
     let state = ServerStateHandle::new(test_config(&dir), None)
         .await
         .unwrap();
-    let hostnames = state.sessions_manager().await.hostnames();
+    let hostnames = state.box_manager().await.hostnames();
     hostnames
         .write()
         .expect("registry lock")
-        .register_host_net(SessionId::nil(), "web");
+        .register_host_net(BoxId::nil(), "web");
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let answerer = ZoneAnswerer::new(hostnames, AnswerScope::Native);
@@ -2782,7 +2782,7 @@ async fn answerer_relocates_when_its_default_port_is_busy() {
     let state = ServerStateHandle::new(test_config(&dir), None)
         .await
         .unwrap();
-    let hostnames = state.sessions_manager().await.hostnames();
+    let hostnames = state.box_manager().await.hostnames();
     let answerer = ZoneAnswerer::new(hostnames, AnswerScope::Native);
     crate::traced::spawn(drive_answerer_until_serving(
         state.clone(),
@@ -2828,7 +2828,7 @@ async fn answerer_relocates_when_its_default_port_is_busy() {
 async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use ::boxes::SessionId;
+    use ::boxes::BoxId;
     use hickory_proto::op::{Message, ResponseCode};
     use hickory_proto::rr::RecordType;
 
@@ -2845,11 +2845,11 @@ async fn a_walked_answerer_publication_keeps_the_bind_and_reports_the_rung() {
     let state = ServerStateHandle::new(test_config(&dir), None)
         .await
         .unwrap();
-    let hostnames = state.sessions_manager().await.hostnames();
+    let hostnames = state.box_manager().await.hostnames();
     hostnames
         .write()
         .expect("registry lock")
-        .register_host_net(SessionId::nil(), "web");
+        .register_host_net(BoxId::nil(), "web");
 
     // A free port stands in for the documented default, with a free rung above it. Probed last,
     // right before the drive binds it: a sibling test process allocating loopback ports in

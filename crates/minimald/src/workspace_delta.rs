@@ -1,7 +1,7 @@
 //! Workspace-change detection for the shell-exit prompt.
 //!
 //! A [`DeltaSource`] pairs a baseline snapshot of the session's workspace, taken before the
-//! session process launches, with the workspace root. Both walks are bounded by [`WALK_TIMEOUT`],
+//! box process launches, with the workspace root. Both walks are bounded by [`WALK_TIMEOUT`],
 //! and a walk that overruns yields no [`DeltaSource`] (at activation) or no delta (at exit).
 //!
 //! Regular files up to [`DIGEST_CAP_BYTES`] are compared by content digest, so a same-length edit
@@ -67,7 +67,7 @@ impl DeltaSource {
 
     /// Takes the baseline snapshot of `root` on the blocking pool, bounded by
     /// [`WALK_TIMEOUT`]. Returns `None` when the workspace cannot be walked
-    /// in time — change detection is then disabled for the session's lifetime
+    /// in time — change detection is then disabled for the box's lifetime
     /// rather than misreporting or stalling activation.
     pub(crate) async fn arm(root: PathBuf) -> Option<Arc<Self>> {
         let tips_root = root.clone();

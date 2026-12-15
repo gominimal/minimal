@@ -1,5 +1,5 @@
 use boxes::{
-    Record, SessionId,
+    BoxId, Record,
     box_name::{DerivedAssignment, DerivedName},
     store::{BoxKey, BoxObject, DiskBox, DiskBoxKey, DiskLoader, Loader as _},
 };
@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordPredicate {
-    Id(SessionId),
+    Id(BoxId),
     Name(String),
 }
 
@@ -27,7 +27,7 @@ enum StoreMessage {
     Handles(oneshot::Sender<Result<Vec<BoxRecordHandle>, std::io::Error>>),
     Create(
         Box<Record>,
-        Option<SessionId>,
+        Option<BoxId>,
         oneshot::Sender<Result<BoxRecordHandle, std::io::Error>>,
     ),
     CreateDerived(
@@ -38,14 +38,14 @@ enum StoreMessage {
         RecordPredicate,
         oneshot::Sender<Result<Option<BoxRecordHandle>, std::io::Error>>,
     ),
-    SessionGet(DiskBoxKey, oneshot::Sender<Result<Record, std::io::Error>>),
+    BoxGet(DiskBoxKey, oneshot::Sender<Result<Record, std::io::Error>>),
     BoxObject(DiskBoxKey, oneshot::Sender<Result<DiskBox, std::io::Error>>),
-    SessionWrite(
+    BoxWrite(
         DiskBoxKey,
         Box<Record>,
         oneshot::Sender<Result<(), std::io::Error>>,
     ),
-    SessionDelete(DiskBoxKey, oneshot::Sender<Result<(), std::io::Error>>),
+    BoxDelete(DiskBoxKey, oneshot::Sender<Result<(), std::io::Error>>),
     CompositionLoad(
         DiskBoxKey,
         oneshot::Sender<Result<Option<boxes::core::compose::Composition>, std::io::Error>>,
@@ -68,7 +68,7 @@ enum StoreMessage {
 
 struct CreateDerived {
     record: Record,
-    handed: Option<SessionId>,
+    handed: Option<BoxId>,
     derived: DerivedName,
     fresh: bool,
 }
@@ -78,17 +78,17 @@ pub struct Store {
     weak_self: WeakStoreHandle,
     store: DiskLoader,
     /// Mints the id of each record. A test passes one that repeats an id.
-    mint: fn() -> SessionId,
+    mint: fn() -> BoxId,
 }
 
 impl Store {
     pub async fn init(minimal_state_dir: DaemonAbsPath) -> Result<StoreHandle, std::io::Error> {
-        Self::init_with_mint(minimal_state_dir, SessionId::mint).await
+        Self::init_with_mint(minimal_state_dir, BoxId::mint).await
     }
 
     pub(crate) async fn init_with_mint(
         minimal_state_dir: DaemonAbsPath,
-        mint: fn() -> SessionId,
+        mint: fn() -> BoxId,
     ) -> Result<StoreHandle, std::io::Error> {
         let l = DiskLoader::new(minimal_state_dir.clone())?;
 
@@ -127,7 +127,7 @@ impl Store {
     fn create(
         &mut self,
         mut record: Record,
-        handed: Option<SessionId>,
+        handed: Option<BoxId>,
     ) -> Result<DiskBoxKey, std::io::Error> {
         record.id = self.new_id(handed)?;
         self.store.create_with_id(record)
@@ -149,7 +149,7 @@ impl Store {
         self.store.create_with_derived_name(record, &derived, fresh)
     }
 
-    fn new_id(&mut self, handed: Option<SessionId>) -> Result<SessionId, std::io::Error> {
+    fn new_id(&mut self, handed: Option<BoxId>) -> Result<BoxId, std::io::Error> {
         let id = handed.unwrap_or_else(self.mint);
         if self.store.find_by_id(&id)?.is_some() {
             tracing::warn!(
@@ -197,16 +197,16 @@ impl Store {
                         .map(|opt| opt.map(|k| self.handle_for(k))),
                 );
             }
-            StoreMessage::SessionGet(k, r) => {
+            StoreMessage::BoxGet(k, r) => {
                 let _ = r.send(self.store.get(&k).map(|o| o.record().clone()));
             }
             StoreMessage::BoxObject(k, r) => {
                 let _ = r.send(self.store.get(&k));
             }
-            StoreMessage::SessionWrite(k, v, r) => {
+            StoreMessage::BoxWrite(k, v, r) => {
                 let _ = r.send(self.store.save(&k, &v));
             }
-            StoreMessage::SessionDelete(k, r) => {
+            StoreMessage::BoxDelete(k, r) => {
                 #[cfg(test)]
                 if test_faults::take_delete_failure(k.id()) {
                     let _ = r.send(Err(std::io::Error::other(
@@ -269,7 +269,7 @@ impl StoreHandle {
     pub async fn create_under(
         &self,
         record: Record,
-        id: SessionId,
+        id: BoxId,
     ) -> Result<BoxRecordHandle, std::io::Error> {
         let (send, recv) = oneshot::channel();
         // Ignore send errors - the recv will also fail.
@@ -288,7 +288,7 @@ impl StoreHandle {
     pub async fn create_derived(
         &self,
         record: Record,
-        handed: Option<SessionId>,
+        handed: Option<BoxId>,
         derived: DerivedName,
         fresh: bool,
     ) -> Result<(BoxRecordHandle, DerivedAssignment), std::io::Error> {
@@ -327,7 +327,7 @@ pub struct BoxRecordHandle {
 }
 
 impl BoxRecordHandle {
-    pub fn id(&self) -> &SessionId {
+    pub fn id(&self) -> &BoxId {
         self.k.id()
     }
 
@@ -348,7 +348,7 @@ impl BoxRecordHandle {
         let _ = self
             .h
             .sender
-            .send(StoreMessage::SessionGet(self.k.clone(), send))
+            .send(StoreMessage::BoxGet(self.k.clone(), send))
             .await;
         recv.await.expect("corresponding store is dead")
     }
@@ -359,11 +359,7 @@ impl BoxRecordHandle {
         let _ = self
             .h
             .sender
-            .send(StoreMessage::SessionWrite(
-                self.k.clone(),
-                Box::new(new),
-                send,
-            ))
+            .send(StoreMessage::BoxWrite(self.k.clone(), Box::new(new), send))
             .await;
         recv.await.expect("corresponding store is dead")
     }
@@ -374,7 +370,7 @@ impl BoxRecordHandle {
         let _ = self
             .h
             .sender
-            .send(StoreMessage::SessionDelete(self.k.clone(), send))
+            .send(StoreMessage::BoxDelete(self.k.clone(), send))
             .await;
         recv.await.expect("corresponding store is dead")
     }
@@ -411,7 +407,7 @@ impl BoxRecordHandle {
     }
 
     /// Returns `Ok(None)` when the sidecar is absent. The payload is opaque bytes, and the
-    /// session actor owns its format.
+    /// box actor owns its format.
     pub async fn load_delta_baseline(&self) -> Result<Option<Vec<u8>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
         let _ = self
@@ -456,26 +452,26 @@ impl WeakStoreHandle {
 /// Keyed by box id so parallel tests do not see each other's faults.
 #[cfg(test)]
 pub(crate) mod test_faults {
-    use boxes::SessionId;
+    use boxes::BoxId;
     use std::sync::Mutex;
 
-    static FAIL_NEXT_DELETE: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+    static FAIL_NEXT_DELETE: Mutex<Vec<BoxId>> = Mutex::new(Vec::new());
 
-    pub(crate) fn fail_next_delete(id: SessionId) {
+    pub(crate) fn fail_next_delete(id: BoxId) {
         FAIL_NEXT_DELETE
             .lock()
             .expect("test fault lock poisoned")
             .push(id);
     }
 
-    pub(crate) fn delete_failure_armed(id: &SessionId) -> bool {
+    pub(crate) fn delete_failure_armed(id: &BoxId) -> bool {
         FAIL_NEXT_DELETE
             .lock()
             .expect("test fault lock poisoned")
             .contains(id)
     }
 
-    pub(super) fn take_delete_failure(id: &SessionId) -> bool {
+    pub(super) fn take_delete_failure(id: &BoxId) -> bool {
         let mut armed = FAIL_NEXT_DELETE.lock().expect("test fault lock poisoned");
         match armed.iter().position(|armed_id| armed_id == id) {
             Some(index) => {
@@ -502,7 +498,7 @@ mod tests {
 
     fn record_named(name: &str) -> Record {
         Record {
-            id: SessionId::nil(),
+            id: BoxId::nil(),
             name: Some(name.to_string()),
             username: Some("alice".to_string()),
             project_path: HostAbsPath::try_new("/home/alice/proj").unwrap(),
@@ -537,7 +533,7 @@ mod tests {
     async fn store_seeded_with(
         dir: &TempDir,
         records: impl IntoIterator<Item = Record>,
-    ) -> (StoreHandle, Vec<SessionId>) {
+    ) -> (StoreHandle, Vec<BoxId>) {
         let handle = Store::init(daemon_dir(dir)).await.unwrap();
         let mut ids = Vec::new();
         for r in records {
@@ -548,8 +544,8 @@ mod tests {
 
     #[tokio::test]
     async fn colliding_box_id_refuses_creation() {
-        static HELD: std::sync::OnceLock<SessionId> = std::sync::OnceLock::new();
-        fn mint_the_held_id() -> SessionId {
+        static HELD: std::sync::OnceLock<BoxId> = std::sync::OnceLock::new();
+        fn mint_the_held_id() -> BoxId {
             *HELD
                 .get()
                 .expect("the held id is set before the store mints")
@@ -617,7 +613,7 @@ mod tests {
             .expect("record should resolve")
     }
 
-    async fn stored_ids(store: &StoreHandle) -> BTreeSet<SessionId> {
+    async fn stored_ids(store: &StoreHandle) -> BTreeSet<BoxId> {
         store
             .handles()
             .await
@@ -635,7 +631,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn handles_yield_one_per_seeded_session() {
+    async fn handles_yield_one_per_seeded_box() {
         let tmp = TempDir::new().unwrap();
         let (store, ids) =
             store_seeded_with(&tmp, (0..3).map(|i| record_named(&format!("s{i}")))).await;
@@ -774,7 +770,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn delete_leaves_other_sessions_intact() {
+    async fn delete_leaves_other_boxes_intact() {
         let tmp = TempDir::new().unwrap();
         let (store, ids) =
             store_seeded_with(&tmp, [record_named("keep"), record_named("drop")]).await;
@@ -811,7 +807,7 @@ mod tests {
         let store = Store::init(daemon_dir(&tmp)).await.unwrap();
 
         let handle = store.create(record_named("fresh")).await.unwrap();
-        assert_ne!(*handle.id(), SessionId::nil(), "id must be allocated");
+        assert_ne!(*handle.id(), BoxId::nil(), "id must be allocated");
 
         let record = handle.record().await.unwrap();
         assert_eq!(record.id, *handle.id());

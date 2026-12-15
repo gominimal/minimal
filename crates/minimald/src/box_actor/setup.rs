@@ -30,7 +30,7 @@ fn warn_port_refusal(
     );
 }
 
-/// The egress section the gate compiles for a session, materialized from
+/// The egress section the gate compiles for a box, materialized from
 /// [`boxes::effective_egress`]: `None` for allow-all.
 ///
 /// Shared by the session launcher and the task path ([`crate::exec::task_network`]), so a task
@@ -49,7 +49,7 @@ pub(crate) fn effective_egress_section(
 }
 
 /// The context with its task state keyed on the record's host project, not on the workspace tree
-/// the mfile was parsed from. That tree is laid out afresh under a new session id each time, so
+/// the mfile was parsed from. That tree is laid out afresh under a new box id each time, so
 /// a key taken from it would start every run empty and leave an orphan behind.
 pub(super) fn keyed_on_project(ctx: mctx::Context, record: &boxes::Record) -> mctx::Context {
     ctx.with_state_root(
@@ -61,10 +61,10 @@ pub(super) fn keyed_on_project(ctx: mctx::Context, record: &boxes::Record) -> mc
     )
 }
 
-/// The policy the gate enforces for a session: its declared ingress and its egress resolved by
+/// The policy the gate enforces for a box: its declared ingress and its egress resolved by
 /// [`effective_egress_section`]. The declaration on the record is left untouched, so a client
 /// reads back what the box was launched with.
-pub(crate) fn effective_session_policy(
+pub(crate) fn effective_box_policy(
     policy: &boxes::BoxPolicy,
     network: boxes::NetworkMode,
     phase: boxes::EgressDefaultPhase,
@@ -80,7 +80,7 @@ pub(crate) fn effective_session_policy(
     }
 }
 
-/// How long [`BoxActor::check_composed_packages`] waits for the session graph to resolve.
+/// How long [`BoxActor::check_composed_packages`] waits for the box graph to resolve.
 ///
 /// Evaluating the graph can clone the upstream repo with no bound of its own, and the check runs
 /// inside the `FinalizeSession` round-trip. A client whose deadline expires does not cancel the
@@ -146,10 +146,10 @@ impl BoxActor {
     fn watch_fallback_landing(&self, record: &Record, ingress: &boxes::IngressPolicy) {
         let book = Arc::clone(&self.loopback);
         let hostnames = Arc::clone(&self.hostnames);
-        let session = record.id;
+        let box_id = record.id;
         let mappings = ingress.port_mappings.clone();
         crate::traced::spawn_detached(
-            tracing::info_span!(parent: None, "session.fallback_port_watch", session = %session),
+            tracing::info_span!(parent: None, "session.fallback_port_watch", session = %box_id),
             async move {
                 if book.await_landing().await != crate::net::dns::RangeVerdict::Absent {
                     return;
@@ -157,7 +157,7 @@ impl BoxActor {
                 let held = hostnames
                     .read()
                     .expect("hostname registry lock poisoned")
-                    .fallback_port_refusal(session);
+                    .fallback_port_refusal(box_id);
                 let Some((port, holder)) = held else {
                     return;
                 };
@@ -171,7 +171,7 @@ impl BoxActor {
                     holder: minimald_rpc::PortHolder::Box(holder),
                 };
                 tracing::warn!(
-                    session = %session,
+                    session = %box_id,
                     port = refusal.port,
                     address = %std::net::Ipv4Addr::LOCALHOST,
                     holder = %refusal.holder.log_label(),
@@ -257,7 +257,7 @@ impl BoxActor {
             _ => scaffold_and_compose(),
         }?;
         // Set before the match so the finalize check judges the graph this compose evaluated,
-        // whether the session is promoted here or through `handle_verdict`.
+        // whether the box is promoted here or through `handle_verdict`.
         (self.composed_graph_names, self.composed_upstream_pin) = match composed {
             Some(composed) => (Some(composed.names), composed.pin),
             None => (None, None),
@@ -301,7 +301,7 @@ impl BoxActor {
     /// Resumes a `Draft` session with the client's verdict and moves the record to
     /// `Materializing`.
     ///
-    /// A session that is already `Active` or was never configured, and a verdict the composer
+    /// A box that is already `Active` or was never configured, and a verdict the composer
     /// can't apply, come back as a [`BoxStep::Fault`] and leave the session `Draft` and
     /// resumable.
     pub(super) async fn handle_verdict(
@@ -328,7 +328,7 @@ impl BoxActor {
         };
 
         // Clone rather than take: `resume_from_verdict` consumes the state,
-        // and a rejected verdict has to leave the session resumable.
+        // and a rejected verdict has to leave the box resumable.
         let composition = match resume_from_verdict((**pending).clone(), verdict) {
             Ok(c) => c,
             Err(e) => return Ok(BoxStep::Fault { error: e.into() }),
@@ -350,10 +350,10 @@ impl BoxActor {
         Ok(BoxStep::Materialized { id: record.id })
     }
 
-    /// Finalizes a `Materializing` session: checks the upload markers and package names,
+    /// Finalizes a `Materializing` box: checks the upload markers and package names,
     /// materializes the patches, runs the activate hooks and promotes the record to `Active`.
     ///
-    /// Idempotent: a retry on an `Active` session returns success without side effects.
+    /// Idempotent: a retry on an `Active` box returns success without side effects.
     pub(super) async fn finalize(
         &mut self,
     ) -> Result<minimald_rpc::FinalizeSessionResponse, std::io::Error> {
@@ -367,7 +367,7 @@ impl BoxActor {
             BoxState::Materializing => {
                 // An actor spawned from an on-disk `Materializing` record after a restart
                 // (the reap in `BoxManager::init` failed) has no composition. `has_patches`
-                // below would be false and skip the marker check, and the session would be
+                // below would be false and skip the marker check, and the box would be
                 // promoted with an empty home. Fault instead.
                 if !matches!(
                     &self.inner,
@@ -447,7 +447,7 @@ impl BoxActor {
                 }
 
                 // Every composed package name must resolve before promotion, or activate
-                // returns an id for a session whose first spawn fails with `no such package`.
+                // returns an id for a box whose first spawn fails with `no such package`.
                 let mut package_check_skipped = false;
                 if self.check_packages_at_finalize
                     && let BoxInner::Active {
@@ -496,9 +496,9 @@ impl BoxActor {
                 // launching hooks first would make such a box impossible to activate. The
                 // registration reads only identity, network mode and policy, which the
                 // `Active` write below does not change. If finalize fails after this point,
-                // the client's activate cleanup destroys the session and the destroy withdraws
+                // the client's activate cleanup destroys the box and the destroy withdraws
                 // the publish ([`Self::deregister_hostname`]). A retried finalize registers
-                // again, which is idempotent per session id.
+                // again, which is idempotent per box id.
                 #[cfg(target_os = "linux")]
                 let yielded_ports = self.register_hostname(&record, true).await;
                 #[cfg(target_os = "linux")]
@@ -724,13 +724,10 @@ impl BoxActor {
                                 warn_port_refusal(&record, published, &refusal);
                             }
                         })?;
-                    let outcomes = run_session_hooks(
-                        &self.inner,
-                        &self.record,
-                        crate::hooks::HookEvent::Activate,
-                    )
-                    .await;
-                    // Unlike other transitions, an activate failure aborts: a session whose setup
+                    let outcomes =
+                        run_box_hooks(&self.inner, &self.record, crate::hooks::HookEvent::Activate)
+                            .await;
+                    // Unlike other transitions, an activate failure aborts: a box whose setup
                     // script failed is not the environment the user asked for.
                     if let Some(failed) = outcomes.iter().find(|o| o.failed()) {
                         return Err(std::io::Error::new(
@@ -786,7 +783,7 @@ impl BoxActor {
         Ok(record.name.clone().unwrap_or_else(|| record.id.to_string()))
     }
 
-    /// Starts a background package build as a side-op on this session and returns its event
+    /// Starts a background package build as a side-op on this box and returns its event
     /// receiver, which closes when the build ends. The context is rebuilt per call so the build
     /// sees `minimal.toml` edits.
     pub(super) async fn start_build(
@@ -808,7 +805,7 @@ impl BoxActor {
         Ok(rx)
     }
 
-    /// Starts a background check run as a side-op on this session and returns its result
+    /// Starts a background check run as a side-op on this box and returns its result
     /// receiver, which closes when the run ends. Like [`start_build`](Self::start_build) it uses
     /// a fresh context.
     pub(super) async fn start_check(
@@ -827,7 +824,7 @@ impl BoxActor {
         Ok(rx)
     }
 
-    /// Starts a background materialize run as a side-op on this session and returns its
+    /// Starts a background materialize run as a side-op on this box and returns its
     /// receiver, which closes when the run ends. Like [`start_build`](Self::start_build) it uses
     /// a fresh context.
     pub(super) async fn start_materialize(
@@ -878,7 +875,7 @@ impl BoxActor {
             }
         }
         let delta = DeltaSource::arm(workspace_root).await;
-        // A failed arm is persisted too, so a restart does not re-snapshot a tree the session
+        // A failed arm is persisted too, so a restart does not re-snapshot a tree the box
         // may already have modified.
         match workspace_delta::to_sidecar_bytes(delta.as_ref()) {
             Ok(bytes) => {
@@ -911,7 +908,7 @@ impl BoxActor {
         }
     }
 
-    /// Returns this session's workspace-rooted [`mctx::Context`]. It is not cached, so execution
+    /// Returns this box's workspace-rooted [`mctx::Context`]. It is not cached, so execution
     /// follows `minimal.toml` edits.
     ///
     /// The on-disk record must be `Active`, as in [`BoxActor::attach`]. `BoxInner::Active` alone
@@ -956,7 +953,7 @@ impl BoxActor {
         )
     }
 
-    /// The mctx [`Config`] rooted at this session's workspace.
+    /// The mctx [`Config`] rooted at this box's workspace.
     ///
     /// [`Config`]: mctx::Config
     pub(super) fn workspace_config(&self, wsp: &DaemonAbsPath) -> Result<mctx::Config, String> {
@@ -979,7 +976,7 @@ impl BoxActor {
     /// [`mctx::Context::new`] can succeed.
     ///
     /// Runs from [`Self::configure_loadout`], ahead of the composition. [`Self::build_context`]
-    /// repeats it as a backstop for sessions brought up from disk.
+    /// repeats it as a backstop for boxes brought up from disk.
     pub(super) fn scaffold_mfile_if_missing(&self, wsp: &DaemonAbsPath) -> Result<(), String> {
         // Looked up beneath the workspace only: the box controls it, so a
         // look-up by plain path would follow a link there out of it
@@ -1108,7 +1105,7 @@ impl BoxActor {
         Ok(minimald_rpc::PrepareBuildBoxesResponse {})
     }
 
-    /// Refuses a composition that names a package the session's graph does not declare, naming
+    /// Refuses a composition that names a package the box's graph does not declare, naming
     /// each package and who declared it.
     ///
     /// Resolves names only. When [`Self::configure_loadout`] captured the compose-time graph's

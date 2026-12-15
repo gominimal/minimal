@@ -64,7 +64,7 @@ pub(crate) const SHELL_EXIT_KEEP_REGISTERED: &str = "Exit, keeping the session's
 /// await it like [`SHELL_EXIT_PROMPT`].
 pub(crate) const ASK_PROMPT: &str = "Allow the publish to the host?";
 
-/// How much session output one ask dialog parks while the human thinks. Past it the mailbox
+/// How much box output one ask dialog parks while the human thinks. Past it the mailbox
 /// fills as it does for any client that stopped keeping up, and [`OUTPUT_STALL_TIMEOUT`]
 /// decides the binding's fate. It is a memory bound, so a chatty box cannot hold an unbounded
 /// buffer hostage to an answer.
@@ -139,7 +139,7 @@ pub(super) enum MainloopExitReason {
     /// entrypoint.
     ProcessExited,
     Shutdown,
-    /// The host shed this binding because its mailbox stopped taking session output within
+    /// The host shed this binding because its mailbox stopped taking box output within
     /// [`OUTPUT_STALL_TIMEOUT`].
     Shed,
 }
@@ -258,7 +258,7 @@ impl TeardownCause {
     /// What to tell the user above the shell-exit prompt. Empty for a shell that exited under
     /// its own control, because [`SHELL_EXIT_PROMPT`] already speaks for it. Non-empty when the
     /// master failed for a reason other than the shell exiting, or when the shell was killed:
-    /// that also arrives as [`EIO_ON_EXIT`], and the prompt would pass a killed session for a
+    /// that also arrives as [`EIO_ON_EXIT`], and the prompt would pass a killed box for a
     /// clean exit.
     pub(super) fn notices(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -502,7 +502,7 @@ impl Binding {
         };
 
         // The channel id correlates these lines with the connection's `accepted connection` and
-        // `closed` lines, and the name says which session a report is about.
+        // `closed` lines, and the name says which box a report is about.
         //
         // A root of its own, because a binding lives as long as its channel, past the attach
         // that asked for it.
@@ -847,7 +847,7 @@ impl Binding {
 
         // Whether the session outlives this binding, and so should run its `on_detach` hooks. A
         // shell exit resolved as "delete" flows into destruction, which runs its own hooks.
-        let session_outlives_us = match exit_reason {
+        let box_outlives_us = match exit_reason {
             MainloopExitReason::HostGone => false,
             // The entrypoint returned and the daemon ends the box whether or not a client is
             // attached, so no prompt asks and no detach hook runs.
@@ -901,7 +901,7 @@ impl Binding {
         // Asked of the session actor because on the shell-exit path the departing shell is
         // already gone, so the actor mints a host for the hook as activation does. Awaited so
         // the hooks do not race this binding's teardown.
-        if session_outlives_us && let Some(control) = self.control.as_ref() {
+        if box_outlives_us && let Some(control) = self.control.as_ref() {
             control.detached().await;
         }
 
@@ -1420,6 +1420,6 @@ fn escape_controls(text: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExitDisposition {
     Kept,
-    /// The session was torn down, running its `on_destroy` hooks on the way.
+    /// The box was torn down, running its `on_destroy` hooks on the way.
     Destroyed,
 }

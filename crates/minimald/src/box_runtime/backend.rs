@@ -2,9 +2,9 @@
 
 use super::*;
 
-/// How a session process ended, as `hakoniwa` accounts for it.
+/// How a box process ended, as `hakoniwa` accounts for it.
 ///
-/// The exit code alone cannot say whether a session ended or was killed: a clean `exit 0` and a
+/// The exit code alone cannot say whether a box ended or was killed: a clean `exit 0` and a
 /// SIGKILL both close every slave fd and surface on the master as the same `EIO`.
 #[derive(Debug, Clone)]
 pub(crate) struct ExitReason {
@@ -28,7 +28,7 @@ impl ExitReason {
     }
 }
 
-/// A handle to a launched session process, real or a test double. `try_wait` and `wait` reduce
+/// A handle to a launched box process, real or a test double. `try_wait` and `wait` reduce
 /// the exit status to a portable code and [`Self::exit_reason`] carries the rest.
 pub(crate) trait BoxProcess: Send + 'static {
     /// Returns the PID of hakoniwa's container supervisor, not of the shell it exec'd.
@@ -64,7 +64,7 @@ pub(crate) trait ProcessBackend: Send + 'static {
     fn wait(&mut self) -> io::Result<ExitReport>;
     fn kill(&mut self) -> io::Result<()>;
     /// Logs the backend's account of an observed exit, `killed` saying whether the daemon itself
-    /// had killed the process (see [`exit_log_level`]). Called once per session by
+    /// had killed the process (see [`exit_log_level`]). Called once per box by
     /// [`HostProcess::record_exit`].
     fn log_exit(_reason: &ExitReason, _killed: bool) {}
 }
@@ -158,7 +158,7 @@ impl<B: ProcessBackend> BoxProcess for HostProcess<B> {
 /// The real sandboxed child backend: a [`hakoniwa::Child`].
 pub(crate) struct SandboxBackend {
     pub(super) child: hakoniwa::Child,
-    /// Removed when this backend, and so the session's last process, is dropped.
+    /// Removed when this backend, and so the box's last process, is dropped.
     pub(super) leaf: Option<sandbox::config::ClassifierLeaf>,
     /// Where the init the box's program runs under reports the signal that ended the program.
     /// `None` for a box whose first process is its program itself.

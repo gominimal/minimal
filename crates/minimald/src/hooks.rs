@@ -1,6 +1,6 @@
-//! Runs a session's lifecycle hooks inside the running session's sandbox.
+//! Runs a box's lifecycle hooks inside the running box's sandbox.
 //!
-//! A hook joins the session process's namespaces (see [`crate::nsenter`]) instead of getting a new
+//! A hook joins the box process's namespaces (see [`crate::nsenter`]) instead of getting a new
 //! sandbox. A new one has its own `/tmp`, `/dev` and network namespace, and on an own-IP session
 //! its netns has no tap, so a hook that fetches anything would fail there.
 //!
@@ -13,7 +13,7 @@ use std::fmt;
 use std::process::Stdio;
 use std::time::Duration;
 
-use boxes::SessionId;
+use boxes::BoxId;
 use boxes::core::compose::Composition;
 use boxes::core::lifecyclehook::{HookScript, HookScriptBody, staged_script_path};
 use boxes::core::source::{Provenanced, ProvenancedHook, Source};
@@ -55,7 +55,7 @@ impl HookEvent {
     }
 }
 
-/// Builds commands that run inside a session's sandbox.
+/// Builds commands that run inside a box's sandbox.
 ///
 /// Tests substitute an implementation that returns a plain host command.
 pub(crate) trait BoxCommands {
@@ -125,7 +125,7 @@ impl BoxCommands for crate::box_runtime::HostHandle {
     ) -> impl std::future::Future<Output = std::io::Result<std::process::Command>> + Send {
         let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         let program = program.to_string();
-        async move { self.command_in_session_env(program, args, extra_env).await }
+        async move { self.command_in_box_env(program, args, extra_env).await }
     }
 }
 
@@ -214,7 +214,7 @@ const OUTPUT_TAIL_BYTES: usize = 4096;
 ///
 /// Teardown passes a budget because nothing limits how many hooks a composition carries, so
 /// per-script caps of [`MAX_HOOK_TIMEOUT`] alone would not bound a destroy. Setup passes `None`,
-/// because truncating `on_activate` would half-configure a session instead of failing it.
+/// because truncating `on_activate` would half-configure a box instead of failing it.
 ///
 /// [`MAX_HOOK_TIMEOUT`]: boxes::core::lifecyclehook::MAX_HOOK_TIMEOUT
 pub(crate) async fn run_hooks<C: BoxCommands>(
@@ -356,8 +356,8 @@ impl Interpreter {
 }
 
 pub(crate) struct HookContext<'a> {
-    pub(crate) session_id: SessionId,
-    pub(crate) session_name: &'a str,
+    pub(crate) box_id: BoxId,
+    pub(crate) box_name: &'a str,
     pub(crate) composition: &'a Composition,
     pub(crate) hooks_dir: DaemonAbsPath,
     pub(crate) workspace: DaemonAbsPath,
@@ -431,7 +431,7 @@ async fn run_one<C: BoxCommands>(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            // A shebang naming an interpreter the session lacks is an ordinary mistake, and a bare
+            // A shebang naming an interpreter the box lacks is an ordinary mistake, and a bare
             // ENOENT would look like the hook script was missing.
             return outcome(HookStatus::NotRun {
                 reason: format!("spawning `{}`: {e}", interpreter.program()),
@@ -648,11 +648,8 @@ fn metadata_env(
         other => ("other", other.to_string()),
     };
     BTreeMap::from([
-        ("MINIMAL_SESSION_ID".to_string(), ctx.session_id.to_string()),
-        (
-            "MINIMAL_SESSION_NAME".to_string(),
-            ctx.session_name.to_string(),
-        ),
+        ("MINIMAL_SESSION_ID".to_string(), ctx.box_id.to_string()),
+        ("MINIMAL_SESSION_NAME".to_string(), ctx.box_name.to_string()),
         ("MINIMAL_HOOK_EVENT".to_string(), event.as_str().to_string()),
         ("MINIMAL_HOOK_SOURCE_KIND".to_string(), kind.to_string()),
         ("MINIMAL_HOOK_SOURCE_NAME".to_string(), name),
@@ -747,8 +744,8 @@ mod tests {
 
     fn ctx<'a>(composition: &'a Composition, dir: &camino::Utf8Path) -> HookContext<'a> {
         HookContext {
-            session_id: SessionId::nil(),
-            session_name: "test",
+            box_id: BoxId::nil(),
+            box_name: "test",
             composition,
             hooks_dir: DaemonAbsPath::try_new(dir.join("hooks")).unwrap(),
             workspace: DaemonAbsPath::try_new(dir.join("tree")).unwrap(),
@@ -1374,7 +1371,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dead_session_reports_not_run_per_hook() {
+    async fn dead_box_reports_not_run_per_hook() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = camino::Utf8Path::from_path(tmp.path()).unwrap();
         let comp = composition_of(vec![inline_hook(
@@ -1560,7 +1557,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_networked_session_hook_injection_is_not_sealed() {
+    async fn a_networked_box_hook_injection_is_not_sealed() {
         assert!(
             !injected_argv(false, None)
                 .await

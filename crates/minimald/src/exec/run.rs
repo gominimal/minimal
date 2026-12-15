@@ -1,16 +1,16 @@
-//! The exec forms the daemon runs against a session: a command in the session sandbox,
+//! The exec forms the daemon runs against a box: a command in the box sandbox,
 //! `min://package/build` and `min://check`.
 
 use super::*;
 
 /// Runs `argv` inside the session's sandbox, streamed over the SSH channel.
 ///
-/// [`BoxExec`] launches a host for an idle session if there is none.
+/// [`BoxExec`] launches a host for an idle box if there is none.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_in_session(
+pub(super) async fn run_in_box(
     serv: ServerStateHandle,
     conn: ConnectionHandle,
-    session: BoxHandle,
+    box_handle: BoxHandle,
     channel_id: ChannelId,
     channel: Channel<Msg>,
     program: BoxProgram,
@@ -20,7 +20,7 @@ pub(super) async fn run_in_session(
     let exec_task = ExecTask {
         conn,
         serv,
-        session,
+        box_handle,
         channel_id,
         exec: BoxExec {
             program,
@@ -34,7 +34,7 @@ pub(super) async fn run_in_session(
 /// Streams a `min package build [--verbose] [--rebuild] [pkgs...]` exec over the SSH
 /// channel. Kicks off a session side-op build based on an existing session.
 pub(super) async fn run_build_exec(
-    session: BoxHandle,
+    box_handle: BoxHandle,
     channel_id: ChannelId,
     channel: Channel<Msg>,
     args: String,
@@ -58,7 +58,7 @@ pub(super) async fn run_build_exec(
     let mut w = ChannelOut::new(ws.make_writer());
     let mut e = ChannelOut::new(ws.make_writer_ext(Some(1)));
 
-    let exit_status = match session.start_build(rebuild, pkgs).await {
+    let exit_status = match box_handle.start_build(rebuild, pkgs).await {
         Ok(mut events) => {
             use crate::box_ops::{BuildOutcome, BuildUpdate};
             let mut renderer = BuildRenderer::new(verbose);
@@ -122,7 +122,7 @@ pub(super) async fn run_build_exec(
 /// exec over the SSH channel. Kicks off a session side-op check run based on an
 /// existing session.
 pub(super) async fn run_check_exec(
-    session: BoxHandle,
+    box_handle: BoxHandle,
     channel_id: ChannelId,
     channel: Channel<Msg>,
     args: String,
@@ -149,7 +149,7 @@ pub(super) async fn run_check_exec(
         }
     };
 
-    let exit_status = match session.start_check(opts).await {
+    let exit_status = match box_handle.start_check(opts).await {
         Ok(mut updates) => {
             let mut outcome = None;
             let lines = |update: CheckUpdate| -> Vec<(LineTo, String)> {

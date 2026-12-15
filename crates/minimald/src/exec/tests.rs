@@ -102,7 +102,7 @@ fn task_start_dir_honours_inherit_cwd() {
 #[cfg(target_os = "linux")]
 fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
     boxes::Record {
-        id: boxes::SessionId::nil(),
+        id: boxes::BoxId::nil(),
         name: None,
         username: None,
         project_path: paths::HostAbsPath::try_new("/tmp/project").unwrap(),
@@ -172,7 +172,7 @@ async fn a_task_run_of_a_registered_box_with_no_box_id_is_refused() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_task_takes_the_network_of_its_session() {
+async fn a_task_takes_the_network_of_its_box() {
     use std::sync::Arc;
 
     let switch = Arc::new(tokio::sync::Mutex::new(
@@ -212,8 +212,8 @@ async fn a_task_takes_the_network_of_its_session() {
         "an own-IP task gets its own namespace"
     );
     assert!(matches!(plan.resolver(), sandbox::Resolver::Nameservers(_)));
-    // The task carries the session's effective egress under the shipped phase and none of its
-    // ingress, because the session's PTask holds that.
+    // The task carries the box's effective egress under the shipped phase and none of its
+    // ingress, because the box's PTask holds that.
     let gated = crate::box_actor::effective_egress_section(
         &record.policy,
         record.network,
@@ -228,14 +228,14 @@ async fn a_task_takes_the_network_of_its_session() {
     );
     own_ip.abandon().await;
 
-    // No name: the session id, rather than an empty hostname.
+    // No name: the box id, rather than an empty hostname.
     let unnamed = super::task_network(
         &record_with(boxes::NetworkMode::OwnIp),
         &switch,
         boxes::EGRESS_DEFAULT_PHASE,
         false,
     );
-    assert!(format!("{unnamed:?}").contains(&boxes::SessionId::nil().to_string()));
+    assert!(format!("{unnamed:?}").contains(&boxes::BoxId::nil().to_string()));
 }
 
 /// A VM host's switch, which hands every address and draws none.
@@ -1900,7 +1900,7 @@ async fn a_client_lost_after_an_input_bound_ends_an_exec_whose_output_write_wait
 
 /// A channel writer with the flaw of russh's `ChannelTx::poll_write`: a write that has to wait keeps
 /// its bytes, and the next `poll_write` finishes that kept send with the kept length, whatever bytes
-/// it is given. The session takes nothing until the test sets `taking`, and wakes no writer when it
+/// it is given. The box takes nothing until the test sets `taking`, and wakes no writer when it
 /// does. Every write that has to wait wakes `parked`.
 struct HeldChunkChannel {
     kept: Option<Vec<u8>>,
@@ -1915,7 +1915,7 @@ struct HeldChunkHandles {
 }
 
 impl HeldChunkHandles {
-    /// Lets the session take messages again; no writer is woken.
+    /// Lets the box take messages again; no writer is woken.
     fn start_taking(&self) {
         self.taking.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -3545,7 +3545,7 @@ mod managed {
             assert_eq!(uuid.get_version_num(), 7, "{mode:?}");
             assert_eq!(entry.mode, mode);
             assert!(find_exec(box_id, &entry.id).is_some(), "{mode:?}");
-            assert!(find_exec(boxes::SessionId::mint(), &entry.id).is_none());
+            assert!(find_exec(boxes::BoxId::mint(), &entry.id).is_none());
             entry.wait().await;
             let started = disk.exec_events(&entry.id);
             assert_eq!(started[0].kind, BoxEventType::ExecStarted);
@@ -3616,15 +3616,15 @@ mod managed {
         use super::super::{BOX_ENDED_ATTACH_STATUS, ExecExit, attach_terminal};
 
         let running = || {
-            let session = crate::box_actor::WeakBoxHandle::answering(Vec::new())
+            let box_handle = crate::box_actor::WeakBoxHandle::answering(Vec::new())
                 .upgrade()
                 .expect("the stand-in actor lives");
-            session.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
-            session
+            box_handle.put_host_for_test(crate::box_runtime::HostHandle::answering_attrs());
+            box_handle
         };
         let disk = box_on_disk();
         for case in ["own end", "stop", "removal"] {
-            let session = running();
+            let box_handle = running();
             let entry = disk.start(
                 ExecMode::Tty,
                 &["sh", "-c", "echo READY; read line; exit 7"],
@@ -3635,14 +3635,14 @@ mod managed {
             let (mut client, mut server) = tokio::io::duplex(1 << 16);
             let attach = tokio::spawn({
                 let entry = Arc::clone(&entry);
-                let session = session.clone();
-                async move { attach_terminal(&entry, &session, msgs, &mut server).await }
+                let box_handle = box_handle.clone();
+                async move { attach_terminal(&entry, &box_handle, msgs, &mut server).await }
             });
             let mut seen = String::new();
             read_until(&mut client, &mut seen, "READY").await;
             match case {
-                "stop" => session.take_host_for_test(),
-                "removal" => session.start_destroy_for_test(),
+                "stop" => box_handle.take_host_for_test(),
+                "removal" => box_handle.start_destroy_for_test(),
                 _ => {}
             }
             typed
@@ -4030,7 +4030,7 @@ mod managed {
         let id = mint_exec_id();
         let transcript = boxes::store::exec_transcript_path(box_dir, id.as_str());
         std::fs::create_dir_all(transcript.parent().expect("execs dir")).expect("execs dir");
-        let box_id = boxes::SessionId::mint();
+        let box_id = boxes::BoxId::mint();
         let entry = std::sync::Arc::new(ExecEntry::new(
             id.clone(),
             box_id,
@@ -4352,7 +4352,7 @@ wait"#;
         assert_eq!(again.exit, exit);
         assert!(again.already_ended, "the second stop sent no signal");
         assert!(
-            super::super::stop_exec(boxes::SessionId::mint(), &other.id)
+            super::super::stop_exec(boxes::BoxId::mint(), &other.id)
                 .await
                 .is_none()
         );
@@ -4425,8 +4425,7 @@ wait"#;
             "{answer:?}"
         );
         let answer =
-            crate::rpc::stop_exec_answer(&state_dir, boxes::SessionId::mint(), ended.as_str())
-                .await;
+            crate::rpc::stop_exec_answer(&state_dir, boxes::BoxId::mint(), ended.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
@@ -4642,17 +4641,15 @@ wait"#;
 
 mod end_to_end {
     //! Tests that run the ssh-exec stack against a real `TestServer`.
-    use boxes::SessionId;
+    use boxes::BoxId;
 
     use minimald_rpc::exec::ExecRequest;
 
     use crate::MINIMAL_SESSION_ID_ENV;
-    use crate::test_harness::{
-        TestClient, TestServer, create_configured_session, create_session_req,
-    };
+    use crate::test_harness::{TestClient, TestServer, create_configured_box, create_session_req};
 
-    async fn fresh_session(client: &mut TestClient) -> SessionId {
-        create_configured_session(client, "exec-test", "/tmp").await
+    async fn fresh_box(client: &mut TestClient) -> BoxId {
+        create_configured_box(client, "exec-test", "/tmp").await
     }
 
     /// A path in the daemon's own filesystem that a command would create if
@@ -4665,21 +4662,21 @@ mod end_to_end {
         ))
     }
 
-    /// An exec request the daemon does not service itself goes to the session's sandbox. The
+    /// An exec request the daemon does not service itself goes to the box's sandbox. The
     /// marker file shows it never ran on the daemon: had it run here, the file would exist. The
     /// mock host has no sandbox to join, so the command fails.
     #[tokio::test]
     async fn an_unrecognised_command_never_runs_on_the_daemon() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
         let marker = daemon_marker("arbitrary");
         let _ = std::fs::remove_file(&marker);
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &format!("printf pwned > {}", marker.display()),
                 &[],
@@ -4709,17 +4706,17 @@ mod end_to_end {
     /// echo tasks `echo_ok` and `greet`. It has no `[upstream]`, so nothing reaches the
     /// network-bound package machinery, and its composition has no patches, so `FinalizeSession`
     /// promotes the record in one call.
-    async fn active_session_with_echo_task(
+    async fn active_box_with_echo_task(
         server: &TestServer,
         client: &mut TestClient,
         name: &str,
-    ) -> SessionId {
+    ) -> BoxId {
         use minimald_rpc::{
             ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, FinalizeSession,
             FinalizeSessionRequest,
         };
 
-        let session_id = client
+        let box_id = client
             .call::<CreateSession>(&create_session_req(name, "/tmp"))
             .await
             .unwrap()
@@ -4727,7 +4724,7 @@ mod end_to_end {
 
         server
             .seed_workspace_mfile(
-                session_id,
+                box_id,
                 "[tasks.echo_ok]\necho = \"MINIMALD_SESSION_OK\"\n\n\
                  [tasks.greet]\n\
                  args.name = { type = \"string\", default = \"world\" }\n\
@@ -4738,7 +4735,7 @@ mod end_to_end {
         crate::test_harness::unwrap_ready(
             client
                 .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {
-                    session_id,
+                    session_id: box_id,
                     contribution: Default::default(),
                 })
                 .await
@@ -4747,7 +4744,7 @@ mod end_to_end {
 
         match client
             .call::<FinalizeSession>(&FinalizeSessionRequest {
-                session_id,
+                session_id: box_id,
                 report_shared_port_collisions: false,
             })
             .await
@@ -4758,7 +4755,7 @@ mod end_to_end {
             }
         }
 
-        session_id
+        box_id
     }
 
     #[tokio::test]
@@ -4767,16 +4764,16 @@ mod end_to_end {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id =
-            active_session_with_echo_task(&server, &mut client, "plain-exec-client-loss").await;
-        let session_str = session_id.to_string();
+        let box_id =
+            active_box_with_echo_task(&server, &mut client, "plain-exec-client-loss").await;
+        let box_id_str = box_id.to_string();
 
         // The client owns its connection, so aborting this task drops
         // the connection with the exec still open.
         let exec_task = tokio::spawn(async move {
             client
                 .exec(
-                    &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                     false,
                     &ExecRequest::Argv(vec!["sleep".to_string(), "600".to_string()]).encode(),
                     &[],
@@ -4794,7 +4791,7 @@ mod end_to_end {
         let listed = observer.call::<minimald_rpc::ListSessions>(&()).await;
         assert_eq!(
             listed.sessions.iter().map(|s| s.id).collect::<Vec<_>>(),
-            vec![session_id],
+            vec![box_id],
             "losing a plain exec's client must not end its box; got {:?}",
             listed.sessions,
         );
@@ -4803,7 +4800,7 @@ mod end_to_end {
         let entry = listed
             .sessions
             .iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == box_id)
             .expect("the session is listed");
         assert_eq!(
             entry.status,
@@ -4816,8 +4813,8 @@ mod end_to_end {
     async fn an_older_clients_task_run_is_refused_with_the_skew_text() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = active_session_with_echo_task(&server, &mut client, "older-client").await;
-        let session_str = session_id.to_string();
+        let box_id = active_box_with_echo_task(&server, &mut client, "older-client").await;
+        let box_id_str = box_id.to_string();
         let skew = format!(
             "{}\n",
             minimald_rpc::older_client_skew_message(version::VERSION)
@@ -4834,7 +4831,7 @@ mod end_to_end {
         ] {
             let out = client
                 .exec(
-                    &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                     false,
                     &wire,
                     &[],
@@ -4851,18 +4848,18 @@ mod end_to_end {
     async fn a_task_run_whose_box_spec_cannot_be_read_exits_125() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the box is live");
         let exec_box = super::super::ExecBox::of(&handle).await.unwrap();
         let spec = exec_box.dir.join(boxes::store::SPEC_FILE);
-        let session_str = session_id.to_string();
+        let box_id_str = box_id.to_string();
         for unreadable in ["not json", "a directory"] {
             if unreadable == "a directory" {
                 std::fs::remove_file(&spec).unwrap();
@@ -4872,7 +4869,7 @@ mod end_to_end {
             }
             let out = client
                 .exec(
-                    &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                     false,
                     &ExecRequest::TaskRun {
                         task: "lint".to_string(),
@@ -4900,12 +4897,12 @@ mod end_to_end {
     async fn exec_accepts_task_run_canonical_form() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
 
         let accepted = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::TaskRun {
                     task: "some_task".to_string(),
@@ -4924,7 +4921,7 @@ mod end_to_end {
         // there is nothing useful to stream, so it is a channel failure.
         let empty = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::TaskRun {
                     task: String::new(),
@@ -4942,7 +4939,7 @@ mod end_to_end {
         // A near-miss tag is not downgraded to a session shell command: the scheme was named.
         let unknown = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 "min://task/runx some_task",
                 &[],
@@ -4961,15 +4958,15 @@ mod end_to_end {
     async fn exec_runs_check_and_exits_zero_when_nothing_fails() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
         // `start_check` builds a fresh workspace-rooted context per call,
         // so the workspace needs an mfile for it to resolve at all.
-        server.seed_workspace_mfile(session_id, "").await;
+        server.seed_workspace_mfile(box_id, "").await;
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::Check(String::new()).encode(),
                 &[],
@@ -4995,13 +4992,13 @@ mod end_to_end {
     async fn exec_check_rejects_a_typod_flag_rather_than_passing() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
-        server.seed_workspace_mfile(session_id, "").await;
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
+        server.seed_workspace_mfile(box_id, "").await;
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::Check("--packags".to_string()).encode(),
                 &[],
@@ -5022,22 +5019,22 @@ mod end_to_end {
         );
     }
 
-    /// A command that merely looks like one of the daemon's own goes to the session. Only the
+    /// A command that merely looks like one of the daemon's own goes to the box. Only the
     /// `min://` scheme addresses the daemon, so `min checkx` is a command like any other. The
     /// marker file shows it did not run on the daemon. The mock host has no sandbox to join, so
     /// the command fails.
     #[tokio::test]
-    async fn a_min_lookalike_goes_to_the_session_not_the_daemon() {
+    async fn a_min_lookalike_goes_to_the_box_not_the_daemon() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
         let marker = daemon_marker("checkx");
         let _ = std::fs::remove_file(&marker);
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &format!("min checkx > {}", marker.display()),
                 &[],
@@ -5067,17 +5064,17 @@ mod end_to_end {
     /// host has no sandbox, so the check is that the form is routed to the session, not refused
     /// or run on the daemon.
     #[tokio::test]
-    async fn an_argv_form_is_accepted_and_routed_to_the_session() {
+    async fn an_argv_form_is_accepted_and_routed_to_the_box() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
         let marker = daemon_marker("argv");
         let _ = std::fs::remove_file(&marker);
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::Argv(vec![
                     "sh".to_string(),
@@ -5118,7 +5115,7 @@ mod end_to_end {
             .await
             .unwrap()
             .id;
-        let stopped = fresh_session(&mut client).await;
+        let stopped = fresh_box(&mut client).await;
         match client
             .call::<StopBox>(&StopBoxRequest {
                 id: stopped,
@@ -5130,8 +5127,8 @@ mod end_to_end {
             Errorable::Err { error } => panic!("StopBox failed: {error}"),
         }
 
-        for (session_id, state) in [(pending, "pending"), (stopped, "stopped")] {
-            let session_str = session_id.to_string();
+        for (box_id, state) in [(pending, "pending"), (stopped, "stopped")] {
+            let box_id_str = box_id.to_string();
             for request in [
                 ExecRequest::Argv(touch.clone()),
                 ExecRequest::Shell(format!("touch {}", marker.display())),
@@ -5143,7 +5140,7 @@ mod end_to_end {
             ] {
                 let out = client
                     .exec(
-                        &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                        &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                         false,
                         &request.encode(),
                         &[],
@@ -5171,12 +5168,12 @@ mod end_to_end {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the box is live");
@@ -5190,7 +5187,7 @@ mod end_to_end {
         let marker = daemon_marker("exec-disabled");
         let _ = std::fs::remove_file(&marker);
         let touch = vec!["touch".to_string(), marker.display().to_string()];
-        let session_str = session_id.to_string();
+        let box_id_str = box_id.to_string();
         for request in [
             ExecRequest::Argv(touch.clone()),
             ExecRequest::Shell(format!("touch {}", marker.display())),
@@ -5207,7 +5204,7 @@ mod end_to_end {
         ] {
             let out = client
                 .exec(
-                    &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                     false,
                     &request.encode(),
                     &[],
@@ -5234,12 +5231,12 @@ mod end_to_end {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the box is live");
@@ -5247,7 +5244,7 @@ mod end_to_end {
         let events_path = exec_box.dir.join(boxes::events::EVENTS_FILE);
         let state_dir = server.state.minimal_state_dir().await;
 
-        let session_str = session_id.to_string();
+        let box_id_str = box_id.to_string();
         let request = ExecRequest::Exec(ExecSpec {
             argv: vec!["sleep".to_string(), "600".to_string()],
             mode: ExecMode::Attached,
@@ -5256,7 +5253,7 @@ mod end_to_end {
         let run = tokio::spawn(async move {
             client
                 .exec(
-                    &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                    &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                     false,
                     &request.encode(),
                     &[],
@@ -5291,7 +5288,7 @@ mod end_to_end {
 
         let answer = tokio::time::timeout(
             crate::nsenter::SHIM_ESCALATION + std::time::Duration::from_secs(10),
-            crate::rpc::stop_exec_answer(&state_dir, session_id, &exec_id),
+            crate::rpc::stop_exec_answer(&state_dir, box_id, &exec_id),
         )
         .await
         .expect("the stop ends the exec");
@@ -5306,7 +5303,7 @@ mod end_to_end {
             .expect("the channel reports the end");
 
         let unknown = super::super::mint_exec_id();
-        let answer = crate::rpc::stop_exec_answer(&state_dir, session_id, unknown.as_str()).await;
+        let answer = crate::rpc::stop_exec_answer(&state_dir, box_id, unknown.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
@@ -5324,18 +5321,18 @@ mod end_to_end {
 
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
+        let box_id = fresh_box(&mut client).await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .expect("the box is live");
-        super::super::stop_at_start::arm(session_id);
+        super::super::stop_at_start::arm(box_id);
 
-        let session_str = session_id.to_string();
+        let box_id_str = box_id.to_string();
         let request = ExecRequest::Exec(ExecSpec {
             argv: vec!["sleep".to_string(), "600".to_string()],
             mode: ExecMode::Attached,
@@ -5344,7 +5341,7 @@ mod end_to_end {
         tokio::time::timeout(
             crate::nsenter::SHIM_ESCALATION + std::time::Duration::from_secs(10),
             client.exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &request.encode(),
                 &[],
@@ -5354,7 +5351,7 @@ mod end_to_end {
         .expect("the stop at exec_started ends the exec")
         .expect("the channel reports the end");
 
-        let seen = super::super::stop_at_start::seen(session_id);
+        let seen = super::super::stop_at_start::seen(box_id);
         assert_eq!(seen.len(), 1, "one exec started: {seen:?}");
         assert!(
             seen.values().all(|fired| *fired),
@@ -5371,12 +5368,12 @@ mod end_to_end {
     async fn an_empty_argv_is_refused() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 "min://argv []",
                 &[],
@@ -5396,14 +5393,14 @@ mod end_to_end {
     async fn exec_request_scrubs_credentials_from_log() {
         let server = TestServer::new().await;
         let mut client = server.connect().await;
-        let session_id = fresh_session(&mut client).await;
-        let session_str = session_id.to_string();
+        let box_id = fresh_box(&mut client).await;
+        let box_id_str = box_id.to_string();
 
         let capture = crate::test_harness::captured_log();
 
         let out = client
             .exec(
-                &[(MINIMAL_SESSION_ID_ENV, session_str.as_str())],
+                &[(MINIMAL_SESSION_ID_ENV, box_id_str.as_str())],
                 false,
                 &ExecRequest::Argv(vec![
                     "sh".to_string(),
@@ -5774,7 +5771,7 @@ fn an_exec_refused_behind_a_hook_shell_has_no_spawn_prefix() {
          box's command must replace the shell that ran the project's activate hooks. The \
          box's host did not confirm that the box keeps the address when that shell ends.\n"
     );
-    let other = exec_start_error(AttachError::SessionBusy);
+    let other = exec_start_error(AttachError::BoxBusy);
     assert!(!CommandBehindHookShell::is_io(&other), "{other}");
     assert!(
         super::exec_start_failure(&other).starts_with("the command could not start in the box: "),

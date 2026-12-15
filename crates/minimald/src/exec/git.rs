@@ -1,4 +1,4 @@
-//! `git-receive-pack` and `git-upload-pack` against a session's workspace.
+//! `git-receive-pack` and `git-upload-pack` against a box's workspace.
 
 use super::*;
 
@@ -15,9 +15,9 @@ pub(super) async fn handle_git_receive(
     channel: Channel<Msg>,
     config: ChannelConfig,
 ) -> Result<(), ConnectionError> {
-    let session_pred = {
+    let box_pred = {
         match config.env_vars.get(MINIMAL_SESSION_ID_ENV) {
-            Some(id_str) => match SessionId::parse_str(id_str) {
+            Some(id_str) => match BoxId::parse_str(id_str) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => {
                     tracing::warn!(
@@ -28,7 +28,7 @@ pub(super) async fn handle_git_receive(
                     return Ok(());
                 }
             },
-            None => match SessionId::parse_str(ident) {
+            None => match BoxId::parse_str(ident) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => BoxKeyPredicate::Name(ident.to_string()),
             },
@@ -43,12 +43,8 @@ pub(super) async fn handle_git_receive(
         parent_span_id = tracing::field::Empty,
     );
     adopt_client_trace(&span, &config);
-    let mngr = serv.sessions_manager().await;
-    let session_handle = match mngr
-        .get_session(session_pred)
-        .instrument(span.clone())
-        .await
-    {
+    let mngr = serv.box_manager().await;
+    let box_handle = match mngr.get_box(box_pred).instrument(span.clone()).await {
         Ok(Some(h)) => h,
         Ok(None) => {
             tracing::warn!("git-receive-pack rejected: unknown session");
@@ -65,7 +61,7 @@ pub(super) async fn handle_git_receive(
 
     // `traced::spawn` carries the entered span, so the process runs as its child.
     let task = async move {
-        let paths = match session_handle.paths().await {
+        let paths = match box_handle.paths().await {
             Ok(paths) => paths,
             // The actor died between resolve and this call. The channel was already acked, so
             // just drop it.
@@ -182,7 +178,7 @@ pub(super) async fn handle_git_receive(
         let exec_task = ExecTask {
             conn,
             serv,
-            session: session_handle,
+            box_handle,
             channel_id: id,
             exec: TokioExec {
                 // The workspace is a non-bare repo with the pushed branch typically checked out,
@@ -221,9 +217,9 @@ pub(super) async fn handle_git_upload(
     channel: Channel<Msg>,
     config: ChannelConfig,
 ) -> Result<(), ConnectionError> {
-    let session_pred = {
+    let box_pred = {
         match config.env_vars.get(MINIMAL_SESSION_ID_ENV) {
-            Some(id_str) => match SessionId::parse_str(id_str) {
+            Some(id_str) => match BoxId::parse_str(id_str) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => {
                     tracing::warn!(
@@ -234,7 +230,7 @@ pub(super) async fn handle_git_upload(
                     return Ok(());
                 }
             },
-            None => match SessionId::parse_str(ident) {
+            None => match BoxId::parse_str(ident) {
                 Ok(id) => BoxKeyPredicate::Id(id),
                 Err(_e) => BoxKeyPredicate::Name(ident.to_string()),
             },
@@ -249,12 +245,9 @@ pub(super) async fn handle_git_upload(
         parent_span_id = tracing::field::Empty,
     );
     adopt_client_trace(&span, &config);
-    let mngr = serv.sessions_manager().await;
-    let lookup = mngr
-        .get_session(session_pred)
-        .instrument(span.clone())
-        .await;
-    let session_handle = match lookup {
+    let mngr = serv.box_manager().await;
+    let lookup = mngr.get_box(box_pred).instrument(span.clone()).await;
+    let box_handle = match lookup {
         Ok(Some(h)) => h,
         Ok(None) => {
             span.in_scope(|| tracing::warn!("git-upload-pack rejected: unknown session"));
@@ -271,7 +264,7 @@ pub(super) async fn handle_git_upload(
 
     // `traced::spawn` carries the entered span, so the process runs as its child.
     let task = async move {
-        let paths = match session_handle.paths().await {
+        let paths = match box_handle.paths().await {
             Ok(paths) => paths,
             Err(e) => {
                 tracing::warn!(error = %e, "git-upload-pack aborted: session is gone");
@@ -298,7 +291,7 @@ pub(super) async fn handle_git_upload(
         let exec_task = ExecTask {
             conn,
             serv,
-            session: session_handle,
+            box_handle,
             channel_id: id,
             exec: TokioExec {
                 argv: "git upload-pack .".to_string(),

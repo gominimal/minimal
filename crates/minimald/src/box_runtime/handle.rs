@@ -17,13 +17,13 @@ pub(super) enum Message {
     /// A launch that fails first drops the gate only with the host, after the box is reaped.
     ReleaseProgram(oneshot::Sender<()>),
     GetAtRisk(oneshot::Sender<minimald_rpc::SessionDeltaResponse>),
-    /// Build a command that runs `program` inside this session's sandbox. The host builds it
-    /// because only the host holds the session process and the guard.
-    CommandInSession {
+    /// Build a command that runs `program` inside this box's sandbox. The host builds it
+    /// because only the host holds the box process and the guard.
+    CommandInBox {
         program: std::ffi::OsString,
         args: Vec<std::ffi::OsString>,
-        /// Layered over the session's own variables, replacing on a
-        /// shared key. Empty for callers that want the session
+        /// Layered over the box's own variables, replacing on a
+        /// shared key. Empty for callers that want the box
         /// environment verbatim.
         extra_env: std::collections::BTreeMap<String, String>,
         reply: oneshot::Sender<Result<std::process::Command, crate::nsenter::NsenterError>>,
@@ -53,7 +53,7 @@ pub(super) enum Message {
     VisualBellCallback,
     AudibleBellCallback,
     /// The bound lives on the host, not the binding, so a test whose host was built inside a
-    /// session reaches it through its [`HostHandle`].
+    /// box reaches it through its [`HostHandle`].
     #[cfg(test)]
     SetOutputStallTimeout(std::time::Duration),
     /// Feed bytes into the session's pty as though a client had typed them, bypassing the ssh
@@ -348,9 +348,9 @@ impl HostHandle {
         !self.sender.is_closed()
     }
 
-    /// Builds a command that runs `program` inside this session's sandbox. The returned command
-    /// has no stdio configured. See [`Host::command_in_session`].
-    pub async fn command_in_session<I, S>(
+    /// Builds a command that runs `program` inside this box's sandbox. The returned command
+    /// has no stdio configured. See [`Host::command_in_box`].
+    pub async fn command_in_box<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
@@ -359,14 +359,14 @@ impl HostHandle {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        self.command_in_session_env(program, args, std::collections::BTreeMap::new())
+        self.command_in_box_env(program, args, std::collections::BTreeMap::new())
             .await
     }
 
-    /// [`Self::command_in_session`], with `extra_env` layered over the session's own variables.
+    /// [`Self::command_in_box`], with `extra_env` layered over the box's own variables.
     /// Merging is host-side because [`crate::nsenter::Injection::with_env`] replaces the
     /// environment outright.
-    pub async fn command_in_session_env<I, S>(
+    pub async fn command_in_box_env<I, S>(
         &self,
         program: impl AsRef<std::ffi::OsStr>,
         args: I,
@@ -377,7 +377,7 @@ impl HostHandle {
         S: AsRef<std::ffi::OsStr>,
     {
         let (reply, recv) = oneshot::channel();
-        let message = Message::CommandInSession {
+        let message = Message::CommandInBox {
             program: program.as_ref().to_os_string(),
             args: args
                 .into_iter()
@@ -456,7 +456,7 @@ impl HostHandle {
         }
     }
 
-    /// Returns what a destroy of the session's workspace would lose: the
+    /// Returns what a destroy of the box's workspace would lose: the
     /// VCS-exact at-risk report when the workspace is a git repository, the
     /// changed-since-activation rows otherwise, and `Unavailable` when
     /// neither can be computed or the host is gone (a dead host reads as
@@ -523,7 +523,7 @@ pub struct HostAttrs {
     pub(crate) stdout_last: Option<SystemTime>,
     pub(crate) stdin_last: Option<SystemTime>,
 
-    /// The launch's placement outcome for this session's host-address box: `PerBox` when the box
+    /// The launch's placement outcome for this box's host-address box: `PerBox` when the box
     /// was placed in a classifier leaf of its own, `None` when it ran with the host's address and
     /// no leaf. Read surfaces show it lowered by the host's current fact
     /// ([`displayed_host_ip_enforcement`]). Nothing for a none box or an own-IP box.

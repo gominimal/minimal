@@ -1,4 +1,4 @@
-use boxes::{NetworkMode, SessionId};
+use boxes::{BoxId, NetworkMode};
 use minimald_rpc::{
     BoxPolicy, CreateSession, CreateSessionRequest, DestroySessionRequest, EffectiveBoxPolicy,
     EffectiveEgress, EgressPolicy, GetEffectiveSessionPolicy, GetEffectiveSessionPolicyRequest,
@@ -32,8 +32,8 @@ async fn tar_zst(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 use crate::test_harness::create_session_req as req;
 
-async fn fresh_session(client: &mut TestClient) -> SessionId {
-    crate::test_harness::create_configured_session(client, "stream-test", "/tmp").await
+async fn fresh_box(client: &mut TestClient) -> BoxId {
+    crate::test_harness::create_configured_box(client, "stream-test", "/tmp").await
 }
 
 #[tokio::test]
@@ -41,7 +41,7 @@ async fn stream_workspace_files_unpacks_tarball_into_workspace() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     // Bare `CreateSession`: a finalized session refuses workspace uploads.
-    let session_id = client
+    let box_id = client
         .call::<CreateSession>(&req("stream-test", "/tmp"))
         .await
         .unwrap()
@@ -56,7 +56,7 @@ async fn stream_workspace_files_unpacks_tarball_into_workspace() {
     let channel = client
         .open_subsystem(
             STREAM_WORKSPACE_FILES,
-            &[(MINIMAL_SESSION_ID_ENV, &session_id.to_string())],
+            &[(MINIMAL_SESSION_ID_ENV, &box_id.to_string())],
         )
         .await;
     let mut stream = channel.into_stream();
@@ -67,9 +67,9 @@ async fn stream_workspace_files_unpacks_tarball_into_workspace() {
     let mut trailing = Vec::new();
     stream.read_to_end(&mut trailing).await.unwrap();
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
@@ -190,7 +190,7 @@ async fn clean_cache_with_nothing_to_do_still_terminates() {
 }
 
 #[tokio::test]
-async fn stream_workspace_files_rejects_unknown_session() {
+async fn stream_workspace_files_rejects_unknown_box() {
     use russh::ChannelMsg;
 
     let server = TestServer::new().await;
@@ -199,7 +199,7 @@ async fn stream_workspace_files_rejects_unknown_session() {
     let mut channel = client
         .open_subsystem(
             STREAM_WORKSPACE_FILES,
-            &[(MINIMAL_SESSION_ID_ENV, &SessionId::nil().to_string())],
+            &[(MINIMAL_SESSION_ID_ENV, &BoxId::nil().to_string())],
         )
         .await;
     channel.eof().await.unwrap();
@@ -219,14 +219,14 @@ async fn stream_workspace_files_rejects_unknown_session() {
 }
 
 #[tokio::test]
-async fn stream_workspace_files_refuses_a_configured_session() {
+async fn stream_workspace_files_refuses_a_configured_box() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst(&[("late.txt", b"too late\n")]).await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_FILES, session_id, &payload).await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_FILES, box_id, &payload).await;
     assert!(
         stderr.contains("a workspace upload is accepted only while the session is being created"),
         "expected the configured-session refusal, got {stderr:?}"
@@ -234,9 +234,9 @@ async fn stream_workspace_files_refuses_a_configured_session() {
 
     let paths = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("the session should resolve")
@@ -249,27 +249,24 @@ async fn stream_workspace_files_refuses_a_configured_session() {
     );
 }
 
-/// An upload into a parked session would change the tree under a composition already computed.
+/// An upload into a parked box would change the tree under a composition already computed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stream_workspace_files_refuses_a_session_awaiting_its_verdict() {
+async fn stream_workspace_files_refuses_a_box_awaiting_its_verdict() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = client
+    let box_id = client
         .call::<CreateSession>(&req("stream-test", "/tmp"))
         .await
         .unwrap()
         .id;
     // A daemon-collected var must be gated by the client, so the
-    // configure parks the session instead of finalizing it.
+    // configure parks the box instead of finalizing it.
     server
-        .seed_workspace_mfile(
-            session_id,
-            "[defaults.session.env_vars]\nRUST_LOG = \"info\"\n",
-        )
+        .seed_workspace_mfile(box_id, "[defaults.session.env_vars]\nRUST_LOG = \"info\"\n")
         .await;
     let configured = client
         .call::<minimald_rpc::ConfigureLoadout>(&minimald_rpc::ConfigureLoadoutRequest {
-            session_id,
+            session_id: box_id,
             contribution: Default::default(),
         })
         .await
@@ -284,7 +281,7 @@ async fn stream_workspace_files_refuses_a_session_awaiting_its_verdict() {
 
     let payload = tar_zst(&[("late.txt", b"too late\n")]).await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_FILES, session_id, &payload).await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_FILES, box_id, &payload).await;
     assert!(
         stderr.contains("a workspace upload is accepted only while the session is being created"),
         "expected the upload refusal, got {stderr:?}"
@@ -292,9 +289,9 @@ async fn stream_workspace_files_refuses_a_session_awaiting_its_verdict() {
 
     let paths = server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("the session should resolve")
@@ -351,7 +348,7 @@ async fn counting_reader_tallies_every_byte_pulled_through() {
 async fn stream_workspace_patches_unpacks_and_writes_marker() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst(&[
         (".config/helix/config.toml", b"theme = 'nord'\n"),
@@ -362,7 +359,7 @@ async fn stream_workspace_patches_unpacks_and_writes_marker() {
     let channel = client
         .open_subsystem(
             STREAM_WORKSPACE_PATCHES,
-            &[(MINIMAL_SESSION_ID_ENV, &session_id.to_string())],
+            &[(MINIMAL_SESSION_ID_ENV, &box_id.to_string())],
         )
         .await;
     let mut stream = channel.into_stream();
@@ -371,9 +368,9 @@ async fn stream_workspace_patches_unpacks_and_writes_marker() {
     let mut trailing = Vec::new();
     stream.read_to_end(&mut trailing).await.unwrap();
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should be retrievable");
@@ -423,7 +420,7 @@ async fn stream_workspace_files_preserves_entry_modes() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = client
+    let box_id = client
         .call::<CreateSession>(&req("stream-test", "/tmp"))
         .await
         .unwrap()
@@ -439,7 +436,7 @@ async fn stream_workspace_files_preserves_entry_modes() {
     let channel = client
         .open_subsystem(
             STREAM_WORKSPACE_FILES,
-            &[(MINIMAL_SESSION_ID_ENV, &session_id.to_string())],
+            &[(MINIMAL_SESSION_ID_ENV, &box_id.to_string())],
         )
         .await;
     let mut stream = channel.into_stream();
@@ -448,9 +445,9 @@ async fn stream_workspace_files_preserves_entry_modes() {
     let mut trailing = Vec::new();
     stream.read_to_end(&mut trailing).await.unwrap();
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
@@ -483,7 +480,7 @@ async fn stream_workspace_patches_preserves_entry_modes() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst_with_modes(&[
         (".local/bin/tool", b"#!/bin/sh\necho hi\n", 0o755),
@@ -495,7 +492,7 @@ async fn stream_workspace_patches_preserves_entry_modes() {
     let channel = client
         .open_subsystem(
             STREAM_WORKSPACE_PATCHES,
-            &[(MINIMAL_SESSION_ID_ENV, &session_id.to_string())],
+            &[(MINIMAL_SESSION_ID_ENV, &box_id.to_string())],
         )
         .await;
     let mut stream = channel.into_stream();
@@ -504,9 +501,9 @@ async fn stream_workspace_patches_preserves_entry_modes() {
     let mut trailing = Vec::new();
     stream.read_to_end(&mut trailing).await.unwrap();
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should be retrievable");
@@ -587,15 +584,12 @@ async fn tar_zst_forged_name(name: &[u8], contents: &[u8]) -> Vec<u8> {
 async fn upload_and_collect_stderr(
     client: &mut TestClient,
     subsystem: &str,
-    session_id: SessionId,
+    box_id: BoxId,
     payload: &[u8],
 ) -> String {
     use russh::ChannelMsg;
     let mut channel = client
-        .open_subsystem(
-            subsystem,
-            &[(MINIMAL_SESSION_ID_ENV, &session_id.to_string())],
-        )
+        .open_subsystem(subsystem, &[(MINIMAL_SESSION_ID_ENV, &box_id.to_string())])
         .await;
     channel.data(payload).await.unwrap();
     channel.eof().await.unwrap();
@@ -610,11 +604,11 @@ async fn upload_and_collect_stderr(
 
 async fn staged_dirs(
     server: &TestServer,
-    session_id: SessionId,
+    box_id: BoxId,
 ) -> (camino::Utf8PathBuf, camino::Utf8PathBuf) {
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("session should be retrievable");
@@ -629,18 +623,17 @@ async fn staged_dirs(
 async fn stream_workspace_patches_rejects_traversal_end_to_end() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst_forged_name(b"../escape.toml", b"pwned\n").await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, session_id, &payload)
-            .await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &payload).await;
 
     assert!(
         stderr.contains("`..`") || stderr.contains("absolute path"),
         "expected a traversal rejection, got: {stderr:?}",
     );
-    let (patches, _) = staged_dirs(&server, session_id).await;
+    let (patches, _) = staged_dirs(&server, box_id).await;
     assert!(
         !tokio::fs::try_exists(patches.join(PATCHES_READY_MARKER))
             .await
@@ -655,12 +648,11 @@ async fn stream_workspace_patches_rejects_traversal_end_to_end() {
 async fn stream_workspace_patches_rejects_marker_collision() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst(&[(PATCHES_READY_MARKER, b"")]).await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, session_id, &payload)
-            .await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &payload).await;
 
     assert!(
         stderr.contains("ready-marker"),
@@ -674,12 +666,11 @@ async fn stream_workspace_patches_rejects_marker_collision() {
 async fn stream_workspace_patches_rejects_non_regular_entry() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst_raw(&[("adir", b"", async_tar::EntryType::Directory, None)]).await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, session_id, &payload)
-            .await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &payload).await;
 
     assert!(
         stderr.contains("only regular files"),
@@ -693,7 +684,7 @@ async fn stream_workspace_patches_rejects_non_regular_entry() {
 async fn stream_workspace_patches_rejects_oversize_declared_entry() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst_raw(&[(
         "big.toml",
@@ -703,8 +694,7 @@ async fn stream_workspace_patches_rejects_oversize_declared_entry() {
     )])
     .await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, session_id, &payload)
-            .await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &payload).await;
 
     assert!(
         stderr.contains("per-entry cap"),
@@ -718,20 +708,20 @@ async fn stream_workspace_patches_rejects_oversize_declared_entry() {
 async fn stream_workspace_patches_second_upload_replaces_the_tree() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let first = tar_zst(&[("only-in-first.toml", b"a\n")]).await;
     assert_eq!(
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, session_id, &first).await,
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &first).await,
         "",
     );
     let second = tar_zst(&[("only-in-second.toml", b"b\n")]).await;
     assert_eq!(
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, session_id, &second).await,
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &second).await,
         "",
     );
 
-    let (patches, _) = staged_dirs(&server, session_id).await;
+    let (patches, _) = staged_dirs(&server, box_id).await;
     assert!(
         tokio::fs::try_exists(patches.join("only-in-second.toml"))
             .await
@@ -756,23 +746,19 @@ async fn stream_workspace_patches_second_upload_replaces_the_tree() {
 async fn stream_workspace_hook_scripts_unpacks_and_writes_marker() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst(&[
         ("loadout/dev/activate.sh", b"echo hi\n"),
         ("project/scripts/setup.sh", b"echo setup\n"),
     ])
     .await;
-    let stderr = upload_and_collect_stderr(
-        &mut client,
-        STREAM_WORKSPACE_HOOK_SCRIPTS,
-        session_id,
-        &payload,
-    )
-    .await;
+    let stderr =
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_HOOK_SCRIPTS, box_id, &payload)
+            .await;
     assert_eq!(stderr, "", "upload should succeed");
 
-    let (_, hooks) = staged_dirs(&server, session_id).await;
+    let (_, hooks) = staged_dirs(&server, box_id).await;
     assert_eq!(
         tokio::fs::read(hooks.join("loadout/dev/activate.sh"))
             .await
@@ -797,7 +783,7 @@ async fn stream_workspace_hook_scripts_unpacks_and_writes_marker() {
 async fn stream_workspace_hook_scripts_rejects_malformed_entries() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let cases: Vec<(&str, Vec<u8>)> = vec![
         (
@@ -821,20 +807,16 @@ async fn stream_workspace_hook_scripts_rejects_malformed_entries() {
         ),
     ];
     for (needle, payload) in cases {
-        let stderr = upload_and_collect_stderr(
-            &mut client,
-            STREAM_WORKSPACE_HOOK_SCRIPTS,
-            session_id,
-            &payload,
-        )
-        .await;
+        let stderr =
+            upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_HOOK_SCRIPTS, box_id, &payload)
+                .await;
         assert!(
             stderr.contains(needle),
             "expected a rejection mentioning {needle:?}, got: {stderr:?}",
         );
     }
 
-    let (_, hooks) = staged_dirs(&server, session_id).await;
+    let (_, hooks) = staged_dirs(&server, box_id).await;
     assert!(
         !tokio::fs::try_exists(hooks.join(HOOKS_READY_MARKER))
             .await
@@ -937,7 +919,7 @@ async fn get_session_record_returns_none_for_unknown_id() {
     let mut client = server.connect().await;
 
     let resp = client
-        .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(SessionId::nil()))
+        .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(BoxId::nil()))
         .await;
 
     assert!(resp.record.is_none());
@@ -970,22 +952,22 @@ async fn create_session_shows_in_get_and_list() {
         .await
         .unwrap();
     let id = created.id;
-    assert!(id != SessionId::nil());
+    assert!(id != BoxId::nil());
 
-    let get_session = client
+    let get_box = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(id))
         .await;
-    assert_eq!(get_session.record.as_ref().unwrap().id, id);
+    assert_eq!(get_box.record.as_ref().unwrap().id, id);
     assert_eq!(
-        get_session.record.as_ref().unwrap().name,
+        get_box.record.as_ref().unwrap().name,
         Some("my-session".to_string())
     );
     assert_eq!(
-        get_session.record.as_ref().unwrap().project_path,
+        get_box.record.as_ref().unwrap().project_path,
         HostAbsPath::try_new("/uwu").unwrap()
     );
     assert!(
-        !get_session
+        !get_box
             .record
             .as_ref()
             .unwrap()
@@ -995,7 +977,7 @@ async fn create_session_shows_in_get_and_list() {
          an attr: the record's own field carries it, written only by a \
          launch, and displayed as that record lowered by the host's \
          current fact, got: {:?}",
-        get_session.record.as_ref().unwrap().attrs
+        get_box.record.as_ref().unwrap().attrs
     );
 
     let fact = crate::box_runtime::host_ip_enforcement_fact();
@@ -1014,7 +996,7 @@ async fn create_session_shows_in_get_and_list() {
             id,
             name: Some("my-session".to_string()),
             project_path: Some(HostAbsPath::try_new("/uwu").unwrap()),
-            // A freshly-created session that hasn't been configured yet
+            // A freshly-created box that hasn't been configured yet
             // sits in `Pending` until `ConfigureLoadout` promotes it.
             status: boxes::BoxState::Pending,
             // /uwu is not a git repository, so the probe yields nothing.
@@ -1055,11 +1037,11 @@ fn installed_cohort_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
     (tree, root, mountinfo)
 }
 
-/// Attributed by session id, because under libtest the capture buffer is shared by every test in
+/// Attributed by box id, because under libtest the capture buffer is shared by every test in
 /// the binary. Assertions on it say `contains`, never `equals`.
-fn classifier_lines(log: &str, session_id: &SessionId) -> Vec<String> {
+fn classifier_lines(log: &str, box_id: &BoxId) -> Vec<String> {
     let message = "session create carried the classifier advisory";
-    let id = format!("session_id={session_id}");
+    let id = format!("session_id={box_id}");
     log.lines()
         .filter(|line| line.contains(message) && line.contains(&id))
         .map(str::to_string)
@@ -1263,13 +1245,13 @@ async fn create_response_shows_enforcement_none_while_the_host_cannot_decide() {
          is the state the box runs in"
     );
 
-    let own_address = own_ip_session(
+    let own_address = own_ip_box(
         &mut client,
         "own-address",
         BoxPolicy::new(Some(EgressPolicy::deny_all()), None),
     )
     .await;
-    assert!(own_address != SessionId::nil());
+    assert!(own_address != BoxId::nil());
     let reply = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(own_address))
         .await;
@@ -1499,7 +1481,7 @@ fn fact_of(decision: &classifier::Decision) -> crate::box_runtime::HostIpEnforce
 
 async fn listed_enforcement(
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
 ) -> Option<minimald_rpc::HostIpEnforcement> {
     client
         .call::<ListSessions>(&())
@@ -1513,7 +1495,7 @@ async fn listed_enforcement(
 
 async fn facts_enforcement(
     client: &mut TestClient,
-    id: SessionId,
+    id: BoxId,
 ) -> Option<minimald_rpc::HostIpEnforcement> {
     use minimald_rpc::{GetSessionRuntimeFacts, GetSessionRuntimeFactsRequest};
     client
@@ -1843,7 +1825,7 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
         "the narrowing allow list is refused over the rule it names: {error}"
     );
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(
         mngr.list().await.unwrap().is_empty(),
         "the refused creates allocated nothing — no record, no held name, \
@@ -1875,7 +1857,7 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
         );
     }
 
-    let own_address = own_ip_session(
+    let own_address = own_ip_box(
         &mut client,
         "own-address-narrowed",
         BoxPolicy::new(
@@ -1888,7 +1870,7 @@ async fn per_box_host_refuses_unenforceable_host_ip_declaration() {
     )
     .await;
     assert!(
-        own_address != SessionId::nil(),
+        own_address != BoxId::nil(),
         "an own-address box's narrowing is enforced, not refused"
     );
 
@@ -1933,7 +1915,7 @@ async fn per_box_host_creates_host_ip_box_with_no_section_or_deny_all() {
         deny_all.host_ip_enforcement
     );
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let listed = mngr.list().await.unwrap();
     assert_eq!(
         listed.len(),
@@ -2004,15 +1986,15 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
         (plain.id, "no egress section at all"),
     ] {
         assert!(
-            id != SessionId::nil(),
+            id != BoxId::nil(),
             "a host that cannot decide per box creates {why}, runs it \
              unenforced and records that, never refusing it on this ground"
         );
     }
 
-    let own_address = own_ip_session(&mut client, "unenforcing-own-address", narrowing).await;
+    let own_address = own_ip_box(&mut client, "unenforcing-own-address", narrowing).await;
     assert!(
-        own_address != SessionId::nil(),
+        own_address != BoxId::nil(),
         "an own-address box's declaration is its own to enforce, whatever \
          the host can decide"
     );
@@ -2030,12 +2012,12 @@ async fn unenforcing_host_still_creates_host_ip_box_with_any_declaration() {
     );
     let nearly_decided = client.call::<CreateSession>(&nearly_decided).await.unwrap();
     assert!(
-        nearly_decided.id != SessionId::nil(),
+        nearly_decided.id != BoxId::nil(),
         "the probe cause that refuses a promised verdict at launch still \
          creates the box whose declaration names it"
     );
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let listed = mngr.list().await.unwrap();
     assert_eq!(
         listed.len(),
@@ -2771,11 +2753,11 @@ fn absent_range_probe() -> crate::net::loopback::RangeProbe {
     }
 }
 
-/// The session-start probe log line for this session. Matched by session id, because the capture
+/// The box-start probe log line for this session. Matched by box id, because the capture
 /// buffer is shared by every test in the binary, so assertions on it say `contains`.
-fn probe_line(log: &str, session_id: &SessionId) -> String {
+fn probe_line(log: &str, box_id: &BoxId) -> String {
     let message = "session-start loopback probe picked the publish surface";
-    let id = format!("session_id={session_id}");
+    let id = format!("session_id={box_id}");
     log.lines()
         .find(|line| line.contains(message) && line.contains(&id))
         .unwrap_or_else(|| panic!("no session-start loopback probe record for {id}, got: {log}"))
@@ -2890,7 +2872,7 @@ async fn session_start_rewalks_range_after_finalize_install() {
     let _standin_window = PROBE_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     let log = crate::test_harness::captured_log();
     let server = TestServer::new().await;
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let installed = Arc::new(AtomicBool::new(false));
     // When set, the stand-in walk times out at its first round: the
     // forwarder never answered.
@@ -3004,7 +2986,7 @@ async fn session_start_rewalks_range_after_finalize_install() {
     );
     let after_address = match mngr
         .loopback_book()
-        .grant(crate::net::dns::LeaseNamespace::Box { session: after.id })
+        .grant(crate::net::dns::LeaseNamespace::Box { box_id: after.id })
     {
         crate::net::dns::LoopbackGrant::Granted(address) => {
             assert!(
@@ -3076,7 +3058,7 @@ async fn session_start_rewalks_range_after_finalize_install() {
     }
     assert_eq!(
         mngr.loopback_book()
-            .grant(crate::net::dns::LeaseNamespace::Box { session: after.id }),
+            .grant(crate::net::dns::LeaseNamespace::Box { box_id: after.id }),
         crate::net::dns::LoopbackGrant::Granted(after_address),
         "the other box keeps its range address"
     );
@@ -3341,7 +3323,7 @@ async fn name_surface_reported_when_both_deployed() {
     let backend_port = crate::net::proxy::spawn_backend().await;
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .hostnames()
         .write()
@@ -3404,7 +3386,7 @@ async fn own_ip_create_reply(
         .unwrap()
 }
 
-async fn own_ip_session(client: &mut TestClient, name: &str, policy: BoxPolicy) -> SessionId {
+async fn own_ip_box(client: &mut TestClient, name: &str, policy: BoxPolicy) -> BoxId {
     own_ip_create_reply(client, name, policy).await.id
 }
 
@@ -3449,7 +3431,7 @@ async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
     ));
     server
         .state
-        .sessions_manager()
+        .box_manager()
         .await
         .shutdown(true)
         .await
@@ -3457,7 +3439,7 @@ async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
     drop(client);
     let state = server.into_state_dir();
 
-    let box_id = SessionId::mint();
+    let box_id = BoxId::mint();
     assert_ne!(box_id, id);
     let store = crate::store::Store::init(
         paths::DaemonAbsPath::try_new(state.path().to_str().unwrap()).unwrap(),
@@ -3502,7 +3484,7 @@ async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
         };
         assert!(live.is_empty(), "{live:?}");
     }
-    let stranger = SessionId::mint();
+    let stranger = BoxId::mint();
     assert!(matches!(
         client
             .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(stranger))
@@ -3522,20 +3504,20 @@ async fn effective_policy_response_round_trips() {
         allow_protocols: None,
         deny_subnets: Some(vec!["192.168.0.0/16".to_string()]),
     };
-    let declared_id = own_ip_session(
+    let declared_id = own_ip_box(
         &mut client,
         "declared-egress",
         BoxPolicy::new(Some(egress.clone()), None),
     )
     .await;
-    let bare_id = own_ip_session(&mut client, "bare-egress", BoxPolicy::default()).await;
+    let bare_id = own_ip_box(&mut client, "bare-egress", BoxPolicy::default()).await;
     let laned_policy = BoxPolicy {
         egress: None,
         ingress: None,
         credentialed_upstream: Some(boxes::CredentialedUpstream::default()),
         quic443: None,
     };
-    let laned_id = own_ip_session(&mut client, "laned-egress", laned_policy.clone()).await;
+    let laned_id = own_ip_box(&mut client, "laned-egress", laned_policy.clone()).await;
 
     assert_eq!(
         super::effective_policy_reply(
@@ -3655,13 +3637,13 @@ async fn deny_all_opt_out_keeps_prior_default() {
         allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
         ..EgressPolicy::default()
     };
-    let declared_id = own_ip_session(
+    let declared_id = own_ip_box(
         &mut client,
         "opt-out-declared",
         BoxPolicy::new(Some(egress.clone()), None),
     )
     .await;
-    let bare_id = own_ip_session(&mut client, "opt-out-bare", BoxPolicy::default()).await;
+    let bare_id = own_ip_box(&mut client, "opt-out-bare", BoxPolicy::default()).await;
 
     let bare = client
         .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(bare_id))
@@ -3723,23 +3705,23 @@ async fn create_reply_reports_the_deny_all_opt_out() {
 async fn get_session_screen_snapshots_the_live_terminal() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
-    let inactive = client.call::<GetSessionScreen>(&session_id).await;
+    let inactive = client.call::<GetSessionScreen>(&box_id).await;
     assert!(
         matches!(&inactive, Errorable::Err { error } if error.contains("not active")),
         "expected a not-active error, got {inactive:?}",
     );
 
     // The mock launcher runs an echo program that prefixes its input with `got:`.
-    let shell = client.open_shell(session_id).await;
+    let shell = client.open_shell(box_id).await;
     shell.data_bytes(&b"hello-screen\n"[..]).await.unwrap();
 
     // The echo round-trips through the pty asynchronously; poll the RPC
     // until the parser has seen it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let snapshot = loop {
-        let resp = client.call::<GetSessionScreen>(&session_id).await;
+        let resp = client.call::<GetSessionScreen>(&box_id).await;
         match resp {
             Errorable::Ok(snap) => {
                 let text: String = snap
@@ -3773,7 +3755,7 @@ async fn create_session_errors_if_name_not_unique() {
         .await
         .unwrap()
         .id;
-    assert!(id != SessionId::nil());
+    assert!(id != BoxId::nil());
 
     let minimald_rpc::CreateSessionReply::Err { error, .. } = client
         .call::<CreateSession>(&req("my-session", "/uwu"))
@@ -3851,7 +3833,7 @@ async fn create_session_rejects_policy_incompatible_with_network_mode() {
         )
     );
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(mngr.list().await.unwrap().is_empty());
 }
 
@@ -3886,7 +3868,7 @@ async fn create_session_rejects_static_ingress_on_host_net() {
         )
     );
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(mngr.list().await.unwrap().is_empty());
 }
 
@@ -3894,19 +3876,19 @@ async fn create_session_rejects_static_ingress_on_host_net() {
 async fn rename_session_propagates_into_the_running_session() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
-    // Bring the session up first, so the rename has to reach the live actor's in-memory record.
-    let mngr = server.state.sessions_manager().await;
+    // Bring the box up first, so the rename has to reach the live actor's in-memory record.
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
 
     let resp = client
         .call::<RenameSession>(&RenameSessionRequest {
-            id: session_id,
+            id: box_id,
             new_name: "renamed".to_string(),
         })
         .await;
@@ -3914,13 +3896,13 @@ async fn rename_session_propagates_into_the_running_session() {
 
     let record = handle.record().await.unwrap();
     assert_eq!(record.name.as_deref(), Some("renamed"));
-    assert_eq!(record.id, session_id);
+    assert_eq!(record.id, box_id);
 
-    let get_session = client
+    let get_box = client
         .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(record.id))
         .await;
     assert_eq!(
-        get_session.record.as_ref().unwrap().name,
+        get_box.record.as_ref().unwrap().name,
         Some("renamed".to_string())
     );
 }
@@ -3929,11 +3911,11 @@ async fn rename_session_propagates_into_the_running_session() {
 async fn rename_session_to_its_current_name_is_an_error() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let resp = client
         .call::<RenameSession>(&RenameSessionRequest {
-            id: session_id,
+            id: box_id,
             new_name: "stream-test".to_string(),
         })
         .await;
@@ -3943,9 +3925,9 @@ async fn rename_session_to_its_current_name_is_an_error() {
         "expected a rename-to-self error, got {resp:?}",
     );
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let handle = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
@@ -3960,7 +3942,7 @@ async fn rename_session_errors_for_unknown_id() {
 
     let resp = client
         .call::<RenameSession>(&RenameSessionRequest {
-            id: SessionId::nil(),
+            id: BoxId::nil(),
             new_name: "renamed".to_string(),
         })
         .await;
@@ -3978,7 +3960,7 @@ async fn submit_verdict_unknown_id_returns_unknown_session_id() {
 
     let resp = client
         .call::<minimald_rpc::SubmitVerdict>(&boxes::wire::request::ContributionVerdict {
-            session_id: SessionId::nil(),
+            session_id: BoxId::nil(),
             vars: vec![],
             patches: vec![],
             lifecycle_hooks: vec![],
@@ -3996,20 +3978,20 @@ async fn submit_verdict_unknown_id_returns_unknown_session_id() {
 async fn destroy_session_removes_it_from_get_and_list() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     let resp = client
         .call::<DestroySession>(&DestroySessionRequest {
-            id: session_id,
+            id: box_id,
             only_if_unfinalized: false,
         })
         .await;
     assert_eq!(resp, Errorable::Ok(DestroySessionResponse::default()));
 
-    let get_session = client
-        .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(session_id))
+    let get_box = client
+        .call::<GetSessionRecord>(&GetSessionRecordRequest::Id(box_id))
         .await;
-    assert!(get_session.record.is_none());
+    assert!(get_box.record.is_none());
 
     let list_sessions = client.call::<ListSessions>(&()).await;
     assert!(
@@ -4026,7 +4008,7 @@ async fn destroy_session_errors_for_unknown_id() {
 
     let resp = client
         .call::<DestroySession>(&DestroySessionRequest {
-            id: SessionId::nil(),
+            id: BoxId::nil(),
             only_if_unfinalized: false,
         })
         .await;
@@ -4057,7 +4039,7 @@ fn a_clean_stop_without_a_mounted_volume_keeps_its_spool() {
 }
 
 #[tokio::test]
-async fn shutdown_reports_shutting_down_when_no_sessions_are_live() {
+async fn shutdown_reports_shutting_down_when_no_boxes_are_live() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
@@ -4068,7 +4050,7 @@ async fn shutdown_reports_shutting_down_when_no_sessions_are_live() {
 }
 
 #[tokio::test]
-async fn shutdown_rejects_further_session_work_once_shut_down() {
+async fn shutdown_rejects_further_box_work_once_shut_down() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
 
@@ -4077,9 +4059,9 @@ async fn shutdown_rejects_further_session_work_once_shut_down() {
         .await;
     assert_eq!(resp, ShutdownResponse::ShuttingDown);
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(SessionId::nil()))
+        mngr.get_box(BoxKeyPredicate::Id(BoxId::nil()))
             .await
             .is_err(),
         "manager should reject session work while shutting down",
@@ -4087,14 +4069,14 @@ async fn shutdown_rejects_further_session_work_once_shut_down() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_without_force_refuses_while_a_session_is_live() {
+async fn shutdown_without_force_refuses_while_a_box_is_live() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
     // A session is only busy once it hosts a live shell. Drive an echo round trip so the host is
     // provably up before the shutdown request.
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     channel.data_bytes(b"hello\n".to_vec()).await.unwrap();
     let mut stdout = Vec::new();
     loop {
@@ -4115,9 +4097,9 @@ async fn shutdown_without_force_refuses_while_a_session_is_live() {
         .await;
     assert_eq!(resp, ShutdownResponse::SessionsLive);
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     assert!(
-        mngr.get_session(BoxKeyPredicate::Id(session_id))
+        mngr.get_box(BoxKeyPredicate::Id(box_id))
             .await
             .unwrap()
             .is_some(),
@@ -4128,12 +4110,12 @@ async fn shutdown_without_force_refuses_while_a_session_is_live() {
 /// A session whose shell has exited still holds its host (the slot outlives the process), but
 /// nothing runs there for an unforced shutdown to interrupt, so it must not refuse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_without_force_proceeds_once_a_sessions_shell_has_exited() {
+async fn shutdown_without_force_proceeds_once_a_boxes_shell_has_exited() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
-    let mut channel = client.open_shell(session_id).await;
+    let mut channel = client.open_shell(box_id).await;
     channel.data_bytes(b"hello\n".to_vec()).await.unwrap();
     let mut stdout = Vec::new();
     loop {
@@ -4161,15 +4143,15 @@ async fn shutdown_without_force_proceeds_once_a_sessions_shell_has_exited() {
         }
     }
 
-    let mngr = server.state.sessions_manager().await;
-    let session = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+    let mngr = server.state.box_manager().await;
+    let box_handle = mngr
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("an ended box keeps its record");
     // The host loop winds down after the channel closes; bounded wait.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while session.is_busy().await {
+    while box_handle.is_busy().await {
         assert!(
             tokio::time::Instant::now() < deadline,
             "a session whose shell has exited stayed busy",
@@ -4184,13 +4166,13 @@ async fn shutdown_without_force_proceeds_once_a_sessions_shell_has_exited() {
 }
 
 #[tokio::test]
-async fn shutdown_with_force_tears_down_live_sessions() {
+async fn shutdown_with_force_tears_down_live_boxes() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = fresh_session(&mut client).await;
+    let box_id = fresh_box(&mut client).await;
 
-    let mngr = server.state.sessions_manager().await;
-    mngr.get_session(BoxKeyPredicate::Id(session_id))
+    let mngr = server.state.box_manager().await;
+    mngr.get_box(BoxKeyPredicate::Id(box_id))
         .await
         .unwrap()
         .expect("freshly-created session should be retrievable");
@@ -4201,7 +4183,7 @@ async fn shutdown_with_force_tears_down_live_sessions() {
     assert_eq!(resp, ShutdownResponse::ShuttingDown);
 
     let refused = mngr
-        .get_session(BoxKeyPredicate::Id(session_id))
+        .get_box(BoxKeyPredicate::Id(box_id))
         .await
         .expect_err("a forced shutdown should leave the manager rejecting session work");
     assert_eq!(refused.to_string(), minimald_rpc::SHUTDOWN_REFUSAL);
@@ -4377,7 +4359,7 @@ async fn list_sessions_reports_box_address_and_posture() {
         .await
         .unwrap()
         .id;
-    let own_id = own_ip_session(&mut client, "own-address", BoxPolicy::new(None, None)).await;
+    let own_id = own_ip_box(&mut client, "own-address", BoxPolicy::new(None, None)).await;
     let mut no_net = req("no-network", "/uwu");
     no_net.config.network = NetworkMode::NoNet;
     let none_id = client.call::<CreateSession>(&no_net).await.unwrap().id;
@@ -4388,7 +4370,7 @@ async fn list_sessions_reports_box_address_and_posture() {
         "an unpublished box reports no address, never an invented one"
     );
 
-    let mngr = server.state.sessions_manager().await;
+    let mngr = server.state.box_manager().await;
     let own_address = std::net::Ipv4Addr::new(127, 0, 64, 2);
     // The `none` box stands on the `127.0.0.1` fallback, so the reply
     // marks it there, while a host-address box at the node address is not.
@@ -4402,7 +4384,7 @@ async fn list_sessions_reports_box_address_and_posture() {
     };
 
     let listed = client.call::<ListSessions>(&()).await;
-    let facts = |id: SessionId| {
+    let facts = |id: BoxId| {
         listed
             .box_networks
             .get(&id)

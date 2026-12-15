@@ -1,4 +1,4 @@
-//! Paints the session [`OpTracker`] as one `bar:` line that the in-sandbox `min` helper reprints in
+//! Paints the box [`OpTracker`] as one `bar:` line that the in-sandbox `min` helper reprints in
 //! place. An empty `bar:` clears the row. Byte fetches win over status rows, so concurrent
 //! downloads collapse into one meter.
 
@@ -180,7 +180,7 @@ fn record_fetch(record: &FetchRecord, scope: Option<&HashSet<String>>, op: &Oper
 /// The context the daemon's own fetches are recorded under, known when an install starts.
 pub(crate) struct FetchRecord {
     /// The requesting box, named as the classifier tree names it: its leaf's name when the host
-    /// placed it in one, else the session's name.
+    /// placed it in one, else the box's name.
     pub(crate) box_id: String,
     /// The leaf the daemon's fetches leave from, `None` where this daemon stands in none.
     pub(crate) leaf: Option<&'static str>,

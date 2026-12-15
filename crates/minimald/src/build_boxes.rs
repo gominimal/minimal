@@ -48,7 +48,7 @@ fn fetch_program() -> PathBuf {
 }
 
 /// Under the daemon's own state, which no box can reach.
-fn table_path(state_dir: &Path, id: boxes::SessionId) -> PathBuf {
+fn table_path(state_dir: &Path, id: boxes::BoxId) -> PathBuf {
     state_dir.join("build-tables").join(format!("{id}.json"))
 }
 
@@ -56,7 +56,7 @@ fn table_path(state_dir: &Path, id: boxes::SessionId) -> PathBuf {
 /// whole.
 pub(crate) fn file_table(
     state_dir: &Path,
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     table: &minimald_rpc::BuildGrantTable,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -72,7 +72,7 @@ pub(crate) fn file_table(
     Ok(())
 }
 
-fn read_table(state_dir: &Path, id: boxes::SessionId) -> Option<minimald_rpc::BuildGrantTable> {
+fn read_table(state_dir: &Path, id: boxes::BoxId) -> Option<minimald_rpc::BuildGrantTable> {
     let path = table_path(state_dir, id);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -103,7 +103,7 @@ fn read_table(state_dir: &Path, id: boxes::SessionId) -> Option<minimald_rpc::Bu
 
 pub(crate) async fn drop_table(
     state_dir: &Path,
-    id: boxes::SessionId,
+    id: boxes::BoxId,
     switch: &tokio::sync::Mutex<crate::net::SwitchClient>,
 ) {
     drop(std::fs::remove_file(table_path(state_dir, id)));
