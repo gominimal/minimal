@@ -36,7 +36,7 @@
 //! | `wd`: `Isolated` | `<base>/build` at `/build` | the same |
 //! | `wd`: `BoundDir` | the host path at its own path (or stripped by `MINIMAL_INTERNAL_PATCH_STRIP`), read-only as asked | the same |
 //! | `wd`: `Session` | home at `/home`, working at `/workbench` (or its override), read-write | the same |
-//! | `fs_mappings` (patches) of a box that is no session (`BoundDir`) | bound at their paths, on top of what holds them | refused ([`Refusal::PatchWithoutSession`]): the launcher places a patch for a session's box only |
+//! | `fs_mappings` (patches) of a box that is no session (`BoundDir`) | bound at their paths, on top of what holds them | the work dir is the box's tree, as a session's home is: a patch whose mount point is in it is opened and placed beneath it (`place_tree_patches`), one that lands outside it is bound by its host path under the rule of the next row, and one read from the work dir that would land outside it is refused in words of its own |
 //! | `fs_mappings` (patches) of a session, outside its trees | bound at their paths, on top of what holds them | the same where the mount point already exists, reached through no link, in the host directory behind the bind that holds it (the rootfs, a work dir, another patch), or lies in the root or a tmpfs; a missing one is refused ([`Refusal::MountPointMissing`]): the launcher makes nothing inside a bind (see `check_mount_points`). Of two at one target the later is bound |
 //! | `fs_mappings` whose mount point is in a session's home or workbench | sorted out by `session_bind::plan` and bound by the box's pre-exec closure through handles opened beneath the tree (`session_bind::bind_all`) | the same split, and the same resolution beneath the tree, made by the daemon when the box is planned (`place_tree_patches`): a relative link that stays in its tree is followed, a path that leaves it is refused in the same words ([`Refusal::PatchRefused`]), a missing mount point is made in the tree, and of two patches at one place the later is bound. What cannot be placed so is refused ([`Refusal::PatchPath`]) |
 //! | `needs_bin_symlink` and friends | links `/bin`, `/lib64`, `/lib` into `/usr` | the same links, exactly when the same functions say so (`BoxRoot::with_links`) |
@@ -271,18 +271,6 @@ pub enum Refusal {
         target: String,
         /// What about it the launcher does not do.
         why: String,
-    },
-    /// A patch of a box that is no session. A session's patch is read
-    /// beneath the session's trees or by a host path those trees do not
-    /// hold; a box with no trees has no such line, so none of its patches
-    /// is placed.
-    #[error(
-        "the box launcher cannot launch this box yet: it has a patch from {host} and is no \
-         session, and the launcher places a patch for a session's box only"
-    )]
-    PatchWithoutSession {
-        /// The first patch's source on the host.
-        host: String,
     },
     /// Two mounts at one target, of which at least one is no patch.
     #[error("the box launcher cannot launch this box yet: two mounts at {0}")]
@@ -1241,10 +1229,11 @@ impl<C: Channel> Sandbox<C> {
                 ));
             }
         }
-        // The patches. One whose mount point is in the session's home or
-        // workbench is not planned by its path here: those trees are the
-        // box's, so [`place_tree_patches`] opens it beneath its tree. The
-        // hakoniwa path's own split decides which those are.
+        // The patches. One whose mount point is in a tree of the box's (a
+        // session's home or workbench, the work dir of a box bound to one)
+        // is not planned by its path here: [`place_tree_patches`] opens it
+        // beneath its tree. The hakoniwa path's own split decides which
+        // those are.
         let trees = match &config.wd {
             WdSetup::Session {
                 home,
@@ -1258,25 +1247,21 @@ impl<C: Channel> Sandbox<C> {
                     .as_deref()
                     .unwrap_or(SESSION_DEFAULT_WD),
             ),
-            _ => Vec::new(),
-        };
-        // Which patch is read beneath a tree and which by its host path is
-        // decided against the session's trees. A box with none would have
-        // every patch read by its host path, whatever that path holds.
-        if trees.is_empty()
-            && let Some(patch) = config.wd.fs_mappings().first()
-        {
-            return Err(Refusal::PatchWithoutSession {
-                host: patch.host_path.clone(),
+            WdSetup::BoundDir { path, .. } => {
+                vec![Tree::work_dir(path, config.wd.bound_dir_sandbox_cwd())]
             }
-            .into());
-        }
+            WdSetup::Isolated { .. } => Vec::new(),
+        };
+        let lands_outside = match &config.wd {
+            WdSetup::BoundDir { .. } => session_bind::LANDS_OUTSIDE_THE_WORK_DIR,
+            _ => session_bind::LANDS_OUTSIDE_THE_TREES,
+        };
         // The locked flags of a source's mount are the hakoniwa path's to
         // restate at its remount; the launcher sets a clone's attributes
         // another way and reads none.
         let split = session_bind::plan(&trees, config.wd.fs_mappings(), |_| 0).map_err(|path| {
             Error::Execution(crate::ExecutionError::MountError {
-                msg: session_bind::LANDS_OUTSIDE_THE_TREES,
+                msg: lands_outside,
                 path,
             })
         })?;
@@ -1877,7 +1862,7 @@ fn tree_root(
 ) -> Result<Option<OwnedFd>, Error> {
     let Mounted::Bind {
         source,
-        origin: Origin::Home | Origin::Workbench,
+        origin: Origin::Home | Origin::Workbench | Origin::WorkDir,
         ..
     } = &mount.what
     else {
@@ -2362,29 +2347,54 @@ mod tests {
         assert_eq!(object(&through), object_at(&other));
     }
 
-    /// Only a session has trees to tell a patch read beneath one from a
-    /// patch read by its host path. The same patch that a session's box is
-    /// planned with is refused for a box bound to a host directory.
+    /// A box bound to a host directory has that directory for its tree. A
+    /// patch that lands outside it is bound by its host path, as a
+    /// session's is; one that lands in it is placed beneath it.
     #[test]
-    fn a_patch_of_a_box_that_is_no_session_is_refused() {
-        let source = tempfile::TempDir::new().unwrap();
-        let patch = mapping(source.path(), "/opt/data", false);
-        let config =
-            Config::new("plan-patch-bound").with_wd("/work/project", false, vec![patch.clone()]);
-        let (_tmp, sandbox) = make_sandbox(config, |_| {});
-        assert_eq!(
-            refusal(translate(&sandbox, &NetPlan::none())),
-            Refusal::PatchWithoutSession {
-                host: source.path().to_str().unwrap().to_owned(),
-            }
+    fn a_bound_boxs_patches_are_split_at_its_work_dir() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let (work, source) = (dirs.path().join("work"), dirs.path().join("source"));
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        let inside = format!("{}/data", work.display());
+        let config = Config::new("plan-patch-bound").with_wd(
+            work.clone(),
+            false,
+            vec![
+                mapping(&source, "/opt/data", false),
+                mapping(&source, &inside, false),
+            ],
         );
-
-        let (_dirs, config) = session_config("plan-patch-session", vec![patch]);
         let (_tmp, sandbox) = make_sandbox(config, |_| {});
         let t = translate(&sandbox, &NetPlan::none()).unwrap();
         assert_eq!(
             mount(&t, "/opt/data"),
-            Some(&bind(source.path().to_path_buf(), true, Origin::Patch))
+            Some(&bind(source.clone(), true, Origin::Patch))
+        );
+        assert_eq!(mount(&t, &inside), None);
+        let placed = placed(&sandbox).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].0.target, inside);
+        assert!(work.join("data").is_dir());
+    }
+
+    /// A patch read from the work dir lands in the work dir or is refused,
+    /// as one read from a session's tree is.
+    #[test]
+    fn a_patch_read_from_the_work_dir_must_land_in_it() {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let work = dirs.path().join("work");
+        fs::create_dir_all(work.join("kept")).unwrap();
+        let config = Config::new("plan-patch-leaves").with_wd(
+            work.clone(),
+            false,
+            vec![mapping(&work.join("kept"), "/opt/kept", false)],
+        );
+        let (_tmp, sandbox) = make_sandbox(config, |_| {});
+        let refused = format!("{:?}", translate(&sandbox, &NetPlan::none()).err());
+        assert!(
+            refused.contains(session_bind::LANDS_OUTSIDE_THE_WORK_DIR),
+            "{refused}"
         );
     }
 
@@ -5220,6 +5230,84 @@ int main(int argc, char **argv) {
         assert_eq!(ran[0].0, Ok(()), "{:?}", ran[0]);
         assert!(ran[0].1.contains("/fetcher yes\n"), "{:?}", ran[0]);
         assert!(ran[0].1.contains("read-only\n"), "{:?}", ran[0]);
+        assert_eq!(ran[0], ran[1]);
+    }
+
+    /// A box bound to a host directory, with one patch that lands in that
+    /// directory and one that lands outside it, runs the same through both
+    /// launchers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bound_box_with_patches_runs_the_same_from_both_launchers() {
+        const SCRIPT: &str = "cat data/f /opt/data/f; \
+            if : 2>/dev/null >data/written; then echo wrote; else echo read-only; fi; \
+            if : 2>/dev/null >made; then echo made; else echo refused; fi; pwd";
+        let name = "a_bound_box_with_patches_runs_the_same_from_both_launchers";
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return;
+        }
+        let Ok(shell) = fs::canonicalize("/bin/sh") else {
+            skip(name, "the host has no /bin/sh");
+            return;
+        };
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let dirs = tempfile::tempdir_in(&base_dir).unwrap();
+        let (work, source) = (dirs.path().join("work"), dirs.path().join("source"));
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("f"), "patched\n").unwrap();
+        let inside = format!("{}/data", work.display());
+        let mut ran = Vec::new();
+        for launcher in [
+            crate::config::BoxLauncherChoice::Hakoniwa,
+            crate::config::BoxLauncherChoice::Boxlaunch,
+        ] {
+            let home = tempfile::tempdir_in(&base_dir).unwrap();
+            let mut sandbox = launchable("bound-patches")
+                .with_launcher(launcher)
+                .with_wd(
+                    work.clone(),
+                    false,
+                    vec![
+                        mapping(&source, &inside, false),
+                        mapping(&source, "/opt/data", false),
+                    ],
+                )
+                .with_read_only_host_paths(
+                    ["/usr", "/lib", "/lib64", "/etc/ssl"].map(PathBuf::from),
+                )
+                .with_read_only_file(&shell, "/fetcher")
+                .with_plan(NetPlan::none())
+                .build(home.path().join("sandbox"), ())
+                .await
+                .expect("building the sandbox");
+            let invocation = crate::config::Invocation {
+                executable: "/fetcher".to_owned(),
+                args: vec!["-c".to_owned(), SCRIPT.to_owned()],
+                envs: std::collections::HashMap::default(),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let result = sandbox
+                .run_with_cancel(
+                    vec![invocation],
+                    Some(&mut out),
+                    Some(&mut err),
+                    crate::RunOptions::default(),
+                )
+                .await;
+            let _ = fs::remove_file(work.join("made"));
+            ran.push((
+                result.map_err(|e| e.to_string()),
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            ));
+        }
+        assert_eq!(ran[0].0, Ok(()), "{:?}", ran[0]);
+        assert!(
+            ran[0].1.starts_with("patched\npatched\nread-only\nmade\n"),
+            "{:?}",
+            ran[0]
+        );
         assert_eq!(ran[0], ran[1]);
     }
 
