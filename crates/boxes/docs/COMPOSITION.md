@@ -32,9 +32,13 @@ Code comments call these four steps Phase 1 to Phase 4.
 4. The daemon applies the verdict (`resume_from_verdict`) and writes the
    record as `Materializing`. The client uploads the approved patch files
    (`WorkspacePatchesTarZst`) and the hook scripts, then sends
-   `FinalizeSession`. Finalize checks that both uploads finished, checks
-   that every composed package resolves, copies the patches into the box's
-   home, runs the `on_activate` hooks and writes the record as `Active`.
+   `FinalizeSession`. Finalize checks that the patch upload finished when
+   the composition has patches, and that the script upload finished when a
+   hook needs a staged script. It checks that every composed package
+   resolves, and steps aside with a warning when that check passes its
+   deadline or has no package graph to read. Then it copies the patches
+   into the box's home, runs the `on_activate` hooks and writes the record
+   as `Active`.
 
 The `Ready` path also writes `Materializing` and needs the same finalize.
 
