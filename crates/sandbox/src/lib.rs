@@ -2535,6 +2535,12 @@ pub unsafe fn assume_box_credentials_from_outside_the_map() -> std::io::Result<(
                     return Err(std::io::Error::last_os_error());
                 }
             }
+            DropStep::ClearDumpable => {
+                // SAFETY: prctl with valid arguments; async-signal-safe.
+                failed(libc::c_long::from(unsafe {
+                    libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0)
+                }))?;
+            }
             DropStep::ClearCapabilitySets => clear_capability_sets()?,
             DropStep::ArmParentDeathSignal => {
                 // SAFETY: prctl with a signal number it gave; async-signal-safe.

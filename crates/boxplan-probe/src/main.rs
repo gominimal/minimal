@@ -258,6 +258,10 @@ const PROBES: &[Probe] = &[
         "A52",
         authority::a52_mapping_the_writers_id_0_needs_cap_setfcap,
     ),
+    (
+        "A53",
+        authority::a53_a_process_that_is_not_dumpable_keeps_its_descriptors_from_its_own_id,
+    ),
 ];
 
 /// Runs one probe in a child, so its credential changes end with it. A

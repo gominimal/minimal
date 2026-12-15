@@ -805,6 +805,10 @@ pub enum MountError {
     /// This target is one of the [`DEVICE_LINKS`] of a device directory
     /// among the requests, or lies below one.
     DeviceLinkTaken(BoxPath),
+    /// This target lies below a file of a device directory among the
+    /// requests ([`DEVICE_NODES`]) or below its `pts`, where no directory
+    /// can be made. What lies below its console is [`plan_console`]'s.
+    BelowDeviceFile(BoxPath),
 }
 
 /// The mounts of a box, in the order the shell makes them.
@@ -1320,7 +1324,8 @@ pub fn components_that_must_exist(mounts: &MountPlan, at: usize) -> Option<usize
 /// # Errors
 ///
 /// Returns the [`MountError`] for the first rule broken, in target order;
-/// [`MountError::DeviceLinkTaken`] only when no other rule is broken.
+/// [`MountError::DeviceLinkTaken`] only when no other rule is broken, and
+/// [`MountError::BelowDeviceFile`] only when none of those is.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
         match result {
@@ -1456,7 +1461,83 @@ pub fn plan_mounts(
         }
         return Err(MountError::DeviceLinkTaken(steps[taken].target.clone()));
     }
+    if let Some(below) = step_below_a_device_file(steps.as_slice()) {
+        return Err(MountError::BelowDeviceFile(steps[below].target.clone()));
+    }
     Ok(MountPlan { steps })
+}
+
+/// Whether `target` lies below a file of the device directory at
+/// `directory`, or below its `pts`: it is at least two names below
+/// `directory`, and the first of them is a device file's or `pts`.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        true,
+))]
+fn is_below_a_device_file(target: &BoxPath, directory: &BoxPath) -> bool {
+    if !target.is_strictly_below(directory) {
+        return false;
+    }
+    let next = directory.depth();
+    if target.depth() - next < 2 {
+        return false;
+    }
+    // `null`, `zero`, `full`, `random`, `urandom`, `tty` and `pts`, byte
+    // by byte.
+    let null: [u8; 4] = [110, 117, 108, 108];
+    let zero: [u8; 4] = [122, 101, 114, 111];
+    let full: [u8; 4] = [102, 117, 108, 108];
+    let random: [u8; 6] = [114, 97, 110, 100, 111, 109];
+    let urandom: [u8; 7] = [117, 114, 97, 110, 100, 111, 109];
+    let tty: [u8; 3] = [116, 116, 121];
+    let pts: [u8; 3] = [112, 116, 115];
+    target.has_name_at(next, null.as_slice())
+        || target.has_name_at(next, zero.as_slice())
+        || target.has_name_at(next, full.as_slice())
+        || target.has_name_at(next, random.as_slice())
+        || target.has_name_at(next, urandom.as_slice())
+        || target.has_name_at(next, tty.as_slice())
+        || target.has_name_at(next, pts.as_slice())
+}
+
+/// The first step below a file of a device directory of `steps` or below
+/// its `pts`, for the first such directory in plan order; `None` when no
+/// step is. Which names these are is tested, not proved.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        match result {
+            Some(below) => below < steps@.len(),
+            None => true,
+        },
+))]
+fn step_below_a_device_file(steps: &[MountRequest]) -> Option<usize> {
+    let mut devices = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            devices <= steps.len(),
+        decreases
+            steps.len() - devices,
+    ))]
+    while devices < steps.len() {
+        if matches!(steps[devices].kind, MountKind::Devices) {
+            let mut target = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    target <= steps.len(),
+                    devices < steps.len(),
+                decreases
+                    steps.len() - target,
+            ))]
+            while target < steps.len() {
+                if is_below_a_device_file(&steps[target].target, &steps[devices].target) {
+                    return Some(target);
+                }
+                target += 1;
+            }
+        }
+        devices += 1;
+    }
+    None
 }
 
 /// Whether `target` is a link of the device directory at `directory`, or
@@ -1924,6 +2005,28 @@ mod tests {
         }
         // A link's name is taken only directly in a device directory.
         assert!(with("/dev", "shm/fd").is_ok());
+        // Nothing is planned below a file of the directory or below its
+        // terminals, where the launch could make no mount point.
+        for file in DEVICE_NODES.into_iter().chain(["pts"]) {
+            for directory in ["/dev", "/run/devices"] {
+                let below = plan_mounts(
+                    vec![
+                        at(format!("{directory}/{file}/x").as_bytes(), bind(0, false)),
+                        at(directory.as_bytes(), MountKind::Devices),
+                    ],
+                    false,
+                );
+                assert_eq!(
+                    below,
+                    Err(MountError::BelowDeviceFile(
+                        BoxPath::parse(format!("{directory}/{file}/x").as_bytes()).unwrap()
+                    )),
+                    "{directory}/{file}"
+                );
+            }
+        }
+        assert!(with("/dev", "shm/x").is_ok());
+        assert!(with("/dev", "nullx/y").is_ok());
         let elsewhere = plan_mounts(
             vec![
                 at(b"/dev", bind(1, false)),

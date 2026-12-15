@@ -792,12 +792,7 @@ fn planned_ids(identity: Identity) -> io::Result<IdPlan> {
 /// daemon's ids.
 fn identity_of(spec: &LaunchSpec) -> io::Result<Identity> {
     Ok(match spec.id_range {
-        Some((base, len)) => Identity::Range {
-            box_uid: spec.box_uid,
-            box_gid: spec.box_gid,
-            base,
-            len,
-        },
+        Some((base, len)) => daemon_ids()?.ranged(spec.box_uid, spec.box_gid, base, len),
         None => daemon_ids()?.self_mapped(spec.box_uid, spec.box_gid),
     })
 }
@@ -1678,11 +1673,19 @@ impl Launching {
                 ));
             }
             mapped @ Identity::SelfMapped { .. } => mapped,
-            Identity::Range { base, len, .. } => Identity::Range {
+            Identity::Range {
+                base,
+                len,
+                daemon_uid,
+                daemon_gid,
+                ..
+            } => Identity::Range {
                 box_uid: spec.box_uid,
                 box_gid: spec.box_gid,
                 base,
                 len,
+                daemon_uid,
+                daemon_gid,
             },
         };
         ptrace_is_scoped()?;

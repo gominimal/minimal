@@ -135,14 +135,14 @@ struct AddressRequest {
 /// Attaches the open `/dev/net/tun` descriptor to a new tap of this name,
 /// in the caller's network namespace, with no packet-information header.
 pub fn name_tap(tun: RawFd, name: &str) -> Answer<()> {
-    let request = FlagsRequest {
+    let mut request = FlagsRequest {
         name: device_name(name)?,
         flags: IFF_TAP | IFF_NO_PI,
         rest: [0; 22],
     };
     // SAFETY: TUNSETIFF reads one ifreq, and may write the name back into
-    // it; the request is a whole live one.
-    let result = unsafe { libc::ioctl(tun, TUNSETIFF, &raw const request) };
+    // it; the request is a whole live one, and this function's to write.
+    let result = unsafe { libc::ioctl(tun, TUNSETIFF, &raw mut request) };
     checked(libc::c_long::from(result)).map(|_| ())
 }
 

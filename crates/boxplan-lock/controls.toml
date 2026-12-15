@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-28"]
+runs = ["run-30"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -1914,7 +1914,7 @@ clause = "C2"
 what = "C2: a change of uid is counted as clearing the capability sets"
 fail_in = ["creds::after"]
 state = "live"
-edit = [{file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    parent_death_signal: false,", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n                    sets_cleared: true,\n                    parent_death_signal: false,", within = "after"}]
+edit = [{file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n                    parent_death_signal: false,", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n                    sets_cleared: true,\n                    parent_death_signal: false,", within = "after"}]
 [[control]]
 id = "creds:24"
 module = "creds"
@@ -2007,8 +2007,8 @@ fail_in = ["creds::lemma_a_change_of_id_disarms_the_signal"]
 also_in = []
 state = "live"
 edit = [
-  {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, ..state }", within = "state_after"},
-  {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n", within = "after"},
+  {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n", within = "after"},
 ]
 [[control]]
 id = "creds:26"
@@ -2019,8 +2019,8 @@ fail_in = ["creds::lemma_a_change_of_id_disarms_the_signal"]
 also_in = []
 state = "live"
 edit = [
-  {file = "creds.rs", text = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, ..state }", within = "state_after"},
-  {file = "creds.rs", text = "                    gid_is_box: true,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"},
+  {file = "creds.rs", text = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, undumpable: false, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n                    undumpable: false,\n", within = "after"},
 ]
 [[control]]
 id = "creds:27"
@@ -2031,10 +2031,10 @@ fail_in = ["creds::lemma_a_change_of_id_disarms_the_signal"]
 also_in = []
 state = "live"
 edit = [
-  {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, ..state }", within = "state_after"},
-  {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n", within = "after"},
-  {file = "creds.rs", text = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, ..state }", within = "state_after"},
-  {file = "creds.rs", text = "                    gid_is_box: true,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"},
+  {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    uid_is_box: true,\n                    capabilities: false,\n                    undumpable: false,\n", within = "after"},
+  {file = "creds.rs", text = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, undumpable: false, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n                    undumpable: false,\n", within = "after"},
 ]
 [[control]]
 id = "duty:34"
@@ -2123,8 +2123,8 @@ fail_in = ["creds::lemma_one_step"]
 also_in = []
 state = "live"
 edit = [
-  {file = "creds.rs", text = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, parent_death_signal: false, groups: Groups::Cleared, ..state }", within = "state_after"},
-  {file = "creds.rs", text = "                    gid_is_box: true,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n                    parent_death_signal: false,\n                    groups: Groups::Cleared,\n", within = "after"},
+  {file = "creds.rs", text = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, groups: Groups::Cleared, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n                    parent_death_signal: false,\n", replacement = "                    gid_is_box: true,\n                    undumpable: false,\n                    parent_death_signal: false,\n                    groups: Groups::Cleared,\n", within = "after"},
 ]
 [[control]]
 id = "net:13"
@@ -2408,16 +2408,16 @@ edit = [{file = "creds.rs", text = "        None => Ok(after(state, step)),", re
 [[control]]
 id = "creds:33"
 module = "creds"
-clause = "C7"
-what = "C7: the exec under an init is taken without the program's exec"
+clause = "C8"
+what = "C8: the exec under an init is taken without the program's exec"
 fail_in = ["creds::after"]
 state = "live"
 edit = [{file = "creds.rs", text = "        DropStep::ExecUnderInit => CredState {\n            execed: true,\n            under_init: true,\n            ..state\n        },", replacement = "        DropStep::ExecUnderInit => CredState {\n            under_init: true,\n            ..state\n        },", within = "after"}]
 [[control]]
 id = "creds:34"
 module = "creds"
-clause = "C7"
-what = "C7: the rules and the function alike leave an init standing after the exec with none"
+clause = "C8"
+what = "C8: the rules and the function alike leave an init standing after the exec with none"
 fail_in = ["creds::lemma_an_init_stands_only_by_the_exec_under_one"]
 also_in = ["creds::lemma_one_step"]
 state = "live"
@@ -2724,3 +2724,196 @@ fail_in = ["ids::free_slot"]
 also_in = []
 state = "live"
 edit = [{file = "ids.rs", text = "    let mut slot = 0;", replacement = "    let mut slot = 1;", within = "free_slot"}]
+
+
+[[control]]
+id = "ids:40"
+module = "ids"
+clause = "I5"
+what = "I5: a range may hold its daemon's own uid"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if holds_root(Some(daemon_uid), base, len) {", replacement = "            if false {", within = "plan_ids"}]
+
+[[control]]
+id = "ids:41"
+module = "ids"
+clause = "I5"
+what = "I5: a range may hold its daemon's own gid"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if holds_root(Some(daemon_gid), base, len) {", replacement = "            if false {", within = "plan_ids"}]
+
+[[control]]
+id = "ids:42"
+module = "ids"
+clause = "I3"
+what = "I3: a daemon's id that the kernel reads as no id is planned into a mount map"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "            if daemon_uid == u32::MAX || daemon_gid == u32::MAX {", replacement = "            if false {", within = "plan_ids"}]
+
+[[control]]
+id = "ids:43"
+module = "ids"
+clause = "I4"
+what = "I4: the mount uid map shows on-disk uid 0, whatever the daemon's uid"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "                    inside: daemon_uid,", replacement = "                    inside: 0,", within = "plan_ids"}]
+
+[[control]]
+id = "ids:44"
+module = "ids"
+clause = "I4"
+what = "I4: the mount gid map shows on-disk gid 0, whatever the daemon's gid"
+fail_in = ["ids::plan_ids"]
+also_in = []
+state = "live"
+edit = [{file = "ids.rs", text = "                    inside: daemon_gid,", replacement = "                    inside: 0,", within = "plan_ids"}]
+
+[[control]]
+id = "path:36"
+module = "path"
+clause = "P1"
+what = "P1: a path may be longer than the kernel takes"
+fail_in = ["BoxPath::parse"]
+also_in = []
+state = "live"
+edit = [{file = "path.rs", text = "        if bytes.len() > MAX_PATH_LEN {", replacement = "        if false {", within = "BoxPath::parse"}]
+
+[[control]]
+id = "creds:40"
+module = "creds"
+clause = "C7"
+what = "C7: the capability sets are cleared of a process that is dumpable"
+fail_in = ["creds::refused"]
+also_in = []
+state = "live"
+edit = [{file = "creds.rs", text = "            DropStep::ClearCapabilitySets => {\n                if !state.undumpable {", replacement = "            DropStep::ClearCapabilitySets => {\n                if false {", within = "refused"}]
+
+[[control]]
+id = "creds:41"
+module = "creds"
+clause = "C7"
+what = "C7: the exec is accepted from a process that is dumpable"
+fail_in = ["CredState::fully_dropped"]
+also_in = []
+state = "live"
+edit = [{file = "creds.rs", text = "            && self.undumpable\n            && self.parent_death_signal\n", replacement = "            && self.parent_death_signal\n", within = "CredState::fully_dropped"}]
+
+[[control]]
+id = "creds:42"
+module = "creds"
+clause = "C7"
+what = "C7: a change of uid is counted as leaving the dumpable flag clear"
+fail_in = ["creds::after"]
+also_in = []
+state = "live"
+edit = [{file = "creds.rs", text = "                    capabilities: false,\n                    undumpable: false,\n", replacement = "                    capabilities: false,\n", within = "after"}]
+
+[[control]]
+id = "creds:43"
+module = "creds"
+clause = "C7"
+what = "C7: a change of gid is counted as leaving the dumpable flag clear"
+fail_in = ["creds::after"]
+also_in = []
+state = "live"
+edit = [{file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"}]
+
+[[control]]
+id = "creds:44"
+module = "creds"
+clause = "C1"
+what = "C1: the plan for a launch born as the namespace's root clears the dumpable flag before its change of uid"
+fail_in = ["creds::drop_plan"]
+also_in = []
+state = "live"
+edit = [{file = "creds.rs", text = "            DropStep::SetUid,\n            DropStep::ClearDumpable,\n            DropStep::NewKeyring,", replacement = "            DropStep::ClearDumpable,\n            DropStep::SetUid,\n            DropStep::NewKeyring,", within = "drop_plan"}]
+
+[[control]]
+id = "creds:45"
+module = "creds"
+clause = "C7"
+what = "C7: the rules and the function alike clear the capability sets of a process that is dumpable"
+fail_in = ["creds::lemma_cleared_sets_stay_undumpable", "creds::lemma_one_step"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            DropStep::ClearCapabilitySets => if !state.undumpable {", replacement = "            DropStep::ClearCapabilitySets => if false {", within = "step_refused"},
+  {file = "creds.rs", text = "            DropStep::ClearCapabilitySets => {\n                if !state.undumpable {", replacement = "            DropStep::ClearCapabilitySets => {\n                if false {", within = "refused"},
+]
+
+[[control]]
+id = "creds:46"
+module = "creds"
+clause = "C7"
+what = "C7: the rules and the function alike count a change of uid as leaving the dumpable flag clear"
+fail_in = ["creds::lemma_a_change_of_id_makes_it_dumpable"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            CredState { uid_is_box: true, capabilities: false, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { uid_is_box: true, capabilities: false, parent_death_signal: false, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    capabilities: false,\n                    undumpable: false,\n", replacement = "                    capabilities: false,\n", within = "after"},
+]
+
+[[control]]
+id = "creds:47"
+module = "creds"
+clause = "C1"
+what = "C1: the plan and its specification alike leave out the clearing of the dumpable flag"
+fail_in = ["creds::lemma_the_planned_drop_reaches_the_exec"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            .push(DropStep::DropBoundingSet)\n            .push(DropStep::ClearDumpable)\n", replacement = "            .push(DropStep::DropBoundingSet)\n", within = "planned_drop"},
+  {file = "creds.rs", text = "            DropStep::DropBoundingSet,\n            DropStep::ClearDumpable,\n", replacement = "            DropStep::DropBoundingSet,\n", within = "drop_plan"},
+]
+
+[[control]]
+id = "creds:48"
+module = "creds"
+clause = "C7"
+what = "C7: the rules and the function alike count a change of gid as leaving the dumpable flag clear"
+fail_in = ["creds::lemma_a_change_of_id_makes_it_dumpable"]
+also_in = []
+state = "live"
+edit = [
+  {file = "creds.rs", text = "            CredState { gid_is_box: true, undumpable: false, parent_death_signal: false, ..state }", replacement = "            CredState { gid_is_box: true, parent_death_signal: false, ..state }", within = "state_after"},
+  {file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"},
+]
+
+[[control]]
+id = "mounts:61"
+module = "mounts"
+clause = "M8"
+what = "code: a step past the end of a plan is named as the one below a device file"
+fail_in = ["mounts::step_below_a_device_file"]
+also_in = []
+state = "live"
+edit = [{file = "mounts.rs", text = "                    return Some(target);", replacement = "                    return Some(steps.len());", within = "step_below_a_device_file"}]
+
+[[control]]
+id = "mounts:62"
+module = "mounts"
+clause = "M8"
+what = "code: a target that is not below a device directory is measured against it"
+fail_in = ["mounts::is_below_a_device_file"]
+also_in = []
+state = "live"
+edit = [{file = "mounts.rs", text = "    if !target.is_strictly_below(directory) {\n        return false;\n    }\n    let next = directory.depth();", replacement = "    if false {\n        return false;\n    }\n    let next = directory.depth();", within = "is_below_a_device_file"}]
+
+[[control]]
+id = "creds:60"
+module = "creds"
+clause = "C2"
+what = "C2: an accepted step is said to leave the invariant behind it from a state without it"
+fail_in = ["creds::lemma_the_invariant_is_kept"]
+also_in = []
+state = "live"
+edit = [{file = "creds.rs", text = "        step_refused(state, step) is None ==> (exec_only_when_dropped(state)\n            ==> exec_only_when_dropped(state_after(state, step))),", replacement = "        step_refused(state, step) is None ==> (true\n            ==> exec_only_when_dropped(state_after(state, step))),", within = "lemma_the_invariant_is_kept"}]
