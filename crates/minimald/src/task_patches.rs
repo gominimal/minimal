@@ -10,7 +10,7 @@
 //! path). Any other entry names a path on the machine the daemon runs on, and
 //! the task is refused before anything is read or mounted. A loadout's
 //! patches, which `min` judges against the policy, copy host files into the
-//! session at activation; they are not a live mount.
+//! box at activation; they are not a live mount.
 //!
 //! A nested `run <task>` that a task's sandbox sends over its environment
 //! channel is judged by [`NestedTaskPatchGate`], set on every context the

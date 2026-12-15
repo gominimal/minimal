@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, RwLock};
 
-use boxes::{NetworkMode, SessionId};
+use boxes::{BoxId, NetworkMode};
 use sandbox::{
     AbandonFuture, AttachFuture, NetGuard, NetPlan, Network, NetworkError, PlanFuture, Resolver,
     Spawned, TapSpec,
@@ -17,12 +17,12 @@ use crate::net::SwitchClient;
 use crate::net::policy::ControlChannel;
 
 /// Reports an own-address box's lease to the proxy's routing table.
-/// The registry keys the lease by the stable `SessionId`, so it stays with the session across a rename.
+/// The registry keys the lease by the stable `BoxId`, so it stays with the session across a rename.
 /// A task launch carries none, because a task owns no proxy route.
 #[derive(Debug, Clone)]
 pub(crate) struct OwnAddressReporter {
     registry: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-    session_id: SessionId,
+    box_id: BoxId,
     /// The box's runtime publishes, shared with its session actor.
     runtime_ingress: RuntimeIngress,
 }
@@ -59,7 +59,7 @@ struct RuntimeIngressState {
     attached: Vec<crate::net::policy::PortForwarder>,
 }
 
-/// The ports a box published at runtime with `min net expose`, shared between its session actor and the guard
+/// The ports a box published at runtime with `min net expose`, shared between its box actor and the guard
 /// of the spawn they deliver to. Leases are per spawn, so the spawn's teardown unbinds these forwards and
 /// the next spawn starts with none.
 #[derive(Clone, Default)]
@@ -270,11 +270,11 @@ impl OwnAddressReporter {
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn new(
         registry: Arc<RwLock<crate::net::dns::HostnameRegistry>>,
-        session_id: SessionId,
+        box_id: BoxId,
     ) -> Self {
         Self {
             registry,
-            session_id,
+            box_id,
             runtime_ingress: RuntimeIngress::default(),
         }
     }
@@ -285,8 +285,8 @@ impl OwnAddressReporter {
         self
     }
 
-    pub(crate) fn session_id(&self) -> SessionId {
-        self.session_id
+    pub(crate) fn box_id(&self) -> BoxId {
+        self.box_id
     }
 
     pub(crate) fn runtime_ingress(&self) -> RuntimeIngress {
@@ -297,15 +297,15 @@ impl OwnAddressReporter {
         Arc::clone(&self.registry)
     }
 
-    /// Reports `lease` with the box's external to internal ingress port map, and registers `session_name`
+    /// Reports `lease` with the box's external to internal ingress port map, and registers `box_name`
     /// against it. The lease is always recorded. On a native host the registration follows it only where the
     /// box has a published address.
-    pub(crate) fn report(&self, session_name: &str, lease: Ipv4Addr, ports: BTreeMap<u16, u16>) {
+    pub(crate) fn report(&self, box_name: &str, lease: Ipv4Addr, ports: BTreeMap<u16, u16>) {
         let mut registry = self
             .registry
             .write()
             .expect("hostname registry lock poisoned");
-        registry.report_own_address(self.session_id, session_name, lease, ports);
+        registry.report_own_address(self.box_id, box_name, lease, ports);
         drop(registry);
         self.runtime_ingress.attached();
     }
@@ -317,7 +317,7 @@ impl OwnAddressReporter {
         self.registry
             .write()
             .expect("hostname registry lock poisoned")
-            .begin_lease_attach(self.session_id);
+            .begin_lease_attach(self.box_id);
     }
 
     /// Ends the mark for an attach that failed or was abandoned before it reported a lease.
@@ -325,7 +325,7 @@ impl OwnAddressReporter {
         self.registry
             .write()
             .expect("hostname registry lock poisoned")
-            .end_lease_attach(self.session_id);
+            .end_lease_attach(self.box_id);
     }
 
     /// The lease the attach reported ([`Self::report`]), or `None` before one. On a VM host the daemon builds
@@ -334,7 +334,7 @@ impl OwnAddressReporter {
         self.registry
             .read()
             .expect("hostname registry lock poisoned")
-            .own_lease(self.session_id)
+            .own_lease(self.box_id)
     }
 
     /// The host loopback address the box's declaration publishes on, or `None` when no creator handed one.
@@ -344,7 +344,7 @@ impl OwnAddressReporter {
         self.registry
             .read()
             .expect("hostname registry lock poisoned")
-            .published_own_address(self.session_id)
+            .published_own_address(self.box_id)
     }
 
     /// The ports this box yields at a shared address, each with the box holding it, so the attach skips those forwards.
@@ -352,17 +352,17 @@ impl OwnAddressReporter {
         self.registry
             .read()
             .expect("hostname registry lock poisoned")
-            .shared_port_collisions(self.session_id)
+            .shared_port_collisions(self.box_id)
     }
 
-    /// Withdraws `session_name`'s box name if this session still owns it, so a failed attach leaves no name
+    /// Withdraws `box_name`'s box name if this session still owns it, so a failed attach leaves no name
     /// claiming reachability over ports that are not.
-    pub(crate) fn withdraw(&self, session_name: &str) {
+    pub(crate) fn withdraw(&self, box_name: &str) {
         let mut registry = self
             .registry
             .write()
             .expect("hostname registry lock poisoned");
-        registry.withdraw_own_name(self.session_id, session_name);
+        registry.withdraw_own_name(self.box_id, box_name);
     }
 }
 
@@ -559,7 +559,7 @@ impl std::fmt::Debug for HostIpAddressNetwork {
 }
 
 /// The cohort subtree a host-address box's declaration places its leaf in: deny when it admits no
-/// destination, allow otherwise. The session launcher places the leaf. The provider selects the subtree,
+/// destination, allow otherwise. The box launcher places the leaf. The provider selects the subtree,
 /// because the box's plan follows the same verdict its connections do.
 fn host_address_verdict(declaration: Option<&boxes::EgressPolicy>) -> sandbox::config::Verdict {
     crate::net::classifier::verdict_of(declaration)
@@ -810,12 +810,12 @@ struct Reserved {
 }
 
 /// An own-IP network: leases an address from the per-host gvproxy switch before the sandbox starts, then
-/// relays the sandbox's own tap onto that switch, gated by the session's policy.
+/// relays the sandbox's own tap onto that switch, gated by the box's policy.
 struct OwnIpNetwork {
     switch: Arc<Mutex<SwitchClient>>,
     /// Registered as the PTask's `*.min.internal` hostname on attach.
     identity: String,
-    /// The launch's whole session policy, carried into the relay gate.
+    /// The launch's whole box policy, carried into the relay gate.
     policy: Option<boxes::BoxPolicy>,
     /// The registry handle the lease is reported through on attach.
     /// `None` for a task launch, which owns no proxy route.
@@ -923,7 +923,7 @@ impl OwnIpNetwork {
                 // A native box takes the lease its finalize drew, when one
                 // stands, with the forwards bound toward it.
                 (None, None) => s
-                    .attach_drawn(self.own_address.as_ref().map(|own| own.session_id))
+                    .attach_drawn(self.own_address.as_ref().map(|own| own.box_id))
                     .await
                     .map_err(NetworkError::new)?,
             };
@@ -1088,7 +1088,7 @@ mod tests {
         let registry = Arc::new(RwLock::new(crate::net::dns::HostnameRegistry::new(
             "dev", false,
         )));
-        let reporter = OwnAddressReporter::new(registry, SessionId::nil());
+        let reporter = OwnAddressReporter::new(registry, BoxId::nil());
         let privileged = own_ip_plan(subnet, lease, TapMechanism::Privileged);
 
         assert_eq!(
