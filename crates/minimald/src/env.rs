@@ -802,6 +802,7 @@ impl Env {
             working: args.cwd.clone(),
             home: args.home.clone(),
             has_packages: transitives.keys().copied().collect(),
+            installed: installed_builds(&graph, transitives.keys()),
             box_id,
             session_id: args.session_id,
             ot: args.ot.clone(),
@@ -1105,6 +1106,10 @@ struct BoxChannel {
 
     /// Packages already materialized into the rootfs.
     has_packages: HashSet<BuildSpecRef>,
+    /// The build of each package whose files are in the rootfs, by package
+    /// name. `graph` can name a later build of a package than the one that
+    /// was installed: `min patched-pkg` replaces `graph` and links nothing.
+    installed: HashMap<String, common::SpecHash>,
     /// NET-080: the box this channel's installs are made for, named the way
     /// the classifier tree names it — the box's leaf when the host placed it
     /// in one, else the session's name — so the daemon's own fetches are
@@ -1611,6 +1616,8 @@ impl BoxChannel {
         .await
         .map_err(|e| format!("spawn: {e}"))?
         .map_err(|e| format!("hardlinking: {e}"))?;
+        self.installed
+            .extend(installed_builds(&self.graph, &packages));
         self.has_packages.extend(packages);
         Ok(())
     }
@@ -1884,7 +1891,7 @@ impl BoxChannel {
         };
         // `Context::task` leaves the task's packages as the graph's top
         // levels.
-        let packages = task_packages(&self.graph, &self.has_packages, &graph);
+        let packages = task_packages(&self.graph, &self.has_packages, &self.installed, &graph);
 
         // BCLI-010 (T62): the laptop refuses an argument that is not valid
         // UTF-8 before the task runs, so the in-box run does as well.
@@ -2569,15 +2576,28 @@ impl BoxChannel {
     }
 }
 
+/// The build of each package of `packages` in `graph`, by package name.
+fn installed_builds<'a>(
+    graph: &Graph,
+    packages: impl IntoIterator<Item = &'a BuildSpecRef>,
+) -> HashMap<String, common::SpecHash> {
+    packages
+        .into_iter()
+        .filter_map(|bsr| Some((graph.get(bsr)?.name.clone(), graph.spec_hash(bsr))))
+        .collect()
+}
+
 /// The packages of a task that the box does not hold. `wanted` is the graph
 /// of the project as it is now, with the task's packages as its top levels.
-/// `held` is the graph the box installs from, and `has` the packages of it
-/// that are in the box's root filesystem. A package is held when the box has
-/// installed the build that `wanted` names: two graphs name one build when
-/// its spec hash is the same in both.
+/// `held` is the graph the box installs from, `has` the packages of it that
+/// `min add` does not install again, and `installed` the builds in the box's
+/// root filesystem. A package is held when the box has installed the build
+/// that `wanted` names: two graphs name one build when its spec hash is the
+/// same in both.
 fn task_packages(
     held: &Graph,
     has: &HashSet<BuildSpecRef>,
+    installed: &HashMap<String, common::SpecHash>,
     wanted: &Graph,
 ) -> crate::in_box_task::Packages {
     let mut packages = crate::in_box_task::Packages::default();
@@ -2585,13 +2605,17 @@ fn task_packages(
         let Some(spec) = wanted.get(bsr) else {
             continue;
         };
-        match held.by_name(&spec.name) {
-            Some(ours) if held.spec_hash(ours) == wanted.spec_hash(bsr) => {
-                if !has.contains(ours) {
-                    packages.missing.push(spec.name.clone());
-                }
-            }
-            _ => packages.changed.push(spec.name.clone()),
+        let build = wanted.spec_hash(bsr);
+        if installed.get(&spec.name) == Some(&build) {
+            continue;
+        }
+        let can_install = held
+            .by_name(&spec.name)
+            .is_some_and(|ours| !has.contains(ours) && held.spec_hash(ours) == build);
+        if can_install {
+            packages.missing.push(spec.name.clone());
+        } else {
+            packages.changed.push(spec.name.clone());
         }
     }
     packages
@@ -7197,7 +7221,7 @@ exit $rc
         let wanted = |chan: &mut BoxChannel, graph: Graph| {
             let mut graph = graph;
             graph.top_levels = vec![*graph.by_name("uroot").unwrap()];
-            task_packages(&chan.graph, &chan.has_packages, &graph)
+            task_packages(&chan.graph, &chan.has_packages, &chan.installed, &graph)
         };
         let names =
             |names: &[&str]| -> Vec<String> { names.iter().map(ToString::to_string).collect() };
@@ -7206,7 +7230,9 @@ exit $rc
         let packages = wanted(&mut chan, same.clone());
         assert_eq!(packages.missing, names(&["uroot"]));
         assert_eq!(packages.changed, names(&[]));
-        chan.has_packages = HashSet::from([uroot]);
+        chan.link_packages(vec![uroot], vec![])
+            .await
+            .expect("nothing to link");
         assert_eq!(
             wanted(&mut chan, same),
             crate::in_box_task::Packages::default()
@@ -7215,7 +7241,14 @@ exit $rc
         // The project redefines the package under the same name.
         let text = std::fs::read_to_string(&recipe).unwrap();
         std::fs::write(&recipe, text.replace("usr/**/*", "bbin/**/*")).unwrap();
-        let (_ctx, redefined, _) = chan.refresh(&mut ours).await.expect("the project reads");
+        let (_ctx, redefined, has) = chan.refresh(&mut ours).await.expect("the project reads");
+        let packages = wanted(&mut chan, redefined.clone());
+        assert_eq!(packages.missing, names(&[]));
+        assert_eq!(packages.changed, names(&["uroot"]));
+
+        // `min patched-pkg` takes the new graph and links nothing, so the
+        // box still holds the first build.
+        (chan.graph, chan.has_packages) = (redefined.clone(), has);
         let packages = wanted(&mut chan, redefined);
         assert_eq!(packages.missing, names(&[]));
         assert_eq!(packages.changed, names(&["uroot"]));
@@ -7592,6 +7625,7 @@ exit $rc
                 .write_all(format!("{dir}\n").as_bytes())
                 .await
                 .unwrap();
+            installed: HashMap::new(),
             if let Some(mut reader) = stdin {
                 let got = spawn_blocking(move || {
                     let mut got = Vec::new();
