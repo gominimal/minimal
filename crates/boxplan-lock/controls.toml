@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-23"]
+runs = ["run-24"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -2804,3 +2804,13 @@ fail_in = ["mounts::is_below_a_device_file"]
 also_in = []
 state = "live"
 edit = [{file = "mounts.rs", text = "    if !target.is_strictly_below(directory) {\n        return false;\n    }\n    let next = directory.depth();", replacement = "    if false {\n        return false;\n    }\n    let next = directory.depth();", within = "is_below_a_device_file"}]
+
+[[control]]
+id = "creds:49"
+module = "creds"
+clause = "C2"
+what = "C2: an accepted step is said to leave the invariant behind it from a state without it"
+fail_in = ["creds::lemma_the_invariant_is_kept"]
+also_in = []
+state = "live"
+edit = [{file = "creds.rs", text = "        step_refused(state, step) is None ==> (exec_only_when_dropped(state)\n            ==> exec_only_when_dropped(state_after(state, step))),", replacement = "        step_refused(state, step) is None ==> (true\n            ==> exec_only_when_dropped(state_after(state, step))),", within = "lemma_the_invariant_is_kept"}]

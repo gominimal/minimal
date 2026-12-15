@@ -1,4 +1,4 @@
-==== functions of the crate in the account (293: 126 spec, 38 proof, 121 exec, 8 const)
+==== functions of the crate in the account (294: 126 spec, 39 proof, 121 exec, 8 const)
 # path, kind, marks, requirements, guarantees, digest of the statement
   creds::after  exec  -  0 1  325dfd189f440e50
   creds::apply  exec  -  0 1  615f73cb2b819450
@@ -20,6 +20,7 @@
   creds::lemma_cleared_sets_stay_undumpable  proof  -  0 1  b1658f6a41d4099e
   creds::lemma_one_step  proof  -  0 6  a208d568c67606dd
   creds::lemma_only_the_exec_execs  proof  -  0 2  c4b6e2a4fa00b2d9
+  creds::lemma_the_invariant_is_kept  proof  -  0 1  98aef30211f9a5ed
   creds::lemma_the_planned_drop_reaches_the_exec  proof  -  0 2  063bd31590406c50
   creds::planned_drop  spec  -  0 0  e63713cf67ddf0c8
   creds::refused  exec  -  0 1  53143e5c2c9ebcb3

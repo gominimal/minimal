@@ -233,6 +233,18 @@ pub proof fn lemma_a_change_of_id_makes_it_dumpable(state: CredState, step: Drop
 {
 }
 
+/// C2 to C4 and C7 as one invariant: kept by every accepted step.
+proof fn lemma_the_invariant_is_kept(state: CredState, step: DropStep)
+    ensures
+        step_refused(state, step) is None ==> (exec_only_when_dropped(state)
+            ==> exec_only_when_dropped(state_after(state, step))),
+{
+    lemma_cleared_sets_stay_undumpable(state, step);
+    lemma_only_the_exec_execs(state, step);
+    lemma_an_exec_is_fully_dropped(state, step);
+    lemma_a_keyring_that_counts_stays_one_made_as_the_box_user(state, step);
+}
+
 /// C2 to C7, A5 and A38 of one step, as the rules give it.
 pub proof fn lemma_one_step(state: CredState, step: DropStep)
     ensures
@@ -265,10 +277,9 @@ pub proof fn lemma_one_step(state: CredState, step: DropStep)
         // dumpable.
         step is ClearCapabilitySets && step_result(state, step) is Ok ==> state.undumpable,
 {
-    lemma_cleared_sets_stay_undumpable(state, step);
+    lemma_the_invariant_is_kept(state, step);
     lemma_only_the_exec_execs(state, step);
     lemma_an_exec_is_fully_dropped(state, step);
-    lemma_a_keyring_that_counts_stays_one_made_as_the_box_user(state, step);
 }
 
 
@@ -789,14 +800,6 @@ pub enum Violation {
 ///
 /// THEOREM C5: no step is accepted after the filter but the exec.
 ///
-/// THEOREM C7: in every such state, a process whose capability sets were
-/// cleared holds no capability and is not dumpable, and so is one that has
-/// exec'd, up to its exec: from the step that clears the sets to the exec, a
-/// process of the box with the launch's id does not reach its descriptors
-/// through `/proc`. An accepted change of id leaves the process counted as
-/// dumpable (`lemma_a_change_of_id_makes_it_dumpable`, of one step), so the
-/// flag is cleared after the last one.
-///
 /// THEOREM C6: no step gives a launch its daemon's groups for good or takes
 /// them away. With [`CredState::initial`] and C2: a launch that starts as the
 /// namespace's root execs holding no supplementary group from outside the
@@ -804,6 +807,14 @@ pub enum Violation {
 /// daemon's. The first is of a box with a range of ids, which is planned
 /// only where its groups can be cleared (I5). The second is a residual of a
 /// self-mapped box, not a guarantee.
+///
+/// THEOREM C7: in every such state, a process whose capability sets were
+/// cleared holds no capability and is not dumpable, and so is one that has
+/// exec'd, up to its exec: from the step that clears the sets to the exec, a
+/// process of the box with the launch's id does not reach its descriptors
+/// through `/proc`. An accepted change of id leaves the process counted as
+/// dumpable (`lemma_a_change_of_id_makes_it_dumpable`, of one step), so the
+/// flag is cleared after the last one.
 ///
 /// # Errors
 ///
