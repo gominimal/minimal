@@ -1233,9 +1233,9 @@ pub struct Record {
     pub host_trusted_cas: Vec<String>,
 
     /// The Box Type this box was created as: the type its received spec names, such as a project
-    /// type built on [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else [`SESSION_BOX_TYPE`] for a create
-    /// that sends no spec. Daemon-owned: the create stamps it, after admission checked the spec's
-    /// built-in root.
+    /// type built on [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else [`SESSION_BOX_TYPE`] for a
+    /// create that sends no spec. Daemon-owned: the create stamps it, after admission checked the
+    /// spec's built-in root.
     #[serde(default)]
     pub box_type: Option<String>,
 
