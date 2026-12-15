@@ -56,7 +56,7 @@
 //! | `classifier_leaf` | the tree bound at `/sys/fs/cgroup`, the leaf joined in the pre-exec closure, the cgroup namespace unshared onto it, the bind covered by a read-only cgroup2 view (or a recorded tmpfs fallback), `MINIMAL_CLASSIFIER_COVER` set | the box born in the leaf (`LaunchSpec::with_cgroup`, the leaf opened here), so its cgroup namespace's root is the leaf; [`MountKind::Cgroup`], the read-only cgroup2 view of it, at `/sys/fs/cgroup`; `MINIMAL_CLASSIFIER_COVER=cgroup2`. The tree is never bound in, and there is no fallback: a kernel that refuses the view fails the launch |
 //! | `force_cover_fallback` (a test knob) | the tmpfs fallback, forced | refused ([`Refusal::ForcedCoverFallback`]) |
 //! | `MINIMAL_INTERNAL_CS_BUILD=1` | the host's `/proc` bound in, `MountFallback` for every bind | refused ([`Refusal::ConfidentialSpaceBuild`]) |
-//! | `read_only_host_paths`, `read_only_files` (a build box's fetch) | each host path that exists bound read-only at the same path, each file at the path given | refused ([`Refusal::HostBind`]) |
+//! | `read_only_host_paths`, `read_only_files` (a build box's fetch) | each host path that exists bound read-only at the same path, its mount point made in the rootfs when it is below a top-level directory; each file at the path given; no `/bin`, `/lib64` or `/lib` link where a host path fills the name | the same ([`Origin::Host`]): a path's final link is followed, and one that is no directory fails the launch |
 //! | network `host_ip` | the daemon's network namespace, the confined-families seal | the same: [`Network::Host`], and the same seal |
 //! | network `own_ip`, a tap built in the box (`TapSpec`) | a namespace of its own, a tap built there by hakoniwa with the plan's address, netmask, gateway and MTU, its descriptor handed to the provider | [`Network::OwnIp`]: the launch builds the tap in the box's namespace with the same four (named [`OWN_IP_TAP_NAME`]), hands the daemon its descriptor, and waits at its gate until the daemon has attached it; the confined-families seal |
 //! | network `own_ip` with no tap (a privileged daemon moves one in) | a namespace of its own, the tap moved in after the spawn | a namespace of its own with loopback ([`Network::None`]) and the confined-families seal, its program held at its gate ([`PlannedBox::tap_is_moved_in`]) while the caller's provider moves the tap in, as it does for hakoniwa; refused ([`Refusal::Network`]) when the caller holds no launch to attach |
@@ -174,14 +174,6 @@ pub enum Refusal {
          host's /proc and relaxes every bind"
     )]
     ConfidentialSpaceBuild,
-    /// The box binds paths or files of the host read-only
-    /// (`Config::read_only_host_paths`, `Config::read_only_files`), which the
-    /// launcher does not mount.
-    #[error(
-        "the box launcher cannot launch this box yet: it binds {0} of the host read-only, \
-         which the launcher does not mount"
-    )]
-    HostBind(String),
     /// The kernel's planner plans no ids for the box, by this rule of its
     /// own (`boxplan::ids::plan_ids`). It refuses to map the box onto the
     /// daemon's own ids where the daemon's uid or gid is the kernel's id 0,
@@ -389,6 +381,9 @@ pub enum Origin {
     Workbench,
     /// A file mapping (`fs_mappings`).
     Patch,
+    /// A path or file of the host, read-only (`read_only_host_paths`,
+    /// `read_only_files`).
+    Host,
 }
 
 impl Origin {
@@ -403,6 +398,7 @@ impl Origin {
             Origin::Home => "the session home",
             Origin::Workbench => "the session working directory",
             Origin::Patch => "a patch",
+            Origin::Host => "a host path",
         }
     }
 
@@ -412,9 +408,12 @@ impl Origin {
     fn follows_links(self) -> bool {
         match self {
             Origin::Rootfs | Origin::Run | Origin::Build => false,
-            Origin::State | Origin::WorkDir | Origin::Home | Origin::Workbench | Origin::Patch => {
-                true
-            }
+            Origin::State
+            | Origin::WorkDir
+            | Origin::Home
+            | Origin::Workbench
+            | Origin::Patch
+            | Origin::Host => true,
         }
     }
 }
@@ -1163,13 +1162,6 @@ impl<C: Channel> Sandbox<C> {
         if host.cs_build {
             return Err(Refusal::ConfidentialSpaceBuild.into());
         }
-        if let Some(path) = config
-            .read_only_host_paths
-            .first()
-            .or_else(|| config.read_only_files.first().map(|(host, _)| host))
-        {
-            return Err(Refusal::HostBind(path.display().to_string()).into());
-        }
         if config.network.is_some() && wiring == Wiring::Unheld {
             return Err(Refusal::NetworkProvider.into());
         }
@@ -1334,6 +1326,48 @@ impl<C: Channel> Sandbox<C> {
         // links, as links; except where another mount covers one exactly:
         // there the rootfs's is hidden anyway.
         let rootfs = self.rootfs();
+
+        // What the box reads of the host, read-only, as `new_container`
+        // binds it: each path that exists at its own path, its mount point
+        // made in the rootfs when it is below a top-level directory, and
+        // each file at the path given.
+        for path in &config.read_only_host_paths {
+            if !path.exists() {
+                continue;
+            }
+            let Some(target) = path.to_str() else {
+                return Err(Refusal::Path {
+                    path: path.display().to_string(),
+                    why: "not valid UTF-8".to_owned(),
+                }
+                .into());
+            };
+            if path.parent().is_some_and(|parent| parent != Path::new("/")) {
+                let in_rootfs = rootfs.join(path.strip_prefix("/").unwrap_or(path));
+                fs::create_dir_all(&in_rootfs).map_err(|e| {
+                    Error::IO("creating a read-only bind's target", in_rootfs.clone(), e)
+                })?;
+            }
+            mounts.push(PlannedMount::bind(target, path.clone(), true, Origin::Host));
+        }
+        for (host, target) in &config.read_only_files {
+            mounts.push(PlannedMount::new(
+                target.clone(),
+                Mounted::Bind {
+                    source: host.clone(),
+                    read_only: true,
+                    file: true,
+                    origin: Origin::Host,
+                },
+            ));
+        }
+        let host_fills = |place: &str| {
+            config
+                .read_only_host_paths
+                .iter()
+                .any(|bound| bound == Path::new(place) && bound.exists())
+        };
+
         let mut rootfs_links = Vec::new();
         let mut entries = fs::read_dir(&rootfs)
             .map_err(|e| Error::IO("listing the rootfs", rootfs.clone(), e))?
@@ -1396,7 +1430,7 @@ impl<C: Channel> Sandbox<C> {
             (self.needs_lib64_symlink()?, "/lib64", "/usr/lib"),
             (self.needs_lib_symlink()?, "/lib", "/usr/lib"),
         ] {
-            if needed {
+            if needed && !host_fills(place) {
                 links.push((place.to_owned(), text.to_owned()));
             }
         }
@@ -2536,18 +2570,59 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_bind_of_the_host_is_refused() {
-        let paths = Config::new("plan-host-paths").with_read_only_host_paths(["/usr".into()]);
-        let (_tmp, sandbox) = make_sandbox(paths, |_| {});
+    fn the_hosts_paths_are_bound_read_only_where_new_container_binds_them() {
+        let host = tempfile::TempDir::new().unwrap();
+        let (deep, program) = (host.path().join("trust"), host.path().join("program"));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(&program, "").unwrap();
+        let config = Config::new("plan-host-paths")
+            .with_read_only_host_paths(["/usr".into(), deep.clone(), host.path().join("absent")])
+            .with_read_only_file(&program, "/fetcher");
+        let (_tmp, sandbox) = make_sandbox(config, |_| {});
+        let t = translate(&sandbox, &NetPlan::none()).unwrap();
+        // Over the rootfs's directory of the same name, which is left out.
         assert_eq!(
-            refusal(translate(&sandbox, &NetPlan::none())),
-            Refusal::HostBind("/usr".to_owned())
+            mount(&t, "/usr"),
+            Some(&bind("/usr".into(), true, Origin::Host))
         );
-        let file = Config::new("plan-host-file").with_read_only_file("/usr/bin/true", "/fetcher");
-        let (_tmp, sandbox) = make_sandbox(file, |_| {});
         assert_eq!(
-            refusal(translate(&sandbox, &NetPlan::none())),
-            Refusal::HostBind("/usr/bin/true".to_owned())
+            mount(&t, deep.to_str().unwrap()),
+            Some(&bind(deep.clone(), true, Origin::Host))
+        );
+        assert!(
+            sandbox
+                .rootfs()
+                .join(deep.strip_prefix("/").unwrap())
+                .is_dir()
+        );
+        assert_eq!(
+            mount(&t, "/fetcher"),
+            Some(&Mounted::Bind {
+                source: program,
+                read_only: true,
+                file: true,
+                origin: Origin::Host,
+            })
+        );
+        assert!(
+            !t.mounts
+                .iter()
+                .any(|mount| mount.target.ends_with("/absent"))
+        );
+    }
+
+    #[test]
+    fn a_host_path_at_a_links_name_takes_the_links_place() {
+        let config = |name: &str| Config::new(name).with_read_only_host_paths(["/bin".into()]);
+        let (_tmp, sandbox) = make_sandbox(Config::new("plan-host-nolink"), |_| {});
+        let linked = translate(&sandbox, &NetPlan::none()).unwrap();
+        assert!(linked.links.iter().any(|(place, _)| place == "/bin"));
+        let (_tmp, sandbox) = make_sandbox(config("plan-host-link"), |_| {});
+        let bound = translate(&sandbox, &NetPlan::none()).unwrap();
+        assert!(!bound.links.iter().any(|(place, _)| place == "/bin"));
+        assert_eq!(
+            mount(&bound, "/bin"),
+            Some(&bind("/bin".into(), true, Origin::Host))
         );
     }
 
@@ -5085,6 +5160,67 @@ int main(int argc, char **argv) {
             without_the_known_flags(&report(&chosen.out)),
             without_the_known_flags(&report(&launcher.out))
         );
+    }
+
+    /// A box that reads the host as a build box's fetch does, its program a
+    /// file of the host at a path of its own, runs the same through both
+    /// launchers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_box_of_host_paths_runs_the_same_from_both_launchers() {
+        const SCRIPT: &str = "for p in /usr/bin /lib /lib64 /bin /etc/ssl /fetcher /build; do \
+            if [ -e $p ]; then echo $p yes; else echo $p no; fi; done; \
+            if : 2>/dev/null >/usr/written; then echo wrote; else echo read-only; fi; pwd";
+        let name = "a_box_of_host_paths_runs_the_same_from_both_launchers";
+        if let Some(why) = host_refuses() {
+            skip(name, &why);
+            return;
+        }
+        let Ok(shell) = fs::canonicalize("/bin/sh") else {
+            skip(name, "the host has no /bin/sh");
+            return;
+        };
+        let base_dir = crate::tests::box_base_dir("plan-e2e");
+        let mut ran = Vec::new();
+        for launcher in [
+            crate::config::BoxLauncherChoice::Hakoniwa,
+            crate::config::BoxLauncherChoice::Boxlaunch,
+        ] {
+            let home = tempfile::tempdir_in(&base_dir).unwrap();
+            let mut sandbox = launchable("host-paths")
+                .with_launcher(launcher)
+                .with_isolated_wd(std::iter::empty())
+                .with_read_only_host_paths(
+                    ["/usr", "/lib", "/lib64", "/etc/ssl"].map(PathBuf::from),
+                )
+                .with_read_only_file(&shell, "/fetcher")
+                .with_plan(NetPlan::none())
+                .build(home.path().join("sandbox"), ())
+                .await
+                .expect("building the sandbox");
+            let invocation = crate::config::Invocation {
+                executable: "/fetcher".to_owned(),
+                args: vec!["-c".to_owned(), SCRIPT.to_owned()],
+                envs: std::collections::HashMap::default(),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let result = sandbox
+                .run_with_cancel(
+                    vec![invocation],
+                    Some(&mut out),
+                    Some(&mut err),
+                    crate::RunOptions::default(),
+                )
+                .await;
+            ran.push((
+                result.map_err(|e| e.to_string()),
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            ));
+        }
+        assert_eq!(ran[0].0, Ok(()), "{:?}", ran[0]);
+        assert!(ran[0].1.contains("/fetcher yes\n"), "{:?}", ran[0]);
+        assert!(ran[0].1.contains("read-only\n"), "{:?}", ran[0]);
+        assert_eq!(ran[0], ran[1]);
     }
 
     /// A box whose spawn hook refuses it never runs its program: the run
