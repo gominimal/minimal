@@ -420,7 +420,7 @@ impl TaskEntrypointBox {
     /// [`crate::box_actor::entrypoint_env`]).
     async fn start(self, exec: TaskExec, box_handle: BoxHandle) -> io::Result<TaskProcess> {
         // For the lines below that say how long the launch took.
-        let asked_at = std::time::Instant::now();
+        let requested_at = std::time::Instant::now();
         let box_id = self.record.id;
         let box_name = self
             .record
@@ -528,7 +528,7 @@ impl TaskEntrypointBox {
             crate::box_runtime::EntrypointIoTake::HostGone => {
                 span.in_scope(|| {
                     tracing::warn!(
-                        since_request_secs = asked_at.elapsed().as_secs_f64(),
+                        since_request_secs = requested_at.elapsed().as_secs_f64(),
                         "task box: the box's host ended before the run took the entrypoint's \
                          streams"
                     );
@@ -546,7 +546,7 @@ impl TaskEntrypointBox {
                 drop_env = exec.drop_env.len(),
                 start_dir = ?start_dir,
                 stdin = io.stdin.is_some(),
-                since_request_secs = asked_at.elapsed().as_secs_f64(),
+                since_request_secs = requested_at.elapsed().as_secs_f64(),
                 "task box: the run relays the box's entrypoint"
             );
         });
