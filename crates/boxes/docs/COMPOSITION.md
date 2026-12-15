@@ -79,7 +79,10 @@ The `Ready` path also writes `Materializing` and needs the same finalize.
   prompts once.
 - A verdict names each item by `PendingId`. Items the policy decides come
   first in input order and prompted items come last, so the daemon matches
-  by id, never by position. A verdict that names an id twice is refused.
+  by id, never by position. A verdict that names a variable's id twice is
+  refused. A patch whose glob matches several files has one entry for each
+  file under the same id, and a verdict that repeats an id with the same
+  host path is refused.
 - A verdict the daemon cannot apply returns `BoxStep::Fault` and leaves the
   box resumable, because the daemon applies a clone of the pending state.
 - A second `ConfigureLoadout` while a pending state exists is refused with

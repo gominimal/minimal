@@ -43,7 +43,7 @@ each one.
 | `just test-vm` | Runs the VM integration tests, `crates/minvmd/tests/*_integration.rs`. |
 | `just e2e` | Runs `scripts/session-e2e.sh` against the VM-backed daemon. |
 | `just test-lifecycle` | Proves `minvmd run --detach`, `status` and `stop`. |
-| `just reap` | Kills this checkout's stray VMs and proxies. |
+| `just reap` | Kills every VM and proxy process started from this checkout, running ones included. `scripts/reap-vms.sh --vm <NAME>` kills one named VM's. |
 
 The integration tests are `#[ignore]` and also skip themselves unless
 `MINVMD_E2E=1`. They need `MINVMD_KERNEL_PATH`, `MINVMD_ROOTFS_PATH` and
@@ -56,12 +56,13 @@ just artifacts initramfs minvmd-build
 export MINVMD_KERNEL_PATH="$PWD/.scratch/vmlinuz"
 export MINVMD_ROOTFS_PATH="$PWD/.scratch/rootfs.img"
 export MINVMD_INITRAMFS="$PWD/.scratch/initramfs.cpio"
+export MINVMD_READY_TIMEOUT_SECS=150   # a cold boot can pass the 60 s default
 target/debug/minvmd boot --foreground </dev/null                        # macOS
 target/"$(uname -m)"-unknown-linux-musl/debug/minvmd boot --foreground </dev/null   # Linux
 ```
 
 `scripts/bench-minvmd-boot.sh` times boot to `READY` over several runs with
-the same three variables set.
+the same three path variables set.
 
 ## Host requirements and quirks
 
@@ -106,9 +107,9 @@ parts carry its records to the host's collector:
 line. They include the on and off switches, the filter, the forward port and
 `TRACEPARENT`, and never an endpoint, a header or a resource attribute.
 
-`minvmd boot` never binds the receiver. Without a receiver the guest's
-connect fails, the sender retries every 5 s, and the records stay in the
-guest's own spool.
+`minvmd boot` never binds the receiver. Without a receiver the guest gets no
+forward port and both of its exporters are set to `none`, so it sends
+nothing.
 
 A stop delivers the guest's last records in this order:
 
