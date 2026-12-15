@@ -4,7 +4,7 @@
 use super::*;
 
 /// Emit one `tracing::info!` per item the launcher folds into the
-/// session — packages, vars, and patches — tagging each with its
+/// box — packages, vars, and patches — tagging each with its
 /// provenance so an operator can trace "where did `EDITOR=hx` come
 /// from?" back to the loadout / project / package that contributed
 /// it.
@@ -13,20 +13,20 @@ use super::*;
 /// `socat`) log with `source = "launcher-baseline"` so they can be
 /// distinguished from composition contributions. Patches and hooks
 /// still log even though the launcher can't act on them yet — an
-/// operator inspecting a session should see the intent even when
+/// operator inspecting a box should see the intent even when
 /// the plumbing is deferred.
 ///
 /// Var values are logged at `debug` (separate call) rather than
 /// `info` so an accidentally-inherited secret doesn't sit in the
 /// default log stream.
-pub(super) fn log_session_contents(
-    session_name: &str,
+pub(super) fn log_box_contents(
+    box_name: &str,
     baseline_packages: &[&str],
     composition: Option<&boxes::core::compose::Composition>,
 ) {
     for p in baseline_packages {
         tracing::info!(
-            session = session_name,
+            session = box_name,
             domain = "package",
             name = p,
             source = "launcher-baseline",
@@ -38,7 +38,7 @@ pub(super) fn log_session_contents(
     };
     for p in comp.packages() {
         tracing::info!(
-            session = session_name,
+            session = box_name,
             domain = "package",
             name = %p.package(),
             source = ?boxes::core::source::Provenanced::source(p),
@@ -48,14 +48,14 @@ pub(super) fn log_session_contents(
     for v in comp.vars() {
         let var = v.var();
         tracing::info!(
-            session = session_name,
+            session = box_name,
             domain = "var",
             name = %var.name(),
             source = ?boxes::core::source::Provenanced::source(v),
             "session content",
         );
         tracing::debug!(
-            session = session_name,
+            session = box_name,
             name = %var.name(),
             value = %var.value(),
             "session var value",
@@ -64,7 +64,7 @@ pub(super) fn log_session_contents(
     for sp in comp.patches() {
         let patch = sp.patch();
         tracing::info!(
-            session = session_name,
+            session = box_name,
             domain = "patch",
             host_source = %patch.host_path(),
             sandbox_dest = %patch.destination(),
@@ -76,7 +76,7 @@ pub(super) fn log_session_contents(
     // see `Composition::lifecycle_hooks`), so the log reads in the
     // order the transitions will fire. Execution is still deferred, so
     // this records intent rather than an outcome; an operator
-    // inspecting a session should be able to see which scripts it
+    // inspecting a box should be able to see which scripts it
     // carries and where each came from before any of them runs.
     for h in comp.lifecycle_hooks() {
         let src = boxes::core::source::Provenanced::source(h);
@@ -95,7 +95,7 @@ pub(super) fn log_session_contents(
                 boxes::core::lifecyclehook::HookScriptBody::External(_) => "external",
             };
             tracing::info!(
-                session = session_name,
+                session = box_name,
                 domain = "lifecycle_hook",
                 event,
                 kind,
@@ -115,13 +115,13 @@ pub(super) fn log_session_contents(
 pub(crate) trait BoxLauncher {
     /// The running-process handle this launcher produces.
     type Process: BoxProcess;
-    /// A value held for the session's lifetime, for its `Drop` (it owns the
+    /// A value held for the box's lifetime, for its `Drop` (it owns the
     /// sandbox files backing the running process's rootfs) and as the live view
-    /// of the session's environment. Dropped after [`Self::Process`].
+    /// of the box's environment. Dropped after [`Self::Process`].
     type Guard: BoxGuard;
 
     /// Launches the session's shell, placing its host-address box in a
-    /// classifier leaf named by `session_id` when this host has one.
+    /// classifier leaf named by `box_id` when this host has one.
     ///
     /// `guest` is the daemon's own posture — whether this daemon is a
     /// microVM's pid 1 — handed in per launch rather than read from
@@ -131,7 +131,7 @@ pub(crate) trait BoxLauncher {
     fn launch(
         self,
         guest: bool,
-        session_id: boxes::SessionId,
+        box_id: boxes::BoxId,
         name: String,
         username: String,
         paths: BoxPaths,
@@ -507,24 +507,24 @@ impl ChildPipes {
 /// The `:` keeps it apart from any variable name a task can declare.
 pub(crate) const START_DIR_KEY: &str = "minimal:start-dir";
 
-/// Where a command should start in a session, and with what environment.
+/// Where a command should start in a box, and with what environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct BoxEnvironment {
-    /// Absolute path inside the sandbox: `/workbench` for a session.
+    /// Absolute path inside the sandbox: `/workbench` for a box.
     pub(crate) cwd: String,
-    /// The composed session variables, layout defaults included, plus anything
-    /// installed into the session since it launched.
+    /// The composed box variables, layout defaults included, plus anything
+    /// installed into the box since it launched.
     pub(crate) vars: BTreeMap<String, String>,
 }
 
-/// The launcher-owned value a [`Host`] holds for its session's lifetime.
+/// The launcher-owned value a [`Host`] holds for its box's lifetime.
 ///
 /// Primarily a `Drop` guard — it owns the sandbox files backing the running
-/// process's rootfs — but it is also the live handle to the session's
+/// process's rootfs — but it is also the live handle to the box's
 /// environment.
 pub(crate) trait BoxGuard: Send + 'static {
     /// The working directory and environment a command should run with in this
-    /// session, as of now.
+    /// box, as of now.
     fn command_environment(&self) -> BoxEnvironment;
 }
 
@@ -549,7 +549,7 @@ pub(crate) struct Launched<P, G> {
     pub(super) master: OwnedFd,
     /// Handle used to wait on / signal the launched process.
     pub(super) process: P,
-    /// Kept alive for the session; see [`BoxLauncher::Guard`].
+    /// Kept alive for the box; see [`BoxLauncher::Guard`].
     pub(super) guard: G,
     /// The per-sandbox network attachment (own-IP switch wiring), if any. Torn
     /// down explicitly via [`sandbox::NetGuard::teardown`] at session end.
@@ -570,9 +570,9 @@ pub(crate) struct Launched<P, G> {
     /// filter is inherited only by children of the filtered process.
     pub(super) seal_injection: bool,
     /// The box's classifier leaf (NET-079): the cgroup its egress verdict is
-    /// decided on, and the one every process of the session — injected ones
+    /// decided on, and the one every process of the box — injected ones
     /// included — is placed in. `None` on a host that places no box: the tree
-    /// is absent, and while a native session then runs unenforced rather than
+    /// is absent, and while a native box then runs unenforced rather than
     /// refused on that ground, a guest's host-address launch is refused
     /// instead (design §7.1).
     pub(super) leaf: Option<sandbox::config::ClassifierLeaf>,
@@ -621,7 +621,7 @@ pub(crate) struct BoxOutputLog {
     /// (a test host), or a write failed.
     writer: Option<boxes::store::LogWriter>,
     path: Option<paths::DaemonAbsPath>,
-    session_id: boxes::SessionId,
+    box_id: boxes::BoxId,
 }
 
 impl BoxOutputLog {
@@ -633,17 +633,17 @@ impl BoxOutputLog {
     ///
     /// The open's error for a box in the store, after the daemon log names
     /// the path and the error. The box does not start without its log.
-    pub(crate) fn open(session_id: boxes::SessionId, paths: &BoxPaths) -> io::Result<Self> {
+    pub(crate) fn open(box_id: boxes::BoxId, paths: &BoxPaths) -> io::Result<Self> {
         let Some(dir) = boxes::store::BoxDir::for_tree(&paths.working) else {
             tracing::debug!(
-                box_id = %session_id,
+                box_id = %box_id,
                 workspace = %paths.working.as_str(),
                 "no output log: the box's workspace is not in the box store"
             );
             return Ok(Self {
                 writer: None,
                 path: None,
-                session_id,
+                box_id,
             });
         };
         let path = dir.log_path();
@@ -652,7 +652,7 @@ impl BoxOutputLog {
         match writer {
             Ok(writer) => {
                 tracing::info!(
-                    box_id = %session_id,
+                    box_id = %box_id,
                     log_path = %path.as_str(),
                     cap_bytes = boxes::store::LOG_CAP,
                     "logging the box's output from its start"
@@ -660,12 +660,12 @@ impl BoxOutputLog {
                 Ok(Self {
                     writer: Some(writer),
                     path: Some(path),
-                    session_id,
+                    box_id,
                 })
             }
             Err(e) => {
                 tracing::warn!(
-                    box_id = %session_id,
+                    box_id = %box_id,
                     log_path = %path.as_str(),
                     error = %e,
                     "refused to open the box's output log"
@@ -706,7 +706,7 @@ impl BoxOutputLog {
         };
         if let Err(e) = writer.write(bytes) {
             tracing::warn!(
-                box_id = %self.session_id,
+                box_id = %self.box_id,
                 log_path = %self.path.as_ref().map_or("", |p| p.as_str()),
                 error = %e,
                 dropped_bytes = bytes.len(),
@@ -764,7 +764,7 @@ pub(crate) struct AttachEnv {
 }
 
 impl AttachEnv {
-    /// The connection half as a map, for merging into a session environment.
+    /// The connection half as a map, for merging into a box environment.
     pub(crate) fn connection_env(&self) -> ConnectionEnv {
         self.connection.iter().cloned().collect()
     }
@@ -792,7 +792,7 @@ impl AttachEnv {
 /// rather than treating it as a launch-time constant.
 pub(crate) type ConnectionEnv = std::collections::BTreeMap<String, String>;
 
-/// Where the session home lives inside the sandbox.
+/// Where the box home lives inside the sandbox.
 ///
 /// Derived from the same `sandbox` constant the sandbox mounts it from
 /// (`crate::env::HOME_ROOT` is the same value; this module cannot use that one
@@ -895,7 +895,7 @@ pub(super) const SESSION_WORKSPACE_ROOT: &str = constcat::concat!("/", sandbox::
 /// Payload half of the launcher-baseline orientation banner: a STATIC
 /// template. The dynamic parts resolve in-shell at print time: the
 /// template interpolates `$MINIMAL_SESSION_NAME` and `$MINIMAL_LOADOUTS`
-/// (both seeded by [`session_baseline_env`] — the loadout list arrives
+/// (both seeded by [`box_baseline_env`] — the loadout list arrives
 /// from the client as the composition's first-class orientation field,
 /// never as a user var); each carries a `${VAR:-fallback}` so a missing
 /// var still renders sanely. Whether the workspace holds a blueprint is a
@@ -916,7 +916,7 @@ pub(super) const BASELINE_MOTD: &str = constcat::concat!(
 );
 
 /// The launcher-baseline environment seeded beneath every other layer of
-/// [`layer_session_env`]: the session's identity (`MINIMAL_SESSION_NAME`,
+/// [`layer_box_env`]: the session's identity (`MINIMAL_SESSION_NAME`,
 /// plus `MINIMAL_LOADOUTS` when the composition's first-class orientation
 /// field carries a display list) and the once-only orientation banner
 /// pair. ALL orientation env is seeded here, daemon-side, from typed
@@ -930,12 +930,12 @@ pub(super) const BASELINE_MOTD: &str = constcat::concat!(
 /// list (a client that predates the orientation field, or no
 /// composition at all): the var is then left unset so the banner's own
 /// `${MINIMAL_LOADOUTS:-none}` fallback renders.
-pub(super) fn session_baseline_env(
-    session_name: &str,
+pub(super) fn box_baseline_env(
+    box_name: &str,
     loadouts_display: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut env = vec![
-        ("MINIMAL_SESSION_NAME".to_string(), session_name.to_string()),
+        ("MINIMAL_SESSION_NAME".to_string(), box_name.to_string()),
         (
             "PROMPT_COMMAND".to_string(),
             BASELINE_PROMPT_COMMAND.to_string(),
@@ -972,7 +972,7 @@ pub(super) fn session_baseline_env(
 /// client-forwarded `inherited` locale/timezone, then the `composition` vars
 /// (which may override both lower layers), then the `connection` facts
 /// (which override everything — sshd-style). Later inserts win on a shared key.
-pub(super) fn layer_session_env(
+pub(super) fn layer_box_env(
     baseline: Vec<(String, String)>,
     inherited: Vec<(String, String)>,
     composition: Vec<(String, String)>,
@@ -1023,7 +1023,7 @@ pub(crate) struct SandboxLauncher {
     /// Shared per-host gvproxy switch. Used only for
     /// [`NetworkMode::OwnIp`] launches.
     pub(crate) net_switch: std::sync::Arc<tokio::sync::Mutex<crate::net::SwitchClient>>,
-    /// The session's whole network policy — declared egress enforced by the
+    /// The box's whole network policy — declared egress enforced by the
     /// switch relay's outbound leg (NET-062/063/064), static ingress port
     /// mappings applied on the switch once this `OwnIp` PTask attaches and
     /// inbound ports gated on its other leg, removed on exit. Unused by other
@@ -1037,7 +1037,7 @@ pub(crate) struct SandboxLauncher {
     /// (T66), when it was registered: the switch address this `OwnIp` PTask
     /// attaches with instead of drawing one, and the published loopback
     /// address the host side names the box by. Ignored by every other
-    /// network mode; `None` for a session the activating client did not
+    /// network mode; `None` for a box the activating client did not
     /// register, which self-allocates on a native host and is refused on a
     /// VM host, where the in-VM daemon draws nothing (NET-138).
     pub(crate) box_addresses: Option<boxes::BoxAddresses>,
@@ -1046,7 +1046,7 @@ pub(crate) struct SandboxLauncher {
     pub(crate) composition: Option<std::sync::Arc<boxes::core::compose::Composition>>,
     /// Weak handle back to the owning session actor, for  `min` commands
     /// (e.g. `min build`) to drive session side-ops.
-    pub(crate) session: crate::box_actor::WeakBoxHandle,
+    pub(crate) box_handle: crate::box_actor::WeakBoxHandle,
     /// Whether this launch exists to run lifecycle hooks rather than to serve
     /// a person: minted by the session's hook path — activation at finalize,
     /// teardown at detach or destroy — headless, its pty read by nobody.
@@ -1082,14 +1082,14 @@ pub(crate) struct SandboxLauncher {
     pub(crate) classifier_mountinfo: Option<String>,
     /// The box's runtime publications, built fresh for the spawn this
     /// launcher is about to run: the one set this launch's listen plan and
-    /// the session actor's runtime expose path both read, so a port the
+    /// the box actor's runtime expose path both read, so a port the
     /// one published is never bound by the other (NET-047's never-contend
     /// half, and the answer `min net expose` gets when the listener
     /// watcher published its port first).
     pub(crate) publications: crate::net::listeners::BoxPublications,
     /// The daemon's state directory, handed to this launch's listen plan:
     /// its watcher appends each listen it publishes to the audit log under
-    /// it, the one the session's runtime expose path audits in (NET-046).
+    /// it, the one the box's runtime expose path audits in (NET-046).
     pub(crate) state_dir: std::path::PathBuf,
     /// The CAs, each PEM-encoded, that this launch adds to the box's own
     /// trust store (BEP-011), as [`super::launch_trust_cas`] reads them from
@@ -1111,7 +1111,7 @@ pub(crate) struct SandboxLauncher {
 ///
 /// A [`hakoniwa::Child`] does not terminate when dropped, so anything
 /// that lets one go without killing it orphans the sandbox — a process
-/// still holding the session's rootfs after the session it belonged to
+/// still holding the box's rootfs after the box it belonged to
 /// is gone. The `Err` arms between the spawn and the handoff reap
 /// explicitly; this is what catches the third way out, a **cancelled**
 /// launch future. There is a real caller: a teardown transition bounds
@@ -1204,7 +1204,7 @@ pub(super) fn kill_abandoned_box(supervisor: u32) {
 /// own `Drop`, which is what a teardown transition bounding its launch with
 /// a timeout (`box_actor::HOOK_LAUNCH_TIMEOUT`) takes. This guard owns the
 /// leaf until `release` hands it to the [`SandboxBackend`] that keeps it for
-/// the session's lifetime.
+/// the box's lifetime.
 ///
 /// Declared *before* the [`SpawnedProcessGuard`] it shares the launch with,
 /// so an abandoned launch drops in the opposite order: the process is reaped
@@ -1238,7 +1238,7 @@ impl Drop for BoxLeafGuard {
         let Some(leaf) = self.leaf.take() else {
             return;
         };
-        // The same shape the session-end teardown's `Drop` uses: this leaf's
+        // The same shape the box-end teardown's `Drop` uses: this leaf's
         // box was SIGKILLed and reaped by the [`SpawnedProcessGuard`] dropped
         // just before it (the guard is declared after this one, so the launch's
         // own drop order runs the process first), and a just-reaped box's
@@ -1302,7 +1302,7 @@ pub(super) fn launch_mountinfo(knob: Option<String>) -> Option<String> {
 /// one.
 pub(super) async fn report_box_closure(
     report: std::path::PathBuf,
-    session: String,
+    box_name: String,
     watch: std::time::Duration,
 ) {
     let deadline = std::time::Instant::now() + watch;
@@ -1318,10 +1318,10 @@ pub(super) async fn report_box_closure(
                         continue;
                     }
                     seen.push(line.to_string());
-                    if say_closure_line(line, &session) {
+                    if say_closure_line(line, &box_name) {
                         // The box's fate is known: the closure died, and it
                         // died having said so. The daemon owes the tree one
-                        // line per launch, not a file per session.
+                        // line per launch, not a file per box.
                         let _ = tokio::fs::remove_file(&report).await;
                         return;
                     }
@@ -1330,7 +1330,7 @@ pub(super) async fn report_box_closure(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 tracing::warn!(
-                    session = %session,
+                    session = %box_name,
                     error = %e,
                     "reading the box's closure report",
                 );
@@ -1340,7 +1340,7 @@ pub(super) async fn report_box_closure(
         if std::time::Instant::now() > deadline {
             if seen.is_empty() {
                 tracing::warn!(
-                    session = %session,
+                    session = %box_name,
                     report = %report.display(),
                     "the box's pre-exec closure wrote no report into its /run \
                      before the watch gave up: a leaf-bearing box that could not \
@@ -1373,14 +1373,14 @@ pub(super) const CLOSURE_REPORT_WATCH: std::time::Duration = std::time::Duration
 /// for a `cover` line, which it writes while still heading for its exec.
 /// A cover line may carry a refused devpts remount after a `; `, since the
 /// report holds one line; each part is said on its own.
-pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
+pub(super) fn say_closure_line(line: &str, box_name: &str) -> bool {
     if let Some((cover, devpts)) = line.split_once("; ") {
-        let settled = say_closure_line(cover, session);
-        return say_closure_line(devpts, session) || settled;
+        let settled = say_closure_line(cover, box_name);
+        return say_closure_line(devpts, box_name) || settled;
     }
     if line == "cover cgroup2" {
         tracing::info!(
-            session = %session,
+            session = %box_name,
             cover = "cgroup2",
             "the box covered its bound classifier tree with the design's \
              own cover: a read-only cgroup2 mount of its namespace root, \
@@ -1389,7 +1389,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
         );
     } else if let Some(errno) = line.strip_prefix("cover tmpfs-fallback errno ") {
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             cover = "tmpfs-fallback",
             mount_errno = errno,
             "the box's classifier cover fell back to an empty read-only \
@@ -1401,7 +1401,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
         );
     } else if line == "cover tmpfs-fallback forced" {
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             cover = "tmpfs-fallback",
             "the box's classifier cover was forced onto its recorded \
              fallback — a launch in a test posture, never a production one",
@@ -1409,7 +1409,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
     } else if let Some(rest) = line.strip_prefix("devpts max=") {
         let (max, errno) = rest.rsplit_once(" errno ").unwrap_or((rest, "unreported"));
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             max,
             errno,
             "remounting the box's /dev/pts with a per-instance max failed; \
@@ -1417,7 +1417,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
         );
     } else if let Some(errno) = line.strip_prefix("lo-down errno ") {
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             errno = errno,
             "the box could not bring up the loopback interface of its own \
              network namespace: it runs, but nothing in it can reach \
@@ -1428,7 +1428,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
             .rsplit_once(" errno ")
             .unwrap_or((failed, "unreported"));
         tracing::error!(
-            session = %session,
+            session = %box_name,
             step = %step,
             errno = %errno,
             "the box's pre-exec closure died before its program ran: the \
@@ -1438,7 +1438,7 @@ pub(super) fn say_closure_line(line: &str, session: &str) -> bool {
         return true;
     } else {
         tracing::warn!(
-            session = %session,
+            session = %box_name,
             report = %line,
             "the box's pre-exec closure reported a line this daemon does \
              not read",
@@ -1454,7 +1454,7 @@ impl BoxLauncher for SandboxLauncher {
         self.spec.entrypoint()
     }
 
-    // The session env, kept alive for the session's lifetime (it owns the
+    // The box env, kept alive for the box's lifetime (it owns the
     // sandbox files backing the running process's rootfs). The own-IP switch
     // attachment, when present, travels separately as `Launched::net_guard` and
     // is torn down explicitly at session end.
@@ -1463,7 +1463,7 @@ impl BoxLauncher for SandboxLauncher {
     async fn launch(
         self,
         guest: bool,
-        session_id: boxes::SessionId,
+        box_id: boxes::BoxId,
         name: String,
         username: String,
         paths: BoxPaths,
@@ -1510,14 +1510,14 @@ impl BoxLauncher for SandboxLauncher {
         // composes nothing, and a VM restarted since. Idempotent.
         if guest && !self.system_cas.is_empty() {
             let system_cas = self.system_cas;
-            let box_id = session_id.to_string();
+            let registered_box_id = box_id.to_string();
             if let Err(error) = crate::traced::spawn_blocking(move || {
-                super::add_system_cas(&box_id, &system_cas);
+                super::add_system_cas(&registered_box_id, &system_cas);
             })
             .await
             {
                 tracing::warn!(
-                    box_id = %session_id,
+                    box_id = %box_id,
                     %error,
                     "could not add the box's trusted CAs to the VM's trust store"
                 );
@@ -1529,15 +1529,15 @@ impl BoxLauncher for SandboxLauncher {
         // The session name, registered as this PTask's `*.min.internal` hostname on
         // an own-IP attach (finding #3 / UC6); cloned because `name` is consumed by
         // the sandbox env below.
-        let session_name = name.clone();
+        let box_name = name.clone();
         let composition = self.composition;
         let attach_env = self.attach_env;
-        let session = self.session;
+        let session = self.box_handle;
         // What this launch is for, decided by the caller that minted it (see
         // [`SandboxLauncher::for_hooks`]): it gates the advisory below, never
         // the placement itself — a hook launch's box is placed like any
         // other's, or runs unenforced like any other's; only the advice is
-        // for the session's audience.
+        // for the box's audience.
         let for_hooks = self.for_hooks;
         // `graph_from_all_packages` is CPU-heavy (nickel evaluation,
         // graph construction) — run it on the blocking pool so it
@@ -1636,7 +1636,7 @@ impl BoxLauncher for SandboxLauncher {
                 // different failures of the same declaration.
                 let refusal = crate::net::classifier::unenforceable_declaration_refusal(&rules);
                 tracing::info!(
-                    session = %session_name,
+                    session = %box_name,
                     network_mode = %network_mode.word(),
                     host_ip_enforcement = %HostIpEnforcement::PerBox.machine_str(),
                     refusal = %refusal,
@@ -1649,8 +1649,8 @@ impl BoxLauncher for SandboxLauncher {
                 &classifier_root,
                 mountinfo.as_deref(),
                 guest,
-                &session_id,
-                &session_name,
+                &box_id,
+                &box_name,
                 classifier_verdict,
                 decision.can_decide_per_box(),
             )
@@ -1701,7 +1701,7 @@ impl BoxLauncher for SandboxLauncher {
             decision.as_ref(),
         ) {
             tracing::error!(
-                session = %session_name,
+                session = %box_name,
                 network_mode = %network_mode.word(),
                 tree = %classifier_root.display(),
                 placed = leaf.is_some(),
@@ -1732,10 +1732,10 @@ impl BoxLauncher for SandboxLauncher {
         // resolver-hook advisory this is modelled on (NET-122, design §7.1)
         // advises on every session start, the install hint it carries is the
         // answer to a host without the tree, and silencing every launch
-        // after the first takes the notice away from exactly the session a
+        // after the first takes the notice away from exactly the box a
         // person is about to work in. In the guest the hint is not what the
         // state means — there is no installer to run there — so the notice
-        // is the interim's own words, and the session that just started is
+        // is the interim's own words, and the box that just started is
         // told at its own start, both here in the daemon's log and in the
         // pty banner below, never per daemon and never for a hook run.
         //
@@ -1747,7 +1747,7 @@ impl BoxLauncher for SandboxLauncher {
         if advise {
             let notice = unenforced_placement_notice(guest, leaf.as_ref());
             tracing::info!(
-                session = %session_name,
+                session = %box_name,
                 host_ip_enforcement = %HostIpEnforcement::None.machine_str(),
                 notice = %notice,
                 "the session's host-address box runs unenforced on this host",
@@ -1789,7 +1789,7 @@ impl BoxLauncher for SandboxLauncher {
         let planned = sandbox::PlannedLaunch::begin(crate::net::provider::network_for(
             network_mode,
             &net_switch,
-            &session_name,
+            &box_name,
             Some(policy),
             own_address.clone(),
             box_addresses,
@@ -1812,7 +1812,7 @@ impl BoxLauncher for SandboxLauncher {
         // so the base packages install first. Env vars: the
         // composition's over a small launcher baseline — the session's
         // identity (`MINIMAL_SESSION_NAME`) and the once-only
-        // orientation banner pair (see [`session_baseline_env`]) —
+        // orientation banner pair (see [`box_baseline_env`]) —
         // while `sandbox` sets the session defaults (`PS1`, `PATH`,
         // `HOME`, `LANG`, …) which these vars then override on a
         // shared key.
@@ -1851,7 +1851,7 @@ impl BoxLauncher for SandboxLauncher {
                 }
             }
         }
-        // Env vars, layered by precedence (see [`layer_session_env`]): the
+        // Env vars, layered by precedence (see [`layer_box_env`]): the
         // launcher baseline and the client-forwarded locale/timezone sit
         // below the composition, and the per-connection facts (`TERM`) sit
         // above it.
@@ -1915,8 +1915,8 @@ impl BoxLauncher for SandboxLauncher {
             ),
         }
         let entrypoint_vars = without_connection_names(entrypoint_vars, &connection);
-        let env_vars = layer_session_env(
-            session_baseline_env(&name, loadouts_display),
+        let env_vars = layer_box_env(
+            box_baseline_env(&name, loadouts_display),
             attach_env.inherited,
             composition_vars,
             connection,
@@ -1934,12 +1934,12 @@ impl BoxLauncher for SandboxLauncher {
         let composed_prompt = env_vars.contains_key("PS1");
         // For the log line on the fallback path, which fires after
         // `name` has moved into `EnvArgs`.
-        let session_label = name.clone();
-        // Log every item that will (or would) end up in the session,
+        let box_label = name.clone();
+        // Log every item that will (or would) end up in the box,
         // tagged with its provenance. Patches and lifecycle hooks are
         // included even though the launcher can't act on them yet —
         // an operator inspecting logs should see the intent.
-        log_session_contents(&name, BASELINE_PACKAGES, composition.as_deref());
+        log_box_contents(&name, BASELINE_PACKAGES, composition.as_deref());
 
         // Build the env + container and spawn the process. Any failure here
         // leaves no process to reap; `planned` releases its lease on the `Err`
@@ -1953,10 +1953,10 @@ impl BoxLauncher for SandboxLauncher {
             // the launch future's layout overruns rustc's query depth (128).
             let mut env_args =
                 crate::env::EnvArgs::new(name, paths.working, paths.home, state_base, session)
-                    .with_session_id(session_id)
+                    .with_session_id(box_id)
                     .with_packages(packages)
                     .with_resolved_env_vars(env_vars)
-                    // Session envs source package attrs (env_state_wiring,
+                    // Box envs source package attrs (env_state_wiring,
                     // env_dir/file_mappings) exclusively through the
                     // composer so they're subject to user policy. Task-run
                     // uses a different `Env::build` (mctx::env::Env) and
@@ -2046,8 +2046,8 @@ impl BoxLauncher for SandboxLauncher {
             // the record for that same decision went to the daemon's log at
             // the placement decision, which no client reads (issue #1773
             // tracks carrying it out). The person about to type in this
-            // session is the one whose egress is not being decided, and the
-            // state is the deployment's, not the session's, so the notice
+            // box is the one whose egress is not being decided, and the
+            // state is the deployment's, not the box's, so the notice
             // says what would change it. A guest's *refused* box never gets
             // this far, its launch being refused (design §7.1) — but the
             // guest's other host-address boxes do, and say the interim's
@@ -2086,7 +2086,7 @@ impl BoxLauncher for SandboxLauncher {
                 let shell = crate::attach_shell::resolve(requested_shell.as_deref(), &env.rootfs());
                 if let Some(notice) = &shell.fallback {
                     tracing::warn!(
-                        session = %session_label,
+                        session = %box_label,
                         requested = requested_shell.as_deref().unwrap_or_default(),
                         "{notice}",
                     );
@@ -2218,11 +2218,11 @@ impl BoxLauncher for SandboxLauncher {
         // read-only cgroup2 mount of its namespace root, or the recorded
         // tmpfs fallback with the errno that forced it — or the errno that
         // killed the pre-exec closure before the program ran, which is the
-        // one place a `127` ever reaches a daemon log. Nothing in the session
-        // waits on it; the session is up while this reads.
+        // one place a `127` ever reaches a daemon log. Nothing in the box
+        // waits on it; the box is up while this reads.
         if let Some(leaf) = leaf.as_ref() {
             let report = env.closure_report_path(leaf);
-            let session = session_label.clone();
+            let session = box_label.clone();
             crate::traced::spawn(async move {
                 report_box_closure(report, session, CLOSURE_REPORT_WATCH).await
             });
@@ -2244,7 +2244,7 @@ impl BoxLauncher for SandboxLauncher {
             let supervisor = process.get_mut().id();
             match place_box_processes(leaf, supervisor) {
                 Ok(()) => tracing::info!(
-                    session = %session_label,
+                    session = %box_label,
                     leaf = %leaf.dir().display(),
                     supervisor,
                     "placed the session's box in its classifier leaf: the \
@@ -2252,7 +2252,7 @@ impl BoxLauncher for SandboxLauncher {
                 ),
                 Err(e) => {
                     tracing::error!(
-                        session = %session_label,
+                        session = %box_label,
                         leaf = %leaf.dir().display(),
                         supervisor,
                         error = %e,
@@ -2271,7 +2271,7 @@ impl BoxLauncher for SandboxLauncher {
         // so the launch fails closed: the `Err` drops `process` first, which
         // reaps the box before its program leaves the gate.
         if matches!(network_mode, NetworkMode::HostNet) {
-            require_host_address_box_namespace(session_id, process.get_mut().id())?;
+            require_host_address_box_namespace(box_id, process.get_mut().id())?;
         }
         // A shell's gate opens here. A program's gate stays shut through
         // the attach and goes back with the launch, for the box actor to
@@ -2364,7 +2364,7 @@ impl BoxLauncher for SandboxLauncher {
             // not.
             if listens_can_publish {
                 tracing::warn!(
-                    session = %session_label,
+                    session = %box_label,
                     lease = ?lease,
                     published = ?published,
                     gate = gate.is_some(),
@@ -2372,7 +2372,7 @@ impl BoxLauncher for SandboxLauncher {
                 );
             } else {
                 tracing::info!(
-                    session = %session_label,
+                    session = %box_label,
                     lease = ?lease,
                     published = ?published,
                     gate = gate.is_some(),
@@ -2383,7 +2383,7 @@ impl BoxLauncher for SandboxLauncher {
         let listen_plan = match (lease, published, gate) {
             (Some(lease), Some(published), Some(gate)) => {
                 tracing::debug!(
-                    session = %session_label,
+                    session = %box_label,
                     %lease,
                     %published,
                     "built the box's listen plan"
@@ -2398,7 +2398,7 @@ impl BoxLauncher for SandboxLauncher {
                     }
                 };
                 Some(crate::net::listeners::ListenPlan::new(
-                    session_label,
+                    box_label,
                     lease,
                     published,
                     control,
@@ -2408,7 +2408,7 @@ impl BoxLauncher for SandboxLauncher {
                     own_address
                         .as_ref()
                         .map(crate::net::provider::OwnAddressReporter::registry),
-                    session_id,
+                    box_id,
                 ))
             }
             _ => None,
@@ -2421,8 +2421,8 @@ impl BoxLauncher for SandboxLauncher {
             master,
             process: SandboxProcess::new(SandboxBackend {
                 child: process.release(),
-                // The backend owns the leaf from here: it is what the session
-                // is placed in, and its removal at session end is the last
+                // The backend owns the leaf from here: it is what the box
+                // is placed in, and its removal at box end is the last
                 // thing the box owes.
                 leaf: leaf_guard.take().map(BoxLeafGuard::release),
                 init_end,
@@ -2432,11 +2432,11 @@ impl BoxLauncher for SandboxLauncher {
             tty_path,
             seal_injection,
             // The launch's own placement outcome for this box, so the
-            // session can record it without re-deriving it from things a
+            // box can record it without re-deriving it from things a
             // person never sees.
             host_ip_enforcement: enforcement,
             // The copy the host keeps, so every process injected into the
-            // session can join the same leaf.
+            // box can join the same leaf.
             leaf,
             // The box's listen plan, and with it the one handoff to the
             // host that runs the box: taken when the host builds, so a

@@ -398,15 +398,15 @@ arm64, and its VM test checks that the start phase is exported at READY.
             crates/minimald/src/traced.rs::a_message_from_a_nested_span_carries_the_enclosing_request;
             crates/minimald/src/traced.rs::blocking_work_runs_in_the_callers_span;
             crates/minimald/src/traced.rs::a_spawned_task_runs_in_the_callers_span;
-            crates/minimald/src/rpc.rs::a_manager_and_a_session_message_are_children_of_their_senders
+            crates/minimald/src/rpc.rs::a_manager_and_a_box_message_are_children_of_their_senders
             (over a real RPC: `rpc` -> manager message -> session message);
-            crates/minimald/src/exec.rs::an_exec_session_lookup_runs_in_the_exec_span;
+            crates/minimald/src/exec.rs::an_exec_box_lookup_runs_in_the_exec_span;
             crates/minimald/src/exec.rs::a_git_receive_lookup_runs_in_its_span;
             crates/minimald/src/exec.rs::a_git_upload_lookup_runs_in_its_span;
             crates/minimald/src/exec.rs::a_git_receive_task_runs_in_its_span;
             crates/minimald/src/exec.rs::a_git_upload_task_runs_in_its_span;
             crates/minimald/src/box_manager/tests.rs::a_hand_over_and_a_publish_move_join_the_requests_trace;
-            crates/minimald/src/server/tests.rs::the_reap_of_an_unfinalized_session_joins_its_creators_trace;
+            crates/minimald/src/server/tests.rs::the_reap_of_an_unfinalized_box_joins_its_creators_trace;
             crates/minimald/src/traced.rs::no_direct_tokio_spawn_blocking (a text guard;
             review S15 lists spawn forms it misses)
   lab:      710d, 713, 716
@@ -719,8 +719,8 @@ arm64, and its VM test checks that the start phase is exported at READY.
 - **TEL-043** THE SYSTEM SHALL record an exec's command line on its span only
   after the diagnostics secret scrubber has run over it.
   tier:     T0
-  verify:   cargo nextest run -p minimald an_exec_session_lookup_runs_in_the_exec_span
-  test:     crates/minimald/src/exec.rs::an_exec_session_lookup_runs_in_the_exec_span
+  verify:   cargo nextest run -p minimald an_exec_box_lookup_runs_in_the_exec_span
+  test:     crates/minimald/src/exec.rs::an_exec_box_lookup_runs_in_the_exec_span
             (an exec with an `Authorization: Bearer` argument over a real channel:
             the span's `command` is scrubbed)
 

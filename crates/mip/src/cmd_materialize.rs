@@ -56,8 +56,7 @@ pub async fn cmd_materialize(args: MaterializeArgs, ctx: &mut Context) -> Result
         })
         .await;
 
-    // Closes the event stream, so the renderer's last lines land before the
-    // outcome is reported.
+    // Dropping `op` closes the event stream, so the renderer's last lines land before the outcome.
     drop(op);
     let _ = renderer.await;
 

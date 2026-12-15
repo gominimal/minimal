@@ -21,6 +21,41 @@ pub(super) const CHORD_FLUSH_IDLE: std::time::Duration = std::time::Duration::fr
 /// [`SHELL_EXIT_PROMPT`].
 pub(crate) const SHELL_EXIT_NO_CHANGES: &str = "No files changed since activation.";
 
+/// The shell-exit prompt's Delete item for a box that holds nothing a
+/// removal deletes.
+pub(crate) const SHELL_EXIT_DELETE_CLEAN: &str =
+    "Delete, all in-session files permanently deleted — nothing will be lost";
+
+/// The shell-exit prompt's Delete item for a box whose changed files it
+/// lists, beside the item that saves them first.
+pub(crate) const SHELL_EXIT_DELETE: &str = "Delete, all in-session files permanently deleted";
+
+/// The shell-exit prompt's Delete item for a box that holds work the prompt
+/// lists and cannot save, such as commits that no remote has (#4309). It
+/// opens [`SHELL_EXIT_CONFIRM_LOSING`], as `min box rm` refuses such a box
+/// unless `--force` is given.
+pub(crate) const SHELL_EXIT_DELETE_LOSING: &str = "Delete, losing the work listed above";
+
+/// The shell-exit prompt's Delete item for a box whose files could not be
+/// checked (#4309). It opens [`SHELL_EXIT_CONFIRM_UNCHECKED`].
+pub(crate) const SHELL_EXIT_DELETE_UNCHECKED: &str = "Delete, although work in it may be lost";
+
+/// The question a [`SHELL_EXIT_DELETE_LOSING`] choice asks before it
+/// deletes anything.
+pub(crate) const SHELL_EXIT_CONFIRM_LOSING: &str =
+    "Delete it anyway? The work listed above cannot be recovered.";
+
+/// The question a [`SHELL_EXIT_DELETE_UNCHECKED`] choice asks before it
+/// deletes anything.
+pub(crate) const SHELL_EXIT_CONFIRM_UNCHECKED: &str =
+    "Delete it anyway? Work in it cannot be recovered.";
+
+/// The confirmation's first item, which Enter takes: the box is kept.
+pub(crate) const SHELL_EXIT_CONFIRM_KEEP: &str = "No, keep it";
+
+/// The confirmation's item that deletes the box.
+pub(crate) const SHELL_EXIT_CONFIRM_DELETE: &str = "Yes, delete it";
+
 /// The shell-exit prompt's Keep item.
 pub(crate) const SHELL_EXIT_KEEP: &str =
     "Exit, leaving the session filesystem in place and recoverable";
@@ -40,7 +75,7 @@ pub(crate) const SHELL_EXIT_KEEP_REGISTERED: &str = "Exit, keeping the session's
 /// port.
 pub(crate) const ASK_PROMPT: &str = "Allow the publish to the host?";
 
-/// How much session output one ask dialog (NET-045) parks on the binding's
+/// How much box output one ask dialog (NET-045) parks on the binding's
 /// behalf while the human thinks. The dialog runs beside a drain of the
 /// binding's mailbox rather than on top of it — a dialog that let the mailbox
 /// fill would wedge the pty feed behind it (see [`Binding::run`]) — but a
@@ -49,7 +84,7 @@ pub(crate) const ASK_PROMPT: &str = "Allow the publish to the host?";
 /// ([`OUTPUT_STALL_TIMEOUT`]) — not this park — decides what happens to the
 /// binding. This side has no byte park of its own to compare against; the
 /// size is a memory bound chosen so that a dialog with a slow human survives
-/// anything a session realistically prints while one is up, without letting a
+/// anything a box realistically prints while one is up, without letting a
 /// chatty box hold an unbounded buffer hostage to an answer.
 pub(super) const ASK_HELD_OUTPUT: usize = 4 * 1024 * 1024;
 
@@ -131,7 +166,7 @@ pub(super) const DELTA_ROWS_SHOWN: usize = 10;
 /// names the exit it ends in.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum MainloopExitReason {
-    /// The host is gone: no session left to relay for.
+    /// The host is gone: no box left to relay for.
     HostGone,
     /// The client detached.
     Detach,
@@ -149,7 +184,7 @@ pub(super) enum MainloopExitReason {
     ProcessExited,
     /// The daemon is shutting down.
     Shutdown,
-    /// The host shed this binding: its mailbox stopped taking session output
+    /// The host shed this binding: its mailbox stopped taking box output
     /// within [`OUTPUT_STALL_TIMEOUT`].
     Shed,
 }
@@ -308,7 +343,7 @@ impl TeardownCause {
     /// - the shell did not exit under its own control. This arrives as that
     ///   same expected `EIO`, so the prompt's "Session shell process exited"
     ///   is indistinguishable from the user having typed `exit` — the one case
-    ///   where a killed session silently impersonates a clean one.
+    ///   where a killed box silently impersonates a clean one.
     pub(super) fn notices(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(e) = self
@@ -375,7 +410,7 @@ pub(super) fn pty_err_log_level(op: PtyOp, e: &std::io::Error) -> tracing::Level
 ///
 /// Info when a `read(2)` on the master failed with [`EIO_ON_EXIT`] (the one
 /// failure [`pty_err_log_level`] logs at debug) and the reap found an exit
-/// the process made on its own: the ordinary end of a session. A warning
+/// the process made on its own: the ordinary end of a box. A warning
 /// when the error was anything else, a write or a readiness wait that failed
 /// with `EIO` included, when the process ended on a signal or a container
 /// failure, or when the reap failed and there is no account.
@@ -600,7 +635,7 @@ impl Binding {
         // analysis stalls without that correlation.
         // The session name rides the span too: the channel id correlates these
         // lines with the connection's `accepted connection`/`closed` pair, but
-        // only the name says *which* session an operator's report is about.
+        // only the name says *which* box an operator's report is about.
         //
         // A root of its own, linked to whatever spawned it (the host loop, or
         // the request that launched the host): a binding lives as long as
@@ -723,7 +758,7 @@ impl Binding {
                 // started: a rename that lands mid-dialog takes effect for
                 // what follows it, not for a line already on the screen.
                 let dialog_name = self.name.clone();
-                // The session output that arrives while the human thinks,
+                // The box output that arrives while the human thinks,
                 // parked — see the drain below — and flushed once the
                 // terminal is the relay's again.
                 let mut held: Vec<u8> = Vec::new();
@@ -821,7 +856,7 @@ impl Binding {
                                         farewell = Some(Farewell::BoxEnded(end, unwind_codes));
                                         break;
                                     }
-                                    // The host is gone: no session left to
+                                    // The host is gone: no box left to
                                     // publish for, and nobody to answer for.
                                     None => break,
                                 }
@@ -1041,7 +1076,7 @@ impl Binding {
         // `on_detach` hooks. `HostGone` leaves no session to detach from,
         // and a shell exit resolved as "delete" flows into destruction,
         // which runs its own hooks instead.
-        let session_outlives_us = match exit_reason {
+        let box_outlives_us = match exit_reason {
             MainloopExitReason::HostGone => false,
             // BOX-038: the entrypoint returned, and the daemon ends the box
             // whether or not a client is attached. Nothing is left to keep
@@ -1065,7 +1100,7 @@ impl Binding {
                     &mut w,
                 )
                 .await;
-                // Closes the loop on a vanished session: whether the record is
+                // Closes the loop on a vanished box: whether the record is
                 // still there afterwards is decided here, and a `Kept` can come
                 // from an explicit choice, a cancel, or a failed delete.
                 tracing::info!(?disposition, "shell-exit prompt answered");
@@ -1114,7 +1149,7 @@ impl Binding {
         // shell is already gone, which is what ended the sandbox — so the
         // actor mints a host for it exactly as activation does. Awaited, so
         // the hooks are not racing this binding's teardown.
-        if session_outlives_us && let Some(control) = self.control.as_ref() {
+        if box_outlives_us && let Some(control) = self.control.as_ref() {
             control.detached().await;
         }
 
@@ -1362,7 +1397,7 @@ impl Binding {
         archives_dir: &std::path::Path,
         name: &str,
         holds_host_row: bool,
-        mut r: R,
+        r: R,
         mut w: W,
     ) -> ExitDisposition
     where
@@ -1374,50 +1409,14 @@ impl Binding {
         // to see where they wanted to go from here.
         let _ = w.write_all(b"\r\n").await;
 
-        // Lead with what a "delete" would lose. An unavailable delta (no
-        // baseline, or the re-walk failed) renders the plain prompt — the
-        // exit path never blocks on change detection.
-        let changed = match delta {
-            Some(delta) => delta.changed_files().await,
-            None => None,
+        // Lead with what a "delete" would lose, read as `min box rm` reads
+        // it (#4309): changed files and commits that no remote has. A box
+        // with no baseline, or whose check failed, is treated as holding
+        // work, as `min box rm` refuses it.
+        let at_risk = match delta {
+            Some(delta) => delta.at_risk().await,
+            None => minimald_rpc::SessionDeltaResponse::Unavailable,
         };
-        let mut delete_item = "Delete, all in-session files permanently deleted".to_string();
-        match &changed {
-            Some(rows) if rows.is_empty() => {
-                let _ = w
-                    .write_all(format!("{SHELL_EXIT_NO_CHANGES}\r\n\r\n").as_bytes())
-                    .await;
-                delete_item.push_str(" — nothing will be lost");
-            }
-            Some(rows) => {
-                let n = rows.len();
-                let plural = if n == 1 { "" } else { "s" };
-                let _ = w
-                    .write_all(format!("{n} file{plural} changed since activation:\r\n").as_bytes())
-                    .await;
-                for row in rows.iter().take(DELTA_ROWS_SHOWN) {
-                    let _ = w.write_all(format!("  {row}\r\n").as_bytes()).await;
-                }
-                if n > DELTA_ROWS_SHOWN {
-                    let _ = w
-                        .write_all(
-                            format!("  ... and {} more\r\n", n - DELTA_ROWS_SHOWN).as_bytes(),
-                        )
-                        .await;
-                }
-                let _ = w.write_all(b"\r\n").await;
-            }
-            None => {}
-        }
-        // What each rendered item does. The save lane only exists when the
-        // delta is known non-empty, so selections are mapped through this
-        // list rather than through fixed indices.
-        enum ExitChoice {
-            Keep,
-            SaveThenDelete,
-            Delete,
-        }
-
         // A registered box's host-side row ends with its shell (NET-138); the
         // client resumes it before the next attach or exec, so the Keep item
         // says the registration comes back rather than that nothing does.
@@ -1426,65 +1425,22 @@ impl Binding {
         } else {
             SHELL_EXIT_KEEP
         };
-        let mut items = vec![keep_item.to_string()];
-        let mut choices = vec![ExitChoice::Keep];
         // Destination for the save-then-delete lane, fixed while the prompt
         // is up so the rendered path is the path written — including across
         // a failed-write re-render.
-        let archive_dest = matches!(&changed, Some(rows) if !rows.is_empty()).then(|| {
-            archives_dir.join(format!(
-                "{}-{}.tar.zst",
-                name,
-                chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
-            ))
-        });
-        if let Some(dest) = &archive_dest {
-            items.push(format!("Save changes to {}, then delete", dest.display()));
-            choices.push(ExitChoice::SaveThenDelete);
+        let archive_dest = archives_dir.join(format!(
+            "{}-{}.tar.zst",
+            name,
+            chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+        ));
+        let plan = exit_prompt_plan(&at_risk, name, keep_item, &archive_dest);
+        for line in &plan.lines {
+            let _ = w.write_all(format!("{line}\r\n").as_bytes()).await;
         }
-        items.push(delete_item);
-        choices.push(ExitChoice::Delete);
-
-        let select = async_dialog::Select::new()
-            .with_prompt(SHELL_EXIT_PROMPT)
-            .items(items);
-        // Loops only while a save attempt fails: the session is left
-        // intact and the prompt re-renders so the user can still pick keep
-        // or delete explicitly. Cancel/EOF always exits as a keep, so the
-        // exit path can never block permanently.
-        let delete = loop {
-            match select.interact(&mut r, &mut w).await {
-                Ok(Selection::At(i)) => match choices[i] {
-                    // User selected detach, keep going to disconnect
-                    ExitChoice::Keep => break false,
-                    ExitChoice::Delete => break true,
-                    // Delete only ever follows a confirmed save: a failed
-                    // archive write keeps the session and re-prompts.
-                    ExitChoice::SaveThenDelete => {
-                        let dest = archive_dest
-                            .as_ref()
-                            .expect("save lane is only rendered with a destination");
-                        match Self::save_changes(delta, dest, &mut w).await {
-                            Ok(()) => break true,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "saving session changes failed");
-                                let _ = w
-                                    .write_all(
-                                        format!("Failed to save changes: {e}\r\n\r\n").as_bytes(),
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
-                },
-                // User cancelled selection, safest option is to detach
-                Ok(Selection::Cancelled) => break false,
-                Err(e) => {
-                    tracing::warn!(error = %e, "session-exit prompt failed");
-                    break false;
-                }
-            }
-        };
+        if !plan.lines.is_empty() {
+            let _ = w.write_all(b"\r\n").await;
+        }
+        let delete = Self::chosen_delete(plan, delta, &archive_dest, r, &mut w).await;
         // User selected delete (directly or via a confirmed save): ask the
         // manager to tear the whole session down (kill the host, remove the
         // on-disk record) before we close the channel. Awaiting is
@@ -1515,6 +1471,245 @@ impl Binding {
         // failed delete, or a delete with nothing wired to carry it out.
         ExitDisposition::Kept
     }
+
+    /// Shows `plan`'s question and items, and answers whether the box is to
+    /// be deleted: a Delete, a confirmed one, or a save that succeeded to
+    /// `archive_dest`. Keep, a cancel, a no to a confirmation, and a dialog
+    /// that failed all keep the box.
+    pub(super) async fn chosen_delete<R, W>(
+        plan: ExitPromptPlan,
+        delta: Option<&Arc<DeltaSource>>,
+        archive_dest: &std::path::Path,
+        mut r: R,
+        mut w: W,
+    ) -> bool
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let (items, choices): (Vec<String>, Vec<ExitChoice>) = plan.items.into_iter().unzip();
+
+        let select = async_dialog::Select::new()
+            .with_prompt(SHELL_EXIT_PROMPT)
+            .items(items);
+        // Loops only while a save attempt fails: the session is left
+        // intact and the prompt re-renders so the user can still pick keep
+        // or delete explicitly. Cancel/EOF always exits as a keep, so the
+        // exit path can never block permanently.
+        loop {
+            match select.interact(&mut r, &mut w).await {
+                Ok(Selection::At(i)) => match choices[i] {
+                    // User selected detach, keep going to disconnect
+                    ExitChoice::Keep => break false,
+                    ExitChoice::Delete => break true,
+                    // A box with work this prompt cannot save asks again,
+                    // with keeping it first: Enter keeps, and only an
+                    // explicit yes deletes (#4309).
+                    ExitChoice::ConfirmThenDelete(question) => {
+                        let confirm =
+                            async_dialog::Select::new()
+                                .with_prompt(question)
+                                .items(vec![
+                                    SHELL_EXIT_CONFIRM_KEEP.to_owned(),
+                                    SHELL_EXIT_CONFIRM_DELETE.to_owned(),
+                                ]);
+                        match confirm.interact(&mut r, &mut w).await {
+                            Ok(Selection::At(1)) => break true,
+                            Ok(_) => break false,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "session-exit confirmation failed");
+                                break false;
+                            }
+                        }
+                    }
+                    // Delete only ever follows a confirmed save: a failed
+                    // archive write keeps the session and re-prompts.
+                    ExitChoice::SaveThenDelete => {
+                        match Self::save_changes(delta, archive_dest, &mut w).await {
+                            Ok(()) => break true,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "saving session changes failed");
+                                let _ = w
+                                    .write_all(
+                                        format!("Failed to save changes: {e}\r\n\r\n").as_bytes(),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                },
+                // User cancelled selection, safest option is to detach
+                Ok(Selection::Cancelled) => break false,
+                Err(e) => {
+                    tracing::warn!(error = %e, "session-exit prompt failed");
+                    break false;
+                }
+            }
+        }
+    }
+}
+
+/// What a shell-exit prompt item does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExitChoice {
+    /// Leave the box and its files.
+    Keep,
+    /// Save the changed files to the archive, then delete the box.
+    SaveThenDelete,
+    /// Delete the box.
+    Delete,
+    /// Ask this question, with keeping the box first, and delete the box
+    /// only on an explicit yes: the box holds work that the prompt lists
+    /// or could not check, and cannot save.
+    ConfirmThenDelete(&'static str),
+}
+
+/// What the shell-exit prompt shows above its question, and the items it
+/// offers, in order, with what each does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExitPromptPlan {
+    /// The lines above the question, without line ends.
+    pub(super) lines: Vec<String>,
+    /// Each item's text and what it does. Keep is first, so Enter keeps.
+    pub(super) items: Vec<(String, ExitChoice)>,
+}
+
+/// The shell-exit prompt for box `name`, whose work reads `at_risk` (#4309).
+/// A box that holds nothing a removal deletes says so, and its Delete says
+/// nothing is lost. A box with changed files lists them and offers to save
+/// them to `archive_dest` first. A box that holds commits that no remote
+/// has lists them, as `min box rm` does, and offers no save: the save writes
+/// files, not commits. Its Delete says the listed work is lost, and asks
+/// again before it deletes, as `min box rm` refuses the box without
+/// `--force`. A box whose work could not be checked says so, and its Delete
+/// asks again the same way. Keep stays first in every case, and is
+/// `keep_item`.
+pub(super) fn exit_prompt_plan(
+    at_risk: &minimald_rpc::SessionDeltaResponse,
+    name: &str,
+    keep_item: &str,
+    archive_dest: &std::path::Path,
+) -> ExitPromptPlan {
+    use minimald_rpc::SessionDeltaResponse as R;
+    let mut lines = Vec::new();
+    let mut items = vec![(keep_item.to_owned(), ExitChoice::Keep)];
+    if at_risk.nothing_at_risk() {
+        lines.push(SHELL_EXIT_NO_CHANGES.to_owned());
+        items.push((SHELL_EXIT_DELETE_CLEAN.to_owned(), ExitChoice::Delete));
+        return ExitPromptPlan { lines, items };
+    }
+    match at_risk {
+        R::ChangedSinceActivation { rows } => {
+            push_changed_files(rows, &mut lines);
+            items.push((
+                format!("Save changes to {}, then delete", archive_dest.display()),
+                ExitChoice::SaveThenDelete,
+            ));
+            items.push((SHELL_EXIT_DELETE.to_owned(), ExitChoice::Delete));
+        }
+        R::ChangedWithCommits {
+            rows,
+            unpushed_commits,
+            commits,
+        } => {
+            if !rows.is_empty() {
+                push_changed_files(rows, &mut lines);
+            }
+            push_commits(*unpushed_commits, commits, &mut lines);
+            items.push((
+                SHELL_EXIT_DELETE_LOSING.to_owned(),
+                ExitChoice::ConfirmThenDelete(SHELL_EXIT_CONFIRM_LOSING),
+            ));
+        }
+        R::Vcs {
+            uncommitted,
+            unpushed_commits,
+            commits,
+        } => {
+            if !uncommitted.is_empty() {
+                push_changed_files(uncommitted, &mut lines);
+            }
+            if *unpushed_commits > 0 {
+                push_commits(*unpushed_commits, commits, &mut lines);
+            }
+            items.push((
+                SHELL_EXIT_DELETE_LOSING.to_owned(),
+                ExitChoice::ConfirmThenDelete(SHELL_EXIT_CONFIRM_LOSING),
+            ));
+        }
+        R::Unchecked { path, error } => {
+            lines.push(format!(
+                "The files of {} could not be checked for changes. Checking {} failed: {}.",
+                escape_controls(name),
+                escape_controls(path),
+                escape_controls(error.trim_end_matches('.')),
+            ));
+            items.push((
+                SHELL_EXIT_DELETE_UNCHECKED.to_owned(),
+                ExitChoice::ConfirmThenDelete(SHELL_EXIT_CONFIRM_UNCHECKED),
+            ));
+        }
+        R::Unavailable => {
+            lines.push(format!(
+                "The files of {} could not be checked for changes.",
+                escape_controls(name)
+            ));
+            items.push((
+                SHELL_EXIT_DELETE_UNCHECKED.to_owned(),
+                ExitChoice::ConfirmThenDelete(SHELL_EXIT_CONFIRM_UNCHECKED),
+            ));
+        }
+    }
+    ExitPromptPlan { lines, items }
+}
+
+/// The changed-files lines: a count, then at most [`DELTA_ROWS_SHOWN`]
+/// rows, and how many more.
+fn push_changed_files(rows: &[String], lines: &mut Vec<String>) {
+    let n = rows.len();
+    let plural = if n == 1 { "" } else { "s" };
+    lines.push(format!("{n} file{plural} changed since activation:"));
+    for row in rows.iter().take(DELTA_ROWS_SHOWN) {
+        lines.push(format!("  {}", escape_controls(row)));
+    }
+    if n > DELTA_ROWS_SHOWN {
+        lines.push(format!("  ... and {} more", n - DELTA_ROWS_SHOWN));
+    }
+}
+
+/// The commits lines, as `min box rm` prints them: a count, then the
+/// subjects the check named, and how many more it counted.
+fn push_commits(count: u64, subjects: &[String], lines: &mut Vec<String>) {
+    let s = if count == 1 { "" } else { "s" };
+    if subjects.is_empty() {
+        lines.push(format!("{count} commit{s} not pushed to any remote"));
+        return;
+    }
+    lines.push(format!("{count} commit{s} not pushed to any remote:"));
+    let shown = subjects.iter().take(DELTA_ROWS_SHOWN);
+    let named = shown.len() as u64;
+    for subject in shown {
+        lines.push(format!("  {}", escape_controls(subject)));
+    }
+    if count > named {
+        lines.push(format!("  ... and {} more", count - named));
+    }
+}
+
+/// `text` with each control character written as its escape, so a file
+/// name or a commit subject from the box cannot move the cursor of the
+/// terminal the prompt is drawn on.
+fn escape_controls(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let escaped: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            escaped
+        })
+        .collect()
 }
 
 /// What the shell-exit prompt settled on, which decides whether the session
@@ -1523,6 +1718,6 @@ impl Binding {
 pub(super) enum ExitDisposition {
     /// The session survives the shell that exited.
     Kept,
-    /// The session was torn down, running its `on_destroy` hooks on the way.
+    /// The box was torn down, running its `on_destroy` hooks on the way.
     Destroyed,
 }

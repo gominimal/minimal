@@ -44,7 +44,7 @@ impl AttrsProbe {
     }
 }
 
-/// The handle to the session.
+/// The handle to the box.
 #[derive(Debug, Clone)]
 pub struct BoxHandle(
     pub(super) crate::traced::Sender<BoxMessage>,
@@ -54,7 +54,7 @@ pub struct BoxHandle(
 );
 
 impl BoxHandle {
-    /// Returns a non-owning handle to this session.
+    /// Returns a non-owning handle to this box.
     #[must_use]
     pub fn downgrade(&self) -> WeakBoxHandle {
         WeakBoxHandle(
@@ -65,7 +65,7 @@ impl BoxHandle {
         )
     }
 
-    /// Whether this session is being destroyed.
+    /// Whether this box is being destroyed.
     ///
     /// The destroy sets this after its hooks run. It sets it before it
     /// stops the host. So a command that the destroy ends can see why.
@@ -74,17 +74,17 @@ impl BoxHandle {
         self.1.is_cancelled()
     }
 
-    /// A token that is cancelled when this session's destroy starts, at
+    /// A token that is cancelled when this box's destroy starts, at
     /// the same point [`Self::is_destroying`] becomes true.
     ///
     /// The token is a child token. Cancelling it does not destroy the
-    /// session.
+    /// box.
     #[must_use]
     pub fn destroy_signal(&self) -> CancellationToken {
         self.1.child_token()
     }
 
-    /// The session's composition, if it has one. See
+    /// The box's composition, if it has one. See
     /// [`BoxMessage::GetComposition`].
     pub async fn composition(&self) -> Result<Option<Arc<Composition>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
@@ -94,7 +94,7 @@ impl BoxHandle {
         })
     }
 
-    /// Handle to the per-session patches-upload lock, owned by the session
+    /// Handle to the per-session patches-upload lock, owned by the box
     /// actor.
     ///
     /// Workspace patches are accumulated in a fixed per-session directory,
@@ -234,7 +234,7 @@ impl BoxHandle {
         })?
     }
 
-    /// Returns paths on the daemon backing various internals of the session.
+    /// Returns paths on the daemon backing various internals of the box.
     /// A dead actor (self-terminated abort/failed-verdict/create-failure, or
     /// mid-teardown) maps to `NotConnected` — callers race actor death.
     pub async fn paths(&self) -> Result<BoxPaths, std::io::Error> {
@@ -245,11 +245,11 @@ impl BoxHandle {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
         })
     }
-    /// Returns the host attributes of the running session, if any: `None`
-    /// for a session without a host, a dead host, or a host that misses
+    /// Returns the host attributes of the running box, if any: `None`
+    /// for a box without a host, a dead host, or a host that misses
     /// [`HOST_PROBE_TIMEOUT`]. Read through the host slot, not the actor's
     /// mailbox (see [`HostSlot`]): the manager polls this for every running
-    /// session on each listing, and an actor parked in a long message held
+    /// box on each listing, and an actor parked in a long message held
     /// every `min ls` for the probe's full deadline (710d: 2 s per call
     /// through a stalled clone, on every distro).
     pub async fn get_attrs(&self) -> Option<HostAttrs> {
@@ -338,7 +338,7 @@ impl BoxHandle {
 
     /// Runs this session's `on_detach` hooks, awaiting them so a departing
     /// binding doesn't race its own teardown. A dead actor means there is
-    /// no session to run them against, which is not an error worth raising
+    /// no box to run them against, which is not an error worth raising
     /// on a path whose whole job is leaving.
     pub async fn run_detach_hooks(&self) {
         let (send, recv) = oneshot::channel();
@@ -347,7 +347,7 @@ impl BoxHandle {
         let _ = recv.await;
     }
 
-    /// Returns a minimal context initialized on this sessions' worktree.
+    /// Returns a minimal context initialized on this boxes' worktree.
     pub async fn context(&self) -> Result<mctx::Context, String> {
         let (send, recv) = oneshot::channel();
         // Ignore send errors - the recv will also fail.
@@ -359,13 +359,13 @@ impl BoxHandle {
     /// The spec hash of every package this session's project needs: its tasks,
     /// its stack, and its `[session]` block.
     ///
-    /// Resolved through this session's own workspace context, so the answer
+    /// Resolved through this box's own workspace context, so the answer
     /// reflects the `minimal.toml` currently in its worktree. Spec hashes
     /// rather than `BuildSpecRef`s because a ref only means something against
     /// the graph it was resolved in — see [`mctx::Context::needed_packages`].
     ///
     /// Runs off the actor: the resolve is nickel evaluation plus a graph
-    /// build, which has no business sitting in the session's mainloop, so it
+    /// build, which has no business sitting in the box's mainloop, so it
     /// goes to the blocking pool like every other graph build in the daemon.
     pub async fn needed_packages(&self) -> Result<HashSet<SpecHash>, String> {
         let mut ctx = self.context().await?;
@@ -429,7 +429,7 @@ impl BoxHandle {
         }
     }
 
-    /// Tells the session's actor it took a shared-address port over
+    /// Tells the box's actor it took a shared-address port over
     /// (NET-129), so it binds the port's forward if its box is running. Not
     /// answered: a box that is gone, stopped or no longer the holder binds
     /// nothing, and the port is bound at the holder's next attach.
@@ -445,7 +445,7 @@ impl BoxHandle {
             .await;
     }
 
-    /// Tells the session's actor its publish moved from `from` to `to`
+    /// Tells the box's actor its publish moved from `from` to `to`
     /// (#2748), so it binds `ports`, the declared ports it holds at `to`,
     /// unbinds their forwards at `from`, and moves the forwards its
     /// `min net expose` bound at `from`, if its box is running. Not
@@ -471,7 +471,7 @@ impl BoxHandle {
     /// human's answer, or its absence — sent by the task
     /// [`BoxActor::route_ask`] spawned, never by the actor itself. Keyed by the
     /// ask's [`AskId`] so the answer reaches the ask it answers. Best-effort
-    /// by shape: a session that has already stopped has answered its asks
+    /// by shape: a box that has already stopped has answered its asks
     /// fail-closed, so a message that does not land is the normal end of a
     /// late answer, not a loss.
     pub(crate) async fn ask_answered(&self, id: AskId, port: u16, answer: impl Into<AskEnd>) {
@@ -500,7 +500,7 @@ impl BoxHandle {
         )]
         let _ = self.0.send(BoxMessage::PeekPendingAsks(send)).await;
         // A dead actor has no asks parked, and `Vec`'s default says exactly
-        // that — which is also the truth about a session that stopped, since
+        // that — which is also the truth about a box that stopped, since
         // `stop_running` answered them all fail-closed first.
         recv.await.unwrap_or_default()
     }
@@ -632,7 +632,7 @@ impl BoxHandle {
     /// Promote a `Materializing` session to `Active`, gating on the
     /// patches-ready marker having been written by a completed
     /// `WorkspacePatchesTarZst` upload. Idempotent on already-Active
-    /// sessions. See [`BoxActor::finalize`] for the state-machine
+    /// boxes. See [`BoxActor::finalize`] for the state-machine
     /// contract.
     pub(crate) async fn finalize(
         &self,
@@ -694,7 +694,7 @@ impl BoxHandle {
         release
     }
 
-    /// Test-only: waits until `n` messages are queued in this session's
+    /// Test-only: waits until `n` messages are queued in this box's
     /// mailbox, behind the one being handled.
     #[cfg(test)]
     pub(crate) async fn until_queued(&self, n: usize) {
@@ -707,7 +707,7 @@ impl BoxHandle {
         .unwrap_or_else(|_| panic!("{n} messages never queued in the session's mailbox"));
     }
 
-    /// Test-only: turn on the finalize package check for this session,
+    /// Test-only: turn on the finalize package check for this box,
     /// bounded by `deadline` (see [`BoxMessage::CheckPackagesAtFinalize`]
     /// and [`PACKAGE_CHECK_DEADLINE`]).
     #[cfg(test)]
@@ -750,7 +750,7 @@ impl BoxHandle {
         recv.await.ok().flatten()
     }
 
-    /// Renames the session: the actor persists the new name through its
+    /// Renames the box: the actor persists the new name through its
     /// record handle (name collision → `AlreadyExists`) and relinks its PTask
     /// hostname. A dead actor maps to `NotConnected`.
     pub(crate) async fn rename(&self, new_name: String) -> Result<(), std::io::Error> {
@@ -802,8 +802,8 @@ impl BoxHandle {
         recv.await.unwrap_or(Ok(Some(Vec::new())))
     }
 
-    /// This session's host, launching one with nothing bound to it if the
-    /// session has none running.
+    /// This box's host, launching one with nothing bound to it if the
+    /// box has none running.
     ///
     /// For callers that need the session's *sandbox* rather than its terminal —
     /// an SSH exec request runs its command inside the sandbox, which means the
@@ -811,7 +811,7 @@ impl BoxHandle {
     ///
     /// # Errors
     ///
-    /// [`AttachError::SessionPending`] on a session that is not yet `Active`,
+    /// [`AttachError::BoxPending`] on a session that is not yet `Active`,
     /// and [`AttachError::SpawnFailed`] if the host cannot be launched or the
     /// session actor is gone.
     pub async fn ensure_host(
@@ -832,15 +832,15 @@ impl BoxHandle {
         }
     }
 
-    /// Registers a forward relay with the session it forwards for, so the
-    /// session aborts it at teardown.
+    /// Registers a forward relay with the box it forwards for, so the
+    /// box aborts it at teardown.
     ///
-    /// Best-effort by design: a send error means the session actor is
+    /// Best-effort by design: a send error means the box actor is
     /// already gone, in which case the relay is about to learn the same
-    /// thing its client does — there is no session to outlive. The
+    /// thing its client does — there is no box to outlive. The
     /// connection layer ignores the outcome.
     pub async fn track_forward(&self, forward: tokio::task::AbortHandle) {
-        // Ignore send errors - a session that is gone has nothing left to
+        // Ignore send errors - a box that is gone has nothing left to
         // track, and the forward ends with it.
         let _ = self.0.send(BoxMessage::TrackForward(forward)).await;
     }
@@ -889,7 +889,7 @@ pub struct WeakBoxHandle(
 );
 
 impl WeakBoxHandle {
-    /// Promotes to a strong [`BoxHandle`], or `None` if the session actor
+    /// Promotes to a strong [`BoxHandle`], or `None` if the box actor
     /// has already shut down (all strong senders dropped).
     #[must_use]
     pub fn upgrade(&self) -> Option<BoxHandle> {
@@ -924,7 +924,7 @@ impl WeakBoxHandle {
     /// past them — the dead-actor path no live actor can be made to take on
     /// demand. Test-only: lets the env channel's tests drive the typed
     /// failures [`BoxHandle::expose_dynamic`] hands back, without
-    /// standing up a session whose publish genuinely fails. The stand-in
+    /// standing up a box whose publish genuinely fails. The stand-in
     /// keeps its strong sender alive for the test's runtime, so `upgrade()`
     /// holds; only messages it answers reach a reply.
     #[cfg(test)]
