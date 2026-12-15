@@ -3444,6 +3444,10 @@ impl<C: Channel> Sandbox<C> {
     /// first invocation gets a stdin pipe when [`RunOptions::stdin`] is set,
     /// and the slot gets that pipe once the process runs. The later
     /// invocations get no stdin.
+    ///
+    /// A sandbox whose config names the box launcher
+    /// ([`config::Config::launcher`]) runs them through
+    /// [`Self::run_launched`] instead.
     #[cfg(target_os = "linux")]
     pub async fn run_with_cancel<W1, W2>(
         &mut self,
@@ -3456,6 +3460,11 @@ impl<C: Channel> Sandbox<C> {
         W1: tokio::io::AsyncWrite + Unpin + Send,
         W2: tokio::io::AsyncWrite + Unpin + Send,
     {
+        if self.config.launcher == config::BoxLauncherChoice::Boxlaunch {
+            return self
+                .run_launched(invocations, stdout_writer, stderr_writer, options)
+                .await;
+        }
         let RunOptions {
             cancel,
             current_dir,

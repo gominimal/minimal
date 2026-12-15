@@ -400,6 +400,75 @@ impl ClassifierLeaf {
     }
 }
 
+/// The environment variable that picks the launcher.
+pub const BOX_LAUNCHER_ENV: &str = "MINIMALD_BOX_LAUNCHER";
+
+/// Which launcher runs a box's first process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoxLauncherChoice {
+    /// hakoniwa, as every box has launched until now.
+    #[default]
+    Hakoniwa,
+    /// Our own launcher (`boxlaunch`), for the boxes it launches as hakoniwa
+    /// does; any other is refused by name.
+    Boxlaunch,
+}
+
+impl BoxLauncherChoice {
+    /// The choice a value of [`BOX_LAUNCHER_ENV`] names.
+    ///
+    /// # Errors
+    ///
+    /// A value that names no launcher: a typo must not run every box
+    /// through hakoniwa while the person believes otherwise.
+    pub fn from_env_value(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("" | "hakoniwa") => Ok(Self::Hakoniwa),
+            Some("boxlaunch") => Ok(Self::Boxlaunch),
+            Some(other) => Err(format!(
+                "{BOX_LAUNCHER_ENV}={other:?} names no box launcher: use \"boxlaunch\", or \
+                 \"hakoniwa\" (the default)"
+            )),
+        }
+    }
+
+    /// The word for logs.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Hakoniwa => "hakoniwa",
+            Self::Boxlaunch => "boxlaunch",
+        }
+    }
+}
+
+/// The process's choice, read once at its start.
+static CHOSEN: std::sync::OnceLock<BoxLauncherChoice> = std::sync::OnceLock::new();
+
+/// Reads [`BOX_LAUNCHER_ENV`] once, for the process's life, and returns the
+/// choice. A later call returns the first choice.
+///
+/// # Errors
+///
+/// A value that names no launcher ([`BoxLauncherChoice::from_env_value`]).
+pub fn init_box_launcher_from_env() -> Result<BoxLauncherChoice, String> {
+    if let Some(chosen) = CHOSEN.get() {
+        return Ok(*chosen);
+    }
+    let value = std::env::var(BOX_LAUNCHER_ENV).ok();
+    let choice = BoxLauncherChoice::from_env_value(value.as_deref())?;
+    Ok(*CHOSEN.get_or_init(|| choice))
+}
+
+/// The process's choice, read from [`BOX_LAUNCHER_ENV`] at the first call
+/// where [`init_box_launcher_from_env`] has not read it. Every [`Config`]
+/// starts with it. A value that names no launcher reads as hakoniwa here,
+/// and [`Config::build`] refuses to build a sandbox under it.
+#[must_use]
+pub fn chosen_box_launcher() -> BoxLauncherChoice {
+    init_box_launcher_from_env().unwrap_or_default()
+}
+
 /// Describes the setup of a sandbox.
 #[derive(Debug)]
 pub struct Config {
@@ -491,6 +560,11 @@ pub struct Config {
     /// refuses to map the box onto the daemon's own ids.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) id_slot: Option<IdSlot>,
+
+    /// Which launcher a run of this sandbox starts its boxes with
+    /// ([`Sandbox::run_with_cancel`](crate::Sandbox::run_with_cancel)): the
+    /// process's choice, unless [`Self::with_launcher`] set another.
+    pub launcher: BoxLauncherChoice,
 }
 
 /// A daemon's slot for one box, and what keeps the slot that box's alone:
@@ -747,7 +821,15 @@ impl Config {
             classifier_leaf: None,
             force_cover_fallback: false,
             id_slot: None,
+            launcher: chosen_box_launcher(),
         }
+    }
+
+    /// Sets the launcher a run of this sandbox starts its boxes with.
+    #[must_use]
+    pub fn with_launcher(mut self, launcher: BoxLauncherChoice) -> Self {
+        self.launcher = launcher;
+        self
     }
 
     /// Configures the sandbox to use the given directory for `/state`.
@@ -962,6 +1044,15 @@ impl Config {
         base_dir: P,
         channel: C,
     ) -> Result<Sandbox<C>, Error> {
+        // A value of the variable that names no launcher builds no sandbox.
+        init_box_launcher_from_env().map_err(|e| {
+            Error::IO(
+                "reading the box launcher's choice",
+                PathBuf::new(),
+                std::io::Error::other(e),
+            )
+        })?;
+
         // Make sure the parent directory exists
         fs::create_dir_all(base_dir.as_ref()).map_err(|e| {
             Error::IO(

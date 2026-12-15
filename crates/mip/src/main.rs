@@ -202,7 +202,12 @@ async fn main() -> Result<(), Error> {
 
     let cli = Cli::parse();
 
-    let result = run_cli(cli).await;
+    // `MINIMALD_BOX_LAUNCHER`, read once: a value that names no launcher
+    // stops here.
+    let result = match sandbox::config::init_box_launcher_from_env() {
+        Ok(_) => run_cli(cli).await,
+        Err(e) => Err(Error::Other(anyhow!(e))),
+    };
 
     if let Err(e) = result {
         e.report_to_stderr();

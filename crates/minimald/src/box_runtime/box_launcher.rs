@@ -1,7 +1,7 @@
 //! The box launcher switch: which launcher runs a box's first process.
 //!
 //! `MINIMALD_BOX_LAUNCHER` is read once, when the daemon starts
-//! ([`init_box_launcher_from_env`]). Unset, empty or `hakoniwa`, every box
+//! ([`init_box_launcher_from_env`], the sandbox layer's). Unset, empty or `hakoniwa`, every box
 //! launches through hakoniwa as it always has. `boxlaunch` runs the first
 //! slice through our own launcher (`boxlaunch`, planned by
 //! `sandbox::launch_plan`): an argv entrypoint on pipes, or the login shell
@@ -30,7 +30,6 @@
 use super::*;
 
 use std::process::ExitStatus;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use boxplan::status::Launch;
@@ -40,72 +39,8 @@ use boxplan::status::Launch;
 /// not read by then is read at the box's end.
 const PROGRAM_START_GRACE: Duration = Duration::from_millis(250);
 
-/// The environment variable that picks the launcher.
-pub const BOX_LAUNCHER_ENV: &str = "MINIMALD_BOX_LAUNCHER";
-
-/// Which launcher runs a box's first process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BoxLauncherChoice {
-    /// hakoniwa, as every box has launched until now.
-    #[default]
-    Hakoniwa,
-    /// Our own launcher, for the first slice only.
-    Boxlaunch,
-}
-
-impl BoxLauncherChoice {
-    /// The choice a value of [`BOX_LAUNCHER_ENV`] names.
-    ///
-    /// # Errors
-    ///
-    /// A value that names no launcher: a typo must not run every box
-    /// through hakoniwa while the person believes otherwise.
-    pub fn from_env_value(value: Option<&str>) -> Result<Self, String> {
-        match value.map(str::trim) {
-            None | Some("" | "hakoniwa") => Ok(Self::Hakoniwa),
-            Some("boxlaunch") => Ok(Self::Boxlaunch),
-            Some(other) => Err(format!(
-                "{BOX_LAUNCHER_ENV}={other:?} names no box launcher: use \"boxlaunch\", or \
-                 \"hakoniwa\" (the default)"
-            )),
-        }
-    }
-
-    /// The word for logs.
-    #[must_use]
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Hakoniwa => "hakoniwa",
-            Self::Boxlaunch => "boxlaunch",
-        }
-    }
-}
-
-/// The daemon's choice, read once at its start.
-static CHOSEN: OnceLock<BoxLauncherChoice> = OnceLock::new();
-
-/// Reads [`BOX_LAUNCHER_ENV`] once, for the daemon's life, and returns the
-/// choice. A later call returns the first choice.
-///
-/// # Errors
-///
-/// A value that names no launcher ([`BoxLauncherChoice::from_env_value`]).
-pub fn init_box_launcher_from_env() -> Result<BoxLauncherChoice, String> {
-    if let Some(chosen) = CHOSEN.get() {
-        return Ok(*chosen);
-    }
-    let value = std::env::var(BOX_LAUNCHER_ENV).ok();
-    let choice = BoxLauncherChoice::from_env_value(value.as_deref())?;
-    Ok(*CHOSEN.get_or_init(|| choice))
-}
-
-/// The daemon's choice; hakoniwa where nothing chose (a test, a tool).
-/// Read by the production launcher and by a task run's invocations; a test
-/// of the launcher poses the choice on the launcher it builds.
-#[must_use]
-pub(crate) fn chosen_box_launcher() -> BoxLauncherChoice {
-    CHOSEN.get().copied().unwrap_or_default()
-}
+pub(crate) use sandbox::config::chosen_box_launcher;
+pub use sandbox::config::{BOX_LAUNCHER_ENV, BoxLauncherChoice, init_box_launcher_from_env};
 
 /// A refusal of the sandbox's plan, which names its feature itself, with
 /// the word that the switch is on.

@@ -4879,14 +4879,34 @@ int main(int argc, char **argv) {
         hooked: usize,
     }
 
+    /// Which run a test asks of its sandbox.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Through {
+        /// [`Sandbox::run_with_cancel`], of a sandbox that names no launcher.
+        Hakoniwa,
+        /// [`Sandbox::run_launched`].
+        Launcher,
+        /// [`Sandbox::run_with_cancel`], of a sandbox whose config names the
+        /// box launcher.
+        Chosen,
+    }
+
     /// Runs the probe twice in a sandbox of its own, through the box
     /// launcher's run or hakoniwa's: once to pass, with a line on its stdin,
     /// then once to exit 3.
-    async fn run_twice(base_dir: &Path, rootfs: &Path, launcher: bool) -> Ran {
+    async fn run_twice(base_dir: &Path, rootfs: &Path, through: Through) -> Ran {
         use std::io::Write as _;
 
         let home = tempfile::tempdir_in(base_dir).unwrap();
-        let mut sandbox = launchable("run-e2e")
+        let config = match through {
+            Through::Chosen => {
+                launchable("run-e2e").with_launcher(crate::config::BoxLauncherChoice::Boxlaunch)
+            }
+            Through::Hakoniwa | Through::Launcher => {
+                launchable("run-e2e").with_launcher(crate::config::BoxLauncherChoice::Hakoniwa)
+            }
+        };
+        let mut sandbox = config
             .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs.to_path_buf())))
             .with_dns(false)
             .with_hostname("runbox")
@@ -4911,7 +4931,7 @@ int main(int argc, char **argv) {
         };
         let invocations = vec![invocation(&["ok", "arg1"]), invocation(&[])];
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let result = if launcher {
+        let result = if through == Through::Launcher {
             sandbox
                 .run_launched(invocations, Some(&mut out), Some(&mut err), options)
                 .await
@@ -4947,8 +4967,8 @@ int main(int argc, char **argv) {
         else {
             return;
         };
-        let hakoniwa = run_twice(&base_dir, &rootfs, false).await;
-        let launcher = run_twice(&base_dir, &rootfs, true).await;
+        let hakoniwa = run_twice(&base_dir, &rootfs, Through::Hakoniwa).await;
+        let launcher = run_twice(&base_dir, &rootfs, Through::Launcher).await;
 
         let failed = |ran: &Ran| match &ran.result {
             Err(Error::Execution(crate::error::ExecutionError::InvocationFailed {
@@ -5022,6 +5042,48 @@ int main(int argc, char **argv) {
         assert_eq!(
             (only_launcher.as_slice(), only_hakoniwa.as_slice()),
             (known_launcher.as_slice(), known_hakoniwa.as_slice()),
+        );
+    }
+
+    /// A sandbox whose config names the box launcher runs through it: the
+    /// one run path gives what [`Sandbox::run_launched`] gives, the reason
+    /// that names the program included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sandbox_that_names_the_box_launcher_runs_through_it() {
+        let name = "a_sandbox_that_names_the_box_launcher_runs_through_it";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let chosen = run_twice(&base_dir, &rootfs, Through::Chosen).await;
+        let launcher = run_twice(&base_dir, &rootfs, Through::Launcher).await;
+        match (&chosen.result, &launcher.result) {
+            (
+                Err(Error::Execution(crate::error::ExecutionError::InvocationFailed {
+                    idx: 1,
+                    code: 3,
+                    reason,
+                    ..
+                })),
+                Err(Error::Execution(crate::error::ExecutionError::InvocationFailed {
+                    reason: of_launcher,
+                    ..
+                })),
+            ) => {
+                assert_eq!(reason, "process(/usr/bin/probe) exited with code 3");
+                assert_eq!(reason, of_launcher);
+            }
+            other => panic!("the runs did not fail at an invocation: {other:?}"),
+        }
+        assert_eq!(chosen.hooked, launcher.hooked);
+        assert_eq!(chosen.err, launcher.err);
+        assert_eq!(
+            without_the_known_flags(&report(&chosen.out)),
+            without_the_known_flags(&report(&launcher.out))
         );
     }
 
