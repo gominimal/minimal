@@ -3213,7 +3213,7 @@ fn log_rootfs_collisions(
         let winner = collision_winner(rootfs, layers, &d.rel);
         tracing::warn!(
             path = %d.rel.display(),
-            winner = winner.map(&label).as_deref().unwrap_or("unknown"),
+            winner = winner.map(label).as_deref().unwrap_or("unknown"),
             loser = %label(d.loser.as_path()),
             why = d.why,
             "rootfs: two layers ship this path with different contents; the \
