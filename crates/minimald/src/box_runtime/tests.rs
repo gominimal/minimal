@@ -10338,6 +10338,56 @@ async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
     );
 }
 
+/// T43: a kill that ends the hold of an ended entrypoint's output is a
+/// requested end. The line that says the host ends before any run took the
+/// streams says so, and does not read as an output a run lost on its own.
+#[tokio::test(start_paused = true)]
+async fn a_kill_during_the_hold_after_the_exit_logs_a_requested_end() {
+    let stored = StoredBox::new();
+    let (log, _guard) = capture_log();
+    let script = "echo killed-in-hold; exit 0";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+    handle
+        .hold_output_for_run()
+        .await
+        .expect("the host answers the run's ask");
+    // Several exit polls go by, so the host has reaped the entrypoint and
+    // holds its output when the kill arrives.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!task.is_finished(), "the host holds the output for the run");
+    handle
+        .kill(false)
+        .await
+        .expect("kill should reach the host");
+    let _exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the host ends at the kill")
+        .expect("host task should not panic");
+
+    let contents = log.contents();
+    let ends: Vec<&str> = contents
+        .lines()
+        .filter(|line| line.contains("ends before any task run took"))
+        .collect();
+    assert!(
+        ends.len() == 1 && ends[0].contains("requested=true"),
+        "one line says a kill ended the host: {ends:?}"
+    );
+    assert!(
+        hold_lapses(&log).is_empty(),
+        "the kill ended the hold before it ran out"
+    );
+}
+
 /// BOX-155: the box's output is in its log from the start, with no client
 /// attached. An attached client reads the same output as a second reader,
 /// and after the client drops, the log holds what came before, during and

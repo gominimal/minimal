@@ -1847,12 +1847,15 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // An entrypoint that ended before its run took the streams, as a
         // fast one can, still has its output held in the pipes. The run can
         // take it until the hold ends. A kill asked for the end, so no run
-        // waits on it.
-        if matches!(&result, Ok(exit) if !exit.requested) {
-            self.hold_output_after_exit().await;
-        }
+        // waits on it. A kill that arrives during the hold ends the host as
+        // a requested end, too.
+        let killed_in_hold = if matches!(&result, Ok(exit) if !exit.requested) {
+            self.hold_output_after_exit().await
+        } else {
+            false
+        };
         if let Some(pipes) = self.pipes.as_ref() {
-            let requested = result.as_ref().is_ok_and(|exit| exit.requested);
+            let requested = killed_in_hold || result.as_ref().is_ok_and(|exit| exit.requested);
             pipes.note_end_untaken(&self.box_name, requested);
         }
 
@@ -1971,21 +1974,23 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     /// the build, [`pipes::FIRST_RELAY_WAIT`] from the program's release, or
     /// [`pipes::RUN_WAIT`] from the launch's word that its run takes the
     /// streams next. The process is reaped already, so every other message
-    /// drops as it does when the host ends.
-    async fn hold_output_after_exit(&mut self) {
+    /// drops as it does when the host ends. Returns whether a kill ended the
+    /// hold.
+    async fn hold_output_after_exit(&mut self) -> bool {
         loop {
             let Some(deadline) = self.pipes.as_ref().and_then(|p| p.first_relay_deadline) else {
-                return;
+                return false;
             };
             tokio::select! {
                 msg = self.receiver.recv() => match msg {
                     Some(Message::TakeEntrypointIo(reply)) => {
                         self.answer_take_entrypoint_io(reply);
-                        return;
+                        return false;
                     }
                     Some(Message::ReleaseProgram(reply)) => self.answer_release(reply),
                     Some(Message::HoldOutputForRun(reply)) => self.answer_hold_for_run(reply),
-                    Some(Message::Kill(_)) | None => return,
+                    Some(Message::Kill(_)) => return true,
+                    None => return false,
                     Some(_) => {}
                 },
                 () = tokio::time::sleep_until(deadline) => {
@@ -1993,7 +1998,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     if let Some(pipes) = self.pipes.as_mut() {
                         pipes.first_relay_missed(&box_name);
                     }
-                    return;
+                    return false;
                 }
             }
         }
