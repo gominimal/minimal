@@ -1,7 +1,11 @@
 [upstream] # Source of software & tooling
 repo = "https://github.com/gominimal/pkgs"
 branch = "main"
+<<<<<<< HEAD
 locked_commit = "cc9259360321d4696a7fe66255b51c3f72743673"
+=======
+locked_commit = "092c3bce8d69f30ee00c0e9ed87cfca08192b7e4"
+>>>>>>> 859e3c6 (build: bump the pkgs pin to 092c3bce and the vendored libkrun to v1.19.8 (#4096))
 
 [stack]
 use = "rust"
