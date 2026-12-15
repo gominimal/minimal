@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-34"]
+runs = ["run-35"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -3024,4 +3024,74 @@ fail_in = ["FdState::initial"]
 state = "live"
 edit = [
   {file = "fds.rs", text = "        daemon.slot_lock = holds_slot_lock;\n", replacement = "", within = "FdState::initial"},
+]
+[[control]]
+id = "streams:1"
+module = "streams"
+clause = "R1"
+what = "R1: a box has a terminal of its own whatever the caller's input is"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        own_terminal: input,\n", replacement = "        own_terminal: true,\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:2"
+module = "streams"
+clause = "R1"
+what = "R1: a caller's terminal output is the box's output beside the box's own terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        output_is_it: input && output,\n", replacement = "        output_is_it: false,\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:3"
+module = "streams"
+clause = "R1"
+what = "R1: an output that is no terminal is replaced by the box's terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        output_is_it: input && output,\n", replacement = "        output_is_it: input,\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:4"
+module = "streams"
+clause = "R1"
+what = "R1: an error stream that is no terminal is replaced by the box's terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        error_is_it: input && error,\n", replacement = "        error_is_it: input,\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:5"
+module = "streams"
+clause = "R1"
+what = "R1: the box's terminal is shown on an output that is no terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        Some(ShownOn::Input)\n", replacement = "        Some(ShownOn::Output)\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:6"
+module = "streams"
+clause = "R1"
+what = "R1: a box with no terminal of its own has one shown"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "    let shown_on = if !input {\n        None\n", replacement = "    let shown_on = if !input {\n        Some(ShownOn::Input)\n", within = "run_streams"},
+]
+[[control]]
+id = "streams:7"
+module = "streams"
+clause = "R1"
+what = "R1: a caller's terminal error stream is the box's beside the box's own terminal"
+fail_in = ["streams::run_streams"]
+state = "live"
+edit = [
+  {file = "streams.rs", text = "        error_is_it: input && error,\n", replacement = "        error_is_it: false,\n", within = "run_streams"},
 ]

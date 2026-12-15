@@ -1,9 +1,9 @@
 ==== the plan the crate is read by
-plan fbd25c4caeb69c28aa43ced4092e6a9649fdff8c16f3b2a70b417930f4b35fda
+plan 33f50aff21f33da17843023a0aec3e696bf9e8a95ac2fdc8e45ed680009f2eb5
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
-whole ff6d7477d244d13a7c0f379b8a3a2110e03d4898e4f27e53e37b21b79ecabf6e README.md
+whole 9f45808d7023965e1955830259f143a7bb37a88001ad2802073a9e3318c915ed README.md
 whole f39bb1ec32433c79f66234a66fc3d789d52e09cf96ce55f65c5e617bb40e2709 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
@@ -48,6 +48,7 @@ source src/mounts.rs
 source src/net.rs
 source src/path.rs
 source src/status.rs
+source src/streams.rs
 
 ==== src/creds.rs
   use vstd::prelude::*;  @ #[cfg(verus_keep_ghost)]
@@ -4725,6 +4726,7 @@ source src/status.rs
   pub mod net;
   pub mod path;
   pub mod status;
+  pub mod streams;
 
 ==== src/mounts.rs
   use core::cmp::Ordering;
@@ -7919,9 +7921,70 @@ source src/status.rs
     | }
     | }
 
+==== src/streams.rs
+  use vstd::prelude::*;  @ #[cfg(verus_keep_ghost)]
+= pub enum ShownOn{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
+    | Input,
+    | Output,
+    | Error,
+    | }
+= pub struct RunStreams{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
+    | pub own_terminal:bool,
+    | pub output_is_it:bool,
+    | pub error_is_it:bool,
+    | pub shown_on:Option<ShownOn>,
+    | }
+= pub fn run_streams(input:bool,output:bool,error:bool)->RunStreams{  @ #[must_use]
+    | let shown_on=if!input{
+    | None
+    | }else if output{
+    | Some(ShownOn::Output)
+    | }else if error{
+    | Some(ShownOn::Error)
+    | }else{
+    | Some(ShownOn::Input)
+    | };
+    | RunStreams{
+    | own_terminal:input,
+    | output_is_it:input&&output,
+    | error_is_it:input&&error,
+    | shown_on,
+    | }
+    | }
+    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
+    | ensures
+    | result.own_terminal==input,
+    | result.output_is_it==(input&&output),
+    | result.error_is_it==(input&&error),
+    | !input==>result.shown_on==None::<ShownOn>,
+    | input==>result.shown_on!=None::<ShownOn>,
+    | result.shown_on==Some(ShownOn::Output)==>output,
+    | result.shown_on==Some(ShownOn::Error)==>error&&!output,
+    | ))]
+  mod tests{  @ #[cfg(test)]
+    | use super::{ShownOn,run_streams};
+    | #[test]
+    | fn a_run_on_a_terminal_input_gives_the_box_its_own_and_keeps_what_is_redirected(){
+    | for bits in 0..8_u8{
+    | let(input,output,error)=(bits&1!=0,bits&2!=0,bits&4!=0);
+    | let streams=run_streams(input,output,error);
+    | assert_eq!(streams.own_terminal,input);
+    | assert_eq!(streams.output_is_it,input&&output);
+    | assert_eq!(streams.error_is_it,input&&error);
+    | let shown=match(input,output,error){
+    | (false,_,_)=>None,
+    | (true,true,_)=>Some(ShownOn::Output),
+    | (true,false,true)=>Some(ShownOn::Error),
+    | (true,false,false)=>Some(ShownOn::Input),
+    | };
+    | assert_eq!(streams.shown_on,shown);
+    | }
+    | }
+    | }
+
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-34"]
+  runs = ["run-35"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -10928,8 +10991,78 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["Stage::from_tag"]
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
-whole 9e28ae31651568e6fa7b07b5953a5ecb94094a2af34235d08837bede4b5c85b3 ../boxplan-lock/results/run-34.tsv
-whole a9f7dc083ff0b662bac5929e8034eee2e4ec29654f015c8960849189e5fe9b95 ../boxplan-lock/refusals.toml
+  [[control]]
+    id = "streams:1"
+    module = "streams"
+    clause = "R1"
+    what = "R1: a box has a terminal of its own whatever the caller's input is"
+    fail_in = ["streams::run_streams"]
+    state = "live"
+    edit = [
+      {file = "streams.rs", text = "        own_terminal: input,\n", replacement = "        own_terminal: true,\n", within = "run_streams"},
+    ]
+  [[control]]
+    id = "streams:2"
+    module = "streams"
+    clause = "R1"
+    what = "R1: a caller's terminal output is the box's output beside the box's own terminal"
+    fail_in = ["streams::run_streams"]
+    state = "live"
+    edit = [
+      {file = "streams.rs", text = "        output_is_it: input && output,\n", replacement = "        output_is_it: false,\n", within = "run_streams"},
+    ]
+  [[control]]
+    id = "streams:3"
+    module = "streams"
+    clause = "R1"
+    what = "R1: an output that is no terminal is replaced by the box's terminal"
+    fail_in = ["streams::run_streams"]
+    state = "live"
+    edit = [
+      {file = "streams.rs", text = "        output_is_it: input && output,\n", replacement = "        output_is_it: input,\n", within = "run_streams"},
+    ]
+  [[control]]
+    id = "streams:4"
+    module = "streams"
+    clause = "R1"
+    what = "R1: an error stream that is no terminal is replaced by the box's terminal"
+    fail_in = ["streams::run_streams"]
+    state = "live"
+    edit = [
+      {file = "streams.rs", text = "        error_is_it: input && error,\n", replacement = "        error_is_it: input,\n", within = "run_streams"},
+    ]
+  [[control]]
+    id = "streams:5"
+    module = "streams"
+    clause = "R1"
+    what = "R1: the box's terminal is shown on an output that is no terminal"
+    fail_in = ["streams::run_streams"]
+    state = "live"
+    edit = [
+      {file = "streams.rs", text = "        Some(ShownOn::Input)\n", replacement = "        Some(ShownOn::Output)\n", within = "run_streams"},
+    ]
+  [[control]]
+    id = "streams:6"
+    module = "streams"
+    clause = "R1"
+    what = "R1: a box with no terminal of its own has one shown"
+    fail_in = ["streams::run_streams"]
+    state = "live"
+    edit = [
+      {file = "streams.rs", text = "    let shown_on = if !input {\n        None\n", replacement = "    let shown_on = if !input {\n        Some(ShownOn::Input)\n", within = "run_streams"},
+    ]
+  [[control]]
+    id = "streams:7"
+    module = "streams"
+    clause = "R1"
+    what = "R1: a caller's terminal error stream is the box's beside the box's own terminal"
+    fail_in = ["streams::run_streams"]
+    state = "live"
+    edit = [
+      {file = "streams.rs", text = "        error_is_it: input && error,\n", replacement = "        error_is_it: false,\n", within = "run_streams"},
+    ]
+whole 2d94eac666d252a7fbf626ed413316e6cc796b5a8589b51d7ef5ca6ec8c234a2 ../boxplan-lock/results/run-35.tsv
+whole 92238d8234447b90439857a0a4d1d56541e49e7b61ab4939fe01c277a24af8a7 ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
@@ -11095,4 +11228,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole cbf05637aa9d10ce2dd7e5b3f83cf90e86178b56673b896ccaf6196474099cb6 ../../scripts/verus.sh
+whole fb8faaed7fc3ca9738f97daa15c6b6516779df2bc1dcbe0b14c761af1af3d96a ../../scripts/verus.sh

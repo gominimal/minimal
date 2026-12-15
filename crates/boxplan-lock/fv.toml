@@ -10,6 +10,7 @@ tied = [
   "src/net.rs",
   "src/path.rs",
   "src/status.rs",
+  "src/streams.rs",
 ]
 skip = [
   "target",
@@ -290,7 +291,7 @@ header = "[[control]]"
 results = "../boxplan-lock/results"
 version = "0.2026.11.02.8bf68ee"
 rlimit = "50"
-verified = "217"
+verified = "220"
 cover = "every"
 source = "src"
 ends = [
