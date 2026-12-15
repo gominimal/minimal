@@ -58,6 +58,8 @@ pub(crate) use launcher::*;
 #[cfg(test)]
 pub(crate) use mock::*;
 pub(crate) use pipes::EntrypointIoTake;
+#[cfg(test)]
+pub(crate) use pipes::FIRST_RELAY_WAIT;
 use pipes::{HostPipes, PIPE_EXIT_POLL, PipeStream, read_ready};
 
 /// What a host loop returns when it ends: the portable exit code, and the

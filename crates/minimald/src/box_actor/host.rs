@@ -1990,6 +1990,10 @@ impl BoxActor {
         // later attach must not replace it. See [`HostOrigin::Exec`].
         self.host_origin = HostOrigin::Exec;
         self.publish_host();
+        #[cfg(test)]
+        if let Some(delay) = super::run_record_seam::delay_for(self.record.id()) {
+            tokio::time::sleep(delay).await;
+        }
         // BOX-040: a new host started the box's entrypoint. An ended box is
         // refused above, so no resume reaches this launch.
         self.record_started("exec").await;

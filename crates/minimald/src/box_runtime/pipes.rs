@@ -16,7 +16,7 @@ use super::*;
 /// streams, the output waits in the pipes, so the run gets every byte. A
 /// host that no run takes by then reads its output into the log only, and
 /// closes the entrypoint's stdin.
-pub(super) const FIRST_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const FIRST_RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a host whose entrypoint runs on pipes holds its output before
 /// its launch releases the program. The launch's steps after the build

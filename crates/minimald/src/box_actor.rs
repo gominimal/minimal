@@ -3569,6 +3569,41 @@ pub(crate) mod launch_record_seam {
     }
 }
 
+/// The test seam for a slow record write after a task run's launch: a test
+/// names a box whose run launch waits `delay` before it writes the box's
+/// `started` event, as a loaded machine's writes can. The run takes the
+/// entrypoint's streams only after that write. Keyed by box id, so tests
+/// running beside each other never slow each other's launches.
+#[cfg(test)]
+pub(crate) mod run_record_seam {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use boxes::BoxId;
+
+    static DELAYED: Mutex<Option<HashMap<BoxId, Duration>>> = Mutex::new(None);
+
+    /// Makes every run launch of box `id` wait `delay` before it writes
+    /// the box's `started` event.
+    pub(crate) fn delay(id: BoxId, delay: Duration) {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(id, delay);
+    }
+
+    /// How long a run launch of box `id` waits, if a test set a delay.
+    pub(super) fn delay_for(id: &BoxId) -> Option<Duration> {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|delayed| delayed.get(id).copied())
+    }
+}
+
 /// The test seam that counts, per session id, the releases the box actor
 /// sends a held command's host ([`BoxActor::release_held_program`],
 /// BOX-245). A test reads how many an attach or an exec sent: one for a
