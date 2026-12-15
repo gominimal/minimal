@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-30"]
+runs = ["run-32"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -2909,7 +2909,7 @@ state = "live"
 edit = [{file = "mounts.rs", text = "    if !target.is_strictly_below(directory) {\n        return false;\n    }\n    let next = directory.depth();", replacement = "    if false {\n        return false;\n    }\n    let next = directory.depth();", within = "is_below_a_device_file"}]
 
 [[control]]
-id = "creds:60"
+id = "creds:49"
 module = "creds"
 clause = "C2"
 what = "C2: an accepted step is said to leave the invariant behind it from a state without it"

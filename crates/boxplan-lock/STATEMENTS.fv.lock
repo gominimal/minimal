@@ -1,9 +1,9 @@
 ==== the plan the crate is read by
-plan 329a2b0f949dfc68a8cb06b269c60e3b7fc6f5f8fb6749a32c32101617c7b730
+plan e847b5db108686995190e33e0611e61fb2bf05befbd356b97e870ab88ea05355
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
-whole 6dce1c16f3228cea05cd93898c64ad8b1561151fb65971046df1722b9dc345dd README.md
+whole f4772633706f0cd155d8ad0b9bf92419f6f2be4941412b8aceb02d711281d83b README.md
 whole 139c2b71a8e499fbd9c12d7a00b0724a9606f4dae474cc61c2e6b6be48593373 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
@@ -7722,7 +7722,7 @@ source src/status.rs
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-30"]
+  runs = ["run-32"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -8125,6 +8125,15 @@ tables ../boxplan-lock/controls.toml
       {file = "creds.rs", text = "                    gid_is_box: true,\n                    undumpable: false,\n", replacement = "                    gid_is_box: true,\n", within = "after"},
     ]
   [[control]]
+    id = "creds:49"
+    module = "creds"
+    clause = "C2"
+    what = "C2: an accepted step is said to leave the invariant behind it from a state without it"
+    fail_in = ["creds::lemma_the_invariant_is_kept"]
+    also_in = []
+    state = "live"
+    edit = [{file = "creds.rs", text = "        step_refused(state, step) is None ==> (exec_only_when_dropped(state)\n            ==> exec_only_when_dropped(state_after(state, step))),", replacement = "        step_refused(state, step) is None ==> (true\n            ==> exec_only_when_dropped(state_after(state, step))),", within = "lemma_the_invariant_is_kept"}]
+  [[control]]
     id = "creds:5"
     module = "creds"
     clause = "C5"
@@ -8140,15 +8149,6 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["creds::refused"]
     state = "live"
     edit = [{file = "creds.rs", text = "    if state.execed {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", replacement = "    if false {\n        Some(Violation::AfterExec(step))\n    } else if state.seccomp && !matches!(step, DropStep::Exec | DropStep::ExecUnderInit) {", within = "refused"}]
-  [[control]]
-    id = "creds:60"
-    module = "creds"
-    clause = "C2"
-    what = "C2: an accepted step is said to leave the invariant behind it from a state without it"
-    fail_in = ["creds::lemma_the_invariant_is_kept"]
-    also_in = []
-    state = "live"
-    edit = [{file = "creds.rs", text = "        step_refused(state, step) is None ==> (exec_only_when_dropped(state)\n            ==> exec_only_when_dropped(state_after(state, step))),", replacement = "        step_refused(state, step) is None ==> (true\n            ==> exec_only_when_dropped(state_after(state, step))),", within = "lemma_the_invariant_is_kept"}]
   [[control]]
     id = "creds:7"
     module = "creds"
@@ -10621,8 +10621,8 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["Stage::from_tag"]
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
-whole 80f8470343da69b1fc68edf40e4e3e2fbd3fb7ced583a49935a18d6737a1d1a8 ../boxplan-lock/results/run-30.tsv
-whole fdd7029f45da93fb8b46bef52fc9ce2140b1c8822fcc7bff226ddad287e01a7c ../boxplan-lock/refusals.toml
+whole 85d948097f5a945042e18d35523ff8d2a8ab86acb7c643456a5b7ce4d89056ba ../boxplan-lock/results/run-32.tsv
+whole 229c8784c0308371a7ae36cbc0bdbd8a966509341a35bc81d97cfeb1e2ab0dfc ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
@@ -10787,4 +10787,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 5545be2bd95b6c21c8a5d1741f3479d77a7832b912d223c124a7fe93a0ba4ecb ../../scripts/verus.sh
+whole 795ec9049b26bd8b2018aba02e3d5df2c8af6b7c65eb4bede780d5550601985b ../../scripts/verus.sh
