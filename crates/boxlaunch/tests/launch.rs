@@ -2940,6 +2940,59 @@ fn a_given_terminal_is_a_terminals_box_end() {
     drop(master);
 }
 
+/// A stream given beside a box's terminal is the program's as it is: what
+/// the program writes there goes there and not to the terminal, whose end
+/// is still its input and its other stream. A terminal is not given beside
+/// one, and nothing is beside streams that are no given terminal.
+#[test]
+fn a_stream_beside_a_given_terminal_is_the_programs_as_it_is() {
+    let name = "a_stream_beside_a_given_terminal_is_the_programs_as_it_is";
+    let (_master, slave) = a_terminal_of_the_daemons();
+    let (_other_master, other) = a_terminal_of_the_daemons();
+    let refused = Streams::given_terminal(slave)
+        .unwrap()
+        .beside_its_terminal(Some(other), None)
+        .expect_err("a terminal beside a terminal");
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    let (_, write) = io::pipe().unwrap();
+    let refused = Streams::null()
+        .unwrap()
+        .beside_its_terminal(Some(write.into()), None)
+        .expect_err("a stream beside no terminal");
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+
+    let (master, slave) = a_terminal_of_the_daemons();
+    let (mut read, write) = io::pipe().unwrap();
+    let script = "[ -t 0 ] && [ ! -t 1 ] && [ -t 2 ] && echo beside; echo shown >&2";
+    let Some(spec) = with_an_identity_of_ours(name, shell_spec(script)) else {
+        return;
+    };
+    let streams = Streams::given_terminal(slave)
+        .unwrap()
+        .beside_its_terminal(Some(write.into()), None)
+        .unwrap();
+    assert!(streams.is_terminal());
+    let Some(mut launching) = launched_or_skip(name, spawn(&spec, streams)) else {
+        return;
+    };
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    let exit = launching.wait().unwrap();
+    let said = read_terminal(master);
+    let mut written = String::new();
+    read.read_to_string(&mut written).unwrap();
+    assert!(exit.success(), "{exit:?}: {said:?} {written:?}");
+    assert_eq!(written, "beside\n");
+    assert!(
+        said.contains("shown") && !said.contains("beside"),
+        "{said:?}"
+    );
+}
+
 /// The daemon's lever on a given terminal is its master, as on a terminal
 /// of the box's own: closing it is the end of the program's input, at once.
 #[test]

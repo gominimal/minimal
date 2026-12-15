@@ -349,7 +349,11 @@ pub(super) async fn launch(
             let late_notice_fd = late_notice.then(|| pty.dup_slave_fd().ok()).flatten();
             let (master, slave) = pty.into_fds();
             (
-                sandbox::BoxStreams::GivenTerminal(slave),
+                sandbox::BoxStreams::GivenTerminal {
+                    end: slave,
+                    output: None,
+                    error: None,
+                },
                 master,
                 tty_path,
                 late_notice_fd,

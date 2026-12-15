@@ -12,6 +12,7 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use boxplan::status::{End, Launch, Stage};
+use boxplan::streams::ShownOn;
 
 use crate::config::Invocation;
 use crate::error::ExecutionError;
@@ -483,10 +484,24 @@ pub fn read_init_end_signal(path: &std::path::Path) -> Option<i32> {
 /// newline fit with room to spare.
 const INIT_END_REPORT_MAX: u64 = 32;
 
-/// Whether a box run on these streams has a terminal of its own
-/// ([`Sandbox::run_launched_on`]).
-fn all_terminals(input: &OwnedFd, output: &OwnedFd, error: &OwnedFd) -> bool {
-    input.is_terminal() && output.is_terminal() && error.is_terminal()
+/// A descriptor of the terminal `input` that can be written: `input`
+/// itself where it was opened for writing too, or the terminal opened again.
+fn written(input: &OwnedFd) -> io::Result<OwnedFd> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // SAFETY: fcntl with F_GETFL takes no pointer.
+    let flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::O_ACCMODE != libc::O_RDONLY {
+        return input.try_clone();
+    }
+    let again = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(format!("/proc/self/fd/{}", input.as_raw_fd()))?;
+    Ok(again.into())
 }
 
 /// Ends this process with `signal`, taken as the kernel takes it by default.
@@ -529,7 +544,7 @@ impl<C: Channel> Sandbox<C> {
         let input = own(io::stdin().as_fd())?;
         let output = own(io::stdout().as_fd())?;
         let error = own(io::stderr().as_fd())?;
-        let own_terminal = all_terminals(&input, &output, &error);
+        let own_terminal = input.is_terminal();
         let end = self
             .run_launched_on(invocation, input, output, error)
             .await?;
@@ -542,11 +557,14 @@ impl<C: Channel> Sandbox<C> {
     /// Runs one invocation in a box the box launcher starts, on a caller's
     /// three streams, and gives the account of its end ([`launch_end`]).
     /// The program is the leader of a session of its own and ends with this
-    /// process. Where all three streams are terminals the box has a
-    /// terminal of its own, its controlling terminal, relayed to `input`
-    /// and `output` (`launch_terminal`), and its program runs under an
-    /// init ([`PlannedBox::with_program_under_init`]); otherwise it has the
-    /// streams as they are and no controlling terminal. A sandbox with no
+    /// process. Where `input` is a terminal the box has a terminal of its
+    /// own (`boxplan::streams::run_streams`, R1): its input, its controlling
+    /// terminal, and each of its other two streams that is a terminal of
+    /// the caller's; one that is not is the box's as it is. The terminal is
+    /// relayed to `input` and to a stream of the caller's that is a
+    /// terminal (`launch_terminal`), and the program runs under an init
+    /// ([`PlannedBox::with_program_under_init`]). Otherwise the box has the
+    /// three as they are and no controlling terminal. A sandbox with no
     /// id slot takes one of the process's ([`crate::config::take_id_slot`]).
     ///
     /// What differs from the hakoniwa run on a terminal: the terminal's keys
@@ -569,10 +587,28 @@ impl<C: Channel> Sandbox<C> {
         if self.config.id_slot.is_none() {
             self.config.id_slot = crate::config::take_id_slot();
         }
-        let (streams, relay) = if all_terminals(&input, &output, &error) {
-            let (terminal, relay) = crate::launch_terminal::start(input, output)
-                .map_err(|e| Error::IO("making the box's terminal", PathBuf::new(), e))?;
-            (BoxStreams::GivenTerminal(terminal), Some(relay))
+        let shape = boxplan::streams::run_streams(
+            input.is_terminal(),
+            output.is_terminal(),
+            error.is_terminal(),
+        );
+        let (streams, relay) = if let Some(shown_on) = shape.shown_on {
+            let failed = |e| Error::IO("making the box's terminal", PathBuf::new(), e);
+            let shown = match shown_on {
+                ShownOn::Output => output.try_clone(),
+                ShownOn::Error => error.try_clone(),
+                ShownOn::Input => written(&input),
+            }
+            .map_err(failed)?;
+            let (end, relay) = crate::launch_terminal::start(input, shown).map_err(failed)?;
+            (
+                BoxStreams::GivenTerminal {
+                    end,
+                    output: (!shape.output_is_it).then_some(output),
+                    error: (!shape.error_is_it).then_some(error),
+                },
+                Some(relay),
+            )
         } else {
             (
                 BoxStreams::Given {

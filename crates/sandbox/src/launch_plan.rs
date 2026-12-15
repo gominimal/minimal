@@ -340,7 +340,15 @@ pub enum BoxStreams {
     /// the master. The launcher binds it at `/dev/console` in the box's
     /// device directory, as hakoniwa binds a terminal stdout, so the box finds
     /// its terminal by name.
-    GivenTerminal(OwnedFd),
+    GivenTerminal {
+        /// The terminal's box end.
+        end: OwnedFd,
+        /// The program's output in place of the terminal, as it is
+        /// ([`Streams::beside_its_terminal`]).
+        output: Option<OwnedFd>,
+        /// Its error stream in place of the terminal, as it is.
+        error: Option<OwnedFd>,
+    },
 }
 
 /// What a mount is for: where its source comes from in the sandbox.
@@ -1086,9 +1094,12 @@ impl<C: Channel> Sandbox<C> {
                 None,
             ),
             BoxStreams::Null => (Streams::null().map_err(planning)?, None),
-            BoxStreams::GivenTerminal(end) => {
-                (Streams::given_terminal(end).map_err(planning)?, None)
-            }
+            BoxStreams::GivenTerminal { end, output, error } => (
+                Streams::given_terminal(end)
+                    .and_then(|streams| streams.beside_its_terminal(output, error))
+                    .map_err(planning)?,
+                None,
+            ),
         };
 
         Ok(PlannedBox {
@@ -2674,7 +2685,11 @@ mod tests {
                 [""; 0],
                 [("", ""); 0],
                 None,
-                BoxStreams::GivenTerminal(end),
+                BoxStreams::GivenTerminal {
+                    end,
+                    output: None,
+                    error: None,
+                },
             )
         };
         let (mut master, mut slave) = (-1, -1);
@@ -4109,7 +4124,11 @@ int main(int argc, char **argv) {
                 ["w:/dev/console"],
                 [("", ""); 0],
                 None,
-                BoxStreams::GivenTerminal(slave),
+                BoxStreams::GivenTerminal {
+                    end: slave,
+                    output: None,
+                    error: None,
+                },
             )
             .expect("the plan");
         let Some(mut launching) = launched(name, &mut planned) else {
@@ -5569,6 +5588,19 @@ int main(int argc, char **argv) {
         cue: &str,
         then: impl FnOnce(&mut fs::File, &std::process::Child, &str),
     ) -> Option<(std::process::ExitStatus, String, bool)> {
+        run_from_a_process_whose_input_is_a_terminal(name, script, cue, [None, None], then)
+    }
+
+    /// As [`run_from_a_process_on_a_terminal`], with the process's output
+    /// and error stream each the terminal or, where `files` names one, that
+    /// file.
+    fn run_from_a_process_whose_input_is_a_terminal(
+        name: &str,
+        script: &str,
+        cue: &str,
+        files: [Option<&Path>; 2],
+        then: impl FnOnce(&mut fs::File, &std::process::Child, &str),
+    ) -> Option<(std::process::ExitStatus, String, bool)> {
         use std::io::Read as _;
         use std::process::Stdio;
         use std::time::Duration;
@@ -5608,13 +5640,16 @@ int main(int argc, char **argv) {
         };
         let before = local_modes(&slave);
         let stream = || Stdio::from(slave.try_clone().unwrap());
+        let to = |file: Option<&Path>| {
+            file.map_or_else(stream, |path| Stdio::from(fs::File::create(path).unwrap()))
+        };
         let mut process = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("launch_plan::tests::a_process_that_runs_on_its_own_terminal")
             .args(["--exact", "--nocapture", "--test-threads=1"])
             .env(OWN_RUN_SCRIPT, script)
             .stdin(stream())
-            .stdout(stream())
-            .stderr(stream())
+            .stdout(to(files[0]))
+            .stderr(to(files[1]))
             .spawn()
             .unwrap();
         let mut terminal = fs::File::from(master);
@@ -5667,6 +5702,52 @@ int main(int argc, char **argv) {
         };
         assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?} {shown}");
         assert!(restored);
+    }
+
+    /// A run whose input is a terminal has a terminal of its own whatever
+    /// its other streams are: one that is a file gets what the program
+    /// writes to it and is no terminal to the program, the others are the
+    /// box's terminal, and the interrupt key ends the run all the same.
+    #[test]
+    fn a_run_on_a_terminal_input_keeps_a_stream_sent_to_a_file() {
+        use std::io::Write as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        let name = "a_run_on_a_terminal_input_keeps_a_stream_sent_to_a_file";
+        let script = "t() { if [ -t $1 ]; then echo \"$1 terminal\" >&0; else echo \"$1 other\" >&0; fi; }; \
+                      t 0; t 1; t 2; echo to-out; echo to-err >&2; echo cue >&0; exec sleep 30";
+        let dir = tempfile::tempdir().unwrap();
+        for (output, error) in [(false, true), (true, false), (true, true)] {
+            let out = dir.path().join("out");
+            let err = dir.path().join("err");
+            let files = [
+                output.then_some(out.as_path()),
+                error.then_some(err.as_path()),
+            ];
+            let Some((status, shown, restored)) = run_from_a_process_whose_input_is_a_terminal(
+                name,
+                script,
+                "cue",
+                files,
+                |terminal, _, _| terminal.write_all(b"\x03").unwrap(),
+            ) else {
+                return;
+            };
+            assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?} {shown}");
+            assert!(restored);
+            assert!(shown.contains("0 terminal"), "{shown}");
+            for (number, word, file, sent) in
+                [(1, "to-out", &out, output), (2, "to-err", &err, error)]
+            {
+                let kind = if sent { "other" } else { "terminal" };
+                assert!(shown.contains(&format!("{number} {kind}")), "{shown}");
+                assert_eq!(shown.contains(word), !sent, "{shown}");
+                if sent {
+                    let written = fs::read_to_string(file).unwrap();
+                    assert!(written.contains(word), "{written}");
+                    fs::remove_file(file).unwrap();
+                }
+            }
+        }
     }
 
     /// A process a signal ends during its run on a terminal leaves the

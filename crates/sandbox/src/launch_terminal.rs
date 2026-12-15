@@ -2,9 +2,9 @@
 //! ([`Sandbox::run_launched_inheriting`](crate::Sandbox::run_launched_inheriting)),
 //! and the relay between the two.
 //!
-//! The box is given the slave of a new terminal as its three streams and its
-//! controlling terminal, as a session's box is, and the caller's terminal is
-//! never the box's. While the box runs the relay keeps the caller's terminal
+//! The box is given the slave of a new terminal as its input, its
+//! controlling terminal and each of its other streams that was a terminal of
+//! the caller's, and the caller's terminal is never the box's. While the box runs the relay keeps the caller's terminal
 //! raw, so every key reaches the box's terminal and its line discipline makes
 //! the signals; it carries the bytes both ways and the window's size, and
 //! when it ends it puts the caller's terminal back as it found it. A signal
