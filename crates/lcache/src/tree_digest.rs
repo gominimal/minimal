@@ -1,6 +1,6 @@
 //! A content digest of a directory tree, recorded with each cache entry.
 //!
-//! The digest identifies what a box sees when it mounts the entry: the names, types, permission
+//! The digest identifies what a box sees when it mounts the entry: the names, types, executable
 //! bits, file contents and symlink targets of everything under the root. Two trees with the same
 //! digest present the same content to a build.
 //!
@@ -9,16 +9,22 @@
 //! BLAKE3 hasher the entry's path relative to the root (components joined by `/`, prefixed by
 //! its length as a little-endian u64), then a type tag and that type's fields:
 //!
-//! - `f`, a regular file: permission bits (`mode & 0o7777`, u32 LE), size (u64 LE) and the
-//!   BLAKE3 hash of its contents.
-//! - `d`, a directory: permission bits (u32 LE), then its children, then `e` to close it, so a
-//!   directory's contents are delimited and an empty directory still counts.
+//! - `f`, a regular file: one byte, 1 if the owner execute bit is set and 0 if not, then its size
+//!   (u64 LE) and the BLAKE3 hash of its contents.
+//! - `d`, a directory: its children, then `e` to close it, so a directory's contents are
+//!   delimited and an empty directory still counts.
 //! - `l`, a symlink: its target, length-prefixed. The link's own mode is left out, since Linux
 //!   ignores it.
 //! - `o`, anything else (a fifo, socket or device node): permission bits and file-type bits.
 //!
 //! The root directory contributes only its contents. The result is `v1:` followed by the hex
 //! hash.
+//!
+//! Only the modes a cache archive keeps are hashed. The archive is written with tar's
+//! deterministic header mode, which records a file as `0o755` when its owner execute bit is set
+//! and `0o644` otherwise, and every directory as `0o755`, and extraction applies those modes. So
+//! a file's other permission bits and a directory's mode differ between an entry as built and the
+//! same entry fetched; hashing them would give one tree two digests.
 //!
 //! Not included: modification times, which are not part of the content a build sees and differ
 //! between a build and a fetch of the same output; owner and group; inode numbers. Hardlinks are
@@ -75,19 +81,16 @@ fn hash_dir_contents(hasher: &mut blake3::Hasher, dir: &Path, rel: &[u8]) -> io:
 
         let meta = fs::symlink_metadata(&path)?;
         let ft = meta.file_type();
-        let perm = meta.mode() & 0o7777;
-
         put_bytes(hasher, &child_rel);
         if ft.is_file() {
             hasher.update(b"f");
-            hasher.update(&perm.to_le_bytes());
+            hasher.update(&[u8::from(meta.mode() & 0o100 != 0)]);
             hasher.update(&meta.len().to_le_bytes());
             let mut content = blake3::Hasher::new();
             io::copy(&mut File::open(&path)?, &mut content)?;
             hasher.update(content.finalize().as_bytes());
         } else if ft.is_dir() {
             hasher.update(b"d");
-            hasher.update(&perm.to_le_bytes());
             hash_dir_contents(hasher, &path, &child_rel)?;
             hasher.update(b"e");
         } else if ft.is_symlink() {
@@ -95,7 +98,7 @@ fn hash_dir_contents(hasher: &mut blake3::Hasher, dir: &Path, rel: &[u8]) -> io:
             put_bytes(hasher, fs::read_link(&path)?.as_os_str().as_bytes());
         } else {
             hasher.update(b"o");
-            hasher.update(&perm.to_le_bytes());
+            hasher.update(&(meta.mode() & 0o7777).to_le_bytes());
             hasher.update(&(meta.mode() & 0o170000).to_le_bytes());
         }
     }
@@ -165,6 +168,46 @@ mod tests {
         let b = sample();
         fs::set_permissions(b.path().join("bin/tool"), fs::Permissions::from_mode(0o644)).unwrap();
         assert_ne!(digest(&a), digest(&b));
+    }
+
+    #[test]
+    fn modes_a_cache_archive_drops_do_not_change_it() {
+        let a = sample();
+        let b = sample();
+        // Group and other bits of a file, and a directory's mode, do not survive the archive.
+        fs::set_permissions(b.path().join("bin/tool"), fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(
+            b.path().join("share/doc/README"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fs::set_permissions(b.path().join("share"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(digest(&a), digest(&b));
+    }
+
+    #[test]
+    fn a_cache_archive_round_trip_keeps_it() {
+        use common::archive::{Compression, compress_dir, extract_compressed_tar};
+
+        let built = sample();
+        fs::set_permissions(
+            built.path().join("bin/tool"),
+            fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        fs::set_permissions(built.path().join("lib"), fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(
+            built.path().join("share/doc/README"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::create_dir(built.path().join("empty")).unwrap();
+
+        let (archive, _sha256) = compress_dir(built.path(), None, &None).unwrap();
+        let fetched = TempDir::new().unwrap();
+        extract_compressed_tar(archive, Compression::Zstd, fetched.path(), None).unwrap();
+
+        assert_eq!(digest(&built), digest(&fetched));
     }
 
     #[test]
