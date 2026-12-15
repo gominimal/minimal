@@ -3337,6 +3337,33 @@ async fn supervise_command(
     Ok(stopped)
 }
 
+/// Stops `process`, whose run failed before anything supervised it, and
+/// waits for its end.
+async fn stop_command(mut process: crate::exec::TokioProcess) {
+    use crate::exec::Process as _;
+    if let Err(error) = process.start_kill() {
+        tracing::warn!(%error, "cannot stop the command of an in-box task run");
+        return;
+    }
+    if let Err(error) = process.wait().await {
+        tracing::warn!(%error, "cannot wait for the command of an in-box task run");
+    }
+}
+
+/// The exit code of a run whose helper went away: no one reads it.
+const HELPER_GONE_STATUS: i32 = 128 + libc::SIGTERM;
+
+/// The failure of invocation `idx`, whose command ended with `code`.
+fn command_failed(idx: usize, code: i32) -> Error {
+    Error::Execution {
+        idx,
+        code,
+        reason: format!("exited with code {code}"),
+        stderr: String::new(),
+        stdout: String::new(),
+    }
+}
+
 /// Reads `pipe` into `buf`. Waits for ever once the pipe has ended.
 async fn read_open<P: tokio::io::AsyncRead + Unpin>(
     pipe: &mut Option<P>,
@@ -3423,26 +3450,45 @@ impl InvocationRunner for BoxProcessRunner {
                 )
                 .await
                 .map_err(|e| not_started(&self.task, &e))?;
+            // The helper can go away while the box's host answers.
+            if options.cancel.is_cancelled() {
+                tracing::info!(
+                    task = %self.task,
+                    "the in-box min task run went away before its command started",
+                );
+                return Err(command_failed(idx, HELPER_GONE_STATUS));
+            }
             let mut process =
                 crate::exec::spawn_shim(command).map_err(|e| not_started(&self.task, &e))?;
-            // Held while the process runs, so a stop of the box ends it.
-            let _recorded = match (options.on_spawn.as_mut(), process.id()) {
-                (Some(on_spawn), Some(pid)) => {
-                    Some(on_spawn(pid).map_err(io("recording the task's command"))?)
-                }
-                _ => None,
-            };
             let (stdin, out, err) = process.take_stdio().expect("the stdio is piped");
-            match options.stdin.take() {
-                Some(slot) => {
+            let set_up = || {
+                // Held while the process runs, so a stop of the box ends it.
+                let recorded = match (options.on_spawn.as_mut(), process.id()) {
+                    (Some(on_spawn), Some(pid)) => {
+                        Some(on_spawn(pid).map_err(|e| ("recording the task's command", e))?)
+                    }
+                    _ => None,
+                };
+                // With no slot no stdin is forwarded: the pipe closes, and
+                // the command reads an empty stdin.
+                if let Some(slot) = options.stdin.take() {
                     let pipe = stdin
                         .into_owned_fd()
-                        .map_err(io("opening the task's stdin"))?;
-                    slot(std::fs::File::from(pipe)).map_err(io("forwarding the task's stdin"))?;
+                        .map_err(|e| ("opening the task's stdin", e))?;
+                    slot(std::fs::File::from(pipe))
+                        .map_err(|e| ("forwarding the task's stdin", e))?;
                 }
-                // No stdin is forwarded: the command reads an empty one.
-                None => drop(stdin),
-            }
+                Ok::<_, (&'static str, std::io::Error)>(recorded)
+            };
+            let _recorded = match set_up() {
+                Ok(recorded) => recorded,
+                Err((what, e)) => {
+                    // Dropping the shim kills it alone. Its SIGTERM path
+                    // also ends what the command already started.
+                    stop_command(process).await;
+                    return Err(io(what)(e));
+                }
+            };
             let mut ended = crate::traced::spawn(supervise_command(
                 process,
                 self.timeout,
@@ -3490,17 +3536,11 @@ impl InvocationRunner for BoxProcessRunner {
                         task = %self.task,
                         "the in-box min task run went away; stopped the task's command",
                     );
-                    128 + libc::SIGTERM
+                    HELPER_GONE_STATUS
                 }
             };
             if code != 0 {
-                return Err(Error::Execution {
-                    idx,
-                    code,
-                    reason: format!("exited with code {code}"),
-                    stderr: String::new(),
-                    stdout: String::new(),
-                });
+                return Err(command_failed(idx, code));
             }
         }
         Ok(())
@@ -6889,10 +6929,12 @@ exit $rc
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
-    // BOX-245: a command that the box cannot start is reported with the
-    // line of a process that did not start, and exit code 125.
+    // BOX-245: a shim that does not start is reported with the line of a
+    // process that did not start, and exit code 125. The test build runs the
+    // task's program in the shim's place. In a box, the shim starts and
+    // reports a program it cannot find itself, with exit code 127.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_in_box_task_whose_command_cannot_start_names_that_cause() {
+    async fn an_in_box_task_whose_shim_cannot_start_names_that_cause() {
         assert_eq!(
             in_box_run_reply("no-program").await,
             "error: Cannot run no-program in this box: the box could not start the task's \
@@ -7059,6 +7101,101 @@ exit $rc
             std::io::Read::read_to_string(&mut theirs, &mut reply).unwrap();
             assert_eq!(reply, "msg:next\nexit:0\n", "stdin {forward_stdin}");
         }
+    }
+
+    /// Runs `bash` in a live box through the runner of an in-box task, with
+    /// `options`.
+    async fn run_bash_in_box(bash: String, options: sandbox::RunOptions) -> Result<(), Error> {
+        let boxed = in_box_channel(in_box_task_repo()).await;
+        let mut runner = BoxProcessRunner {
+            host: boxed.handle.ensure_host("user".to_owned()).await.unwrap(),
+            task: "check".to_owned(),
+            vars: BTreeMap::new(),
+            timeout: None,
+        };
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let (mut out, mut err) = StreamWriter::pair_tagged(&ours, "err").unwrap();
+        let invocation = sandbox::config::Invocation {
+            executable: "/bin/bash".to_owned(),
+            args: vec!["-c".to_owned(), bash],
+            envs: Default::default(),
+        };
+        runner
+            .run_invocations(vec![invocation], &mut out, &mut err, options)
+            .await
+    }
+
+    // BOX-245: a helper that goes away while the box's host answers gets no
+    // command.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_does_not_start_once_its_helper_is_gone() {
+        let dir = tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let options = sandbox::RunOptions {
+            cancel,
+            current_dir: None,
+            stdin: None,
+            on_spawn: None,
+        };
+        let ended = run_bash_in_box(format!(": > {}", ran.display()), options).await;
+        assert!(
+            matches!(ended, Err(Error::Execution { code, .. }) if code == HELPER_GONE_STATUS),
+            "{ended:?}"
+        );
+        assert!(!ran.exists(), "the command ran");
+    }
+
+    // BOX-245: a run that fails once its command has started stops the
+    // command with SIGTERM, which the shim passes to the command's group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_whose_set_up_fails_stops_its_command() {
+        let dir = tempdir().unwrap();
+        let (ready, termed) = (dir.path().join("ready"), dir.path().join("termed"));
+        let bash = format!(
+            "trap 'kill $!; : > {}; exit 0' TERM; sleep 30 & : > {}; wait",
+            termed.display(),
+            ready.display()
+        );
+        let options = sandbox::RunOptions {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            current_dir: None,
+            stdin: None,
+            on_spawn: Some(Box::new(move |_| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !ready.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(std::io::Error::other("the box is stopping"))
+            })),
+        };
+        let ended = run_bash_in_box(bash, options).await;
+        assert!(
+            matches!(&ended, Err(Error::IO(_, _, e)) if e.to_string() == "the box is stopping"),
+            "{ended:?}"
+        );
+        assert!(termed.exists(), "the command got SIGTERM");
+    }
+
+    // BOX-245: a process that the task left behind can hold the task's stdin
+    // pipe open and read nothing. The run's end does not wait for it.
+    #[test]
+    fn a_forwarded_stdin_on_a_full_pipe_does_not_hold_the_run() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (_unread, pipe) = std::io::pipe().unwrap();
+        let forwarded = crate::exec::ForwardedStdin::start(&ours, pipe).unwrap();
+        let mut sender = theirs.try_clone().unwrap();
+        // More than the pipe holds. The write fails once the run closes the
+        // connection.
+        let sent = std::thread::spawn(move || sender.write_all(&vec![0; 4 << 20]));
+        let started = std::time::Instant::now();
+        forwarded.finish(std::time::Duration::from_millis(300));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            sent.join().unwrap().is_err(),
+            "the helper's connection closed"
+        );
     }
 
     // BOX-245: a command that closed its output and runs on still ends when
@@ -7488,6 +7625,7 @@ exit $rc
             home: DaemonAbsPath::try_new(Utf8PathBuf::try_from(home.path().to_path_buf()).unwrap())
                 .unwrap(),
             has_packages: HashSet::new(),
+            installed: HashMap::new(),
             box_id: "a session in a test".to_string(),
             session_id: None,
             ot: None,
@@ -7625,7 +7763,6 @@ exit $rc
                 .write_all(format!("{dir}\n").as_bytes())
                 .await
                 .unwrap();
-            installed: HashMap::new(),
             if let Some(mut reader) = stdin {
                 let got = spawn_blocking(move || {
                     let mut got = Vec::new();

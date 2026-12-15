@@ -581,8 +581,10 @@ impl ForwardedStdin {
     }
 
     /// Waits, up to `wait`, for the helper to close its side once the run
-    /// sent its last line. Past `wait`, the connection's read side closes
-    /// and the copy ends. Blocks, so call it off the runtime.
+    /// sent its last line. Past `wait`, the connection closes, and the copy
+    /// ends unless it waits on a full pipe. A process the task left behind
+    /// can hold that pipe open without reading it. The copy's thread then
+    /// ends when that process does. Blocks, so call it off the runtime.
     pub(crate) fn finish(self, wait: Duration) {
         if self.ended {
             return;
@@ -592,8 +594,7 @@ impl ForwardedStdin {
                 wait_secs = wait.as_secs(),
                 "the in-box min task run did not close its forwarded stdin; closed it"
             );
-            let _ = self.connection.shutdown(std::net::Shutdown::Read);
-            let _ = self.done.recv();
+            let _ = self.connection.shutdown(std::net::Shutdown::Both);
         }
     }
 }

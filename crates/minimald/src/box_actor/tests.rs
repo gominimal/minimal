@@ -15633,24 +15633,27 @@ async fn stop_ends_the_recorded_task_containers() {
 async fn stop_signals_only_the_shim_of_an_in_box_task_run() {
     let box_id = BoxId::mint();
     let dir = tempfile::tempdir().unwrap();
-    let termed = dir.path().join("termed");
+    let (trapped, termed) = (dir.path().join("trapped"), dir.path().join("termed"));
+    let checked = dir.path().join("checked");
     // The stand-in shim exits 0 at TERM. Its child stands in for another
-    // process of the box: it notes a TERM in a file, and ends once the shim
-    // is gone.
+    // process of the box: it notes a TERM in a file, and runs on until the
+    // test has checked it. The count bounds it when the test fails.
     let child = spawn_stand_in_box(&format!(
-        "(trap ': > {}' TERM; while kill -0 $$ 2>/dev/null; do sleep 0.05; done) & \
-         trap 'exit 0' TERM",
-        termed.display()
+        "(trap ': > {termed}' TERM; echo \"$(exec sh -c 'echo $PPID')\" > {trapped}.new; \
+         mv {trapped}.new {trapped}; i=0; \
+         while [ ! -e {checked} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done) & \
+         trap 'exit 0' TERM; while [ ! -e {trapped} ]; do sleep 0.01; done",
+        termed = termed.display(),
+        trapped = trapped.display(),
+        checked = checked.display(),
     ));
-    let _cleanup = KillOnDrop::pin(&child);
+    let cleanup = KillOnDrop::pin(&child);
     let _record = crate::box_runtime::record_task_shim(
         crate::box_runtime::untracked_task_run(box_id),
         child.id(),
     )
     .unwrap();
     let entrypoint = stand_in_entrypoint(child);
-    // The child has set its trap by now.
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let started = std::time::Instant::now();
     let _stop = super::stop_task_containers(
@@ -15665,9 +15668,21 @@ async fn stop_signals_only_the_shim_of_an_in_box_task_run() {
         started.elapsed() < Duration::from_secs(5),
         "the shim ends within the stop's grace period"
     );
-    let exit = entrypoint.await.unwrap().unwrap();
+    // The drop on a timeout kills the shim, so its blocking waiter ends.
+    let exit = tokio::time::timeout(Duration::from_secs(10), entrypoint).await;
+    drop(cleanup);
+    let exit = exit.expect("the stop ends the shim").unwrap().unwrap();
     assert_eq!(exit.code, 0, "the shim got the stop's SIGTERM");
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let other: libc::pid_t = std::fs::read_to_string(&trapped)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 delivers nothing.
+    let runs = unsafe { libc::kill(other, 0) } == 0;
+    std::fs::write(&checked, "").unwrap();
+    assert!(runs, "the other process outlives the shim");
     assert!(
         !termed.exists(),
         "the stop signalled a process other than the shim"
