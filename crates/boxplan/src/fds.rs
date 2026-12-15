@@ -28,6 +28,12 @@
 //! of its last master: it is the launch's until it is sent, the daemon's
 //! alone from then on, and never the supervisor's or the program's.
 //!
+//! One descriptor of the daemon's own stays with the supervisor: the lock
+//! of the box's id slot, where the daemon holds one. The slot's range is
+//! the box's for as long as a process of the box can run, and the
+//! supervisor is there for that long, so it keeps the lock it was born
+//! with. The launch closes its copy and the program never has one.
+//!
 //! This module holds the table. [`Held`] is what one process holds, [`FdState`]
 //! is the three processes of a launch, and [`apply`] is the kernel's rules for
 //! the steps that open, copy and close descriptors: a clone copies the whole
@@ -53,6 +59,7 @@ verus! {
 /// other the daemon had open.
 pub open spec fn nothing_held() -> Held {
     Held {
+        slot_lock: false,
         status_read: false,
         status_write: false,
         control_read: false,
@@ -115,7 +122,7 @@ pub open spec fn alive_is_the_supervisors_alone(state: FdState) -> bool {
     &&& !state.launch.alive_write
 }
 
-/// What D2 to D7 say of one state. [`apply`] keeps it; so every state
+/// What D2 to D8 say of one state. [`apply`] keeps it; so every state
 /// reached by any number of steps has it.
 pub open spec fn descriptors_are_sound(state: FdState) -> bool {
     // D2: nothing of the daemon's own is in the box's first process.
@@ -136,6 +143,9 @@ pub open spec fn descriptors_are_sound(state: FdState) -> bool {
     // is sent by a launch.
     &&& !state.supervisor.terminal_master
     &&& (state.daemon.terminal_master ==> state.supervisor_exists)
+    // D8: a supervisor holds the lock of the box's id slot where the daemon
+    // does.
+    &&& (state.supervisor_exists ==> state.supervisor.slot_lock == state.daemon.slot_lock)
 }
 
 /// The table when a launch has reached its exec and its supervisor waits,
@@ -145,9 +155,11 @@ pub open spec fn descriptors_as_planned(state: FdState, has_terminal: bool) -> b
     &&& state.executed
     &&& state.waiting
     &&& holds_only_its_streams(state.launch)
-    // The supervisor: its lifeline, the write end the launch looked at, and
-    // the box's first process.
+    // The supervisor: its lifeline, the write end the launch looked at, the
+    // box's first process, and the lock of the box's slot where the daemon
+    // holds one.
     &&& state.supervisor == Held {
+        slot_lock: state.daemon.slot_lock,
         lifeline_read: true,
         alive_write: true,
         launch_pidfd: true,
@@ -165,16 +177,17 @@ pub open spec fn descriptors_as_planned(state: FdState, has_terminal: bool) -> b
         supervisor_pidfd: true,
         daemon_streams: true,
         terminal_master: has_terminal,
+        slot_lock: state.daemon.slot_lock,
         other: state.daemon.other,
         ..nothing_held()
     }
 }
 
 /// What one accepted step keeps of the table, and what it relies on: D2 to
-/// D7 for the one step from `state` to `next`. [`apply`] and the function of
+/// D8 for the one step from `state` to `next`. [`apply`] and the function of
 /// each step promise it.
 pub open spec fn step_keeps_the_table(state: FdState, step: FdStep, next: FdState) -> bool {
-    // D2 to D7 as [`descriptors_are_sound`] says them.
+    // D2 to D8 as [`descriptors_are_sound`] says them.
     &&& (descriptors_are_sound(state) ==> descriptors_are_sound(next))
     // D3, where the signal is relied on.
     &&& (step is Look ==> alive_is_the_supervisors_alone(state) && state.launch.alive_read)
@@ -203,6 +216,10 @@ pub open spec fn step_keeps_the_table(state: FdState, step: FdStep, next: FdStat
     // the daemon's and the launch's, both held.
     &&& (step is SendBinds || step is SendTerminal
         ==> state.daemon.control_write && state.launch.control_read)
+    // D8: the lock of the box's slot stays the daemon's, and a supervisor's
+    // from its birth.
+    &&& next.daemon.slot_lock == state.daemon.slot_lock
+    &&& (state.supervisor_exists ==> next.supervisor.slot_lock == state.supervisor.slot_lock)
     // What the daemon had open before stays the daemon's to keep, its own
     // streams included.
     &&& next.daemon.other == state.daemon.other
@@ -249,12 +266,14 @@ pub open spec fn run_result(state: FdState, steps: Seq<FdStep>) -> Result<FdStat
 }
 
 /// The table before anything is opened: the daemon holds its own standard
-/// streams, the three it is to give the box, and whatever else it had open.
-pub open spec fn initial_state(daemon_holds_others: bool) -> FdState {
+/// streams, the three it is to give the box, the lock of the box's id slot
+/// where it holds one, and whatever else it had open.
+pub open spec fn initial_state(daemon_holds_others: bool, holds_slot_lock: bool) -> FdState {
     FdState {
         daemon: Held {
             daemon_streams: true,
             box_streams: true,
+            slot_lock: holds_slot_lock,
             other: daemon_holds_others,
             ..nothing_held()
         },
@@ -347,76 +366,133 @@ pub open spec fn planned_descriptors(sends_binds: bool, has_terminal: bool) -> S
 /// the table at the end is as planned.
 pub proof fn lemma_the_planned_order_leaves_the_planned_table(
     daemon_holds_others: bool,
+    holds_slot_lock: bool,
     sends_binds: bool,
     has_terminal: bool,
 )
     ensures
         run_result(
-            initial_state(daemon_holds_others),
+            initial_state(daemon_holds_others, holds_slot_lock),
             planned_descriptors(sends_binds, has_terminal),
         ) is Ok,
         descriptors_as_planned(
             run_result(
-                initial_state(daemon_holds_others),
+                initial_state(daemon_holds_others, holds_slot_lock),
                 planned_descriptors(sends_binds, has_terminal),
             )->Ok_0,
             has_terminal,
         ),
 {
-    match (daemon_holds_others, sends_binds, has_terminal) {
-        (false, false, false) => {
-            assert(run_result(initial_state(false), planned_descriptors(false, false)) is Ok
+    match (daemon_holds_others, holds_slot_lock, sends_binds, has_terminal) {
+        (false, false, false, false) => {
+            assert(run_result(initial_state(false, false), planned_descriptors(false, false)) is Ok
                 && descriptors_as_planned(
-                run_result(initial_state(false), planned_descriptors(false, false))->Ok_0,
+                run_result(initial_state(false, false), planned_descriptors(false, false))->Ok_0,
                 false,
             )) by (compute);
         },
-        (false, false, true) => {
-            assert(run_result(initial_state(false), planned_descriptors(false, true)) is Ok
+        (false, false, false, true) => {
+            assert(run_result(initial_state(false, false), planned_descriptors(false, true)) is Ok
                 && descriptors_as_planned(
-                run_result(initial_state(false), planned_descriptors(false, true))->Ok_0,
+                run_result(initial_state(false, false), planned_descriptors(false, true))->Ok_0,
                 true,
             )) by (compute);
         },
-        (false, true, false) => {
-            assert(run_result(initial_state(false), planned_descriptors(true, false)) is Ok
+        (false, false, true, false) => {
+            assert(run_result(initial_state(false, false), planned_descriptors(true, false)) is Ok
                 && descriptors_as_planned(
-                run_result(initial_state(false), planned_descriptors(true, false))->Ok_0,
+                run_result(initial_state(false, false), planned_descriptors(true, false))->Ok_0,
                 false,
             )) by (compute);
         },
-        (false, true, true) => {
-            assert(run_result(initial_state(false), planned_descriptors(true, true)) is Ok
+        (false, false, true, true) => {
+            assert(run_result(initial_state(false, false), planned_descriptors(true, true)) is Ok
                 && descriptors_as_planned(
-                run_result(initial_state(false), planned_descriptors(true, true))->Ok_0,
+                run_result(initial_state(false, false), planned_descriptors(true, true))->Ok_0,
                 true,
             )) by (compute);
         },
-        (true, false, false) => {
-            assert(run_result(initial_state(true), planned_descriptors(false, false)) is Ok
+        (false, true, false, false) => {
+            assert(run_result(initial_state(false, true), planned_descriptors(false, false)) is Ok
                 && descriptors_as_planned(
-                run_result(initial_state(true), planned_descriptors(false, false))->Ok_0,
+                run_result(initial_state(false, true), planned_descriptors(false, false))->Ok_0,
                 false,
             )) by (compute);
         },
-        (true, false, true) => {
-            assert(run_result(initial_state(true), planned_descriptors(false, true)) is Ok
+        (false, true, false, true) => {
+            assert(run_result(initial_state(false, true), planned_descriptors(false, true)) is Ok
                 && descriptors_as_planned(
-                run_result(initial_state(true), planned_descriptors(false, true))->Ok_0,
+                run_result(initial_state(false, true), planned_descriptors(false, true))->Ok_0,
                 true,
             )) by (compute);
         },
-        (true, true, false) => {
-            assert(run_result(initial_state(true), planned_descriptors(true, false)) is Ok
+        (false, true, true, false) => {
+            assert(run_result(initial_state(false, true), planned_descriptors(true, false)) is Ok
                 && descriptors_as_planned(
-                run_result(initial_state(true), planned_descriptors(true, false))->Ok_0,
+                run_result(initial_state(false, true), planned_descriptors(true, false))->Ok_0,
                 false,
             )) by (compute);
         },
-        (true, true, true) => {
-            assert(run_result(initial_state(true), planned_descriptors(true, true)) is Ok
+        (false, true, true, true) => {
+            assert(run_result(initial_state(false, true), planned_descriptors(true, true)) is Ok
                 && descriptors_as_planned(
-                run_result(initial_state(true), planned_descriptors(true, true))->Ok_0,
+                run_result(initial_state(false, true), planned_descriptors(true, true))->Ok_0,
+                true,
+            )) by (compute);
+        },
+        (true, false, false, false) => {
+            assert(run_result(initial_state(true, false), planned_descriptors(false, false)) is Ok
+                && descriptors_as_planned(
+                run_result(initial_state(true, false), planned_descriptors(false, false))->Ok_0,
+                false,
+            )) by (compute);
+        },
+        (true, false, false, true) => {
+            assert(run_result(initial_state(true, false), planned_descriptors(false, true)) is Ok
+                && descriptors_as_planned(
+                run_result(initial_state(true, false), planned_descriptors(false, true))->Ok_0,
+                true,
+            )) by (compute);
+        },
+        (true, false, true, false) => {
+            assert(run_result(initial_state(true, false), planned_descriptors(true, false)) is Ok
+                && descriptors_as_planned(
+                run_result(initial_state(true, false), planned_descriptors(true, false))->Ok_0,
+                false,
+            )) by (compute);
+        },
+        (true, false, true, true) => {
+            assert(run_result(initial_state(true, false), planned_descriptors(true, true)) is Ok
+                && descriptors_as_planned(
+                run_result(initial_state(true, false), planned_descriptors(true, true))->Ok_0,
+                true,
+            )) by (compute);
+        },
+        (true, true, false, false) => {
+            assert(run_result(initial_state(true, true), planned_descriptors(false, false)) is Ok
+                && descriptors_as_planned(
+                run_result(initial_state(true, true), planned_descriptors(false, false))->Ok_0,
+                false,
+            )) by (compute);
+        },
+        (true, true, false, true) => {
+            assert(run_result(initial_state(true, true), planned_descriptors(false, true)) is Ok
+                && descriptors_as_planned(
+                run_result(initial_state(true, true), planned_descriptors(false, true))->Ok_0,
+                true,
+            )) by (compute);
+        },
+        (true, true, true, false) => {
+            assert(run_result(initial_state(true, true), planned_descriptors(true, false)) is Ok
+                && descriptors_as_planned(
+                run_result(initial_state(true, true), planned_descriptors(true, false))->Ok_0,
+                false,
+            )) by (compute);
+        },
+        (true, true, true, true) => {
+            assert(run_result(initial_state(true, true), planned_descriptors(true, true)) is Ok
+                && descriptors_as_planned(
+                run_result(initial_state(true, true), planned_descriptors(true, true))->Ok_0,
                 true,
             )) by (compute);
         },
@@ -470,6 +546,10 @@ pub struct Held {
     /// The master of the box's terminal, for a box whose streams are one:
     /// the other side of what the program reads and writes. Close-on-exec.
     pub terminal_master: bool,
+    /// The lock of the box's id slot: the open of the slot's file that a
+    /// daemon which locks its slots holds. The table does not rely on its
+    /// being close-on-exec.
+    pub slot_lock: bool,
     /// Anything else the daemon had open when it created the box: other
     /// boxes' pipes, sockets, files. Not all of it is close-on-exec.
     pub other: bool,
@@ -485,6 +565,7 @@ impl Held {
     ))]
     pub fn nothing() -> Self {
         Self {
+            slot_lock: false,
             status_read: false,
             status_write: false,
             control_read: false,
@@ -536,6 +617,7 @@ impl Held {
             assert(!held.daemon_streams);
             assert(held.box_streams);
             assert(!held.terminal_master);
+            assert(!held.slot_lock);
             assert(!held.other);
         }
         held
@@ -561,8 +643,8 @@ impl Held {
     }
 
     /// What the supervisor keeps of the copy of the daemon's table it is
-    /// born with: its own ends of the four pipes and the box's standard
-    /// streams, and nothing else. This is the list the shell closes by. It
+    /// born with: its own ends of the four pipes, the box's standard
+    /// streams and the lock of the box's slot, and nothing else. This is the list the shell closes by. It
     /// closes everything else, so a pipe opened before it goes too, and it
     /// puts the box's streams where the daemon's own were.
     #[must_use]
@@ -579,8 +661,10 @@ impl Held {
             !result.alive_write,
             !result.binds,
             !result.terminal_master,
+            result.slot_lock == self.slot_lock,
         returns
             (Held {
+                slot_lock: self.slot_lock,
                 status_write: self.status_write,
                 control_read: self.control_read,
                 lifeline_read: self.lifeline_read,
@@ -591,6 +675,7 @@ impl Held {
     ))]
     pub fn without_strays(self) -> Self {
         Held {
+            slot_lock: self.slot_lock,
             status_write: self.status_write,
             control_read: self.control_read,
             lifeline_read: self.lifeline_read,
@@ -602,7 +687,8 @@ impl Held {
 
     /// What the program holds of what its launch held: an exec drops what
     /// is close-on-exec. Every descriptor a launch opens is. Standard
-    /// streams are not, and what else the daemon had open may not be.
+    /// streams are not, and the lock of the box's slot and what else the
+    /// daemon had open may not be.
     ///
     /// # Errors
     ///
@@ -622,12 +708,13 @@ impl Held {
                 let kept = Held {
                     daemon_streams: self.daemon_streams,
                     box_streams: self.box_streams,
+                    slot_lock: self.slot_lock,
                     other: self.other,
                     ..nothing_held()
                 };
                 if self.terminal_master {
                     Err(FdViolation::TerminalNotSent)
-                } else if kept.other || kept.daemon_streams {
+                } else if kept.other || kept.daemon_streams || kept.slot_lock {
                     Err(FdViolation::WouldInherit)
                 } else if !kept.box_streams {
                     Err(FdViolation::WithoutStreams)
@@ -638,16 +725,18 @@ impl Held {
     ))]
     pub fn across_an_exec(self) -> Result<Self, FdViolation> {
         // What an exec keeps: the standard streams, the daemon's and the
-        // box's, and what else the daemon had open.
+        // box's, the lock of the box's slot, and what else the daemon had
+        // open.
         let kept = Held {
             daemon_streams: self.daemon_streams,
             box_streams: self.box_streams,
+            slot_lock: self.slot_lock,
             other: self.other,
             ..Self::nothing()
         };
         if self.terminal_master {
             Err(FdViolation::TerminalNotSent)
-        } else if kept.other || kept.daemon_streams {
+        } else if kept.other || kept.daemon_streams || kept.slot_lock {
             Err(FdViolation::WouldInherit)
         } else if !kept.box_streams {
             Err(FdViolation::WithoutStreams)
@@ -681,7 +770,8 @@ pub enum FdStep {
     /// descriptor for it.
     CloneLaunch,
     /// The launch closes what is the supervisor's: the write end of the pipe
-    /// it looks at, the lifeline, the information pipe.
+    /// it looks at, the lifeline, the information pipe, the lock of the
+    /// box's slot.
     LaunchClosesSupervisorEnds,
     /// The supervisor closes what is the launch's: the read end of the pipe
     /// the launch looks at, the status and control pipes, the box's standard
@@ -739,7 +829,7 @@ impl FdStep {
 /// one that leaves the launch to clone them, and for a box whose streams
 /// are a terminal of its own (`has_terminal`) or are not. After the second
 /// clone the supervisor and the launch run side by side; this is one
-/// interleaving, and D2 to D7 hold of every other.
+/// interleaving, and D2 to D8 hold of every other.
 ///
 /// THEOREM D1: run from [`FdState::initial`], every step of
 /// each plan is accepted by [`apply`], and the table at the end is as
@@ -858,23 +948,26 @@ pub struct FdState {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl FdState {
     /// The table before a launch: only the daemon exists. It holds its own
-    /// standard streams, the three it is to give the box, and whatever else
-    /// it had open (`daemon_holds_others`).
+    /// standard streams, the three it is to give the box, the lock of the
+    /// box's id slot where it holds one (`holds_slot_lock`), and whatever
+    /// else it had open (`daemon_holds_others`).
     #[must_use]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
         ensures
-            result == initial_state(daemon_holds_others),
+            result == initial_state(daemon_holds_others, holds_slot_lock),
             descriptors_are_sound(result),
             !result.executed,
             !result.launch_exists,
             result.daemon.other == daemon_holds_others,
             result.daemon.daemon_streams,
             result.daemon.box_streams,
+            result.daemon.slot_lock == holds_slot_lock,
     ))]
-    pub fn initial(daemon_holds_others: bool) -> Self {
+    pub fn initial(daemon_holds_others: bool, holds_slot_lock: bool) -> Self {
         let mut daemon = Held::nothing();
         daemon.daemon_streams = true;
         daemon.box_streams = true;
+        daemon.slot_lock = holds_slot_lock;
         daemon.other = daemon_holds_others;
         Self {
             daemon,
@@ -891,8 +984,9 @@ impl FdState {
 
     /// Whether the table is the one a launch that reached its exec must
     /// leave: the program with its standard streams and nothing else, the
-    /// supervisor with its lifeline, the write end the launch looked at and
-    /// the box's first process, the daemon with its own ends of the pipes,
+    /// supervisor with its lifeline, the write end the launch looked at, the
+    /// box's first process and the lock of the box's slot where the daemon
+    /// holds one, the daemon with its own ends of the pipes,
     /// its supervisor, its own streams, what it had before, and the master
     /// of the box's terminal when the box has one (`has_terminal`) and no
     /// such master when it has none.
@@ -906,6 +1000,7 @@ impl FdState {
         supervisor.lifeline_read = true;
         supervisor.alive_write = true;
         supervisor.launch_pidfd = true;
+        supervisor.slot_lock = self.daemon.slot_lock;
         let mut daemon = Held::nothing();
         daemon.status_read = true;
         daemon.control_write = true;
@@ -914,6 +1009,7 @@ impl FdState {
         daemon.supervisor_pidfd = true;
         daemon.daemon_streams = true;
         daemon.terminal_master = has_terminal;
+        daemon.slot_lock = self.daemon.slot_lock;
         daemon.other = self.daemon.other;
         self.executed
             && self.waiting
@@ -1010,13 +1106,20 @@ pub enum FdViolation {
 /// only when a launch that holds it sends it, a launch that still holds it
 /// does not become the program, and the program never holds it (D4).
 ///
+/// THEOREM D8: the lock of a box's id slot is its supervisor's for as long
+/// as the supervisor exists, where the daemon holds one. Whatever steps are
+/// run, in whatever order, a supervisor holds the lock exactly where the
+/// daemon does, no step takes it from either, and the program never holds
+/// it (D4). With A54 the slot stays locked until the daemon and the
+/// supervisor are both gone.
+///
 /// # Errors
 ///
 /// Returns the [`FdViolation`] the step would be.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
         match result {
-            // D2 to D7, one step.
+            // D2 to D8, one step.
             Ok(next) => step_keeps_the_table(state, step, next),
             Err(_) => true,
         },
@@ -1318,7 +1421,8 @@ fn clone_launch(state: FdState) -> Result<FdState, FdViolation> {
 }
 
 /// The launch closes what is the supervisor's: the write end of the pipe
-/// it looks at, the lifeline, the information pipe.
+/// it looks at, the lifeline, the information pipe, the lock of the box's
+/// slot.
 #[cfg_attr(verus_keep_ghost, verifier::allow_in_spec)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
@@ -1332,6 +1436,7 @@ fn clone_launch(state: FdState) -> Result<FdState, FdViolation> {
             } else {
                 Ok(FdState {
                     launch: Held {
+                        slot_lock: false,
                         alive_write: false,
                         lifeline_read: false,
                         info_write: false,
@@ -1347,6 +1452,7 @@ fn launch_closes_supervisor_ends(state: FdState) -> Result<FdState, FdViolation>
     } else {
         Ok(FdState {
             launch: Held {
+                slot_lock: false,
                 alive_write: false,
                 lifeline_read: false,
                 info_write: false,
@@ -1770,7 +1876,7 @@ fn exec(state: FdState) -> Result<FdState, FdViolation> {
     ensures
         // Every step is taken, in order, until one is refused.
         result == run_result(state, steps@),
-        // D2 to D7 for runs of any length: whatever the steps, nothing of
+        // D2 to D8 for runs of any length: whatever the steps, nothing of
         // the daemon's is in the box, its own streams included, a waiting
         // supervisor's lifeline is the daemon's alone, the program holds its
         // standard streams and nothing else, and the supervisor holds no
@@ -1822,7 +1928,7 @@ mod tests {
             (true, true, true),
         ] {
             let plan = fd_plan(sends_binds, has_terminal);
-            let end = run(FdState::initial(daemon_holds_others), plan);
+            let end = run(FdState::initial(daemon_holds_others, false), plan);
             let end = end.unwrap_or_else(|violation| panic!("{violation:?}"));
             assert!(end.as_planned(has_terminal), "{end:?}");
             // The table of the other kind of box is not this one.
@@ -1843,6 +1949,42 @@ mod tests {
         }
     }
 
+    /// The lock of a box's slot is the daemon's and the supervisor's from
+    /// the supervisor's birth, the launch closes its copy, and the program
+    /// has none. A daemon that holds no lock gives none.
+    #[test]
+    fn a_slots_lock_is_the_daemons_and_the_supervisors_and_never_the_programs() {
+        for (sends_binds, has_terminal) in [(false, false), (true, true)] {
+            let plan = fd_plan(sends_binds, has_terminal);
+            let mut state = FdState::initial(true, true);
+            for step in plan {
+                state = apply(state, *step).unwrap();
+                assert!(state.daemon.slot_lock);
+                assert!(!state.supervisor_exists || state.supervisor.slot_lock);
+            }
+            assert!(state.as_planned(has_terminal), "{state:?}");
+            assert!(state.supervisor.slot_lock && !state.launch.slot_lock);
+            let none = run(FdState::initial(true, false), plan).unwrap();
+            assert!(none.as_planned(has_terminal), "{none:?}");
+            assert!(!none.daemon.slot_lock && !none.supervisor.slot_lock);
+        }
+        let born = run(
+            FdState::initial(false, true),
+            &[
+                FdStep::OpenPipes,
+                FdStep::CloneSupervisor,
+                FdStep::SupervisorClosesStrays,
+                FdStep::OpenAlive,
+                FdStep::CloneLaunch,
+            ],
+        )
+        .unwrap();
+        assert!(born.launch.slot_lock);
+        assert_eq!(apply(born, FdStep::Exec), Err(FdViolation::WouldInherit));
+        let closed = apply(born, FdStep::LaunchClosesSupervisorEnds).unwrap();
+        assert!(!closed.launch.slot_lock && closed.supervisor.slot_lock);
+    }
+
     /// A bind's clone is made only for a launch that exists, reaches the
     /// launch only by a send from a daemon that holds it, and is never in
     /// the supervisor: every step that copies a table comes too early for
@@ -1856,13 +1998,13 @@ mod tests {
             FdStep::SupervisorClosesStrays,
             FdStep::OpenAlive,
         ];
-        let state = run(FdState::initial(true), &before_the_launch).unwrap();
+        let state = run(FdState::initial(true, false), &before_the_launch).unwrap();
         assert_eq!(
             apply(state, FdStep::MakeBinds),
             Err(FdViolation::NeedsLaunch(FdStep::MakeBinds))
         );
         assert_eq!(
-            apply(FdState::initial(false), FdStep::MakeBinds),
+            apply(FdState::initial(false, false), FdStep::MakeBinds),
             Err(FdViolation::NeedsSupervisor(FdStep::MakeBinds))
         );
         let made = run(
@@ -1903,7 +2045,7 @@ mod tests {
             FdStep::DaemonClosesChildEnds,
             FdStep::OpenAlive,
         ];
-        let state = run(FdState::initial(true), &early).unwrap();
+        let state = run(FdState::initial(true, false), &early).unwrap();
         assert!(state.supervisor.other && state.supervisor.lifeline_write);
         assert_eq!(
             apply(state, FdStep::CloneLaunch),
@@ -1927,7 +2069,7 @@ mod tests {
             FdStep::OpenAlive,
             FdStep::CloneLaunch,
         ];
-        let state = run(FdState::initial(false), &to_the_launch).unwrap();
+        let state = run(FdState::initial(false, false), &to_the_launch).unwrap();
         assert!(state.launch.alive_write);
         assert_eq!(
             apply(state, FdStep::Look),
@@ -1940,7 +2082,7 @@ mod tests {
     #[test]
     fn a_supervisor_that_kept_the_lifelines_write_end_does_not_wait() {
         let cloned = run(
-            FdState::initial(false),
+            FdState::initial(false, false),
             &[FdStep::OpenPipes, FdStep::CloneSupervisor],
         )
         .unwrap();
@@ -1953,7 +2095,7 @@ mod tests {
 
     #[test]
     fn the_program_holds_its_streams_and_gets_nothing_more() {
-        let done = run(FdState::initial(true), fd_plan(true, true)).unwrap();
+        let done = run(FdState::initial(true, false), fd_plan(true, true)).unwrap();
         for step in FdStep::ALL {
             if let Ok(next) = apply(done, step) {
                 assert_eq!(next.launch, Held::only_the_streams(), "{step:?}");
@@ -1985,7 +2127,7 @@ mod tests {
             FdStep::CloneSupervisor,
             FdStep::DaemonClosesChildEnds,
         ];
-        let born = run(FdState::initial(false), &early).unwrap();
+        let born = run(FdState::initial(false, false), &early).unwrap();
         assert!(born.supervisor.daemon_streams && born.supervisor.box_streams);
         assert!(born.daemon.daemon_streams && !born.daemon.box_streams);
         // Only its ends of the pipes stand between this supervisor and the
@@ -2047,12 +2189,12 @@ mod tests {
             FdStep::LaunchClosesSupervisorEnds,
             FdStep::SupervisorClosesLaunchEnds,
         ];
-        let before = run(FdState::initial(true), &to_the_launch[..5]).unwrap();
+        let before = run(FdState::initial(true, false), &to_the_launch[..5]).unwrap();
         assert_eq!(
             apply(before, FdStep::MakeTerminal),
             Err(FdViolation::NeedsLaunch(FdStep::MakeTerminal))
         );
-        let launched = run(FdState::initial(true), &to_the_launch).unwrap();
+        let launched = run(FdState::initial(true, false), &to_the_launch).unwrap();
         assert_eq!(
             apply(launched, FdStep::SendTerminal),
             Err(FdViolation::NoTerminalToSend)
@@ -2079,7 +2221,7 @@ mod tests {
     fn a_send_needs_both_ends_of_the_control_socket() {
         let before = |plan: &[FdStep], step: FdStep| {
             let at = plan.iter().position(|planned| *planned == step).unwrap();
-            run(FdState::initial(false), &plan[..at]).unwrap()
+            run(FdState::initial(false, false), &plan[..at]).unwrap()
         };
         let cases = [
             (
@@ -2107,7 +2249,7 @@ mod tests {
 
     #[test]
     fn each_step_is_taken_once_and_needs_what_it_touches() {
-        let empty = FdState::initial(false);
+        let empty = FdState::initial(false, false);
         assert_eq!(
             apply(empty, FdStep::CloneSupervisor),
             Err(FdViolation::NeedsPipes(FdStep::CloneSupervisor))
@@ -2152,13 +2294,15 @@ mod kani_proofs {
         let sends_binds: bool = kani::any();
         let has_terminal: bool = kani::any();
         let end = run(
-            FdState::initial(kani::any()),
+            FdState::initial(kani::any(), kani::any()),
             fd_plan(sends_binds, has_terminal),
         );
         assert!(end.is_ok());
         if let Ok(state) = end {
             assert!(state.as_planned(has_terminal));
             assert!(state.daemon.terminal_master == has_terminal);
+            assert!(state.supervisor.slot_lock == state.daemon.slot_lock);
+            assert!(!state.launch.slot_lock);
             kani::cover!(
                 sends_binds && has_terminal,
                 "the longest planned order ends accepted"
@@ -2170,19 +2314,20 @@ mod kani_proofs {
         }
     }
 
-    /// D2 to D7: whatever nineteen steps are run, in whatever order,
+    /// D2 to D8: whatever nineteen steps are run, in whatever order,
     /// nothing of the daemon's own is in the box's first process, its
     /// standard streams included, a waiting supervisor's lifeline is the
     /// daemon's alone, a program holds its standard streams and nothing
-    /// else, and the supervisor holds no clone of a bind and no terminal's
-    /// master. Nineteen is one more than the longest planned order, which
+    /// else, the supervisor holds no clone of a bind and no terminal's
+    /// master, and it holds the lock of the box's slot where the daemon
+    /// does. Nineteen is one more than the longest planned order, which
     /// is shown to end inside the walk; Verus has the same for runs of any
     /// length.
     #[kani::proof]
     #[kani::unwind(20)]
     fn no_order_of_steps_leaks_a_descriptor_into_the_box() {
         let longest = fd_plan(true, true);
-        let mut state = FdState::initial(kani::any());
+        let mut state = FdState::initial(kani::any(), kani::any());
         // How many steps so far were the longest planned order's, in its
         // order, each accepted, with none beside them.
         let mut followed = 0;
@@ -2206,6 +2351,9 @@ mod kani_proofs {
             assert!(!state.launch.daemon_streams);
             assert!(!state.supervisor.binds);
             assert!(!state.supervisor.terminal_master);
+            assert!(
+                !state.supervisor_exists || state.supervisor.slot_lock == state.daemon.slot_lock
+            );
             taken += 1;
             kani::cover!(
                 followed == longest.len() && state.executed,

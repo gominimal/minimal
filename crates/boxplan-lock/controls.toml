@@ -1,5 +1,5 @@
 # The negative controls of boxplan, one [[control]] table each.
-runs = ["run-33"]
+runs = ["run-34"]
 [[control]]
 id = "ids:1"
 module = "ids"
@@ -940,8 +940,8 @@ state = "live"
 [[control]]
 id = "fds:15"
 edit = [
-  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams {", replacement = "                } else if kept.daemon_streams {", within = "Held::across_an_exec"},
-  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams {", replacement = "\n        } else if kept.daemon_streams {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "                } else if kept.daemon_streams || kept.slot_lock {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "\n        } else if kept.daemon_streams || kept.slot_lock {", within = "Held::across_an_exec"},
 ]
 module = "fds"
 clause = "D4"
@@ -951,8 +951,8 @@ state = "live"
 [[control]]
 id = "fds:16"
 edit = [
-  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams {", replacement = "                } else if kept.other {", within = "Held::across_an_exec"},
-  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams {", replacement = "\n        } else if kept.other {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "                } else if kept.other || kept.slot_lock {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "\n        } else if kept.other || kept.slot_lock {", within = "Held::across_an_exec"},
 ]
 module = "fds"
 clause = "D6"
@@ -2950,3 +2950,78 @@ fail_in = ["creds::lemma_the_invariant_is_kept"]
 also_in = []
 state = "live"
 edit = [{file = "creds.rs", text = "        step_refused(state, step) is None ==> (exec_only_when_dropped(state)\n            ==> exec_only_when_dropped(state_after(state, step))),", replacement = "        step_refused(state, step) is None ==> (true\n            ==> exec_only_when_dropped(state_after(state, step))),", within = "lemma_the_invariant_is_kept"}]
+[[control]]
+id = "fds:73"
+module = "fds"
+clause = "D8"
+what = "D8: closing the strays closes the lock of the box's slot"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "Held::without_strays"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "            (Held {\n                slot_lock: self.slot_lock,\n", replacement = "            (Held {\n", within = "Held::without_strays"},
+  {file = "fds.rs", text = "        Held {\n            slot_lock: self.slot_lock,\n", replacement = "        Held {\n", within = "Held::without_strays"},
+]
+[[control]]
+id = "fds:74"
+module = "fds"
+clause = "D8"
+what = "D8: the launch keeps its copy of the lock of the box's slot"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        slot_lock: false,\n                        alive_write: false,\n", replacement = "                        alive_write: false,\n", within = "launch_closes_supervisor_ends"},
+  {file = "fds.rs", text = "            launch: Held {\n                slot_lock: false,\n", replacement = "            launch: Held {\n", within = "launch_closes_supervisor_ends"},
+]
+[[control]]
+id = "fds:75"
+module = "fds"
+clause = "D8"
+what = "D8: the daemon closes the lock of the box's slot with the supervisor's ends"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::daemon_closes_child_ends"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        box_streams: false,\n                        ..state.daemon\n", replacement = "                        box_streams: false,\n                        slot_lock: false,\n                        ..state.daemon\n", within = "daemon_closes_child_ends"},
+  {file = "fds.rs", text = "                box_streams: false,\n                ..state.daemon\n", replacement = "                box_streams: false,\n                slot_lock: false,\n                ..state.daemon\n", within = "daemon_closes_child_ends"},
+]
+[[control]]
+id = "fds:76"
+module = "fds"
+clause = "D8"
+what = "D8: the supervisor closes the lock of the box's slot with the launch's ends"
+fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::supervisor_closes_launch_ends"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                        box_streams: false,\n                        ..state.supervisor\n", replacement = "                        box_streams: false,\n                        slot_lock: false,\n                        ..state.supervisor\n", within = "supervisor_closes_launch_ends"},
+  {file = "fds.rs", text = "                box_streams: false,\n                ..state.supervisor\n", replacement = "                box_streams: false,\n                slot_lock: false,\n                ..state.supervisor\n", within = "supervisor_closes_launch_ends"},
+]
+[[control]]
+id = "fds:77"
+module = "fds"
+clause = "D8"
+what = "D8: an exec takes the lock of the box's slot into the program"
+fail_in = ["Held::across_an_exec"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "                } else if kept.other || kept.daemon_streams {", within = "Held::across_an_exec"},
+  {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "\n        } else if kept.other || kept.daemon_streams {", within = "Held::across_an_exec"},
+]
+[[control]]
+id = "fds:78"
+module = "fds"
+clause = "D8"
+what = "D8: the planned table leaves the supervisor without the lock of the box's slot"
+fail_in = ["FdState::as_planned"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "        supervisor.slot_lock = self.daemon.slot_lock;\n", replacement = "", within = "FdState::as_planned"},
+]
+[[control]]
+id = "fds:79"
+module = "fds"
+clause = "D8"
+what = "D8: a daemon that holds the lock of a box's slot starts as holding none"
+fail_in = ["FdState::initial"]
+state = "live"
+edit = [
+  {file = "fds.rs", text = "        daemon.slot_lock = holds_slot_lock;\n", replacement = "", within = "FdState::initial"},
+]

@@ -915,7 +915,7 @@ fn supervisor_keeps(
 ) -> io::Result<[u32; 4]> {
     let unknown = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let born = fds::run(
-        FdState::initial(true),
+        FdState::initial(true, false),
         &[FdStep::OpenPipes, FdStep::CloneSupervisor],
     )
     .map_err(|violation| unknown(format!("the kernel refuses the plan: {violation:?}")))?;

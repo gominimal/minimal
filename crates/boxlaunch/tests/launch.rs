@@ -1544,7 +1544,7 @@ fn a_running_box_holds_the_descriptors_the_kernel_plans() {
         Launch::Started,
         "{events:?}"
     );
-    let planned = boxplan::fds::run(FdState::initial(true), fd_plan(false, false)).unwrap();
+    let planned = boxplan::fds::run(FdState::initial(true, false), fd_plan(false, false)).unwrap();
     assert!(planned.as_planned(false));
     let first = launching.first_pid().expect("the box has a first process");
 
@@ -3210,7 +3210,7 @@ fn the_daemons_master_is_the_only_one_of_a_boxs_terminal() {
         .take_terminal()
         .expect("the daemon holds the master");
 
-    let planned = boxplan::fds::run(FdState::initial(false), fd_plan(false, true)).unwrap();
+    let planned = boxplan::fds::run(FdState::initial(false, false), fd_plan(false, true)).unwrap();
     assert!(planned.as_planned(true));
     assert!(planned.daemon.terminal_master && !planned.supervisor.terminal_master);
     let first = launching.first_pid().expect("the box has a first process");
@@ -6411,7 +6411,7 @@ fn a_box_with_a_tap_holds_no_descriptor_of_its_network() {
         })
         .unwrap();
     assert_eq!(reading, Launch::Started, "{events:?}");
-    let planned = boxplan::fds::run(FdState::initial(false), fd_plan(false, false)).unwrap();
+    let planned = boxplan::fds::run(FdState::initial(false, false), fd_plan(false, false)).unwrap();
     let first = launching.first_pid().expect("the box has a first process");
     assert_eq!(
         settled(launching.pid(), &planned_beyond_stdio(planned.supervisor)),
@@ -7600,7 +7600,7 @@ fn a_box_with_an_id_range_is_sent_its_binds() {
 
     // The supervisor holds what the table plans for it, and no clone; the
     // program holds nothing.
-    let planned = boxplan::fds::run(FdState::initial(false), fd_plan(true, false)).unwrap();
+    let planned = boxplan::fds::run(FdState::initial(false, false), fd_plan(true, false)).unwrap();
     assert!(planned.as_planned(false));
     assert!(!planned.supervisor.binds && !planned.launch.binds && !planned.daemon.binds);
     let first = launching.first_pid().expect("the box has a first process");
