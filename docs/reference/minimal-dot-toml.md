@@ -1022,7 +1022,6 @@ Minimal reads one, it prints a hint that names the change to make.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-| `profile` under `[defaults]` | no `profile`: list its packages in `packages`, as the paragraph below this table says |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
@@ -1039,7 +1038,8 @@ such as `A-B`, fails as the same name in `env_vars` fails. Rename the
 variable to a POSIX-shaped name, such as `A_B`. Then update each script
 and file that reads the old name.
 
-`profile` is deprecated. A box still starts from a table that sets
-`profile`, and loading the file prints a warning that names the table. List
-the packages a box needs in `packages` instead.
+Minimal has no profiles. A start or a run of an entry fails with exit code
+3 when a table that the entry takes its settings from sets `profile`,
+`[defaults]` included. The error names the table. List the packages a box
+needs in `packages` of that table instead.
 A task's own `args` key is not a legacy spelling, and it keeps its meaning.
