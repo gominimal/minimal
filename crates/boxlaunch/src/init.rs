@@ -107,7 +107,7 @@ impl ChildPlan {
     /// the first process in the init's place.
     ///
     /// Calls: `rt_sigaction`, `sigprocmask`, `clone3`, `close_range`,
-    /// `kill`, `waitpid`, `write`, `_exit`; and in the child, those of
+    /// `prctl`, `kill`, `waitpid`, `write`, `_exit`; and in the child, those of
     /// [`Self::exec`].
     pub(crate) fn exec_under_init(&self, report: libc::c_int) -> ! {
         // The handlers go in before the fork, with the signals blocked, so
@@ -170,6 +170,12 @@ impl ChildPlan {
         // the program closed them, and its copy of the status pipe would
         // keep the daemon from seeing the program's exec.
         keep_only(report);
+        // With nothing of the launch's left to open, the init is dumpable
+        // again, as the program is by its exec: the daemon reads a box's
+        // namespaces by its first process. Not looked at: an init that
+        // stays as it was is only harder to read.
+        // SAFETY: prctl with valid arguments; async-signal-safe.
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
         release_waiting(&previous);
         loop {
             let mut status: libc::c_int = 0;
