@@ -17568,7 +17568,7 @@ async fn record_once_exited(
     .expect("the box ends as exited when its entrypoint returns")
 }
 
-/// The events of box `session_id`, read once an `exited` event is among
+/// The events of box `box_id`, read once an `exited` event is among
 /// them. A box's record says how it ended before the event is written, so
 /// one read after the record can come between the two.
 pub(crate) async fn events_once_exited(
@@ -19687,6 +19687,24 @@ async fn exited_events(server: &TestServer, id: BoxId) -> Vec<boxes::events::Box
         .collect()
 }
 
+/// The `exited` events of box `id`, read once there are `want` of them,
+/// or after ten seconds. A box's record says how it ended before the event
+/// is written, so one read after the record can come between the two.
+async fn exited_events_once(
+    server: &TestServer,
+    id: BoxId,
+    want: usize,
+) -> Vec<boxes::events::BoxEvent> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let exited = exited_events(server, id).await;
+        if exited.len() >= want || tokio::time::Instant::now() >= deadline {
+            return exited;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 // BOX-037: an `until_complete` box that runs past its timeout gets SIGTERM
 // on every process in it, then SIGKILL on those still running after the
 // grace period. The record ends `exited` with `reason = "timeout"` and no
@@ -19746,7 +19764,7 @@ async fn until_complete_timeout_terms_then_kills_box_and_execs_reason_timeout() 
     assert_eq!(record.exit_code, None);
     assert_eq!(record.signal, None);
 
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 1).await;
     assert_eq!(exited.len(), 1, "{exited:?}");
     assert_eq!(exited[0].data["reason"], "timeout");
     assert!(!exited[0].data.contains_key("exit_code"));
@@ -19952,7 +19970,7 @@ async fn resumed_box_gets_its_full_timeout_again() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Timeout)
     );
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 2).await;
     assert_eq!(exited.len(), 2, "{exited:?}");
     assert!(
         exited.iter().all(|e| e.data["reason"] == "timeout"),
@@ -19992,7 +20010,7 @@ async fn timeout_record_read_failure_still_ends_box_reason_timeout() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Timeout)
     );
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 1).await;
     assert_eq!(exited.len(), 1, "{exited:?}");
     assert_eq!(exited[0].data["reason"], "timeout");
 }
