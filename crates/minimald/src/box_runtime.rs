@@ -1927,7 +1927,8 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
 
     /// Answers the launch's release of the program, and starts the hold of
     /// an entrypoint's output on pipes over from now
-    /// ([`pipes::FIRST_RELAY_WAIT`]). The caller opens the gate, if any.
+    /// ([`pipes::FIRST_RELAY_WAIT`]), unless the launch said a run takes
+    /// the streams next. The caller opens the gate, if any.
     fn answer_release(&mut self, reply: oneshot::Sender<()>) {
         if let Some(pipes) = self.pipes.as_mut() {
             pipes.restart_hold();

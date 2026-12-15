@@ -12,7 +12,8 @@ use super::*;
 
 /// How long a host whose entrypoint runs on pipes holds its output for a
 /// task run, counted from when the launch releases the program
-/// ([`super::HostHandle::release_program`]). Until a run takes the
+/// ([`super::HostHandle::release_program`]), for a launch that announced
+/// no run ([`RUN_WAIT`] holds for one that did). Until a run takes the
 /// streams, the output waits in the pipes, so the run gets every byte. A
 /// host that no run takes by then reads its output into the log only, and
 /// closes the entrypoint's stdin.
@@ -168,9 +169,13 @@ impl HostPipes {
 
     /// The launch released the program: the hold for a run lasts
     /// [`FIRST_RELAY_WAIT`] from now. A hold that already ended stays
-    /// ended.
+    /// ended. A hold for a run the launch announced
+    /// ([`Self::hold_for_run`]) stands: the release does not shorten it.
     pub(super) fn restart_hold(&mut self) {
         self.released = Some(tokio::time::Instant::now());
+        if self.asked.is_some() {
+            return;
+        }
         if let Some(deadline) = self.first_relay_deadline.as_mut() {
             *deadline = tokio::time::Instant::now() + FIRST_RELAY_WAIT;
         }

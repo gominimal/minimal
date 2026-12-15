@@ -10338,6 +10338,61 @@ async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
     );
 }
 
+/// T43: the launch of a task run says its run comes before it releases the
+/// program. The release then does not shorten the hold to
+/// [`pipes::FIRST_RELAY_WAIT`]: the run that takes the streams after that
+/// wait still gets every byte and the exit code.
+#[tokio::test(start_paused = true)]
+async fn a_release_after_the_run_s_ask_keeps_the_hold_for_the_run() {
+    let stored = StoredBox::new();
+    let script = "echo early-ask-out; echo early-ask-err >&2; exit 5";
+    let (host, handle) = Host::build(on_pipes_launcher(script), stored.params())
+        .await
+        .expect("failed to build host");
+    await_entrypoint_gone(host.process.container_pid());
+    let task = crate::traced::spawn(host.run());
+
+    handle
+        .hold_output_for_run()
+        .await
+        .expect("the host answers the run's ask");
+    handle
+        .release_program()
+        .await
+        .expect("the host answers the release");
+    // The launch's actor runs late after the release, then writes the box's
+    // record.
+    tokio::time::sleep(pipes::FIRST_RELAY_WAIT + Duration::from_secs(3)).await;
+    assert!(
+        !task.is_finished(),
+        "the host holds the output for the run past the release's wait"
+    );
+
+    let EntrypointIoTake::Taken(io) = handle.take_entrypoint_io().await else {
+        panic!("the run takes the streams");
+    };
+    let (stdout, stderr) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(read_to_end(io.stdout), read_to_end(io.stderr)),
+    )
+    .await
+    .expect("the streams end with the host");
+    assert_eq!(
+        stdout, "early-ask-out\n",
+        "the run gets the entrypoint's stdout"
+    );
+    assert_eq!(
+        stderr, "early-ask-err\n",
+        "the run gets the entrypoint's stderr"
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the host ends once the run took the streams")
+        .expect("host task should not panic")
+        .expect("the host reaps the entrypoint");
+    assert_eq!(exit.code, 5, "the entrypoint's own exit code");
+}
+
 /// T43: a kill that ends the hold of an ended entrypoint's output is a
 /// requested end. The line that says the host ends before any run took the
 /// streams says so, and does not read as an output a run lost on its own.
