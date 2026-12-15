@@ -973,6 +973,51 @@ mod tests {
         assert_eq!(copied.modified().unwrap(), old);
     }
 
+    /// Go's module cache marks its directories 0555: the files in them
+    /// cannot be unlinked until the directory is writable again.
+    #[test]
+    fn remove_dir_all_removes_a_read_only_directory_and_its_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let ro = root.join("mod@v1.0.0");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::write(ro.join("go.mod"), "module m\n").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let removed = super::remove_dir_all(&root);
+        if ro.exists() {
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        removed.unwrap();
+        assert!(!root.exists());
+    }
+
+    /// A directory with no read bit is made readable when the walk yields it,
+    /// before the walk opens it, so its contents are reached and removed too.
+    /// Skipped when the process reads it anyway (it runs as root).
+    #[test]
+    fn remove_dir_all_removes_an_unreadable_directory_and_its_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for mode in [0o000, 0o300] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("cache");
+            let locked = root.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(locked.join("file"), "x").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+            if std::fs::read_dir(&locked).is_ok() {
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+            let removed = super::remove_dir_all(&root);
+            if locked.exists() {
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            removed.unwrap_or_else(|e| panic!("mode {mode:o}: {e}"));
+            assert!(!root.exists(), "mode {mode:o}");
+        }
+    }
+
     use super::*;
 
     /// Without the loop check, `loop -> .` and `bin/up -> ..` double the walk at each level up to
