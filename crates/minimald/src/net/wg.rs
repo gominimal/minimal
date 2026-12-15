@@ -494,7 +494,7 @@ async fn handle_inbound(
     tunnel_sink: &mpsc::Sender<Vec<u8>>,
 ) {
     // boringtun returns `TunnResult::Err` from the first `decapsulate` when the datagram does
-    // not belong to the peer's session, and the failed probe leaves no session state. Any other
+    // not belong to the peer's box, and the failed probe leaves no box state. Any other
     // result means this peer owns the datagram.
     let mut buf = vec![0u8; MAX_DATAGRAM];
     for idx in route_candidates(peers, src) {

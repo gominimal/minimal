@@ -149,9 +149,6 @@ mod tests {
         );
     }
 
-    /// The text around an interpolation comes back as written: no blank
-    /// first or last line is dropped, no indentation is stripped, and every
-    /// control character stays. So does the value an interpolation inserts.
     #[test]
     fn text_and_values_keep_their_whitespace_and_control_characters() {
         use args::{Arg, ScalarArg};

@@ -1199,7 +1199,7 @@ pub struct Record {
     /// bringing it back. Set by the create that mints the record (the client's
     /// `BoxConfig::ends_with_run`). The box's actor clears it when a task run starts the box's
     /// entrypoint, so from then on a restart keeps the record. Read only by the resume
-    /// (`resume_active_sessions`), which runs on Linux only, so on other hosts the mark is written
+    /// (`resume_active_boxes`), which runs on Linux only, so on other hosts the mark is written
     /// and never read.
     ///
     /// Destroying the record of a run's `running` box at restart is interim. The intended behaviour
@@ -1233,9 +1233,9 @@ pub struct Record {
     pub host_trusted_cas: Vec<String>,
 
     /// The Box Type this box was created as: the type its received spec names, such as a project
-    /// type built on [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else the creating verb's type for a
-    /// create that sends no spec. Daemon-owned: the create stamps it, after admission checked the
-    /// spec's built-in root.
+    /// type built on [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else [`SESSION_BOX_TYPE`] for a create
+    /// that sends no spec. Daemon-owned: the create stamps it, after admission checked the spec's
+    /// built-in root.
     #[serde(default)]
     pub box_type: Option<String>,
 

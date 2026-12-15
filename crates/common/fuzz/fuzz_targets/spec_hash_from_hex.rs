@@ -1,7 +1,6 @@
 #![no_main]
 
-//! Fuzz `SpecHash::from_hex` — parses the blake3 hex a cache key / wire payload
-//! carries. Must reject malformed hex with an error, never panic.
+//! Fuzzes `SpecHash::from_hex`. Malformed hex must return an error, never panic.
 
 use libfuzzer_sys::fuzz_target;
 

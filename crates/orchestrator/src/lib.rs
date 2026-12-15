@@ -1,8 +1,5 @@
-//! The orchestration module performs the operations necessary to make some given software (i.e. build-specs) runnable.
-//!
-//! The primary type here is [Orchestrator], which is parameterized by a [Backend]. The intention is that
-//! different backends can be used for local builds vs remote builds and other architectural variants, while all
-//! the main/control logic stays the same.
+//! Runs a build plan to completion through a [Backend]. [Orchestrator] schedules deliverables and
+//! the backend builds, fetches and materializes them.
 #![recursion_limit = "256"]
 #![allow(clippy::result_large_err)]
 
@@ -34,10 +31,7 @@ pub use traits::{Artifact, Backend};
 mod error;
 pub use error::Error;
 
-/// The shared state used heavily everywhere.
-///
-/// This structure exists so it can be wrapped up in something that is tokio async friendly and
-/// passed around as needed. Namely, a [SharedHandle].
+/// State shared by every task of an orchestrator run, wrapped in a [SharedHandle].
 #[derive(Debug)]
 pub struct Shared<B: Backend> {
     pub graph: Graph,
@@ -47,7 +41,7 @@ pub struct Shared<B: Backend> {
     pub fetch_semaphore: Semaphore,
 }
 
-/// An async / task-friendly wrapper around state used everywhere.
+/// A cloneable handle to the lock-guarded [Shared].
 #[derive(Debug)]
 pub struct SharedHandle<B: Backend>(pub(crate) Arc<RwLock<Shared<B>>>);
 
@@ -62,9 +56,7 @@ impl<B: Backend> SharedHandle<B> {
         Self(Arc::new(RwLock::new(shared)))
     }
 
-    /// Takes a lock and returns &[DepGraph].
-    ///
-    /// Make sure to drop as soon as possible to release the lock.
+    /// Takes the read lock on the graph. Drop the guard promptly to release it.
     pub async fn graph<'a>(&'a self) -> RwLockReadGuard<'a, Graph> {
         RwLockReadGuard::map(self.0.read().await, |s| &s.graph)
     }
@@ -131,20 +123,16 @@ impl<B: Backend> Orchestrator<B> {
         let shared_hnd = SharedHandle::new(shared);
 
         let mut pending: JoinSet<Result<(), (DeliverableRef, Error)>> = JoinSet::new();
-        // A JoinSet task starts with no current span: without this every build,
-        // cache fill and package fetch (`materialize`) began a trace of its own,
-        // cut off from the activation that asked for it.
+        // A JoinSet task starts with no current span, so each task gets this one as its parent.
+        // Without it, spawned work begins traces cut off from the activation that asked for it.
         let span = tracing::Span::current();
-        // Cache fills whose artifact the store no longer has (dangling hits).
-        // Such a fill fails only itself and what depends on it; everything
-        // else runs to completion, and the whole set goes back to the caller
-        // at once, so a retention sweep that left N dangling specs costs one
-        // extra pass, not N, and no in-flight build is aborted for it.
+        // Cache fills whose artifact the store no longer has. Each fails only itself and what
+        // depends on it, and the whole set is returned together so one extra pass covers all of
+        // them.
         let mut dangling: Vec<BuildSpecRef> = Vec::new();
         while !state_hnd.done().await {
             let mut s = state_hnd.lock().await;
             let mut runnables = s.runnable().map(|(dr, _)| dr).collect::<Vec<_>>();
-            // Sort runnables by the ones which unblock the largest number of tasks first.
             runnables.sort_by(|a, b| {
                 s.get(a)
                     .unwrap()
@@ -152,17 +140,13 @@ impl<B: Backend> Orchestrator<B> {
                     .cmp(&s.get(b).unwrap().depended_on_by)
                     .reverse()
             });
-            // Each deliverable runs in a "build" span of its own under `span`,
-            // so the downloads, materializes and sandbox spans of different
-            // packages nest under the package they belong to instead of
-            // being siblings under the activation.
+            // Each deliverable runs in a "build" span under `span`, so its downloads and sandbox
+            // spans nest under its package.
             let graph = shared_hnd.graph().await;
-            // Spawn tasks for all runnables
             for dr in runnables.into_iter() {
                 let deliverable = s.get_mut(&dr).unwrap();
                 assert!(matches!(deliverable.state, DeliverableState::Pending));
 
-                // Spawn a task for the corresponding deliverable type
                 let abort_handle = match &deliverable.inner {
                     state::DeliverableInner::Build {
                         bsr,
@@ -283,8 +267,7 @@ impl<B: Backend> Orchestrator<B> {
                     }
                 }
             } else if !dangling.is_empty() {
-                // nothing in flight and nothing runnable without the dangling
-                // fills: everything else is complete, hand the set back
+                // Nothing is in flight or runnable without the dangling fills, so return them.
                 return Err((state_hnd, Error::DanglingCacheHit(dangling)));
             }
             yield_now().await;
@@ -336,7 +319,6 @@ impl<B: Backend> Orchestrator<B> {
     }
 }
 
-/// What a deliverable's span says it does: the `kind` field of its "build" span.
 #[derive(Debug, Clone, Copy)]
 enum DeliverableKind {
     Build,
@@ -354,14 +336,9 @@ impl DeliverableKind {
     }
 }
 
-/// The span a deliverable's task runs in: one per deliverable, named by the
-/// package and its Build Spec Hash (a build is a build box named by that
-/// hash, arch specs/registry D-13), so everything the task does (downloads,
-/// materializes, the sandbox) nests under it.
-///
-/// A subset is named by the package it is cut from; `spec_hash` is always
-/// the deliverable's own hash. `full_build` is recorded for builds only
-/// (false: a cycle-breaker build).
+/// The span a deliverable's task runs in, so its downloads, materializes and sandbox spans nest
+/// under it. A subset is named by the package it is cut from. `full_build` is recorded for builds
+/// only (false: a cycle-breaker build).
 fn deliverable_span(
     parent: &tracing::Span,
     kind: DeliverableKind,
@@ -383,15 +360,14 @@ fn deliverable_span(
     if let Some(full) = full_build {
         span.record("full_build", full);
     }
-    // A subscriber that filters this span out still gets the task's own
-    // spans under the activation, not as roots of traces of their own.
+    // When a subscriber filters this span out, the parent is returned, so the task's own spans
+    // stay under the activation instead of becoming trace roots.
     if span.is_disabled() {
         return parent.clone();
     }
     span
 }
 
-/// Adapter encapsulating the state needed when calling out to the generic backend for a build.
 struct OrchestratedBuild<B: Backend> {
     shared_hnd: SharedHandle<B>,
     state_hnd: StateHandle<B>,
@@ -423,7 +399,6 @@ impl<B: Backend> OrchestratedBuild<B> {
     }
 }
 
-/// Adapter encapsulating the state needed when calling out to the generic backend for a cache fetch.
 struct OrchestratedCacheFill<B: Backend> {
     shared_hnd: SharedHandle<B>,
     state_hnd: StateHandle<B>,
@@ -453,7 +428,6 @@ impl<B: Backend> OrchestratedCacheFill<B> {
     }
 }
 
-/// Adapter encapsulating the state needed when calling out to the generic backend for materializing a subset.
 struct OrchestratedSubset<B: Backend> {
     shared_hnd: SharedHandle<B>,
     state_hnd: StateHandle<B>,
@@ -495,7 +469,6 @@ mod dangling_tests {
     use lcache::{Cache, LocalDir};
     use std::collections::HashSet;
 
-    /// Every cache fill is a dangling hit; every build succeeds.
     #[derive(Debug)]
     struct Dangle;
 
@@ -532,7 +505,6 @@ mod dangling_tests {
         }
     }
 
-    /// The index lists exactly these specs.
     #[derive(Debug)]
     struct Listed(HashSet<BuildSpecRef>);
 
@@ -570,9 +542,6 @@ mod dangling_tests {
         }
     }
 
-    /// Two leaves the index lists but the store no longer has: one pass
-    /// reports BOTH as dangling (not the first alone), and a second pass
-    /// with them masked builds everything.
     #[tokio::test]
     async fn one_pass_learns_every_dangling_spec_and_the_masked_pass_builds() {
         let g = graph();
@@ -619,7 +588,6 @@ mod span_tests {
     use tracing_subscriber::layer::{Context, SubscriberExt};
     use tracing_subscriber::registry::LookupSpan;
 
-    /// A span as the recorder saw it: its name, its fields, and its parent.
     #[derive(Debug, Clone, Default)]
     struct Seen {
         name: &'static str,
@@ -638,7 +606,6 @@ mod span_tests {
         }
     }
 
-    /// Records every span this test's subscriber opens, keyed by id.
     #[derive(Clone, Default)]
     struct Recorder(Arc<Mutex<HashMap<u64, Seen>>>);
 
@@ -678,8 +645,6 @@ mod span_tests {
         }
     }
 
-    /// Opens a span of its own inside every build and cache fill, standing in
-    /// for the backend's downloads and sandbox.
     #[derive(Debug)]
     struct Probe;
 
@@ -727,9 +692,6 @@ mod span_tests {
         }
     }
 
-    /// Every deliverable runs in a "build" span of its own, named by its
-    /// package and spec hash, under the span that ran the orchestrator; what
-    /// the backend does for it nests under that span, not beside it.
     #[tokio::test]
     async fn each_deliverable_runs_in_a_build_span_named_by_package_and_spec_hash() {
         let layer = Layer::new_for_test(
@@ -751,8 +713,8 @@ mod span_tests {
         let (cached, top) = (bsr_of("cached"), bsr_of("top"));
         let dir = tempfile::tempdir().unwrap();
 
-        // A subscriber of this test's own on this thread (the tokio::test
-        // runtime is single-threaded, so the spawned tasks run here too).
+        // The tokio::test runtime is single-threaded, so spawned tasks run under this thread's
+        // subscriber.
         let recorder = Recorder::default();
         let _default =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(recorder.clone()));
@@ -794,7 +756,6 @@ mod span_tests {
         assert!(!cached_span.fields.contains_key("full_build"));
         assert_eq!(cached_span.parent, Some(activation));
 
-        // One probe per deliverable, each under its own deliverable's span.
         let probes: Vec<u64> = spans
             .iter()
             .filter(|(_, s)| s.name == "probe.inner")
