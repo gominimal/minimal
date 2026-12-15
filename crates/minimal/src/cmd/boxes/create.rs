@@ -5354,7 +5354,9 @@ pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: 
 /// table and the daemon projects the JSON it receives. Both conversions drop a null and refuse an
 /// integer that TOML cannot hold, so for an unchanged spec the two digests are equal. They differ
 /// only when the sent JSON no longer matches `spec`, and the daemon then refuses the create. A spec
-/// that does not project carries no client digest, and the daemon stores none.
+/// that [`put_expanded_spec`] built carries the expanded `[secrets]`, so the digest covers the box's
+/// secret grants and store rules. A spec that does not project carries no client digest, and the
+/// daemon stores none.
 pub(crate) fn stamp_client_projection_digest(
     request: &mut minimald_rpc::CreateSessionRequest,
     spec: &mfile::spec::BoxSpec,
