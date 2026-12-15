@@ -141,7 +141,7 @@ fn put_bytes(h: &mut blake3::Hasher, bytes: &[u8]) {
 /// [Config::rootfs], the set the sandbox walks. A file mapping, which the sandbox refuses as a
 /// layer, is `None`.
 fn layer_paths(config: &Config) -> impl Iterator<Item = Option<&Path>> {
-    config.rootfs.iter().map(|m| match m {
+    config.rootfs.iter().map(|l| match &l.mapped {
         SandboxMapped::Dir(p) => Some(p.as_path()),
         SandboxMapped::TempDir(td) => Some(td.path()),
         SandboxMapped::File(_) | SandboxMapped::FileCopy { .. } => None,

@@ -158,7 +158,9 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         let (dep_paths, dep_layers, breaker_build, cost, depended_on_by) = {
             let s = state_hnd.lock().await;
             let mut dep_layers = Vec::new();
-            let dep_paths: Vec<PathBuf> = dependencies
+            // Each layer keeps what it is (package, subset outputs, hash), so the sandbox can
+            // link it by name: its path is a temporary directory when it was made in this run.
+            let dep_paths: Vec<(BuildSpecRef, Vec<String>, SpecHash, PathBuf)> = dependencies
                 .into_iter()
                 .map(|dr| match s.get(&dr).unwrap() {
                     Deliverable {
@@ -173,7 +175,16 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                         if record_action_key {
                             dep_layers.push(DepLayer::new(path.clone(), inner, a));
                         }
-                        path
+                        let (bsr, outputs, hash) = match inner {
+                            DeliverableInner::Build { bsr, spec_hash, .. }
+                            | DeliverableInner::CacheFill { bsr, spec_hash } => {
+                                (*bsr, Vec::new(), spec_hash.clone())
+                            }
+                            DeliverableInner::Subset {
+                                subset, spec_hash, ..
+                            } => (subset.from, subset.outputs.to_vec(), spec_hash.clone()),
+                        };
+                        (bsr, outputs, hash, path)
                     }
                     _ => unreachable!(),
                 })
@@ -220,8 +231,15 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 })
                 .ok();
             });
+            let override_deps = dep_paths
+                .into_iter()
+                .map(|(dep, outputs, hash, path)| {
+                    let name = op::layer_name(&shared.graph, &dep, Some(&outputs[..]), &hash);
+                    (name, path)
+                })
+                .collect();
             let mut b = op::SpecBuild {
-                override_deps: Some(dep_paths.into_iter().collect()),
+                override_deps: Some(override_deps),
                 spec: &bsr,
                 remote_fetcher: &shared.backend.sf,
                 stdout_writer: log_sink.as_ref().map(

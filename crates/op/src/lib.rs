@@ -54,7 +54,7 @@ pub use build_box::{
 };
 pub mod action_key;
 mod specs;
-pub use specs::{SpecBuild, SpecBuildResult};
+pub use specs::{SpecBuild, SpecBuildResult, layer_name};
 
 mod oci_image;
 
