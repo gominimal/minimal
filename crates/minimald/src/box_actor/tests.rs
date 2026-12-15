@@ -18872,7 +18872,7 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
     let logged = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let logged = std::fs::read(log_path.as_utf8_path()).unwrap_or_default();
-            if logged.windows(5).any(|w| w == b"err-2") {
+            if logged.len() >= b"out-1\x00\xff\x01err-1err-2".len() {
                 return logged;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -18880,16 +18880,24 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
     })
     .await
     .expect("the log holds the entrypoint's output");
-    assert_eq!(
-        logged.len(),
-        b"out-1\x00\xff\x01err-1err-2".len(),
-        "{logged:?}"
-    );
+    // The two streams are two pipes, logged as their bytes arrive: each
+    // stream's bytes are in the log in order, and the streams in any.
     assert!(
-        logged.windows(8).any(|w| w == b"out-1\x00\xff\x01"),
+        interleaves(&logged, b"out-1\x00\xff\x01", b"err-1err-2"),
         "{logged:?}"
     );
-    assert!(logged.windows(5).any(|w| w == b"err-1"), "{logged:?}");
+}
+
+/// Whether `both` is the bytes of `one` and of `other`, each in its own
+/// order.
+fn interleaves(both: &[u8], one: &[u8], other: &[u8]) -> bool {
+    match both.split_first() {
+        None => one.is_empty() && other.is_empty(),
+        Some((first, rest)) => {
+            (one.first() == Some(first) && interleaves(rest, &one[1..], other))
+                || (other.first() == Some(first) && interleaves(rest, one, &other[1..]))
+        }
+    }
 }
 
 // A task box whose entrypoint cannot launch fails the run with exit 125.
