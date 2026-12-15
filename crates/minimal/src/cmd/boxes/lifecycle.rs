@@ -920,8 +920,10 @@ pub(crate) async fn rm_box_on_hosts(
     .map_err(|error| match error.downcast::<BoxRunningRefusal>() {
         Ok(refusal) => anyhow::Error::new(refusal.typed(verb)),
         Err(error) => error,
-    })?;
-    Ok((host, removed))
+    });
+    let outcome = if removed.is_ok() { "ok" } else { "error" };
+    tracing::info!(verb, box_id = %box_id, outcome);
+    Ok((host, removed?))
 }
 
 /// The gate every rm path runs before [`rm_listed_box`], so `min box rm`,
