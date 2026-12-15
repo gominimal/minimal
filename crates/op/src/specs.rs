@@ -51,6 +51,12 @@ pub struct SpecBuild<'a, SF: crate::SourceFetcher> {
     /// A patched build (`override_deps` that a person chose): it always gets
     /// the network, and it counts as workspace.
     pub patched: bool,
+
+    /// What each layer in `override_deps` is, by host path. When set, the build logs its box
+    /// manifest and action key ([crate::action_key]) once its box is configured. Shadow only:
+    /// nothing reads the key.
+    pub action_key_layers:
+        Option<std::collections::HashMap<PathBuf, crate::action_key::LayerIdent>>,
 }
 
 impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
@@ -463,6 +469,17 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             needs_internet,
             opts.daemon_id.as_ref(),
         )?;
+        if let Some(layers) = &self.action_key_layers {
+            crate::action_key::box_manifest(
+                &config,
+                layers,
+                build.target.as_ref(),
+                graph::own_spec_digest(opts.graph, self.spec),
+                needs_dns,
+                needs_internet,
+            )
+            .log(&build.name);
+        }
         let mut sandbox = config
             .build(&opts.exec_base, channel)
             .instrument(info_span!("build.box.setup"))
@@ -665,6 +682,7 @@ mod tests {
             cpu_weight: None,
             build_box: None,
             patched: false,
+            action_key_layers: None,
         }
     }
 
@@ -844,6 +862,7 @@ mod tests {
             cpu_weight: None,
             build_box: None,
             patched: false,
+            action_key_layers: None,
         };
         let opts = Options {
             cache: cache.clone(),

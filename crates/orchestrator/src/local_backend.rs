@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::{
@@ -153,19 +154,27 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         shared_hnd: &mut SharedHandle<Self>,
         state_hnd: &mut StateHandle<Self>,
     ) -> Result<Self::Artifact, Error> {
-        let (dep_paths, breaker_build, cost, depended_on_by) = {
+        let record_action_key = op::action_key::record_action_key_enabled();
+        let (dep_paths, dep_layers, breaker_build, cost, depended_on_by) = {
             let s = state_hnd.lock().await;
+            let mut dep_layers = Vec::new();
             let dep_paths: Vec<PathBuf> = dependencies
                 .into_iter()
                 .map(|dr| match s.get(&dr).unwrap() {
                     Deliverable {
-                        inner: _,
+                        inner,
                         depended_on_by: _,
                         state: DeliverableState::Complete(a),
-                    } => match a {
-                        Either::Left((pd, _meta)) => pd.path().to_path_buf(),
-                        Either::Right(c) => c.path().to_path_buf(),
-                    },
+                    } => {
+                        let path = match a {
+                            Either::Left((pd, _meta)) => pd.path().to_path_buf(),
+                            Either::Right(c) => c.path().to_path_buf(),
+                        };
+                        if record_action_key {
+                            dep_layers.push(DepLayer::new(path.clone(), inner, a));
+                        }
+                        path
+                    }
                     _ => unreachable!(),
                 })
                 .collect();
@@ -181,7 +190,12 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 };
             drop(s);
 
-            (dep_paths, breaker_build, cost, depended_on_by)
+            (dep_paths, dep_layers, breaker_build, cost, depended_on_by)
+        };
+        let action_key_layers = if record_action_key {
+            Some(action_key_layers(shared_hnd, dep_layers).await)
+        } else {
+            None
         };
 
         let shared_hnd2 = shared_hnd.clone();
@@ -233,6 +247,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                     )
                 }),
                 patched: false,
+                action_key_layers,
             };
 
             // The run ends the build box when the build ends, and also when
@@ -266,10 +281,10 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         }
         .await?;
 
-        {
+        let built = {
             let shared = shared_hnd.inner().read().await;
             let build = shared.graph.get(&bsr).unwrap();
-            Ok(Either::Left((
+            Either::Left((
                 artifact.outputs,
                 EntryMeta {
                     breaker_build,
@@ -278,8 +293,9 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                     build_ms: Some(artifact.build_ms),
                     ..Default::default()
                 },
-            )))
-        }
+            ))
+        };
+        Ok(with_tree_digest(built).await)
     }
 
     async fn cache_hydrate(
@@ -299,7 +315,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         }
 
         let shared_hnd2 = shared_hnd.clone();
-        async move {
+        let res = async move {
             let shared = shared_hnd2.inner().read().await;
             let sema = shared.fetch_semaphore.acquire().await;
             let res = if let Some(remote_cache) = shared.backend.remote_cache.as_ref() {
@@ -344,7 +360,11 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
             drop(shared);
             res
         }
-        .await
+        .await;
+        match res {
+            Ok(fetched) => Ok(with_tree_digest(fetched).await),
+            Err(e) => Err(e),
+        }
     }
 
     async fn materialize_subset(
@@ -400,7 +420,7 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         let subset_spec = subset.as_spec(&shared.graph);
         drop(shared);
 
-        Ok(Either::Left((
+        Ok(with_tree_digest(Either::Left((
             pending_dir,
             EntryMeta {
                 inner: MetaInner::Subset(subset_spec),
@@ -408,7 +428,116 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 ..Default::default()
             },
         )))
+        .await)
     }
+}
+
+type Artifact = Either<(PendingDir, EntryMeta), DirCacheEntry<LocalDir>>;
+
+/// With [op::action_key::RECORD_ACTION_KEY_ENV] on, an artifact made in this run gets its tree
+/// digest in its metadata, so the builds that mount it can name its content and finalizing it
+/// does not walk it again. An entry already in the cache is left as it is.
+async fn with_tree_digest(artifact: Artifact) -> Artifact {
+    match artifact {
+        Either::Left((pd, mut meta))
+            if meta.tree_digest.is_none() && op::action_key::record_action_key_enabled() =>
+        {
+            meta.tree_digest = op::action_key::tree_digest_of_dir(pd.path().to_path_buf()).await;
+            Either::Left((pd, meta))
+        }
+        other => other,
+    }
+}
+
+/// A dependency layer of a build, as the action key needs it.
+struct DepLayer {
+    path: PathBuf,
+    bsr: BuildSpecRef,
+    /// The outputs of a subset, sorted; empty for a whole package.
+    outputs: Vec<String>,
+    spec_hash: SpecHash,
+    /// The tree digest an artifact made in this run carries.
+    recorded: Option<String>,
+    /// The layer is an entry of the local cache, not an artifact made in this run.
+    in_cache: bool,
+}
+
+impl DepLayer {
+    fn new(path: PathBuf, inner: &DeliverableInner, artifact: &Artifact) -> Self {
+        let (bsr, spec_hash, mut outputs) = match inner {
+            DeliverableInner::Build { bsr, spec_hash, .. }
+            | DeliverableInner::CacheFill { bsr, spec_hash } => (*bsr, spec_hash.clone(), vec![]),
+            DeliverableInner::Subset {
+                subset, spec_hash, ..
+            } => (subset.from, spec_hash.clone(), subset.outputs.to_vec()),
+        };
+        outputs.sort();
+        let (recorded, in_cache) = match artifact {
+            Either::Left((_pd, meta)) => (meta.tree_digest.clone(), false),
+            Either::Right(_) => (None, true),
+        };
+        Self {
+            path,
+            bsr,
+            outputs,
+            spec_hash,
+            recorded,
+            in_cache,
+        }
+    }
+}
+
+/// What each dependency layer of a build is, by host path: the dependency's name, the outputs of
+/// a subset, and the layer's tree digest. A cache entry without a recorded digest gets one
+/// computed and recorded; a failure leaves the digest out, and the build then has no action key.
+async fn action_key_layers<SF: SourceFetcher + 'static>(
+    shared_hnd: &SharedHandle<LocalBackend<SF>>,
+    layers: Vec<DepLayer>,
+) -> HashMap<PathBuf, op::action_key::LayerIdent> {
+    let (cache, named) = {
+        let shared = shared_hnd.inner().read().await;
+        let named: Vec<_> = layers
+            .into_iter()
+            .filter_map(|l| Some((shared.graph.get(&l.bsr)?.name.clone(), l)))
+            .collect();
+        (shared.cache.clone(), named)
+    };
+
+    let mut idents = HashMap::with_capacity(named.len());
+    for (name, layer) in named {
+        let tree_digest = match layer.recorded {
+            Some(digest) => Some(digest),
+            None if layer.in_cache => {
+                let cache = cache.clone();
+                let hash = layer.spec_hash.clone();
+                match tokio::task::spawn_blocking(move || cache.tree_digest_of(&hash)).await {
+                    Ok(Ok(digest)) => Some(digest),
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            package = %name,
+                            error = %err,
+                            "could not compute a cached layer's tree digest"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::warn!(package = %name, error = %err, "tree digest task failed");
+                        None
+                    }
+                }
+            }
+            None => op::action_key::tree_digest_of_dir(layer.path.clone()).await,
+        };
+        idents.insert(
+            layer.path,
+            op::action_key::LayerIdent {
+                name,
+                outputs: layer.outputs,
+                tree_digest,
+            },
+        );
+    }
+    idents
 }
 
 impl<SF: SourceFetcher> LocalBackend<SF> {

@@ -109,6 +109,16 @@ impl<C: Channel> Drop for Sandbox<C> {
     }
 }
 
+/// The mirror directory a sandbox hardlinks into its rootfs root after its layers and its synth
+/// directory, so its contents appear at top-level paths such as /cargo-vendor and /goproxy. It is
+/// linked only with `MINIMAL_INTERNAL_CS_BUILD=1` and when the directory exists.
+#[must_use]
+pub fn cs_mirror_layer() -> Option<&'static Path> {
+    let cs_mirror = Path::new("/root/.cache/minimal/cs-mirror");
+    (std::env::var("MINIMAL_INTERNAL_CS_BUILD").as_deref() == Ok("1") && cs_mirror.exists())
+        .then_some(cs_mirror)
+}
+
 impl<C: Channel> Sandbox<C> {
     /// The working directory a command in this sandbox starts in, as an absolute path inside the
     /// sandbox.
@@ -179,15 +189,9 @@ impl<C: Channel> Sandbox<C> {
         hardlink_dir_contents_counted(&synth, &rootfs, &mut collisions)?;
         layers.push(synth);
 
-        // With `MINIMAL_INTERNAL_CS_BUILD=1` and the mirror directory present, its contents are
-        // hardlinked into the rootfs root, so they appear at top-level paths such as /cargo-vendor
-        // and /goproxy.
-        if std::env::var("MINIMAL_INTERNAL_CS_BUILD").as_deref() == Ok("1") {
-            let cs_mirror = Path::new("/root/.cache/minimal/cs-mirror");
-            if cs_mirror.exists() {
-                hardlink_dir_contents_counted(cs_mirror, &rootfs, &mut collisions)?;
-                layers.push(cs_mirror.to_path_buf());
-            }
+        if let Some(cs_mirror) = cs_mirror_layer() {
+            hardlink_dir_contents_counted(cs_mirror, &rootfs, &mut collisions)?;
+            layers.push(cs_mirror.to_path_buf());
         }
         log_rootfs_collisions(&collisions, &layers, &rootfs);
         tracing::trace!("rootfs hardlinking took {:?}", hardlinking_start.elapsed());
