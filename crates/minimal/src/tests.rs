@@ -36321,6 +36321,13 @@ fn a_task_run_spec_takes_the_state_key_of_its_expansion() {
              state_key = \"own\"\n",
             Some("own"),
         ),
+        // An untyped entry is of the type `box`, so `[defaults.task]` does
+        // not reach it.
+        (
+            "[defaults]\nstate_key = \"p\"\n\n[defaults.task]\nstate_key = \"d\"\n\n\
+             [boxes.x]\nexec = [\"true\"]\n",
+            Some("p"),
+        ),
     ] {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
