@@ -1,5 +1,5 @@
-//! Policy types: per-domain `VarsPolicy`, `PatchesPolicy` and `HooksPolicy`, bundled in
-//! `UserPolicy`. Loadout-origin vars and patches auto-pass `allow` but are still subject to
+//! Policy types: per-domain `VarsPolicy`, `AttachmentsPolicy` and `HooksPolicy`, bundled in
+//! `UserPolicy`. Loadout-origin vars and attachments auto-pass `allow` but are still subject to
 //! `deny` and `ignore`.
 
 use crate::core::decision::{CheckOutcome, Decision};
@@ -275,14 +275,14 @@ impl VarsPolicy {
     }
 }
 
-/// Policy gating which patches are honored, checked per source file
-/// after the patch's [`FileSet`] is walked. The patch's `dest` is
+/// Policy gating which attachments are honored, checked per source file
+/// after the attachment's [`FileSet`] is walked. The attachment's `dest` is
 /// not matched; only the enumerated source paths are.
 ///
 /// Patterns may contain `~/` or `$VAR`. They are stored raw and are validated only at expansion,
 /// after var substitution.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PatchesPolicy {
+pub struct AttachmentsPolicy {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -320,7 +320,7 @@ where
     })
 }
 
-impl PatchesPolicy {
+impl AttachmentsPolicy {
     /// Construct an empty policy.
     #[must_use]
     pub fn empty() -> Self {
@@ -367,13 +367,13 @@ impl PatchesPolicy {
         }
     }
 
-    /// Raw patterns non-user patches may target.
+    /// Raw patterns non-user attachments may target.
     #[must_use]
     pub fn allow(&self) -> &[String] {
         &self.allow
     }
 
-    /// Raw patterns no patch may target, regardless of origin.
+    /// Raw patterns no attachment may target, regardless of origin.
     #[must_use]
     pub fn deny(&self) -> &[String] {
         &self.deny
@@ -387,7 +387,7 @@ impl PatchesPolicy {
     }
 
     /// Expand the raw patterns against `resolved_vars` and produce an
-    /// [`ExpandedPatchesPolicy`] suitable for matching.
+    /// [`ExpandedAttachmentsPolicy`] suitable for matching.
     ///
     /// # Errors
     ///
@@ -397,7 +397,7 @@ impl PatchesPolicy {
         &self,
         resolved_vars: &(impl crate::core::expansion::VarLookup + ?Sized),
         home_fallback: Option<&str>,
-    ) -> Result<ExpandedPatchesPolicy, crate::core::expansion::ExpandError> {
+    ) -> Result<ExpandedAttachmentsPolicy, crate::core::expansion::ExpandError> {
         let expand_one =
             |raws: &[String]| -> Result<Vec<FileSet>, crate::core::expansion::ExpandError> {
                 // Policy patterns are matchers, so a bare glob like `**/*.pem` is valid.
@@ -415,7 +415,9 @@ impl PatchesPolicy {
         let allow = expand_one(&self.allow)?;
         let deny = expand_one(&self.deny)?;
         let ignore = expand_one(&self.ignore)?;
-        Ok(ExpandedPatchesPolicy::from_expanded(allow, deny, ignore))
+        Ok(ExpandedAttachmentsPolicy::from_expanded(
+            allow, deny, ignore,
+        ))
     }
 }
 
@@ -582,15 +584,19 @@ impl ExpandedHooksPolicy {
 pub struct UserPolicy {
     #[serde(default, skip_serializing_if = "vars_policy_is_default")]
     vars: VarsPolicy,
-    #[serde(default, skip_serializing_if = "patches_policy_is_default")]
-    patches: PatchesPolicy,
+    #[serde(
+        default,
+        rename = "patches",
+        skip_serializing_if = "attachments_policy_is_default"
+    )]
+    attachments: AttachmentsPolicy,
     #[serde(default, skip_serializing_if = "hooks_policy_is_default")]
     hooks: HooksPolicy,
 }
 
 impl UserPolicy {
     /// Construct an empty policy — equivalent to [`Default::default`].
-    /// Build it up via [`Self::with_vars`] and [`Self::with_patches`]:
+    /// Build it up via [`Self::with_vars`] and [`Self::with_attachments`]:
     ///
     /// ```
     /// use boxes::core::policy::{UserPolicy, VarNameGlobs, VarsPolicy};
@@ -612,10 +618,13 @@ impl UserPolicy {
         Self { vars, ..self }
     }
 
-    /// Replace the patches policy.
+    /// Replace the attachments policy.
     #[must_use]
-    pub fn with_patches(self, patches: PatchesPolicy) -> Self {
-        Self { patches, ..self }
+    pub fn with_attachments(self, attachments: AttachmentsPolicy) -> Self {
+        Self {
+            attachments,
+            ..self
+        }
     }
 
     /// The variables policy in effect.
@@ -624,10 +633,10 @@ impl UserPolicy {
         &self.vars
     }
 
-    /// The patches policy in effect.
+    /// The attachments policy in effect.
     #[must_use]
-    pub fn patches(&self) -> &PatchesPolicy {
-        &self.patches
+    pub fn attachments(&self) -> &AttachmentsPolicy {
+        &self.attachments
     }
 
     /// Replace the lifecycle-hooks policy.
@@ -644,8 +653,8 @@ impl UserPolicy {
 
     /// Consume the policy and return the underlying narrow policies.
     #[must_use]
-    pub fn into_parts(self) -> (VarsPolicy, PatchesPolicy, HooksPolicy) {
-        (self.vars, self.patches, self.hooks)
+    pub fn into_parts(self) -> (VarsPolicy, AttachmentsPolicy, HooksPolicy) {
+        (self.vars, self.attachments, self.hooks)
     }
 }
 
@@ -653,26 +662,26 @@ fn vars_policy_is_default(p: &VarsPolicy) -> bool {
     p == &VarsPolicy::default()
 }
 
-fn patches_policy_is_default(p: &PatchesPolicy) -> bool {
-    p == &PatchesPolicy::default()
+fn attachments_policy_is_default(p: &AttachmentsPolicy) -> bool {
+    p == &AttachmentsPolicy::default()
 }
 
 fn hooks_policy_is_default(p: &HooksPolicy) -> bool {
     p == &HooksPolicy::default()
 }
 
-/// A [`PatchesPolicy`] with all `~/` and `$VAR` references expanded into
+/// A [`AttachmentsPolicy`] with all `~/` and `$VAR` references expanded into
 /// concrete glob patterns against a set of resolved session vars.
 #[derive(Clone, Debug)]
-pub struct ExpandedPatchesPolicy {
+pub struct ExpandedAttachmentsPolicy {
     allow: Vec<FileSet>,
     deny: Vec<FileSet>,
     ignore: Vec<FileSet>,
 }
 
-impl ExpandedPatchesPolicy {
-    /// Construct an `ExpandedPatchesPolicy` from already-expanded lists. It is `pub(crate)` so
-    /// callers outside the crate cannot skip [`PatchesPolicy::expand_with`].
+impl ExpandedAttachmentsPolicy {
+    /// Construct an `ExpandedAttachmentsPolicy` from already-expanded lists. It is `pub(crate)` so
+    /// callers outside the crate cannot skip [`AttachmentsPolicy::expand_with`].
     pub(crate) fn from_expanded(
         allow: Vec<FileSet>,
         deny: Vec<FileSet>,
@@ -744,7 +753,7 @@ impl ExpandedPatchesPolicy {
 }
 
 /// Path-level decision used internally by
-/// [`ExpandedPatchesPolicy::decide`]. The public-facing outcome
+/// [`ExpandedAttachmentsPolicy::decide`]. The public-facing outcome
 /// ([`CheckOutcome`]) carries the item; this type doesn't, so it can
 /// be computed for the same item against multiple paths and combined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -979,21 +988,21 @@ mod tests {
     }
 
     #[test]
-    fn patch_policy_full_example() {
+    fn attachment_policy_full_example() {
         let src = r#"
             allow = ["~/.config/**", "/etc/xdg/**"]
             deny = ["~/.ssh/**", "**/*.pem"]
             ignore = ["**/.DS_Store"]
         "#;
-        let policy: PatchesPolicy = toml::from_str(src).unwrap();
+        let policy: AttachmentsPolicy = toml::from_str(src).unwrap();
         assert_eq!(patterns(policy.allow()), ["~/.config/**", "/etc/xdg/**"]);
         assert_eq!(patterns(policy.deny()), ["~/.ssh/**", "**/*.pem"]);
         assert_eq!(patterns(policy.ignore()), ["**/.DS_Store"]);
     }
 
     #[test]
-    fn patch_policy_defaults_when_omitted() {
-        let policy: PatchesPolicy = toml::from_str("").unwrap();
+    fn attachment_policy_defaults_when_omitted() {
+        let policy: AttachmentsPolicy = toml::from_str("").unwrap();
         assert!(
             policy.allow().is_empty(),
             "expected empty, got {:?}",
@@ -1012,14 +1021,14 @@ mod tests {
     }
 
     #[test]
-    fn patch_policy_accepts_bare_string_for_each_field() {
-        let policy: PatchesPolicy = toml::from_str(r#"deny = "~/.ssh/**""#).unwrap();
+    fn attachment_policy_accepts_bare_string_for_each_field() {
+        let policy: AttachmentsPolicy = toml::from_str(r#"deny = "~/.ssh/**""#).unwrap();
         assert_eq!(patterns(policy.deny()), ["~/.ssh/**"]);
     }
 
     #[test]
-    fn patch_policy_builder_methods() {
-        let p = PatchesPolicy::empty()
+    fn attachment_policy_builder_methods() {
+        let p = AttachmentsPolicy::empty()
             .with_allow(["~/.config/**"])
             .with_deny(["~/.ssh/**", "**/*.pem"])
             .with_ignore(["**/.DS_Store"]);
@@ -1029,14 +1038,14 @@ mod tests {
     }
 
     #[test]
-    fn patch_policy_stores_invalid_pattern_without_validating() {
-        let p = PatchesPolicy::empty().with_allow(["[bad"]);
+    fn attachment_policy_stores_invalid_pattern_without_validating() {
+        let p = AttachmentsPolicy::empty().with_allow(["[bad"]);
         assert_eq!(patterns(p.allow()), ["[bad"]);
     }
 
     #[test]
-    fn patch_policy_skips_empty_fields_on_serialize() {
-        let p = PatchesPolicy::empty().with_allow(["A"]);
+    fn attachment_policy_skips_empty_fields_on_serialize() {
+        let p = AttachmentsPolicy::empty().with_allow(["A"]);
         let s = toml::to_string(&p).unwrap();
         assert!(s.contains("allow"), "expected allow, got: {s}");
         assert!(!s.contains("deny"), "expected no deny, got: {s}");
@@ -1054,7 +1063,7 @@ mod tests {
 
     #[test]
     fn expand_with_substitutes_all_three_lists() {
-        let policy = PatchesPolicy::empty()
+        let policy = AttachmentsPolicy::empty()
             .with_allow(["~/cfg/**"])
             .with_deny(["$HOME/.ssh/**"])
             .with_ignore(["~/.DS_Store"]);
@@ -1070,7 +1079,7 @@ mod tests {
 
     #[test]
     fn expand_with_propagates_first_undefined_var() {
-        let policy = PatchesPolicy::empty()
+        let policy = AttachmentsPolicy::empty()
             .with_allow(["/etc/**"])
             .with_deny(["$NOPE/*"]);
         let vars: [crate::core::primitives::ResolvedVar; 0] = [];
@@ -1087,7 +1096,7 @@ mod tests {
 
     #[test]
     fn expand_with_empty_vars_works_when_no_expansion_needed() {
-        let policy = PatchesPolicy::empty()
+        let policy = AttachmentsPolicy::empty()
             .with_allow(["/etc/xdg/**"])
             .with_deny(["/**/*.pem"])
             .with_ignore(["/**/.DS_Store"]);
@@ -1099,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_policy_check_deny_wins_over_ignore_on_overlap() {
+    fn attachment_policy_check_deny_wins_over_ignore_on_overlap() {
         struct Item {
             source: Source,
         }
@@ -1108,7 +1117,7 @@ mod tests {
                 &self.source
             }
         }
-        let policy = PatchesPolicy::empty()
+        let policy = AttachmentsPolicy::empty()
             .with_deny(["/etc/secret/**"])
             .with_ignore(["/etc/secret/**"]);
         let vars: [crate::core::primitives::ResolvedVar; 0] = [];
@@ -1127,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_policy_expand_accepts_non_absolute_glob_and_matches() {
+    fn attachment_policy_expand_accepts_non_absolute_glob_and_matches() {
         struct Item {
             source: Source,
         }
@@ -1136,7 +1145,7 @@ mod tests {
                 &self.source
             }
         }
-        let policy = PatchesPolicy::empty().with_deny(["**/*.pem"]);
+        let policy = AttachmentsPolicy::empty().with_deny(["**/*.pem"]);
         let vars: [crate::core::primitives::ResolvedVar; 0] = [];
         let expanded = policy
             .expand_with(vars.as_slice(), None)
@@ -1175,8 +1184,8 @@ mod tests {
         let p: UserPolicy = toml::from_str(src).unwrap();
         assert_eq!(p.vars().allow().raw_patterns(), &["MY_APP_*"]);
         assert_eq!(p.vars().deny().raw_patterns(), &["AWS_*"]);
-        assert_eq!(p.patches().allow(), ["~/.config/**"]);
-        assert_eq!(p.patches().deny(), ["~/.ssh/**"]);
+        assert_eq!(p.attachments().allow(), ["~/.config/**"]);
+        assert_eq!(p.attachments().deny(), ["~/.ssh/**"]);
     }
 
     #[test]
@@ -1187,7 +1196,7 @@ mod tests {
         "#;
         let p: UserPolicy = toml::from_str(src).unwrap();
         assert_eq!(p.vars().allow().raw_patterns(), &["X"]);
-        assert_eq!(p.patches(), &PatchesPolicy::default());
+        assert_eq!(p.attachments(), &AttachmentsPolicy::default());
     }
 
     #[test]

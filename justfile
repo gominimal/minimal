@@ -267,6 +267,12 @@ zoned-build:
 zoned-link-check: zoned-build
     scripts/check-zoned-links.sh target/debug/minzoned
 
+# The word patch no longer names a box's attachments; the script lists each line that says it.
+#
+# Check that no box code or user doc calls an attachment a patch.
+attachment-names-check:
+    scripts/check-attachment-names.sh
+
 # The .icns is committed (packaging/macos/AppIcon.icns); this re-renders it
 # from packaging/macos/app-icon.svg after a change to the source. Needs
 # rsvg-convert (`brew install librsvg`) and iconutil.
@@ -836,12 +842,12 @@ hooks:
 #
 # The local PR gate set, cheapest first.
 [linux]
-ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest test-ignored zoned-link-check secret-service-links
+ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest test-ignored zoned-link-check secret-service-links attachment-names-check
     @echo "ci: local PR gates green"
 
 # The local PR gate set, cheapest first (`just test-cross` covers the Linux-only crates).
 [macos]
-ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest zoned-link-check secret-service-links
+ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest zoned-link-check secret-service-links attachment-names-check
     @echo "ci: local PR gates green"
 
 # Run the curl|sh installer's tests under every POSIX sh. CI: ci-shell-installer.yml.

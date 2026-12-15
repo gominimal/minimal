@@ -1,7 +1,7 @@
 //! Application-supplied callbacks for items the policy could not decide.
 
 use crate::core::decision::ItemDecision;
-use crate::core::policy::{HooksPolicy, PatchesPolicy, VarsPolicy};
+use crate::core::policy::{AttachmentsPolicy, HooksPolicy, VarsPolicy};
 use crate::core::source::Source;
 
 /// One item the policy could not decide, borrowed from the gate loop for the hook call.
@@ -76,9 +76,9 @@ impl<P> HookResult<P> {
 /// A hook receives an owned copy of the domain policy and adds rules by returning a modified
 /// snapshot in [`HookResult::Decided::updated_policy`].
 ///
-/// # `~` in returned patch policies
+/// # `~` in returned attachment policies
 ///
-/// A patch-policy rule with a leading `~` must be returned in `~`-form. The gate expands the
+/// An attachment-policy rule with a leading `~` must be returned in `~`-form. The gate expands the
 /// policy itself for matching, and the returned policy keeps the raw form so the caller can
 /// persist it. Expanding `~` inside the hook produces wrong matches.
 pub trait PolicyHooks {
@@ -88,17 +88,17 @@ pub trait PolicyHooks {
         items: &[Unapproved<'_, str>],
     ) -> HookResult<VarsPolicy>;
 
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        policy: PatchesPolicy,
+        policy: AttachmentsPolicy,
         items: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy>;
+    ) -> HookResult<AttachmentsPolicy>;
 
     /// Decides whether a project's lifecycle hooks may run.
     ///
     /// Each item's value is a project root path, not a script, because a project's hooks are
     /// allowed or refused as a set. Approving grants arbitrary code execution inside the session.
-    /// Added rules go in `~`-form, as for patch policies.
+    /// Added rules go in `~`-form, as for attachment policies.
     ///
     /// # Default
     ///

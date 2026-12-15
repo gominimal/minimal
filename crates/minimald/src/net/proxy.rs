@@ -2427,7 +2427,7 @@ mod tests {
             host in r"[a-z0-9-]{1,8}(\.[a-z0-9-]{1,8}){0,3}",
             port in any::<u16>(),
             method in prop::sample::select(vec![
-                "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH",
+                "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "ATTACHMENT",
             ]),
             path in r"/[!-~]{0,16}",
             header_name in prop::sample::select(vec!["Host", "host", "HOST", "hOsT"]),

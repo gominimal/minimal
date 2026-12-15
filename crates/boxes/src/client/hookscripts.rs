@@ -74,7 +74,7 @@ impl ScriptAnchors {
         match source {
             // `Source::loadout_dir` rejects a loadout name that is not a single path component,
             // as `staged_script_path` does. Such a name has no anchor, so its scripts never stage.
-            // `$LOADOUT_ROOT` resolves to the same directory, so a loadout's scripts and patch
+            // `$LOADOUT_ROOT` resolves to the same directory, so a loadout's scripts and attachment
             // sources share it.
             Source::UserLoadout { .. } => source.loadout_dir(&self.loadouts_dir),
             Source::Project { .. } => Some(self.project_root.clone()),

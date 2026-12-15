@@ -69,21 +69,21 @@ In this spec, an **activation** is the start of a box by any `min` command, what
        - The hash is computed before the first gate that needs it. Activation computes it in the pass that reads files for upload and hook staging. The task path computes the project hash in its own pass, before its gate. An unreadable file fails the activation or the task.
        - `min policy hash <path>` prints the hash of the loadout or project whose root directory is `<path>`. For a loadout, `<path>` is the loadout directory `<name>/`, in both layouts. A path to a `.toml` file is refused, and the message names the directory to pass instead.
   -->
-- AS A user. I WANT a rule to decide `readHostFile` for each host file that a patch copies, separately for each principal. SO THAT approving a file for one principal does not approve it for every principal.
+- AS A user. I WANT a rule to decide `readHostFile` for each host file that an attachment copies, separately for each principal. SO THAT approving a file for one principal does not approve it for every principal.
   <!-- Acceptance criteria, for the EARS step:
-       - Each host file a patch copies is a `HostFile::"<canonical path>"` request. The principal is the loadout that declares the patch, or the project when the box's expanded entry carries it.
+       - Each host file an attachment copies is a `HostFile::"<canonical path>"` request. The principal is the loadout that declares the attachment, or the project when the box's expanded entry carries it.
        - When the path is a symlink, the link and its target are two requests: `HostFile::"<absolute path of the link, not resolved>"` and `HostFile::"<canonical path of the target>"`. The file enters only when both are Allowed. If either is Denied, the activation fails. If either is Ignored, the file is left out, and the activation continues. An Undecided request asks the user, as any other request does.
        - Rules match absolute paths. They do not expand `~/` or `$NAME`, so no principal can change what a rule matches.
   -->
-- AS A user. I WANT a rule to decide `writeBoxFile` for each file that a patch places in my box, separately for each principal. SO THAT a principal cannot write a file such as `.bashrc` into my box, whatever file on my machine it comes from, without my approval.
+- AS A user. I WANT a rule to decide `writeBoxFile` for each file that an attachment places in my box, separately for each principal. SO THAT a principal cannot write a file such as `.bashrc` into my box, whatever file on my machine it comes from, without my approval.
   <!-- Acceptance criteria, for the EARS step:
-       - Each file that a loadout's or a project's patch places in the box is a `BoxFile::"<absolute path in the box>"` request. The principal is the loadout that declares the patch, or the project when the box's expanded entry carries it. A patch that expands to many files makes one request for each file.
+       - Each file that a loadout's or a project's attachment places in the box is a `BoxFile::"<absolute path in the box>"` request. The principal is the loadout that declares the attachment, or the project when the box's expanded entry carries it. An attachment that expands to many files makes one request for each file.
        - `BoxFile` carries `path`, a String attribute equal to the id, as `HostFile` does. A rule such as `forbid(principal, action == Action::"writeBoxFile", resource) when { resource.path like "*/.bashrc" };` validates.
        - A file enters the box only when both its `readHostFile` request (S5) and its `writeBoxFile` request are Allowed. If either is Denied, the activation fails. If either is Ignored and neither is Denied, the file is left out, and the activation continues.
        - The prompt for an Undecided request shows the path in the box and the host file it comes from.
        - A Denied request fails the activation and names the principal, the path in the box and the rule's `@id`.
-       - In a task, each patch key with an absolute host path is also a `writeBoxFile` request, on the path where the task mounts the key in the box. The principal is the project, and the task is in `context.box`. The verdict names the key as allowed only when all its requests are Allowed. A key under `~/` makes no request, as S21b states.
-       - A package cannot place a patch file. It gets files in the box through `installPackage` (S9b), so it makes no `writeBoxFile` request.
+       - In a task, each attachment key with an absolute host path is also a `writeBoxFile` request, on the path where the task mounts the key in the box. The principal is the project, and the task is in `context.box`. The verdict names the key as allowed only when all its requests are Allowed. A key under `~/` makes no request, as S21b states.
+       - A package cannot place an attachment file. It gets files in the box through `installPackage` (S9b), so it makes no `writeBoxFile` request.
   -->
 - AS A user. I WANT a rule to decide `readHostVariable` for each variable that a principal inherits from my environment, separately for each principal. SO THAT a secret in my environment enters a box only for the principals I chose.
   <!-- Acceptance criteria, for the EARS step:
@@ -96,11 +96,11 @@ In this spec, an **activation** is the start of a box by any `min` command, what
        - Each literal variable, and each inherited variable that falls back to its default, is a `BoxVariable::"<name>"` request. The principal is the loadout or package that declares the variable, or the project when the box's expanded entry carries it.
        - The prompt for an Undecided request shows the value that would be set.
        - A Denied request fails the activation and names the principal, the variable and the rule's `@id`.
-       - `min` gates each loadout's variables and patches before it merges the loadouts. An Ignored item never reaches conflict detection, so `@effect("ignore")` on `EDITOR` lets two loadouts that both set it compose, with `EDITOR` left out (gominimal/inbox#763).
+       - `min` gates each loadout's variables and attachments before it merges the loadouts. An Ignored item never reaches conflict detection, so `@effect("ignore")` on `EDITOR` lets two loadouts that both set it compose, with `EDITOR` left out (gominimal/inbox#763).
   -->
 - AS A user. I WANT a host file or host variable to enter a box only when every principal in that box is permitted to coexist with it. SO THAT a principal I trust cannot carry my secret into a box that a principal I do not trust shares.
   <!-- Acceptance criteria, for the EARS step:
-       - `min` holds the host values of loadout variables and the host files of loadout patches until the daemon's `ContributionResponse` arrives, which names every package in the box from a non-default upstream (S9a). `min` sends the held items with its verdict, not in `ConfigureLoadout` (`crates/minimal/src/cmd/boxes/create.rs`).
+       - `min` holds the host values of loadout variables and the host files of loadout attachments until the daemon's `ContributionResponse` arrives, which names every package in the box from a non-default upstream (S9a). `min` sends the held items with its verdict, not in `ConfigureLoadout` (`crates/minimal/src/cmd/boxes/create.rs`).
        - For each host file or host variable that a `read` request allowed, `min` evaluates `coexistWithHostFile` or `coexistWithHostVariable` for every principal in the box: the project, each selected loadout, and each package from a non-default upstream.
        - The item enters only when every coexist request is Allowed. A Denied coexist request fails the activation and names the principal and the item. An Undecided one asks the user and names the principal.
        - A test builds a box that is permitted to read `AWS_PROFILE`, with a loadout that has no coexist rule, and shows that the user is asked before the variable enters.
@@ -145,7 +145,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
        - A box created with no loadouts still shows the orientation banner and the shaped prompt. They come from the session shell setup that ships with `min`, and they make no request to the user policy.
        - `MINIMAL_LOADOUTS` and the banner no longer report `default (built-in)`.
        - A loadout that sets `PS1` or `PROMPT_COMMAND` still changes the prompt, and S7 gates it.
-       - With no loadouts and an empty policy file, `min` with the global `--no-input` flag creates a box for a project without variables, patches or hooks, and does not fail.
+       - With no loadouts and an empty policy file, `min` with the global `--no-input` flag creates a box for a project without variables, attachments or hooks, and does not fail.
   -->
 - AS A user answering a prompt. I WANT "allow permanently", "ignore permanently" or "deny permanently" to write one narrow Cedar rule to my policy. SO THAT one keypress grants exactly the request I saw and nothing wider.
   <!-- Acceptance criteria, for the EARS step:
@@ -199,7 +199,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
        - The default policy validates against the schema and contains no `permit` rule.
        - It contains active `forbid` rules on every action for a `HostFile` under `~/.ssh`, `~/.aws` or `~/.gnupg`, with `~` expanded to the user's home directory when the file is written. It contains an `@effect("ignore")` rule for `.DS_Store` files.
        - It contains commented examples of a loadout trust rule, a pinned project rule, and a project rule limited to one box with `context.box.name`.
-       - A test activates a box whose loadout patches a file under `~/.ssh` with the default policy, and shows that the activation fails and names the `forbid` rule's `@id`.
+       - A test activates a box whose loadout attaches a file under `~/.ssh` with the default policy, and shows that the activation fails and names the `forbid` rule's `@id`.
   -->
 - AS A user who runs a project's tasks. I WANT every way of running a task to gate the task's variables with the same Cedar policy and prompt as any other box. SO THAT a project I never read cannot take more of my environment through a task than through a session.
   <!-- Acceptance criteria, for the EARS step:
@@ -213,15 +213,15 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   -->
 - AS A user who runs a project's tasks. I WANT the host paths a task mounts and the third-party packages it installs to need a decision from my policy. SO THAT a task cannot mount my files or bring in third-party code that a session must ask me about.
   <!-- Acceptance criteria, for the EARS step:
-       - Each patch key a task declares with an absolute host path is a request with the project as principal and the task's box in `context.box`. A read-only `dir` or `file` key is a `readHostFile` request on `HostFile::"<declared path>"`. A read-write key is a `readHostFile` request and a `writeHostFile` request, and it needs both Allowed. A `~/` key mounts from the box's home, not the host, and makes no request.
-       - `min` sends the daemon a verdict that names each allowed key with its kind and mode, and each dropped key. The daemon mounts only the allowed keys (`crates/minimald/src/exec/process.rs`). It refuses the task when the task declares patches and no verdict came, when the task declares a key that the verdict does not name, or when a key's kind or mode differs from the verdict. This follows the design of the closed gominimal/minimal#2299.
-       - In-box `min run` refuses a task that declares patches, and the message names `min task run <task>`.
+       - Each attachment key a task declares with an absolute host path is a request with the project as principal and the task's box in `context.box`. A read-only `dir` or `file` key is a `readHostFile` request on `HostFile::"<declared path>"`. A read-write key is a `readHostFile` request and a `writeHostFile` request, and it needs both Allowed. A `~/` key mounts from the box's home, not the host, and makes no request.
+       - `min` sends the daemon a verdict that names each allowed key with its kind and mode, and each dropped key. The daemon mounts only the allowed keys (`crates/minimald/src/exec/process.rs`). It refuses the task when the task declares attachments and no verdict came, when the task declares a key that the verdict does not name, or when a key's kind or mode differs from the verdict. This follows the design of the closed gominimal/minimal#2299.
+       - In-box `min run` refuses a task that declares attachments, and the message names `min task run <task>`.
        - Each package that a task lists from a non-default upstream is an `installPackage` request (S9b), with the project as principal, decided before the daemon installs it. The verdict names the allowed packages, and the daemon installs no other package from a non-default upstream.
-       - A test runs a task that declares a read-write patch on a host directory, under a policy that permits `readHostFile` and not `writeHostFile`, and shows that the task fails before the daemon mounts anything.
+       - A test runs a task that declares a read-write attachment on a host directory, under a policy that permits `readHostFile` and not `writeHostFile`, and shows that the task fails before the daemon mounts anything.
   -->
-- AS A developer who reads the box spec to learn what `min` does. I WANT spec 29 to describe loadout patches and variables as gated by the Cedar user policy before `min` reads them. SO THAT the spec and this epic do not promise two different gates.
+- AS A developer who reads the box spec to learn what `min` does. I WANT spec 29 to describe loadout attachments and variables as gated by the Cedar user policy before `min` reads them. SO THAT the spec and this epic do not promise two different gates.
   <!-- Acceptance criteria, for the EARS step:
-       - BOX-167 and BOX-182 read a loadout's config-file patches under the user policy (`readHostFile`, S5), not under `[loadout-file-rules]`. An Undecided read with no terminal fails the expansion with exit 2, as UPOL-107 states, and the error names the file and the request.
+       - BOX-167 and BOX-182 read a loadout's config-file attachments under the user policy (`readHostFile`, S5), not under `[loadout-file-rules]`. An Undecided read with no terminal fails the expansion with exit 2, as UPOL-107 states, and the error names the file and the request.
        - BOX-183 compares only the variables that the user policy allowed, after the gate (S7). Its remedy names an `@effect("ignore")` rule in `user_policy.cedar`, not the TOML ignore list.
        - `box_entry` in `crates/minimal/src/cmd/boxes/create.rs` decides each inherited variable before it reads the value from the environment, as S6 requires.
   -->
@@ -279,7 +279,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   <!-- Acceptance criteria, for the EARS step:
        - The outcomes, the prompt, the permanent rules, the trust prompt and the headless refusal of S2, S14, S16 and S17 apply to every request in the five stories above.
        - Each of these items needs both its request and every coexist request Allowed before it takes effect in the box.
-       - The verdict that `min` returns to the daemon has one entry for each egress item, ingress item, network mode and certificate, and the daemon refuses a box whose verdict has no entry for a declared one, as S9a states for patch files. A credential has no entry, because `min` decides it before it mints, and the daemon never receives one that is not Allowed.
+       - The verdict that `min` returns to the daemon has one entry for each egress item, ingress item, network mode and certificate, and the daemon refuses a box whose verdict has no entry for a declared one, as S9a states for attachment files. A credential has no entry, because `min` decides it before it mints, and the daemon never receives one that is not Allowed.
        - A task box gets the same requests as a session box. The policy does not treat the two Box Types differently.
   -->
 - AS A user with an existing `user_policy.toml` that has a `[credential-rules]` table. I WANT `min policy convert` to convert those rules to Cedar rules. SO THAT my approved projects stay approved.
@@ -330,7 +330,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   property: for every Allow answer without an evaluation error, the request gets the outcome Allowed.
   harness:  kani_outcome_mapping_is_total, exhaustive to an unwind bound of 5. This bound includes every Cedar answer with up to 4 matched rules, each with the ignore mark, the ask mark or no mark, with and without an evaluation error. The mapping must be a pure function over a summary of Cedar's response, separate from the call into Cedar.
 
-- **UPOL-010** WHEN Cedar answers Deny, at least one `forbid` rule matches, every matching `forbid` rule carries `@effect("ignore")`, and no policy fails to evaluate THE SYSTEM SHALL give the request the outcome Ignored. IF no other request for the same item has the outcome Denied THEN THE SYSTEM SHALL leave the item out and continue the activation. Otherwise it SHALL fail the activation, as UPOL-155 states for a patched file.
+- **UPOL-010** WHEN Cedar answers Deny, at least one `forbid` rule matches, every matching `forbid` rule carries `@effect("ignore")`, and no policy fails to evaluate THE SYSTEM SHALL give the request the outcome Ignored. IF no other request for the same item has the outcome Denied THEN THE SYSTEM SHALL leave the item out and continue the activation. Otherwise it SHALL fail the activation, as UPOL-155 states for an attached file.
   tier:     T2
   verify:   just test-one upol_outcome_ignored
   property: for every Deny with at least one matched rule, all matched rules marked ignore, and no evaluation error, the request gets the outcome Ignored.
@@ -463,11 +463,11 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_policy_commands_run_with_broken_policy
 
-- **UPOL-038** WHEN a patch copies a host file into a box THE SYSTEM SHALL decide a `readHostFile` request on `HostFile::"<canonical path>"`, with the loadout that declares the patch, or the project, as principal.
+- **UPOL-038** WHEN an attachment copies a host file into a box THE SYSTEM SHALL decide a `readHostFile` request on `HostFile::"<canonical path>"`, with the loadout that declares the attachment, or the project, as principal.
   tier:     T0
-  verify:   just test-one upol_patch_file_read_request
+  verify:   just test-one upol_attachment_file_read_request
 
-- **UPOL-039** WHEN a host file that a patch copies is a symlink, or a directory on its path is a symlink, THE SYSTEM SHALL decide two `readHostFile` requests: one on the absolute, unresolved path of the file and one on its canonical path.
+- **UPOL-039** WHEN a host file that an attachment copies is a symlink, or a directory on its path is a symlink, THE SYSTEM SHALL decide two `readHostFile` requests: one on the absolute, unresolved path of the file and one on its canonical path.
   tier:     T0
   verify:   just test-one upol_symlink_two_requests
 
@@ -475,12 +475,12 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_symlink_needs_both_allowed
 
-- **UPOL-167** THE SYSTEM SHALL copy a patched file into the box only from the file that its `readHostFile` requests decided, or from a snapshot of it that `min` took when it decided.
+- **UPOL-167** THE SYSTEM SHALL copy an attached file into the box only from the file that its `readHostFile` requests decided, or from a snapshot of it that `min` took when it decided.
   tier:     T1
-  verify:   just test-one upol_patch_copies_decided_file
-  property: for every change to a patched file, its link or its target between the decision and the copy, the bytes that enter the box are the bytes of a file whose requests had the outcome Allowed.
+  verify:   just test-one upol_attachment_copies_decided_file
+  property: for every change to an attached file, its link or its target between the decision and the copy, the bytes that enter the box are the bytes of a file whose requests had the outcome Allowed.
 
-- **UPOL-168** WHEN the target of a patched symlink changes between the decision and the copy, and `min` has no snapshot, THE SYSTEM SHALL decide again the `readHostFile` request on the unresolved path of the link and the one on the canonical path of its new target before it copies the file.
+- **UPOL-168** WHEN the target of an attached symlink changes between the decision and the copy, and `min` has no snapshot, THE SYSTEM SHALL decide again the `readHostFile` request on the unresolved path of the link and the one on the canonical path of its new target before it copies the file.
   tier:     T0
   verify:   just test-one upol_symlink_retarget_decides_again
 
@@ -497,13 +497,13 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   verify:   just test-one upol_rules_not_expanded
   property: for every rule and every absolute path, a `~/` or `$NAME` in a rule matches only those literal characters in a path. It never matches a home directory or an environment value.
 
-- **UPOL-152** WHEN a patch of a loadout or a project places a file in a box THE SYSTEM SHALL decide a `writeBoxFile` request on `BoxFile::"<absolute path in the box>"` for each file that the patch places, with the loadout that declares the patch, or the project, as principal.
+- **UPOL-152** WHEN an attachment of a loadout or a project places a file in a box THE SYSTEM SHALL decide a `writeBoxFile` request on `BoxFile::"<absolute path in the box>"` for each file that the attachment places, with the loadout that declares the attachment, or the project, as principal.
   tier:     T0
-  verify:   just test-one upol_patch_write_box_file_request
+  verify:   just test-one upol_attachment_write_box_file_request
 
-- **UPOL-171** IF the destination of a file that a patch places in the box, or a directory on its path, is a symlink when the daemon places the file THEN THE SYSTEM SHALL not place the file, exit 5, and print an error that says the box did not start and names the path in the box that is a symlink.
+- **UPOL-171** IF the destination of a file that an attachment places in the box, or a directory on its path, is a symlink when the daemon places the file THEN THE SYSTEM SHALL not place the file, exit 5, and print an error that says the box did not start and names the path in the box that is a symlink.
   tier:     T0
-  verify:   just test-one upol_patch_refuses_symlink_destination
+  verify:   just test-one upol_attachment_refuses_symlink_destination
 
 - **UPOL-153** WHILE `min` runs interactively, WHEN a `writeBoxFile` request has the outcome Undecided THE SYSTEM SHALL ask the user, unless another request for the same file has the outcome Ignored or Denied, with a prompt that shows the path in the box and the host file that the box file comes from.
   tier:     T0
@@ -513,10 +513,10 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_write_box_file_denied_names
 
-- **UPOL-155** THE SYSTEM SHALL copy a patched file into the box only when every request on it has the outcome Allowed. Those requests are its `readHostFile` request, its `writeBoxFile` request and every coexist request on it. For a symlink they include both of its `readHostFile` requests. The activation fails when any of them has the outcome Denied.
+- **UPOL-155** THE SYSTEM SHALL copy an attached file into the box only when every request on it has the outcome Allowed. Those requests are its `readHostFile` request, its `writeBoxFile` request and every coexist request on it. For a symlink they include both of its `readHostFile` requests. The activation fails when any of them has the outcome Denied.
   tier:     T1
-  verify:   just test-one upol_patch_file_needs_read_and_write
-  property: for every set of outcomes for the requests of a patched file, the file enters the box only when its `readHostFile` request, its `writeBoxFile` request, every coexist request on it and, for a symlink, both of its `readHostFile` requests have the outcome Allowed. The activation fails when any of them has the outcome Denied.
+  verify:   just test-one upol_attachment_file_needs_read_and_write
+  property: for every set of outcomes for the requests of an attached file, the file enters the box only when its `readHostFile` request, its `writeBoxFile` request, every coexist request on it and, for a symlink, both of its `readHostFile` requests have the outcome Allowed. The activation fails when any of them has the outcome Denied.
 
 - **UPOL-156** IF a `writeBoxFile` request has the outcome Ignored and no request for the same file has the outcome Denied THEN THE SYSTEM SHALL leave the file out and continue the activation.
   tier:     T0
@@ -546,7 +546,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_set_variable_denied_names
 
-- **UPOL-050** THE SYSTEM SHALL decide each loadout's variables and patches before it merges the loadouts.
+- **UPOL-050** THE SYSTEM SHALL decide each loadout's variables and attachments before it merges the loadouts.
   tier:     T0
   verify:   just test-one upol_gate_before_loadout_merge
 
@@ -554,7 +554,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_ignored_variable_resolves_conflict
 
-- **UPOL-052** THE SYSTEM SHALL keep the host values of the variables and the host files of the patches that a loadout or the project declares on the client until the daemon names every package in the box from a non-default upstream and every coexist request on the item has the outcome Allowed. UPOL-054 limits what enters the box and does not replace this requirement.
+- **UPOL-052** THE SYSTEM SHALL keep the host values of the variables and the host files of the attachments that a loadout or the project declares on the client until the daemon names every package in the box from a non-default upstream and every coexist request on the item has the outcome Allowed. UPOL-054 limits what enters the box and does not replace this requirement.
   tier:     T1
   verify:   just test-one upol_loadout_host_values_held
   property: for every order in which the host values, the host files and the daemon's package list arrive, every host value and host file stays on the client until the daemon names every package and every coexist request on it has the outcome Allowed.
@@ -578,7 +578,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_coexist_prompt_names_principal
 
-- **UPOL-151** WHEN a coexist request has the outcome Ignored and no request on the same item has the outcome Denied, whatever its action, THE SYSTEM SHALL leave the item out and continue the activation. IF any request on the item has the outcome Denied THEN THE SYSTEM SHALL fail the activation, as UPOL-155 states for a patched file.
+- **UPOL-151** WHEN a coexist request has the outcome Ignored and no request on the same item has the outcome Denied, whatever its action, THE SYSTEM SHALL leave the item out and continue the activation. IF any request on the item has the outcome Denied THEN THE SYSTEM SHALL fail the activation, as UPOL-155 states for an attached file.
   tier:     T0
   verify:   just test-one upol_coexist_ignored_leaves_item_out
 
@@ -696,7 +696,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_loadout_prompt_override
 
-- **UPOL-084** WHEN `min` with the global `--no-input` flag creates a box with no loadouts, under an empty policy, for a project without variables, patches, hooks or packages from a non-default upstream, whether listed or reached as a dependency (UPOL-061), THE SYSTEM SHALL create the box and exit 0.
+- **UPOL-084** WHEN `min` with the global `--no-input` flag creates a box with no loadouts, under an empty policy, for a project without variables, attachments, hooks or packages from a non-default upstream, whether listed or reached as a dependency (UPOL-061), THE SYSTEM SHALL create the box and exit 0.
   tier:     T0
   verify:   just test-one upol_empty_project_no_input_succeeds
 
@@ -922,7 +922,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_default_policy_examples
 
-- **UPOL-136** IF in-box `min run` starts a box whose entry inherits a value from the host or declares a patch that mounts a host path THEN THE SYSTEM SHALL refuse it with exit 2 and a message that says the box reads host values or mounts host files and names the host command that starts it, such as `min task run <task>`.
+- **UPOL-136** IF in-box `min run` starts a box whose entry inherits a value from the host or declares an attachment that mounts a host path THEN THE SYSTEM SHALL refuse it with exit 2 and a message that says the box reads host values or mounts host files and names the host command that starts it, such as `min task run <task>`.
   tier:     T0
   verify:   just test-one upol_in_box_run_refuses_host_items
 
@@ -930,65 +930,65 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_every_box_command_accepts_no_prompt
 
-- **UPOL-138** WHEN a box declares a read-only patch that mounts an absolute host path THE SYSTEM SHALL decide a `readHostFile` request on `HostFile::"<declared path>"`, and on the canonical path when the declared path or a directory on it is a symlink, with the project as principal and the box in `context.box`, and name the patch as allowed in the verdict only when every one of those requests has the outcome Allowed.
+- **UPOL-138** WHEN a box declares a read-only attachment that mounts an absolute host path THE SYSTEM SHALL decide a `readHostFile` request on `HostFile::"<declared path>"`, and on the canonical path when the declared path or a directory on it is a symlink, with the project as principal and the box in `context.box`, and name the attachment as allowed in the verdict only when every one of those requests has the outcome Allowed.
   tier:     T0
-  verify:   just test-one upol_mounted_patch_read_request
+  verify:   just test-one upol_mounted_attachment_read_request
 
-- **UPOL-158** WHEN a box declares a read-only patch that mounts a host directory THE SYSTEM SHALL decide a `readHostFile` request on each file under the directory and on the canonical path of the directory when it differs, with the project as principal and the box in `context.box`, and name the patch as allowed in the verdict only when the request on the directory and every request on a file under it have the outcome Allowed.
+- **UPOL-158** WHEN a box declares a read-only attachment that mounts a host directory THE SYSTEM SHALL decide a `readHostFile` request on each file under the directory and on the canonical path of the directory when it differs, with the project as principal and the box in `context.box`, and name the attachment as allowed in the verdict only when the request on the directory and every request on a file under it have the outcome Allowed.
   tier:     T0
-  verify:   just test-one upol_mounted_patch_dir_descendant_requests
+  verify:   just test-one upol_mounted_attachment_dir_descendant_requests
 
-- **UPOL-159** IF a file under the directory of a read-only patch that a box mounts has the outcome Denied THEN THE SYSTEM SHALL refuse the activation with exit 5 and print an error that names the directory, the file, the project, and the `@id` of the rule that refused it, or its position in the file when the rule has no `@id`.
+- **UPOL-159** IF a file under the directory of a read-only attachment that a box mounts has the outcome Denied THEN THE SYSTEM SHALL refuse the activation with exit 5 and print an error that names the directory, the file, the project, and the `@id` of the rule that refused it, or its position in the file when the rule has no `@id`.
   tier:     T0
-  verify:   just test-one upol_mounted_patch_dir_descendant_denied
+  verify:   just test-one upol_mounted_attachment_dir_descendant_denied
 
-- **UPOL-163** THE SYSTEM SHALL let a box read under the directory of a read-only patch that it mounts only the files that the verdict allowed, including when the directory gains, replaces or links a file after `min` decided.
+- **UPOL-163** THE SYSTEM SHALL let a box read under the directory of a read-only attachment that it mounts only the files that the verdict allowed, including when the directory gains, replaces or links a file after `min` decided.
   tier:     T1
-  verify:   just test-one upol_mounted_patch_dir_only_allowed_files
+  verify:   just test-one upol_mounted_attachment_dir_only_allowed_files
   property: for every set of files under the directory when `min` decides and every change to the directory afterwards, every file that the box can read is a file that the verdict allowed.
 
-- **UPOL-139** WHEN a box declares a read-write patch that mounts an absolute host path THE SYSTEM SHALL decide a `readHostFile` request and a `writeHostFile` request on it, and on its canonical path when the declared path or a directory on it is a symlink, and mount it only when every one of those requests has the outcome Allowed.
+- **UPOL-139** WHEN a box declares a read-write attachment that mounts an absolute host path THE SYSTEM SHALL decide a `readHostFile` request and a `writeHostFile` request on it, and on its canonical path when the declared path or a directory on it is a symlink, and mount it only when every one of those requests has the outcome Allowed.
   tier:     T0
-  verify:   just test-one upol_mounted_patch_read_write_requests
+  verify:   just test-one upol_mounted_attachment_read_write_requests
 
-- **UPOL-172** WHEN a box declares a read-write patch that mounts a host directory THE SYSTEM SHALL decide a `readHostFile` request and a `writeHostFile` request on each file under the directory, with the project as principal and the box in `context.box`, and name the patch as allowed in the verdict only when the requests on the directory and every request on a file under it have the outcome Allowed.
+- **UPOL-172** WHEN a box declares a read-write attachment that mounts a host directory THE SYSTEM SHALL decide a `readHostFile` request and a `writeHostFile` request on each file under the directory, with the project as principal and the box in `context.box`, and name the attachment as allowed in the verdict only when the requests on the directory and every request on a file under it have the outcome Allowed.
   tier:     T0
-  verify:   just test-one upol_mounted_patch_rw_dir_descendant_requests
+  verify:   just test-one upol_mounted_attachment_rw_dir_descendant_requests
 
-- **UPOL-173** THE SYSTEM SHALL let a process in a box create or replace a file beneath a read-write patch directory that the box mounts only at a path for which a `writeHostFile` request on the host path of the file and a `writeBoxFile` request on the path where the box mounts it both have the outcome Allowed, decided before the write takes effect. The verdict cannot name a path that does not exist when `min` decides. So the daemon asks `min` for both decisions when a process first creates or replaces the path, and holds the write until `min` answers. `min` decides the two requests as it decides any request, and asks the user while it runs interactively. The daemon refuses the write when `min` does not answer or when either outcome is not Allowed. The write takes effect on that path, resolved beneath the patch directory without following a symlink on it. IF a directory entry on the path is a symlink, or is not the directory that the decision named, when the write takes effect THEN THE SYSTEM SHALL refuse the write.
+- **UPOL-173** THE SYSTEM SHALL let a process in a box create or replace a file beneath a read-write attachment directory that the box mounts only at a path for which a `writeHostFile` request on the host path of the file and a `writeBoxFile` request on the path where the box mounts it both have the outcome Allowed, decided before the write takes effect. The verdict cannot name a path that does not exist when `min` decides. So the daemon asks `min` for both decisions when a process first creates or replaces the path, and holds the write until `min` answers. `min` decides the two requests as it decides any request, and asks the user while it runs interactively. The daemon refuses the write when `min` does not answer or when either outcome is not Allowed. The write takes effect on that path, resolved beneath the attachment directory without following a symlink on it. IF a directory entry on the path is a symlink, or is not the directory that the decision named, when the write takes effect THEN THE SYSTEM SHALL refuse the write.
   tier:     T1
-  verify:   just test-one upol_mounted_patch_rw_dir_new_file_gated
+  verify:   just test-one upol_mounted_attachment_rw_dir_new_file_gated
   property: for every file that a process in the box creates or replaces beneath the directory after `min` decided, the write takes effect only at the path whose `writeHostFile` request on the host path and `writeBoxFile` request on the box path both have the outcome Allowed, and a directory entry that a process replaces after the decision never redirects the write to another path.
 
-- **UPOL-177** THE SYSTEM SHALL let a box read under the directory of a read-write patch that it mounts only the files for which a `readHostFile` request had the outcome Allowed when `min` decided, and the files that a process in the box itself created beneath the directory under UPOL-173. This holds when the directory gains, replaces or links a file after `min` decided.
+- **UPOL-177** THE SYSTEM SHALL let a box read under the directory of a read-write attachment that it mounts only the files for which a `readHostFile` request had the outcome Allowed when `min` decided, and the files that a process in the box itself created beneath the directory under UPOL-173. This holds when the directory gains, replaces or links a file after `min` decided.
   tier:     T1
-  verify:   just test-one upol_mounted_patch_rw_dir_only_allowed_reads
+  verify:   just test-one upol_mounted_attachment_rw_dir_only_allowed_reads
   property: for every set of files under the directory when `min` decides and every change to the directory afterwards, every file that the box can read is a file whose `readHostFile` request the verdict allowed, or a file that a process in the box created under UPOL-173.
 
-- **UPOL-179** WHEN a box declares a patch that mounts a host file THE SYSTEM SHALL include in the verdict the canonical path of the file that `min` decided on. The verdict includes the device and inode of that file. The daemon SHALL open the declared path once when it mounts the patch, without following a symlink that appeared after the decision, and mount that open file only when its canonical path and its device and inode equal those in the verdict. The daemon SHALL refuse the activation when the opened file differs.
+- **UPOL-179** WHEN a box declares an attachment that mounts a host file THE SYSTEM SHALL include in the verdict the canonical path of the file that `min` decided on. The verdict includes the device and inode of that file. The daemon SHALL open the declared path once when it mounts the attachment, without following a symlink that appeared after the decision, and mount that open file only when its canonical path and its device and inode equal those in the verdict. The daemon SHALL refuse the activation when the opened file differs.
   tier:     T1
   verify:   just test-one upol_mounted_file_bound_to_verdict_path
   property: for every mounted file and every change to the path or to a directory on it between the decision and the mount, the daemon mounts the file whose canonical path, device and inode the verdict names, from the file it opened, or refuses the activation.
 
-- **UPOL-140** WHEN a box declares a patch that mounts a host path under `~/` THE SYSTEM SHALL not make a request for it.
+- **UPOL-140** WHEN a box declares an attachment that mounts a host path under `~/` THE SYSTEM SHALL not make a request for it.
   tier:     T0
-  verify:   just test-one upol_mounted_home_patch_no_request
+  verify:   just test-one upol_mounted_home_attachment_no_request
 
-- **UPOL-166** THE SYSTEM SHALL describe in the user-policy reference the `writeBoxFile` gate on the path where each patch places a file in the box, and not state that no rule matches the `dest` of a patch.
+- **UPOL-166** THE SYSTEM SHALL describe in the user-policy reference the `writeBoxFile` gate on the path where each attachment places a file in the box, and not state that no rule matches the `dest` of an attachment.
   tier:     T0
   verify:   just test-one upol_reference_describes_write_box_file
 
-- **UPOL-157** WHEN a box declares a patch that mounts an absolute host path THE SYSTEM SHALL decide a `writeBoxFile` request on `BoxFile::"<path where the box mounts the patch>"`, with the project as principal and the box in `context.box`, and, when the patch is a directory, on the path in the box of each file beneath it when `min` decides. THE SYSTEM SHALL name the patch as allowed in the verdict only when those requests and its other requests have the outcome Allowed.
+- **UPOL-157** WHEN a box declares an attachment that mounts an absolute host path THE SYSTEM SHALL decide a `writeBoxFile` request on `BoxFile::"<path where the box mounts the attachment>"`, with the project as principal and the box in `context.box`, and, when the attachment is a directory, on the path in the box of each file beneath it when `min` decides. THE SYSTEM SHALL name the attachment as allowed in the verdict only when those requests and its other requests have the outcome Allowed.
   tier:     T0
-  verify:   just test-one upol_mounted_patch_write_box_file_request
+  verify:   just test-one upol_mounted_attachment_write_box_file_request
 
-- **UPOL-174** IF the daemon activates a box without a verdict, or the verdict omits a lifecycle hook and event, a package from a non-default upstream, a patch file or a mounted host path that the box declares, or an entry has a different kind or mode from the declared item, or a package entry names a `locked_commit` that differs from the commit that the daemon installs, THEN THE SYSTEM SHALL refuse the activation with an error, even when the package id matches. The daemon applies only the items that the verdict names as allowed.
+- **UPOL-174** IF the daemon activates a box without a verdict, or the verdict omits a lifecycle hook and event, a package from a non-default upstream, an attachment file or a mounted host path that the box declares, or an entry has a different kind or mode from the declared item, or a package entry names a `locked_commit` that differs from the commit that the daemon installs, THEN THE SYSTEM SHALL refuse the activation with an error, even when the package id matches. The daemon applies only the items that the verdict names as allowed.
   tier:     T2
   verify:   just test-one upol_box_verdict_fails_closed
-  property: for every set of declared hook events, non-default packages, patch files and mounted host paths, and every verdict, the daemon applies only the items that the verdict names as allowed with the same kind and mode. It refuses the activation when the verdict is missing, has no entry for a declared item, or names a package at a different `locked_commit` from the one it installs. An item that the verdict names as Ignored is left out without failing the activation, as UPOL-063, UPOL-156 and UPOL-073 state. An item that the verdict names as Denied makes the daemon refuse the activation, as UPOL-072 states for a hook.
+  property: for every set of declared hook events, non-default packages, attachment files and mounted host paths, and every verdict, the daemon applies only the items that the verdict names as allowed with the same kind and mode. It refuses the activation when the verdict is missing, has no entry for a declared item, or names a package at a different `locked_commit` from the one it installs. An item that the verdict names as Ignored is left out without failing the activation, as UPOL-063, UPOL-156 and UPOL-073 state. An item that the verdict names as Denied makes the daemon refuse the activation, as UPOL-072 states for a hook.
   harness:  kani_box_verdict_fails_closed, exhaustive to an unwind bound of 4, which covers up to 3 declared items and 3 verdict entries of each kind, with every kind and mode of a mounted path. Requires the check to be a pure function over the declared items and the verdict, comparing items by exact equality, separate from the apply.
 
-- **UPOL-176** WHEN the daemon asks `min` for a verdict on a box THE SYSTEM SHALL return one entry for each lifecycle hook and event, each package from a non-default upstream, each patch file and each mounted host path that the daemon named, with the outcome Allowed, Ignored or Denied. An entry for a mounted host path names its kind and mode, and each dropped one. UPOL-217 adds the entries for egress, ingress, the network mode and certificates. Each package entry names the package's upstream, name and `locked_commit`.
+- **UPOL-176** WHEN the daemon asks `min` for a verdict on a box THE SYSTEM SHALL return one entry for each lifecycle hook and event, each package from a non-default upstream, each attachment file and each mounted host path that the daemon named, with the outcome Allowed, Ignored or Denied. An entry for a mounted host path names its kind and mode, and each dropped one. UPOL-217 adds the entries for egress, ingress, the network mode and certificates. Each package entry names the package's upstream, name and `locked_commit`.
   tier:     T0
   verify:   just test-one upol_box_verdict_covers_every_item
 
@@ -996,7 +996,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
   tier:     T0
   verify:   just test-one upol_activation_decides_before_reading
 
-- **UPOL-148** THE SYSTEM SHALL describe in spec 29 the reading of loadout patches as `readHostFile` requests under the user policy (BOX-167, BOX-182), with an Undecided read and no terminal failing with exit 2, and the comparison of only allowed variables, with an `@effect("ignore")` rule as the remedy (BOX-183).
+- **UPOL-148** THE SYSTEM SHALL describe in spec 29 the reading of loadout attachments as `readHostFile` requests under the user policy (BOX-167, BOX-182), with an Undecided read and no terminal failing with exit 2, and the comparison of only allowed variables, with an `@effect("ignore")` rule as the remedy (BOX-183).
   tier:     T0
   verify:   just test-one upol_spec29_follows_policy
 
@@ -1138,7 +1138,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
 - **UPOL-205** IF a `setBoxEgress` request on a host that a service added has the outcome Ignored THEN THE SYSTEM SHALL keep the host in the expanded spec, send it to the daemon as an Ignored verdict (UPOL-216), and leave out that host only. The service's other hosts and its credential stay unless their own decisions leave them out (UPOL-198, UPOL-226).
   tier:     T0
   verify:   just test-one upol_ignored_service_host_leaves_rest
-  <!-- unwanted; an Ignored network item stays declared in the stored spec, and the verdict marks it, as for a hook, a package and a patch file. The daemon leaves it out and refuses a box whose verdict has no entry for it (UPOL-218). `min box spec` then does not depend on the user's policy, and a restart decides the item again (UPOL-238) -->
+  <!-- unwanted; an Ignored network item stays declared in the stored spec, and the verdict marks it, as for a hook, a package and an attachment file. The daemon leaves it out and refuses a box whose verdict has no entry for it (UPOL-218). `min box spec` then does not depend on the user's policy, and a restart decides the item again (UPOL-238) -->
 
 - **UPOL-206** THE SYSTEM SHALL make no `setBoxEgress`, `setBoxIngress`, `setBoxNetworkMode` or `setBoxCertificate` request for a value that comes from a command-line flag, from `[upstream]`, from the defaults of a built-in Box Type or from the client configuration. A credential from any of those sources still makes an `accessBoxCredential` request and its coexist requests, for the project that the box runs in.
   tier:     T0
@@ -1253,7 +1253,7 @@ In this spec, an **activation** is the start of a box by any `min` command, what
 - Retiring `[loadout-file-rules]` in the architecture of record, and the AT7 and AT8 wording that names it: gominimal/arch#178.
 - A `name` on the hook examples in the architecture of record: gominimal/arch#179.
 - `[package-file-rules]` gates the files that package programs read and write on the client at run time. No action in this policy covers it, so it stays in the architecture of record.
-- `mip run` and its patch gate. The project plans to remove `mip run`, so this spec does not move its gate to Cedar. The gate that exists today is gominimal/inbox#1128, closed with gominimal/minimal#3158.
+- `mip run` and its attachment gate. The project plans to remove `mip run`, so this spec does not move its gate to Cedar. The gate that exists today is gominimal/inbox#1128, closed with gominimal/minimal#3158.
 - Package host mappings for a box that has a task: gominimal/inbox#902.
 - Whether tasks pick up `default_loadouts`: gominimal/inbox#781. The requirements apply to the principals that a box's expanded entry carries, so they hold whichever way that issue ends.
 - The command that replaces `min session run <box> <task>`, and its gate: gominimal/minimal#3216. Spec 28 BCLI-042 removes `min session run`.
@@ -1278,7 +1278,7 @@ The epic, gominimal/inbox#1231, and the design it links decide the shape of the 
 
 **Documentation and spec edits are requirements.** The reference pages, the release notes and the amendments to specs 28 and 29 are requirements (UPOL-004, 066, 067, 079, 117, 148, 166). A test that reads the page checks each one. Leaving them to the plan was the alternative. This spec did not take it, because nothing then checks that they land. These tests check that the text is present, not that it is right.
 
-**Exit codes come from the architecture of record.** A denial exits 5. An undecided request with no prompt exits 2. A policy that does not load exits 3. The epic gives one code, exit 3 for an undecided loadout patch read with no terminal (S22). This spec uses exit 2 there, so one situation has one code (UPOL-107). The [exit-code table](https://github.com/gominimal/arch/blob/327e1b57d16b31ae1f4249cb317e3bd5b22e98b8/architecture.md#exit-codes) in the architecture of record gives them. Leaving them open was the alternative. This spec did not take it, because a script then cannot tell a denial from a missing terminal. The table had no row for two refusals. A `user_policy.toml` with no `user_policy.cedar` exits 3, because it is a configuration to fix. An in-box `min run` that must come from the host exits 2, as an operation its context does not admit. Exit 5 for all three was the alternative. This spec did not take it, because it mixes "fix your setup" with "your rule said no".
+**Exit codes come from the architecture of record.** A denial exits 5. An undecided request with no prompt exits 2. A policy that does not load exits 3. The epic gives one code, exit 3 for an undecided loadout attachment read with no terminal (S22). This spec uses exit 2 there, so one situation has one code (UPOL-107). The [exit-code table](https://github.com/gominimal/arch/blob/327e1b57d16b31ae1f4249cb317e3bd5b22e98b8/architecture.md#exit-codes) in the architecture of record gives them. Leaving them open was the alternative. This spec did not take it, because a script then cannot tell a denial from a missing terminal. The table had no row for two refusals. A `user_policy.toml` with no `user_policy.cedar` exits 3, because it is a configuration to fix. An in-box `min run` that must come from the host exits 2, as an operation its context does not admit. Exit 5 for all three was the alternative. This spec did not take it, because it mixes "fix your setup" with "your rule said no".
 
 **A policy that does not load stops requests, not repairs.** UPOL-006 fails every activation. UPOL-150 keeps `min policy convert` and `min policy hash` working, because a user needs them to fix the file. Stopping every `min` command was the alternative, and it blocks that repair.
 
@@ -1293,22 +1293,22 @@ The epic, gominimal/inbox#1231, and the design it links decide the shape of the 
 - The outcome mapping (UPOL-009 to 013) is at T2. The whole gate rests on this decision. A test can run every case of a pure function over a summary of Cedar's answer. T1 and one test per row were the alternatives.
 - The content hash (UPOL-030, 032) stays at T0, on hand-built trees. A property test that compares the result with `git write-tree` was the alternative. It was not taken, so a mismatch with git on an unusual tree can pass the tests.
 - Coexist (UPOL-054, 055) is at T1. A property test over principal outcome lists of any length checks that the item enters only when all have the outcome Allowed. The symlink pair stays at T0, because its 16 combinations fit in one test. The existing Kani harnesses on the outcome lattice in the policy crate prove its laws.
-- The hook run, the matching and rule width, the holding of host values, and the read-and-write check on a patched file (UPOL-071, 043, 086, 092, 052, 053, 155, 163, 167, 170, 173, 177, 179) are at T1. Each one states a universal over events, paths, requests or orderings, and a property test ranges over them.
+- The hook run, the matching and rule width, the holding of host values, and the read-and-write check on an attached file (UPOL-071, 043, 086, 092, 052, 053, 155, 163, 167, 170, 173, 177, 179) are at T1. Each one states a universal over events, paths, requests or orderings, and a property test ranges over them.
 - The file edits (UPOL-091, 102) are at T1. A user's own formatting is where an edit goes wrong, and fixed files do not explore it.
 - The glob conversion (UPOL-120, 125) is at T1. It compares `globset` with Cedar's `like` on generated globs and paths, which makes "converts exactly" a checked claim.
-- The daemon's check of a box's verdict, which covers hooks, packages, patch files and mounted host paths (UPOL-174), is at T2. Each is a fail-closed control over a small, bounded input. T1 and one test per refusal case were the alternatives.
+- The daemon's check of a box's verdict, which covers hooks, packages, attachment files and mounted host paths (UPOL-174), is at T2. Each is a fail-closed control over a small, bounded input. T1 and one test per refusal case were the alternatives.
 
 The entry-point requirements (UPOL-038, 044, 047, 060, 068, 152, 157) stay at T0. Each one wires one entry point to its request, so a test for each entry point is the check. UPOL-009 to 013 prove at T2 the universal that every request takes effect only when Allowed.
 
 No requirement is at T3. This repository has no Lean project, and nobody can extract Cedar's evaluator. Kani already covers the one pure core worth a proof.
 
-**A missing verdict is an error.** UPOL-176 requires `min` to answer for every item the daemon asked about, and UPOL-174 gives every box one fail-closed check for hooks, packages, patch files and mounted host paths. On main, the daemon drops a hook that the verdict does not name and passes its packages through with no verdict, so a rewrite can lose either behaviour with no test to catch it. A verdict with no entry for an item means that `min` and the daemon disagree about the box. The daemon treats that as an error. It does not read the omission as a drop. Keeping the drop for hooks was the alternative. Packages from the default upstream are outside the verdict, because the user policy does not govern them.
+**A missing verdict is an error.** UPOL-176 requires `min` to answer for every item the daemon asked about, and UPOL-174 gives every box one fail-closed check for hooks, packages, attachment files and mounted host paths. On main, the daemon drops a hook that the verdict does not name and passes its packages through with no verdict, so a rewrite can lose either behaviour with no test to catch it. A verdict with no entry for an item means that `min` and the daemon disagree about the box. The daemon treats that as an error. It does not read the omission as a drop. Keeping the drop for hooks was the alternative. Packages from the default upstream are outside the verdict, because the user policy does not govern them.
 
 **The daemon checks the identity of a mounted file.** UPOL-179 binds a file key to the canonical path, device and inode that `min` decided on, and the daemon checks them on the file that it opened, which is the file that it mounts. Trusting the check in `min` alone was the alternative. A path can point at a different file between the decision and the mount, which is the same gap that UPOL-163 closes for a directory. A hash of the contents was the other alternative. It refuses a box whenever a file changes legitimately before the mount, and a log file does. It also leaves a swapped file with equal contents indistinguishable from the approved one. The device and inode bind to the file, not to the text of its path. The check needs the daemon to run on the host that holds the file.
 
 **New files in a read-write directory are decided as a process in the box creates them.** UPOL-173 has the daemon ask `min` for each new path, because the verdict cannot name a path that does not exist yet. Refusing every new file was the alternative. It makes a read-write directory useless for the output of a box's processes. A rule with a `like` condition on the directory, such as `resource.path like "<directory>/*"`, allows a whole tree and avoids a prompt for each file.
 
-**A rule on the path of a file in the box.** UPOL-152 to 157 add the `writeBoxFile` action, which the epic's S5b states. It is the file counterpart of `setBoxVariable`, so a rule can forbid a patch from writing a file such as `.bashrc` in the box whatever its source. A patch never writes through a symlink in the box (UPOL-171), so the request always names the file that the daemon writes. Gating only the source of a patch was the alternative, and it leaves the `dest` that the user-policy reference warns about without a rule. A mounted patch uses the path where the box mounts it. UPOL-140 still leaves a key under `~/` without a request.
+**A rule on the path of a file in the box.** UPOL-152 to 157 add the `writeBoxFile` action, which the epic's S5b states. It is the file counterpart of `setBoxVariable`, so a rule can forbid an attachment from writing a file such as `.bashrc` in the box whatever its source. An attachment never writes through a symlink in the box (UPOL-171), so the request always names the file that the daemon writes. Gating only the source of an attachment was the alternative, and it leaves the `dest` that the user-policy reference warns about without a rule. A mounted attachment uses the path where the box mounts it. UPOL-140 still leaves a key under `~/` without a request.
 
 **`ask` is an effect of a `forbid` rule.** UPOL-182 to 187. A `forbid` rule wins over a `permit`, so a `forbid` with `@effect("ask")` gives the order that BEP-107 asks for without new machinery. A plain `forbid` beats an ask rule, and an ask rule beats an ignore rule. Silent ignoring defeats the question that the user wrote the rule to keep. Under an ask rule the prompt offers only one-time answers and a permanent deny, because a new `permit` does not change the outcome. For the same reason the headless refusal names the ask rule and does not print a rule to paste. A separate `ask` outcome in the lattice was the alternative. This spec did not take it, because Undecided already means "ask the user" at every prompt and in every refusal.
 
@@ -1328,7 +1328,7 @@ No requirement is at T3. This repository has no Lean project, and nobody can ext
 
 **An organization's default is a vote.** BEP-107 counts the `action_for_unspecified` of the organization's table wherever no rule of the table speaks. A default of `ask` then holds against a rule of the user's policy that allows, and UPOL-235 offers no permanent allow. Today a rule's allow outranks a default's ask (`crates/client-config/src/credential_rules.rs`). The change is decided, and UPOL-225 states it in the release notes. Letting a default speak only where no rule of either side does was the alternative.
 
-**Every box is a box.** The policy does not follow the Box Type of a box, so no requirement names a session or a task. A requirement states a setting of the box, such as a patch that mounts a host path read-write, and applies to every box that has it. UPOL-132 to 135, 141 to 146 and 193 restated for a task what other requirements state for any box, so they are retired, and UPOL-174 and 176 carry the verdict for every box. A box gets the same credential and network requests whatever its Box Type. This follows the naming rule in AGENTS.md. The settings of a box decide its behaviour. The name of its Box Type does not. A rule can still tell the boxes apart with `context.box.type`.
+**Every box is a box.** The policy does not follow the Box Type of a box, so no requirement names a session or a task. A requirement states a setting of the box, such as an attachment that mounts a host path read-write, and applies to every box that has it. UPOL-132 to 135, 141 to 146 and 193 restated for a task what other requirements state for any box, so they are retired, and UPOL-174 and 176 carry the verdict for every box. A box gets the same credential and network requests whatever its Box Type. This follows the naming rule in AGENTS.md. The settings of a box decide its behaviour. The name of its Box Type does not. A rule can still tell the boxes apart with `context.box.type`.
 
 **Documentation and the amendments are checked as the design paragraph above says.** The user-policy reference describes the new actions, resources, ids and the ask annotation. Specs 24 and 29 carry the amendments that follow from this spec. As the design paragraph above decides, these documents are requirements: UPOL-223 states the reference page for the new actions and the warning on a credential rule, UPOL-225 states the release notes, and the amendments to specs 24 and 29 stay in the text of those specs. A test that reads the page checks each one.
 
@@ -1338,7 +1338,7 @@ No requirement is at T3. This repository has no Lean project, and nobody can ext
 
 ## Security considerations
 
-This policy is the client-side control for trust boundary TB1 in the [threat model](https://github.com/gominimal/arch/blob/327e1b57d16b31ae1f4249cb317e3bd5b22e98b8/architecture.md#threat-model) (client host and box: loadout patches and prompts). It mitigates AT7 (a malicious `minimal.toml`) and AT8 (a malicious or over-broad loadout). gominimal/arch#178 moves the architecture's wording for both from `[loadout-file-rules]` to this policy.
+This policy is the client-side control for trust boundary TB1 in the [threat model](https://github.com/gominimal/arch/blob/327e1b57d16b31ae1f4249cb317e3bd5b22e98b8/architecture.md#threat-model) (client host and box: loadout attachments and prompts). It mitigates AT7 (a malicious `minimal.toml`) and AT8 (a malicious or over-broad loadout). gominimal/arch#178 moves the architecture's wording for both from `[loadout-file-rules]` to this policy.
 
 - **Invariant:** THE SYSTEM SHALL let a request that the user policy governs take effect only when the request has the outcome Allowed. It can also take effect when the user approves it at the prompt.
   enforced by: `min`, which maps Cedar's answer to an outcome before any item enters a box, and the daemon, which applies only the verdicts `min` returns and refuses an activation whose verdict is missing or does not name a declared item.

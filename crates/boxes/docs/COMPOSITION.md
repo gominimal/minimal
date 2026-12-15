@@ -1,7 +1,7 @@
 # Box composition
 
 Composition turns the user's loadouts, the project's entry and the packages
-the project uses into one `Composition`: the variables, patches, packages and
+the project uses into one `Composition`: the variables, attachments, packages and
 lifecycle hooks a box starts with. The work is split between `min` and
 `minimald`. The types and the gate code are in this crate: `client::` for
 the client side, `daemon::` for the daemon side and `core::compose` for the
@@ -23,20 +23,20 @@ Code comments call these four steps Phase 1 to Phase 4.
 2. The daemon reads the project file from the uploaded workspace, resolves
    the package graph, and collects the project's and the packages'
    contributions (`build_composables`). `SessionComposer::compose` returns
-   `Ready` when the daemon collected no variables, patches or hooks.
+   `Ready` when the daemon collected no variables, attachments or hooks.
    Otherwise it returns `Pending` with a `ContributionResponse` that lists
    each of them by `PendingId`, and the daemon keeps a `PendingComposeState`
    on the box actor.
 3. The client gates the pending items (`client::handler::handle_response`)
    and sends one `ContributionVerdict` with `SubmitVerdict`.
 4. The daemon applies the verdict (`resume_from_verdict`) and writes the
-   record as `Materializing`. The client uploads the approved patch files
-   (`WorkspacePatchesTarZst`) and the hook scripts, then sends
-   `FinalizeSession`. Finalize checks that the patch upload finished when
-   the composition has patches, and that the script upload finished when a
+   record as `Materializing`. The client uploads the approved attachment files
+   (`WorkspaceAttachmentsTarZst`) and the hook scripts, then sends
+   `FinalizeSession`. Finalize checks that the attachment upload finished when
+   the composition has attachments, and that the script upload finished when a
    hook needs a staged script. It checks that every composed package
    resolves, and steps aside with a warning when that check passes its
-   deadline or has no package graph to read. Then it copies the patches
+   deadline or has no package graph to read. Then it copies the attachments
    into the box's home, runs the `on_activate` hooks and writes the record
    as `Active`.
 
@@ -44,13 +44,13 @@ The `Ready` path also writes `Materializing` and needs the same finalize.
 
 ## Rules the code depends on
 
-- The daemon never runs the user policy. Every variable, patch and hook the
+- The daemon never runs the user policy. Every variable, attachment and hook the
   daemon collects goes to the client as a pending item. Packages have no
   verdict: they stay in the daemon's pending state and join the composition
   as they are.
-- A package cannot supply a patch, or a variable whose value comes from the
+- A package cannot supply an attachment, or a variable whose value comes from the
   user's environment. The daemon drops both before it builds the pending
-  list (`drop_package_supplied_patches_and_user_data_vars`). The hooks
+  list (`drop_package_supplied_attachments_and_user_data_vars`). The hooks
   policy denies any hook whose source is a package.
 - The daemon loads the package graph on the box's behalf. A `dir` link in
   the project must name a directory inside the workspace, and a `dir` link
@@ -80,7 +80,7 @@ The `Ready` path also writes `Materializing` and needs the same finalize.
 - A verdict names each item by `PendingId`. Items the policy decides come
   first in input order and prompted items come last, so the daemon matches
   by id, never by position. A verdict that names a variable's id twice is
-  refused. A patch whose glob matches several files has one entry for each
+  refused. An attachment whose glob matches several files has one entry for each
   file under the same id, and a verdict that repeats an id with the same
   host path is refused.
 - A verdict the daemon cannot apply returns `BoxStep::Fault` and leaves the
@@ -96,30 +96,30 @@ The `Ready` path also writes `Materializing` and needs the same finalize.
   can retry it.
 - Conflicts are checked after the gate, so an `ignore` rule can drop one
   side of a conflict. Two variables with one name and different values
-  conflict. Two patches with one destination and different sources conflict,
+  conflict. Two attachments with one destination and different sources conflict,
   and so do two destinations where one is a directory prefix of the other.
   A conflict fails the composition.
-- A patch destination is relative to the box user's home. A leading `~/` is
+- An attachment destination is relative to the box user's home. A leading `~/` is
   removed, and an absolute path or a `..` component is refused.
-- Patches are copied into the home once, at finalize. A later attach does
+- Attachments are copied into the home once, at finalize. A later attach does
   not copy them again, so changes made in the box stay.
 
-## The patch and hook-script uploads
+## The attachment and hook-script uploads
 
 `unpack_tar_zst_into` in `crates/minimald/src/rpc.rs` unpacks both the
-patch upload and the hook-script upload.
+attachment upload and the hook-script upload.
 
 - Each upload unpacks into its own staging directory,
-  `<dir>.upload.<nanos>.tmp`, next to its target directory (`patches/` or
+  `<dir>.upload.<nanos>.tmp`, next to its target directory (`attachments/` or
   `hooks/`).
 - An entry is refused when its path is absolute, contains `..`, equals the
-  ready marker's name, or is not a regular file. A patch entry over 1 GiB
-  (`MAX_PATCH_ENTRY_BYTES`) is refused before any memory is allocated for
+  ready marker's name, or is not a regular file. An attachment entry over 1 GiB
+  (`MAX_ATTACHMENT_ENTRY_BYTES`) is refused before any memory is allocated for
   it. Bodies in flight share a 1 GiB budget (`MAX_UNPACK_INFLIGHT_BYTES`).
 - After a clean stream end the daemon takes that upload's lock
-  (`patches_upload_lock` or `hook_scripts_upload_lock`), swaps the staging
+  (`attachments_upload_lock` or `hook_scripts_upload_lock`), swaps the staging
   tree into place with `renameat2(RENAME_EXCHANGE)`, and writes that
-  upload's marker (`.patches_ready` or `.hooks_ready`) last. An upload that
+  upload's marker (`.attachments_ready` or `.hooks_ready`) last. An upload that
   fails before the swap leaves the target directory as it was.
   If the marker write fails after the swap, the new tree is in place
   without its marker and the upload returns an error. The lock covers only
