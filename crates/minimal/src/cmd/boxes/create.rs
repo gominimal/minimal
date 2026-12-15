@@ -1565,6 +1565,7 @@ pub(crate) fn plan_start_with(
         options: ActivationOptions {
             offer_scaffold: false,
             entry: Some(entry.name.clone()),
+            entry_declared: !entry.implicit,
             box_name: start.name.clone(),
             quic443: other.quic443,
             vpn_network_names: other.vpn_network_names.clone(),
@@ -2024,6 +2025,9 @@ pub struct ActivationOptions {
     pub offer_scaffold: bool,
     /// The session entry the box is created from, when it is not `default`.
     pub entry: Option<String>,
+    /// Whether `entry` was read from a `minimal.toml`. It is false for the
+    /// implicit `default` entry.
+    pub entry_declared: bool,
     /// The `[box] name` of the box's spec (BCLI-069).
     pub box_name: Option<String>,
     /// The `--quic443` of a start (BCLI-024). `min session activate` does
@@ -6295,21 +6299,34 @@ fn entry_command(
     if !entry.sets_run_command() {
         return Ok(None);
     }
-    // Only the action keys and the `args` schema are read as a task's: an
-    // entry's other keys, such as its `patches` list, are not a task's
-    // settings.
-    let action: toml::Table = entry
-        .body
-        .iter()
-        .filter(|(key, _)| *key == "args" || mfile::TaskAction::KEYS.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let declared: mfile::Task =
-        toml::Value::Table(action)
-            .try_into()
-            .map_err(|error: toml::de::Error| ProjectFileInvalid {
-                error: mfile::Error::Format(error),
-            })?;
+    // A task's strings can read its `packages` and the file's `[args]`,
+    // so its command resolves from the whole task, as the run checked it.
+    let task = mfile::File::from_dir_recursive_quiet(dir.as_std_path())
+        .map_err(|refusal| ProjectFileInvalid {
+            error: refusal.into_error(),
+        })?
+        .task(name);
+    let declared = match task {
+        Some(task) => task,
+        // An entry with a terminal is no task. Only its action keys and
+        // its `args` schema are read as a task's: its other keys, such as
+        // its `patches` list, are not a task's settings.
+        None => {
+            let action: toml::Table = entry
+                .body
+                .iter()
+                .filter(|(key, _)| {
+                    *key == "args" || mfile::TaskAction::KEYS.contains(&key.as_str())
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            toml::Value::Table(action)
+                .try_into()
+                .map_err(|error: toml::de::Error| ProjectFileInvalid {
+                    error: mfile::Error::Format(error),
+                })?
+        }
+    };
     let command = crate::task::entry_run_command(name, &declared, args)?;
     tracing::info!(
         entry = name,
@@ -6538,6 +6555,9 @@ pub(crate) struct BoxEntryCreate<'a> {
     pub(crate) project_root: &'a camino::Utf8Path,
     /// The entry. `None` applies the session entry pick.
     pub(crate) entry: Option<&'a str>,
+    /// Whether the caller read the entry from a `minimal.toml`. Such an
+    /// entry never falls back to the implicit `default` entry.
+    pub(crate) entry_declared: bool,
     /// The arguments typed after the entry's name, for its run command.
     pub(crate) entry_args: &'a [String],
     /// The spec's `[box] name` (BCLI-069).
@@ -6568,7 +6588,8 @@ pub(crate) struct BoxEntryCreate<'a> {
 ///
 /// Fails on a `minimal.toml` that does not load or expand, when no single
 /// session entry can be picked, and on a client configuration whose store
-/// rules do not read, and as [`stamp_box_spec_with`].
+/// rules do not read, and as [`stamp_box_spec_with`]. Refuses an entry that
+/// was read from a `minimal.toml` that is now gone.
 pub(crate) fn put_box_entry(
     request: &mut minimald_rpc::CreateSessionRequest,
     contribution: &mut boxes::wire::request::WireContribution,
@@ -6612,6 +6633,16 @@ pub(crate) fn put_box_entry(
         create.selected,
         create.entry_args,
     )?;
+    // Checked after the spec is built, so a file that went away during the
+    // build is seen. The implicit entry has the name `default`, so the name
+    // cannot tell it from a declared one.
+    if create.entry_declared && project_file_bytes(create.dir)?.is_none() {
+        return Err(crate::task::ProjectFileNotFound {
+            dir: create.dir.as_std_path().to_path_buf(),
+            message: crate::task::project_file_not_found_message(create.dir),
+        }
+        .into());
+    }
     if let Some(hooks) = spec_hooks {
         put_spec_hooks(request, hooks)?;
     }
@@ -8172,6 +8203,20 @@ pub(crate) fn write_create_notices(
     Ok(())
 }
 
+/// Writes [`write_create_notices`] to `out`. Best-effort: an `out` that
+/// cannot take the notices must not fail a box that exists.
+fn print_create_notices(
+    out: &mut impl std::io::Write,
+    request: &minimald_rpc::CreateSessionRequest,
+    created: &minimald_rpc::CreateSessionResponse,
+    egress: &crate::EgressArgs,
+    mode_layer: Option<&str>,
+) {
+    if let Err(error) = write_create_notices(out, request, created, egress, mode_layer) {
+        tracing::debug!(%error, "the create's network notices did not print");
+    }
+}
+
 /// What [`activate_box`] creates a box from: the flags, the settings no
 /// flag carries, and the host facts about the Box Egress Proxy.
 pub(crate) struct BoxCreate {
@@ -8575,6 +8620,7 @@ pub(crate) async fn activate_box(
                         dir: &utf8_path,
                         project_root: &project_root,
                         entry: options.entry.as_deref(),
+                        entry_declared: options.entry_declared,
                         box_name: options.box_name.as_deref(),
                         selected: &selected,
                         global: Some(global),
@@ -8909,18 +8955,14 @@ pub(crate) async fn activate_box(
     .await;
     let names_line = ActivationStep::ReportStart
         .run(async {
-            // Best-effort: a stderr that cannot take the notices must not
-            // fail a box that exists.
             let print_notices = || {
-                if let Err(error) = write_create_notices(
+                print_create_notices(
                     &mut std::io::stderr(),
                     &request,
                     &created,
                     &args.egress,
                     mode_layer.as_deref(),
-                ) {
-                    tracing::debug!(%error, "the create's network notices did not print");
-                }
+                );
             };
             // The client holds and reports the name of a box with a
             // terminal only (see the name hold below), so the create of a
@@ -9719,6 +9761,20 @@ mod tests {
         minimald_rpc::CreateSessionRequest,
         boxes::wire::request::WireContribution,
     )> {
+        entry_request_with(root, entry, true, &SelectedLoadouts::default())
+    }
+
+    /// [`entry_request`] with `selected` loadouts, for an entry that the
+    /// caller read from a `minimal.toml` when `entry_declared`.
+    fn entry_request_with(
+        root: &camino::Utf8Path,
+        entry: &str,
+        entry_declared: bool,
+        selected: &SelectedLoadouts,
+    ) -> anyhow::Result<(
+        minimald_rpc::CreateSessionRequest,
+        boxes::wire::request::WireContribution,
+    )> {
         let mut request = minimald_rpc::CreateSessionRequest::new(
             String::new(),
             paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
@@ -9733,9 +9789,10 @@ mod tests {
                 dir: root,
                 project_root: root,
                 entry: Some(entry),
+                entry_declared,
                 entry_args: &[],
                 box_name: None,
-                selected: &SelectedLoadouts::default(),
+                selected,
                 global: None,
             },
         )?;
@@ -9904,7 +9961,10 @@ mod tests {
                 )
             );
         };
-        not_found(entry_request(root, "build").expect_err("the create needs its entry"));
+        // The implicit entry is also named `default`.
+        for entry in ["build", "default"] {
+            not_found(entry_request(root, entry).expect_err("the create needs its entry"));
+        }
 
         let selected = SelectedLoadouts {
             loadouts: vec![toml::from_str("name = \"tool\"\n").expect("the loadout parses")],
@@ -9928,6 +9988,39 @@ mod tests {
             )
             .expect_err("the create needs its entry with a loadout"),
         );
+        for entry in ["build", "default"] {
+            not_found(
+                entry_request_with(root, entry, true, &selected)
+                    .expect_err("the create needs its entry with a loadout"),
+            );
+        }
+
+        // A start in a project with no `minimal.toml` creates the implicit
+        // entry.
+        for selected in [&SelectedLoadouts::default(), &selected] {
+            entry_request_with(root, "default", false, selected).expect("the implicit entry");
+        }
+    }
+
+    /// The stored command of a task is the one its run checked: its strings
+    /// read the task's `packages` and the file's `[args]`.
+    #[test]
+    fn a_task_s_stored_command_reads_its_packages_and_the_file_s_args() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[args.who]\ntype = \"string\"\ndefault = \"all\"\n\n\
+             [tasks.show]\npackages = [\"base\", \"coreutils\"]\n\
+             exec = [\"echo\", \"%{std.string.join \\\" \\\" task_packages}\", \"%{who}\"]\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let declared = crate::task::declared_task(root, "show", true).expect("a task");
+        let checked = crate::task::run_command("min task run", "show", &declared, &[])
+            .expect("the run resolves its command");
+        assert_eq!(checked.argv[1..], ["base coreutils", "all"]);
+        let stored = entry_command(root, "show", &[]).expect("the create resolves the command");
+        assert_eq!(stored, Some(checked.argv));
     }
 
     // #4006, rule 3: a `--name` that breaks a naming rule is refused before
@@ -10113,6 +10206,7 @@ mod tests {
                 dir: root,
                 project_root: root,
                 entry: None,
+                entry_declared: false,
                 box_name: None,
                 selected: &SelectedLoadouts::default(),
                 global: None,
@@ -12400,6 +12494,34 @@ mod tests {
         let mut out = Vec::new();
         write_create_notices(&mut out, &request, created, flags, mode_layer).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    /// A create goes on when its notices cannot be written, because its
+    /// box exists.
+    #[test]
+    fn create_notices_are_best_effort() {
+        let request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(camino::Utf8PathBuf::from("/tmp/project")).unwrap(),
+            boxes::NetworkMode::NoNet,
+            boxes::BoxPolicy::default(),
+        );
+        struct ClosedPipe;
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let created = create_reply(Some("note: an advisory"), true);
+        let flags = crate::EgressArgs::default();
+        let mut printed = Vec::new();
+        print_create_notices(&mut printed, &request, &created, &flags, None);
+        let printed = String::from_utf8(printed).unwrap();
+        assert!(printed.contains("note: an advisory"), "{printed}");
+        print_create_notices(&mut ClosedPipe, &request, &created, &flags, None);
     }
 
     /// NET-079, NET-074: once its box exists, a create prints the

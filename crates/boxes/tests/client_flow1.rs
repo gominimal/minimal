@@ -1,9 +1,5 @@
-//! Integration tests for the client side of session creation, flow 1:
-//! TOML loadout → [`UserComposer`] → `WireContribution`.
-//!
-//! Each test exercises the crate's public surface only (this lives in
-//! `tests/`, not `src/`, so visibility leaks here mean we broke the
-//! contract).
+//! Client side of session creation, flow 1: TOML loadout → [`UserComposer`] → `WireContribution`,
+//! through the crate's public surface only.
 
 use std::collections::HashMap;
 
@@ -15,12 +11,6 @@ use boxes::core::source::Source;
 use boxes::wire::primitives::WireSource;
 use camino::Utf8Path;
 
-// =====================================================================
-// Support
-// =====================================================================
-
-/// Build an env closure pinned to a fixed `(name, value)` table. Tests
-/// using this never touch the process environment.
 fn pinned_env(pairs: &[(&str, &str)]) -> StoredEnv {
     let owned: HashMap<String, String> = pairs
         .iter()
@@ -34,8 +24,6 @@ fn pinned_env(pairs: &[(&str, &str)]) -> StoredEnv {
     })
 }
 
-/// Write each `(rel, contents)` pair under `root`. Creates parent dirs
-/// as needed.
 fn fixture_tree<'a>(root: &Utf8Path, files: impl IntoIterator<Item = (&'a str, &'a str)>) {
     for (rel, body) in files {
         let p = root.join(rel);
@@ -46,10 +34,8 @@ fn fixture_tree<'a>(root: &Utf8Path, files: impl IntoIterator<Item = (&'a str, &
     }
 }
 
-/// Assert that two paths resolve to the same on-disk file. Tolerates
-/// canonicalization differences (e.g. macOS's `/tmp` → `/private/tmp`).
-/// Use this when comparing a path the gate produced against one the
-/// test constructed from the same tempdir root.
+/// Asserts that two paths resolve to the same file, tolerating canonicalization differences such
+/// as macOS's `/tmp` → `/private/tmp`.
 fn assert_paths_equivalent(actual: &str, expected: impl AsRef<std::path::Path>) {
     let actual_canon = std::fs::canonicalize(actual).expect("canonicalize actual");
     let expected_canon = std::fs::canonicalize(expected).expect("canonicalize expected");
@@ -59,13 +45,6 @@ fn assert_paths_equivalent(actual: &str, expected: impl AsRef<std::path::Path>) 
     );
 }
 
-// =====================================================================
-// Tests
-// =====================================================================
-
-/// Minimal happy path. A loadout with one var, one patch, one package,
-/// and one lifecycle hook produces a wire contribution with one of each,
-/// every item tagged `UserLoadout { name: "dev" }`.
 #[test]
 fn happy_path_one_of_each() {
     let tmp = tempfile::tempdir().unwrap();
@@ -104,7 +83,6 @@ on_activate = {{ type = "inline", value = "echo activated" }}
     assert_eq!(wire.requested_packages[0].name, "helix");
     assert_eq!(wire.lifecycle_hooks.len(), 1);
 
-    // Every item carries the loadout name as its source.
     let sources = [
         &wire.vars[0].source,
         &wire.patches[0].source,
@@ -119,8 +97,6 @@ on_activate = {{ type = "inline", value = "echo activated" }}
     );
 }
 
-/// Two loadouts added in order via `add_all` both reach the wire output;
-/// every item retains its originating loadout's name in its `source`.
 #[test]
 fn multiple_loadouts_preserve_per_item_provenance() {
     let l1: Loadout = toml::from_str(
@@ -169,8 +145,6 @@ LANG = "sjn_IV"
     );
 }
 
-/// `Inherit` resolves against the composer's env. `InheritWithDefault`
-/// also resolves against env when the variable is present.
 #[test]
 fn inherit_uses_env_value() {
     let loadout: Loadout = toml::from_str(
@@ -199,8 +173,6 @@ TERM = { inherit = true, default = "xterm-256color" }
     assert_eq!(by_name.get("TERM"), Some(&"wezterm"));
 }
 
-/// `InheritWithDefault` falls back to its `default` when the variable
-/// is missing from env.
 #[test]
 fn inherit_with_default_falls_back_when_env_missing() {
     let loadout: Loadout = toml::from_str(
@@ -221,9 +193,6 @@ LANG = { inherit = true, default = "sjn_IV" }
     assert_eq!(wire.vars[0].var.value, "sjn_IV");
 }
 
-/// A `~/`-prefixed patch source expands against the env's `HOME` value
-/// when the loadout doesn't declare one. The wire form carries the
-/// absolute host path.
 #[test]
 fn tilde_patch_source_expands_against_env_home() {
     let tmp = tempfile::tempdir().unwrap();
@@ -249,11 +218,8 @@ source = "~/dotfiles/helix/config.toml"
     assert_eq!(wire.patches.len(), 1);
     let host_path = wire.patches[0].patch.host_path.as_str();
 
-    // The gate produces the path with the tilde expanded against HOME.
-    // Verify shape directly first — otherwise a canonicalize-driven
-    // prefix swap (e.g. macOS /tmp → /private/tmp) would mask a bug
-    // in expansion itself. Anchor both ends to catch a missing prefix
-    // OR a missing suffix.
+    // Check the shape first: a canonicalize-driven prefix swap (macOS `/tmp` → `/private/tmp`) would
+    // mask a bug in expansion. Both ends are anchored to catch a missing prefix or suffix.
     assert!(
         host_path.starts_with(root.as_str()) && host_path.ends_with("dotfiles/helix/config.toml"),
         "expected <{root}>/dotfiles/helix/config.toml, got: {host_path}",
@@ -264,9 +230,6 @@ source = "~/dotfiles/helix/config.toml"
     );
 }
 
-/// A patch with a glob source fans out into one wire patch per matched
-/// file. Destinations are computed from the path relative to the walk
-/// root.
 #[test]
 fn multi_file_patch_fans_out() {
     let tmp = tempfile::tempdir().unwrap();
@@ -295,10 +258,7 @@ source = "{root}/dotfiles/helix/themes/**/*.toml"
         .compose(UserPolicy::empty(), ComposeOptions::default())
         .unwrap();
 
-    // The filesystem walk that drives patch fan-out doesn't guarantee
-    // order across platforms (readdir is unordered on Linux). Sort by
-    // destination before asserting so the test is deterministic; this
-    // is a test concern, not a gate guarantee.
+    // `readdir` order is not defined, so sort by destination.
     wire.patches.sort_by(|a, b| {
         a.patch
             .destination
@@ -319,13 +279,7 @@ source = "{root}/dotfiles/helix/themes/**/*.toml"
     );
 }
 
-/// User policy's `ignore` rule drops a matching var even though the
-/// item is user-origin. Regression on the gate-precedence change.
-///
-/// Both vars use `inherit = true` so `ResolvedVar::carries_user_data`
-/// is true — the policy gate skips vars that don't pull env data
-/// (nothing to leak), and this test needs both vars to reach the
-/// gate for the ignore rule to have anything to fire on.
+// Both vars use `inherit = true`, because the policy gate skips vars that carry no user data.
 #[test]
 fn ignore_filters_user_var() {
     let loadout: Loadout = toml::from_str(
@@ -348,14 +302,9 @@ _TMP = { inherit = true }
     assert_eq!(names, ["EDITOR"]);
 }
 
-/// `PatchesPolicy::ignore` drops a matching user-origin patch file. The
-/// patch-side analogue of [`ignore_filters_user_var`].
-///
-/// Both the source pattern and the deny pattern use `**` — the source
-/// to drive a recursive walk under `themes/` (so the fixture's nested
-/// `.bak` file gets considered at all), the deny to match anywhere in
-/// the absolute path (globset's `*` doesn't cross `/`, so non-anchored
-/// matches need `**`).
+// The source and the deny pattern both use `**`: the source recurses under `themes/` so the nested
+// `.bak` is considered, and globset's `*` does not cross `/`, so the deny needs `**` to match
+// anywhere in the absolute path.
 #[test]
 fn ignore_filters_user_patch() {
     let tmp = tempfile::tempdir().unwrap();
@@ -364,8 +313,6 @@ fn ignore_filters_user_patch() {
         root,
         [
             ("dotfiles/helix/themes/nord.toml", "# nord\n"),
-            // Stray backup in a nested directory; the deny pattern
-            // must reach it via `**`.
             ("dotfiles/helix/themes/backups/nord.toml.bak", "stale\n"),
         ],
     );
@@ -388,10 +335,6 @@ source = "{root}/dotfiles/helix/themes/**/*"
 
     assert_eq!(wire.patches.len(), 1);
     let host_path = wire.patches[0].patch.host_path.as_str();
-    // Shape match (starts_with + ends_with) — both sides come from
-    // the same tempdir root, so canonicalization gymnastics aren't
-    // needed. If we shipped a `.bak` or grabbed the wrong file, one
-    // of these would fail.
     assert!(
         host_path.starts_with(root.as_str())
             && host_path.ends_with("dotfiles/helix/themes/nord.toml"),
@@ -399,8 +342,6 @@ source = "{root}/dotfiles/helix/themes/**/*"
     );
 }
 
-/// User policy's `deny` rule rejects a matching user-origin patch
-/// file. The patch-side analogue of [`deny_rejects_user_var`].
 #[test]
 fn deny_rejects_user_patch() {
     let tmp = tempfile::tempdir().unwrap();
@@ -440,11 +381,7 @@ source = "{root}/dotfiles/secrets/id_rsa"
     }
 }
 
-/// User policy's `deny` rule rejects a matching user-origin var.
-/// Locks the "deny applies to user loadouts" behavior. Uses
-/// `inherit = true` so `carries_user_data` is true — the policy
-/// only fires on env-derived vars, which is the whole point of a
-/// deny rule (block leakage of user env into the sandbox).
+// The var uses `inherit = true`, because the policy fires only on vars that carry user data.
 #[test]
 fn deny_rejects_user_var() {
     let loadout: Loadout = toml::from_str(
@@ -475,10 +412,6 @@ AWS_KEY = { inherit = true }
     }
 }
 
-/// The full `WireContribution` — the payload the client ships to
-/// the daemon inside `CreateSessionRequest` — round-trips through
-/// JSON. Catches drift in any wire-form type without snapshotting
-/// against a fragile byte-for-byte fixture.
 #[test]
 fn wire_contribution_round_trips_through_json() {
     let tmp = tempfile::tempdir().unwrap();
@@ -518,13 +451,7 @@ on_activate = {{ type = "inline", value = "echo activated" }}
     assert_eq!(decoded.requested_packages.len(), 1);
 }
 
-// =====================================================================
-// `$LOADOUT_ROOT`
-// =====================================================================
-
-/// Lay out a loadouts directory holding two loadouts that ship files:
-/// `dev.toml` + `dev/`, and an `ops/` tree whose files must never be
-/// reached by `dev`'s patterns.
+/// Two loadouts that ship files: `dev/`, and an `ops/` tree that `dev`'s patterns must never reach.
 fn loadouts_dir_fixture(root: &Utf8Path) {
     fixture_tree(
         root,
@@ -537,10 +464,6 @@ fn loadouts_dir_fixture(root: &Utf8Path) {
     );
 }
 
-/// The end the feature exists for: a loadout patches in files shipped
-/// beside it, naming neither the user's config directory nor its own
-/// name. Both a literal file and a glob resolve under `<dir>/dev/`,
-/// and nothing reaches the neighbouring `ops/` tree.
 #[test]
 fn loadout_root_resolves_to_the_directory_beside_the_loadout() {
     let tmp = tempfile::tempdir().unwrap();
@@ -560,8 +483,7 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
     )
     .unwrap();
 
-    // Read from disk, so the loadout is named after its file the way an
-    // activation names it — that name is what picks the directory.
+    // Read from disk so the loadout is named after its file, which picks the directory.
     let loadout = boxes::client::disk::read_loadout_file(root.join("dev.toml").as_std_path())
         .expect("fixture loadout loads");
     let mut composer = UserComposer::new()
@@ -593,10 +515,6 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
         resolved.iter().all(|(host, _)| !host.contains("/ops/")),
         "a loadout's root must not reach a sibling loadout's files: {resolved:?}",
     );
-    // Destinations are what the session actually sees: the literal
-    // source lands verbatim, and the glob match lands under its `dest`
-    // directory at its path relative to the walk root — which is the
-    // loadout's own directory, not the loadouts directory above it.
     assert_eq!(
         resolved.iter().map(|(_, dest)| *dest).collect::<Vec<_>>(),
         vec![
@@ -606,22 +524,8 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
     );
 }
 
-/// The two on-disk layouts are anchor-equivalent: a loadout filed as
-/// `<dir>/vc/loadout.toml` resolves `$LOADOUT_ROOT` to `<dir>/vc/` —
-/// the very directory holding its definition — exactly as the flat
-/// `<dir>/dev.toml` resolves it to the sibling `<dir>/dev/`.
-///
-/// This is the property that makes the directory layout a pure
-/// relocation of the definition file: `Source::loadout_dir` derives
-/// the anchor from the loadout's *name*, so nothing downstream of
-/// discovery has to know which layout was used. A loadout migrates
-/// with `mkdir dev && mv dev.toml dev/loadout.toml` and keeps patching
-/// the same files.
 #[test]
 fn loadout_root_is_the_same_directory_under_both_layouts() {
-    // The same patch declarations, filed both ways below: `dev.toml`
-    // beside a `dev/` of assets, and `vc/loadout.toml` inside its own
-    // `vc/`.
     const PATCHES: &str = r#"
 [[patches]]
 dest = ".config/helix/config.toml"
@@ -646,9 +550,6 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
     );
     std::fs::write(root.join("vc/loadout.toml").as_std_path(), PATCHES).unwrap();
 
-    // Resolve each through the shared name→loadout entry point, the
-    // way an activation does, and collect the host paths each ends up
-    // patching from.
     let sources_for = |name: &str| -> Vec<String> {
         let loadout_name = boxes::core::loadout::LoadoutName::try_new(name).unwrap();
         let (loadout, _layout) =
@@ -681,8 +582,6 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
         root.join("vc/themes/nord.toml").as_std_path(),
     );
 
-    // The same declarations reach the same files under each layout,
-    // differing only in the loadout's own name.
     let rebased: Vec<String> = directory
         .iter()
         .map(|p| p.replace("/vc/", "/dev/"))
@@ -693,9 +592,6 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
     );
 }
 
-/// The reference is reserved in patch sources: a loadout that also
-/// exports a `LOADOUT_ROOT` variable still patches from its own
-/// directory, and the variable itself reaches the session untouched.
 #[test]
 fn a_loadout_root_var_does_not_redirect_patch_sources() {
     let tmp = tempfile::tempdir().unwrap();
@@ -728,16 +624,11 @@ source = "$LOADOUT_ROOT/config.toml"
         wire.patches[0].patch.host_path.as_str(),
         root.join("dev/config.toml").as_std_path(),
     );
-    // Reserved in patch sources, ordinary everywhere else: the var is
-    // still contributed to the session's environment.
     assert_eq!(wire.vars.len(), 1);
     assert_eq!(wire.vars[0].var.name, "LOADOUT_ROOT");
     assert_eq!(wire.vars[0].var.value, format!("{root}/ops"));
 }
 
-/// A composer that was never told where its loadouts came from can't
-/// resolve the reference, and says so instead of walking some default
-/// directory.
 #[test]
 fn loadout_root_without_a_loadouts_dir_fails_the_composition() {
     let loadout: Loadout = toml::from_str(

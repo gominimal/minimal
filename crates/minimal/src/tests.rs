@@ -447,12 +447,13 @@ fn every_create_session_asserts_the_daemon_build() {
             // A unit test's request, never sent: it checks what a create
             // prints once its box exists.
             "cmd/boxes/create.rs::create_notices = asserts nothing",
+            "cmd/boxes/create.rs::create_notices_are_best_effort = asserts nothing",
             // A unit test's request, never sent: it checks that the client
             // digest of a spec with secrets equals the daemon's.
             "cmd/boxes/create.rs::create_stores_a_client_digest_equal_to_the_daemon_digest = asserts nothing",
             // A test helper's request, never sent: it reads what an entry
             // puts on its create request.
-            "cmd/boxes/create.rs::entry_request = asserts nothing",
+            "cmd/boxes/create.rs::entry_request_with = asserts nothing",
             // A unit test's request, never sent: it checks the creation key
             // a fresh-instance grant box registers under (BEP-082).
             "cmd/boxes/create.rs::fresh_instance_grant_box_registers_under_a_creation_key = asserts nothing",
@@ -4373,6 +4374,7 @@ fn task_create(
             dir: root,
             project_root: root,
             entry: options.entry.as_deref(),
+            entry_declared: options.entry_declared,
             box_name: options.box_name.as_deref(),
             selected: &crate::SelectedLoadouts::default(),
             global: None,
@@ -24601,6 +24603,52 @@ fn spec_refusal_code(error: &anyhow::Error) -> u8 {
     panic!("not a refusal with an exit code: {error:#}")
 }
 
+// `[defaults.session.network]` loads and merges into a
+// session entry by key. The entry takes the default's `mode` and
+// `ingress`, and its own `egress` wins whole. An entry that sets
+// `mode = "none"` drops the `egress` and `ingress` it inherits.
+#[tokio::test]
+async fn box_spec_defaults_session_network_merges_by_key() {
+    let (_project, global) = spec_project(
+        "[defaults.session.network]\nmode = \"own_ip\"\n\
+         egress = { allow_dns_hosts = [\"a.example\"] }\n\
+         ingress = [{ proto = \"tcp\", port = 8080 }]\n\n\
+         [sessions.dev]\nnetwork = { egress = { allow_dns_hosts = [\"b.example\"] } }\n\n\
+         [sessions.off]\nnetwork = { mode = \"none\" }\n",
+    );
+    let json = box_spec_text(&global, &["min", "box", "spec", "dev", "-o", "json"])
+        .await
+        .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    let network = &doc["spec"]["network"];
+    assert_eq!(network["mode"], "own_ip", "{json}");
+    assert_eq!(
+        network["egress"]["allow_dns_hosts"],
+        serde_json_lenient::json!(["b.example"]),
+        "{json}"
+    );
+    assert_eq!(
+        network["ingress"]["port_mappings"][0]["external_port"], 8080,
+        "{json}"
+    );
+    for key in ["network.mode", "network.ingress"] {
+        assert_eq!(
+            doc["sources"][key],
+            serde_json_lenient::json!(["[defaults.session]"]),
+            "{key}: {json}"
+        );
+    }
+
+    let json = box_spec_text(&global, &["min", "box", "spec", "off", "-o", "json"])
+        .await
+        .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    assert_eq!(doc["spec"]["network"]["mode"], "none", "{json}");
+    let network = doc["spec"]["network"].to_string();
+    assert!(!network.contains("a.example"), "{json}");
+    assert!(!network.contains("8080"), "{json}");
+}
+
 // BCLI-021: `min box spec <entry>` renders the entry's expanded spec in
 // the `-o` format, names the layer of each value, and shows a secret as
 // its reference only. An entry with a credentialed upstream adds the Box
@@ -36675,6 +36723,13 @@ fn a_task_run_spec_takes_the_state_key_of_its_expansion() {
              state_key = \"own\"\n",
             Some("own"),
         ),
+        // An untyped entry is of the type `box`, so `[defaults.task]` does
+        // not reach it.
+        (
+            "[defaults]\nstate_key = \"p\"\n\n[defaults.task]\nstate_key = \"d\"\n\n\
+             [boxes.x]\nexec = [\"true\"]\n",
+            Some("p"),
+        ),
     ] {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
@@ -36886,6 +36941,7 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
                 dir: root,
                 project_root: root,
                 entry: options.entry.as_deref(),
+                entry_declared: options.entry_declared,
                 box_name: options.box_name.as_deref(),
                 selected: &crate::SelectedLoadouts::default(),
                 global: None,
@@ -36932,6 +36988,7 @@ fn a_run_takes_the_variables_and_hooks_of_its_layers() {
             dir: root,
             project_root: root,
             entry: options.entry.as_deref(),
+            entry_declared: options.entry_declared,
             box_name: options.box_name.as_deref(),
             selected: &crate::SelectedLoadouts::default(),
             global: None,
@@ -36969,6 +37026,7 @@ fn a_run_takes_the_variables_and_hooks_of_its_layers() {
             dir: root,
             project_root: root,
             entry: Some("dev"),
+            entry_declared: true,
             box_name: None,
             selected: &crate::SelectedLoadouts::default(),
             global: None,

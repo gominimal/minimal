@@ -588,13 +588,15 @@ pub(crate) fn check_project_hooks(
 /// finish.
 ///
 /// Zero when hooks are disabled or nothing declares an `on_activate`. The
-/// project's `minimal.toml` is read the same way [`check_project_hooks`]
-/// reads it; an unreadable or session-less file contributes nothing. The
+/// project's hooks are those of the created `entry`, as
+/// [`check_project_hooks`] reads them. A file or an entry that does not
+/// read contributes nothing, because the budget only sizes a wait. The
 /// load's legacy-table hints and unknown-field warnings go to
 /// `diagnostics`, and it prints none of them.
 pub(crate) fn activate_hook_budget(
     active: &ActiveLoadouts,
     project_root: &camino::Utf8Path,
+    entry: Option<&str>,
     hooks_enabled: bool,
     diagnostics: &mut crate::FileDiagnostics,
 ) -> Duration {
@@ -608,21 +610,26 @@ pub(crate) fn activate_hook_budget(
         .filter_map(|h| h.on_activate())
         .map(|s| s.timeout())
         .sum();
-    let project: Duration = mfile::File::from_dir_quiet(project_root.as_std_path())
-        .map_err(|refusal| diagnostics.add_refusal(&refusal))
-        .ok()
-        .and_then(|f| {
-            diagnostics.add(&f);
-            f.session
-        })
-        .map(|s| {
-            s.lifecycle_hooks
+    let project: Duration = match mfile::File::from_dir_quiet(project_root.as_std_path()) {
+        Ok(file) => {
+            diagnostics.add(&file);
+            crate::entry_project_hooks(project_root, entry)
+                .inspect_err(|error| {
+                    tracing::debug!(
+                        "could not read the entry's hooks to size the finalize: {error:#}"
+                    );
+                })
+                .unwrap_or_default()
                 .iter()
                 .filter_map(|h| h.on_activate())
-                .map(|hs| hs.timeout())
-                .sum::<Duration>()
-        })
-        .unwrap_or(Duration::ZERO);
+                .map(|s| s.timeout())
+                .sum()
+        }
+        Err(refusal) => {
+            diagnostics.add_refusal(&refusal);
+            Duration::ZERO
+        }
+    };
     loadout + project
 }
 
@@ -752,8 +759,8 @@ pub(crate) enum HookPrep {
 /// store-rule refusals and organization-file errors, and the `min dash` TUI
 /// must print them before it takes over the screen. `project` is the
 /// activation's project root: the loadout hook scripts are anchored against
-/// it, its own hooks are checked, and its `[session]` hook timeouts size the
-/// finalize budget.
+/// it, its own hooks are checked, and the timeouts of the hooks `entry` takes
+/// size the finalize budget.
 ///
 /// Run before the daemon connection: a missing loadout, a malformed config, or
 /// a mistyped hook script must fail on this machine, not after a session
@@ -829,6 +836,7 @@ pub(crate) fn prepare_activation_inputs_with_config(
     let hook_budget = activate_hook_budget(
         &active,
         project.as_utf8_path(),
+        entry,
         hooks_enabled,
         &mut diagnostics,
     );
@@ -1357,14 +1365,33 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
 
         assert_eq!(
-            activate_hook_budget(&active, root, true, &mut Default::default()),
+            activate_hook_budget(&active, root, None, true, &mut Default::default()),
             Duration::from_secs(90),
         );
         assert_eq!(
-            activate_hook_budget(&active, root, false, &mut Default::default()),
+            activate_hook_budget(&active, root, None, false, &mut Default::default()),
             Duration::ZERO,
             "--no-hooks contributes no budget",
         );
+
+        // Only the hooks of the created entry count.
+        std::fs::write(
+            tmp.path().join(mfile::MFILE_NAME),
+            "[[defaults.session.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"true\", timeout = 30 }\n\n\
+             [box_types.ci]\nextends = \"task\"\n\n\
+             [[box_types.ci.defaults.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"true\", timeout = 7 }\n\n\
+             [boxes.build]\ntype = \"ci\"\nexec = \"true\"\n",
+        )
+        .unwrap();
+        for (entry, project) in [(None, 30), (Some("build"), 7)] {
+            assert_eq!(
+                activate_hook_budget(&active, root, entry, true, &mut Default::default()),
+                Duration::from_secs(90 + project),
+                "{entry:?}",
+            );
+        }
     }
 
     /// A client config with `[loadouts].write_default = false`.

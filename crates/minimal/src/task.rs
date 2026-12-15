@@ -731,6 +731,7 @@ impl RunEntry {
             options: crate::ActivationOptions {
                 offer_scaffold: false,
                 entry: Some(self.entry.clone()),
+                entry_declared: true,
                 box_name: self.box_name.clone(),
                 quic443: other.quic443,
                 vpn_network_names: other.vpn_network_names.clone(),
