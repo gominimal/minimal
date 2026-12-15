@@ -590,10 +590,9 @@ fn allocated_bytes_under(root: &std::path::Path) -> Result<u64, std::io::Error> 
     let device = std::fs::symlink_metadata(root).map(|meta| file_id(&meta).0)?;
     // The walk does not descend into a mount from another device, but it
     // still yields the mount point, whose metadata is the mounted root's.
-    let walk = walkdir::WalkDir::new(root)
+    let walk = common::walk::new(root)
         .follow_links(false)
-        .same_file_system(true)
-        .max_open(common::walk::MAX_OPEN);
+        .same_file_system(true);
     for entry in walk {
         let entry = entry.map_err(common::walk::io_error)?;
         let meta = std::fs::symlink_metadata(entry.path())

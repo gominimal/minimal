@@ -226,9 +226,8 @@ fn walk_entries(
     follow_symlinks: bool,
     plain_directory: bool,
 ) -> Box<dyn Iterator<Item = Result<walkdir::DirEntry, walkdir::Error>>> {
-    let walker = walkdir::WalkDir::new(walk_root_path.as_std_path())
+    let walker = common::walk::new(walk_root_path.as_std_path())
         .follow_links(follow_symlinks)
-        .max_open(common::walk::MAX_OPEN)
         .into_iter();
     if plain_directory {
         Box::new(walker.filter_entry(|e| !is_default_excluded_dir(e)))

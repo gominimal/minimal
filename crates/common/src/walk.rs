@@ -9,12 +9,23 @@
 use std::path::Path;
 
 /// The most directories a walk holds open at once: walkdir 2's default.
+const MAX_OPEN: usize = 10;
+
+/// A walk of `root` that holds at most [`MAX_OPEN`] directories open at once.
 ///
 /// walkdir 3 holds every directory from the root to the entry open, so a
 /// tree deeper than the process's open-file limit fails with "too many open
-/// files" part way down, where walkdir 2 walked it whole. A walk built with
-/// `.max_open(MAX_OPEN)` keeps walkdir 2's bound and reaches every depth.
-pub const MAX_OPEN: usize = 10;
+/// files" part way down, where walkdir 2 walked it whole. This walk keeps
+/// walkdir 2's bound and reaches every depth. `WalkDir::new` is disallowed
+/// in clippy.toml so that every walk is built here.
+#[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place a walk is built; it sets the bound"
+)]
+pub fn new(root: impl AsRef<Path>) -> walkdir::WalkDir {
+    walkdir::WalkDir::new(root).max_open(MAX_OPEN)
+}
 
 /// The text of the walk error `e`: `IO error for operation on <path>: <error>`,
 /// the bare I/O error when it names no path, or the symlink loop it found.
@@ -123,7 +134,7 @@ mod tests {
     fn a_missing_root_names_the_path_and_the_error() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("absent");
-        let e = first_error(walkdir::WalkDir::new(&root));
+        let e = first_error(new(&root));
         let os = std::fs::symlink_metadata(&root).unwrap_err();
         assert_eq!(
             error_text(&e),
@@ -148,7 +159,7 @@ mod tests {
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
             return;
         }
-        let e = first_error(walkdir::WalkDir::new(tmp.path()));
+        let e = first_error(new(tmp.path()));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(e.path(), Some(locked.as_path()));
         let text = error_text(&e);
@@ -165,7 +176,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(tmp.path().join("a")).unwrap();
         symlink("..", tmp.path().join("a/back")).unwrap();
-        let e = first_error(walkdir::WalkDir::new(tmp.path()).follow_links(true));
+        let e = first_error(new(tmp.path()).follow_links(true));
         assert_eq!(
             error_text(&e),
             format!(
@@ -177,8 +188,8 @@ mod tests {
         assert_eq!(io_error(e).kind(), std::io::ErrorKind::Other);
     }
 
-    /// A walk built with [`MAX_OPEN`] holds about that many descriptors
-    /// however deep the tree; without it walkdir 3 holds one per level.
+    /// A walk built by [`new`] holds about [`MAX_OPEN`] descriptors however
+    /// deep the tree; without the bound walkdir 3 holds one per level.
     #[test]
     fn max_open_bounds_the_descriptors_a_deep_walk_holds() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -192,7 +203,7 @@ mod tests {
         let at_start = open();
         let mut most = 0;
         let mut entries = 0;
-        for entry in walkdir::WalkDir::new(tmp.path()).max_open(MAX_OPEN) {
+        for entry in new(tmp.path()) {
             entry.unwrap();
             entries += 1;
             most = most.max(open());

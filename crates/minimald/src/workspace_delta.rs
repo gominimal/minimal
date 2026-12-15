@@ -25,8 +25,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use walkdir::WalkDir;
-
 /// Upper bound on either workspace walk (the baseline at activation, the
 /// re-walk at exit). On expiry the walk's result is discarded: arming yields
 /// no [`DeltaSource`], and the exit prompt renders its plain form — neither
@@ -631,10 +629,7 @@ fn ref_digest(root: &Path) -> Option<blake3::Hash> {
     let refs = git_dir.join("refs");
     match std::fs::symlink_metadata(&refs) {
         Ok(meta) if meta.file_type().is_dir() => {
-            for entry in WalkDir::new(refs)
-                .follow_links(false)
-                .max_open(common::walk::MAX_OPEN)
-            {
+            for entry in common::walk::new(refs).follow_links(false) {
                 let entry = entry.ok()?;
                 // A ref folder or file that is a link names refs elsewhere,
                 // which the digest would not read: it cannot be compared.
@@ -683,10 +678,7 @@ fn modules_digest(root: &Path) -> Option<blake3::Hash> {
         _ => return None,
     }
     let mut files = Vec::new();
-    for entry in WalkDir::new(&modules)
-        .follow_links(false)
-        .max_open(common::walk::MAX_OPEN)
-    {
+    for entry in common::walk::new(&modules).follow_links(false) {
         let entry = entry.ok()?;
         // A link names refs elsewhere, which the digest would not read.
         if entry.path_is_symlink() {
@@ -1220,8 +1212,7 @@ fn parse_porcelain(status: &str) -> Vec<String> {
 /// later.
 fn snapshot(root: &Path) -> Result<Snapshot, Unread> {
     let mut out = Snapshot::new();
-    for entry in WalkDir::new(root)
-        .max_open(common::walk::MAX_OPEN)
+    for entry in common::walk::new(root)
         .into_iter()
         .filter_entry(|e| !(e.depth() == 1 && e.file_name() == ".git"))
     {

@@ -953,10 +953,7 @@ impl FileSet {
 
         let mut paths = Vec::new();
         let mut errors = Vec::new();
-        for entry_result in walkdir::WalkDir::new(&root)
-            .follow_links(follow_links)
-            .max_open(common::walk::MAX_OPEN)
-        {
+        for entry_result in common::walk::new(&root).follow_links(follow_links) {
             match entry_result {
                 Ok(entry) if !entry.file_type().is_file() => {}
                 Ok(entry) => match Utf8PathBuf::from_path_buf(entry.into_path()) {

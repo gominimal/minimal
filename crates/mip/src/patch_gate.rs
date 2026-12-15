@@ -526,10 +526,9 @@ impl Probe<'_> {
         }
         // the directory itself was decided already; a deny's own root is a path to judge
         let min_depth = usize::from(start.real == self.on_disk);
-        for item in walkdir::WalkDir::new(start.real.as_std_path())
+        for item in common::walk::new(start.real.as_std_path())
             .follow_links(false)
             .min_depth(min_depth)
-            .max_open(common::walk::MAX_OPEN)
         {
             let item = match item {
                 Ok(item) => item,

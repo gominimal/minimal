@@ -889,7 +889,7 @@ pub fn remove_dir_all<P: AsRef<Path>>(dir: P) -> Result<(), std::io::Error> {
             // Go's module cache has non-writable directories, which fail remove_dir_all. Make
             // them writable, as `go clean -modcache` does.
             // https://cs.opensource.google/go/go/+/refs/tags/go1.25.7:src/cmd/go/internal/modfetch/fetch.go;l=426-438
-            for entry in walkdir::WalkDir::new(&dir).max_open(walk::MAX_OPEN) {
+            for entry in walk::new(&dir) {
                 if let Ok(entry) = entry
                     && entry.file_type().is_dir()
                 {
