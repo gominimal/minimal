@@ -138,15 +138,16 @@ expect() {
 # verifier's own account against the second lock and against the text, the
 # controls against the crate and their recorded run, and the self-test, whose
 # attacks on edited copies the gates must catch. A crate without a lock
-# directory has no locks to check, and a lock directory without
-# `statements.py` is not held by these scripts: this lane does not check it,
-# and says so.
+# directory has no locks to check. boxplan's lock directory is held by
+# `cargo fv` and has no `statements.py`: this lane does not check it, and
+# says so. Any other lock directory is checked, and one without its checker
+# fails the lane.
 locks() {
     dir="$root/crates/$1-lock"
     if [ ! -d "$dir" ]; then
         return 0
     fi
-    if [ -f "$dir/fv.toml" ] && [ ! -f "$dir/statements.py" ]; then
+    if [ "$1" = boxplan ] && [ -f "$dir/fv.toml" ] && [ ! -f "$dir/statements.py" ]; then
         echo "verus.sh: $1: its locks and controls are not checked by this lane (crates/$1-lock/README.md)"
         return 0
     fi
