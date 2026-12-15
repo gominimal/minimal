@@ -598,6 +598,52 @@ impl std::fmt::Debug for IdSlot {
     }
 }
 
+/// The slots the process's live boxes hold.
+#[cfg(target_os = "linux")]
+static HELD_SLOTS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// A slot, held: dropping it frees the slot.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct HeldSlot {
+    number: u32,
+    among: &'static std::sync::Mutex<Vec<u32>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        self.among
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|number| *number != self.number);
+    }
+}
+
+/// The lowest slot no live box of this process holds, held for a new box
+/// (`boxplan::ids::free_slot`). `None` when every slot is held, which leaves
+/// a box that needs one refused by its plan. The slots are the process's:
+/// two processes that each give their boxes ranges do not see each other's.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn take_id_slot() -> Option<IdSlot> {
+    take_slot_among(&HELD_SLOTS)
+}
+
+/// As [`take_id_slot`], among the slots `among` names.
+#[cfg(target_os = "linux")]
+fn take_slot_among(among: &'static std::sync::Mutex<Vec<u32>>) -> Option<IdSlot> {
+    let mut held = among
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let number = boxplan::ids::free_slot(&held)?;
+    held.push(number);
+    Some(IdSlot::new(
+        number,
+        std::sync::Arc::new(HeldSlot { number, among }),
+    ))
+}
+
 /// A command to be run in the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
@@ -1303,6 +1349,26 @@ fn fit_box_name(name: &str, budget: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Each box gets the lowest slot no other holds, and a slot is free
+    /// again only when its last holder is dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slot_is_held_until_its_last_holder_drops_it() {
+        static AMONG: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let first = super::take_slot_among(&AMONG).unwrap();
+        let second = super::take_slot_among(&AMONG).unwrap();
+        assert_eq!((first.number(), second.number()), (0, 1));
+        let kept_by_a_launch = first.clone();
+        drop(first);
+        let third = super::take_slot_among(&AMONG).unwrap();
+        assert_eq!(third.number(), 2);
+        drop(kept_by_a_launch);
+        assert_eq!(super::take_slot_among(&AMONG).unwrap().number(), 0);
+        drop(second);
+        assert_eq!(super::take_slot_among(&AMONG).unwrap().number(), 0);
+        assert_eq!(*AMONG.lock().unwrap(), [2]);
+    }
+
     use super::*;
 
     /// Two copies of one file under different names stage two files, so the

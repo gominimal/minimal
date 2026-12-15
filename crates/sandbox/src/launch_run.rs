@@ -432,7 +432,8 @@ impl<C: Channel> Sandbox<C> {
     /// from; the spawn hook is told the pid of the box's
     /// supervisor, with the box held at its gate, so a refused box never
     /// runs its program; and a program that cannot be executed ends with
-    /// 127 whatever the reason.
+    /// 127 whatever the reason. A sandbox with no id slot takes one of the
+    /// process's ([`crate::config::take_id_slot`]).
     ///
     /// # Errors
     ///
@@ -458,6 +459,12 @@ impl<C: Channel> Sandbox<C> {
             mut stdin,
             mut on_spawn,
         } = options.into();
+        // A sandbox its caller gave no slot holds one of the process's for
+        // its life: its boxes have that slot's range where the planner
+        // refuses to map them onto the process's own ids.
+        if self.config.id_slot.is_none() {
+            self.config.id_slot = crate::config::take_id_slot();
+        }
         for (idx, exec) in invocations.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(Error::Execution(ExecutionError::Cancelled));
