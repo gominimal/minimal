@@ -473,8 +473,8 @@ impl VmConfig {
 ///
 /// - libkrun's `Cmdline` accepts only `' '..='~'` and `unwrap`s the insert,
 ///   so any other char — a UTF-8 multibyte, a C0 control — panics inside
-///   `krun_start_enter` and aborts minvmd (libkrun v1.19.4
-///   `src/kernel/src/cmdline/mod.rs:51-52`, `src/vmm/src/builder.rs:586`);
+///   `krun_start_enter` and aborts minvmd (libkrun v1.19.8
+///   `src/kernel/src/cmdline/mod.rs:51-52`, `src/vmm/src/builder.rs:601`);
 /// - the kernel's `next_arg` (`lib/cmdline.c`) splits on `isspace` outside
 ///   quotes, toggles quote state on every `"`, and strips a quote pair around
 ///   a value, so whitespace splits a value into further tokens and a `"`
