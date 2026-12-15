@@ -2841,17 +2841,12 @@ mod tests {
         assert_eq!(BoxDir::find(&root, &key.session_id).unwrap(), None);
     }
 
-    /// BOX-021, BOX-159: a box directory's disk figure is the bytes its
-    /// files hold on disk, which a reap frees: a written file counts its
-    /// blocks, a sparse file counts what it holds and not its length, a
-    /// file with a link outside the directory counts nothing, and a file
-    /// linked twice inside counts once. A reaped box has no figure.
-    #[cfg(unix)]
     /// The walk of a box's tree does not follow a link: a link to a large
     /// file outside the box counts its own blocks, not the file's. A tree
     /// that cannot be read is an error that names the directory, of the
     /// failure's kind. The unreadable half is skipped when the process reads
     /// it anyway (it runs as root).
+    #[cfg(unix)]
     #[test]
     fn box_dir_disk_follows_no_link_and_names_an_unreadable_directory() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -2893,6 +2888,12 @@ mod tests {
         );
     }
 
+    /// BOX-021, BOX-159: a box directory's disk figure is the bytes its
+    /// files hold on disk, which a reap frees: a written file counts its
+    /// blocks, a sparse file counts what it holds and not its length, a
+    /// file with a link outside the directory counts nothing, and a file
+    /// linked twice inside counts once. A reaped box has no figure.
+    #[cfg(unix)]
     #[test]
     fn box_dir_disk_counts_what_a_reap_frees() {
         use std::os::unix::fs::MetadataExt as _;
