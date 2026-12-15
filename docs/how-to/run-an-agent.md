@@ -249,9 +249,10 @@ in that case.
 
 `[boxes.<name>]` is the general form of an
 [entry](../reference/minimal-dot-toml.md#entries). `exec` is the command
-that the box runs when it starts. `min box start` needs an entry with a
-terminal, and `pty_enabled` gives the box one. The gateway does not use the
-terminal. `lifetime` keeps the box until you stop it.
+that the box runs on its terminal. The command starts when a terminal first
+attaches to the box, or at the first `min box exec`. `min box start` needs an
+entry with a terminal, and `pty_enabled` gives the box one. `lifetime` keeps
+the box until you stop it.
 
 `loadout_mode = "sealed"` keeps your
 [loadouts](../reference/loadouts.md) out of the gateway box. Without it, a
@@ -330,16 +331,21 @@ the MCP servers of a project from that file:
 }
 ```
 
-Start the gateway box. The box runs the gateway as its first command:
+Start the gateway box:
 
 ```shell
-min box start mcp-gateway --name mcp-gateway --detach
+min box start mcp-gateway --name mcp-gateway
 ```
 
 `min box start` asks you to approve the Linear key for this project. The
-agent's entry names the box `mcp-gateway`, so give the box that name.
-`min box logs mcp-gateway` prints the gateway's output. Then
-start the agent box and run `claude` in it:
+agent's entry names the box `mcp-gateway`, so give the box that name. The
+gateway starts when the command attaches your terminal to the box, and its
+output appears there. Do not add `--detach`. With it, the box starts but the
+gateway does not.
+
+Press `ctrl-]` and then `d` to detach. The gateway keeps running, and
+`min box logs mcp-gateway` prints its output. Then start the agent box and run
+`claude` in it:
 
 ```shell
 min session start
