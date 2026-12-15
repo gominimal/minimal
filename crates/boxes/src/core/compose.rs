@@ -1,14 +1,5 @@
-//! Shared composition primitives.
-//!
-//! A composer accumulates [`Contribution`]s, then drives the pipeline
-//! that gates them against the user's [`UserPolicy`] and assembles a
-//! [`Composition`].
-//!
-//! The two workflows live in [`crate::client::composer::UserComposer`]
-//! (user loadouts only) and [`crate::daemon::composer::SessionComposer`]
-//! (project + package contributions, joined with the already-gated
-//! wire contribution from the client). Both share the `pub(crate)`
-//! gate functions in this module.
+//! Contributions from loadouts, projects and packages, the policy gate that filters them, and the
+//! resulting [`Composition`].
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -26,101 +17,53 @@ use crate::wire::primitives::{
     PendingId, WirePendingHook, WirePendingPatch, WirePendingVar, WireSessionPatch, WireSessionVar,
 };
 
-/// Errors produced while a [`Composable`] materializes its
-/// [`Contribution`], or while two contributions are merged.
+/// Errors from materializing a [`Contribution`] or merging two of them.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A variable declaration failed validation or value resolution.
     #[error("variable contribution failed: {source}")]
     Var {
         #[from]
         source: crate::core::primitives::VarError,
     },
-    /// A patch declaration failed validation.
     #[error("patch contribution failed: {source}")]
     Patch {
         #[from]
         source: crate::core::primitives::PatchError,
     },
-    /// A lifecycle hook declaration failed validation.
     #[error("lifecycle hook contribution failed: {source}")]
     LifecycleHook {
         #[from]
         source: crate::core::lifecyclehook::Error,
     },
-    /// Two contributions had a conflict that
-    /// [`Contribution::merge`] couldn't resolve.
     #[error("contribution merge conflict: {source}")]
     Conflict {
         #[from]
         source: Conflict,
     },
-    /// A loadout with this name was already added to the composer.
-    /// Loadout names must be unique within a composer instance so
-    /// per-loadout settings (like `follow_symlinks`) can be attributed
-    /// unambiguously; a duplicate would silently overwrite an earlier
-    /// setting on the map keyed by name.
+    /// Loadout names key per-loadout settings such as `follow_symlinks`, so they must be unique.
     #[error("loadout name `{name}` was already added to this composer")]
     DuplicateLoadout { name: String },
 }
 
-/// Conflicts surfaced when two contributions disagree on a value.
-///
-/// A `Conflict` is *always* fatal today: composition cannot proceed
-/// when contributors disagree on what a single var should resolve to
-/// or where a single patch should come from. The escape hatch is the
-/// user's policy ignore list, which (when it matches) drops the
-/// offending items during the gate; conflict detection runs
-/// *post-gate* on the survivors, so ignored items never reach the
-/// comparison.
-///
-/// Packages and lifecycle hooks have no conflict variants: packages
-/// dedupe (set semantics, no value to disagree on) and hooks
-/// concatenate (both run, in declaration order).
+/// Two contributions disagree on a var value or a patch destination.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum Conflict {
-    /// Two or more contributors set the same variable name to
-    /// different resolved values.
     #[error("{}", VarValueMismatchDisplay { name: name.as_str(), disagreeing_values })]
     VarValueMismatch {
-        /// The variable name in question.
         name: String,
-        /// Every contributor under this name, paired with the value
-        /// they wanted. Always at least two entries; same-value
-        /// duplicates are included so the user sees the full
-        /// picture, even though they're not what caused the conflict.
+        /// Every contributor of this name with its value, agreeing ones included. At least two.
         disagreeing_values: Vec<(Source, String)>,
     },
-    /// Two or more contributors set the same patch destination to
-    /// different sources.
     #[error("{}", PatchSourceMismatchDisplay { dest, disagreeing_sources })]
     PatchSourceMismatch {
-        /// The destination (sandbox-relative) that contributors
-        /// disagreed on.
         dest: paths::SandboxRelPath,
-        /// Every contributor under this destination, paired with the
-        /// source they declared.
-        ///
-        /// The `String` is the contributor's declared source: the
-        /// raw glob pattern pre-gate (which may still contain `~`
-        /// or `$VAR`), or the resolved absolute `host_path`
-        /// post-gate. Either way it identifies the input file the
-        /// contributor wanted copied.
+        /// The `String` is the raw glob pattern before the gate and the resolved `host_path` after.
         disagreeing_sources: Vec<(Source, String)>,
     },
-    /// Two patches want to occupy the same tree node from opposite
-    /// sides: one contributor's destination is a component-boundary
-    /// prefix of another's, so one wants to place a file where the
-    /// other expects a directory (or vice versa). Distinct
-    /// destinations, so `PatchSourceMismatch` doesn't fire — but
-    /// `materialize_patches_into_home` can't create both at Finalize
-    /// time (whichever `fs::copy` runs second fails). Caught here so
-    /// the operator gets a Compose-time error naming both
-    /// contributors instead of a mid-Finalize `NotADirectory` /
-    /// `IsADirectory` fault that leaves the session stuck in
-    /// `Materializing`.
+    /// One destination is a path prefix of the other, so one patch wants a file where the other
+    /// expects a directory and `materialize_patches_into_home` cannot create both.
     #[error(
         "{}",
         PatchDestPrefixCollisionDisplay {
@@ -130,26 +73,13 @@ pub enum Conflict {
         }
     )]
     PatchDestPrefixCollision {
-        /// The shorter destination — the one that would land as a
-        /// file directly under `<home>`.
         shorter: paths::SandboxRelPath,
-        /// The longer destination, whose parent-chain includes
-        /// `shorter` as a directory.
         longer: paths::SandboxRelPath,
-        /// The provenance of both contributors.
-        ///
-        /// Boxed to keep [`Conflict`] — and the two error enums that
-        /// embed it, [`Error`] and [`ComposeError`] — under the
-        /// `result_large_err` size threshold; this array is by far the
-        /// largest payload across every conflict variant.
+        /// Boxed to keep [`Conflict`] under the `result_large_err` size threshold.
         contributors: Box<[(Source, paths::SandboxRelPath); 2]>,
     },
 }
 
-/// Renders [`Conflict::VarValueMismatch`]'s multi-line message.
-///
-/// A wrapper type rather than an inline `#[error]` format string: the
-/// message loops over every disagreeing contributor and appends a hint.
 struct VarValueMismatchDisplay<'a> {
     name: &'a str,
     disagreeing_values: &'a Vec<(Source, String)>,
@@ -165,10 +95,8 @@ impl fmt::Display for VarValueMismatchDisplay<'_> {
         for (source, value) in *disagreeing_values {
             write!(f, "\n  - {value:?} (from {source})")?;
         }
-        // No "set it in your loadout to override" hint: merge has no
-        // override semantics — adding another loadout value just adds
-        // another disagreeing contributor. Dropping all of them via the
-        // ignore list is the only working escape today.
+        // Merge has no override semantics, so another loadout value would only add a disagreeing
+        // contributor. Dropping them all through the ignore list is the way out.
         write!(
             f,
             "\nhint: add `{name}` to your policy's ignore list \
@@ -177,7 +105,6 @@ impl fmt::Display for VarValueMismatchDisplay<'_> {
     }
 }
 
-/// Renders [`Conflict::PatchSourceMismatch`]'s multi-line message.
 struct PatchSourceMismatchDisplay<'a> {
     dest: &'a paths::SandboxRelPath,
     disagreeing_sources: &'a Vec<(Source, String)>,
@@ -193,9 +120,8 @@ impl fmt::Display for PatchSourceMismatchDisplay<'_> {
         for (source, src) in *disagreeing_sources {
             write!(f, "\n  - {src:?} (from {source})")?;
         }
-        // PatchesPolicy matches against *source* paths, not
-        // destinations — the hint must steer the user to a pattern
-        // that matches the sources shown above, not the destination.
+        // PatchesPolicy matches source paths, not destinations, so the hint must point at the
+        // sources shown above.
         write!(
             f,
             "\nhint: add a pattern matching the conflicting source path(s) \
@@ -205,7 +131,6 @@ impl fmt::Display for PatchSourceMismatchDisplay<'_> {
     }
 }
 
-/// Renders [`Conflict::PatchDestPrefixCollision`]'s multi-line message.
 struct PatchDestPrefixCollisionDisplay<'a> {
     shorter: &'a paths::SandboxRelPath,
     longer: &'a paths::SandboxRelPath,
@@ -241,11 +166,7 @@ mod conflict;
 
 pub(crate) use conflict::*;
 
-/// A single source's contribution to a session, materialized as a
-/// concrete value rather than streamed into a composer.
-///
-/// Returned by [`Composable::contribute`]. A composer accumulates
-/// these into one bucket via [`Self::merge`] before the gate runs.
+/// The vars, patches, packages and lifecycle hooks one source contributes, before the gate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Contribution {
     pub(crate) vars: Vec<ProvenancedVar>,
@@ -261,7 +182,7 @@ impl Contribution {
         Self::default()
     }
 
-    /// Append a var in place. Useful inside a loop.
+    /// Append a var in place.
     pub fn push_var(&mut self, v: ProvenancedVar) {
         self.vars.push(v);
     }
@@ -281,12 +202,7 @@ impl Contribution {
         self.lifecycle_hooks.push(h);
     }
 
-    /// Overwrite the `follow_symlinks` override on every currently
-    /// accumulated patch. Used by
-    /// [`Loadout::contribute`](crate::core::loadout::Loadout::contribute)
-    /// to stamp the loadout's per-source override after
-    /// `contribute_primitives` produced patches with the default
-    /// `None`.
+    /// Overwrite the `follow_symlinks` override on every accumulated patch.
     pub fn set_follow_symlinks_on_patches(&mut self, follow: Option<bool>) {
         for p in std::mem::take(&mut self.patches) {
             let (patch, source, _) = p.into_parts();
@@ -295,14 +211,8 @@ impl Contribution {
         }
     }
 
-    /// Merge `other` into `self`: concatenate vars/patches/hooks and
-    /// dedupe packages. Cross-contributor conflicts are detected
-    /// post-gate in [`compose_contribution`], not here.
-    ///
-    /// # Errors
-    ///
-    /// Infallible today; `Result` shape kept for a future
-    /// interactive resolution hook.
+    /// Concatenate vars, patches and hooks and dedupe packages. Cross-contributor conflicts are
+    /// detected after the gate in [`compose_contribution`], not here.
     #[allow(
         clippy::unnecessary_wraps,
         reason = "Result shape reserved for future interactive resolution"
@@ -316,22 +226,12 @@ impl Contribution {
         Ok(())
     }
 
-    /// Drop the items a *package* supplied that we refuse to compose:
-    /// every patch tagged [`Source::Package`], and every
-    /// [`Source::Package`] var that carries user data (an env-inherited
-    /// value — [`ResolvedVar::carries_user_data`]).
+    /// Drop every package-sourced patch and every package-sourced var that carries user data
+    /// ([`ResolvedVar::carries_user_data`]).
     ///
-    /// A package var with a static (non-user) value, a package's request
-    /// for a package (the `packages` list), and every item from a
-    /// non-package source are all left untouched. Because vars and
-    /// patches are never deduped across sources (each contributor keeps
-    /// its own entry — see [`Self::merge`]), dropping the package's own
-    /// entry here still leaves any project- or loadout-supplied entry for
-    /// the same var name / patch destination intact: an item requested by
-    /// a package *and* something else still composes in, via that other
-    /// source.
+    /// Entries from other sources stay, so an item requested by a package and by something else
+    /// still composes in.
     ///
-    /// [`Source::Package`]: crate::core::source::Source::Package
     /// [`ResolvedVar::carries_user_data`]: crate::core::primitives::ResolvedVar::carries_user_data
     pub(crate) fn drop_package_supplied_patches_and_user_data_vars(&mut self) {
         use crate::core::source::{Provenanced, Source};
@@ -342,9 +242,7 @@ impl Contribution {
         });
     }
 
-    /// True when no items have been contributed across any domain.
-    /// Used by daemon-side composers to take the empty-contribution
-    /// fast path (no pending items to ship back to the client).
+    /// True when no items have been contributed in any domain.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.vars.is_empty()
@@ -378,12 +276,8 @@ impl Contribution {
     }
 }
 
-/// Boxed env-lookup closure stored on a composer.
-///
-/// `Send + Sync` so composers can be built on one thread and resolved
-/// on another (e.g. an async server handing the composer off to a
-/// worker pool). The default (a thin wrapper over [`std::env::var`])
-/// trivially satisfies the bound.
+/// Boxed env-lookup closure stored on a composer. `Send + Sync` so a composer can move to another
+/// thread before it resolves.
 pub type StoredEnv = Box<dyn Fn(&str) -> Result<String, std::env::VarError> + Send + Sync>;
 
 /// Default env lookup used when callers don't override.
@@ -391,81 +285,41 @@ pub fn default_env() -> StoredEnv {
     Box::new(|name| std::env::var(name))
 }
 
-/// Env lookup for the *daemon-side* composer, which must never resolve
-/// an inherited var against the daemon's own process environment — the
-/// daemon's launch shell is not the user's shell. Every lookup reports
-/// the name as present-but-empty: an `Inherit` var resolves without
-/// erroring, its placeholder value is discarded, and
-/// [`contribution_to_pending`] ships the preserved spec so the client
-/// re-resolves against the *user's* env. (`Specified` vars never call
-/// the lookup, so their literals are untouched.)
+/// Env lookup for the daemon-side composer. Every lookup reports the name as present and empty,
+/// so an `Inherit` var resolves without reading the daemon's environment. The placeholder value is
+/// discarded and [`contribution_to_pending`] ships the original spec for the client to resolve.
 pub fn deferring_env() -> StoredEnv {
     Box::new(|_name| Ok(String::new()))
 }
 
-/// Anything that can contribute primitives (vars, patches, packages,
-/// lifecycle hooks) to a composer during session construction.
-///
-/// The current implementor is [`crate::core::loadout::Loadout`]. Project-
-/// and package-level contributors will land on this trait as those
-/// sources are wired in.
+/// A source of vars, patches, packages and lifecycle hooks for a composer.
 pub trait Composable {
-    /// Produce this source's [`Contribution`].
-    ///
-    /// Consuming `self` matches the one-shot nature of contribution:
-    /// each contributor is "spent" once it hands off its primitives.
-    /// `env` resolves any inherited variables the contributor needs
-    /// to materialize — production callers pass [`std::env::var`];
-    /// tests pass a synthetic closure.
+    /// Produce this source's [`Contribution`], resolving inherited variables through `env`.
     ///
     /// # Errors
     ///
-    /// Implementations return an [`Error`] when their primitives fail
-    /// their own construction-time validation (e.g. an invalid glob,
-    /// an empty patch destination, or an env lookup that surfaced an
-    /// error).
+    /// Returns an [`Error`] when a primitive fails its construction-time validation or an env
+    /// lookup fails.
     fn contribute(
         self,
         env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
     ) -> Result<Contribution, Error>;
 }
 
-/// Build a [`Contribution`] from a loadout-shaped primitive set
-/// (packages, strict vars, lenient vars, patches, lifecycle hooks)
-/// against a single [`Source`], resolving each var against `env`.
+/// Build a [`Contribution`] from a primitive set against one [`Source`], resolving each var
+/// against `env`.
 ///
-/// Shared by [`crate::core::loadout::Loadout`]'s and every project /
-/// package composable's `contribute`, so lifting the loop bodies into
-/// one helper prevents the impls from drifting when a new primitive
-/// lands. For packages, patches, and hooks the only per-source
-/// difference is the [`Source`] tag stamped on every produced item.
-///
-/// **Vars are the exception.** [`Loadout::contribute`] passes empty
-/// maps for both var arguments and resolves its own vars through a
-/// private `resolve_var_declaration`, because a loadout treats a bare
-/// [`VarValue::Inherit`] the host hasn't set as a warn-and-drop.
-/// Everything that *does* route vars through here — project and
-/// package composables — gets [`ResolvedVar::resolve_with`]'s strict
-/// rule instead, where that same case is a hard error. Don't read
-/// this helper as the single definition of var semantics; it is the
-/// strict one of two.
+/// Vars follow [`ResolvedVar::resolve_with`]'s strict rule, where a bare [`VarValue::Inherit`]
+/// the host has not set is an error. [`Loadout::contribute`] passes empty var maps and resolves
+/// its own vars, because a loadout warns and drops that case.
 ///
 /// [`Loadout::contribute`]: crate::core::loadout::Loadout::contribute
 /// [`VarValue::Inherit`]: crate::core::primitives::VarValue::Inherit
 /// [`ResolvedVar::resolve_with`]: crate::core::primitives::ResolvedVar::resolve_with
 ///
-/// Positional args over a named struct because wrapping five fields
-/// in a `Primitives`-shaped struct at every callsite (only to
-/// immediately destructure inside the fn) is pure ceremony given
-/// the shape isn't otherwise reused. If a sixth primitive lands,
-/// this signature grows and every caller breaks compile-time —
-/// the intended way to spot missed updates.
-///
 /// # Errors
 ///
-/// See [`Composable::contribute`] — the same
-/// [`ResolvedVar::resolve_with`](crate::core::primitives::ResolvedVar::resolve_with)
-/// failure modes propagate.
+/// Returns an [`Error`] when [`ResolvedVar::resolve_with`] fails.
 pub fn contribute_primitives(
     source: &crate::core::source::Source,
     packages: Vec<String>,
@@ -505,94 +359,41 @@ pub fn contribute_primitives(
     Ok(c)
 }
 
-// =====================================================================
-// Composition: deciding what survives the user's policy
-// =====================================================================
-
 /// Errors raised by the composition pipeline.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ComposeError {
-    /// Policy explicitly denied an item; session construction aborts.
-    ///
-    /// `from` is the contributor whose item was rejected. The field is
-    /// not named `source` because thiserror auto-promotes that name to
-    /// [`std::error::Error::source`] and [`Source`] is provenance
-    /// metadata, not an error.
+    /// `from` is not named `source` because thiserror would promote it to
+    /// [`std::error::Error::source`].
     #[error("policy denied `{what}` (from {from})")]
     Denied { what: String, from: Source },
-    /// User cancelled at the prompt.
     #[error("user aborted session construction")]
     Aborted,
-    /// Hook returned a result that violates the contract: wrong number
-    /// of decisions, or `UseRule` for an item the policy still couldn't
-    /// decide after mutation. `context` names the offending item or
-    /// batch so the message points somewhere concrete.
     #[error("policy hook contract violation: {kind} ({context})")]
     HookContract { kind: &'static str, context: String },
-    /// An item the policy couldn't auto-decide reached a composer
-    /// that doesn't carry a hook — i.e. a non-user-origin item was
-    /// fed into the user-only composer. Surfaces as a programming
-    /// bug in the caller, not a normal failure mode.
+    /// A composer without a hook met an item the policy could not decide. This is a caller bug.
     #[error("non-user-origin `{what}` (from {from}) requires a policy hook, but none was provided")]
     HookRequired { what: String, from: Source },
-    /// One or more patch source filesystem walks failed with IO-level
-    /// errors (permission denied, non-UTF-8 paths, etc.). All errors
-    /// surfaced by every `FileSet::resolve` invocation are accumulated
-    /// — none are discarded.
+    /// Accumulates every error from every `FileSet::resolve` walk.
     #[error("patch enumeration produced {} error{}:{}", sources.len(), if sources.len() == 1 { "" } else { "s" }, DisplayJoin(sources))]
     PatchWalk {
         sources: Vec<crate::core::primitives::PatchError>,
     },
-    /// A wire-form item failed conversion back to its domain type —
-    /// typically a data-shape invariant the domain type enforces but
-    /// the wire form can violate (e.g. a `WireLifecycleHook` with all
-    /// three callback slots empty).
     #[error("invalid wire item: {what} ({context})")]
-    InvalidWireItem {
-        /// Short categorical label naming the offending shape.
-        what: &'static str,
-        /// Free-form context.
-        context: String,
-    },
-    /// A pending patch's destination violates [`PatchDest`]'s
-    /// invariants (empty path, traversal component, absolute path).
-    /// Surfaces from `handle_response` when reconstructing a
-    /// `WirePendingPatch` into its domain form.
-    ///
-    /// [`PatchDest`]: crate::core::primitives::PatchDest
+    InvalidWireItem { what: &'static str, context: String },
     #[error("invalid pending patch destination: {source}")]
     InvalidPendingPatchDest {
         #[source]
         source: crate::core::primitives::PatchError,
     },
-    /// Expanding `~/` or `$VAR` references in a patch source or policy
-    /// pattern failed. Surfaces every failure mode of
-    /// [`expand_source`](crate::core::expansion::expand_source): malformed
-    /// syntax, a referenced var that is not in the resolved-vars set,
-    /// or a post-expansion string that fails to parse as a glob.
     #[error("patch source expansion failed: {0}")]
     Expansion(#[from] crate::core::expansion::ExpandError),
-    /// A pending var with an `Inherit`-shaped spec could not be
-    /// resolved against the client's environment (e.g. the variable
-    /// was absent and the spec had no `default`). Surfaces from
-    /// `handle_response` when processing a daemon-emitted pending
-    /// var.
     #[error("could not resolve pending var `{name}`: {source}")]
     VarResolution {
-        /// The pending variable's name.
         name: String,
-        /// The underlying env-lookup failure.
         #[source]
         source: std::env::VarError,
     },
-    /// Two contributors disagreed on a var value or patch source.
-    /// Surfaces from the post-gate checks in
-    /// [`compose_contribution`] (each side's own composition) and
-    /// from the cross-process merge in
-    /// [`Composition::extend_from_wire`].
-    /// [`Contribution::merge`] is pure aggregation and never
-    /// produces this variant.
     #[error("contribution merge conflict: {source}")]
     Conflict {
         #[from]
@@ -601,9 +402,6 @@ pub enum ComposeError {
     },
 }
 
-/// Which policy domain a hook contract violation refers to. Keeps
-/// the `HookContract` message constructors exhaustively dispatched
-/// instead of stringly-typed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum HookDomain {
     Var,
@@ -612,10 +410,6 @@ pub(crate) enum HookDomain {
 }
 
 impl ComposeError {
-    /// Build the `HookContract` variant fired when a hook returns
-    /// `UseRule` for an item that the policy still can't decide
-    /// after the hook's `updated_policy` is installed. `item_label`
-    /// should already include any quoting the caller wants.
     pub(crate) fn use_rule_undecided(domain: HookDomain, item_label: String) -> Self {
         let kind = match domain {
             HookDomain::Var => "UseRule returned for a var the policy still cannot decide",
@@ -630,8 +424,6 @@ impl ComposeError {
         }
     }
 
-    /// Build the `HookContract` variant fired when the hook returns
-    /// the wrong number of decisions for the batch.
     pub(crate) fn hook_decision_count_mismatch(
         domain: HookDomain,
         expected: usize,
@@ -649,8 +441,6 @@ impl ComposeError {
     }
 }
 
-/// Render a slice of `Display`-able errors as one indented bullet per
-/// line, for embedding inside a parent error message.
 struct DisplayJoin<'a, E: fmt::Display>(&'a [E]);
 
 impl<E: fmt::Display> fmt::Display for DisplayJoin<'_, E> {
@@ -662,25 +452,17 @@ impl<E: fmt::Display> fmt::Display for DisplayJoin<'_, E> {
     }
 }
 
-/// One environment variable that survived the policy gate.
-///
-/// A thin typestate wrapper over [`ProvenancedVar`] — same data, but
-/// the type encodes that the contained var has been gated. The
-/// distinction matters at API boundaries: a function taking
-/// `&[SessionVar]` is documented to consume only post-gate items.
+/// An environment variable that survived the policy gate. Only the gate or a [`WireSessionVar`]
+/// can construct one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionVar(ProvenancedVar);
 
 impl SessionVar {
-    /// Direct construction. Crate-internal so external callers can
-    /// only obtain a `SessionVar` via the gate or from a
-    /// [`WireSessionVar`] — both post-gate by construction.
     #[must_use]
     pub(crate) fn new(var: ResolvedVar, source: Source) -> Self {
         Self(ProvenancedVar::new(var, source))
     }
 
-    /// Lift a gated [`ProvenancedVar`] into a `SessionVar`.
     #[must_use]
     pub(crate) fn from_provenanced(pv: ProvenancedVar) -> Self {
         Self(pv)
@@ -719,8 +501,8 @@ impl From<WireSessionVar> for SessionVar {
     }
 }
 
-/// One patch file that survived the policy gate, paired with its
-/// origin. See [`SessionVar`] for the rationale.
+/// A patch file that survived the policy gate, with its origin. Only the gate or a
+/// [`WireSessionPatch`] can construct one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionPatch {
     patch: ResolvedPatch,
@@ -728,9 +510,6 @@ pub struct SessionPatch {
 }
 
 impl SessionPatch {
-    /// Direct construction. Crate-internal so external callers can
-    /// only obtain a `SessionPatch` via the gate or from a
-    /// [`WireSessionPatch`] — both post-gate by construction.
     #[must_use]
     pub(crate) fn new(patch: ResolvedPatch, source: Source) -> Self {
         Self { patch, source }
@@ -765,14 +544,7 @@ impl From<WireSessionPatch> for SessionPatch {
     }
 }
 
-/// One environment variable the daemon emitted as pending: id-tagged
-/// for wire correlation, paired with the resolved domain
-/// [`ProvenancedVar`] the client built from the wire spec + env.
-///
-/// Bridges wire and domain on the verdict-emitting side: the policy
-/// check consumes the inner `ProvenancedVar`; the consuming
-/// `into_*` methods on this type produce the matching
-/// [`WireVarVerdict`] without extra clones.
+/// A pending var from the daemon: its wire id and the [`ProvenancedVar`] the client resolved.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PendingVar {
     id: PendingId,
@@ -780,36 +552,19 @@ pub(crate) struct PendingVar {
 }
 
 impl PendingVar {
-    /// Build from a wire pending var by resolving its spec against
-    /// `env`. Delegates to [`ResolvedVar::resolve_with`] for the
-    /// env-handling logic so the rules stay in one place.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ComposeError::VarResolution`] if the spec asks for
-    /// an env lookup that fails (and `InheritWithDefault` can't
-    /// recover via its default).
     pub(crate) fn from_wire(
         wire: WirePendingVar,
         env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
     ) -> Result<Self, ComposeError> {
-        // Resolve the daemon-shipped spec against the *user's* env
-        // (`env` is the client's `std::env::var`). For an inherited
-        // var the daemon shipped `Inherit`/`InheritWithDefault` — never
-        // its own value — so this is the single, authoritative
-        // resolution, and `resolved.carries_user_data()` correctly
-        // reflects whether the value came from the user's environment.
-        // `Specified` specs (hardcoded project literals) resolve
-        // verbatim with `carries_user_data = false`, as before.
+        // Resolve against the user's env. The daemon ships the spec of an inherited var, never its
+        // own value, so `carries_user_data` reflects whether the value came from the user's env.
         let resolved = ResolvedVar::resolve_with(wire.name, wire.spec.into(), env).map_err(
             |err| match err {
                 VarError::ResolutionFailure { name, source } => {
                     ComposeError::VarResolution { name, source }
                 }
-                // `resolve_with` only documents `ResolutionFailure` for
-                // resolution input, but `VarError` is `#[non_exhaustive]`
-                // — fall back to a recoverable error instead of panicking
-                // if a new variant ever leaks through.
+                // `VarError` is `#[non_exhaustive]`, so map unexpected variants to a recoverable
+                // error instead of panicking.
                 other => ComposeError::InvalidWireItem {
                     what: "pending var resolution",
                     context: format!("{other}"),
@@ -822,36 +577,26 @@ impl PendingVar {
         })
     }
 
-    /// Reassemble after the policy check hands the inner
-    /// [`ProvenancedVar`] back (`Allowed`, `Denied`, or
-    /// `NeedsApproval`). The id is supplied separately because the
-    /// policy machinery doesn't know about it.
     #[must_use]
     pub(crate) fn reassemble(id: PendingId, var: ProvenancedVar) -> Self {
         Self { id, var }
     }
 
-    /// Borrow the inner [`ProvenancedVar`]. Used to feed `policy.check`.
     #[must_use]
     pub(crate) fn provenanced(&self) -> &ProvenancedVar {
         &self.var
     }
 
-    /// The variable's name.
     #[must_use]
     pub(crate) fn name(&self) -> &str {
         self.var.var().name()
     }
 
-    /// Consume into `(id, ProvenancedVar)` for moves that the
-    /// classifier needs to hand into `policy.check`.
     #[must_use]
     pub(crate) fn into_parts(self) -> (PendingId, ProvenancedVar) {
         (self.id, self.var)
     }
 
-    /// Consume and emit an Approved verdict carrying the resolved
-    /// name and value back to the daemon.
     #[must_use]
     pub(crate) fn into_approved_verdict(self) -> WireVarVerdict {
         let (resolved, _source) = self.var.into_parts();
@@ -861,7 +606,6 @@ impl PendingVar {
         }
     }
 
-    /// Consume and emit a Denied verdict.
     #[must_use]
     pub(crate) fn into_denied_verdict(self) -> WireVarVerdict {
         let (resolved, _source) = self.var.into_parts();
@@ -870,12 +614,7 @@ impl PendingVar {
     }
 }
 
-/// One filesystem entry the daemon emitted as pending: id-tagged for
-/// wire correlation, paired with the canonical [`PatchFile`] the
-/// client's walker produced.
-///
-/// Bridges wire and domain on the patch verdict-emitting side, same
-/// role as [`PendingVar`] does for vars.
+/// A pending patch file: its wire id and the [`PatchFile`] the client's walker produced.
 pub(crate) struct PendingPatchFile {
     id: PendingId,
     file: PatchFile,
@@ -887,26 +626,18 @@ impl PendingPatchFile {
         Self { id, file }
     }
 
-    /// Borrow the underlying file (e.g. to build an `Unapproved`
-    /// view for hook prompts).
     #[must_use]
     pub(crate) fn file(&self) -> &PatchFile {
         &self.file
     }
 
-    /// Consume into `(id, PatchFile)` so the classifier can hand the
-    /// file into `policy.check`.
     #[must_use]
     pub(crate) fn into_parts(self) -> (PendingId, PatchFile) {
         (self.id, self.file)
     }
 
-    /// Consume and emit an Approved verdict carrying the canonical
-    /// target path and the client-computed per-file destination
-    /// back to the daemon. The daemon reuses `destination` verbatim
-    /// so a dir mapping's file fan-out lands at distinct sandbox
-    /// paths instead of collapsing onto the pending patch's base
-    /// dest.
+    /// The daemon reuses `destination` verbatim so a directory mapping's files land at distinct
+    /// sandbox paths.
     #[must_use]
     pub(crate) fn into_approved_verdict(self) -> WirePatchVerdict {
         WirePatchVerdict::Approved {
@@ -916,7 +647,6 @@ impl PendingPatchFile {
         }
     }
 
-    /// Consume and emit a Denied verdict.
     #[must_use]
     pub(crate) fn into_denied_verdict(self) -> WirePatchVerdict {
         WirePatchVerdict::Denied {
@@ -926,37 +656,25 @@ impl PendingPatchFile {
     }
 }
 
-/// Orientation facts for the attached shell's first-prompt banner,
-/// carried on the composition as first-class control-plane data — never
-/// through the user var lane, so user vars and user policy cannot
-/// collide with it. Collected by the client's
-/// [`UserComposer`](crate::client::composer::UserComposer) (the only
-/// party that knows which loadouts were selected) and read by the
-/// session launcher, which seeds the banner env (`MINIMAL_LOADOUTS`)
-/// from it in the baseline layer.
+/// Facts for the first-prompt banner of the attached shell. Carried apart from the vars so user
+/// vars and user policy cannot collide with it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Orientation {
-    /// Human-readable display list of the active loadouts (comma-joined
-    /// names, or `none` when no loadout applies). Empty means "unknown" — a peer that
-    /// predates the field — and seeds nothing.
+    /// Comma-joined names of the active loadouts, or `none`. Empty means unknown and seeds nothing.
     pub loadouts_display: String,
 }
 
 /// Everything that survived the policy gate.
 ///
-/// Vars and patches are policy-gated. Packages and lifecycle hooks
-/// pass through unchanged — packages are graph-resolved downstream,
-/// and hooks execute inside an isolated environment, so neither has a
-/// policy in this layer.
+/// Vars and patches are policy-gated. Packages and lifecycle hooks pass through unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Composition {
     vars: Vec<SessionVar>,
     patches: Vec<SessionPatch>,
     packages: Vec<ProvenancedPackage>,
     lifecycle_hooks: Vec<ProvenancedHook>,
-    /// First-prompt orientation facts; see [`Orientation`]. Client-set:
-    /// the daemon-side passthrough never populates it, and
-    /// [`Self::extend_from_wire`] installs the client's value.
+    /// First-prompt orientation facts. Only the client sets them, through
+    /// [`Self::extend_from_wire`].
     orientation: Orientation,
 }
 
@@ -989,32 +707,20 @@ impl Composition {
         &self.packages
     }
 
-    /// The lifecycle hooks contributed to the session, each paired
-    /// with its source, in **setup order**: the project's hooks first,
-    /// then each loadout's in the order the loadouts were selected.
+    /// The lifecycle hooks of the session, each paired with its source, in setup order.
     ///
-    /// This is the order the setup transitions (`on_activate`,
-    /// `on_attach`) run in, and it is a contract, not an accident of
-    /// assembly: the daemon builds its own contribution first and
-    /// appends the client's via
-    /// [`extend_from_wire`](Self::extend_from_wire), which is what puts
-    /// the project ahead of the loadouts. A project maintainer relies on
-    /// setting up before any developer's personal hooks do.
-    /// [`lifecycle_hooks_teardown`](Self::lifecycle_hooks_teardown) is
-    /// the matching reverse order.
+    /// The project's hooks come first, then each loadout's in selection order, so a project sets up
+    /// before any personal hook runs. This holds because the daemon builds its own contribution
+    /// first and appends the client's through [`extend_from_wire`](Self::extend_from_wire).
+    /// `on_activate` and `on_attach` run in this order.
+    /// [`lifecycle_hooks_teardown`](Self::lifecycle_hooks_teardown) is the reverse.
     #[must_use]
     pub fn lifecycle_hooks(&self) -> &[ProvenancedHook] {
         &self.lifecycle_hooks
     }
 
-    /// The lifecycle hooks in **teardown order** — the exact reverse of
-    /// [`lifecycle_hooks`](Self::lifecycle_hooks), so the project tears
-    /// down last, after every loadout that layered on top of it.
-    ///
-    /// The transitions that use this are `on_detach` and `on_destroy`.
-    /// Exposed as its own accessor rather than left to each caller to
-    /// `.rev()`: a caller that forgets would silently tear down in setup
-    /// order, which no test of a single-contributor session would catch.
+    /// The lifecycle hooks in teardown order, the reverse of
+    /// [`lifecycle_hooks`](Self::lifecycle_hooks). `on_detach` and `on_destroy` run in this order.
     pub fn lifecycle_hooks_teardown(&self) -> impl DoubleEndedIterator<Item = &ProvenancedHook> {
         self.lifecycle_hooks.iter().rev()
     }
@@ -1033,33 +739,15 @@ impl Composition {
         (self.vars, self.patches, self.packages, self.lifecycle_hooks)
     }
 
-    /// Append an already-gated wire contribution. The wire form has
-    /// passed the user's policy on the client; items land verbatim
-    /// **unless** they conflict with what's already in `self`.
+    /// Append an already-gated wire contribution.
     ///
-    /// Atomic: all fallible conversions and all conflict checks run
-    /// *before* any mutation. On `Err` (either a malformed wire item
-    /// or a `Conflict`), `self` is untouched.
-    ///
-    /// Per-domain rules at this cross-process merge: vars and
-    /// patches error on mismatched values / sources (same name +
-    /// same value or same dest + same source is harmless and both
-    /// kept); packages deduplicate by name; lifecycle hooks
-    /// concatenate.
-    ///
-    /// # Errors
-    ///
-    /// - [`ComposeError::InvalidWireItem`] if a wire lifecycle hook
-    ///   has no callbacks.
-    /// - [`ComposeError::Conflict`] if a wire var or patch disagrees
-    ///   with one already in `self`.
+    /// Atomic: every conversion and conflict check runs before any mutation, so `self` is
+    /// untouched on `Err`. Vars and patches error on mismatched values or sources, packages
+    /// dedupe by name, and hooks concatenate.
     pub(crate) fn extend_from_wire(
         &mut self,
         wire: crate::wire::request::WireContribution,
     ) -> Result<(), ComposeError> {
-        // Convert every fallible incoming item up front, into locals,
-        // before any mutation of `self`. A failure here leaves
-        // `self` untouched.
         let incoming_hooks = wire
             .lifecycle_hooks
             .into_iter()
@@ -1081,14 +769,10 @@ impl Composition {
             .map(Into::into)
             .collect();
 
-        // Run conflict checks against the chained union before
-        // touching `self`. `Conflict` propagates through
-        // `ComposeError::Conflict` via the `#[from]` impl.
         self.check_incoming_conflicts(&incoming_vars, &incoming_patches)?;
 
-        // Checks passed — commit. The client is the sole source of
-        // orientation (the daemon passthrough never populates it), so
-        // its value is installed rather than merged.
+        // The client is the sole source of orientation, so its value is installed rather than
+        // merged.
         self.vars.extend(incoming_vars);
         self.patches.extend(incoming_patches);
         self.packages.extend(incoming_packages);
@@ -1098,9 +782,6 @@ impl Composition {
         Ok(())
     }
 
-    /// Construct a [`Composition`] pre-populated with daemon
-    /// pass-through items (packages and lifecycle hooks — neither
-    /// has a per-item gate). Packages are deduped by name.
     pub(crate) fn from_daemon_passthrough(
         mut packages: Vec<ProvenancedPackage>,
         lifecycle_hooks: Vec<ProvenancedHook>,
@@ -1115,14 +796,7 @@ impl Composition {
         }
     }
 
-    /// Append already-gated vars and patches. Atomic: conflict
-    /// checks run against the union before any mutation; on `Err`,
-    /// `self` is untouched.
-    ///
-    /// # Errors
-    ///
-    /// [`ComposeError::Conflict`] if an incoming var or patch
-    /// disagrees with one already in `self`.
+    /// Append already-gated vars and patches. Atomic: `self` is untouched on `Err`.
     pub(crate) fn extend_with(
         &mut self,
         vars: Vec<SessionVar>,
@@ -1134,10 +808,6 @@ impl Composition {
         Ok(())
     }
 
-    /// Run the cross-set var- and patch-mismatch checks against the
-    /// union of `self` and the incoming items. Shared by
-    /// [`Self::extend_from_wire`] and [`Self::extend_with`] so both
-    /// atomic-precheck paths run the exact same conflict semantics.
     fn check_incoming_conflicts(
         &self,
         incoming_vars: &[SessionVar],
@@ -1161,14 +831,8 @@ impl Composition {
 }
 
 /// Reconstruct a [`Composition`] from a persisted
-/// [`WireComposition`](crate::wire::request::WireComposition)
-/// snapshot. The daemon writes the snapshot at composition-assembly
-/// time and reads it back at spawn-from-disk so a restart re-applies
-/// the exact composition that was approved at `min session activate` time.
-///
-/// Fallible only on lifecycle hooks (a wire hook with no callbacks
-/// is rejected); vars, patches, and packages convert infallibly via
-/// their existing `From` impls.
+/// [`WireComposition`](crate::wire::request::WireComposition) snapshot. Fails only on a lifecycle
+/// hook with no callbacks.
 impl TryFrom<crate::wire::request::WireComposition> for Composition {
     type Error = ComposeError;
 
@@ -1193,11 +857,8 @@ impl TryFrom<crate::wire::request::WireComposition> for Composition {
     }
 }
 
-/// Configuration for the compose pipeline.
-///
-/// Defaults to symlink-safe behavior (no following) — appropriate for
-/// dotfile trees where a symlink may legitimately point outside the
-/// patch source.
+/// Options for the compose pipeline. The default does not follow symlinks, because a symlink in a
+/// dotfile tree may point outside the patch source.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct ComposeOptions {
@@ -1207,9 +868,7 @@ pub struct ComposeOptions {
 }
 
 impl ComposeOptions {
-    /// Owned-builder setter for [`Self::follow_symlinks`]. Prefer
-    /// this over struct-literal syntax so external callers keep
-    /// compiling when new fields are added.
+    /// Owned-builder setter for [`Self::follow_symlinks`].
     #[must_use]
     pub fn with_follow_symlinks(mut self, follow: bool) -> Self {
         self.follow_symlinks = follow;
@@ -1217,37 +876,19 @@ impl ComposeOptions {
     }
 }
 
-/// What a batch of patterns expands against, beyond the session's
-/// resolved variables: the `HOME` fallback for the `~` prefix, and the
-/// directory the user's loadouts were read from.
-///
-/// The compose-side counterpart to
-/// [`expansion::Anchors`](crate::core::expansion::Anchors), which is
-/// per-*pattern* and already resolved. This one is per-*batch* and
-/// still holds the loadouts directory rather than one loadout's
-/// subdirectory of it, because which subdirectory applies is a property
-/// of each patch's own [`Source`] —
-/// [`expand_patch_sources`] derives it per item.
-///
-/// The two fields travel together through the whole patch pipeline
-/// (`compose_contribution` → `gate_patches` → `expand_patch_sources`),
-/// so they ride as one value rather than as a pair of positional
-/// `Option`s that are easy to transpose.
+/// The `HOME` fallback for the `~` prefix and the directory the user's loadouts were read from.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub(crate) struct PatchAnchors<'a> {
     /// `HOME` for the `~` / `~/…` prefix, when the session's vars don't
     /// carry one. Explicit `$HOME` references stay strict.
     pub(crate) home: Option<&'a str>,
-    /// Where the user's loadout files were read from. `None` — the
-    /// daemon-response path, which sees no loadouts — means no patch in
-    /// the batch can resolve `$LOADOUT_ROOT`.
+    /// Where the user's loadout files were read from. `None` on the daemon-response path, so no
+    /// patch in the batch can resolve `$LOADOUT_ROOT`.
     pub(crate) loadouts_dir: Option<&'a paths::HostAbsPath>,
 }
 
 impl<'a> PatchAnchors<'a> {
-    /// Anchors carrying only a `HOME` fallback — the shape every
-    /// caller that composes no loadouts wants.
     #[must_use]
     pub(crate) fn home(home: Option<&'a str>) -> Self {
         Self {
@@ -1256,7 +897,6 @@ impl<'a> PatchAnchors<'a> {
         }
     }
 
-    /// Add the directory the loadouts in this batch were read from.
     #[must_use]
     pub(crate) fn with_loadouts_dir(
         mut self,
@@ -1266,28 +906,13 @@ impl<'a> PatchAnchors<'a> {
         self
     }
 
-    /// The directory a patch declared by `provenance` anchors
-    /// `$LOADOUT_ROOT` at — its own loadout's, or `None` for a patch no
-    /// loadout declared (and for a batch with no loadouts directory).
-    ///
-    /// Returned owned rather than folded straight into an
-    /// [`Anchors`](crate::core::expansion::Anchors): those borrow their
-    /// anchor strings, so the directory has to outlive them at the call
-    /// site.
+    /// The directory `$LOADOUT_ROOT` resolves to for a patch declared by `provenance`: its own
+    /// loadout's, or `None` for a patch no loadout declared.
     fn loadout_root(self, provenance: &Source) -> Option<paths::HostAbsPath> {
         self.loadouts_dir.and_then(|d| provenance.loadout_dir(d))
     }
 }
 
-// =====================================================================
-// Per-domain gating
-// =====================================================================
-
-/// Invoke a var-domain hook on a batch of unapproved items. Returns
-/// `(decisions, policy)` where `policy` is the hook's
-/// `updated_policy` if provided, else the original. Validates
-/// decision count against `view.len()`; a mismatch returns
-/// [`ComposeError::HookContract`].
 pub(crate) fn prompt_var_hook(
     hooks: &dyn PolicyHooks,
     policy: VarsPolicy,
@@ -1311,11 +936,7 @@ pub(crate) fn prompt_var_hook(
     }
 }
 
-/// Invoke a patch-domain hook on a batch of unapproved files. Same
-/// shape as [`prompt_var_hook`], plus a `bool` indicating whether
-/// the hook installed an `updated_policy` — the caller uses that
-/// flag to decide whether to re-expand the policy's patterns against
-/// the resolved vars.
+/// The returned `bool` is true when the hook installed an `updated_policy`.
 pub(crate) fn prompt_patch_hook(
     hooks: &dyn PolicyHooks,
     policy: PatchesPolicy,
@@ -1343,9 +964,7 @@ pub(crate) fn prompt_patch_hook(
     }
 }
 
-/// Invoke the lifecycle-hook-domain hook on a batch of projects whose
-/// hooks the policy couldn't decide. Same shape as
-/// [`prompt_var_hook`]; one decision per **project**, not per script.
+/// One decision per project, not per script.
 pub(crate) fn prompt_hook_hook(
     hooks: &dyn PolicyHooks,
     policy: crate::core::policy::HooksPolicy,
@@ -1369,12 +988,6 @@ pub(crate) fn prompt_hook_hook(
     }
 }
 
-/// Push, drop, or fail on a single [`Decision`].
-///
-/// Used by Pass 1 (categorizing every item) and by Pass 3's `UseRule`
-/// branch (re-checking after the hook mutated the policy). The caller
-/// supplies extractors for the `Denied` arm so the helper stays
-/// agnostic to whether items are vars or patches.
 pub(crate) fn apply_decision<T>(
     decision: Decision<T>,
     allowed: &mut Vec<T>,
@@ -1395,11 +1008,8 @@ pub(crate) fn apply_decision<T>(
     Ok(())
 }
 
-/// What the policy decided about one name.
-///
-/// The value-free half of [`Decision`]: a caller that has not resolved
-/// its values yet — or must not, until the policy has spoken — gets a
-/// verdict it can act on without handing anything to the gate.
+/// The value-free half of [`Decision`], for a caller that must not read a value before the policy
+/// has spoken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameVerdict {
     /// The policy permits this name.
@@ -1408,8 +1018,6 @@ pub enum NameVerdict {
     Ignored,
 }
 
-/// A bare name's provenance, for [`VarsPolicy::check`]. Carries no
-/// value: [`gate_names`] exists precisely so a caller need not have one.
 struct NameItem<'a> {
     source: &'a Source,
 }
@@ -1420,43 +1028,30 @@ impl Provenanced for NameItem<'_> {
     }
 }
 
-/// Drive the policy pass over a batch of `(name, source)` pairs and
-/// return one [`NameVerdict`] per input, in order, plus the policy as
-/// the hook may have amended it.
+/// Run the policy gate over `(name, source)` pairs and return one [`NameVerdict`] per input, in
+/// order, with the policy as the hook may have amended it.
 ///
-/// This is the gate itself — classify, refer what is undecided to
-/// `hooks`, apply what comes back — with values factored out.
-/// [`gate_vars`] is this function plus the value plumbing, and callers
-/// that must decide *before* reading a value (a task's `env_vars` are
-/// resolved out of the invoking user's shell, so reading an unapproved
-/// one defeats the gate) call this directly.
+/// [`gate_vars`] adds the value plumbing. Callers that must decide before reading a value call
+/// this directly, because a task's `env_vars` are read from the invoking user's shell and reading
+/// an unapproved one defeats the gate.
 ///
-/// `hooks` is `None` for user-only composition — all items are expected
-/// to auto-decide.
+/// `hooks` is `None` for user-only composition, where every item must auto-decide.
 ///
 /// # Errors
 ///
-/// - [`ComposeError::Denied`] — a `deny` rule matched. Returned from the
-///   first denial found, before any hook is consulted, so a forbidden
-///   name is never preceded by a prompt about its neighbours.
-/// - [`ComposeError::HookRequired`] — an item needed approval and there
-///   was no hook to ask.
-/// - [`ComposeError::Aborted`] — the hook cancelled.
-/// - [`ComposeError::HookContract`] — the hook returned the wrong number
-///   of decisions, or answered `UseRule` for an item the policy still
-///   cannot decide.
-///
-/// [`VarsPolicy::check`]: crate::core::policy::VarsPolicy::check
+/// - [`ComposeError::Denied`] when a `deny` rule matches. The first denial ends the batch before
+///   any hook runs.
+/// - [`ComposeError::HookRequired`] when an item needed approval and there was no hook.
+/// - [`ComposeError::Aborted`] when the hook cancelled.
+/// - [`ComposeError::HookContract`] when the hook returned the wrong number of decisions, or
+///   answered `UseRule` for an item the policy still cannot decide.
 pub fn gate_names(
     items: &[(&str, &Source)],
     mut policy: VarsPolicy,
     hooks: Option<&dyn PolicyHooks>,
 ) -> Result<(Vec<NameVerdict>, VarsPolicy), ComposeError> {
-    // A denial ends the batch where it is found, before any hook runs.
-    // `deny` is the emergency stop: an operator who has forbidden a name
-    // should not first be prompted about its neighbours, approve one,
-    // have that rule written to `user_policy.toml`, and only then be told
-    // the composition was never going to succeed.
+    // A denial ends the batch where it is found, before any hook runs, so an operator who has
+    // forbidden a name is not prompted about its neighbours first.
     let denied = |name: &str, source: &Source| ComposeError::Denied {
         what: name.to_owned(),
         from: source.clone(),
@@ -1467,10 +1062,8 @@ pub fn gate_names(
         Decision::Denied(_) => None,
     };
 
-    // Pass 1: categorize. An undecided item is seeded `Ignored` and
-    // queued; pass 3 overwrites every one of them. The placeholder is
-    // fail-closed on purpose — should a future edit ever leave one
-    // unwritten, the caller drops the name rather than carrying it.
+    // An undecided item is seeded `Ignored` and queued, and the apply step overwrites it. The
+    // placeholder fails closed: an unwritten one drops the name.
     let mut verdicts: Vec<NameVerdict> = Vec::with_capacity(items.len());
     let mut unapproved: Vec<usize> = Vec::new();
     for (i, (name, source)) in items.iter().enumerate() {
@@ -1494,7 +1087,6 @@ pub fn gate_names(
                 from: items[i].1.clone(),
             });
         };
-        // Pass 2: prompt.
         let view: Vec<Unapproved<'_, str>> = unapproved
             .iter()
             .map(|&i| Unapproved {
@@ -1504,7 +1096,6 @@ pub fn gate_names(
             .collect();
         let (decisions, new_policy) = prompt_var_hook(hooks, policy, &view)?;
         policy = new_policy;
-        // Pass 3: apply.
         for (&i, decision) in unapproved.iter().zip(decisions) {
             let (name, source) = items[i];
             verdicts[i] = match decision {
@@ -1529,22 +1120,13 @@ pub fn gate_names(
     Ok((verdicts, policy))
 }
 
-/// Drive the policy pass over a batch of vars.
-///
-/// `hooks` is `None` for user-only composition — all items are
-/// expected to auto-decide. Any item that reaches the `NeedsApproval`
-/// branch with no hook surfaces as [`ComposeError::HookRequired`].
 pub(crate) fn gate_vars(
     items: Vec<ProvenancedVar>,
     policy: VarsPolicy,
     hooks: Option<&dyn PolicyHooks>,
 ) -> Result<(Vec<SessionVar>, VarsPolicy), ComposeError> {
-    // Vars whose value doesn't pull from the user's environment
-    // (hardcoded literals, or `inherit-with-default` that fell back to
-    // the default) aren't a data-leak vector, so the allow/deny/ignore
-    // rules don't apply — they never reach the gate. The policy exists
-    // to gate user data crossing into the sandbox; there's no user data
-    // here.
+    // Vars that don't pull from the user's environment (literals, or `inherit-with-default` that
+    // fell back to the default) carry no user data, so they skip the gate.
     let gated: Vec<usize> = items
         .iter()
         .enumerate()
@@ -1552,7 +1134,6 @@ pub(crate) fn gate_vars(
         .map(|(i, _)| i)
         .collect();
 
-    // Scoped so the borrows of `items` end before it is consumed below.
     let (verdicts, policy) = {
         let pairs: Vec<(&str, &Source)> = gated
             .iter()
@@ -1566,13 +1147,11 @@ pub(crate) fn gate_vars(
         verdict_at[i] = Some(v);
     }
 
-    // Walked in input order, so the emitted list keeps the order the
-    // composer built it in — an ungated literal does not jump ahead of
-    // a gated var declared before it.
+    // Walked in input order so an ungated literal does not jump ahead of a gated var declared
+    // before it.
     let mut allowed: Vec<ProvenancedVar> = Vec::with_capacity(items.len());
     for (pv, verdict) in items.into_iter().zip(&verdict_at) {
         match verdict {
-            // Never gated: skipped the policy entirely.
             None | Some(NameVerdict::Allowed) => allowed.push(pv),
             Some(NameVerdict::Ignored) => {}
         }
@@ -1587,25 +1166,13 @@ pub(crate) fn gate_vars(
     ))
 }
 
-/// Expand every patch's raw source string against `gated_vars` and
-/// return the parallel list with `FileSet` sources. Fails fast on the
-/// first [`ExpandError`](crate::core::expansion::ExpandError); a partial
-/// expansion would let some patches reach the walker with their
-/// references intact, which silently matches wrong paths.
+/// Expand every patch's raw source string against `gated_vars` into a `FileSet` source.
 ///
-/// `anchors` carries the batch-wide `HOME` fallback and the directory
-/// the user's loadout files were read from; each patch a loadout
-/// declared expands `$LOADOUT_ROOT` against its own subdirectory of
-/// that (see [`PatchAnchors::loadout_root`]). A patch from a
-/// non-loadout source has no such anchor, so a `$LOADOUT_ROOT`
-/// reference there is an error rather than a path pointing at someone
-/// else's tree.
-///
-/// Per-patch `follow_symlinks` is resolved here: any `Some(v)` carried
-/// on the [`ProvenancedPatch`] wins; `None` inherits
-/// `default_follow_symlinks`. The resolved bool is stamped onto the
-/// emitted [`ExpandedProvenancedPatch`] so downstream code doesn't
-/// have to re-consult a sidecar map.
+/// Fails on the first [`ExpandError`](crate::core::expansion::ExpandError), because a partial
+/// expansion would let patches reach the walker with unexpanded references, which silently match
+/// wrong paths. `$LOADOUT_ROOT` expands against the patch's own loadout directory (see
+/// [`PatchAnchors::loadout_root`]). A patch from a non-loadout source has none, so the reference
+/// is an error. A patch's own `follow_symlinks` wins over `default_follow_symlinks`.
 pub(crate) fn expand_patch_sources(
     patches: Vec<ProvenancedPatch>,
     gated_vars: &[SessionVar],
@@ -1641,11 +1208,6 @@ pub(crate) fn expand_patch_sources(
         .collect()
 }
 
-/// Drive the policy pass over a batch of patches.
-///
-/// `hooks` is `None` for user-only composition — see [`gate_vars`].
-/// `anchors` is what the patterns expand against — see
-/// [`expand_patch_sources`].
 pub(crate) fn gate_patches(
     items: Vec<ProvenancedPatch>,
     mut policy: PatchesPolicy,
@@ -1657,27 +1219,18 @@ pub(crate) fn gate_patches(
     let name_of = |pf: &PatchFile| pf.user_facing().as_str().to_owned();
     let source_of = |pf: PatchFile| pf.provenance;
 
-    // Two policies in flight:
-    //   - `policy` (raw): handed to the hook, returned to the caller —
-    //     patterns retain their `~/` and `$VAR` form so the policy
-    //     round-trips through serialization.
-    //   - `expanded`: var-expanded copy used for the actual `check`
-    //     calls — patterns actually match the absolute paths the
-    //     walker yields. Re-derived whenever the hook updates the
-    //     policy.
+    // `policy` stays in raw `~/` and `$VAR` form because it goes to the hook and back to the
+    // caller. `expanded` is the var-expanded copy that `check` matches against the absolute paths
+    // the walker yields, and is re-derived when the hook updates the policy.
     //
-    // Expand the *policy* first so a malformed pattern (undefined
-    // `$VAR`, parent-dir traversal, etc.) surfaces before any
-    // filesystem work happens. Otherwise a costly walk could complete
-    // only to be discarded by a policy-expansion error the user has
-    // no IO context for.
+    // The policy is expanded before any filesystem work so a malformed pattern fails before a
+    // costly walk.
     let mut expanded = policy.expand_with(gated_vars, anchors.home)?;
 
     let expanded_patches =
         expand_patch_sources(items, gated_vars, anchors, options.follow_symlinks)?;
     let files = enumerate_patch_files(expanded_patches)?;
 
-    // Pass 1: categorize per file.
     let mut allowed: Vec<PatchFile> = Vec::new();
     let mut unapproved: Vec<PatchFile> = Vec::new();
     for pf in files {
@@ -1700,7 +1253,6 @@ pub(crate) fn gate_patches(
                 from: source_of(pf),
             });
         };
-        // Pass 2: prompt.
         let view: Vec<Unapproved<'_, camino::Utf8Path>> = unapproved
             .iter()
             .map(|pf| Unapproved {
@@ -1713,13 +1265,9 @@ pub(crate) fn gate_patches(
         if policy_updated {
             expanded = policy.expand_with(gated_vars, anchors.home)?;
         }
-        // Pass 3: apply.
         for (pf, decision) in unapproved.into_iter().zip(decisions) {
             match decision {
                 ItemDecision::AllowOnce => allowed.push(pf),
-                // `IgnoreOnce` — silent drop for this activation
-                // without a policy rule. Mirrors the var-side arm
-                // above.
                 ItemDecision::IgnoreOnce => {}
                 ItemDecision::UseRule => {
                     let link = pf
@@ -1747,11 +1295,8 @@ pub(crate) fn gate_patches(
         allowed
             .into_iter()
             .map(|pf| SessionPatch {
-                // `host_path` is the *canonical target* — that's where
-                // the content actually lives. `dest` is computed from
-                // the user-facing (link if distinct, target otherwise)
-                // path's relationship to the walk root, so the user's
-                // structural intent is preserved.
+                // `host_path` is the canonical target, where the content lives. `dest` follows the
+                // user-facing path (the link if distinct) relative to the walk root.
                 patch: ResolvedPatch::new(pf.target_path, pf.dest),
                 source: pf.provenance,
             })
@@ -1760,19 +1305,11 @@ pub(crate) fn gate_patches(
     ))
 }
 
-/// Compose a populated [`Contribution`] into a [`Composition`].
+/// Compose a populated [`Contribution`] into a [`Composition`] by applying the policy, any hook
+/// prompts and patch expansion.
 ///
-/// The shared core of both composers: applies the policy, drives any
-/// needed hook prompts (when `hooks` is `Some`), runs patch expansion
-/// against the resolved vars, and assembles the final structure.
-///
-/// `anchors` carries the `HOME` fallback and, for `$LOADOUT_ROOT`, the
-/// directory the loadouts were read from. Only the client composes
-/// loadouts, so the daemon side leaves that unset.
-///
-/// # Errors
-///
-/// See [`ComposeError`].
+/// `anchors` carries the `HOME` fallback and the loadouts directory for `$LOADOUT_ROOT`. Only the
+/// client composes loadouts, so the daemon side leaves the directory unset.
 pub(crate) fn compose_contribution(
     contribution: Contribution,
     expansion_vars: &[SessionVar],
@@ -1787,28 +1324,20 @@ pub(crate) fn compose_contribution(
         packages,
         lifecycle_hooks,
     } = contribution;
-    // The hooks policy passes straight through: this is the *loadout*
-    // composition, and a loadout's hooks are the user's own files. Only
-    // project-declared hooks face the gate, on the daemon-response path
-    // in `client::handler`.
+    // The hooks policy passes through: a loadout's hooks are the user's own files. Only
+    // project-declared hooks face the gate, on the daemon-response path in `client::handler`.
     let (vars_policy, patches_policy, hooks_policy) = policy.into_parts();
     let (gated_vars, vars_policy) = gate_vars(vars, vars_policy, hooks)?;
-    // Conflict detection runs post-gate so that the user's `ignore`
-    // policy can drop offending contributors before they're compared.
-    // See `Conflict` for the per-domain rules.
+    // Conflict detection runs post-gate so the `ignore` policy can drop contributors before they
+    // are compared.
     check_var_mismatches(gated_vars.iter(), |v| v.var().name(), |v| v.var().value())?;
-    // Patch sources and policy patterns expand against the resolved
-    // vars. Explicit `$VAR` references require an explicit
-    // `SessionVar` — no env fallback. The two exceptions come from
-    // `anchors` rather than the var set: the tilde prefix (`~/...`)
-    // falls back to its `home` if the loadout didn't declare a `HOME`
-    // var, and `$LOADOUT_ROOT` resolves under its `loadouts_dir`.
+    // Explicit `$VAR` references need a `SessionVar`, with no env fallback. The exceptions come
+    // from `anchors`: `~/...` falls back to `home` when no `HOME` var is declared, and
+    // `$LOADOUT_ROOT` resolves under `loadouts_dir`.
     //
-    // `expansion_vars` carries pre-gated vars from an outer scope
-    // (e.g. the client's wire contribution as seen by the daemon)
-    // so daemon-side patches can resolve `$VAR` / `~` against them.
-    // They precede locally-gated vars in the lookup so the
-    // user-side declaration wins on conflict.
+    // `expansion_vars` are pre-gated vars from an outer scope (the client's wire contribution as
+    // seen by the daemon). They precede the locally gated vars in the lookup so the user-side
+    // declaration wins on conflict.
     let combined_for_lookup: Vec<SessionVar> = expansion_vars
         .iter()
         .cloned()
@@ -1837,18 +1366,15 @@ pub(crate) fn compose_contribution(
         patches: gated_patches,
         packages,
         lifecycle_hooks,
-        // Orientation never passes through the gate: it is control-plane
-        // data the caller attaches outside the composition pipeline (see
+        // Orientation is control-plane data the caller attaches outside the gate (see
         // `UserComposer::with_orientation`).
         orientation: Orientation::default(),
     };
     Ok((composition, final_policy))
 }
 
-/// Output of [`contribution_to_pending`]: daemon-collected items in
-/// their wire shape, plus the daemon-side stash keyed by
-/// [`PendingId`] so [`resume_from_verdict`] can rehydrate provenance
-/// from the verdict.
+/// Daemon-collected items in wire shape, plus the stash keyed by [`PendingId`] that
+/// [`resume_from_verdict`] uses to rehydrate provenance.
 ///
 /// [`resume_from_verdict`]: crate::daemon::composer::resume_from_verdict
 #[derive(Debug, Clone, Default)]
@@ -1859,8 +1385,6 @@ pub(crate) struct PendingTransform {
     pub(crate) pending_hooks: BTreeMap<PendingId, ProvenancedHook>,
 }
 
-/// Wire-shaped pending payload — the subset of [`PendingTransform`]
-/// that crosses the RPC boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct WirePending {
     pub(crate) vars: Vec<WirePendingVar>,
@@ -1868,16 +1392,10 @@ pub(crate) struct WirePending {
     pub(crate) lifecycle_hooks: Vec<WirePendingHook>,
 }
 
-/// Convert daemon-collected vars, patches, and lifecycle hooks into
-/// their wire pending shape plus a per-item [`PendingId`] stash.
-/// Pure: no policy consulted, no env touched.
+/// Convert daemon-collected vars, patches, and lifecycle hooks into their wire pending shape plus
+/// a per-item [`PendingId`] stash. Pure: no policy consulted, no env touched.
 ///
-/// Ids are assigned by position within each domain; correlation is
-/// per `(domain, id)`.
-///
-/// # Panics
-///
-/// If a single domain holds more than `u32::MAX + 1` items.
+/// Ids are assigned by position within each domain.
 pub(crate) fn contribution_to_pending(
     vars: Vec<ProvenancedVar>,
     patches: Vec<ProvenancedPatch>,
@@ -1887,15 +1405,9 @@ pub(crate) fn contribution_to_pending(
     let mut wire_vars: Vec<WirePendingVar> = Vec::with_capacity(vars.len());
     for (i, pv) in vars.into_iter().enumerate() {
         let id = PendingId::new(u32::try_from(i).expect("pending var index fits in u32"));
-        // Ship the var's *original* spec, not the composer's resolved
-        // value: an inherited var (`Inherit`/`InheritWithDefault`) must
-        // be resolved by the client against the *user's* env, never the
-        // daemon's. Only `Specified` (a hardcoded literal) carries a
-        // real value here; the daemon composer resolves inherited vars
-        // against a deferring env (no host lookup), so its `value` for
-        // them is a discardable placeholder. `carries_user_data` is
-        // recomputed by the client after it resolves, so the bit shipped
-        // here is advisory only.
+        // Ship the original spec, not the resolved value: the client must resolve an inherited var
+        // against the user's env, never the daemon's, whose value for it is a discarded
+        // placeholder. The client recomputes `carries_user_data`, so the shipped bit is advisory.
         let carries_user_data = pv.var().carries_user_data();
         wire_vars.push(WirePendingVar {
             id,
@@ -1921,10 +1433,8 @@ pub(crate) fn contribution_to_pending(
         pending_patches.insert(id, pp);
     }
 
-    // Hooks are stashed by id like vars and patches, rather than
-    // shipped as a pass-through list. The daemon must be able to drop
-    // the ones the client refuses, and it can only do that if each hook
-    // has an id the verdict can name.
+    // Hooks are stashed by id like vars and patches so the daemon can drop the ones the client
+    // refuses.
     let mut pending_hooks: BTreeMap<PendingId, ProvenancedHook> = BTreeMap::new();
     let mut wire_hooks: Vec<WirePendingHook> = Vec::with_capacity(lifecycle_hooks.len());
     for (i, ph) in lifecycle_hooks.into_iter().enumerate() {
@@ -1948,10 +1458,6 @@ pub(crate) fn contribution_to_pending(
         pending_hooks,
     }
 }
-
-// =====================================================================
-// Tests
-// =====================================================================
 
 #[cfg(test)]
 mod tests;

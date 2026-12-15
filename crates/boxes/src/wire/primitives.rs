@@ -1,9 +1,5 @@
-//! Wire-form primitives for client/daemon RPC.
-//!
-//! These are JSON-shaped mirrors of the local domain types. They live
-//! in their own module — and have their own `serde` derives — so that
-//! the wire schema can evolve independently of the TOML wire forms
-//! used at config load. Nothing here uses `#[serde(untagged)]`.
+//! JSON-shaped wire mirrors of the local domain types, and the conversions into them.
+//! Nothing here uses `#[serde(untagged)]`.
 
 /// Origin of a contributed item. Mirrors [`crate::core::source::Source`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -29,17 +25,12 @@ pub enum WireSource {
 /// Orientation facts for the attached shell's first-prompt banner.
 /// Mirrors [`crate::core::compose::Orientation`].
 ///
-/// Control-plane data, deliberately NOT a session var: it rides the
-/// composition as a first-class field so user vars and user policy can
-/// never collide with it. The daemon seeds the banner env
-/// (`MINIMAL_LOADOUTS`) from it in the launcher baseline. Serde-defaulted
-/// end to end so peers that predate the field interop cleanly.
+/// Not a session var: it is its own composition field so user vars and user policy cannot
+/// collide with it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WireOrientation {
-    /// Human-readable display list of the active loadouts (comma-joined
-    /// names, or `none` when no loadout applies). Empty means "unknown" — a peer that
-    /// predates the field — and seeds nothing, leaving the banner
-    /// template's own `${MINIMAL_LOADOUTS:-…}` fallback to render.
+    /// Comma-joined active loadout names, or `none`. Empty means unknown and seeds nothing, so
+    /// the banner template's `${MINIMAL_LOADOUTS:-…}` fallback renders.
     #[serde(default)]
     pub loadouts_display: String,
 }
@@ -61,36 +52,22 @@ impl From<WireOrientation> for crate::core::compose::Orientation {
 }
 
 /// A fully-resolved variable: name and value as plain strings.
-///
-/// Mirrors [`crate::core::primitives::ResolvedVar`] in a form
-/// guaranteed to be JSON-serializable without reaching for any
-/// validating newtype.
+/// Mirrors [`crate::core::primitives::ResolvedVar`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WireResolvedVar {
     /// Variable name.
     pub name: String,
     /// Resolved value.
     pub value: String,
-    /// Whether the resolved value carries data pulled from the
-    /// caller's environment. Preserved across the wire so downstream
-    /// consumers (audit logs, telemetry, future secret-scrubbing
-    /// heuristics) can distinguish an env-derived value from a
-    /// hardcoded literal. Not a gate signal — the policy check ran
-    /// on the client before this ever hit the wire — so a peer that
-    /// omits the field defaults to `false`, matching the safer
-    /// assumption for provenance-tracking consumers (a literal
-    /// treated as a literal, rather than a literal spuriously tagged
-    /// as env-derived).
+    /// Whether the value carries data pulled from the caller's environment. Not a gate signal,
+    /// because the policy check already ran on the client. A peer that omits it gets `false`.
     #[serde(default)]
     pub carries_user_data: bool,
 }
 
-/// How a variable should resolve. Mirrors
-/// [`crate::core::primitives::VarValue`] but uses an explicitly tagged
-/// enum so JSON round-trips deterministically.
+/// How a variable should resolve. Mirrors [`crate::core::primitives::VarValue`].
 ///
-/// `Inherit` and `InheritWithDefault` are only meaningful before
-/// resolution — once the client has resolved a value, it ships as
+/// `Inherit` and `InheritWithDefault` only occur before resolution. A resolved value ships as
 /// `WireResolvedVar`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -150,9 +127,8 @@ fn default_hook_timeout_secs() -> u64 {
 /// A lifecycle hook script. Mirrors
 /// [`crate::core::lifecyclehook::HookScript`].
 ///
-/// `timeout_secs` is serde-defaulted so payloads from peers that predate
-/// the field deserialize cleanly. The domain conversion clamps it into
-/// range rather than rejecting, so a skewed peer can't fault a load.
+/// `timeout_secs` is serde-defaulted for peers that predate it. The domain conversion clamps it
+/// into range rather than rejecting it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireHookScript {
@@ -177,12 +153,8 @@ pub enum WireHookScript {
 /// A lifecycle hook. Mirrors
 /// [`crate::core::lifecyclehook::LifecycleHook`].
 ///
-/// Every field is serde-defaulted and skipped when unset, so this shape
-/// tolerates version skew in both directions: a peer that predates
-/// `description` / `on_attach` / `on_detach` simply omits them, and the
-/// removed `on_failure` sent by an older peer is ignored rather than
-/// faulting the message (unknown fields are not denied here — leniency is
-/// deliberate on the wire, unlike the config-file form).
+/// Every field is serde-defaulted and skipped when unset, and unknown fields are not denied, so
+/// peers on other versions interoperate.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WireLifecycleHook {
     /// Free-form description, carried so `min session hooks` can label
@@ -201,12 +173,8 @@ pub struct WireLifecycleHook {
     /// Run when a client detaches, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_detach: Option<WireHookScript>,
-    /// The removed `on_failure` transition, captured only so a v1
-    /// snapshot carrying one can be reported rather than silently
-    /// losing a script. Never written (it is skipped when unset, and
-    /// nothing sets it) and never converted into a
-    /// [`LifecycleHook`](crate::core::lifecyclehook::LifecycleHook) —
-    /// see that conversion for where the warning is logged.
+    /// Accepted from older peers only so it can be reported. Never written and never converted
+    /// into a [`LifecycleHook`](crate::core::lifecyclehook::LifecycleHook).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<WireHookScript>,
 }
@@ -269,14 +237,9 @@ pub struct WirePendingVar {
     pub spec: WireVarSpec,
     /// Where it came from.
     pub source: WireSource,
-    /// Whether the value the client will end up with was originally
-    /// pulled from a host environment lookup rather than a hardcoded
-    /// literal or a fallback default. Set by
-    /// `contribution_to_pending` on the daemon side from the
-    /// daemon-resolved `ResolvedVar::carries_user_data`; consumed by
-    /// the client's `classify_var` to decide whether the policy gate
-    /// applies. Defaults to `false` for wire messages emitted before
-    /// this field existed (backward-compatible).
+    /// Whether the value comes from a host environment lookup rather than a literal or a
+    /// fallback default. Decides whether the client's policy gate applies. Defaults to `false`
+    /// when absent.
     #[serde(default)]
     pub carries_user_data: bool,
 }
@@ -284,9 +247,7 @@ pub struct WirePendingVar {
 /// Daemon → Client: a lifecycle hook from the project that the client
 /// must run through the user's hooks policy before it may execute.
 ///
-/// Carries the hook itself so the client can show the user what it is
-/// being asked to approve — a prompt that named only the project would
-/// be asking for consent to code the user cannot see.
+/// Carries the hook itself so the client can show the user the code it is asked to approve.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WirePendingHook {
     /// Correlation id; the client echoes it back on the verdict.
@@ -316,14 +277,6 @@ pub struct WirePendingPatch {
     /// Where it came from.
     pub source: WireSource,
 }
-
-// ---------------------------------------------------------------------------
-// Domain → wire conversions.
-//
-// The wire schema is structurally separate from the local domain types
-// (so it can evolve independently), but the *content* is the same.
-// These `From` impls package a domain `Composition` into the wire form
-// the client ships to the daemon.
 
 impl From<crate::core::source::Source> for WireSource {
     fn from(s: crate::core::source::Source) -> Self {
@@ -423,10 +376,6 @@ impl From<crate::core::source::ProvenancedPackage> for WirePackageRef {
     }
 }
 
-// Wire → domain conversions live alongside each domain type — see
-// `core::primitives`, `core::source`, `core::lifecyclehook`, and
-// `core::compose`.
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,9 +441,6 @@ mod tests {
         assert_eq!(round_trip(&v), v);
     }
 
-    /// `carries_user_data` defaults to `false` on deserialization so
-    /// an older peer that omits the field doesn't fail to parse; a
-    /// value present in the wire round-trips verbatim.
     #[test]
     fn resolved_var_default_carries_user_data_is_false() {
         let raw = serde_json_lenient::json!({
@@ -556,8 +502,6 @@ mod tests {
         }
     }
 
-    /// A payload from a peer that predates `timeout_secs` deserializes to
-    /// the default rather than failing or landing on zero.
     #[test]
     fn hook_script_timeout_defaults_when_absent() {
         let raw = serde_json_lenient::json!({ "kind": "inline", "body": "echo hi" });
@@ -590,9 +534,6 @@ mod tests {
         assert_eq!(round_trip(&h), h);
     }
 
-    /// A message from a peer that still sends the removed `on_failure`
-    /// deserializes cleanly, dropping the field. Wire-level leniency is
-    /// deliberate: version skew must not fault a session.
     #[test]
     fn lifecycle_hook_ignores_legacy_on_failure() {
         let raw = serde_json_lenient::json!({
@@ -627,10 +568,6 @@ mod tests {
         assert_eq!(round_trip(&h), h);
     }
 
-    /// The domain → wire → domain trip preserves a non-default timeout.
-    /// Guards the seam that made `timeout` unusable under adjacent
-    /// tagging: a value that survives TOML but is dropped on the wire is
-    /// equally broken.
     #[test]
     fn timeout_survives_domain_wire_round_trip() {
         use crate::core::lifecyclehook::HookScript;
