@@ -533,10 +533,13 @@ impl Probe<'_> {
             let item = match item {
                 Ok(item) => item,
                 Err(e) => {
+                    let what = match (e.path(), e.io_error()) {
+                        (Some(path), Some(io)) => format!("`{}`: {io}", path.display()),
+                        _ => common::walk::error_text(&e),
+                    };
                     return Err(ProbeRefusal(format!(
-                        "A part of it cannot be read to check it against `[patches] deny`: {}. \
-                         Narrow the entry in the project's minimal.toml to the part you can read.",
-                        common::walk::error_text(&e)
+                        "A part of it cannot be read to check it against `[patches] deny`: {what}. \
+                         Narrow the entry in the project's minimal.toml to the part you can read."
                     )));
                 }
             };
@@ -1108,10 +1111,7 @@ mod tests {
         }
         let err = judged.unwrap_err().to_string();
         assert!(err.contains("cannot be read to check it"), "{err}");
-        assert!(
-            err.contains(&format!("IO error for operation on {locked}: ")),
-            "{err}"
-        );
+        assert!(err.contains(&format!("`{locked}`: ")), "{err}");
         assert!(err.contains("ermission denied"), "{err}");
     }
 
