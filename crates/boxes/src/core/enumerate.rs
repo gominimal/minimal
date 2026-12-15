@@ -699,7 +699,7 @@ mod tests {
     }
 
     // =================================================================
-    // Walk behaviour the walkdir 3 port must keep
+    // Symlink loops, dangling links and unreadable directories
     // =================================================================
 
     fn walked_glob(root: &Utf8PathBuf, follow_symlinks: bool) -> ExpandedProvenancedPatch {
