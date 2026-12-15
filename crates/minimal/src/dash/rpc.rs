@@ -1234,6 +1234,7 @@ fn put_picked_entry_with(
         mfile::spec::CreateVerb::Start,
         "The dashboard",
     )?;
+    let entry_declared = !picked_entry.implicit;
     let entry = picked_entry.name;
     // The form's mode acts as `--network`, so it would replace the entry's
     // `network.mode`. An entry whose declared mode differs is refused, and
@@ -1303,6 +1304,7 @@ fn put_picked_entry_with(
             dir: &dir,
             project_root: upload_root,
             entry: Some(&entry),
+            entry_declared,
             box_name: box_name.as_deref(),
             selected: &selected,
             global: picked.global.as_ref(),
@@ -2288,6 +2290,7 @@ mod tests {
                     dir: &root,
                     project_root: &root,
                     entry: options.entry.as_deref(),
+                    entry_declared: options.entry_declared,
                     box_name: options.box_name.as_deref(),
                     selected: &crate::SelectedLoadouts::default(),
                     global: None,
@@ -2567,6 +2570,7 @@ mod tests {
                 dir: &root,
                 project_root: &root,
                 entry: options.entry.as_deref(),
+                entry_declared: options.entry_declared,
                 box_name: options.box_name.as_deref(),
                 selected: &crate::SelectedLoadouts::default(),
                 global: Some(&global),

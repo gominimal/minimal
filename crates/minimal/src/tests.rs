@@ -447,12 +447,13 @@ fn every_create_session_asserts_the_daemon_build() {
             // A unit test's request, never sent: it checks what a create
             // prints once its box exists.
             "cmd/boxes/create.rs::create_notices = asserts nothing",
+            "cmd/boxes/create.rs::create_notices_are_best_effort = asserts nothing",
             // A unit test's request, never sent: it checks that the client
             // digest of a spec with secrets equals the daemon's.
             "cmd/boxes/create.rs::create_stores_a_client_digest_equal_to_the_daemon_digest = asserts nothing",
             // A test helper's request, never sent: it reads what an entry
             // puts on its create request.
-            "cmd/boxes/create.rs::entry_request = asserts nothing",
+            "cmd/boxes/create.rs::entry_request_with = asserts nothing",
             // A unit test's request, never sent: it checks the creation key
             // a fresh-instance grant box registers under (BEP-082).
             "cmd/boxes/create.rs::fresh_instance_grant_box_registers_under_a_creation_key = asserts nothing",
@@ -4303,6 +4304,7 @@ fn task_create(
             dir: root,
             project_root: root,
             entry: options.entry.as_deref(),
+            entry_declared: options.entry_declared,
             box_name: options.box_name.as_deref(),
             selected: &crate::SelectedLoadouts::default(),
             global: None,
@@ -36468,6 +36470,7 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
                 dir: root,
                 project_root: root,
                 entry: options.entry.as_deref(),
+                entry_declared: options.entry_declared,
                 box_name: options.box_name.as_deref(),
                 selected: &crate::SelectedLoadouts::default(),
                 global: None,
@@ -36514,6 +36517,7 @@ fn a_run_takes_the_variables_and_hooks_of_its_layers() {
             dir: root,
             project_root: root,
             entry: options.entry.as_deref(),
+            entry_declared: options.entry_declared,
             box_name: options.box_name.as_deref(),
             selected: &crate::SelectedLoadouts::default(),
             global: None,
@@ -36551,6 +36555,7 @@ fn a_run_takes_the_variables_and_hooks_of_its_layers() {
             dir: root,
             project_root: root,
             entry: Some("dev"),
+            entry_declared: true,
             box_name: None,
             selected: &crate::SelectedLoadouts::default(),
             global: None,
