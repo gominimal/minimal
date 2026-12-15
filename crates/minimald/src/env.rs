@@ -3463,6 +3463,8 @@ struct HangupStop {
 #[derive(Default)]
 struct HangupState {
     hung_up: bool,
+    /// The run's containers were sent SIGKILL, and one was reached.
+    killed: bool,
     next: u64,
     /// The containers of the run's live invocations, each under the key
     /// its spawn guard removes it by.
@@ -3545,11 +3547,19 @@ impl HangupStop {
         })
     }
 
+    /// Whether the hang-up's SIGKILL reached a container of the run.
+    fn killed(&self) -> bool {
+        self.state().killed
+    }
+
     /// Marks the helper as gone and sends `signal` to the run's containers.
     fn signal(&self, task_name: &str, signal: i32) {
         let mut state = self.state();
         state.hung_up = true;
         let reached: usize = state.containers.iter().map(|(_, c)| c.signal(signal)).sum();
+        if signal == libc::SIGKILL && reached > 0 {
+            state.killed = true;
+        }
         tracing::info!(
             task = %task_name,
             signal_number = signal,
@@ -3842,8 +3852,17 @@ async fn relay_task_boxes<B: TaskBoxes>(
         let (launching, telemetry, status) = ended.map_err(|e| waiting(&e))?;
         let status = status.map_err(|e| waiting(&e))?;
         telemetry.supervisor_exit(status, reading == boxplan::status::Launch::Started);
-        let exit =
-            crate::box_runtime::boxlaunch_exit(status, reading, launching.first_exit(), &program);
+        // A box the hang-up's SIGKILL ended is accounted for as the kill it
+        // was, whichever of its processes the signal reached first.
+        let exit = if hangup_stop.killed() {
+            crate::box_runtime::ExitReason {
+                code: sandbox::launch_run::LAUNCH_FAILURE_CODE,
+                exit_code: None,
+                reason: "container received signal SIGKILL".to_owned(),
+            }
+        } else {
+            crate::box_runtime::boxlaunch_exit(status, reading, launching.first_exit(), &program)
+        };
         if exit.code != 0 {
             return Err(Error::Execution {
                 idx,
@@ -8234,8 +8253,9 @@ exit $rc
                 Err(Error::Execution {
                     idx: 0,
                     code: 125,
+                    ref reason,
                     ..
-                })
+                }) if reason == "container received signal SIGKILL"
             ),
             "{result:?}"
         );
