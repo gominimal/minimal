@@ -313,7 +313,6 @@ every session entry, and the entry's own keys apply after them.
 description = "The web app, with its database client"
 packages = ["nodejs", "postgresql-client"]
 lifetime = "until_stopped"
-timeout = "8h"
 network = { mode = "own_ip", egress = { allow_dns_hosts = ["registry.npmjs.org"] } }
 file_exports = ["coverage/report.html"]
 
