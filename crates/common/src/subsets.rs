@@ -1,8 +1,6 @@
 use crate::SpecHash;
 
-/// Exact summary of a subset.
-///
-/// A subset is a subset of the build artifacts from other builds, bundled together.
+/// Exact summary of a subset, which bundles build artifacts from other builds.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct SubsetSpec {
     /// inner MUST be sorted: by spec hash, then by output name.

@@ -92,9 +92,9 @@ pub(crate) struct DnsGate {
     window: Duration,
     /// [`FLOW_IDLE_CAP`] in production, shrinkable in tests.
     flow_idle_cap: Duration,
-    /// The box's switch IP: the `switch_addr` and `session_id` of log lines and the limiter's key.
+    /// The box's switch IP: the `switch_addr` and `box_id` of log lines and the limiter's key.
     label: String,
-    /// The session's limiter, shared with the frame-drop warnings. Drops key their rate limit by rule alone, this
+    /// The box's limiter, shared with the frame-drop warnings. Drops key their rate limit by rule alone, this
     /// gate's refusals by rule and name ([`PolicyWarnLimiter::warn_dns_refusal`]). The refusal warning for an
     /// unmatched name does not use it.
     limiter: Arc<PolicyWarnLimiter>,

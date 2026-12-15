@@ -84,7 +84,7 @@ The `Ready` path also writes `Materializing` and needs the same finalize.
   deletes every `Pending` and `Materializing` record
   (`reap_unresumable_records`). Finalize refuses a `Materializing` box whose
   actor holds no composition.
-- Attach refuses a box that is not `Active` (`AttachError::SessionPending`).
+- Attach refuses a box that is not `Active` (`AttachError::BoxPending`).
   `FinalizeSession` on an `Active` box succeeds and does nothing, so a client
   can retry it.
 - Conflicts are checked after the gate, so an `ignore` rule can drop one

@@ -2,7 +2,7 @@
 //!
 //! Serves the `DiagBundleTarZst` streaming subsystem: reads one JSON
 //! [`DiagBundleRequest`], then streams back a zstd-compressed tar of the
-//! daemon's own view — logs, state listings, session records (redacted),
+//! daemon's own view — logs, state listings, box records (redacted),
 //! process/network/disk state. Served identically by the native Linux daemon
 //! and the in-VM pid-1 instance; `meta.json` says which one answered.
 //!
@@ -53,7 +53,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024 * 1024;
 /// Ceiling on a single session file read into memory (`index.json`, a
 /// `record.json`). Both are daemon-written JSON — a record is a few kilobytes
-/// and the index scales with the session count — so this is orders of
+/// and the index scales with the box count — so this is orders of
 /// magnitude of headroom, and its job is only to keep a file the daemon did
 /// not write and cannot bound from becoming an allocation it cannot survive.
 const MAX_SESSION_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -364,7 +364,7 @@ async fn build_bundle(
         )
     );
     // The box zone's table: every live `*.min.internal` name with the address
-    // it answers at on the host and the session that owns it — the names this
+    // it answers at on the host and the box that owns it — the names this
     // daemon holds, beside the interfaces and routes they ride.
     #[cfg(target_os = "linux")]
     collect_step!(w, "net.zone", zone_table(&mut w, s));
@@ -640,14 +640,14 @@ async fn sessions<W: BundleSink>(
     state_dir: &Path,
 ) -> Result<(), anyhow::Error> {
     let sessions_dir = state_dir.join("sessions");
-    // The index maps short directory names to session UUIDs — no user data, so
+    // The index maps short directory names to box UUIDs — no user data, so
     // it travels verbatim.
     match read_session_file(&sessions_dir.join("index.json")).await {
         Ok(Some(bytes)) => {
             w.add_bytes("sessions/index.json", &bytes, Redaction::None)
                 .await?
         }
-        // A missing index doesn't mean we can skip the walk: orphan session
+        // A missing index doesn't mean we can skip the walk: orphan box
         // records may still exist (e.g., an interrupted write), so note the
         // missing file and continue to the directory enumeration.
         Ok(None) => w.skip("sessions/index.json", "not present"),
@@ -758,7 +758,7 @@ async fn sessions<W: BundleSink>(
     Ok(())
 }
 
-/// The local decision log's tail (NET-046), beside the session records: one
+/// The local decision log's tail (NET-046), beside the box records: one
 /// line per dynamic ingress decision this daemon made, naming the box, the
 /// port, the decision the box's setting made, who decided it, and the
 /// outcome. Its absence is a fresh daemon that has decided nothing — the same
@@ -807,7 +807,7 @@ async fn audit<W: BundleSink>(
 /// everything else — over the cap, a symlink, a directory, an I/O error — is an
 /// `Err` the caller turns into a manifest note.
 ///
-/// Session records are the one place this collector reads a whole file into
+/// Box records are the one place this collector reads a whole file into
 /// memory, and `add_file_tail`'s discipline does not apply: a record has to
 /// arrive complete to be parsed and redacted, so it cannot be tail-capped. The
 /// cap is therefore a refusal rather than a truncation — the daemon is
@@ -1031,7 +1031,7 @@ async fn gvproxy_probe<W: BundleSink>(w: &mut BundleWriter<W>) -> Result<(), any
 /// every live `*.min.internal` name, the A address it answers at on the host
 /// (`null` when the name is held at an address the host may not be told, so
 /// the table says the box exists without claiming it is published there), and
-/// the session that owns it. Read from the same shared registry the answerer
+/// the box that owns it. Read from the same shared registry the answerer
 /// and the routing proxies serve — a dump and a lookup can never disagree.
 ///
 /// The node's own addresses travel empty today (see
@@ -1041,7 +1041,7 @@ async fn zone_table<W: BundleSink>(
     w: &mut BundleWriter<W>,
     s: &ServerStateHandle,
 ) -> Result<(), anyhow::Error> {
-    let hostnames = s.sessions_manager().await.hostnames();
+    let hostnames = s.box_manager().await.hostnames();
     // Poison recovery matches the answerer's and the proxies' reads of the
     // same lock: silently reporting nothing would hide every live box.
     let rows = match hostnames.read() {
@@ -1347,22 +1347,22 @@ mod tests {
 
     /// The bundle carries the box zone's table (NET-006's "which names does
     /// this daemon hold"): every live name with the address it answers at on
-    /// the host and the session that owns it, read from the same shared
+    /// the host and the box that owns it, read from the same shared
     /// registry the answerer and the routing proxies serve.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn diag_bundle_carries_the_box_zone_table() {
-        use boxes::SessionId;
+        use boxes::BoxId;
 
         let server = TestServer::new().await;
         server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
             .hostnames()
             .write()
             .expect("registry lock")
-            .register_host_net(SessionId::nil(), "web");
+            .register_host_net(BoxId::nil(), "web");
 
         let files = fetch_bundle(&server).await;
         let zone: serde_json_lenient::Value =
@@ -1626,11 +1626,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn diag_bundle_redacts_session_records() {
+    async fn diag_bundle_redacts_box_records() {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-test", "/tmp").await;
+            crate::test_harness::create_configured_box(&mut client, "diag-test", "/tmp").await;
         }
         let files = fetch_bundle(&server).await;
 
@@ -1650,8 +1650,7 @@ mod tests {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-events", "/tmp")
-                .await;
+            crate::test_harness::create_configured_box(&mut client, "diag-events", "/tmp").await;
         }
         let files = fetch_bundle(&server).await;
 
@@ -1676,8 +1675,7 @@ mod tests {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-redact", "/tmp")
-                .await;
+            crate::test_harness::create_configured_box(&mut client, "diag-redact", "/tmp").await;
         }
         let state_dir = server.state.minimal_state_dir().await;
         let sessions_dir = state_dir.as_utf8_path().as_std_path().join("sessions");
@@ -1740,7 +1738,7 @@ mod tests {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-argv", "/tmp").await;
+            crate::test_harness::create_configured_box(&mut client, "diag-argv", "/tmp").await;
         }
         let state_dir = server.state.minimal_state_dir().await;
         let sessions_dir = state_dir.as_utf8_path().as_std_path().join("sessions");
@@ -1877,8 +1875,7 @@ mod tests {
         let server = TestServer::new().await;
         {
             let mut client = server.connect().await;
-            crate::test_harness::create_configured_session(&mut client, "diag-capped", "/tmp")
-                .await;
+            crate::test_harness::create_configured_box(&mut client, "diag-capped", "/tmp").await;
         }
         let state_dir = server.state.minimal_state_dir().await;
         let sessions_dir = state_dir.as_utf8_path().as_std_path().join("sessions");
@@ -2107,7 +2104,7 @@ mod tests {
     /// allocation: it cannot be tail-capped (a record must arrive whole to be
     /// redacted), so the bound is a refusal.
     #[tokio::test]
-    async fn an_oversized_session_record_is_refused_not_buffered() {
+    async fn an_oversized_box_record_is_refused_not_buffered() {
         let server = TestServer::new().await;
         let state_dir = server.state.minimal_state_dir().await;
         let sessions_dir = state_dir.as_utf8_path().as_std_path().join("sessions");
@@ -2137,7 +2134,7 @@ mod tests {
     /// cannot steer an unrelated daemon-readable file into the bundle.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_symlinked_session_record_is_refused() {
+    async fn a_symlinked_box_record_is_refused() {
         /// Distinctive enough that finding it anywhere in the archive is
         /// proof the target was read, not a coincidence.
         const MARKER: &str = "symlink-target-must-not-travel";
