@@ -29,6 +29,8 @@ minimald-bin := justfile_directory() / "target/debug/minimald"
 min-bin      := justfile_directory() / "target/debug/min"
 # State dir for the host-native minimald that `just up` runs on Linux.
 native-dir   := scratch / "native-state"
+# Home of the macOS `just shell`: its XDG dirs and the bin dir that leads PATH.
+dev-home     := scratch / "dev-home"
 
 # The workspace doesn't compile natively on macOS (minimald/lcache/mctx are
 # Linux-only): scope to the darwin-capable crates there; `just test-cross`
@@ -374,7 +376,124 @@ env:
       MINVMD_READY_TIMEOUT_SECS "$MINVMD_READY_TIMEOUT_SECS" \
       MINIMAL_SPAWN_TIMEOUT_SECS "$MINIMAL_SPAWN_TIMEOUT_SECS"
 
+# On macOS the shell behaves as if this checkout's debug build were the
+# installed Minimal, and reads nothing of the installed one:
+#
+# - .scratch/dev-home/bin leads PATH. It holds a wrapper for every program
+#   name the installer puts in ~/.local/bin: min, git-remote-min (the same
+#   binary under another name), minvmd and bep, plus a link for gvproxy-min.
+#   MINVMD_BEP_BIN and MINVMD_GVPROXY_BIN name the dev bep and gvproxy outright.
+# - Each wrapper sets XDG_STATE_HOME, XDG_CONFIG_HOME and XDG_DATA_HOME before
+#   it runs the dev build, so `min` dials its own minvmd socket and reads its
+#   own config.toml, loadouts and install records. Only Minimal's programs see
+#   them: the shell keeps its own, so fish, git and the rest keep their config
+#   and history. (On macOS the cache dir is ~/Library/Caches/minimal whatever
+#   XDG says; only `min dirs` prints it.)
+# - The programs `min` starts on the host (git, ssh, an editor) do see the
+#   dev XDG dirs, so those dirs link to every entry of the real ones except
+#   minimal's own: git still finds ~/.config/git.
+# - The state dir is ~/.local/state/mdev-<hash of this checkout's path>, not
+#   under .scratch: minvmd's sockets live in it, and macOS limits a unix
+#   socket path to 103 bytes. MINIMAL_DEV_STATE_HOME overrides it, and
+#   .scratch/dev-home/xdg/state links to it.
+# - Shell startup files can move ~/.local/bin back in front of the PATH they
+#   inherit (fish's fish_user_paths does), so the dev dir is put back in front
+#   after them: fish through -C, zsh through a ZDOTDIR that sources the user's
+#   own files first, bash through --rcfile.
+#
+# The login keychain is shared: `min secret` reads and writes the same
+# dev.minimal.secret items as the installed `min`. The macOS name-resolver
+# services that `min` installs are one per machine; don't install them here.
+#
+# The initramfs is rebuilt each time, as `just up` does: through `cross` when
+# Docker answers, else through zig (`initramfs-nodocker`). A VM already
+# running keeps the guest it booted: `minvmd stop` in the shell, then any
+# `min` command boots the new one. Don't use `just stop`, `just down` or
+# `just status` here: they run minvmd without the wrapper's XDG dirs, so they
+# reach the installed VM.
+#
+# Subshell where this checkout's build stands in for the installed Minimal (exit to leave).
+[macos]
+shell: artifacts gvproxy minvmd-build minimal-cli
+    #!/usr/bin/env sh
+    set -eu
+    # The guest minimald must come from this build too, or `min` refuses it.
+    if docker info >/dev/null 2>&1; then
+      "{{just_executable()}}" initramfs
+    else
+      "{{just_executable()}}" initramfs-nodocker
+    fi
+    home="{{dev-home}}"
+    hash=$(printf '%s' "{{justfile_directory()}}" | shasum | cut -c1-8)
+    state="${MINIMAL_DEV_STATE_HOME:-$HOME/.local/state/mdev-$hash}"
+    sock="$state/minimal/providers/local-minvmd0/guest-telemetry.sock"
+    if [ "${#sock}" -gt 103 ]; then
+      echo "The dev state dir $state is too long: minvmd's socket paths in it would pass the 103-byte limit macOS sets. Set MINIMAL_DEV_STATE_HOME to a shorter dir, then run \`just shell\` again." >&2
+      exit 1
+    fi
+    config="$home/xdg/config"
+    data="$home/xdg/data"
+    mkdir -p "$home/bin" "$home/libexec" "$home/zsh" "$state" "$config" "$data"
+    ln -sfn "$state" "$home/xdg/state"
+    # Link every entry of a real XDG dir into its dev twin, except Minimal's own.
+    mirror() {
+      for entry in "$1"/* "$1"/.[!.]*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name=$(basename "$entry")
+        case "$name" in minimal|mdev-*) continue ;; esac
+        ln -sfn "$entry" "$2/$name"
+      done
+    }
+    mirror "${XDG_STATE_HOME:-$HOME/.local/state}" "$state"
+    mirror "${XDG_CONFIG_HOME:-$HOME/.config}" "$config"
+    mirror "${XDG_DATA_HOME:-$HOME/.local/share}" "$data"
+    # git runs a helper by its name, and `min` acts as one when called by it.
+    ln -sf "{{min-bin}}" "$home/libexec/git-remote-min"
+    wrap() {
+      printf '%s\n' '#!/bin/sh' \
+        "export XDG_STATE_HOME=\"$state\" XDG_CONFIG_HOME=\"$config\" XDG_DATA_HOME=\"$data\"" \
+        "exec \"$2\" \"\$@\"" > "$home/bin/$1"
+      chmod +x "$home/bin/$1"
+    }
+    wrap min "{{min-bin}}"
+    wrap git-remote-min "$home/libexec/git-remote-min"
+    wrap minvmd "{{minvmd-bin}}"
+    wrap bep "{{minvmd-dir}}/bep"
+    ln -sf "{{gvproxy}}" "$home/bin/gvproxy-min"
+    export MINVMD_BEP_BIN="{{minvmd-dir}}/bep" MINVMD_GVPROXY_BIN="{{gvproxy}}"
+    dev_path="$home/bin"
+    export MINIMAL_DEV_PATH="$dev_path" PATH="$dev_path:$PATH"
+    echo "minimal dev shell: this checkout's min, minvmd and bep, state in $state (exit to leave)"
+    sh="${SHELL:-sh}"
+    case "$(basename "$sh")" in
+      fish)
+        exec "$sh" -C 'set -gx PATH (string split : $MINIMAL_DEV_PATH) $PATH' ;;
+      zsh)
+        orig="${ZDOTDIR:-$HOME}"
+        printf '%s\n' \
+          "[ -f \"$orig/.zshenv\" ] && . \"$orig/.zshenv\"" \
+          > "$home/zsh/.zshenv"
+        printf '%s\n' \
+          "[ -f \"$orig/.zprofile\" ] && . \"$orig/.zprofile\"" \
+          > "$home/zsh/.zprofile"
+        printf '%s\n' \
+          "[ -f \"$orig/.zshrc\" ] && . \"$orig/.zshrc\"" \
+          'export PATH="$MINIMAL_DEV_PATH:$PATH"' \
+          "ZDOTDIR=\"$orig\"" \
+          > "$home/zsh/.zshrc"
+        ZDOTDIR="$home/zsh" exec "$sh" ;;
+      bash)
+        printf '%s\n' \
+          '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"' \
+          'export PATH="$MINIMAL_DEV_PATH:$PATH"' \
+          > "$home/bashrc"
+        exec "$sh" --rcfile "$home/bashrc" ;;
+      *)
+        exec "$sh" ;;
+    esac
+
 # Subshell with the dev env loaded (exit to leave).
+[linux]
 shell:
     @echo "minimal dev shell: target/debug on PATH, MINVMD_* set (exit to leave)"
     @MINVMD_GVPROXY_BIN="{{gvproxy}}" "${SHELL:-sh}"
