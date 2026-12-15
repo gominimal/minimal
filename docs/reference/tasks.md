@@ -25,7 +25,7 @@ _Optional_
 installs in the task's box, beside the packages of the stack.
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 packages = ["python"] # Additionally install python
 ```
 
@@ -34,14 +34,14 @@ packages = ["python"] # Additionally install python
 `exec` is the command that the task runs. Write it as one string:
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 exec = "pnpm build"
 ```
 
 or as a program and its list of arguments:
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 exec = ["pnpm", "build"]
 ```
 
@@ -52,7 +52,7 @@ as `/bin/pnpm`.
 `bash` is a bash command that the task runs.
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 bash = "echo \"hello\" > hello.txt"
 ```
 
@@ -94,7 +94,7 @@ through, escape it as `%{"%"}{`:
 
 ```toml
 # Fails: `%{http_code}` is read as interpolation of an undefined `http_code`.
-[tasks.probe_broken]
+[tasks.probe-broken]
 exec = 'curl -s -o /dev/null -w "%{http_code}" https://example.com'
 
 # Works: `%{"%"}{` yields a literal `%{`.
@@ -166,7 +166,7 @@ _Optional_
 name in [`mip status`](./cli-mip.md).
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 description = "Run the dev server with hot reload"
 ```
 
@@ -178,7 +178,7 @@ _Optional_
 `state_key` controls caching of build artifacts and files between runs.
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 state_key = "dev" # Cache build artifacts under 'dev'
 ```
 
@@ -230,7 +230,7 @@ also takes the `env_vars` of `[defaults]`, of `[defaults.<type>]` and of the
 `defaults` of its type, by name, and the task's own value wins:
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 env_vars.CC = "gcc"
 env_vars.AWS_PROJECT = "zest"
 ```
@@ -239,7 +239,7 @@ Environment variables can also inherit their value from the parent process. To d
 declare the variable with the value `{ inherit = true }`:
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 env_vars.TOKEN = { inherit = true }
 ```
 
@@ -355,7 +355,7 @@ _Optional. `patches` is an alias of the canonical `patch` key; both parse_
 `patches` maps files and directories into the task's box.
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 patches.dir."~/.claude" = "read-write"
 patches.file."~/.claude.json" = "read-write"
 ```
@@ -406,7 +406,7 @@ _Optional, Default `false`_
 root.
 
 ```toml
-[tasks.my_task]
+[tasks.my-task]
 inherit_cwd = true
 ```
 
@@ -488,7 +488,7 @@ Where the task runs sets its network mode:
   task has that box's network and mode.
 
 ```toml
-[tasks.offline_check]
+[tasks.offline-check]
 exec = ["cargo", "test", "--offline"]
 network.mode = "none"
 ```
