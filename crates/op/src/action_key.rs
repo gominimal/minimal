@@ -269,7 +269,8 @@ mod tests {
     #[test]
     fn every_field_changes_the_key() {
         let base = manifest().action_key().unwrap();
-        let changes: [(&str, fn(&mut BoxManifest)); 10] = [
+        type Change = (&'static str, fn(&mut BoxManifest));
+        let changes: [Change; 10] = [
             ("epoch", |m| m.key_epoch += 1),
             ("arch", |m| m.arch = "arm64/linux".into()),
             ("own digest", |m| m.own_digest = Some("bb".repeat(32))),
