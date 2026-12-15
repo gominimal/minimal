@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -421,6 +421,85 @@ fn launch_error(e: io::Error) -> Error {
 }
 
 impl<C: Channel> Sandbox<C> {
+    /// The launcher this sandbox's boxes go to.
+    #[must_use]
+    pub fn box_launcher(&self) -> crate::config::BoxLauncherChoice {
+        self.config.launcher
+    }
+
+    /// Runs one invocation in a box the box launcher starts, on this
+    /// process's own standard streams, and gives the account of its end
+    /// ([`launch_end`]). The program is the leader of a session of its own
+    /// with no controlling terminal, whatever the streams are; it ends with
+    /// this process. A sandbox with no id slot takes one of the process's
+    /// ([`crate::config::take_id_slot`]).
+    ///
+    /// # Errors
+    ///
+    /// The plan or the launch failed, or the launcher does not launch this
+    /// box as hakoniwa does ([`ExecutionError::LaunchRefused`]).
+    pub async fn run_launched_inheriting(
+        &mut self,
+        invocation: &Invocation,
+    ) -> Result<LaunchEnd, Error> {
+        if self.config.id_slot.is_none() {
+            self.config.id_slot = crate::config::take_id_slot();
+        }
+        let own = |stream: BorrowedFd<'_>| {
+            stream
+                .try_clone_to_owned()
+                .map_err(|e| Error::IO("duplicating a standard stream", PathBuf::new(), e))
+        };
+        let streams = BoxStreams::Given {
+            input: own(io::stdin().as_fd())?,
+            output: own(io::stdout().as_fd())?,
+            error: own(io::stderr().as_fd())?,
+        };
+        let planned = self.plan_launch().await?;
+        let planned_box = self
+            .boxlaunch_spec_attaching(
+                &planned,
+                &invocation.executable,
+                &invocation.args,
+                &invocation.envs,
+                None,
+                streams,
+            )
+            .map_err(plan_error)?;
+        let program = planned_box
+            .argv()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| invocation.executable.clone());
+        let Started {
+            planned_box: _held_for_the_box,
+            mut launching,
+            reading,
+            telemetry,
+            net_guard,
+            at_gate: _,
+        } = start_box(planned_box, planned, |_| Ok(()), Program::Started)
+            .await
+            .map_err(launch_error)?;
+        let waited = spawn_blocking(move || {
+            let status = launching.wait();
+            (launching, status)
+        })
+        .await;
+        if let Some(guard) = net_guard {
+            guard.teardown().await;
+        }
+        let (launching, status) = waited.map_err(|e| launch_error(io::Error::other(e)))?;
+        let status = status.map_err(|e| Error::IO("waiting for the box", PathBuf::new(), e))?;
+        telemetry.supervisor_exit(status, reading == Launch::Started);
+        Ok(launch_end(
+            status,
+            reading,
+            launching.first_exit(),
+            &program,
+        ))
+    }
+
     /// [`Sandbox::run_with_cancel`], with each invocation in a box the box
     /// launcher starts: one plan, launch and attach per invocation, the
     /// output to the sandbox's files and the writers, and the first
