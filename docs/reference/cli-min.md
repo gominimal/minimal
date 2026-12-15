@@ -510,8 +510,9 @@ A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
 `task` or a `[box_types]` type that extends `task`. A `[boxes.<name>]` entry of
 the type `box` is no task: the command refuses it with exit code 4, and names
 `min box run <name>` when that command fits the entry. The command refuses an
-entry with a terminal, without an action key, or whose `lifetime` is
-`until_stopped` with exit code 2, as on [`box run`](#box-run). The box takes the
+entry without an action key with exit code 3. It refuses an entry with a
+terminal, or whose `lifetime` is `until_stopped`, with exit code 2, as on
+[`box run`](#box-run). The box takes the
 `packages` of the `defaults` of the entry's type and of each type it
 extends. The box applies every `network` key of the entry, of
 `[defaults.<type>]`, of `[defaults]` and of the `defaults` of those types,
