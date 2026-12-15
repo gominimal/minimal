@@ -533,8 +533,6 @@ pub struct Session {
     /// declaration order (concatenated with any hooks from the
     /// client's loadout).
     pub lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
-    /// `[session.network]`: the box's network settings this file owns.
-    pub network: Option<SessionNetwork>,
     /// `[session.secrets.<VAR>]`: the credential grants, by the environment
     /// variable each one lands in. A project cannot set
     /// `acknowledge_full_breadth_unenrolled` here: the reader ignores it with
@@ -542,7 +540,10 @@ pub struct Session {
     /// breadth (BEP-057).
     pub secrets: boxes::core::bep::SecretGrants,
 
-    /// Any fields which are not understood by this version of minimal.
+    /// Any fields which are not understood by this version of minimal, and
+    /// the box settings that only the expansion reads, such as `network`.
+    /// The load checks a `network` table here as the expansion checks an
+    /// entry's, and leaves it raw for the expansion to merge.
     pub extra: HashMap<String, toml::Value>,
 }
 
@@ -560,8 +561,6 @@ struct SessionTable {
     patches: boxes::core::primitives::Patches,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    network: Option<SessionNetwork>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -600,7 +599,6 @@ impl From<SessionTable> for Session {
             vars_lenient,
             patches: table.patches,
             lifecycle_hooks: table.lifecycle_hooks,
-            network: table.network,
             secrets: table.secrets,
             extra: table.extra,
         }
@@ -623,13 +621,13 @@ impl From<Session> for SessionTable {
             env_vars,
             patches: session.patches,
             lifecycle_hooks: session.lifecycle_hooks,
-            network: session.network,
             secrets: session.secrets,
             extra: session.extra,
         }
     }
 }
 
+<<<<<<< HEAD
 /// The `[session.network]` table: the UDP 443 stance and the Box Egress
 /// Proxy settings.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -649,6 +647,9 @@ pub struct SessionNetwork {
 // `toml::Value::Float(NaN)` participates in `PartialEq` but breaks
 // `x == x`. `Session` stays `PartialEq` only; no downstream API
 // requires `Eq`.
+=======
+// No `impl Eq for Session`: `extra` holds `toml::Value`, and `Float(NaN)` breaks `x == x`.
+>>>>>>> f2219e4 (fix(mfile): load the network keys that [defaults.session] passes to its entries (#4343))
 
 impl Session {
     /// Returns true iff no primitive-carrying field on the session
@@ -673,9 +674,8 @@ impl Session {
             vars_lenient,
             patches,
             lifecycle_hooks,
-            // Proxy settings and grants are box policy, not composition
-            // primitives: the client carries them on the box's policy.
-            network: _,
+            // Grants are box policy, not composition primitives: the
+            // client carries them on the box's policy.
             secrets: _,
             extra: _,
         } = self;
@@ -1930,7 +1930,10 @@ impl File {
     /// task sets `interactive = true`, [`Error::InvalidStateKey`] if a task
     /// or `[defaults.task]` sets a non-empty `state_key` that is not one
     /// directory name, or [`Error::InvalidSpecKey`] if `[session]` or a task
-    /// sets a `timeout` that is not a duration.
+    /// sets a `timeout` that is not a duration. The session's `network` is
+    /// checked as the load checks it: [`Error::InvalidSpecKey`] for a key that
+    /// is not a `[network]` key or a `network` that is not a table, and
+    /// [`Error::Format`] for a `quic443` or `bep` value the box cannot read.
     pub fn validate(&self) -> Result<(), Error> {
         self.check(TaskCheck::Refuse)?;
         // The wire path prints nothing: the daemon's log keeps the warnings.
@@ -2002,6 +2005,16 @@ impl File {
         // value is refused here, before a spec is built from the entry.
         if let Some(session) = &self.session {
             check_entry_timeout("`[defaults.session]` in minimal.toml", &session.extra)?;
+            // The load checked the session's `network` in `legacy::settle`. A
+            // file that arrives through serde skips `settle`, so the check runs
+            // here as well, with the same words. Read directly, this is the
+            // legacy `[session]` table, and `session_tables` names it so.
+            legacy::check_session_network(session.extra.get("network"), self.session_tables())?;
+        }
+        // Read directly through serde, `[defaults.session]` stays in
+        // `defaults.extra`: `settle` is what moves it into `self.session`.
+        if let Some(toml::Value::Table(session)) = self.defaults.extra.get("session") {
+            legacy::check_session_network(session.get("network"), "[defaults.session]")?;
         }
         for (task_name, task) in self.iter_tasks() {
             let layer = format!(
@@ -4234,6 +4247,74 @@ mod tests {
         );
     }
 
+    // A file that arrives through serde skips `legacy::settle`, where the load
+    // checks the session's `network`. `validate` checks it again, so the wire
+    // path refuses what the load refuses, with the same error and the same
+    // table name. Both tables a session's defaults arrive in are read:
+    // `[session]` lands in `File::session`, and `[defaults.session]` stays in
+    // `defaults.extra`.
+    #[test]
+    fn validate_checks_session_network_on_the_wire_path() {
+        // A value the box cannot read is a TOML error; a key or a shape the
+        // schema refuses is a box setting error, exit 3.
+        for (network, refusal, exit) in [
+            (
+                r#"{ quic443 = "sometimes" }"#,
+                "sets `network.quic443`: ",
+                None,
+            ),
+            ("5", "sets `network` to ", Some(3)),
+            (
+                "{ bogus = 1 }",
+                "sets `network.bogus`, which is not a box setting",
+                Some(3),
+            ),
+        ] {
+            let src = |table: &str| format!("{table}\nnetwork = {network}\n");
+            let load = File::from_toml_bytes(src("[defaults.session]").as_bytes())
+                .expect_err(&format!("{network}: the load refuses it"));
+            for table in ["[session]", "[defaults.session]"] {
+                let wire: File = toml::from_str(&src(table))
+                    .unwrap_or_else(|e| panic!("{table} {network}: serde reads it: {e}"));
+                let err = wire
+                    .validate()
+                    .expect_err(&format!("{table} {network}: validate refuses it"));
+                assert_eq!(err.exit_code(), exit, "{table} {network}: {err}");
+                let text = err.to_string();
+                assert!(
+                    text.contains(&format!("`{table}` in minimal.toml")) && text.contains(refusal),
+                    "{table} {network}: {text}"
+                );
+                // This release refuses the legacy `[session]` outright, so the
+                // load's words for it are those of a release that still reads it.
+                let mut settled: File = toml::from_str(&src(table)).expect("serde reads it");
+                let settle = crate::legacy::settle(&mut settled, "0.8.0", None)
+                    .expect_err(&format!("{table} {network}: settle refuses it"));
+                assert_eq!(
+                    settle.to_string(),
+                    text,
+                    "{table} {network}: validate and settle give the same error"
+                );
+                if table == "[defaults.session]" {
+                    assert_eq!(load.to_string(), text, "{network}: the load's error");
+                }
+            }
+        }
+
+        let good = r#"{ mode = "none", quic443 = "block", bep = { steering = "dns" } }"#;
+        for table in ["[session]", "[defaults.session]"] {
+            let wire: File = toml::from_str(&format!("{table}\nnetwork = {good}\n"))
+                .unwrap_or_else(|e| panic!("{table}: serde reads a good network: {e}"));
+            wire.validate()
+                .unwrap_or_else(|e| panic!("{table}: validate takes a good network: {e}"));
+        }
+        // Read directly, `[defaults.session]` is where `settle` would find it.
+        let wire: File =
+            toml::from_str("[defaults.session]\nnetwork = 5\n").expect("serde reads it");
+        assert!(wire.session.is_none(), "{:?}", wire.session);
+        assert!(wire.defaults.extra["session"].get("network").is_some());
+    }
+
     #[test]
     fn deserialize_smoketest() {
         let mf: File = toml::from_str(indoc! {
@@ -5316,6 +5397,7 @@ mod tests {
     /// `quic443` is a `[session.network]` setting: it loads there, and the
     /// `[session.network.bep]` table refuses it as an unknown field.
     #[test]
+<<<<<<< HEAD
     fn session_network_quic443_loads() {
         let mf: File = toml::from_str(indoc! {
             r#"
@@ -5344,6 +5426,8 @@ mod tests {
     /// BEP-057: a project's `[session.secrets]` acknowledgement loads, is
     /// dropped, and leaves the grants beside it intact.
     #[test]
+=======
+>>>>>>> f2219e4 (fix(mfile): load the network keys that [defaults.session] passes to its entries (#4343))
     fn session_secrets_drop_project_acknowledgement() {
         let mf: File = toml::from_str(indoc! {
             r#"
