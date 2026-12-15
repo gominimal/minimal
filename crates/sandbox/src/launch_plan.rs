@@ -5223,6 +5223,46 @@ int main(int argc, char **argv) {
         assert_eq!(ran[0], ran[1]);
     }
 
+    /// An invocation run on this process's own streams
+    /// ([`Sandbox::run_launched_inheriting`]) ends as the launcher accounts
+    /// for it: the program's own code, and the reason that names it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_on_the_callers_streams_gives_the_programs_end() {
+        let name = "a_run_on_the_callers_streams_gives_the_programs_end";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-inheriting")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs.clone())))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let invocation = |args: &[&str]| crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+            envs: std::collections::HashMap::default(),
+        };
+        let passed = sandbox
+            .run_launched_inheriting(&invocation(&["ok"]))
+            .await
+            .unwrap();
+        assert_eq!((passed.code, passed.exit_code), (0, Some(0)));
+        let failed = sandbox
+            .run_launched_inheriting(&invocation(&[]))
+            .await
+            .unwrap();
+        assert_eq!((failed.code, failed.exit_code), (3, Some(3)));
+        assert_eq!(failed.reason, "process(/usr/bin/probe) exited with code 3");
+    }
+
     /// A box whose spawn hook refuses it never runs its program: the run
     /// fails with the hook's error and nothing was written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
