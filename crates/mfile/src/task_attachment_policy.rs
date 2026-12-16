@@ -152,9 +152,11 @@ pub fn judge_task_attachments(
     Err(anyhow!(
         "{count} attachment path{s} declared by task `{task_name}` would require approval, \
          but there is no prompt to ask for it.\n\n\
-         Add the following to {}:\n\n{snippet}\n\
+         Add the following to {path}:\n\n{snippet}\n\
+         If {path} already has a `[patches]` table, add the path{s} to its `allow` list \
+         instead: a second `[patches]` table does not parse.\n\n\
          Then re-run this command.",
-        policy_path.display(),
+        path = policy_path.display(),
         s = if count == 1 { "" } else { "s" },
     ))
 }
@@ -838,9 +840,18 @@ mod tests {
         let snippet = err
             .split("Add the following to /cfg/minimal/user_policy.toml:\n\n")
             .nth(1)
-            .and_then(|s| s.split("\nThen re-run").next())
+            .and_then(|s| s.split("\nIf /cfg/minimal/user_policy.toml").next())
             .unwrap();
         assert!(snippet.contains("[patches]"), "{snippet}");
+        // A file with a `[patches]` table of its own is told to extend it,
+        // since the snippet's table beside it would not parse.
+        assert!(
+            err.contains(
+                "If /cfg/minimal/user_policy.toml already has a `[patches]` table, add the \
+                 path to its `allow` list instead"
+            ),
+            "{err}"
+        );
         let approved: UserPolicy = toml::from_str(snippet).unwrap();
         assert_eq!(
             gate(&t, &dir_attachment(&d), &approved).unwrap(),
@@ -862,7 +873,7 @@ mod tests {
             let snippet = err
                 .split("Add the following to /cfg/minimal/user_policy.toml:\n\n")
                 .nth(1)
-                .and_then(|s| s.split("\nThen re-run").next())
+                .and_then(|s| s.split("\nIf /cfg/minimal/user_policy.toml").next())
                 .unwrap();
             if name == "plain" {
                 assert!(snippet.contains(d.as_str()), "{snippet}");
