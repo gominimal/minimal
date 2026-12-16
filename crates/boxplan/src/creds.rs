@@ -257,8 +257,8 @@ proof fn lemma_the_invariant_is_kept(state: CredState, step: DropStep)
     lemma_an_init_stands_only_by_the_exec_under_one(state, step);
 }
 
-/// C2 to C8, A5 and A38 of one step, as the rules give it.
-pub proof fn lemma_one_step(state: CredState, step: DropStep)
+/// C2 to C4, C6 and C8 of one accepted step, as the rules give it.
+pub proof fn lemma_one_step_kept(state: CredState, step: DropStep)
     ensures
         match step_result(state, step) {
             Ok(next) => {
@@ -279,6 +279,18 @@ pub proof fn lemma_one_step(state: CredState, step: DropStep)
             },
             Err(_) => true,
         },
+
+{
+    lemma_the_invariant_is_kept(state, step);
+    lemma_only_the_exec_execs(state, step);
+    lemma_an_exec_is_fully_dropped(state, step);
+    lemma_an_init_stands_only_by_the_exec_under_one(state, step);
+}
+
+/// What the rules refuse of one step: C5, C7, A5, A38, and everything after
+/// the exec.
+pub proof fn lemma_one_step_refused(state: CredState, step: DropStep)
+    ensures
         // A38: the groups held for good are never cleared.
         step is ClearGroups && state.groups is DaemonsHeld ==> step_result(state, step) is Err,
         // Nothing is accepted after the exec.
@@ -293,6 +305,7 @@ pub proof fn lemma_one_step(state: CredState, step: DropStep)
         // C7: the capability sets are cleared only of a process that is not
         // dumpable.
         step is ClearCapabilitySets && step_result(state, step) is Ok ==> state.undumpable,
+
 {
     lemma_the_invariant_is_kept(state, step);
     lemma_only_the_exec_execs(state, step);
@@ -1180,7 +1193,8 @@ pub fn run(state: CredState, steps: &[DropStep]) -> Result<CredState, Violation>
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(steps@.skip(index as int).skip(1) =~= steps@.skip(index as int + 1));
-            lemma_one_step(current, steps@[index as int]);
+            lemma_one_step_kept(current, steps@[index as int]);
+            lemma_one_step_refused(current, steps@[index as int]);
         }
         current = apply(current, steps[index])?;
         index += 1;

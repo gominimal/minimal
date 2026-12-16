@@ -1,9 +1,9 @@
 ==== the plan the crate is read by
-plan 33f50aff21f33da17843023a0aec3e696bf9e8a95ac2fdc8e45ed680009f2eb5
+plan 0fab79953467281e030d935f8cdded093ca65a14b0e7284a7e7093024aa6e6ae
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
-whole 9f45808d7023965e1955830259f143a7bb37a88001ad2802073a9e3318c915ed README.md
+whole ff23111d1bc2e990a08319310be5453e124d1dfba9307ae9b4faf4074770dbed README.md
 whole f39bb1ec32433c79f66234a66fc3d789d52e09cf96ce55f65c5e617bb40e2709 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
@@ -231,7 +231,7 @@ source src/streams.rs
       | step_refused(state,step)is None==>(exec_only_when_dropped(state)
       | ==>exec_only_when_dropped(state_after(state,step))),
       | { proof }
-=   pub proof fn lemma_one_step(state:CredState,step:DropStep)
+=   pub proof fn lemma_one_step_kept(state:CredState,step:DropStep)
       | ensures
       | match step_result(state,step){
       | Ok(next)=>{
@@ -243,6 +243,9 @@ source src/streams.rs
       | },
       | Err(_)=>true,
       | },
+      | { proof }
+=   pub proof fn lemma_one_step_refused(state:CredState,step:DropStep)
+      | ensures
       | step is ClearGroups&&state.groups is DaemonsHeld==>step_result(state,step)is Err,
       | state.execed==>step_result(state,step)is Err,
       | state.seccomp&&!(step is Exec||step is ExecUnderInit)==>step_result(state,step)is Err,
@@ -7984,7 +7987,7 @@ source src/streams.rs
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-35"]
+  runs = ["run-36"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -8102,7 +8105,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "A38"
     what = "A38: the rules and the function alike let a step clear the groups held for good"
-    fail_in = ["creds::lemma_one_step"]
+    fail_in = ["creds::lemma_one_step_kept", "creds::lemma_one_step_refused"]
     state = "live"
     edit = [
       {file = "creds.rs", text = "            DropStep::ClearGroups => if state.groups is DaemonsHeld {\n                Some(Violation::SetgroupsDenied)", replacement = "            DropStep::ClearGroups => if false {\n                Some(Violation::SetgroupsDenied)", within = "step_refused"},
@@ -8186,7 +8189,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "C5"
     what = "C5: the rules and the function alike accept a step after the filter"
-    fail_in = ["creds::lemma_one_step"]
+    fail_in = ["creds::lemma_one_step_refused"]
     also_in = []
     state = "live"
     edit = [
@@ -8198,7 +8201,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "A5"
     what = "A5: the rules and the function alike install a filter with neither no_new_privs nor a capability"
-    fail_in = ["creds::lemma_one_step"]
+    fail_in = ["creds::lemma_one_step_refused"]
     also_in = []
     state = "live"
     edit = [
@@ -8218,7 +8221,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "C6"
     what = "C6: the rules and the function alike let clearing the groups give them for good"
-    fail_in = ["creds::lemma_one_step"]
+    fail_in = ["creds::lemma_one_step_kept"]
     also_in = []
     state = "live"
     edit = [
@@ -8230,7 +8233,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "C6"
     what = "C6: the rules and the function alike let a change of gid clear the groups held for good"
-    fail_in = ["creds::lemma_one_step"]
+    fail_in = ["creds::lemma_one_step_kept"]
     also_in = []
     state = "live"
     edit = [
@@ -8260,7 +8263,7 @@ tables ../boxplan-lock/controls.toml
     clause = "C8"
     what = "C8: the rules and the function alike leave an init standing after the exec with none"
     fail_in = ["creds::lemma_an_init_stands_only_by_the_exec_under_one"]
-    also_in = ["creds::lemma_one_step"]
+    also_in = ["creds::lemma_one_step_kept", "creds::lemma_one_step_refused"]
     state = "live"
     edit = [
       {file = "creds.rs", text = "        DropStep::Exec => CredState { execed: true, ..state },", replacement = "        DropStep::Exec => CredState { execed: true, under_init: true, ..state },", within = "state_after"},
@@ -8343,7 +8346,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "C7"
     what = "C7: the rules and the function alike clear the capability sets of a process that is dumpable"
-    fail_in = ["creds::lemma_cleared_sets_stay_undumpable", "creds::lemma_one_step"]
+    fail_in = ["creds::lemma_cleared_sets_stay_undumpable", "creds::lemma_one_step_refused"]
     also_in = []
     state = "live"
     edit = [
@@ -11061,8 +11064,8 @@ tables ../boxplan-lock/controls.toml
     edit = [
       {file = "streams.rs", text = "        error_is_it: input && error,\n", replacement = "        error_is_it: false,\n", within = "run_streams"},
     ]
-whole 2d94eac666d252a7fbf626ed413316e6cc796b5a8589b51d7ef5ca6ec8c234a2 ../boxplan-lock/results/run-35.tsv
-whole 92238d8234447b90439857a0a4d1d56541e49e7b61ab4939fe01c277a24af8a7 ../boxplan-lock/refusals.toml
+whole b3d1b22f4df1340681ef0ddaf8280aa63daa99b5ddf5bd8643e21db2d99f1f04 ../boxplan-lock/results/run-36.tsv
+whole 9e584aef80cdb89d5682e457c010a7e1851cfedcaa4973bc0fe641113eb079f8 ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
@@ -11228,4 +11231,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole fb8faaed7fc3ca9738f97daa15c6b6516779df2bc1dcbe0b14c761af1af3d96a ../../scripts/verus.sh
+whole 52c406e4b3b3bdfc59d8686453b0056c2b064b752585e785c69a91c0e5e5925f ../../scripts/verus.sh
