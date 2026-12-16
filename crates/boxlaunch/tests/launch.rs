@@ -1294,7 +1294,8 @@ fn an_init_reaps_the_orphans_of_its_box() {
 /// On a terminal, the interrupt character ends a program under an init that
 /// has nothing set for it, as it ends any foreground process. The same
 /// program with no init is its box's first process: the kernel drops the
-/// signal and it runs on.
+/// signal and it runs on. The program handles no signal at any point: a
+/// shell that waits for a child handles this one.
 #[test]
 fn the_interrupt_character_ends_a_program_under_an_init() {
     let name = "the_interrupt_character_ends_a_program_under_an_init";
@@ -1302,7 +1303,7 @@ fn the_interrupt_character_ends_a_program_under_an_init() {
         skip(name, &why);
         return;
     }
-    let script = "echo ready; sleep 1; echo late";
+    let script = "echo ready; exec sleep 1";
     for under_init in [false, true] {
         let spec = shell_spec(script);
         let spec = if under_init {
@@ -1332,10 +1333,8 @@ fn the_interrupt_character_ends_a_program_under_an_init() {
         let said = read_terminal(master);
         if under_init {
             assert_eq!(exit.code(), Some(128 + libc::SIGINT), "{exit:?}: {said:?}");
-            assert!(!said.contains("late"), "{said:?}");
         } else {
             assert!(exit.success(), "{exit:?}: {said:?}");
-            assert!(said.contains("late"), "{said:?}");
         }
     }
 }
