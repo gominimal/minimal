@@ -11109,8 +11109,8 @@ whole ef743783a28a69f5b8f2684db344cd89ffd67dc72003d3db7fc4fcf1d8708d4e ../fv-cer
 whole 1c9f521da2e589e920892cc375c748479e3e49850f3136d5c37ccd9ec349ce37 ../fv-recheck/Cargo.toml
 whole 3fd7582f3c9022d28562dd03eb2003e809c6eb4669ab6e7c346ae9b3e18661cd ../fv-recheck/src/lib.rs
 whole bef5205c1291362b5c5dc1ec19c1c216412a16ef213bbfc42b674981ea11b415 ../fv-boxplan/src/lib.rs
-whole 01da7a42d921c83e442c2d510b5df6dab8dcbbc5b695aebf9c7994f93e6d7c21 ../fv-boxplan/tests/certificates.rs
-whole 2042d970f7351f9fd85a103cc163cc1e1b96d75a477aae5fffbe9c94bf3aa3f9 ../fv-boxplan/tests/ends.rs
+whole 5b9de3258ad96f956e5364e7b1be1542a9680ddaffcd11c0b0382aff2a6a47c1 ../fv-boxplan/tests/certificates.rs
+whole a33216880fc292e2cfa473e59cb27767760e970c2cb6ba0b6624a3719cfa8c72 ../fv-boxplan/tests/ends.rs
 whole 21903b473393a62295fd21b3196dd46124b67f9e84bd9ca647262b03e1cf1ad9 ../fv-boxplan/tests/extent.rs
 whole 1aceb8e1e09cb31d46fdb868bd8a623510e820036879d44e00a40075a1ed4740 ../fv-boxplan/tests/replay.rs
 whole 4ec82ec7d9d6507520d85ac6935779c49cba15358f260ff64dc308a4cc6aa3d1 ../fv-boxplan/tests/rows.rs
@@ -11189,8 +11189,8 @@ absent ../fv-explore/build.rs
 absent ../fv-cert/build.rs
 absent ../fv-certfile/build.rs
 absent ../fv-recheck/build.rs
-whole b393696becc6e5c88d947aa18dd4fb9525092f077cba22dabc665c1b57dfed43 ../../.github/workflows/ci-kani.yml
-whole 3c1712e95da33177ad8f2fc984e8a3138f1aa05649f0e385ddb02431e8eb36c9 ../../scripts/kani.sh
+whole f18c134856d6a56f97159c7286cec605845f70baf34fe72b42f7c7f5cb61ba68 ../../.github/workflows/ci-kani.yml
+whole 7046762a683988cb03b3f6aa122eeffea715e096ffd2026d29baa29b65527fdb ../../scripts/kani.sh
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_under_an_init_reaches_the_exec

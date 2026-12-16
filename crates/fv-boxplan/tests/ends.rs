@@ -17,6 +17,15 @@ use fv_model::Of;
 use fv_recheck::recheck;
 use std::collections::BTreeSet;
 
+/// The file, kept under `FV_CERT_DIR` where that is set.
+fn keep(name: &str, file: &str) {
+    if let Some(dir) = std::env::var_os("FV_CERT_DIR") {
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.cert")), file).unwrap();
+    }
+}
+
 /// instance, states, property, false in, and the last action of every
 /// shortest breaking run (their length is the run's own).
 const TABLE: &[(&str, usize, &str, usize, &[EndAct])] = &[
@@ -66,6 +75,7 @@ fn every_row_of_how_a_box_ends_is_as_it_says() {
         let certified = check(model, None, explore(&model, None)).unwrap();
         // The certificate, with the model and without it.
         let file = text(name, &certified, &[]);
+        keep(name, &file);
         let again = verify(&model, name, &[], &file).unwrap();
         let summary = recheck(&file).unwrap();
         assert_eq!(again.states(), certified.states(), "{name}");
