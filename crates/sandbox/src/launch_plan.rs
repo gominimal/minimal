@@ -5263,7 +5263,7 @@ int main(int argc, char **argv) {
         let (work, source) = (dirs.path().join("work"), dirs.path().join("source"));
         fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("f"), "attachmented\n").unwrap();
+        fs::write(source.join("f"), "attached\n").unwrap();
         let inside = format!("{}/data", work.display());
         let mut ran = Vec::new();
         for launcher in [
@@ -5314,7 +5314,7 @@ int main(int argc, char **argv) {
         assert!(
             ran[0]
                 .1
-                .starts_with("attachmented\nattachmented\nread-only\nmade\n"),
+                .starts_with("attached\nattached\nread-only\nmade\n"),
             "{:?}",
             ran[0]
         );
