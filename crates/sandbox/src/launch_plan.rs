@@ -89,7 +89,7 @@
 //!   (`a_session_with_attachments_looks_the_same_from_both_launchers` finds no
 //!   difference in what the box sees). The launcher has no stage: an attachment
 //!   read from outside the session is bound from its own descriptor, so the
-//!   box's root has no `/.minimal-attachment`. A path that leaves its tree is
+//!   box's root has no `/.minimal-patch`. A path that leaves its tree is
 //!   refused when the box is planned, where hakoniwa's box starts and exits
 //!   before its program. A mount point below another attachment is resolved in
 //!   that attachment's source alone: a link there that leaves the attachment and
@@ -4598,7 +4598,7 @@ int main(int argc, char **argv) {
         // the launcher binds each attachment where it goes and stages none.
         let hakoniwa: Vec<String> = report(&hakoniwa_out)
             .into_iter()
-            .filter(|line| !line.starts_with("own /.minimal-attachment "))
+            .filter(|line| !line.starts_with("own /.minimal-patch "))
             .collect();
         let only_launcher: Vec<&str> = launcher
             .iter()
