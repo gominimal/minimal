@@ -277,6 +277,21 @@ fn build_record(
             ),
         ));
     }
+    // An approved entry is bound from the path it names, so one that is not
+    // an absolute path is refused here and never reaches the store.
+    if let Some(entry) = config
+        .host_task_attachments
+        .iter()
+        .find(|entry| !std::path::Path::new(&entry.path).is_absolute())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the task attachment entry {:?} is not an absolute path",
+                entry.path
+            ),
+        ));
+    }
     let record = boxes::Record {
         id: BoxId::nil(),
         name: config.name,
@@ -321,6 +336,7 @@ fn build_record(
         // BEP-007: the grants' sealed values ride the record, so every host
         // launch of the box, after a daemon restart included, places them.
         sealed_deliveries: config.sealed_deliveries,
+        host_task_attachments: config.host_task_attachments,
         host_trusted_cas: config.host_trusted_cas,
         infrastructure_cas: Vec::new(),
         box_type: Some(box_type.to_string()),
@@ -7809,6 +7825,7 @@ mod host_ip_mint_name_tests {
             ends_with_run: false,
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             root_certificate: None,
             host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
@@ -7947,6 +7964,7 @@ mod create_stamp_tests {
             .into_iter()
             .collect(),
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             root_certificate: None,
             host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
@@ -8511,6 +8529,7 @@ mod ended_box_tests {
             ends_with_run: false,
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             root_certificate: None,
             host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,

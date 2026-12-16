@@ -729,6 +729,7 @@ impl RunEntry {
                 staged_vars: task_env.set.keys().chain(&task_env.drop).cloned().collect(),
                 command,
                 verb: self.verb.command(),
+                host_task_attachments: Vec::new(),
             }),
             user_policy: Some(policy),
             proxy_host: proxy,
@@ -1123,23 +1124,211 @@ pub(crate) fn gate_task_env(
         // Persist before propagating a refusal: a rule the user chose to
         // record is theirs whether or not this run goes on to fail.
         let after = hooks.into_final_policy();
-        if after != user_policy {
-            match crate::prompt::save_user_policy(policy_path, &after) {
-                Ok(()) => eprintln!("Updated {}", policy_path.display()),
-                Err(e) => {
-                    crate::client_file::defer(&crate::prompt::policy_save_report(
-                        policy_path,
-                        &after,
-                        &e,
-                    ));
-                }
-            }
-        }
+        save_amended_policy(policy_path, &user_policy, &after);
         let task_env = task_env?;
         // Print what was not saved, and fail for a write that failed.
         crate::client_file::finish_after_attach(Ok(()))?;
         Ok((task_env, after))
     }
+}
+
+/// Saves `after`, the policy a prompt left, when it differs from `before`.
+/// A save that fails is deferred to [`crate::client_file::finish_after_attach`].
+fn save_amended_policy(
+    policy_path: &std::path::Path,
+    before: &boxes::core::policy::UserPolicy,
+    after: &boxes::core::policy::UserPolicy,
+) {
+    if after == before {
+        return;
+    }
+    match crate::prompt::save_user_policy(policy_path, after) {
+        Ok(()) => eprintln!("Updated {}", policy_path.display()),
+        Err(e) => {
+            crate::client_file::defer(&crate::prompt::policy_save_report(policy_path, after, &e));
+        }
+    }
+}
+
+/// The entries of `attachment`, task `task_name`'s table, that are not under
+/// `~/`. Each names a path on this machine.
+///
+/// # Errors
+///
+/// An entry that is neither under `~/` nor an absolute path.
+fn host_attachment_entries(
+    task_name: &str,
+    attachment: &mfile::EnvAttachments,
+) -> Result<mfile::EnvAttachments, anyhow::Error> {
+    let mut outside = mfile::EnvAttachments::default();
+    for (kind, declared, kept) in [
+        ("attachments.dir", &attachment.dir, &mut outside.dir),
+        ("attachments.file", &attachment.file, &mut outside.file),
+    ] {
+        for (entry, setting) in declared {
+            if entry.starts_with("~/") {
+                continue;
+            }
+            if !std::path::Path::new(entry).is_absolute() {
+                bail!(
+                    "task '{task_name}' declares {kind}.\"{entry}\", which is neither under \
+                     `~/` nor an absolute path"
+                );
+            }
+            kept.insert(entry.clone(), setting.clone());
+        }
+    }
+    Ok(outside)
+}
+
+/// `outside` as the box's record holds it: an entry in `kept` with the
+/// setting the task declares, any other as ignored.
+fn held_attachments(
+    outside: &mfile::EnvAttachments,
+    kept: &mfile::EnvAttachments,
+) -> Vec<boxes::HostTaskAttachment> {
+    use boxes::HostTaskAttachmentDecision as Decision;
+    let mut held = Vec::new();
+    for (file, declared, kept) in [
+        (false, &outside.dir, &kept.dir),
+        (true, &outside.file, &kept.file),
+    ] {
+        for (path, setting) in declared {
+            let decision = if !kept.contains_key(path) {
+                Decision::Ignored
+            } else {
+                match setting {
+                    mfile::AttachmentSetting::ReadOnly => Decision::ReadOnly,
+                    mfile::AttachmentSetting::ReadWrite => Decision::ReadWrite,
+                }
+            };
+            held.push(boxes::HostTaskAttachment {
+                path: path.clone(),
+                file,
+                decision,
+            });
+        }
+    }
+    held
+}
+
+/// Gate a task's `attachments` entries that are not under `~/` against the
+/// user's `[patches]` policy, in the lane the terminal allows: the
+/// interactive prompt on a real terminal, a refusal carrying the
+/// `[patches] allow` snippet anywhere else. An entry under `~/` names a path
+/// in the box and is not judged here.
+///
+/// Returns each such entry as the policy decided it, for the box's record,
+/// and the policy as the prompt left it, which the interactive lane has
+/// already saved. The daemon mounts an entry outside `~/` only as the record
+/// holds it, since the copy of `minimal.toml` it reads is the box's.
+pub(crate) fn gate_task_attachments(
+    global: &GlobalArgs,
+    declared: &mfile::Task,
+    task_name: &str,
+    project: &camino::Utf8Path,
+    user_policy: boxes::core::policy::UserPolicy,
+    policy_path: &std::path::Path,
+) -> Result<
+    (
+        Vec<boxes::HostTaskAttachment>,
+        boxes::core::policy::UserPolicy,
+    ),
+    anyhow::Error,
+> {
+    use boxes::core::decision::ItemDecision;
+    use boxes::core::hooks::{HookResult, PolicyHooks as _, Unapproved};
+    use mfile::task_attachment_policy as judge;
+
+    let outside = host_attachment_entries(task_name, &declared.attachment)?;
+    if outside.dir.is_empty() && outside.file.is_empty() {
+        return Ok((Vec::new(), user_policy));
+    }
+    let home = std::env::home_dir();
+    let vars = judge::ProcessEnv::current();
+    let report = |kept: &mfile::EnvAttachments, ignored: &[String]| {
+        for entry in ignored {
+            eprintln!(
+                "task '{task_name}': your policy ignores the attachment `{entry}`; it is not \
+                 mounted"
+            );
+        }
+        held_attachments(&outside, kept)
+    };
+    if global.no_input || !crate::can_prompt_interactively() {
+        let (kept, ignored) = judge::judge_task_attachments(
+            task_name,
+            &outside,
+            &user_policy,
+            policy_path,
+            project.as_std_path(),
+            home.as_deref(),
+            &vars,
+        )?;
+        return Ok((report(&kept, &ignored), user_policy));
+    }
+    let judged = |policy: &boxes::core::policy::UserPolicy| {
+        judge::judge_task_attachment_entries(
+            task_name,
+            &outside,
+            policy,
+            policy_path,
+            project.as_std_path(),
+            home.as_deref(),
+            &vars,
+        )
+    };
+    let first = judged(&user_policy)?;
+    if first.undecided.is_empty() {
+        return Ok((report(&first.kept, &first.ignored), user_policy));
+    }
+    let source = boxes::core::source::Source::Project {
+        path: paths::HostPath::try_new(project.to_owned()).context("Invalid project path")?,
+    };
+    let asked: Vec<&camino::Utf8Path> = first.undecided.iter().map(camino::Utf8Path::new).collect();
+    let items: Vec<_> = asked
+        .iter()
+        .map(|path| Unapproved::new(*path, &source))
+        .collect();
+    let hooks = crate::prompt::InteractivePrompt::new(policy_path, user_policy.clone());
+    let answer = hooks.on_attachment_unapproved(user_policy.attachments().clone(), &items);
+    // Persist before propagating a refusal, as `gate_task_env` does.
+    let after = hooks.into_final_policy();
+    save_amended_policy(policy_path, &user_policy, &after);
+    let HookResult::Decided { decisions, .. } = answer else {
+        bail!("task '{task_name}' was not run: an attachment it declares was not approved");
+    };
+    // A choice made for this run alone joins a copy of the policy that is
+    // judged once more and never saved.
+    let mut allow = after.attachments().allow().to_vec();
+    let mut ignore = after.attachments().ignore().to_vec();
+    for (path, decision) in asked.iter().zip(decisions) {
+        let pattern = boxes::core::expansion::literal_policy_pattern(path.as_str());
+        match decision {
+            ItemDecision::AllowOnce => allow.push(pattern),
+            ItemDecision::IgnoreOnce => ignore.push(pattern),
+            ItemDecision::UseRule => {}
+        }
+    }
+    let this_run = after.clone().with_attachments(
+        after
+            .attachments()
+            .clone()
+            .with_allow(allow)
+            .with_ignore(ignore),
+    );
+    let (kept, ignored) = judge::judge_task_attachments(
+        task_name,
+        &outside,
+        &this_run,
+        policy_path,
+        project.as_std_path(),
+        home.as_deref(),
+        &vars,
+    )?;
+    // Print what was not saved, and fail for a write that failed.
+    crate::client_file::finish_after_attach(Ok(()))?;
+    Ok((report(&kept, &ignored), after))
 }
 
 /// The non-interactive lane's hook: records what the policy could not
@@ -1633,9 +1822,22 @@ pub(crate) async fn run_entry_with(
     let command = run_command(args.verb.command(), &args.entry, &declared, &args.args)?;
     join_run_command_env(args.verb.command(), &args.entry, &command, &mut task_env)?;
 
+    // Judged before the create, as the variables are: an entry the policy
+    // denies, or does not decide where no one can be asked, fails with no
+    // box built.
+    let (host_task_attachments, amended_policy) = gate_task_attachments(
+        global,
+        &declared,
+        &args.entry,
+        &utf8_path,
+        amended_policy,
+        &policy_path,
+    )?;
+
     let mut create = args.activation(command, &task_env, amended_policy, proxy);
     if let Some(run) = create.run.as_mut() {
         run.staged_vars.extend(echo_unused_vars(&declared));
+        run.host_task_attachments = host_task_attachments;
     }
     // A variable the box sets for its proxy or git credential
     // helper is refused here, before any create or approval.
@@ -2803,6 +3005,133 @@ mod tests {
         assert!(out.is_empty(), "nothing to send: {out:?}");
     }
 
+    /// The attachment gate with no prompt, over a task that declares `dir`
+    /// read-write, `~/out` and the file `file` read-only, under `policy`.
+    fn gate_host_attachments(
+        dir: &std::path::Path,
+        file: &std::path::Path,
+        policy: &str,
+    ) -> Result<Vec<boxes::HostTaskAttachment>, anyhow::Error> {
+        let (_dir, project) = project_with(&format!(
+            "[tasks.cache]\nexec = 'true'\n\
+             attachments.dir.{dir:?} = \"read-write\"\n\
+             attachments.dir.\"~/out\" = \"read-write\"\n\
+             attachments.file.{file:?} = \"read-only\"\n",
+            dir = dir.to_str().unwrap(),
+            file = file.to_str().unwrap(),
+        ));
+        let declared = declared_task(&project, "cache", true).expect("the task loads");
+        let config = tempfile::tempdir().unwrap();
+        let policy_path = config.path().join("user_policy.toml");
+        std::fs::write(&policy_path, policy).unwrap();
+        let user_policy = boxes::core::policy::read_user_policy_or_default(&policy_path).unwrap();
+        let global = GlobalArgs {
+            no_input: true,
+            ..Default::default()
+        };
+        gate_task_attachments(
+            &global,
+            &declared,
+            "cache",
+            &project,
+            user_policy.clone(),
+            &policy_path,
+        )
+        .map(|(held, after)| {
+            assert_eq!(after, user_policy, "no prompt, so no rule is added");
+            held
+        })
+    }
+
+    #[test]
+    fn the_attachment_gate_holds_each_entry_outside_home_as_the_policy_decides_it() {
+        use boxes::HostTaskAttachmentDecision as Decision;
+        let host = tempfile::tempdir().unwrap();
+        let host_dir = host.path().canonicalize().unwrap();
+        let dir = host_dir.join("build-cache");
+        let file = host_dir.join("token");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let held =
+            |path: &std::path::Path, file: bool, decision: Decision| boxes::HostTaskAttachment {
+                path: path.to_str().unwrap().to_owned(),
+                file,
+                decision,
+            };
+
+        let both = format!("[patches]\nallow = [{dir:?}, {file:?}]\n");
+        assert_eq!(
+            gate_host_attachments(&dir, &file, &both).expect("both entries are allowed"),
+            [
+                held(&dir, false, Decision::ReadWrite),
+                held(&file, true, Decision::ReadOnly),
+            ],
+            "an entry under `~/` is not judged and not held"
+        );
+
+        let one_ignored = format!("[patches]\nallow = [{dir:?}]\nignore = [{file:?}]\n");
+        assert_eq!(
+            gate_host_attachments(&dir, &file, &one_ignored).expect("no entry is refused"),
+            [
+                held(&dir, false, Decision::ReadWrite),
+                held(&file, true, Decision::Ignored),
+            ]
+        );
+
+        let undecided =
+            gate_host_attachments(&dir, &file, &format!("[patches]\nallow = [{dir:?}]\n"))
+                .expect_err("an entry no rule decides is refused where no one can be asked")
+                .to_string();
+        assert!(undecided.contains("would require approval"), "{undecided}");
+        assert!(undecided.contains(file.to_str().unwrap()), "{undecided}");
+        assert!(!undecided.contains("build-cache"), "{undecided}");
+
+        let denied = gate_host_attachments(
+            &dir,
+            &file,
+            &format!("[patches]\nallow = [{dir:?}, {file:?}]\ndeny = [{file:?}]\n"),
+        )
+        .expect_err("a denied entry refuses the run")
+        .to_string();
+        assert!(denied.contains("attachments.file"), "{denied}");
+    }
+
+    #[test]
+    fn the_attachment_gate_judges_nothing_for_a_task_that_stays_under_home() {
+        let (_dir, project) = project_with(
+            "[tasks.p]\nexec = 'true'\nattachments.dir.\"~/out\" = \"read-write\"\n\n\
+             [tasks.rel]\nexec = 'true'\nattachments.dir.\"out\" = \"read-write\"\n",
+        );
+        let global = GlobalArgs {
+            no_input: true,
+            ..Default::default()
+        };
+        // A policy file that does not exist: nothing reads it.
+        let policy_path = project.as_std_path().join("no-policy.toml");
+        let policy = boxes::core::policy::UserPolicy::empty();
+        let declared = declared_task(&project, "p", true).expect("the task loads");
+        let (held, _) = gate_task_attachments(
+            &global,
+            &declared,
+            "p",
+            &project,
+            policy.clone(),
+            &policy_path,
+        )
+        .expect("an entry under `~/` needs no approval");
+        assert!(held.is_empty());
+
+        let declared = declared_task(&project, "rel", true).expect("the task loads");
+        let refused =
+            gate_task_attachments(&global, &declared, "rel", &project, policy, &policy_path)
+                .expect_err("a relative entry names no path")
+                .to_string();
+        assert!(
+            refused.contains("neither under `~/` nor an absolute path"),
+            "{refused}"
+        );
+    }
+
     #[tokio::test]
     async fn cmd_task_run_rejects_an_undeclared_task_client_side() {
         let project = tempfile::tempdir().unwrap();
@@ -3251,6 +3580,7 @@ mod tests {
                         .expect("the task resolves"),
                     staged_vars: std::collections::BTreeSet::new(),
                     verb: verb.command(),
+                    host_task_attachments: Vec::new(),
                 }),
             )
             .expect("the spec encodes");
@@ -3328,6 +3658,7 @@ mod tests {
                     .expect("the task resolves"),
                 staged_vars: std::collections::BTreeSet::new(),
                 verb: "min task run",
+                host_task_attachments: Vec::new(),
             }),
         )
         .expect("the spec encodes");
@@ -3366,6 +3697,7 @@ mod tests {
                         .expect("the task resolves"),
                     staged_vars: std::collections::BTreeSet::new(),
                     verb: "min task run",
+                    host_task_attachments: Vec::new(),
                 }),
             );
             (stamped, request.spec)

@@ -2400,6 +2400,7 @@ mod tests {
             // a dropped marker would strand a run box on resume.
             ends_with_run: true,
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             infrastructure_cas: Vec::new(),
             host_trusted_cas: Vec::new(),
             // Set, so a field dropped on write shows up as a diff: `None` is

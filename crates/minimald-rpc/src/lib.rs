@@ -625,6 +625,12 @@ pub struct BoxConfig {
     /// A daemon that predates the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<boxes::SealedDelivery>,
+    /// The task attachment entries outside `~/` of the task the box runs, as the creating client
+    /// judged them against the user's `[patches]` policy on its own machine. The daemon copies
+    /// them into the box's record. Empty for any other box. A daemon that predates the field
+    /// ignores it, and refuses such an entry at the launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_task_attachments: Vec<boxes::HostTaskAttachment>,
     /// The Box Egress Proxy's root certificate, PEM-encoded, as the client
     /// read it from the proxy's published identity, for a box with a grant
     /// the proxy serves. The daemon checks it against the published root,
@@ -2540,6 +2546,7 @@ impl CreateSessionRequest {
                 ends_with_run: false,
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
+                host_task_attachments: Vec::new(),
                 root_certificate: None,
                 host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::default(),

@@ -8434,6 +8434,10 @@ bash = "test -f ~/.e2e-p-attachment && echo ATTACHED"
 attachments.file."/etc/hostname" = "read-only"
 bash = "cat /etc/hostname"
 
+[tasks.e2e-p-attachment-host]
+attachments.dir."/var/tmp/mnl-e2e-p-host" = "read-write"
+bash = "echo FROM_THE_BOX > /var/tmp/mnl-e2e-p-host/mark && echo WROTE"
+
 [tasks.e2e-p-export]
 bash = "mkdir -p out && echo EXPORTED > out/e2e-p.txt"
 
@@ -8603,14 +8607,34 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   # A task's `~/` attachment names the box's own home, not the invoking user's:
   # a read-write file attachment is created there for the task's command.
   tp_expect 0 "ATTACHED" e2e-p-attachment
-  # An attachment entry that is not under `~/` refuses the run with exit 3.
+  # An attachment entry that is not under `~/` names a path on this machine,
+  # so the user's `[patches]` policy decides it. No rule decides this one and
+  # the run has no terminal to ask on, so it is refused with no box created.
   tp_run "$TP_DIR" e2e-p-attachment-out
-  # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
-  { [ "$tp_rc" = 3 ] \
-    && grep -qF "refused task 'e2e-p-attachment-out'" "$WORK/tp.err" \
-    && grep -qF 'its `attachments.file` entry `/etc/hostname` is not under `~/`' "$WORK/tp.err"; } \
-    || tp_fail "a task attachment outside ~/ was not refused with exit 3 and the refusal text"
-  echo "task run parity e2e-p-attachment-out: an attachment outside ~/ refused OK"
+  { [ "$tp_rc" != 0 ] && [ -z "$tp_box" ] \
+    && grep -qF "would require approval" "$WORK/tp.err" \
+    && grep -qF "/etc/hostname" "$WORK/tp.err"; } \
+    || tp_fail "an undecided task attachment outside ~/ was not refused before the create"
+  echo "task run parity e2e-p-attachment-out: an undecided attachment outside ~/ refused OK"
+  # An entry the policy allows is mounted in a box of a native daemon, at
+  # the path it names: the host reads what the task wrote. A daemon in a VM
+  # does not see this machine's paths, and refuses the create.
+  mkdir -p /var/tmp/mnl-e2e-p-host
+  e2e_policy '[patches]
+allow = ["/var/tmp/mnl-e2e-p-host", "/private/var/tmp/mnl-e2e-p-host"]'
+  if [ -z "$E2E_VM" ] && [ "$(uname -s)" = Linux ]; then
+    tp_expect 0 "WROTE" e2e-p-attachment-host
+    [ "$(cat /var/tmp/mnl-e2e-p-host/mark 2>/dev/null)" = FROM_THE_BOX ] \
+      || tp_fail "the host did not see the file the task wrote in its approved attachment"
+    echo "task run parity e2e-p-attachment-host: an approved attachment outside ~/ mounted OK"
+  else
+    tp_run "$TP_DIR" e2e-p-attachment-host
+    { [ "$tp_rc" != 0 ] && grep -qF "this box runs in a VM" "$WORK/tp.err"; } \
+      || tp_fail "a daemon in a VM did not refuse an approved task attachment outside ~/"
+    echo "task run parity e2e-p-attachment-host: refused by a daemon in a VM OK"
+  fi
+  e2e_policy
+  rm -r /var/tmp/mnl-e2e-p-host
 
   rm -rf "$TP_DIR/out"
   tp_expect 0 "" e2e-p-export

@@ -5728,6 +5728,7 @@ pub(crate) fn run_box_spec(
             staged_vars: std::collections::BTreeSet::new(),
             command: command.clone(),
             verb: "min task run",
+            host_task_attachments: Vec::new(),
         }),
     )?;
     let spec = request.spec.context("the run's create carries a spec")?;
@@ -5755,6 +5756,9 @@ pub(crate) struct EntrypointRun {
     pub(crate) staged_vars: std::collections::BTreeSet<String>,
     pub(crate) command: mctx::RunCommand,
     pub(crate) verb: &'static str,
+    /// The task's attachment entries outside `~/`, as the user's policy
+    /// decided each, for the box's record to hold.
+    pub(crate) host_task_attachments: Vec<boxes::HostTaskAttachment>,
 }
 
 /// The run checked the lifetime before it created anything, but the spec is built from a later
@@ -7847,6 +7851,13 @@ pub(crate) async fn activate_box(
     // A box that ends with its run is marked at create, so a daemon restart
     // before its run starts destroys it rather than resuming it.
     request.config.ends_with_run = ends_with_run;
+    // The run's attachment entries outside `~/`, as the user's policy
+    // decided them. The box's record holds them, and a launch mounts no
+    // other such entry.
+    request.config.host_task_attachments = run
+        .as_ref()
+        .map(|run| run.host_task_attachments.clone())
+        .unwrap_or_default();
     // A daemon of another build refuses the create outright, before it allocates anything to tear
     // down. `None` under the skew override, which is what lets an operator proceed.
     request.must_match_version = version_assertion();
@@ -8995,6 +9006,7 @@ mod tests {
             },
             staged_vars,
             verb: "min task run",
+            host_task_attachments: Vec::new(),
         };
         put_session_entry(
             &mut request,
@@ -9190,6 +9202,7 @@ mod tests {
             },
             staged_vars: Default::default(),
             verb: "min task run",
+            host_task_attachments: Vec::new(),
         };
         // `default` is the name of the implicit entry.
         for entry in ["build", "default"] {
@@ -11669,6 +11682,7 @@ mod tests {
                         .expect("the task resolves"),
                     staged_vars: std::collections::BTreeSet::new(),
                     verb: "min task run",
+                    host_task_attachments: Vec::new(),
                 }
             });
             let flags = flag_egress(&args.egress).expect("the flags parse");
@@ -12199,6 +12213,7 @@ mod tests {
                     .expect("the task resolves"),
                 staged_vars: std::collections::BTreeSet::new(),
                 verb: "min task run",
+                host_task_attachments: Vec::new(),
             };
             check_project_with(
                 &global,
@@ -12254,6 +12269,7 @@ mod tests {
                     .expect("the task resolves"),
                 staged_vars: std::collections::BTreeSet::new(),
                 verb: "min task run",
+                host_task_attachments: Vec::new(),
             };
             check_project_with(
                 &global,

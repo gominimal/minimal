@@ -164,6 +164,7 @@ impl BoxActor {
             // BEP-011: the CAs the stored spec and the record name, for the
             // box's own trust store, and the client configuration's, for the
             // VM's own on a microVM.
+            host_task_attachments: record.host_task_attachments.clone(),
             trust_cas: box_runtime::launch_trust_cas(record, spec.spec.as_deref()),
             system_cas: box_runtime::launch_system_cas(record),
             // The spec the box starts from; its entrypoint is the launch's

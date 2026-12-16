@@ -549,6 +549,15 @@ async fn serve_create_session(
             ) {
                 return Ok(CreateSessionReply::refused(refused.to_string()));
             }
+            // An approved task attachment names a path on the machine `min`
+            // runs on. In a guest the daemon's filesystem is another
+            // machine's, so the path would name something else.
+            if let Err(refused) = crate::task_attachments::refuse_host_entries_in_a_vm(
+                in_microvm,
+                &req.config.host_task_attachments,
+            ) {
+                return Ok(CreateSessionReply::refused(refused));
+            }
             // The declaration the reply's advisory reads, kept because the
             // manager consumes the config.
             let egress = req.config.policy.egress.clone();

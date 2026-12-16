@@ -3710,6 +3710,7 @@ fn launcher_with(
         state_dir: state_path.to_path_buf(),
         trust_cas: Vec::new(),
         system_cas: Vec::new(),
+        host_task_attachments: Vec::new(),
         // A box filed with no spec: its launch starts the shell.
         spec: LaunchSpec::default(),
     }
@@ -9664,6 +9665,7 @@ fn stored_record(parent: boxes::BoxId) -> boxes::Record {
         host_row_bound: false,
         bound_ports: std::collections::BTreeSet::new(),
         sealed_deliveries: Vec::new(),
+        host_task_attachments: Vec::new(),
         infrastructure_cas: Vec::new(),
         host_trusted_cas: Vec::new(),
         ends_with_run: false,
@@ -11297,7 +11299,7 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
              bash = \"cat ~/.e2e-p-attachment\"\n\n[tasks.plain]\nbash = \"true\"\n"
         ));
         let (task, attachment) = launch("p", boxes::TASK_BOX_TYPE)
-            .task_attachment(&ctx, &argv)
+            .task_attachment(&ctx, &argv, &[])
             .expect("a `~/` entry is not refused")
             .unwrap_or_else(|| panic!("{key}: the task's attachment is mounted"));
         assert_eq!(task, "p");
@@ -11308,14 +11310,14 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
         );
         assert!(
             launch("p", boxes::TASK_BOX_TYPE)
-                .task_attachment(&ctx, &LaunchEntrypoint::Shell)
+                .task_attachment(&ctx, &LaunchEntrypoint::Shell, &[])
                 .unwrap()
                 .is_none(),
             "{key}: a shell launch mounts no task attachment"
         );
         assert!(
             launch_as("p", boxes::TASK_BOX_TYPE, false)
-                .task_attachment(&ctx, &argv)
+                .task_attachment(&ctx, &argv, &[])
                 .unwrap()
                 .is_none(),
             "{key}: a box whose entrypoint is not a run mounts no task attachment"
@@ -11325,12 +11327,15 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
             Arc::make_mut(spec).pty_enabled = true;
         }
         assert!(
-            on_terminal.task_attachment(&ctx, &argv).unwrap().is_none(),
+            on_terminal
+                .task_attachment(&ctx, &argv, &[])
+                .unwrap()
+                .is_none(),
             "{key}: a box whose argv runs on its terminal is no run and mounts no task attachment"
         );
         assert!(
             launch("plain", boxes::TASK_BOX_TYPE)
-                .task_attachment(&ctx, &argv)
+                .task_attachment(&ctx, &argv, &[])
                 .unwrap()
                 .is_none(),
             "{key}: a task with no attachment mounts none"
@@ -11341,16 +11346,115 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
         "[tasks.peek]\nattachment.file.\"/etc/hosts\" = \"read-only\"\nbash = \"true\"\n",
     );
     let refused = launch("peek", boxes::TASK_BOX_TYPE)
-        .task_attachment(&ctx, &argv)
+        .task_attachment(&ctx, &argv, &[])
         .unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
     assert!(TaskAttachmentRefused::of(&refused).is_some());
     assert_eq!(
         refused.to_string(),
         "refused task 'peek': its `attachments.file` entry `/etc/hosts` is not under `~/`, the \
-         session's home, and a task may attach in only paths there; a loadout copies host files \
-         in at activation, not as a live mount"
+         session's home, and no `min task run` on the host approved it for this box; a loadout \
+         copies host files in at activation, not as a live mount"
     );
+}
+
+/// An entry outside `~/` is mounted only as the box's record holds it: the
+/// same kind and the setting the task declares. A record that holds the
+/// entry as ignored leaves it out, and a task left with no entry mounts
+/// none. Any other entry refuses the launch.
+#[test]
+fn a_task_launch_mounts_an_entry_outside_home_only_as_its_record_holds_it() {
+    use boxes::{HostTaskAttachment, HostTaskAttachmentDecision as Decision};
+    use mfile::spec::{BoxSpec, SpecFlags};
+    use std::sync::Arc;
+
+    let launch = |entry: &str| {
+        let mut spec =
+            BoxSpec::from_entry(mfile::spec::EntrySource::default(), SpecFlags::default());
+        spec.entry = entry.to_string();
+        spec.box_type = boxes::TASK_BOX_TYPE.to_string();
+        spec.type_root = None;
+        spec.lifetime = mfile::spec::Lifetime::UntilComplete;
+        spec.entrypoint = mfile::spec::Entrypoint::Exec(vec!["/usr/bin/bash".to_string()]);
+        spec.pty_enabled = false;
+        LaunchSpec {
+            spec: Some(Arc::new(spec)),
+            for_hooks: false,
+        }
+    };
+    let argv = LaunchEntrypoint::Argv {
+        program: "/usr/bin/bash".to_string(),
+        args: Vec::new(),
+    };
+    let held = |path: &str, file: bool, decision: Decision| HostTaskAttachment {
+        path: path.to_string(),
+        file,
+        decision,
+    };
+    let (_repo, _state, ctx) = crate::task_attachments::fixture_ctx(
+        "[tasks.cache]
+attachment.dir.\"/work/build-cache\" = \"read-write\"
+\
+         attachment.dir.\"~/out\" = \"read-write\"
+bash = \"true\"
+
+\
+         [tasks.only]
+attachment.dir.\"/work/build-cache\" = \"read-write\"
+bash = \"true\"
+",
+    );
+    let mounted = |approved: &[HostTaskAttachment]| {
+        launch("cache")
+            .task_attachment(&ctx, &argv, approved)
+            .map(|found| found.map(|(_, attachment)| attachment))
+    };
+
+    let attachment = mounted(&[held("/work/build-cache", false, Decision::ReadWrite)])
+        .expect("an approved entry is not refused")
+        .expect("the task's attachment is mounted");
+    assert_eq!(
+        attachment.dir.get("/work/build-cache"),
+        Some(&mfile::AttachmentSetting::ReadWrite)
+    );
+    assert!(attachment.dir.contains_key("~/out"));
+
+    let attachment = mounted(&[held("/work/build-cache", false, Decision::Ignored)])
+        .expect("an ignored entry is not refused")
+        .expect("the entry under `~/` is still mounted");
+    assert!(!attachment.dir.contains_key("/work/build-cache"));
+    assert!(attachment.dir.contains_key("~/out"));
+    assert!(
+        launch("only")
+            .task_attachment(
+                &ctx,
+                &argv,
+                &[held("/work/build-cache", false, Decision::Ignored)]
+            )
+            .unwrap()
+            .is_none(),
+        "a task whose every entry is ignored mounts none"
+    );
+
+    for (why, approved) in [
+        ("no entry", Vec::new()),
+        (
+            "a read-only approval of a read-write entry",
+            vec![held("/work/build-cache", false, Decision::ReadOnly)],
+        ),
+        (
+            "a file approval of a directory entry",
+            vec![held("/work/build-cache", true, Decision::ReadWrite)],
+        ),
+        (
+            "another path",
+            vec![held("/work/build-cache2", false, Decision::ReadWrite)],
+        ),
+    ] {
+        let refused = mounted(&approved).expect_err(why);
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{why}");
+        assert!(TaskAttachmentRefused::of(&refused).is_some(), "{why}");
+    }
 }
 
 /// The launch decides from the run entrypoint, never from the Box Type's
@@ -11387,7 +11491,7 @@ fn a_run_entry_of_another_type_mounts_its_attachment_table_as_a_task_does() {
     );
     for box_type in [boxes::TASK_BOX_TYPE, boxes::SESSION_BOX_TYPE, "ci"] {
         let (task, attachment) = launch("p", box_type)
-            .task_attachment(&ctx, &argv)
+            .task_attachment(&ctx, &argv, &[])
             .expect("a `~/` entry is not refused")
             .unwrap_or_else(|| panic!("{box_type}: the run's attachment is mounted"));
         assert_eq!(task, "p");
@@ -11397,7 +11501,7 @@ fn a_run_entry_of_another_type_mounts_its_attachment_table_as_a_task_does() {
             "{box_type}"
         );
         let refused = launch("peek", box_type)
-            .task_attachment(&ctx, &argv)
+            .task_attachment(&ctx, &argv, &[])
             .unwrap_err();
         assert!(TaskAttachmentRefused::of(&refused).is_some(), "{box_type}");
     }

@@ -1058,6 +1058,31 @@ impl HostIpEnforcement {
     }
 }
 
+/// A task attachment entry outside `~/`, as the creating client judged it against the user's
+/// `[patches]` policy on its own machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTaskAttachment {
+    /// The entry's key as the task declares it: an absolute path.
+    pub path: String,
+    /// Whether it is an `attachments.file` entry, not an `attachments.dir` one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file: bool,
+    /// What the policy decided for it.
+    pub decision: HostTaskAttachmentDecision,
+}
+
+/// What the user's `[patches]` policy decided for a [`HostTaskAttachment`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostTaskAttachmentDecision {
+    /// Allowed, for a task that declares it read-only.
+    ReadOnly,
+    /// Allowed, for a task that declares it read-write.
+    ReadWrite,
+    /// Matched by an `ignore` rule: the box starts without it.
+    Ignored,
+}
+
 /// One grant's sealed value, delivered into the box: the box's
 /// environment holds `sealed` in the variable `variable`. The value is
 /// sealed to this host's Box Egress Proxy key, so it is not a credential
@@ -1212,6 +1237,12 @@ pub struct Record {
     /// no grant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<SealedDelivery>,
+
+    /// The task attachment entries outside `~/` the creating client judged against the user's
+    /// `[patches]` policy. A launch of the box's task mounts an allowed one and leaves an ignored
+    /// one out. Any other entry outside `~/` refuses the launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_task_attachments: Vec<HostTaskAttachment>,
 
     /// The CAs the box's provider added that no stored spec holds, each PEM-encoded: the Box Egress
     /// Proxy's interception anchor of a box created with no spec. A box created with a spec holds
@@ -2629,6 +2660,7 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             infrastructure_cas: Vec::new(),
             host_trusted_cas: Vec::new(),
             box_type: None,
