@@ -11068,10 +11068,11 @@ whole b3d1b22f4df1340681ef0ddaf8280aa63daa99b5ddf5bd8643e21db2d99f1f04 ../boxpla
 whole 9e584aef80cdb89d5682e457c010a7e1851cfedcaa4973bc0fe641113eb079f8 ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
+whole ad32d3209436127a6d168dd1baeee6119a6fa96fb628905f68c8819be8e99378 ../boxplan-model/src/ends.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
 whole 409b3280f1db8b3b22bef589f01de73bf5febfdc7912e0c20740a372f2fd6da5 ../boxplan-model/src/found.rs
 whole e536f261e1091931b4e152abe9830947b222c0e5c105b0480d5204eb249c4ff3 ../boxplan-model/src/launch.rs
-whole 979716fa5830ec7735d6256bcbccb5ed48cb5042c5fd54b3f0c64bf01b53699a ../boxplan-model/src/lib.rs
+whole d27cbc1b7daac65c7dbbb9623d625b312a13e2b528af9fa8058a3d09e3d8c1ad ../boxplan-model/src/lib.rs
 whole 93fb45ecbd68a4f8f8153c42fde01c8584bc2a432bfce1339625ed491669bf9c ../boxplan-model/src/proofs.rs
 whole 69ff41dff30d3bd92351e92b41c9da7340c2420952712e31285562f082094e10 ../boxplan-model/src/props.rs
 whole 9663942fa35320bc0376e6b4aebf4d37baa9568ccdad717e9012b03632103a84 ../boxplan-model/Cargo.toml
@@ -11107,8 +11108,9 @@ whole e9f81768dcddbb2555d9d070454ceee030b41682bd3cc44379b16f3f08bee135 ../fv-cer
 whole ef743783a28a69f5b8f2684db344cd89ffd67dc72003d3db7fc4fcf1d8708d4e ../fv-certfile/src/lib.rs
 whole 1c9f521da2e589e920892cc375c748479e3e49850f3136d5c37ccd9ec349ce37 ../fv-recheck/Cargo.toml
 whole 3fd7582f3c9022d28562dd03eb2003e809c6eb4669ab6e7c346ae9b3e18661cd ../fv-recheck/src/lib.rs
-whole 845865a432ea7bfcad733077402937fee181d5adeb9e48df255bd913aa4fcce9 ../fv-boxplan/src/lib.rs
+whole bef5205c1291362b5c5dc1ec19c1c216412a16ef213bbfc42b674981ea11b415 ../fv-boxplan/src/lib.rs
 whole 01da7a42d921c83e442c2d510b5df6dab8dcbbc5b695aebf9c7994f93e6d7c21 ../fv-boxplan/tests/certificates.rs
+whole 2042d970f7351f9fd85a103cc163cc1e1b96d75a477aae5fffbe9c94bf3aa3f9 ../fv-boxplan/tests/ends.rs
 whole 21903b473393a62295fd21b3196dd46124b67f9e84bd9ca647262b03e1cf1ad9 ../fv-boxplan/tests/extent.rs
 whole 1aceb8e1e09cb31d46fdb868bd8a623510e820036879d44e00a40075a1ed4740 ../fv-boxplan/tests/replay.rs
 whole 4ec82ec7d9d6507520d85ac6935779c49cba15358f260ff64dc308a4cc6aa3d1 ../fv-boxplan/tests/rows.rs

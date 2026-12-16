@@ -25,3 +25,24 @@ impl Machine for Launch {
         boxplan_model::step(d, s, a)
     }
 }
+
+/// How a box ends, and whether the lock of its id slot outlasts it
+/// (`boxplan_model::ends`).
+#[derive(Debug)]
+pub enum Ends {}
+
+impl Machine for Ends {
+    type Param = boxplan_model::ends::EndsDesign;
+    type State = boxplan_model::ends::E;
+    type Action = boxplan_model::ends::EndAct;
+    const NAME: &'static str = "ends";
+    const ACTIONS: &'static [boxplan_model::ends::EndAct] = &boxplan_model::ends::EndAct::ALL;
+
+    fn init(d: &Self::Param) -> Self::State {
+        boxplan_model::ends::init(d)
+    }
+
+    fn step(d: &Self::Param, s: &Self::State, a: Self::Action) -> Option<Self::State> {
+        boxplan_model::ends::step(d, s, a)
+    }
+}
