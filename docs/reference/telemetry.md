@@ -304,7 +304,7 @@ same for every install:
 **Where the install command was copied from** (for example, the docs) names
 a page or a file, not a person or a machine. The install command on the
 [install page](../guide/install.md) ends in `/preview/docs`, and the one in
-the README ends in `/stable/gh`. The installer writes that name to
+the README ends in `/preview/gh`. The installer writes that name to
 `install.toml` as `origin`, and sends it nowhere itself. `min` sends it only
 in this check, and the switches below stop it. An install from a command
 with no name after the channel, such as `/stable`, records none and sends
