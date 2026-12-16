@@ -6,12 +6,11 @@
 # Pins the install-attribution requirements that live in this repository's
 # docs (gominimal/webapp docs/specs/03-spec-install-attribution): the install
 # commands on the docs install and getting-started pages carry `/preview/docs`
-# (INA-054), the README's carry `/stable/gh` (INA-055), the uninstall,
-# force-stop and update commands on the install page, the upgrade page and the
-# telemetry page carry the bare `/preview`, and the README's uninstall command
-# the bare `/stable` (INA-056), every install command is https only (INA-088),
-# and the telemetry page lists the origin and names the install commands'
-# paths (INA-066).
+# (INA-054), the README's carry `/preview/gh` (INA-055), the uninstall,
+# force-stop and update commands on the install page, the upgrade page, the
+# telemetry page and the README carry the bare `/preview` (INA-056), every
+# install command is https only (INA-088), and the telemetry page lists the
+# origin and names the install commands' paths (INA-066).
 #
 # An install command is a `curl` line that fetches a `go.minimal.dev`
 # channel and pipes it to a bare `sh`. A line that passes the script arguments
@@ -70,9 +69,8 @@ want_every() {
 
 # The URL, and what follows it, of a command.
 url_docs="https://go\.minimal\.dev/preview/docs'? \| sh$"
-url_gh="https://go\.minimal\.dev/stable/gh'? \| sh$"
+url_gh="https://go\.minimal\.dev/preview/gh'? \| sh$"
 url_bare="https://go\.minimal\.dev/preview'? \| sh( -s -- .*)?$"
-url_bare_stable="https://go\.minimal\.dev/stable'? \| sh( -s -- .*)?$"
 
 check_docs_install_commands_carry_docs() {
     want_every "every install command on the docs install page uses /preview/docs (INA-054)" \
@@ -82,13 +80,13 @@ check_docs_install_commands_carry_docs() {
 }
 
 check_readme_install_commands_carry_gh() {
-    want_every "every install command in the README uses /stable/gh (INA-055)" \
+    want_every "every install command in the README uses /preview/gh (INA-055)" \
         "$url_gh" "$(install_commands "$readme")"
 }
 
 check_uninstall_and_update_commands_are_bare() {
-    want_every "the README's uninstall command uses the bare /stable (INA-056)" \
-        "$url_bare_stable" "$(argument_commands "$readme" | grep -e '--uninstall' || true)"
+    want_every "the README's uninstall command uses the bare /preview (INA-056)" \
+        "$url_bare" "$(argument_commands "$readme" | grep -e '--uninstall' || true)"
     want_every "the docs install page's uninstall command uses the bare /preview (INA-056)" \
         "$url_bare" "$(argument_commands "$install_page" | grep -e '--uninstall' || true)"
     want_every "the docs install page's force-stop command uses the bare /preview (INA-056)" \
@@ -97,8 +95,8 @@ check_uninstall_and_update_commands_are_bare() {
         "$url_bare" "$(argument_commands "$install_page")"
     want_every "every command with arguments on the upgrade page uses the bare /preview (INA-056)" \
         "$url_bare" "$(argument_commands "$upgrade_page")"
-    want_every "every command with arguments in the README uses the bare path (INA-056)" \
-        "https://go\.minimal\.dev/[a-z]+'? \| sh -s -- " "$(argument_commands "$readme")"
+    want_every "every command with arguments in the README uses the bare /preview (INA-056)" \
+        "$url_bare" "$(argument_commands "$readme")"
     want_every "the telemetry page's update command uses the bare /preview (INA-056)" \
         "$url_bare" "$(commands "$telemetry_page")"
 }
@@ -141,7 +139,7 @@ check_telemetry_page_lists_the_origin() {
     want_origin_item "the fields table's origin row" "$_row"
     want_origin_item "the page's text" "$(grep -vE '^\|' "$telemetry_page")"
     if tr '\n' ' ' <"$telemetry_page" |
-        grep -qF "ends in \`/preview/docs\`, and the one in the README ends in \`/stable/gh\`"; then
+        grep -qF "ends in \`/preview/docs\`, and the one in the README ends in \`/preview/gh\`"; then
         ok "the page names the paths of the install page's and the README's install commands (INA-066)"
     else
         bad "the page names the paths of the install page's and the README's install commands (INA-066)"
