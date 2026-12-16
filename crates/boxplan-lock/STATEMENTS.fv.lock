@@ -11189,7 +11189,7 @@ absent ../fv-explore/build.rs
 absent ../fv-cert/build.rs
 absent ../fv-certfile/build.rs
 absent ../fv-recheck/build.rs
-whole f18c134856d6a56f97159c7286cec605845f70baf34fe72b42f7c7f5cb61ba68 ../../.github/workflows/ci-kani.yml
+whole 0232c2f8ae6d9222a1ce20937b4964c3e7009ad41bbccf5c05af39563b901032 ../../.github/workflows/ci-kani.yml
 whole 7046762a683988cb03b3f6aa122eeffea715e096ffd2026d29baa29b65527fdb ../../scripts/kani.sh
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
@@ -11233,4 +11233,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 52c406e4b3b3bdfc59d8686453b0056c2b064b752585e785c69a91c0e5e5925f ../../scripts/verus.sh
+whole 3885fd83298d7f6e97a0bfdb8c21b5a3c94235602bac2715c64538d5ad1b628c ../../scripts/verus.sh
