@@ -4478,7 +4478,7 @@ int main(int argc, char **argv) {
             attachment(&home.join("two"), "/home/dup", true, false),
             attachment(&outside, "/home/ext/new", true, false),
         ];
-        let config = launchable("plan-attachmented")
+        let config = launchable("plan-attached")
             .with_rootfs(std::iter::once(SandboxMapped::Dir(probe.rootfs.clone())))
             .with_dns(false)
             .with_session_dirs_mapped(home.clone(), working, attachments);
