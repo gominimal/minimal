@@ -31,13 +31,15 @@ GitHub access and secrets need macOS, or Linux where `/dev/kvm` opens for your u
 ## Install
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL 'https://go.minimal.dev/stable/gh' | sh
+curl --proto "=https" --tlsv1.2 -fsSL 'https://go.minimal.dev/preview/gh' | sh
 ```
+
+This installs from the `preview` channel, which has the newest release line. The `stable` channel has the line before it and gets only fixes. To install from `stable`, use `go.minimal.dev/stable/gh` in place of `go.minimal.dev/preview/gh`.
 
 The installer puts `min` on your PATH in new shells and sets up shell completions. This command removes Minimal:
 
 ```shell
-curl --proto "=https" --tlsv1.2 -fsSL 'https://go.minimal.dev/stable' | sh -s -- --uninstall
+curl --proto "=https" --tlsv1.2 -fsSL 'https://go.minimal.dev/preview' | sh -s -- --uninstall
 ```
 
 [Uninstall](docs/guide/install.md#uninstall) lists its flags.
