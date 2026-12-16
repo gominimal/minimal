@@ -1,18 +1,6 @@
-//! `minvmd status` subcommand (R4.3).
-//!
-//! Reads the daemon state and prints it.
-//! A non-blocking advisory read lock is attempted on `lifecycle.lock` to detect
-//! concurrent lifecycle transitions; if the lock cannot be acquired the command
-//! exits with code 2 (lock contention).
-//!
-//! With `--row <name>` it reads one box's row through the control socket
-//! instead and prints the read-only row verb's reply.
-//!
-//! Exit codes:
-//! - 0 — daemon is Running, or a `--row` read answered with a live box's row
-//! - 1 — daemon is stopped (or not yet provisioned), or a `--row` read
-//!   answered with the no-row marker
-//! - 2 — lock contention; another process is transitioning state
+//! `minvmd status` prints the daemon state, or with `--row <name>` one box's row read through the
+//! control socket. Exit codes are 0 for a running daemon or a live row, 1 for a stopped daemon or
+//! the no-row marker, and 2 when the advisory read lock on `lifecycle.lock` cannot be taken.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
@@ -27,23 +15,16 @@ use crate::metrics::VmMetrics;
 use crate::state::{State, StateDir};
 use minimald_rpc::{BoxControlReply, BoxControlRequest, BoxRow, ReadRowRequest};
 
-/// Exit classification returned by [`run`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum StatusExit {
-    /// Daemon is `Running` — exit code 0.
     Running,
-    /// Daemon is not running — exit code 1.
     Stopped,
-    /// Could not acquire the advisory read lock — exit code 2.
     LockContention,
-    /// A `--row` read answered with a live box's row — exit code 0.
     Row,
-    /// A `--row` read answered with the no-row marker — exit code 1.
     NoRow,
 }
 
 impl StatusExit {
-    /// Numeric process exit code for this status.
     pub fn code(&self) -> i32 {
         match self {
             Self::Running => 0,
@@ -55,11 +36,6 @@ impl StatusExit {
     }
 }
 
-/// Run the `status` subcommand.
-///
-/// `json`: if true, print a JSON object; otherwise print a human-readable line.
-/// `row`: when `Some(name)`, print the read-only row verb's reply for that
-/// box's row instead of the lifecycle report.
 pub fn run(json: bool, row: Option<String>) -> Result<StatusExit> {
     match row {
         Some(name) => run_row_read(json, &name),
@@ -67,24 +43,14 @@ pub fn run(json: bool, row: Option<String>) -> Result<StatusExit> {
     }
 }
 
-/// How long the row read waits for the daemon's one reply line before
-/// giving up on the socket: the daemon answers the read-only verb from
-/// memory, so a read that outlives this is a daemon that is not answering.
+/// The daemon answers the read from memory, so a read that outlives this is not being answered.
 const ROW_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What a `--row` read answered: the row a live box holds, or the no-row
-/// marker for a name no live box holds.
 enum RowRead {
-    /// The read-only row verb's answer for a live box.
     Row(BoxRow),
-    /// The read-only row verb's answer for a name no live box holds.
     NoRow { name: String },
 }
 
-/// Run a `--row <name>` read: ask the VM host daemon for the box's
-/// row over its control socket, print the reply, and classify the exit — a
-/// row is 0, the no-row marker 1 — so a script can watch a box's row go
-/// without parsing the reply.
 fn run_row_read(json: bool, name: &str) -> Result<StatusExit> {
     let sock_path = crate::control::resolve_control_sock()
         .context("resolving the VM host daemon's control socket")?;
@@ -92,8 +58,6 @@ fn run_row_read(json: bool, name: &str) -> Result<StatusExit> {
     let read = match reply {
         BoxControlReply::Row(row) => RowRead::Row(row),
         BoxControlReply::NoRow { name, .. } => RowRead::NoRow { name },
-        // The reply shapes are disjoint, so this arm is a daemon speaking
-        // another verb's answer to the read — not the row asked for.
         other => anyhow::bail!(
             "the VM host daemon answered the row read for {name:?} with another \
              verb's reply: {other:?}"
@@ -106,10 +70,8 @@ fn run_row_read(json: bool, name: &str) -> Result<StatusExit> {
     })
 }
 
-/// Ask the daemon for the box's row: one JSON request line in, one JSON
-/// reply line back, the control protocol's own exchange — so the read
-/// answers what the daemon's table holds, never what this process could
-/// derive from the state dir.
+/// The read answers what the daemon's table holds, never what this process could derive from the
+/// state dir.
 fn read_box_row(sock_path: &Path, name: &str) -> Result<BoxControlReply> {
     let mut stream = UnixStream::connect(sock_path).with_context(|| {
         format!(
@@ -141,9 +103,6 @@ fn read_box_row(sock_path: &Path, name: &str) -> Result<BoxControlReply> {
         .with_context(|| format!("the VM host daemon's row read reply did not parse: {reply}"))
 }
 
-/// The reply's printed text: the `--json` document or the human line, as
-/// the reply's own shape either way — the row with the facts the host holds
-/// about the box, the no-row marker with the name asked about.
 fn row_read_text(read: &RowRead, json: bool) -> Result<String> {
     match read {
         RowRead::Row(row) if json => {
@@ -168,8 +127,6 @@ fn row_read_text(read: &RowRead, json: bool) -> Result<String> {
     }
 }
 
-/// A port list's human spelling: comma-separated, no brackets — the line
-/// adds those.
 fn ports_text(ports: &[u16]) -> String {
     ports
         .iter()
@@ -181,9 +138,8 @@ fn ports_text(ports: &[u16]) -> String {
 fn run_with_state_dir(json: bool, dir: std::path::PathBuf) -> Result<StatusExit> {
     let state_dir = StateDir::new(dir).context("opening state dir")?;
 
-    // Non-blocking read lock: detect concurrent state transitions (R4.3).
-    // Dropped before effective_state, which may take the write lock to repair
-    // stale state (same-process fds would deadlock otherwise).
+    // Dropped before effective_state, which may take the write lock to repair stale state. A lock
+    // from the same process would deadlock otherwise.
     {
         let rw = state_dir
             .lifecycle_lock()
@@ -203,8 +159,6 @@ fn run_with_state_dir(json: bool, dir: std::path::PathBuf) -> Result<StatusExit>
         Some(now.saturating_sub(started))
     });
 
-    // Sample live host-visible metrics only for a running VM with a tracked
-    // PID (R9.1); reading process stats does not disturb the VM (R9.2).
     let metrics = match (state.lifecycle, state.vmm_pid) {
         (Lifecycle::Running, Some(pid)) => crate::metrics::sample(pid),
         _ => None,
@@ -225,10 +179,8 @@ fn run_with_state_dir(json: bool, dir: std::path::PathBuf) -> Result<StatusExit>
     })
 }
 
-/// The serialised shape of `minvmd status --json` (R4.3 + R9.1). `vcpus` and
-/// `ram_mib` are the values the running VM booted with (or the effective
-/// next-boot resolution when stopped). `metrics` is `null` unless the VM is
-/// running.
+/// `vcpus` and `ram_mib` are what the running VM booted with, or the next-boot resolution when
+/// stopped. `metrics` is `null` unless the VM is running.
 #[derive(Debug, Serialize)]
 struct StatusReport {
     state: &'static str,
@@ -239,8 +191,6 @@ struct StatusReport {
     metrics: Option<VmMetrics>,
 }
 
-/// Assemble the report from already-resolved inputs. Pure (no I/O) so the JSON
-/// shape is unit-testable without a live VM.
 fn build_report(
     state: &State,
     uptime_seconds: Option<u64>,
@@ -258,20 +208,12 @@ fn build_report(
     }
 }
 
-/// The `vcpus`/`ram_mib` to report. For a *running* VM these are the values it
-/// was actually booted with (`State.booted_*`), so the reported figures match
-/// the live VM rather than a later `config set`'s next-boot resolution (#747,
-/// R2.6). When stopped — or reading a pre-#747 state file with no snapshot —
-/// they fall back to the effective (next-boot) resolution, which is the
-/// meaningful thing to show for a VM that is not running.
+/// A running VM reports the values it booted with, not a later `config set`'s next-boot values.
+/// Otherwise the effective next-boot resolution is reported.
 fn reported_resources(state: &State) -> (u8, u32) {
     match (state.lifecycle, state.booted_vcpus, state.booted_ram_mib) {
-        // Running with a recorded snapshot: report exactly what the live VM
-        // booted with (R2.6).
         (Lifecycle::Running, Some(vcpus), Some(ram_mib)) => (vcpus, ram_mib),
-        // Stopped — or a Running VM from a pre-#747 state file with no snapshot —
-        // falls back to the effective (next-boot) resolution, resolved from a
-        // single config read so the (vcpus, ram_mib) pair cannot tear.
+        // One config read, so the (vcpus, ram_mib) pair cannot tear.
         _ => crate::cmd::effective_resources(),
     }
 }
@@ -363,7 +305,6 @@ mod tests {
     fn stale_running_state_exits_stopped_and_repairs() {
         let tmp = tempfile::tempdir().unwrap();
         let sd = make_state_dir(&tmp);
-        // Running per the state file, but no alive-lock holder.
         sd.write_state(&State {
             lifecycle: Lifecycle::Running,
             vmm_pid: Some(12345),
@@ -404,7 +345,6 @@ mod tests {
         })
         .unwrap();
         let _lock = sd.try_acquire_alive_lock().unwrap().expect("acquire");
-        // run_with_state_dir prints to stdout; verify the exit code at minimum.
         let exit = run_with_state_dir(true, tmp.path().to_path_buf()).unwrap();
         assert_eq!(exit, StatusExit::Running);
     }
@@ -414,7 +354,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let sd = make_state_dir(&tmp);
 
-        // Hold an exclusive write lock and attempt a concurrent status.
         let mut lock = sd.lifecycle_lock().unwrap();
         let _held = lock.write().unwrap();
 
@@ -442,10 +381,6 @@ mod tests {
 
     #[test]
     fn running_reports_booted_snapshot_not_next_boot_resolution() {
-        // A VM booted at 2048 MiB / 4 vcpus. Even if `config set` later changed
-        // the persisted next-boot values, `status` must report what the live VM
-        // actually booted with (R2.6). booted_* set ⇒ no effective_* fallback, so
-        // this is deterministic.
         let state = State {
             lifecycle: Lifecycle::Running,
             vmm_pid: Some(1),
@@ -481,8 +416,6 @@ mod tests {
         assert_eq!(v["metrics"]["resident_bytes"], 1024 * 1024 * 1024u64);
     }
 
-    /// A live row as the row read's tests hold it: the shape the read-only
-    /// verb answers with.
     fn live_row() -> minimald_rpc::BoxRow {
         minimald_rpc::BoxRow {
             name: "web".to_string(),
@@ -497,8 +430,6 @@ mod tests {
         }
     }
 
-    /// The no-row marker's own document shape, so the `--json` text parses
-    /// back as the marker and not as a guess at its fields.
     #[derive(serde::Deserialize)]
     struct NoRowShape {
         name: String,
@@ -533,8 +464,6 @@ mod tests {
 
     #[test]
     fn row_read_sends_the_read_and_parses_the_answer() {
-        // Serve one canned reply the way the daemon's own control socket
-        // answers: one request line in, one reply line back.
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("control.sock");
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
