@@ -433,7 +433,7 @@ async fn run_session_exec(
     }
 
     // Promotes the record to `Active` so the exec passes minimald's status gate. Still required
-    // with no patches to upload: the daemon takes the no-patches shortcut past the patches-ready
+    // with no attachments to upload: the daemon takes the no-attachments shortcut past the attachments-ready
     // marker check and writes the record `Active`.
     {
         use minimald_rpc::{FinalizeSession, FinalizeSessionRequest};

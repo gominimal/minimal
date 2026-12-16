@@ -1,5 +1,5 @@
-//! Vars and patches without provenance: variable names and values, resolved vars, glob-based
-//! [`FileSet`]s, patch destinations and patches.
+//! Vars and attachments without provenance: variable names and values, resolved vars, glob-based
+//! [`FileSet`]s, attachment destinations and attachments.
 //!
 //! [`FileSet`] stores patterns as written and does no expansion.
 
@@ -41,21 +41,21 @@ pub enum VarError {
     },
 }
 
-/// Errors produced when constructing patch types.
+/// Errors produced when constructing attachment types.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
-pub enum PatchError {
+pub enum AttachmentError {
     #[error("invalid glob pattern `{pattern}`: {source}")]
     InvalidGlob {
         pattern: String,
         #[source]
         source: globset::Error,
     },
-    #[error("patch destination must not be empty")]
+    #[error("attachment destination must not be empty")]
     EmptyDest,
-    #[error("patch destination `{0}` must not contain `..` components")]
+    #[error("attachment destination `{0}` must not contain `..` components")]
     DestTraversal(Utf8PathBuf),
-    #[error("Patch destination must be relative to the home directory: {0}")]
+    #[error("Attachment destination must be relative to the home directory: {0}")]
     AbsoluteDestPath(#[source] paths::Error),
     #[error("Failed to walk {root}: {source}")]
     WalkFailure {
@@ -80,7 +80,7 @@ pub enum PatchError {
     #[error("canonical path is not valid UTF-8: {path_lossy}")]
     NonUtf8CanonicalPath { path_lossy: String },
     #[error(
-        "patch source {root} exceeds the {limit_bytes} byte size cap \
+        "attachment source {root} exceeds the {limit_bytes} byte size cap \
          for plain-directory sources; split it into narrower globs \
          or raise the cap"
     )]
@@ -616,7 +616,7 @@ impl From<VarValue> for crate::wire::primitives::WireVarSpec {
 ///
 /// # Wire format
 ///
-/// A bare string. Lists of patterns live one level up, at the patches array or in the policy
+/// A bare string. Lists of patterns live one level up, at the attachments array or in the policy
 /// fields.
 ///
 /// ```toml
@@ -634,11 +634,11 @@ impl FileSet {
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::InvalidGlob`] if `pattern` fails to parse.
-    pub fn try_new(pattern: impl Into<String>) -> Result<Self, PatchError> {
+    /// Returns [`AttachmentError::InvalidGlob`] if `pattern` fails to parse.
+    pub fn try_new(pattern: impl Into<String>) -> Result<Self, AttachmentError> {
         let pattern = pattern.into();
         let glob = globset::Glob::new(&pattern)
-            .map_err(|source| PatchError::InvalidGlob { pattern, source })?;
+            .map_err(|source| AttachmentError::InvalidGlob { pattern, source })?;
         let matcher = glob.compile_matcher();
         Ok(Self { glob, matcher })
     }
@@ -724,17 +724,17 @@ impl FileSet {
     /// this pattern.
     ///
     /// Per-entry failures (walk errors, non-UTF-8 paths) are accumulated into the returned
-    /// `Vec<PatchError>` rather than aborting the walk.
+    /// `Vec<AttachmentError>` rather than aborting the walk.
     ///
     /// `~` and `$VAR` are not expanded, so `~/...` patterns resolve to nothing unless expanded
     /// first. A pattern with no literal path prefix would start at `/`, so it produces an empty
-    /// result with a single [`PatchError::NoWalkRoot`] entry instead.
+    /// result with a single [`AttachmentError::NoWalkRoot`] entry instead.
     #[must_use]
-    pub fn resolve(&self, follow_links: bool) -> (Vec<HostPath>, Vec<PatchError>) {
+    pub fn resolve(&self, follow_links: bool) -> (Vec<HostPath>, Vec<AttachmentError>) {
         let Some(root) = self.walk_root() else {
             return (
                 Vec::new(),
-                vec![PatchError::NoWalkRoot {
+                vec![AttachmentError::NoWalkRoot {
                     pattern: self.pattern().to_owned(),
                 }],
             );
@@ -755,11 +755,11 @@ impl FileSet {
                         }
                     }
                     Ok(_) => {}
-                    Err(p) => errors.push(PatchError::NonUtf8Path {
+                    Err(p) => errors.push(AttachmentError::NonUtf8Path {
                         path_lossy: p.to_string_lossy().into_owned(),
                     }),
                 },
-                Err(source) => errors.push(PatchError::WalkFailure {
+                Err(source) => errors.push(AttachmentError::WalkFailure {
                     root: root_path.clone(),
                     source,
                 }),
@@ -795,7 +795,7 @@ impl<'de> serde::Deserialize<'de> for FileSet {
     }
 }
 
-/// A validated patch destination, relative to the sandbox user's home directory.
+/// A validated attachment destination, relative to the sandbox user's home directory.
 ///
 /// Rejected at construction: empty paths, absolute paths, and paths containing `..` components.
 /// `.` components and redundant slashes are dropped, so `etc/./foo//bar` becomes `etc/foo/bar`.
@@ -803,19 +803,19 @@ impl<'de> serde::Deserialize<'de> for FileSet {
 /// There is no `AsRef<std::path::Path>`, so a destination cannot reach host I/O without going
 /// through a [`paths::Translator`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PatchDest(SandboxRelPath);
+pub struct AttachmentDest(SandboxRelPath);
 
-impl PatchDest {
-    /// Construct a `PatchDest` after validation and normalization.
+impl AttachmentDest {
+    /// Construct a `AttachmentDest` after validation and normalization.
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::EmptyDest`] for empty paths, or
-    /// [`PatchError::DestTraversal`] for paths containing `..` components.
-    pub fn try_new(path: impl Into<Utf8PathBuf>) -> Result<Self, PatchError> {
+    /// Returns [`AttachmentError::EmptyDest`] for empty paths, or
+    /// [`AttachmentError::DestTraversal`] for paths containing `..` components.
+    pub fn try_new(path: impl Into<Utf8PathBuf>) -> Result<Self, AttachmentError> {
         let path = path.into();
         if path.as_str().is_empty() {
-            return Err(PatchError::EmptyDest);
+            return Err(AttachmentError::EmptyDest);
         }
         // Destinations are relative to the sandbox home, so a leading `~/` means "under home",
         // not a literal `~` directory. Strip it so no consumer creates `/home/~/.claude`. A bare
@@ -826,7 +826,7 @@ impl PatchDest {
             None => path,
         };
         if path.as_str().is_empty() {
-            return Err(PatchError::EmptyDest);
+            return Err(AttachmentError::EmptyDest);
         }
         // Drop CurDir, fail on ParentDir, keep the rest. RootDir is let through so
         // `SandboxRelPath::try_new` produces the more specific `AbsoluteDestPath` error.
@@ -834,12 +834,12 @@ impl PatchDest {
         for component in path.components() {
             match component {
                 Utf8Component::CurDir => {}
-                Utf8Component::ParentDir => return Err(PatchError::DestTraversal(path)),
+                Utf8Component::ParentDir => return Err(AttachmentError::DestTraversal(path)),
                 other => normalized.push(other.as_str()),
             }
         }
         Ok(Self(
-            SandboxRelPath::try_new(normalized).map_err(PatchError::AbsoluteDestPath)?,
+            SandboxRelPath::try_new(normalized).map_err(AttachmentError::AbsoluteDestPath)?,
         ))
     }
 
@@ -850,13 +850,13 @@ impl PatchDest {
     }
 }
 
-impl serde::Serialize for PatchDest {
+impl serde::Serialize for AttachmentDest {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(ser)
     }
 }
 
-impl<'de> serde::Deserialize<'de> for PatchDest {
+impl<'de> serde::Deserialize<'de> for AttachmentDest {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let p = Utf8PathBuf::deserialize(deserializer)?;
         Self::try_new(p).map_err(serde::de::Error::custom)
@@ -874,17 +874,17 @@ impl<'de> serde::Deserialize<'de> for PatchDest {
 /// globs, directory copies) it is the destination directory. The apply layer enforces this,
 /// because it needs the expanded paths.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct Patch {
+pub struct Attachment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     source: String,
-    dest: PatchDest,
+    dest: AttachmentDest,
 }
 
-impl Patch {
-    /// Construct a new patch.
+impl Attachment {
+    /// Construct a new attachment.
     #[must_use]
-    pub fn new(source: impl Into<String>, dest: PatchDest) -> Self {
+    pub fn new(source: impl Into<String>, dest: AttachmentDest) -> Self {
         Self {
             source: source.into(),
             dest,
@@ -900,20 +900,20 @@ impl Patch {
 
     /// The destination path inside the sandbox.
     #[must_use]
-    pub fn dest(&self) -> &PatchDest {
+    pub fn dest(&self) -> &AttachmentDest {
         &self.dest
     }
 }
 
-/// An ordered collection of [`Patch`] entries, the wire form of a `patches = [...]` array.
+/// An ordered collection of [`Attachment`] entries, the wire form of a `attachments = [...]` array.
 ///
-/// A wire row with a list of sources fans out into one [`Patch`] per pattern, sharing `description`
+/// A wire row with a list of sources fans out into one [`Attachment`] per pattern, sharing `description`
 /// and `dest`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(transparent)]
-pub struct Patches(Vec<Patch>);
+pub struct Attachments(Vec<Attachment>);
 
-impl<'de> serde::Deserialize<'de> for Patches {
+impl<'de> serde::Deserialize<'de> for Attachments {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
         #[serde(untagged)]
@@ -926,7 +926,7 @@ impl<'de> serde::Deserialize<'de> for Patches {
             #[serde(default)]
             description: Option<String>,
             source: Source,
-            dest: PatchDest,
+            dest: AttachmentDest,
         }
         let rows: Vec<Row> = Vec::deserialize(deserializer)?;
         let mut out = Vec::with_capacity(rows.len());
@@ -937,14 +937,14 @@ impl<'de> serde::Deserialize<'de> for Patches {
         } in rows
         {
             match source {
-                Source::One(s) => out.push(Patch {
+                Source::One(s) => out.push(Attachment {
                     description,
                     source: s,
                     dest,
                 }),
                 Source::Many(ss) => {
                     for s in ss {
-                        out.push(Patch {
+                        out.push(Attachment {
                             description: description.clone(),
                             source: s,
                             dest: dest.clone(),
@@ -957,79 +957,79 @@ impl<'de> serde::Deserialize<'de> for Patches {
     }
 }
 
-impl Patches {
+impl Attachments {
     /// Construct an empty collection.
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Construct from a vector of patches.
+    /// Construct from a vector of attachments.
     #[must_use]
-    pub fn new(patches: Vec<Patch>) -> Self {
-        Self(patches)
+    pub fn new(attachments: Vec<Attachment>) -> Self {
+        Self(attachments)
     }
 
-    /// Append a patch in place.
-    pub fn push(&mut self, patch: Patch) {
-        self.0.push(patch);
+    /// Append an attachment in place.
+    pub fn push(&mut self, attachment: Attachment) {
+        self.0.push(attachment);
     }
 
-    /// Returns `true` if there are no patches.
+    /// Returns `true` if there are no attachments.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Number of patches.
+    /// Number of attachments.
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Iterate over the patches.
-    pub fn iter(&self) -> std::slice::Iter<'_, Patch> {
+    /// Iterate over the attachments.
+    pub fn iter(&self) -> std::slice::Iter<'_, Attachment> {
         self.0.iter()
     }
 
-    /// Append all patches from another collection.
-    pub fn extend(&mut self, other: Patches) {
+    /// Append all attachments from another collection.
+    pub fn extend(&mut self, other: Attachments) {
         self.0.extend(other.0);
     }
 }
 
-impl FromIterator<Patch> for Patches {
-    fn from_iter<I: IntoIterator<Item = Patch>>(iter: I) -> Self {
+impl FromIterator<Attachment> for Attachments {
+    fn from_iter<I: IntoIterator<Item = Attachment>>(iter: I) -> Self {
         Self(iter.into_iter().collect())
     }
 }
 
-impl<'a> IntoIterator for &'a Patches {
-    type Item = &'a Patch;
-    type IntoIter = std::slice::Iter<'a, Patch>;
+impl<'a> IntoIterator for &'a Attachments {
+    type Item = &'a Attachment;
+    type IntoIter = std::slice::Iter<'a, Attachment>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter()
     }
 }
 
-impl IntoIterator for Patches {
-    type Item = Patch;
-    type IntoIter = std::vec::IntoIter<Patch>;
+impl IntoIterator for Attachments {
+    type Item = Attachment;
+    type IntoIter = std::vec::IntoIter<Attachment>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
     }
 }
 
-/// A single patch's resolved endpoints: where the file lives on the
+/// A single attachment's resolved endpoints: where the file lives on the
 /// host, and where it lands inside the sandbox (relative to the
 /// sandbox user's home directory).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResolvedPatch {
+pub struct ResolvedAttachment {
     host_path: HostAbsPath,
     destination: SandboxRelPath,
 }
 
-impl ResolvedPatch {
+impl ResolvedAttachment {
     #[must_use]
     pub fn new(host_path: HostAbsPath, destination: SandboxRelPath) -> Self {
         Self {
@@ -1051,13 +1051,13 @@ impl ResolvedPatch {
         &self.destination
     }
 
-    /// Consume the [`ResolvedPatch`] and return `(host_path, destination)`.
+    /// Consume the [`ResolvedAttachment`] and return `(host_path, destination)`.
     pub fn into_parts(self) -> (HostAbsPath, SandboxRelPath) {
         (self.host_path, self.destination)
     }
 }
 
-impl core::fmt::Display for ResolvedPatch {
+impl core::fmt::Display for ResolvedAttachment {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
@@ -1068,8 +1068,8 @@ impl core::fmt::Display for ResolvedPatch {
     }
 }
 
-impl From<crate::wire::primitives::WireResolvedPatch> for ResolvedPatch {
-    fn from(p: crate::wire::primitives::WireResolvedPatch) -> Self {
+impl From<crate::wire::primitives::WireResolvedAttachment> for ResolvedAttachment {
+    fn from(p: crate::wire::primitives::WireResolvedAttachment) -> Self {
         Self {
             host_path: p.host_path,
             destination: p.destination,
@@ -1384,20 +1384,23 @@ mod tests {
     }
 
     #[test]
-    fn patchdest_rejects_empty() {
-        assert!(matches!(PatchDest::try_new(""), Err(PatchError::EmptyDest)));
-    }
-
-    #[test]
-    fn patchdest_rejects_traversal() {
+    fn attachmentdest_rejects_empty() {
         assert!(matches!(
-            PatchDest::try_new("foo/../bar"),
-            Err(PatchError::DestTraversal(_))
+            AttachmentDest::try_new(""),
+            Err(AttachmentError::EmptyDest)
         ));
     }
 
     #[test]
-    fn patchdest_strips_leading_home_tilde() {
+    fn attachmentdest_rejects_traversal() {
+        assert!(matches!(
+            AttachmentDest::try_new("foo/../bar"),
+            Err(AttachmentError::DestTraversal(_))
+        ));
+    }
+
+    #[test]
+    fn attachmentdest_strips_leading_home_tilde() {
         let cases = [
             ("~/.claude", ".claude"),
             ("~/foo/bar", "foo/bar"),
@@ -1406,22 +1409,25 @@ mod tests {
         for (input, expected) in cases {
             if expected.is_empty() {
                 assert!(
-                    matches!(PatchDest::try_new(input), Err(PatchError::EmptyDest)),
+                    matches!(
+                        AttachmentDest::try_new(input),
+                        Err(AttachmentError::EmptyDest)
+                    ),
                     "input {input} should reject as empty after tilde strip",
                 );
             } else {
-                let dest = PatchDest::try_new(input).expect(input);
+                let dest = AttachmentDest::try_new(input).expect(input);
                 assert_eq!(dest.as_sandbox_path().as_str(), expected, "input: {input}");
             }
         }
         assert!(matches!(
-            PatchDest::try_new("~"),
-            Err(PatchError::EmptyDest)
+            AttachmentDest::try_new("~"),
+            Err(AttachmentError::EmptyDest)
         ));
     }
 
     #[test]
-    fn patchdest_drops_curdir_and_redundant_slashes() {
+    fn attachmentdest_drops_curdir_and_redundant_slashes() {
         let cases = [
             ("etc/./foo", "etc/foo"),
             ("etc//foo", "etc/foo"),
@@ -1431,53 +1437,54 @@ mod tests {
             ("etc//.//foo", "etc/foo"),
         ];
         for (input, expected) in cases {
-            let dest = PatchDest::try_new(input).expect(input);
+            let dest = AttachmentDest::try_new(input).expect(input);
             assert_eq!(dest.as_sandbox_path().as_str(), expected, "input: {input}");
         }
     }
 
     #[test]
-    fn patchdest_traversal_check_runs_after_normalization_walk() {
+    fn attachmentdest_traversal_check_runs_after_normalization_walk() {
         assert!(matches!(
-            PatchDest::try_new("etc/.././foo"),
-            Err(PatchError::DestTraversal(_))
+            AttachmentDest::try_new("etc/.././foo"),
+            Err(AttachmentError::DestTraversal(_))
         ));
     }
 
     #[test]
-    fn patch_deserialize_rejects_bad_dest() {
-        let err = toml::from_str::<Wrap<Patch>>(r#"x = { dest = "foo/../bar", source = "a" }"#)
-            .unwrap_err();
+    fn attachment_deserialize_rejects_bad_dest() {
+        let err =
+            toml::from_str::<Wrap<Attachment>>(r#"x = { dest = "foo/../bar", source = "a" }"#)
+                .unwrap_err();
         assert!(err.to_string().contains(".."), "got: {err}");
     }
 
     #[test]
-    fn patch_with_string_source() {
-        let p: Patch = parse(r#"x = { dest = "etc/foo.conf", source = "./foo.conf" }"#);
+    fn attachment_with_string_source() {
+        let p: Attachment = parse(r#"x = { dest = "etc/foo.conf", source = "./foo.conf" }"#);
         assert_eq!(p.dest().as_sandbox_path().as_str(), "etc/foo.conf");
         assert_eq!(p.source(), "./foo.conf");
     }
 
     #[test]
-    fn patches_deserialize_from_array() {
+    fn attachments_deserialize_from_array() {
         let src = r#"
             x = [
                 { dest = "a", source = "a" },
                 { dest = "b", source = "b" },
             ]
         "#;
-        let ps: Patches = parse(src);
+        let ps: Attachments = parse(src);
         assert_eq!(ps.len(), 2);
     }
 
     #[test]
-    fn patches_fan_out_multi_pattern_source() {
+    fn attachments_fan_out_multi_pattern_source() {
         let src = r#"
             x = [
                 { dest = "wallpapers", source = ["a/*.jpg", "a/*.png"] },
             ]
         "#;
-        let ps: Patches = parse(src);
+        let ps: Attachments = parse(src);
         assert_eq!(ps.len(), 2);
         let dests: Vec<_> = ps
             .iter()
@@ -1489,13 +1496,13 @@ mod tests {
     }
 
     #[test]
-    fn patches_fan_out_propagates_description() {
+    fn attachments_fan_out_propagates_description() {
         let src = r#"
             x = [
                 { description = "lovely-fonts", dest = "fonts", source = ["a.ttf", "b.ttf"] },
             ]
         "#;
-        let ps: Patches = parse(src);
+        let ps: Attachments = parse(src);
         assert_eq!(ps.len(), 2);
         // `description` is private, so read it from the Debug output.
         let dbg = format!("{ps:?}");
@@ -1503,11 +1510,11 @@ mod tests {
     }
 
     #[test]
-    fn patches_builder_surfaces_compose() {
-        let make = |s: &str| Patch::new(s, PatchDest::try_new(s).unwrap());
+    fn attachments_builder_surfaces_compose() {
+        let make = |s: &str| Attachment::new(s, AttachmentDest::try_new(s).unwrap());
 
-        let collected: Patches = ["a", "b"].into_iter().map(make).collect();
-        let mut built = Patches::empty();
+        let collected: Attachments = ["a", "b"].into_iter().map(make).collect();
+        let mut built = Attachments::empty();
         built.push(make("a"));
         built.push(make("b"));
         assert_eq!(collected, built);
@@ -1515,10 +1522,10 @@ mod tests {
     }
 
     #[test]
-    fn patches_extend_appends_other_collection() {
-        let make = |s: &str| Patch::new(s, PatchDest::try_new(s).unwrap());
-        let mut ps: Patches = ["a", "b"].into_iter().map(make).collect();
-        let extra: Patches = ["c", "d"].into_iter().map(make).collect();
+    fn attachments_extend_appends_other_collection() {
+        let make = |s: &str| Attachment::new(s, AttachmentDest::try_new(s).unwrap());
+        let mut ps: Attachments = ["a", "b"].into_iter().map(make).collect();
+        let extra: Attachments = ["c", "d"].into_iter().map(make).collect();
         ps.extend(extra);
         let dests: Vec<_> = ps
             .iter()

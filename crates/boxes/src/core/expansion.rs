@@ -1,4 +1,4 @@
-//! Patch source expansion: `~/`, `$VAR`, `${VAR}` and `$$` in a patch's raw source string,
+//! Attachment source expansion: `~/`, `$VAR`, `${VAR}` and `$$` in an attachment's raw source string,
 //! against the session's resolved variables.
 //!
 //! - Only `~` and `~/...` expand, to `HOME`. Any other tilde form is
@@ -42,7 +42,7 @@ pub struct Anchors<'a> {
     /// for anything a loadout didn't declare.
     pub loadout_root: Option<&'a str>,
     /// The declaring project's root directory, for resolving
-    /// repo-relative patch sources (e.g. `source = "config/myrc"`).
+    /// repo-relative attachment sources (e.g. `source = "config/myrc"`).
     /// `None` for anything a project didn't declare.
     pub project_root: Option<&'a str>,
 }
@@ -73,7 +73,7 @@ impl<'a> Anchors<'a> {
     }
 }
 
-/// Errors produced when expanding a patch source.
+/// Errors produced when expanding an attachment source.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ExpandError {
@@ -89,7 +89,7 @@ pub enum ExpandError {
 
     /// The fully-expanded string failed to parse as a glob.
     #[error("expanded source is not a valid glob: {0}")]
-    PostExpansionInvalid(#[from] crate::core::primitives::PatchError),
+    PostExpansionInvalid(#[from] crate::core::primitives::AttachmentError),
 
     /// A `..` path component was found anywhere in the (raw or substituted) pattern. Silent
     /// normalization would let a malicious pattern escape its declared prefix and bypass policy
@@ -114,16 +114,16 @@ pub enum ExpandError {
     UnsupportedTildeUser { pattern: String },
 
     /// A pattern referenced [`LOADOUT_ROOT`] with no loadout to anchor it to: a user-policy
-    /// rule, or a patch a project or package declared. Every candidate directory would belong to
+    /// rule, or an attachment a project or package declared. Every candidate directory would belong to
     /// some other declarer, so the reference is refused.
     #[error(
         "pattern `{pattern}` references `$LOADOUT_ROOT`, which only resolves in \
-         patch sources declared by a loadout"
+         attachment sources declared by a loadout"
     )]
     LoadoutRootUnavailable { pattern: String },
 }
 
-/// Expand `raw` against `resolved_vars` and parse the result as a [`FileSet`] for a patch source
+/// Expand `raw` against `resolved_vars` and parse the result as a [`FileSet`] for an attachment source
 /// pattern, the input to the walker. The result must be absolute.
 ///
 /// [`Anchors::home`] applies only to the `~` / `~/…` prefix when `HOME` isn't in
@@ -158,7 +158,7 @@ pub fn expand_source_with_plain_dir(
 }
 
 /// Expand `raw` against `resolved_vars` and parse the result as a [`FileSet`] for a policy
-/// pattern, checked against paths that other patches produce.
+/// pattern, checked against paths that other attachments produce.
 ///
 /// Same substitution and normalization as [`expand_source`], but the result need not be
 /// absolute: `**/*.pem` is a legitimate matcher.
@@ -238,7 +238,7 @@ fn expand_pattern(
             }
             let (name, consumed) = parse_var_ref(bytes, i)?;
             // `LOADOUT_ROOT` is reserved: it resolves from the anchors and never from the var
-            // set, so a variable of the same name cannot redirect a loadout's patch sources.
+            // set, so a variable of the same name cannot redirect a loadout's attachment sources.
             let value = if name == LOADOUT_ROOT {
                 anchors
                     .loadout_root
@@ -279,7 +279,7 @@ fn expand_pattern(
     let normalized = normalize_path(&out)?;
     let unescaped_normalized = normalize_path(&unescaped)?;
     if require_absolute == RequireAbsolute::Yes && !normalized.starts_with('/') {
-        // A project-declared patch may use a repo-relative source: join it onto the project
+        // A project-declared attachment may use a repo-relative source: join it onto the project
         // root. `..` is already rejected by `normalize_path`.
         if let Some(root) = anchors.project_root {
             // The root is a substituted value, so its glob metacharacters are escaped in the
@@ -633,7 +633,7 @@ mod tests {
     }
 
     /// A home such as `/home/u[1]` must not have its `[1]` parsed as a glob class. `walk_root()`
-    /// would stop at the metacharacter and the patch would match nothing, with no error.
+    /// would stop at the metacharacter and the attachment would match nothing, with no error.
     #[test]
     fn tilde_form_escapes_glob_metas_in_home() {
         let vars = [sv("HOME", "/home/u[1]")];

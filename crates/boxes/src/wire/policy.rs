@@ -28,34 +28,34 @@ pub enum WireVarVerdict {
     },
 }
 
-/// The client's decision about one file matched by a pending patch's source pattern.
+/// The client's decision about one file matched by a pending attachment's source pattern.
 ///
-/// One [`WirePendingPatch`](super::primitives::WirePendingPatch) can match many files, and each is
+/// One [`WirePendingAttachment`](super::primitives::WirePendingAttachment) can match many files, and each is
 /// decided independently.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WirePatchVerdict {
+pub enum WireAttachmentVerdict {
     /// User policy or prompt approved this file.
     Approved {
-        /// Matches the corresponding `WirePendingPatch::id`.
+        /// Matches the corresponding `WirePendingAttachment::id`.
         id: PendingId,
         /// Absolute host path of the matched file.
         host_path: paths::HostAbsPath,
-        /// Sandbox-home-relative destination to stage this file at. The pending patch carries only
+        /// Sandbox-home-relative destination to stage this file at. The pending attachment carries only
         /// the base destination, shared by every file of a directory mapping, so the daemon must
         /// use this one or the files would collide.
         destination: paths::SandboxRelPath,
     },
     /// User policy or prompt rejected this file.
     Denied {
-        /// Matches the corresponding `WirePendingPatch::id`.
+        /// Matches the corresponding `WirePendingAttachment::id`.
         id: PendingId,
         /// Absolute host path of the rejected file.
         host_path: paths::HostAbsPath,
     },
     /// User policy's `ignore` rule matched. The daemon must not copy the file.
     Ignored {
-        /// Matches the corresponding `WirePendingPatch::id`.
+        /// Matches the corresponding `WirePendingAttachment::id`.
         id: PendingId,
         /// Absolute host path of the dropped file. Logging only.
         host_path: paths::HostAbsPath,
@@ -64,7 +64,7 @@ pub enum WirePatchVerdict {
 
 /// The client's decision about one pending lifecycle hook.
 ///
-/// Unlike a var or patch verdict this carries no value back: the daemon already holds the hook.
+/// Unlike a var or attachment verdict this carries no value back: the daemon already holds the hook.
 /// `Denied` aborts the activation, so a refused project hook cannot leave a session that silently
 /// differs from what the project asked for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -125,18 +125,18 @@ mod tests {
     }
 
     #[test]
-    fn patch_verdict_round_trips_all_variants() {
+    fn attachment_verdict_round_trips_all_variants() {
         let cases = [
-            WirePatchVerdict::Approved {
+            WireAttachmentVerdict::Approved {
                 id: PendingId::new(1),
                 host_path: paths::HostAbsPath::try_new("/home/u/.gitconfig").unwrap(),
                 destination: paths::SandboxRelPath::try_new(".gitconfig").unwrap(),
             },
-            WirePatchVerdict::Denied {
+            WireAttachmentVerdict::Denied {
                 id: PendingId::new(2),
                 host_path: paths::HostAbsPath::try_new("/home/u/secret").unwrap(),
             },
-            WirePatchVerdict::Ignored {
+            WireAttachmentVerdict::Ignored {
                 id: PendingId::new(3),
                 host_path: paths::HostAbsPath::try_new("/home/u/.cache").unwrap(),
             },

@@ -89,14 +89,14 @@ inside the box.
 ## Bring in host files
 
 Of the files on the host, a box gets only its copy of the project. A
-[file patch](../guide/glossary.md#file-patch) copies one host file or
-directory into the box. Each file patch names a `source` on the host and a
+[file attachment](../guide/glossary.md#file-attachment) copies one host file or
+directory into the box. Each file attachment names a `source` on the host and a
 `dest` under the home directory of the box user:
 
 ```toml
 [sessions.default]
 packages = ["base", "git", "gh", "claude"]
-patches = [
+attachments = [
     { source = "~/.gitconfig", dest = "~/.gitconfig" },
 ]
 ```
@@ -104,7 +104,7 @@ patches = [
 A relative `source` resolves against the project directory. `min` refuses a
 `source` that uses `..` to leave the project.
 
-The agent, and every program it runs, can read a patched file. Do not patch
+The agent, and every program it runs, can read an attached file. Do not attachment
 `~/.ssh`, a token file or any other file that holds a key. A credential
 reaches a box through a [service](./secrets-and-services.md), and its value
 never enters the box.
@@ -115,9 +115,9 @@ directories named `target` or `node_modules`. `min` does not read
 box, and the agent can read it. Move such a file out of the project before
 you start a box.
 
-`min` checks each file patch against your
+`min` checks each file attachment against your
 [user policy](../reference/user-policy.md) when it creates the box. When the
-policy does not decide a file patch, `min` asks you to allow it or drop it.
+policy does not decide a file attachment, `min` asks you to allow it or drop it.
 
 ## Set environment variables
 

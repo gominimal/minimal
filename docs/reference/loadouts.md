@@ -6,7 +6,7 @@ description: "Per-developer loadout reference: the loadout TOML schema, config-d
 # Loadouts
 
 A loadout is a per-developer bundle of packages, environment variables, file
-patches, lifecycle hooks, and trusted CA certificates that [`min`](./cli-min.md) adds
+attachments, lifecycle hooks, and trusted CA certificates that [`min`](./cli-min.md) adds
 to the boxes it starts. The project's
 [`minimal.toml`](./minimal-dot-toml.md) describes what every contributor's
 box needs. A loadout adds what you want on top, such as your editor,
@@ -19,7 +19,7 @@ and apply none. An entry of the type `box`, a `[boxes.<name>]` entry with no
 on it applies none. A task entry that sets `loadout_mode = "open"` applies
 your default loadouts, and `--no-loadouts` turns them off for that run. `min`
 refuses `--loadout` on a sealed box. A task declares its own
-`packages`, `env_vars` and `patches`, as [Tasks](./tasks.md) describes.
+`packages`, `env_vars` and `attachments`, as [Tasks](./tasks.md) describes.
 
 ## Where loadouts live
 
@@ -76,7 +76,7 @@ directory if it is missing. Add your own loadouts in either layout.
 Two things to know if you do version-control a loadout:
 
 - A cloned `<name>/` contains a `.git` directory, which a broad
-  `$LOADOUT_ROOT/**/*` patch source would sweep into your session along with
+  `$LOADOUT_ROOT/**/*` attachment source would sweep into your session along with
   everything else. Prefer patterns that name what you actually want.
 - `<name>/` must be a real directory, not a symlink into a dotfiles repo
   elsewhere: a loadout's [external hook scripts](#lifecycle_hooks) refuse a
@@ -92,7 +92,7 @@ with the user's dotfiles:
 description = "helix + zellij with my dotfiles"
 packages    = ["helix", "zellij"]
 
-patches = [
+attachments = [
     # Helix: single config files plus a themes directory.
     { dest = ".config/helix/config.toml", source = "~/dotfiles/helix/config.toml" },
     { dest = ".config/helix/languages.toml", source = "~/dotfiles/helix/languages.toml" },
@@ -234,15 +234,15 @@ A name in `[env_vars]` that is empty, holds any other character, or
 starts with a digit fails in the same way, with exit code 3. The error
 names the variable and the file.
 
-### `patches`: files copied from the host into the box {#patches}
+### `attachments`: files copied from the host into the box {#attachments}
 
-_Optional_
+_Optional. `patches` is an older name of this key, and it still parses. A loadout that sets both `attachments` and `patches` is refused._
 
 Each row names a `source` on the host and a `dest` inside the box,
 with an optional `description`.
 
 ```toml
-patches = [
+attachments = [
     { dest = ".psqlrc", source = "~/dotfiles/psqlrc" },
     { dest = "certs/",    source = "~/ca/*.pem" },
     { dest = ".config/nvim/", source = "~/dotfiles/nvim/**/*.lua" },
@@ -250,7 +250,7 @@ patches = [
 ```
 
 `source` is a host path or glob pattern, or a list of them. A list gives
-one patch for each item, all with the same `dest`, so use it only with glob
+one attachment for each item, all with the same `dest`, so use it only with glob
 items.
 
 - A leading `~` expands to the host home directory. `$NAME` / `${NAME}`
@@ -272,7 +272,7 @@ items.
   `min` copies none of it. Use an explicit glob to narrow the copy.
 - `min` refuses a `..` component anywhere in the path.
 - When a source path does not exist on the host, `min` drops it with a
-  warning and starts the box, so patching a dotfile tree the host may not
+  warning and starts the box, so attaching a dotfile tree the host may not
   have is safe. Other enumeration failures (permission denied, unreadable
   entries) still fail the composition.
 
@@ -286,7 +286,7 @@ By default the walker does not follow symlinks while enumerating glob
 matches; see [`follow_symlinks`](#follow_symlinks) and the
 [client config](#client-config).
 
-A patched file lands with the source file's own permission bits, so a
+An attached file lands with the source file's own permission bits, so a
 script stays executable and a `0600` key stays readable only by you. Two
 qualifications:
 
@@ -301,7 +301,7 @@ user, whoever owns it on your host.
 
 #### `$LOADOUT_ROOT` - Files shipped with the loadout {#loadout_root}
 
-Not every file a loadout patches in belongs in your dotfiles. For the ones
+Not every file a loadout attachments in belongs in your dotfiles. For the ones
 that exist only to serve this loadout, keep them beside it and name them
 with `$LOADOUT_ROOT`. It expands to a directory named after the loadout,
 the same directory that its [external hook scripts](#lifecycle_hooks)
@@ -322,7 +322,7 @@ in, which is what makes a loadout and its files one version-controllable tree:
 ```
 
 ```toml
-patches = [
+attachments = [
     { dest = ".config/helix/config.toml", source = "$LOADOUT_ROOT/config.toml" },
     { dest = ".config/helix/themes/",     source = "$LOADOUT_ROOT/themes/**/*.toml" },
 ]
@@ -334,14 +334,14 @@ loadout's files with it. A hard-coded `~/.config/minimal/loadouts/dev/`
 would not. It is derived from the loadout's *name*, so it is also the same
 directory whichever layout the loadout is filed in.
 
-- The reference is **only** available in the `source` of a patch a loadout
-  declared. In a [user policy](./user-policy.md) pattern, or in a patch a
+- The reference is **only** available in the `source` of an attachment a loadout
+  declared. In a [user policy](./user-policy.md) pattern, or in an attachment a
   project declared, it fails the start rather than resolving to some
   other declarer's directory. `dest` is a path inside the box, so it has
   no use for it either.
 - The name is **reserved** here: a loadout that also declares a
-  `LOADOUT_ROOT` variable still patches from its own directory. The variable
-  reaches the box as usual. Only patch sources ignore it.
+  `LOADOUT_ROOT` variable still attachments from its own directory. The variable
+  reaches the box as usual. Only attachment sources ignore it.
 - `$LOADOUT_ROOT` alone names a directory, which is a plain-directory
   source: it copies the whole tree (equivalent to `$LOADOUT_ROOT/**/*`),
   with the default VCS/dependency directory excludes and the 100 MiB size
@@ -405,7 +405,7 @@ named after the loadout. So `dev.toml`'s scripts live in `dev/`, and a
 ```
 
 This is the same directory [`$LOADOUT_ROOT`](#loadout_root) names, so a
-loadout's scripts and the files it patches in live together.
+loadout's scripts and the files it attachments in live together.
 
 A script must resolve to a regular file inside that directory. `min` refuses
 a symlink rather than following it, at every path component *and at the
@@ -483,12 +483,12 @@ organization's TLS-inspecting proxy, use the `trusted_cas` of
 [`config.toml`](#client-config) instead: it applies whatever the box's
 `loadout_mode`.
 
-### `follow_symlinks` - Symlink handling for patch sources {#follow_symlinks}
+### `follow_symlinks` - Symlink handling for attachment sources {#follow_symlinks}
 
 _Optional_
 
 Overrides the client-wide `[loadouts].follow_symlinks` setting (see
-[client config](#client-config)) for this loadout's patches only. When
+[client config](#client-config)) for this loadout's attachments only. When
 unset, the client-wide setting applies.
 
 ```toml
@@ -589,7 +589,7 @@ write_default    = true
 | Key | Default | Description |
 |-----|---------|-------------|
 | `default_loadouts` | `[]` | The loadouts, by file name stem, that `min` applies to each new open box when you give no `--loadout` or `--no-loadouts` flag |
-| `follow_symlinks` | `false` | Follow symlinks while enumerating loadout patch sources. Turn on when your dotfile tree is a symlink farm (stow, chezmoi) and you want the walk to descend through the links |
+| `follow_symlinks` | `false` | Follow symlinks while enumerating loadout attachment sources. Turn on when your dotfile tree is a symlink farm (stow, chezmoi) and you want the walk to descend through the links |
 | `write_default` | `true` | Write the [`default` loadout](#default-loadout) as `default.toml` when the loadouts directory holds no loadout. `min` does this only when you give no loadout flag and `default_loadouts` is empty. It never replaces an existing file. Set it to `false` to stop `min` writing the file |
 
 A missing file is equivalent to the defaults; unknown keys are rejected so
@@ -674,9 +674,9 @@ layouts, one row per loadout that loads:
 
 ```
   NAME     DESCRIPTION                                   CONTRIBUTES
-  default  common Linux tools, GitHub hosts and sign-in  19 pkg / 0 var / 0 patch
-* dev      helix + zellij with my dotfiles               2 pkg / 4 var / 5 patch
-  extra                                                  1 pkg / 0 var / 0 patch
+  default  common Linux tools, GitHub hosts and sign-in  19 pkg / 0 var / 0 attachment
+* dev      helix + zellij with my dotfiles               2 pkg / 4 var / 5 attachment
+  extra                                                  1 pkg / 0 var / 0 attachment
 
 * default (from `[loadouts].default_loadouts`)
 ```
@@ -706,7 +706,7 @@ configuration. Merge semantics across all contributors:
   composition. Neither loadouts nor the project take precedence. To drop
   every contributor of that variable, add the name to your policy's
   `ignore` list, as the error's hint says.
-- Patches with the same destination and different sources also conflict.
+- Attachments with the same destination and different sources also conflict.
 - Lifecycle hooks concatenate in declaration order. Setup transitions run
   in that order, and teardown transitions run in reverse.
 - Trusted CAs deduplicate by certificate. A certificate that the project
@@ -717,7 +717,7 @@ Two loadouts with the same name cannot be applied together.
 `min` checks what your loadouts contribute against your user policy
 (`<config>/minimal/user_policy.toml`): items you declare yourself
 automatically pass the `allow` check, but the policy's `deny` and `ignore`
-rules still apply: a loadout patch matching a `deny` pattern fails the
+rules still apply: a loadout attachment matching a `deny` pattern fails the
 composition on the client, before the daemon is involved. A missing policy
 file means an empty policy; a fresh install activates fine without it.
 
@@ -729,8 +729,8 @@ is bash unless a loadout says otherwise. See
 `bash --noprofile --rcfile <daemon rc> -i`, so it finds none of its startup
 files on its own: the daemon's rc is the only file it is given. That rc
 installs the [attached terminal](#attached-terminal) hook and then sources
-**your `~/.bashrc`** out of the session home, so a [patched-in](#patches)
-`.bashrc` applies, the same way a patched `.zshrc` or `config.fish` does
+**your `~/.bashrc`** out of the session home, so a [attached](#attachments)
+`.bashrc` applies, the same way an attached `.zshrc` or `config.fish` does
 for those shells.
 
 The rc sources `~/.bashrc` and nothing else. That is the file bash would
@@ -740,12 +740,12 @@ read here on its own, had `--rcfile` not displaced it. A session shell is an int
 `shopt login_shell` reports off inside it. Those files hold once-per-login
 setup, so running them here would be a thing bash does nowhere else.
 
-If your bash setup lives in `~/.bash_profile`, point the patch at
-`.bashrc`. A patch names its own destination, so the file's name on your
+If your bash setup lives in `~/.bash_profile`, point the attachment at
+`.bashrc`. An attachment names its own destination, so the file's name on your
 host doesn't have to be the name it lands under:
 
 ```toml
-patches = [
+attachments = [
     { dest = ".bashrc", source = "~/dotfiles/bash_profile" },
 ]
 ```
@@ -825,7 +825,7 @@ you is part of the declaration. A project sets it the same way through its
 
 - **Every shell reads your startup file.** zsh, fish, and nushell find
   theirs on their own in the session home, which is where
-  [patches](#patches) land. bash is handed none of its own files, so the
+  [patches](#attachments) land. bash is handed none of its own files, so the
   daemon's rc sources yours for it ([above](#vars-in-the-attach-shell)). The one
   exception is `sh`, whose startup file *is* `$ENV` by POSIX rule, and
   `$ENV` is the daemon's.
@@ -875,7 +875,7 @@ themselves do not read them: each hard-codes the path, so a composition
 that happens to set a variable of that name cannot redirect the refresh.
 
 The hooks live at each shell's own vendor/system integration point, inside
-the rootfs rather than the session home. So a loadout patch cannot collide
+the rootfs rather than the session home. So a loadout attachment cannot collide
 with one:
 
 | Shell | Hook location | At the prompt | Before a command |

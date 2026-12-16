@@ -411,7 +411,7 @@ gives. A `$HOME` that declares lifecycle hooks fails the create, as it does on
 the CLI. The create composes its activation inputs
 through the CLI's own helper against the session's project path, so
 `default_loadouts`, the user policy, loadout hook scripts, and the
-composition's patches apply to dashboard-created sessions too.
+composition's attachments apply to dashboard-created sessions too.
 
 ### Unit 7 — Last-session memory
 

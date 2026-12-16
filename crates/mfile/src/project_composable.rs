@@ -54,7 +54,7 @@ impl Composable for ProjectComposable {
             self.session.packages,
             self.session.vars,
             self.session.vars_lenient,
-            self.session.patches,
+            self.session.attachments,
             self.session.lifecycle_hooks,
             env,
         )
@@ -73,7 +73,7 @@ mod tests {
             r#"
             [defaults.session]
             packages = ["rustc", "cargo"]
-            patches = [
+            attachments = [
                 { dest = "~/.cargo/config.toml", source = "config/cargo.toml" },
             ]
 
@@ -96,7 +96,7 @@ mod tests {
         let contribution = comp.contribute(&env).expect("contribute succeeds");
 
         assert_eq!(contribution.vars().len(), 2);
-        assert_eq!(contribution.patches().len(), 1);
+        assert_eq!(contribution.attachments().len(), 1);
         assert_eq!(contribution.packages().len(), 2);
         assert_eq!(contribution.lifecycle_hooks().len(), 1);
 
@@ -104,7 +104,7 @@ mod tests {
         for pv in contribution.vars() {
             assert_eq!(pv.source(), &expected_source);
         }
-        for pp in contribution.patches() {
+        for pp in contribution.attachments() {
             assert_eq!(pp.source(), &expected_source);
         }
         for pp in contribution.packages() {

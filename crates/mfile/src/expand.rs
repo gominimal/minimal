@@ -781,6 +781,12 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
         .zip(&resolved)
         .map(|((origin, table), own)| (origin.clone(), own.as_ref().unwrap_or(*table)))
         .collect();
+    let renamed = canonical_attachment_keys(entry, &ordered)?;
+    let ordered: Vec<(Origin, &toml::Table)> = ordered
+        .iter()
+        .zip(&renamed)
+        .map(|((origin, table), own)| (origin.clone(), own.as_ref().unwrap_or(*table)))
+        .collect();
     refuse_unapplied_keys(entry, &ordered)?;
     check_terminal(entry, &ordered)?;
     let mut expansion = fold(&ordered);
@@ -3063,6 +3069,8 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("otel", Shape::Table),
     ("packages", Shape::StrList),
     ("params", Shape::Table),
+    ("attachment", Shape::Table),
+    ("attachments", Shape::TableOrList),
     ("patch", Shape::Table),
     ("patches", Shape::TableOrList),
     ("pty_enabled", Shape::Bool),
@@ -3113,6 +3121,51 @@ pub(crate) fn layer_key_problem(
         return Some((key.to_owned(), problem));
     }
     section_problem(key, value)
+}
+
+/// The key a box's attachments are written under.
+pub const ATTACHMENTS_KEY: &str = "attachments";
+
+/// The other names a layer may give the attachments key. A layer that sets one of them is read as
+/// if it had set [`ATTACHMENTS_KEY`].
+pub const ATTACHMENTS_KEY_ALIASES: [&str; 3] = ["attachment", "patches", "patch"];
+
+/// Each layer that names the attachments key by an alias, as a copy that uses
+/// [`ATTACHMENTS_KEY`], and `None` for a layer that needs no copy.
+///
+/// # Errors
+///
+/// [`Error::InvalidSpecKey`] for a layer that sets two names of the key.
+fn canonical_attachment_keys(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+) -> Result<Vec<Option<toml::Table>>, Error> {
+    let mut out = Vec::with_capacity(ordered.len());
+    for (origin, layer) in ordered {
+        let set: Vec<&'static str> = std::iter::once(ATTACHMENTS_KEY)
+            .chain(ATTACHMENTS_KEY_ALIASES)
+            .filter(|name| layer.contains_key(*name))
+            .collect();
+        match set.as_slice() {
+            [] | [ATTACHMENTS_KEY] => out.push(None),
+            [alias] => {
+                let mut table = (*layer).clone();
+                if let Some(value) = table.remove(*alias) {
+                    table.insert(ATTACHMENTS_KEY.to_owned(), value);
+                }
+                out.push(Some(table));
+            }
+            [first, second, ..] => {
+                return Err(Error::InvalidSpecKey {
+                    key: (*second).to_owned(),
+                    layer: layer_words(entry, Some(origin)),
+                    problem: SpecKeyProblem::SameKeyTwice { other: first },
+                    in_project_file: in_project_file(Some(origin)),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
@@ -5538,7 +5591,7 @@ mod tests {
     fn whole_loadout() -> toml::Table {
         let mut t = table(
             "packages = [\"zellij\"]\n\
-             patches = { \"~/.bashrc\" = \"alias l=ls\" }\n\
+             attachments = { \"~/.bashrc\" = \"alias l=ls\" }\n\
              env_vars = { EDITOR = \"hx\" }\n\
              lifecycle_hooks = [{ on = \"start\", run = \"echo hi\" }]\n",
         );
@@ -5561,7 +5614,7 @@ mod tests {
 
     const LOADOUT_KEYS: [&str; 5] = [
         "packages",
-        "patches",
+        "attachments",
         "env_vars",
         "lifecycle_hooks",
         TRUSTED_CAS_KEY,

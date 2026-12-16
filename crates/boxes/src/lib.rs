@@ -742,8 +742,8 @@ pub enum BoxState {
     #[serde(alias = "draft")]
     Pending,
     /// Composition finalized but the box is not attachable yet: the client is still uploading the
-    /// composition's patches to the daemon-side workspace. Becomes [`Self::Active`] when the client
-    /// calls `FinalizeSession`, which the daemon gates on the patches-ready marker. Attach refuses
+    /// composition's attachments to the daemon-side workspace. Becomes [`Self::Active`] when the client
+    /// calls `FinalizeSession`, which the daemon gates on the attachments-ready marker. Attach refuses
     /// `Materializing` sessions.
     ///
     /// A daemon restart wipes the in-memory composition, so a `Materializing` record left on disk

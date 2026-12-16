@@ -660,7 +660,7 @@ pub(super) fn ends_with_entrypoint(spec: Option<&mfile::spec::BoxSpec>) -> bool 
 /// The settings decide it, never the Box Type's name.
 ///
 /// A box whose argv runs on its terminal (BOX-160, a start's) is not one:
-/// no run relays it, it mounts no task patch, its failed setup keeps the
+/// no run relays it, it mounts no task attachment, its failed setup keeps the
 /// sandbox's own status, and it ends as a shell's box ends.
 pub(crate) fn entry_run_as_entrypoint(spec: &mfile::spec::BoxSpec) -> Option<&str> {
     let runs = spec.lifetime == mfile::spec::Lifetime::UntilComplete
@@ -924,7 +924,7 @@ impl BoxActor {
             // change — retain the timed-out JoinHandle under supervision and
             // coordinate sandbox/NetGuard teardown before Destroy deletes the
             // session or terminal-triggered replacement mints a second host —
-            // is a heavy architectural lift, not a behavior-preserving patch.
+            // is a heavy architectural lift, not a behavior-preserving attachment.
             // It would restructure `BoxInner` to hold and later await the
             // detached task and thread teardown coordination through both the
             // Destroy and replacement paths, a change that cannot be validated
