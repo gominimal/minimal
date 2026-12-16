@@ -29,7 +29,9 @@
 # time. `scripts/kani.sh netcore-heavy <harness>` runs one of the three
 # behind the crate's `kani-full` feature that need most of a runner's
 # memory, alone (see "Measured cost" below). The rest of `kani-full` is
-# not run here.
+# not run here. `scripts/kani.sh only "<crate> ..."` runs the first lane
+# for the named crates alone, so that CI can give its crates to jobs side
+# by side.
 #
 # Install: cargo install --locked kani-verifier --version 0.68.0
 #          && cargo kani setup
@@ -82,8 +84,10 @@
 # failed as their rows say) in 477 s, each with its build and its list check. Most
 # of the second is one harness, the_strengthening_is_inductive, at about
 # 220 s; alone in a scope of its own it peaked at 9.2 GB, and no other
-# harness of the two crates was above 3.4 GB. Neither crate has been
-# timed on a GitHub-hosted runner.
+# harness of the two crates was above 3.4 GB.
+# On GitHub-hosted CI (run 49680272014, 2026-12-16, one job, 82 harnesses)
+# the lane's step took 37.4 min: boxes 13.2, rcache 0.9, mlog 0.7, minvmd
+# 1.3, bep 7.2, boxplan 3.5 and boxplan-model 10.6, each with its build.
 #
 # Memory guard: a box that runs the lane as one job has nothing else
 # between one harness's CBMC and the machine. On 2026-10-05 an uncapped
@@ -120,8 +124,10 @@
 # took the ulimit path, with no user manager reachable.
 set -eu
 
-# Which lane: the proved crates above (no argument), netcore's default
-# set, or one of netcore's heavy harnesses by name.
+# Which lane: the proved crates above (no argument) or some of them
+# (`only`), netcore's default set, or one of netcore's heavy harnesses by
+# name.
+CRATES="boxes rcache mlog minvmd bep boxplan boxplan-model"
 NETCORE_HEAVY="dnsq::proofs::heavy::kani_too_short_refuses
 dnsq::proofs::heavy::kani_a_bad_header_refuses
 dnsq::proofs::heavy::kani_one_shortest_question_agrees"
@@ -129,6 +135,22 @@ lane="${1:-}"
 harness="${2:-}"
 case "$lane" in
     "" | netcore) ;;
+    only)
+        [ -n "$harness" ] || {
+            echo "FATAL: only takes one or more of: $CRATES" >&2
+            exit 2
+        }
+        for crate in $harness; do
+            case " $CRATES " in
+                *" $crate "*) ;;
+                *)
+                    echo "FATAL: only takes one or more of: $CRATES (not '$crate')" >&2
+                    exit 2
+                    ;;
+            esac
+        done
+        CRATES="$harness"
+        ;;
     netcore-heavy)
         if ! printf '%s\n' "$NETCORE_HEAVY" | grep -qx -- "$harness"; then
             echo "FATAL: netcore-heavy takes one of:" >&2
@@ -137,7 +159,7 @@ case "$lane" in
         fi
         ;;
     *)
-        echo "usage: scripts/kani.sh [netcore | netcore-heavy <harness>]" >&2
+        echo "usage: scripts/kani.sh [only \"<crate> ...\" | netcore | netcore-heavy <harness>]" >&2
         exit 2
         ;;
 esac
@@ -462,8 +484,8 @@ controls() { # log, crate, name...: every harness under these names fails as the
     }
 }
 case "$lane" in
-    "")
-        for crate in boxes rcache mlog minvmd bep boxplan boxplan-model; do
+    "" | only)
+        for crate in $CRATES; do
             # boxplan-model's recorded invariants are behind a feature and
             # listed under a name of their own; they run with its proofs.
             # The positional parameters carry the feature to `cargo kani`:
