@@ -106,9 +106,9 @@ jobs:
                         - "scripts/kani.sh"
 
     # The default lane's crates, three jobs side by side of about the same
-    # length (scripts/kani.sh has the minutes of each crate). The rule: every
-    # crate of that script's CRATES is in exactly one entry here, or its
-    # proofs do not run.
+    # length (scripts/kani.sh has the minutes of each crate). Every crate of
+    # that script's CRATES is in exactly one entry here, which
+    # crates/minimal/tests/kani_workflow.rs checks.
     kani:
         needs: [changes]
         if: github.event_name != 'pull_request' || needs.changes.outputs.kani == 'true'

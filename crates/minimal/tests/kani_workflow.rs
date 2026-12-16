@@ -95,6 +95,52 @@ fn kani_workflow_filter_names_the_harness_list_and_its_crates() {
     }
 }
 
+/// The crates of the runner's default lane: its `CRATES="..."` line.
+fn default_lane_crates(runner: &str) -> Vec<&str> {
+    runner
+        .lines()
+        .find_map(|l| l.strip_prefix("CRATES=\"")?.strip_suffix('"'))
+        .expect("scripts/kani.sh has a CRATES=\"...\" line")
+        .split_whitespace()
+        .collect()
+}
+
+/// The workflow gives the default lane's crates to the jobs of a matrix,
+/// `scripts/kani.sh only "<crate> ..."` for each entry. Every crate of the
+/// lane must be in exactly one entry: one in none has its proofs unrun, and
+/// the lane green.
+#[test]
+fn kani_workflow_matrix_runs_each_crate_of_the_default_lane_once() {
+    let path = repo_root().join("scripts/kani.sh");
+    let runner =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut want = default_lane_crates(&runner);
+    want.sort_unstable();
+    let path = repo_root().join(".github/workflows/ci-kani.yml");
+    let workflow =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut have: Vec<&str> = workflow
+        .lines()
+        .map(str::trim)
+        .skip_while(|&l| l != "crates:")
+        .skip(1)
+        .map_while(|l| l.strip_prefix("- "))
+        .flat_map(str::split_whitespace)
+        .collect();
+    have.sort_unstable();
+    assert_eq!(
+        have,
+        want,
+        "the crates of the kani matrix in {} are not those of scripts/kani.sh's default lane, each once",
+        path.display()
+    );
+    assert!(
+        workflow.contains("run: ./scripts/kani.sh only \"$CRATES\""),
+        "the kani job in {} does not run the matrix's crates",
+        path.display()
+    );
+}
+
 /// The telemetry crate and the VM host daemon carry Kani harnesses of their
 /// own (the switches' opt-in and endpoint rules and the spool prune plan;
 /// the guest boot line's token writer and budget). The lane's runner,
@@ -111,18 +157,13 @@ fn kani_runner_proves_the_telemetry_crates() {
     let path = repo_root().join("scripts/kani.sh");
     let runner =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let lane: Vec<&str> = runner
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("for crate in "))
-        .collect();
+    let lane = default_lane_crates(&runner);
     let list_path = repo_root().join("scripts/kani-harnesses.txt");
     let list = std::fs::read_to_string(&list_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", list_path.display()));
     for crate_name in ["mlog", "minvmd"] {
         assert!(
-            lane.iter()
-                .any(|l| l.split_whitespace().any(|w| w == crate_name)),
+            lane.contains(&crate_name),
             "{}'s default lane does not run {crate_name}; found: {lane:?}",
             path.display()
         );
