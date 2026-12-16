@@ -87,8 +87,8 @@ its chain:
 | `task` | `min task run <entry>` or `min box run <entry>` |
 | `box` | `min box start <entry>` with `pty_enabled = true`, or `min box run <entry>` with an action key such as `bash` |
 
-An entry that runs a command sets its `patch` table itself. If the type's
-`defaults` set a `patch` table, `min task run` and `min box run` refuse the
+An entry that runs a command sets its `attachments` table itself. If the type's
+`defaults` set a `attachments` table, `min task run` and `min box run` refuse the
 entry with exit code 3 and name the table.
 
 The [`[box_types.<name>]` reference](../reference/minimal-dot-toml.md#box-types)

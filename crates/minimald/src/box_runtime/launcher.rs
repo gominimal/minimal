@@ -4,14 +4,14 @@
 use super::*;
 
 /// Emit one `tracing::info!` per item the launcher folds into the
-/// box — packages, vars, and patches — tagging each with its
+/// box — packages, vars, and attachments — tagging each with its
 /// provenance so an operator can trace "where did `EDITOR=hx` come
 /// from?" back to the loadout / project / package that contributed
 /// it.
 ///
 /// Baseline packages (the launcher-defaults `base`, `coreutils`,
 /// `socat`) log with `source = "launcher-baseline"` so they can be
-/// distinguished from composition contributions. Patches and hooks
+/// distinguished from composition contributions. Attachments and hooks
 /// still log even though the launcher can't act on them yet — an
 /// operator inspecting a box should see the intent even when
 /// the plumbing is deferred.
@@ -61,15 +61,15 @@ pub(super) fn log_box_contents(
             "session var value",
         );
     }
-    for sp in comp.patches() {
-        let patch = sp.patch();
+    for sp in comp.attachments() {
+        let attachment = sp.attachment();
         tracing::info!(
             session = box_name,
-            domain = "patch",
-            host_source = %patch.host_path(),
-            sandbox_dest = %patch.destination(),
+            domain = "attachment",
+            host_source = %attachment.host_path(),
+            sandbox_dest = %attachment.destination(),
             source = ?boxes::core::source::Provenanced::source(sp),
-            "session content (patch: materialized into session home at FinalizeSession)",
+            "session content (attachment: materialized into session home at FinalizeSession)",
         );
     }
     // Hooks are logged in setup order (project first, then loadouts —
@@ -363,47 +363,47 @@ impl LaunchSpec {
     }
 }
 
-/// The refusal of a task box's launch whose task declares a patch entry
+/// The refusal of a task box's launch whose task declares an attachment entry
 /// that is not under `~/` (inbox#602). It prints as
-/// [`crate::task_patches::refuse_patches_outside_home`] words it.
+/// [`crate::task_attachments::refuse_attachments_outside_home`] words it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TaskPatchRefused(pub(crate) String);
+pub(crate) struct TaskAttachmentRefused(pub(crate) String);
 
-impl TaskPatchRefused {
-    /// The `TaskPatchRefused` that `err` carries, if any.
+impl TaskAttachmentRefused {
+    /// The `TaskAttachmentRefused` that `err` carries, if any.
     pub(crate) fn of(err: &io::Error) -> Option<&Self> {
         err.get_ref()?.downcast_ref::<Self>()
     }
 }
 
-impl std::fmt::Display for TaskPatchRefused {
+impl std::fmt::Display for TaskAttachmentRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for TaskPatchRefused {}
+impl std::error::Error for TaskAttachmentRefused {}
 
 impl LaunchSpec {
-    /// The task's own `patch` table that a launch of a run's box mounts for
+    /// The task's own `attachment` table that a launch of a run's box mounts for
     /// its first process, with the task's name: the table of the task the
     /// spec's entry names, as the box's `minimal.toml` declares it, in
-    /// either spelling (`patch` or `patches`). `None` for a launch that
+    /// either spelling (`attachment` or `attachments`). `None` for a launch that
     /// starts the shell, a box whose entrypoint is not a run, whatever its
-    /// Box Type, and a task with no patch entry.
+    /// Box Type, and a task with no attachment entry.
     ///
     /// The box's copy of the file is one anything in the box can edit, and
-    /// no policy judged the task's patches, so an entry that is not under
+    /// no policy judged the task's attachments, so an entry that is not under
     /// `~/`, the box's home, is refused (inbox#602).
     ///
     /// # Errors
     ///
-    /// `InvalidInput` carrying a [`TaskPatchRefused`] for such an entry.
-    pub(crate) fn task_patch(
+    /// `InvalidInput` carrying a [`TaskAttachmentRefused`] for such an entry.
+    pub(crate) fn task_attachment(
         &self,
         ctx: &mctx::Context,
         entrypoint: &LaunchEntrypoint,
-    ) -> io::Result<Option<(String, mfile::EnvPatches)>> {
+    ) -> io::Result<Option<(String, mfile::EnvAttachments)>> {
         if !matches!(entrypoint, LaunchEntrypoint::Argv { .. }) {
             return Ok(None);
         }
@@ -416,13 +416,14 @@ impl LaunchSpec {
         let Some(task) = ctx.minimal_file().task(&spec.entry) else {
             return Ok(None);
         };
-        if task.patch.dir.is_empty() && task.patch.file.is_empty() {
+        if task.attachment.dir.is_empty() && task.attachment.file.is_empty() {
             return Ok(None);
         }
-        crate::task_patches::refuse_patches_outside_home(&spec.entry, &task.patch).map_err(
-            |refusal| io::Error::new(io::ErrorKind::InvalidInput, TaskPatchRefused(refusal)),
-        )?;
-        Ok(Some((spec.entry.clone(), task.patch)))
+        crate::task_attachments::refuse_attachments_outside_home(&spec.entry, &task.attachment)
+            .map_err(|refusal| {
+                io::Error::new(io::ErrorKind::InvalidInput, TaskAttachmentRefused(refusal))
+            })?;
+        Ok(Some((spec.entry.clone(), task.attachment)))
     }
 }
 
@@ -1042,7 +1043,7 @@ pub(crate) struct SandboxLauncher {
     /// VM host, where the in-VM daemon draws nothing (NET-138).
     pub(crate) box_addresses: Option<boxes::BoxAddresses>,
     /// Composition to merge into the launcher's baseline packages and
-    /// vars. Patches and lifecycle hooks are ignored today.
+    /// vars. Attachments and lifecycle hooks are ignored today.
     pub(crate) composition: Option<std::sync::Arc<boxes::core::compose::Composition>>,
     /// Weak handle back to the owning session actor, for  `min` commands
     /// (e.g. `min build`) to drive session side-ops.
@@ -1553,9 +1554,9 @@ impl BoxLauncher for SandboxLauncher {
         // Resolved before anything is reserved, so a key the state base
         // refuses leaves nothing to release.
         let state_base = self.spec.state_base(&ctx, paths.cache)?;
-        // Read before anything is reserved too: a refused patch entry
+        // Read before anything is reserved too: a refused attachment entry
         // leaves nothing to release.
-        let task_patch = self.spec.task_patch(&ctx, &entrypoint)?;
+        let task_attachment = self.spec.task_attachment(&ctx, &entrypoint)?;
 
         // NET-079: the classifier leaf this host-address box's egress verdict
         // is decided on, decided *before anything is reserved* and before its
@@ -1828,7 +1829,7 @@ impl BoxLauncher for SandboxLauncher {
         // Both maps carry only resolved values, so the composition-
         // vars merge doesn't need `EnvVarValue::Value(...)` at
         // each insert: `EnvArgs::with_resolved_env_vars` wraps once
-        // at the boundary. Composition patches and lifecycle hooks
+        // at the boundary. Composition attachments and lifecycle hooks
         // are not applied yet (the file-upload path and in-sandbox
         // exec plumbing that they need aren't wired), so they pass
         // through this stage untouched.
@@ -1936,7 +1937,7 @@ impl BoxLauncher for SandboxLauncher {
         // `name` has moved into `EnvArgs`.
         let box_label = name.clone();
         // Log every item that will (or would) end up in the box,
-        // tagged with its provenance. Patches and lifecycle hooks are
+        // tagged with its provenance. Attachments and lifecycle hooks are
         // included even though the launcher can't act on them yet —
         // an operator inspecting logs should see the intent.
         log_box_contents(&name, BASELINE_PACKAGES, composition.as_deref());
@@ -1964,10 +1965,10 @@ impl BoxLauncher for SandboxLauncher {
                     .without_package_attr_wiring()
                     .with_network(plan.clone())
                     .with_username(username);
-            // The task's own `patch` table, for the task the box runs as
+            // The task's own `attachment` table, for the task the box runs as
             // its first process.
-            if let Some((task, patch)) = task_patch {
-                env_args = env_args.with_patches(task, patch);
+            if let Some((task, attachment)) = task_attachment {
+                env_args = env_args.with_attachments(task, attachment);
             }
             // NET-079: the leaf created before this build, so the sandbox
             // binds the tree into the box, joins the box's own first process

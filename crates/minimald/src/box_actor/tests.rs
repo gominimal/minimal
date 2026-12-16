@@ -2750,7 +2750,7 @@ fn only_uploaded_hook_scripts_gate_the_finalize() {
         Composition::try_from(WireComposition {
             version: COMPOSITION_SNAPSHOT_VERSION,
             vars: Vec::new(),
-            patches: Vec::new(),
+            attachments: Vec::new(),
             packages: Vec::new(),
             lifecycle_hooks: vec![WireProvenancedHook::from(hook)],
             orientation: Default::default(),
@@ -3483,36 +3483,36 @@ async fn a_box_with_no_destroy_hook_runs_nothing_on_destroy() {
     assert!(!record_exists(&mut client, box_id).await);
 }
 
-/// The staged patch's permission bits reach the box home. This
-/// is the last hop of the chain that keeps a patched script
+/// The staged attachment's permission bits reach the box home. This
+/// is the last hop of the chain that keeps an attached script
 /// executable — the uploader puts the source's mode on the tar
 /// header, the unpacker applies it to the staged file, and this
 /// copy has to carry it the rest of the way.
 ///
-/// Pins the `fs::copy` in [`super::materialize_patches_into_home`]:
+/// Pins the `fs::copy` in [`super::materialize_attachments_into_home`]:
 /// a hand-rolled read-then-write there would pass this test's
 /// content assertions while silently flattening every mode.
 #[tokio::test]
-async fn materializing_patches_carries_their_modes_into_the_home() {
+async fn materializing_attachments_carries_their_modes_into_the_home() {
     use std::os::unix::fs::PermissionsExt as _;
 
     use boxes::core::compose::Composition;
-    use boxes::wire::primitives::{WireResolvedPatch, WireSessionPatch, WireSource};
+    use boxes::wire::primitives::{WireResolvedAttachment, WireSessionAttachment, WireSource};
     use boxes::wire::request::{COMPOSITION_SNAPSHOT_VERSION, WireComposition};
     use paths::{DaemonAbsPath, HostAbsPath, SandboxRelPath};
 
     let tmp = tempfile::tempdir().unwrap();
     let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
-    let patches_dir = root.join("patches");
+    let attachments_dir = root.join("patches");
     let home_dir = root.join("home");
-    std::fs::create_dir_all(patches_dir.join(".local/bin").as_std_path()).unwrap();
+    std::fs::create_dir_all(attachments_dir.join(".local/bin").as_std_path()).unwrap();
     std::fs::create_dir_all(home_dir.as_std_path()).unwrap();
 
-    // Two staged patches: one executable, one private. Modes are set
+    // Two staged attachments: one executable, one private. Modes are set
     // on the staged files the way the unpacker sets them.
     let staged = [(".local/bin/tool", 0o755), (".config/secret.toml", 0o600)];
     for (rel, mode) in staged {
-        let path = patches_dir.join(rel);
+        let path = attachments_dir.join(rel);
         std::fs::create_dir_all(path.parent().unwrap().as_std_path()).unwrap();
         std::fs::write(path.as_std_path(), b"x").unwrap();
         std::fs::set_permissions(path.as_std_path(), std::fs::Permissions::from_mode(mode))
@@ -3522,14 +3522,14 @@ async fn materializing_patches_carries_their_modes_into_the_home() {
     let composition = Composition::try_from(WireComposition {
         version: COMPOSITION_SNAPSHOT_VERSION,
         vars: Vec::new(),
-        patches: staged
+        attachments: staged
             .iter()
-            .map(|(rel, _)| WireSessionPatch {
-                patch: WireResolvedPatch {
+            .map(|(rel, _)| WireSessionAttachment {
+                attachment: WireResolvedAttachment {
                     // The host path is not read here — the copy
                     // sources from the staged tree, keyed by
                     // destination — but the wire type requires one.
-                    host_path: HostAbsPath::try_new(patches_dir.join(rel)).unwrap(),
+                    host_path: HostAbsPath::try_new(attachments_dir.join(rel)).unwrap(),
                     destination: SandboxRelPath::try_new(*rel).unwrap(),
                 },
                 source: WireSource::UserLoadout {
@@ -3541,15 +3541,15 @@ async fn materializing_patches_carries_their_modes_into_the_home() {
         lifecycle_hooks: Vec::new(),
         orientation: Default::default(),
     })
-    .expect("a patch-only composition converts back");
+    .expect("an attachment-only composition converts back");
 
-    super::materialize_patches_into_home(
-        &DaemonAbsPath::try_new(patches_dir.clone()).unwrap(),
+    super::materialize_attachments_into_home(
+        &DaemonAbsPath::try_new(attachments_dir.clone()).unwrap(),
         &DaemonAbsPath::try_new(home_dir.clone()).unwrap(),
         &composition,
     )
     .await
-    .expect("materializing staged patches");
+    .expect("materializing staged attachments");
 
     for (rel, mode) in staged {
         let meta = std::fs::metadata(home_dir.join(rel).as_std_path())
@@ -15316,8 +15316,7 @@ async fn stop_sends_term_then_kill_and_records_exited_stopped_with_signal() {
     assert_eq!(record.signal, Some(libc::SIGTERM));
     assert_eq!(record.exit_code, None);
 
-    let mut events = manager.box_events(box_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, box_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17569,6 +17568,32 @@ async fn record_once_exited(
     .expect("the box ends as exited when its entrypoint returns")
 }
 
+/// The events of box `box_id`, read once an `exited` event is among
+/// them. A box's record says how it ended before the event is written, so
+/// one read after the record can come between the two.
+pub(crate) async fn events_once_exited(
+    manager: &crate::box_manager::BoxManagerHandle,
+    box_id: BoxId,
+) -> Vec<boxes::events::BoxEvent> {
+    let mut reader = manager.box_events(box_id).await.unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            events.extend(reader.read_new().unwrap());
+            if events
+                .iter()
+                .any(|e| e.kind == boxes::events::BoxEventType::Exited)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the box's end records an exited event");
+    events
+}
+
 // BOX-038: the entrypoint of an `until_complete` box returns with no client
 // attached, and the daemon ends the box by itself: the record is retained
 // and set to `exited` with the exit code, and an `exited` event carries the
@@ -17606,8 +17631,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_records_exited(
     );
     assert_eq!(record.exit_code, Some(0));
 
-    let mut events = manager.box_events(box_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, box_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17740,8 +17764,7 @@ async fn until_complete_ends_on_entrypoint_return_without_client_before_queued_e
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-    let mut events = manager.box_events(box_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, box_id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -17791,8 +17814,7 @@ async fn until_complete_exit_record_write_retries_after_failure() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Exit { exit_code: 0 })
     );
-    let mut events = manager.box_events(box_id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, box_id).await;
     assert!(
         events
             .iter()
@@ -18199,11 +18221,17 @@ async fn a_task_run_relays_and_logs_the_entrypoints_bytes_as_written() {
         b"out-1\x00\xff\x01err-1err-2".len(),
         "{logged:?}"
     );
-    assert!(
-        logged.windows(8).any(|w| w == b"out-1\x00\xff\x01"),
-        "{logged:?}"
-    );
-    assert!(logged.windows(5).any(|w| w == b"err-1"), "{logged:?}");
+    // The log takes the two streams as they arrive, so each write is whole
+    // in it, a stream's writes are in their order, and the writes of one
+    // stream may have the other's between them.
+    let at = |write: &[u8]| {
+        logged
+            .windows(write.len())
+            .position(|w| w == write)
+            .unwrap_or_else(|| panic!("{write:?} is whole in {logged:?}"))
+    };
+    assert!(at(b"out-1") < at(b"\x00\xff\x01"), "{logged:?}");
+    assert!(at(b"err-1") < at(b"err-2"), "{logged:?}");
 }
 
 // A task box whose entrypoint cannot launch fails the run with exit 125.
@@ -18237,8 +18265,7 @@ async fn a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start() {
         RecordState::Stopped(StopEnding::AtDaemonStart)
     );
     assert_eq!((record.exit_code, record.signal), (None, None));
-    let mut events = manager.box_events(id).await.unwrap();
-    let events = events.read_new().unwrap();
+    let events = events_once_exited(&manager, id).await;
     let exited = events
         .iter()
         .find(|e| e.kind == boxes::events::BoxEventType::Exited)
@@ -18274,15 +18301,16 @@ fn a_task_launch_refusal_names_the_package_that_did_not_build() {
     }
 }
 
-// A launch that a task's patch entry outside `~/` refuses prints the
+// A launch that a task's attachment entry outside `~/` refuses prints the
 // daemon's own task-run refusal and exits 3; any other launch failure
 // exits 125.
 #[test]
-fn a_task_launch_refused_for_a_patch_entry_exits_3() {
-    let refusal = "refused task 'peek': its `patch.file` entry `/etc/hosts` is not under `~/`";
+fn a_task_launch_refused_for_an_attachment_entry_exits_3() {
+    let refusal =
+        "refused task 'peek': its `attachments.file` entry `/etc/hosts` is not under `~/`";
     let refused = crate::box_actor::AttachError::SpawnFailed(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
-        crate::box_runtime::TaskPatchRefused(refusal.to_string()),
+        crate::box_runtime::TaskAttachmentRefused(refusal.to_string()),
     ));
     assert_eq!(
         crate::exec::entrypoint_launch_refusal("peek", "peek-1", &refused),
@@ -19660,6 +19688,24 @@ async fn exited_events(server: &TestServer, id: BoxId) -> Vec<boxes::events::Box
         .collect()
 }
 
+/// The `exited` events of box `id`, read once there are `want` of them,
+/// or after ten seconds. A box's record says how it ended before the event
+/// is written, so one read after the record can come between the two.
+async fn exited_events_once(
+    server: &TestServer,
+    id: BoxId,
+    want: usize,
+) -> Vec<boxes::events::BoxEvent> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let exited = exited_events(server, id).await;
+        if exited.len() >= want || tokio::time::Instant::now() >= deadline {
+            return exited;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 // BOX-037: an `until_complete` box that runs past its timeout gets SIGTERM
 // on every process in it, then SIGKILL on those still running after the
 // grace period. The record ends `exited` with `reason = "timeout"` and no
@@ -19719,7 +19765,7 @@ async fn until_complete_timeout_terms_then_kills_box_and_execs_reason_timeout() 
     assert_eq!(record.exit_code, None);
     assert_eq!(record.signal, None);
 
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 1).await;
     assert_eq!(exited.len(), 1, "{exited:?}");
     assert_eq!(exited[0].data["reason"], "timeout");
     assert!(!exited[0].data.contains_key("exit_code"));
@@ -19925,7 +19971,7 @@ async fn resumed_box_gets_its_full_timeout_again() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Timeout)
     );
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 2).await;
     assert_eq!(exited.len(), 2, "{exited:?}");
     assert!(
         exited.iter().all(|e| e.data["reason"] == "timeout"),
@@ -19965,7 +20011,7 @@ async fn timeout_record_read_failure_still_ends_box_reason_timeout() {
         record.state().unwrap(),
         RecordState::Exited(ExitEnding::Timeout)
     );
-    let exited = exited_events(&server, id).await;
+    let exited = exited_events_once(&server, id, 1).await;
     assert_eq!(exited.len(), 1, "{exited:?}");
     assert_eq!(exited[0].data["reason"], "timeout");
 }

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-mod patch_gate;
+mod attachment_gate;
 
 mod cmd_pkg;
 mod cmd_pkg_build_plan;
@@ -168,10 +168,10 @@ pub(crate) fn enforce_science_mode() -> Result<(), Error> {
 /// The config every `mip` command starts from, before the global flags.
 ///
 /// `mip` runs on the user's own host, where `user_policy.toml` is the user's, so a named task's
-/// patches are judged against it in every context, including the `--task-spec` path.
+/// attachments are judged against it in every context, including the `--task-spec` path.
 fn base_config() -> ConfigBuilder {
-    ConfigBuilder::new().with_task_patch_policy(mctx::TaskPatchPolicy::Gated(Arc::new(
-        patch_gate::UserPolicyGate::user(),
+    ConfigBuilder::new().with_task_attachment_policy(mctx::TaskAttachmentPolicy::Gated(Arc::new(
+        attachment_gate::UserPolicyGate::user(),
     )))
 }
 
@@ -277,12 +277,12 @@ async fn run_cli(cli: Cli) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    /// Every context `mip` builds gates a named task's patches on the user's policy.
+    /// Every context `mip` builds gates a named task's attachments on the user's policy.
     #[test]
-    fn mip_contexts_gate_task_patches_on_the_user_policy() {
+    fn mip_contexts_gate_task_attachments_on_the_user_policy() {
         let config = base_config().with_no_fetch(true).build().unwrap();
-        let mctx::TaskPatchPolicy::Gated(gate) = config.task_patch_policy() else {
-            panic!("mip's contexts run task patches ungated");
+        let mctx::TaskAttachmentPolicy::Gated(gate) = config.task_attachment_policy() else {
+            panic!("mip's contexts run task attachments ungated");
         };
         // the user's own policy file, not a fixed one
         assert_eq!(format!("{gate:?}"), "UserPolicyGate { policy_file: None }");

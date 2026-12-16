@@ -781,6 +781,12 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
         .zip(&resolved)
         .map(|((origin, table), own)| (origin.clone(), own.as_ref().unwrap_or(*table)))
         .collect();
+    let renamed = canonical_attachment_keys(entry, &ordered)?;
+    let ordered: Vec<(Origin, &toml::Table)> = ordered
+        .iter()
+        .zip(&renamed)
+        .map(|((origin, table), own)| (origin.clone(), own.as_ref().unwrap_or(*table)))
+        .collect();
     refuse_unapplied_keys(entry, &ordered)?;
     check_terminal(entry, &ordered)?;
     let mut expansion = fold(&ordered);
@@ -1932,6 +1938,83 @@ pub fn loadout_gate(entry: &BoxEntry, layers: &Layers) -> Result<LoadoutMode, Er
     gate(entry, layers, &ordered)
 }
 
+/// The layers up to and including `entry` in the `minimal.toml` whose
+/// bytes are `bytes`: the file's defaults, the type chain's defaults and
+/// constraints, and `named`.
+///
+/// # Errors
+///
+/// A legacy table this release no longer reads, and an entry whose type
+/// name is not built in and does not resolve, each with exit 3.
+pub fn entry_layers(
+    bytes: Option<&[u8]>,
+    entry: &BoxEntry,
+    named: &[String],
+) -> Result<Layers, Error> {
+    let mut doc = match bytes {
+        Some(bytes) => toml::from_slice::<toml::Table>(bytes).map_err(Error::Format)?,
+        None => toml::Table::new(),
+    };
+    // The hint for a legacy table prints when the file loads, so the hints
+    // this rewrite returns do not print again.
+    crate::legacy::canonicalize(&mut doc, crate::legacy::this_release())?;
+    let defaults = doc
+        .get("defaults")
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    let types = crate::box_types::BoxTypes::from_file(&doc);
+    let project_types = types
+        .as_ref()
+        .map(|types| types.project().keys().cloned().collect())
+        .unwrap_or_default();
+    let resolved = match types {
+        Ok(types) => expandable_type(entry, &types),
+        Err(error) => Err(error),
+    };
+    let (type_defaults, type_constraints) = match resolved {
+        Ok(resolved) => (resolved.defaults, resolved.constraints),
+        // A built-in type name keeps its built-in defaults and its built-in
+        // constraints, so a `build` entry that sets `open` is refused. Any
+        // other name has constraints the gate cannot read, so the gate
+        // refuses the entry rather than decide the mode without them.
+        Err(error) => match builtin_type_layer(entry) {
+            Some(layer) => {
+                tracing::debug!(%error, "the loadout gate reads the entry with its built-in type");
+                layer
+            }
+            None => return Err(Error::BoxType(Box::new(error))),
+        },
+    };
+    let layers = Layers {
+        type_defaults,
+        type_constraints,
+        named_loadouts: named.to_vec(),
+        ..Layers::default()
+    }
+    .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
+    Ok(layers)
+}
+
+/// A type chain's layers: its defaults and its constraints, each by type.
+type TypeLayer = (Vec<(String, toml::Table)>, Vec<(String, toml::Table)>);
+
+/// The type layer of an entry whose type does not resolve: the built-in
+/// defaults and the built-in constraints of its type name, when the name
+/// is built in.
+fn builtin_type_layer(entry: &BoxEntry) -> Option<TypeLayer> {
+    entry
+        .box_type
+        .as_deref()
+        .and_then(crate::box_types::builtin)
+        .map(|root| {
+            (
+                vec![(root.to_owned(), crate::box_types::builtin_defaults(root))],
+                vec![(root.to_owned(), crate::box_types::builtin_constraints(root))],
+            )
+        })
+}
+
 /// Where an entry's `pty_enabled` comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtySource {
@@ -2986,6 +3069,8 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("otel", Shape::Table),
     ("packages", Shape::StrList),
     ("params", Shape::Table),
+    ("attachment", Shape::Table),
+    ("attachments", Shape::TableOrList),
     ("patch", Shape::Table),
     ("patches", Shape::TableOrList),
     ("pty_enabled", Shape::Bool),
@@ -3001,6 +3086,86 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
 
 pub(crate) fn is_spec_key(key: &str) -> bool {
     SPEC_KEYS.iter().any(|(k, _)| *k == key)
+}
+
+/// The first key of the section `key` that the Box Spec schema refuses, as
+/// [`Error::InvalidSpecKey`] names it, with its problem.
+/// `None` when every key of the section is the schema's.
+fn section_problem(key: &str, value: &toml::Value) -> Option<(String, SpecKeyProblem)> {
+    let bad = crate::spec::check_section(key, value).err()?;
+    let problem = match bad.problem {
+        SpecKeyProblem::Unknown => unknown_key(&bad.key),
+        other => other,
+    };
+    Some((bad.key, problem))
+}
+
+/// Checks the value of `key` in one layer as [`check_keys`] checks it in
+/// the expanded spec: the shape of the value, then the keys of its section.
+/// The load checks a session layer's `network` with it, so that table is
+/// refused at load with the words the expansion uses for an entry's.
+/// Returns the key that is wrong and its problem, `None` when the value
+/// passes.
+pub(crate) fn layer_key_problem(
+    key: &str,
+    value: &toml::Value,
+) -> Option<(String, SpecKeyProblem)> {
+    let Some((_, shape)) = SPEC_KEYS.iter().find(|(k, _)| *k == key) else {
+        return Some((key.to_owned(), unknown_key(key)));
+    };
+    if let Some(found) = shape.mismatch(value) {
+        let problem = SpecKeyProblem::WrongShape {
+            expected: shape.words(),
+            found,
+        };
+        return Some((key.to_owned(), problem));
+    }
+    section_problem(key, value)
+}
+
+/// The key a box's attachments are written under.
+pub const ATTACHMENTS_KEY: &str = "attachments";
+
+/// The other names a layer may give the attachments key. A layer that sets one of them is read as
+/// if it had set [`ATTACHMENTS_KEY`].
+pub const ATTACHMENTS_KEY_ALIASES: [&str; 3] = ["attachment", "patches", "patch"];
+
+/// Each layer that names the attachments key by an alias, as a copy that uses
+/// [`ATTACHMENTS_KEY`], and `None` for a layer that needs no copy.
+///
+/// # Errors
+///
+/// [`Error::InvalidSpecKey`] for a layer that sets two names of the key.
+fn canonical_attachment_keys(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+) -> Result<Vec<Option<toml::Table>>, Error> {
+    let mut out = Vec::with_capacity(ordered.len());
+    for (origin, layer) in ordered {
+        let set: Vec<&'static str> = std::iter::once(ATTACHMENTS_KEY)
+            .chain(ATTACHMENTS_KEY_ALIASES)
+            .filter(|name| layer.contains_key(*name))
+            .collect();
+        match set.as_slice() {
+            [] | [ATTACHMENTS_KEY] => out.push(None),
+            [alias] => {
+                let mut table = (*layer).clone();
+                if let Some(value) = table.remove(*alias) {
+                    table.insert(ATTACHMENTS_KEY.to_owned(), value);
+                }
+                out.push(Some(table));
+            }
+            [first, second, ..] => {
+                return Err(Error::InvalidSpecKey {
+                    key: (*second).to_owned(),
+                    layer: layer_words(entry, Some(origin)),
+                    problem: SpecKeyProblem::SameKeyTwice { other: first },
+                    in_project_file: in_project_file(Some(origin)),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
@@ -3020,25 +3185,20 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
                     check_upstream(entry, value, origin)?;
                     continue;
                 }
-                None => match crate::spec::check_section(key, value) {
-                    Ok(()) => continue,
-                    Err(bad) => {
+                None => match section_problem(key, value) {
+                    None => continue,
+                    Some((bad_key, problem)) => {
                         // The `network` table merges by its own keys, so a
                         // bad subkey is named by the layer that set that
                         // subkey, not by the last layer of the table.
-                        let at = bad
-                            .key
+                        let at = bad_key
                             .strip_prefix("network.")
                             .filter(|_| key.as_str() == "network")
                             .and_then(|rest| rest.split('.').next())
                             .and_then(|sub| expansion.report.network.get(sub))
                             .or_else(|| origin.and_then(ValueOrigin::first));
-                        let problem = match bad.problem {
-                            SpecKeyProblem::Unknown => unknown_key(&bad.key),
-                            other => other,
-                        };
                         return Err(Error::InvalidSpecKey {
-                            key: bad.key,
+                            key: bad_key,
                             layer: layer_words(entry, at),
                             problem,
                             in_project_file: in_project_file(at),
@@ -5431,7 +5591,7 @@ mod tests {
     fn whole_loadout() -> toml::Table {
         let mut t = table(
             "packages = [\"zellij\"]\n\
-             patches = { \"~/.bashrc\" = \"alias l=ls\" }\n\
+             attachments = { \"~/.bashrc\" = \"alias l=ls\" }\n\
              env_vars = { EDITOR = \"hx\" }\n\
              lifecycle_hooks = [{ on = \"start\", run = \"echo hi\" }]\n",
         );
@@ -5454,7 +5614,7 @@ mod tests {
 
     const LOADOUT_KEYS: [&str; 5] = [
         "packages",
-        "patches",
+        "attachments",
         "env_vars",
         "lifecycle_hooks",
         TRUSTED_CAS_KEY,

@@ -1,14 +1,10 @@
 //! The minimal CLI which pairs/talks-with minimald.
 
 // The in-process daemon's async bodies are deep: rustc's default query depth (128)
-// overflows computing their layout (`queries overflow the depth limit!`), as the
-// daemon crates themselves already declare.
+// overflows computing their layout (`queries overflow the depth limit!`).
 #![recursion_limit = "256"]
 mod attach;
 pub mod autospawn;
-// The SSH client transport lives in the shared `minimal-client` crate (used
-// by the TUI as well); re-exported here so internal `crate::client::...`
-// paths and downstream users of `minimal::client` keep working.
 pub use minimal_client as client;
 pub mod client_file;
 pub mod completion;

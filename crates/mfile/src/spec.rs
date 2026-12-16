@@ -135,19 +135,22 @@ pub enum Entrypoint {
     /// A program and its arguments. The first word is the program, and a
     /// word with no `/` names a program under `/usr/bin` in the box.
     Exec(Vec<String>),
-    /// No program a launch can start: a task box whose stored spec has no `execution.exec`.
-    /// Serialized without an `execution` table.
+    /// No program this release can start: a box with no terminal whose spec
+    /// was stored before 0.7.0, when `execution.exec` did not exist. Such a
+    /// box ran an in-box helper this release no longer has. Serialized
+    /// without an `execution` table, as it was stored.
     Unstartable,
 }
 
 impl Entrypoint {
-    /// The entrypoint a stored spec with no `execution` table reads as. A session box, whose type's
-    /// built-in root is `root`, runs its shell. A task box is [`Self::Unstartable`].
-    fn implied(root: &str) -> Self {
-        if root == boxes::TASK_BOX_TYPE {
-            Self::Unstartable
-        } else {
+    /// The entrypoint a stored spec with no `execution` table reads as: a
+    /// spec stored before 0.7.0. A box with a terminal ran its shell. A box
+    /// with none is [`Self::Unstartable`].
+    fn implied(pty_enabled: bool) -> Self {
+        if pty_enabled {
             Self::Shell
+        } else {
+            Self::Unstartable
         }
     }
 }
@@ -699,9 +702,9 @@ struct SpecDoc {
     /// included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     env_vars: Option<StoredExport>,
-    /// The `patches` list of the expanded spec, kept whole.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    patches: Option<StoredExport>,
+    /// The `attachments` list of the expanded spec, kept whole.
+    #[serde(default, alias = "patches", skip_serializing_if = "Option::is_none")]
+    attachments: Option<StoredExport>,
 }
 
 /// Declares the fields of a `Doc*` table that keep a schema key as it was
@@ -1029,7 +1032,7 @@ impl From<BoxSpec> for SpecDoc {
             nesting: kept.remove("nesting"),
             secrets: kept.remove("secrets"),
             env_vars: kept.remove("env_vars"),
-            patches: kept.remove("patches"),
+            attachments: kept.remove("attachments"),
         }
     }
 }
@@ -1050,7 +1053,7 @@ impl From<SpecDoc> for BoxSpec {
         for (key, section) in [
             ("secrets", doc.secrets),
             ("env_vars", doc.env_vars),
-            ("patches", doc.patches),
+            ("attachments", doc.attachments),
         ] {
             if let Some(section) = section {
                 kept.insert(key.to_owned(), section);
@@ -1065,11 +1068,7 @@ impl From<SpecDoc> for BoxSpec {
             .filter(|key| !key.is_empty());
         let entrypoint = match doc.execution {
             Some(execution) => execution.exec.map_or(Entrypoint::Shell, Entrypoint::Exec),
-            None => Entrypoint::implied(
-                doc.type_table
-                    .as_ref()
-                    .map_or(doc.box_table.box_type.as_str(), |t| t.root.as_str()),
-            ),
+            None => Entrypoint::implied(doc.io.pty_enabled),
         };
         let lifetime = doc.box_table.lifetime;
         Self {
@@ -1679,20 +1678,38 @@ mod tests {
         assert!(bad.try_into::<BoxSpec>().is_err());
     }
 
+    /// A spec written before the rename keeps its mounts under `patches`. It reads as
+    /// `attachments`, and the next write uses the new name.
     #[test]
-    fn stored_spec_with_env_vars_and_patches_round_trips() {
+    fn store_reads_old_patches_field() {
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
+        let mut stored = toml::Table::try_from(&spec).unwrap();
+        let rows: toml::Table =
+            toml::from_str(r#"patches = [{ dest = "a", source = "/s" }]"#).unwrap();
+        stored.extend(rows.clone());
+        let read: BoxSpec = stored.try_into().unwrap();
+        assert_eq!(
+            read.kept_keys.get("attachments"),
+            Some(&StoredExport(rows["patches"].clone()))
+        );
+        let written = toml::Table::try_from(&read).unwrap();
+        assert!(written.contains_key("attachments") && !written.contains_key("patches"));
+    }
+
+    #[test]
+    fn stored_spec_with_env_vars_and_attachments_round_trips() {
         let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let old = toml::Table::try_from(&spec).unwrap();
-        assert!(!old.contains_key("env_vars") && !old.contains_key("patches"));
+        assert!(!old.contains_key("env_vars") && !old.contains_key("attachments"));
         let read: BoxSpec = old.clone().try_into().unwrap();
         assert!(!read.kept_keys.contains_key("env_vars"));
-        assert!(!read.kept_keys.contains_key("patches"));
+        assert!(!read.kept_keys.contains_key("attachments"));
 
         let mut stored = old;
         let extra: toml::Table = toml::from_str(
             r#"
             env_vars = { EDITOR = "hx", HOME_DIR = { inherit = "HOME", default = "/root" } }
-            patches = [{ package = "git", file = "fix.patch" }]
+            attachments = [{ package = "git", file = "fix.patch" }]
             "#,
         )
         .unwrap();
@@ -1703,8 +1720,8 @@ mod tests {
             Some(&StoredExport(extra["env_vars"].clone()))
         );
         assert_eq!(
-            read.kept_keys.get("patches"),
-            Some(&StoredExport(extra["patches"].clone()))
+            read.kept_keys.get("attachments"),
+            Some(&StoredExport(extra["attachments"].clone()))
         );
         let written = toml::Table::try_from(&read).unwrap();
         assert_eq!(written, stored, "a read and a write keep the stored spec");
@@ -2990,5 +3007,96 @@ mod tests {
         assert_eq!(built(None, true), (true, Entrypoint::Shell));
         assert_eq!(built(None, false), (true, Entrypoint::Shell));
         assert!(!EntrySource::default().terminal);
+    }
+
+    /// A `minimal.toml` holding `body`, loaded by the real load.
+    fn load_dir(body: &str) -> Result<crate::File, crate::Error> {
+        let dir = tempfile::tempdir().expect("a project dir");
+        std::fs::write(dir.path().join(crate::MFILE_NAME), body).expect("write minimal.toml");
+        crate::File::from_dir(dir.path())
+    }
+
+    // `[defaults.session]` merges into every session entry,
+    // so its `network` takes each key of an entry's `[network]`. Each one
+    // loads, and the table stays raw for the expansion to read.
+    #[test]
+    fn defaults_session_network_takes_every_entry_network_key() {
+        for (key, shape) in NETWORK_KEYS {
+            // The load reads these two values into the types the box reads,
+            // so each takes a word the box knows. Every other key takes a
+            // value that fits its shape.
+            let value = match *key {
+                "quic443" => toml::Value::from("block"),
+                "bep" => toml::Value::Table(toml::from_str("steering = \"dns\"").unwrap()),
+                _ => sample(*shape),
+            };
+            let network = toml::Table::from_iter([((*key).to_owned(), value)]);
+            let session = toml::Table::from_iter([("network".to_owned(), network.into())]);
+            let defaults = toml::Table::from_iter([("session".to_owned(), session.into())]);
+            let doc = toml::Table::from_iter([("defaults".to_owned(), defaults.into())]);
+            let body = toml::to_string(&doc).expect("the file writes");
+            let file = load_dir(&body).unwrap_or_else(|e| panic!("{body}: {e}"));
+            let session = file.session.unwrap_or_else(|| panic!("{body}: no session"));
+            let network = session.extra.get("network").and_then(toml::Value::as_table);
+            assert!(
+                network.is_some_and(|network| network.contains_key(*key)),
+                "{body}: {network:?}"
+            );
+        }
+    }
+
+    // The load refuses a `[defaults.session]` network key
+    // that is not a `[network]` key, or a value of the wrong shape, with the
+    // error the expansion gives for the same table. A `quic443` value that
+    // the box cannot read is refused at load too.
+    #[test]
+    fn defaults_session_network_unknown_key_is_refused() {
+        for body in [
+            "[defaults.session.network]\nbogus = 1\n",
+            "[defaults.session.network.egress]\ndeny = [\"x\"]\n",
+            "[defaults.session]\nnetwork = 5\n",
+        ] {
+            let err = load_dir(body).expect_err(body);
+            assert!(
+                matches!(err, crate::Error::InvalidSpecKey { .. }),
+                "{body}: {err:?}"
+            );
+            let file = format!("{body}[sessions.dev]\n");
+            let expanded = expand_in(&file, "dev").expect_err(body);
+            assert_eq!(err.to_string(), expanded.to_string(), "{body}");
+        }
+        let err = load_dir("[defaults.session.network]\nbogus = 1\n").expect_err("bogus");
+        assert_eq!(
+            err.to_string(),
+            "`[defaults.session]` in minimal.toml sets `network.bogus`, which is not a box \
+             setting. Remove the key or correct its name."
+        );
+
+        let err = load_dir("[defaults.session.network]\nquic443 = \"sometimes\"\n")
+            .expect_err("a quic443 the box cannot read");
+        assert!(matches!(err, crate::Error::Format(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(
+            text.contains("`[defaults.session]` in minimal.toml sets `network.quic443`"),
+            "{text}"
+        );
+    }
+
+    // `[defaults.task]` has a `network` too, a layer of every task.
+    // The load leaves it to the expansion, which refuses a bad key in it with
+    // the words the load uses for `[defaults.session]`: one key list, one
+    // refusal text.
+    #[test]
+    fn defaults_task_and_session_network_share_the_refusal() {
+        let task = "[defaults.task.network]\nbogus = 1\n\n[tasks.lint]\nexec = [\"true\"]\n";
+        load_dir(task).expect("the load leaves a task layer's network to the expansion");
+        let task = expand_in(task, "lint").expect_err("the expansion refuses it");
+        let session = load_dir("[defaults.session.network]\nbogus = 1\n").expect_err("bogus");
+        assert_eq!(
+            task.to_string(),
+            session
+                .to_string()
+                .replace("[defaults.session]", "[defaults.task]"),
+        );
     }
 }

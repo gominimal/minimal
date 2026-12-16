@@ -6,7 +6,7 @@ use std::{
 use crate::env_mapping::{EnvFsMapping, EnvMappingClass, EnvMappingKind};
 use crate::{BuildSpecRef, Graph};
 use decode::AttrValue;
-use mfile::EnvPatches;
+use mfile::EnvAttachments;
 
 /// Whether `name` is a bash identifier, the only env var name the shell helpers can export without
 /// re-evaluation. Array subscripts, command substitutions and spaces would be evaluated by
@@ -45,7 +45,7 @@ pub struct SetupForPackages {
     /// Whether any package sets `needs.internet`.
     pub needs_internet: bool,
     /// The filesystem mappings accumulated from `env_file_mappings` and `env_dir_mappings` attrs.
-    pub fs_mappings: EnvPatches,
+    pub fs_mappings: EnvAttachments,
     /// Which package contributed each entry of `fs_mappings`, keyed by the path as declared
     /// (`~/`-rooted paths are not expanded). Last writer wins, matching `fs_mappings`.
     pub fs_mapping_packages: BTreeMap<String, String>,
@@ -59,7 +59,7 @@ impl SetupForPackages {
         g: &'a Graph,
         i: I,
     ) -> Result<SetupForPackages, std::io::Error> {
-        let mut patch = EnvPatches::default();
+        let mut attachment = EnvAttachments::default();
         let mut fs_mapping_packages: BTreeMap<String, String> = Default::default();
         let (mut needs_dns, mut needs_internet) = (false, false);
         let mut env_vars: BTreeMap<String, String> = Default::default();
@@ -83,14 +83,14 @@ impl SetupForPackages {
                     continue;
                 }
                 let setting = if mapping.read_only {
-                    mfile::PatchSetting::ReadOnly
+                    mfile::AttachmentSetting::ReadOnly
                 } else {
-                    mfile::PatchSetting::ReadWrite
+                    mfile::AttachmentSetting::ReadWrite
                 };
                 fs_mapping_packages.insert(mapping.path.clone(), b.name.clone());
                 match mapping.kind {
-                    EnvMappingKind::Dir => patch.dir.insert(mapping.path, setting),
-                    EnvMappingKind::File => patch.file.insert(mapping.path, setting),
+                    EnvMappingKind::Dir => attachment.dir.insert(mapping.path, setting),
+                    EnvMappingKind::File => attachment.file.insert(mapping.path, setting),
                 };
             }
             if let Some(wiring) = b.attrs.get("env_state_wiring") {
@@ -145,7 +145,7 @@ impl SetupForPackages {
 
         Ok(SetupForPackages {
             env_vars,
-            fs_mappings: patch,
+            fs_mappings: attachment,
             fs_mapping_packages,
             state_dirs,
             needs_dns,
@@ -160,7 +160,7 @@ mod tests {
     use crate::{BuildSpec, Graph};
     use decode::Layer;
     use indoc::indoc;
-    use mfile::PatchSetting;
+    use mfile::AttachmentSetting;
     use nickel_lang_core::term::IndexMap;
 
     /// `class = 'Credential` mappings are dropped, and `class = 'State` ones survive with the
@@ -213,8 +213,11 @@ mod tests {
                 needs_dns: false,
                 needs_internet: false,
                 state_dirs: Default::default(),
-                fs_mappings: EnvPatches {
-                    dir: BTreeMap::from_iter([("~/.claude".to_string(), PatchSetting::ReadWrite)]),
+                fs_mappings: EnvAttachments {
+                    dir: BTreeMap::from_iter([(
+                        "~/.claude".to_string(),
+                        AttachmentSetting::ReadWrite
+                    )]),
                     file: BTreeMap::new(),
                 },
                 fs_mapping_packages: BTreeMap::from_iter([(

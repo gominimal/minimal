@@ -1,60 +1,7 @@
-//! Origin-free primitives for vars and patches.
+//! Vars and attachments without provenance: variable names and values, resolved vars, glob-based
+//! [`FileSet`]s, attachment destinations and attachments.
 //!
-//! # Names
-//!
-//! Two flavors of name are recognized:
-//!
-//! - [`StrictVarName`] — POSIX-shaped (`[A-Za-z_][A-Za-z0-9_]*`). What every
-//!   `env_vars` table decodes into. Catches typos like `MY VAR` at
-//!   config-load time.
-//! - [`LenientVarName`] — anything the Linux kernel accepts (no `=`, no
-//!   NUL). Never produced by an `env_vars` table.
-//!
-//! [`VarName`] is the sum of the two for places that need to hold either.
-//!
-//! # Values
-//!
-//! [`VarValue`] is what the variable should resolve to:
-//!
-//! - [`Inherit`](VarValue::Inherit) — pass through from the parent env.
-//! - [`InheritWithDefault`](VarValue::InheritWithDefault) — pass through
-//!   from the parent, fall back to `default` if unset.
-//! - [`Specified`](VarValue::Specified) — set to a specific value,
-//!   ignoring the parent.
-//!
-//! # Provenance
-//!
-//! The primitives in this module are origin-free. A variable's or
-//! patch's provenance is determined by which source file it appears in
-//! — a [`Loadout`] is always user-originated; equivalent project /
-//! package primitives carry their own origins by virtue of where they
-//! live. The session-construction layer combines the three sources and
-//! attaches origin per-source.
-//!
-//! [`Loadout`]: crate::core::loadout::Loadout
-//!
-//! # The `FileSet` primitive
-//!
-//! [`FileSet`] is the description of "which files" — a single glob pattern,
-//! reused for patch sources, allowlists, denylists, and ignore lists. The
-//! wire form is always a bare string; lists of patterns live one level
-//! up (at the patches array or in policy fields).
-//!
-//! Path expansion is split by responsibility:
-//!
-//! - **`FileSet` itself** stores patterns as written. No expansion at
-//!   construction or matching time.
-//! - **The composer** (see [`crate::core::compose`]) expands leading
-//!   `~` in patch *source* patterns and in
-//!   [`PatchesPolicy`](crate::core::policy::PatchesPolicy) patterns at the
-//!   start of the patch gate, against the composer's `HOME` env lookup.
-//!   Patterns retain their `~` form in returned policies for
-//!   round-trippability.
-//! - **[`PatchDest`] needs no expansion.** Every destination is
-//!   implicitly relative to the sandbox user's home directory; `~`
-//!   and absolute paths are rejected at construction.
-//! - **The apply layer** is responsible for `$VAR` expansion and
-//!   canonicalization across the board.
+//! [`FileSet`] stores patterns as written and does no expansion.
 
 use core::fmt;
 use std::str::FromStr;
@@ -62,46 +9,31 @@ use std::str::FromStr;
 use camino::{Utf8Component, Utf8PathBuf};
 use paths::{HostAbsPath, HostPath, SandboxRelPath};
 
-// =====================================================================
-// Errors
-// =====================================================================
-
 /// Errors produced when constructing var primitives.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum VarError {
-    /// A var name was empty.
     #[error("variable name must not be empty")]
     EmptyName,
-    /// A var name failed POSIX validation (used by [`StrictVarName`]).
     #[error(
         "variable name `{0}` is not POSIX-shaped: a name holds only ASCII letters, \
          digits and `_`, and does not start with a digit"
     )]
     NotPosixName(String),
-    /// A var name contained `=` or NUL, which the kernel won't accept.
     #[error("variable name `{0}` contains `=` or NUL, which the kernel rejects")]
     InvalidLenientName(String),
-    /// A pattern string failed to parse as a glob.
     #[error("invalid glob pattern `{pattern}`: {source}")]
     InvalidGlob {
         pattern: String,
         #[source]
         source: globset::Error,
     },
-    /// Resolving an inherited variable's value via the environment lookup
-    /// (default: [`std::env::var`]) failed.
     #[error("unable to get value of environment variable {name}: {source}")]
     ResolutionFailure {
         name: String,
         #[source]
         source: std::env::VarError,
     },
-    /// Compiling the precomputed [`globset::GlobSet`] matcher failed.
-    /// Each individual pattern was already validated by
-    /// [`globset::Glob::new`]; this error covers failures of the
-    /// *combined* regex — typically size or complexity limits when
-    /// many patterns alternate together.
     #[error("failed to compile combined glob matcher: {source}")]
     InvalidGlobSet {
         #[source]
@@ -109,78 +41,51 @@ pub enum VarError {
     },
 }
 
-/// Errors produced when constructing patch types.
+/// Errors produced when constructing attachment types.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
-pub enum PatchError {
-    /// A pattern string failed to parse as a glob.
+pub enum AttachmentError {
     #[error("invalid glob pattern `{pattern}`: {source}")]
     InvalidGlob {
         pattern: String,
         #[source]
         source: globset::Error,
     },
-    /// A patch destination was empty.
-    #[error("patch destination must not be empty")]
+    #[error("attachment destination must not be empty")]
     EmptyDest,
-    /// A patch destination contained a `..` component, which is rejected
-    /// before path canonicalization to avoid traversal attacks.
-    #[error("patch destination `{0}` must not contain `..` components")]
+    #[error("attachment destination `{0}` must not contain `..` components")]
     DestTraversal(Utf8PathBuf),
-    /// A patch destination decoded to an absolute path. Dests must be
-    /// relative to the sandbox/home root.
-    #[error("Patch destination must be relative to the home directory: {0}")]
+    #[error("Attachment destination must be relative to the home directory: {0}")]
     AbsoluteDestPath(#[source] paths::Error),
-    /// A directory walk failed while enumerating a [`FileSet`]'s
-    /// matches — typically due to permission denial or a missing
-    /// directory.
     #[error("Failed to walk {root}: {}", common::walk::error_text(source))]
     WalkFailure {
         root: Utf8PathBuf,
         #[source]
         source: walkdir::Error,
     },
-    /// A directory walk yielded an entry whose path is not valid
-    /// UTF-8. We carry the lossy form for the error message.
     #[error("Cannot handle non-utf8 path {path_lossy}")]
     NonUtf8Path { path_lossy: String },
-    /// The [`FileSet`] pattern has no literal path prefix (e.g.
-    /// `**/*.pem`, `*.lua`). Walking such a pattern would have to
-    /// descend from `/`, which is almost never what the user wants and
-    /// can be catastrophically expensive. Patterns must anchor to a
-    /// concrete directory.
+    /// Walking a pattern with no literal path prefix would start at `/`.
     #[error(
         "pattern `{pattern}` has no literal path prefix; \
          anchor it to a directory (e.g. `~/dotfiles/{pattern}`)"
     )]
     NoWalkRoot { pattern: String },
-    /// Canonicalizing a path (typically a walk root, or a yielded
-    /// symlink target) failed. The path may not exist, may be a
-    /// dangling symlink, or the process may lack permission to
-    /// traverse the prefix.
     #[error("failed to canonicalize {path}: {source}")]
     CanonicalizeFailure {
         path: Utf8PathBuf,
         #[source]
         source: std::io::Error,
     },
-    /// Canonicalization yielded a non-UTF-8 path (e.g. the canonical
-    /// target lives under a directory with a non-UTF-8 name). We
-    /// carry the lossy form for the error message.
     #[error("canonical path is not valid UTF-8: {path_lossy}")]
     NonUtf8CanonicalPath { path_lossy: String },
-    /// A plain-directory patch source exceeded the total size cap.
-    /// The walker stops enumerating at this point to prevent
-    /// accidentally copying an unbounded tree into a session.
     #[error(
-        "patch source {root} exceeds the {limit_bytes} byte size cap \
+        "attachment source {root} exceeds the {limit_bytes} byte size cap \
          for plain-directory sources; split it into narrower globs \
          or raise the cap"
     )]
     SizeCapExceeded { root: Utf8PathBuf, limit_bytes: u64 },
-    /// The size of a file in a plain-directory patch source could not
-    /// be read, so the total-size cap cannot be enforced. The file is
-    /// not emitted.
+    /// The file whose size could not be read is not emitted.
     #[error("failed to read size of {path}: {source}")]
     SizeMetadataFailure {
         path: Utf8PathBuf,
@@ -189,18 +94,9 @@ pub enum PatchError {
     },
 }
 
-// =====================================================================
-// Names
-// =====================================================================
-
 /// A POSIX-shaped environment variable name: `[A-Za-z_][A-Za-z0-9_]*`.
 ///
-/// Lower-case letters are POSIX-shaped too, so `http_proxy` is a strict
-/// name (BOX-207).
-///
-/// Stricter than what the kernel will accept, intentionally — the strict
-/// form catches typos at config-load time and matches the convention
-/// every well-behaved program in the ecosystem expects.
+/// Lower-case letters are POSIX-shaped too, so `http_proxy` is a strict name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StrictVarName(String);
 
@@ -274,12 +170,7 @@ impl FromStr for StrictVarName {
     }
 }
 
-/// A lenient environment variable name: anything the Linux kernel
-/// accepts (no `=`, no NUL byte).
-///
-/// Use sparingly — programs reading the env almost universally assume
-/// POSIX-shaped names. Reach for this only when integrating with an
-/// existing system that already publishes weird names.
+/// A lenient environment variable name: anything the Linux kernel accepts (no `=`, no NUL byte).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LenientVarName(String);
 
@@ -346,10 +237,7 @@ impl FromStr for LenientVarName {
     }
 }
 
-/// One entry in a `[[vars_lenient]]` array — a non-POSIX variable
-/// name paired with its value. The map form (`vars = { ... }`)
-/// can't carry the strict/lenient distinction in its keys, hence
-/// the separate array form.
+/// One entry in a `[[vars_lenient]]` array: a non-POSIX variable name paired with its value.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LenientVarEntry {
     name: LenientVarName,
@@ -401,14 +289,7 @@ impl From<(LenientVarName, VarValue)> for LenientVarEntry {
     }
 }
 
-/// A variable name — either [`Strict`](Self::Strict) (POSIX) or
-/// [`Lenient`](Self::Lenient) (Linux-permissive).
-///
-/// Used in unified contexts where either kind may appear (e.g.
-/// [`crate::core::loadout::Loadout::all_vars`]). The wire form on
-/// [`crate::core::loadout::Loadout`] itself keeps strict and lenient in
-/// separate fields so a bare-string TOML key can never accidentally
-/// smuggle a non-POSIX name through.
+/// A variable name, either [`Strict`](Self::Strict) or [`Lenient`](Self::Lenient).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum VarName {
     /// POSIX-shaped.
@@ -445,10 +326,6 @@ impl From<LenientVarName> for VarName {
         Self::Lenient(n)
     }
 }
-
-// =====================================================================
-// VarValue
-// =====================================================================
 
 /// The resolution rule for a variable: inherited, inherited with a
 /// fallback, or set to a literal value.
@@ -546,42 +423,17 @@ impl<'de> serde::Deserialize<'de> for VarValue {
     }
 }
 
-// =====================================================================
-// ResolvedVar
-// =====================================================================
-
-/// A variable name paired with the value it should resolve to after
-/// applying [`VarValue`] semantics (inheriting from the environment,
-/// falling back to a default, or taking a literal).
-///
-/// Both fields are raw strings: by the time a session is being
-/// activated, the OS is the next consumer and doesn't care about our
-/// strict/lenient name distinction. The newtype invariants are still
-/// upheld upstream — `ResolvedVar` only stores the post-resolution
-/// snapshot.
+/// A variable name paired with the value it resolved to after applying [`VarValue`] semantics.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ResolvedVar {
     name: String,
     value: String,
-    /// Whether the resolved `value` came from the user's environment
-    /// (as opposed to a hardcoded literal or a fallback default).
-    /// Consumed by the policy gate: a var that doesn't pull user
-    /// data isn't a data-leak vector and skips the allow/deny/ignore
-    /// check entirely.
-    ///
-    /// - [`VarValue::Specified`] → `false`
-    /// - [`VarValue::Inherit`] (successful lookup) → `true`
-    /// - [`VarValue::InheritWithDefault`] with env-hit → `true`
-    /// - [`VarValue::InheritWithDefault`] falling back to default → `false`
+    /// Whether `value` came from the user's environment rather than a literal or a fallback
+    /// default. The policy gate skips vars that carry no user data.
     carries_user_data: bool,
-    /// The original, pre-resolution spec. Preserved so a daemon-side
-    /// composer can ship an inherited var to the client *as an
-    /// `Inherit`/`InheritWithDefault` spec* (see
-    /// `contribution_to_pending`) rather than baking in its own
-    /// resolved value — the client must always resolve inherited vars
-    /// against the *user's* env. Terminal constructors (already-
-    /// resolved values that never get re-shipped) record it as a
-    /// [`VarValue::Specified`] of the resolved value.
+    /// The pre-resolution spec, kept so `contribution_to_pending` can ship an inherited var to the
+    /// client instead of the daemon's resolved value. Constructors for already-resolved values
+    /// record a [`VarValue::Specified`] of the value.
     spec: VarValue,
 }
 
@@ -598,29 +450,21 @@ impl ResolvedVar {
         &self.value
     }
 
-    /// Whether the resolved value came from the user's environment
-    /// (rather than from a hardcoded literal or a fallback default).
-    /// The policy gate uses this to skip vars that don't move user
-    /// data into the sandbox — nothing to gate.
+    /// Whether the resolved value came from the user's environment rather than a literal or a
+    /// fallback default.
     #[must_use]
     pub fn carries_user_data(&self) -> bool {
         self.carries_user_data
     }
 
-    /// The original, pre-resolution spec. `contribution_to_pending`
-    /// uses this to hand an inherited var back to the client for
-    /// user-env resolution instead of shipping the daemon's value.
+    /// The original, pre-resolution spec.
     #[must_use]
     pub fn spec(&self) -> &VarValue {
         &self.spec
     }
 
-    /// Construct a [`ResolvedVar`] whose value came directly from a
-    /// host env lookup, so `carries_user_data` is true. Used by
-    /// callers that already ran their own env lookup and need to
-    /// hand the result downstream without losing the "user data"
-    /// bit — the loadout pre-inherit pass being the canonical
-    /// example.
+    /// Construct a [`ResolvedVar`] whose value came from a host env lookup, so `carries_user_data`
+    /// is true.
     #[must_use]
     pub fn from_env_value(name: String, value: String) -> Self {
         Self {
@@ -631,9 +475,8 @@ impl ResolvedVar {
         }
     }
 
-    /// Construct a [`ResolvedVar`] whose value came from a source-
-    /// side literal or a fallback default — no user env data
-    /// involved, so `carries_user_data` is false.
+    /// Construct a [`ResolvedVar`] whose value came from a literal or a fallback default, so
+    /// `carries_user_data` is false.
     #[must_use]
     pub fn from_literal(name: String, value: String) -> Self {
         Self {
@@ -644,11 +487,7 @@ impl ResolvedVar {
         }
     }
 
-    /// Construct a [`ResolvedVar`] with an explicit
-    /// `carries_user_data` bit. Sugar over
-    /// [`Self::from_env_value`] / [`Self::from_literal`] for
-    /// callers that already have the bit computed and want a
-    /// single call site.
+    /// Construct a [`ResolvedVar`] with an explicit `carries_user_data` bit.
     #[must_use]
     pub fn from_env_value_or_literal(name: String, value: String, carries_user_data: bool) -> Self {
         Self {
@@ -665,20 +504,13 @@ impl ResolvedVar {
         (self.name, self.value)
     }
 
-    /// Consume the [`ResolvedVar`] and return every field, including
-    /// the `carries_user_data` provenance bit. The wire-form
-    /// [`WireResolvedVar`] `From` impl uses this to preserve the bit
-    /// across serialization rather than defaulting it on the receiver.
-    ///
-    /// [`WireResolvedVar`]: crate::wire::primitives::WireResolvedVar
+    /// Consume the [`ResolvedVar`] and return `(name, value, carries_user_data)`.
     #[must_use]
     pub fn into_parts_with_provenance(self) -> (String, String, bool) {
         (self.name, self.value, self.carries_user_data)
     }
 
     /// Resolve a variable against an arbitrary environment-lookup function.
-    /// The thread-able shape lets tests pin every branch without touching
-    /// the process environment.
     ///
     /// # Errors
     ///
@@ -690,9 +522,6 @@ impl ResolvedVar {
     where
         F: FnOnce(&str) -> Result<String, std::env::VarError>,
     {
-        // Retain the pre-resolution spec so a daemon-side composer can
-        // forward it verbatim for the client to resolve against the
-        // user's env (see `contribution_to_pending`).
         let spec = value.clone();
         let (resolved_value, carries_user_data) = match value {
             VarValue::Specified { value } => (value, false),
@@ -722,9 +551,7 @@ impl ResolvedVar {
         })
     }
 
-    /// Resolve a variable against the process environment via
-    /// [`std::env::var`]. Sugar for [`Self::resolve_with`] with the
-    /// default lookup.
+    /// Resolve a variable against the process environment via [`std::env::var`].
     ///
     /// # Errors
     ///
@@ -782,30 +609,15 @@ impl From<VarValue> for crate::wire::primitives::WireVarSpec {
     }
 }
 
-// =====================================================================
-// FileSet
-// =====================================================================
-
 /// A set of host-filesystem files described by a single glob pattern.
 ///
-/// Patterns are parsed at construction time, so malformed input fails at
-/// config load with a useful error rather than at apply time. The
-/// underlying pattern string is recoverable via [`Self::pattern`].
-///
-/// # Walk root
-///
-/// To *enumerate* matching files, the caller walks a directory and
-/// filters with the glob. [`Self::walk_root`] returns the longest literal
-/// path prefix — the directory the walker should start from. For
-/// `~/dotfiles/nvim/**/*.lua` that's `Some("~/dotfiles/nvim")`; for
-/// `**/*.pem` it's [`None`] (no literal prefix). The host realm and `~`
-/// expansion are the caller's responsibility.
+/// Patterns are parsed at construction, so malformed input fails at config load rather than at
+/// apply time.
 ///
 /// # Wire format
 ///
-/// A bare string. Lists of patterns live one level up — at the patches
-/// array, or in the policy fields — where each entry is its own
-/// `FileSet`.
+/// A bare string. Lists of patterns live one level up, at the attachments array or in the policy
+/// fields.
 ///
 /// ```toml
 /// allow  = ["~/.config/**", "/etc/xdg/**"]
@@ -822,11 +634,11 @@ impl FileSet {
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::InvalidGlob`] if `pattern` fails to parse.
-    pub fn try_new(pattern: impl Into<String>) -> Result<Self, PatchError> {
+    /// Returns [`AttachmentError::InvalidGlob`] if `pattern` fails to parse.
+    pub fn try_new(pattern: impl Into<String>) -> Result<Self, AttachmentError> {
         let pattern = pattern.into();
         let glob = globset::Glob::new(&pattern)
-            .map_err(|source| PatchError::InvalidGlob { pattern, source })?;
+            .map_err(|source| AttachmentError::InvalidGlob { pattern, source })?;
         let matcher = glob.compile_matcher();
         Ok(Self { glob, matcher })
     }
@@ -849,25 +661,17 @@ impl FileSet {
         self.matcher.is_match(path.as_ref())
     }
 
-    /// The longest literal path prefix in the pattern — the directory a
-    /// walker should start from to enumerate matches.
+    /// The longest literal path prefix in the pattern, the directory a walker should start from.
     ///
-    /// Returns [`None`] when the pattern has no literal prefix (e.g.
-    /// `**/*.pem`, `*.lua`); callers needing a concrete walk root must
-    /// substitute (typically the current directory, or an error).
-    /// Otherwise returns the prefix up to — but not including — the slash
-    /// before the first metacharacter (`*`, `?`, `[`, `{`) as a
-    /// [`HostPath`]. Patterns with no metacharacters return the whole
-    /// pattern.
-    ///
-    /// The returned [`HostPath`] is unexpanded — `~` and `$VAR` are still
-    /// raw. Resolving those is the caller's responsibility.
+    /// Returns [`None`] when the pattern has no literal prefix (e.g. `**/*.pem`, `*.lua`).
+    /// Otherwise returns the prefix up to, but not including, the slash before the first
+    /// metacharacter (`*`, `?`, `[`, `{`) as a [`HostPath`]. A pattern with no metacharacters
+    /// returns the whole pattern. The [`HostPath`] is unexpanded: `~` and `$VAR` are still raw.
     ///
     /// # Panics
     ///
-    /// Cannot panic in practice. The body contains one `expect`
-    /// covering a logically unreachable case — the loop guard
-    /// `i < bytes.len()` guarantees the next character exists.
+    /// Cannot panic in practice. The one `expect` covers an unreachable case, because the loop
+    /// guard `i < bytes.len()` guarantees the next character exists.
     #[must_use]
     pub fn walk_root(&self) -> Option<HostPath> {
         let pattern = self.pattern();
@@ -887,29 +691,22 @@ impl FileSet {
                     return last_slash
                         .and_then(|s| HostPath::try_new(literal[..s].to_owned()).ok());
                 }
-                // Single-byte bracket class `[X]` is a literal `X` —
-                // this is what `expansion::escape_glob_metas` emits to
-                // pass a glob-metacharacter through as a literal path
-                // byte. Without this carve-out, `walk_root` would
-                // truncate at the inserted `[` and walk a far wider
-                // tree than the pattern actually targets.
+                // A single-byte bracket class `[X]` is the literal `X`, which is what
+                // `expansion::escape_glob_metas` emits for a glob metacharacter in a path. Without
+                // this arm `walk_root` would truncate at the inserted `[` and walk a wider tree.
                 //
-                // Safe to read `bytes[i+1]` as `char`: `bytes[i+2] == b']'`
-                // is ASCII (0x5D); UTF-8 continuation bytes are
-                // 0x80..=0xBF and so can't be `]`. So `bytes[i+1]`
-                // must itself be at a char boundary and ASCII.
+                // Reading `bytes[i + 1]` as `char` is safe: `bytes[i + 2] == b']'` is ASCII and a
+                // UTF-8 continuation byte (0x80..=0xBF) cannot be `]`, so `bytes[i + 1]` is an
+                // ASCII char boundary.
                 b'[' if i + 2 < bytes.len() && bytes[i + 2] == b']' => {
                     literal.push(bytes[i + 1] as char);
                     i += 3;
                 }
-                // Multi-character bracket classes (`[abc]`, `[a-z]`,
-                // negations, etc.) are real glob metas — stop here.
                 b'[' => {
                     return last_slash
                         .and_then(|s| HostPath::try_new(literal[..s].to_owned()).ok());
                 }
                 _ => {
-                    // Copy the next UTF-8 character whole.
                     let ch_len = pattern[i..]
                         .chars()
                         .next()
@@ -923,28 +720,21 @@ impl FileSet {
         HostPath::try_new(literal).ok()
     }
 
-    /// Walk the host filesystem under [`Self::walk_root`] and collect
-    /// every file whose path matches this pattern.
+    /// Walk the host filesystem under [`Self::walk_root`] and collect every file whose path matches
+    /// this pattern.
     ///
-    /// Per-entry failures (walk errors, non-UTF-8 paths) are accumulated
-    /// into the returned `Vec<PatchError>` rather than aborting the walk —
-    /// callers decide whether a partial result is acceptable.
+    /// Per-entry failures (walk errors, non-UTF-8 paths) are accumulated into the returned
+    /// `Vec<AttachmentError>` rather than aborting the walk.
     ///
-    /// `~` and `$VAR` are **not** expanded; the walker passes the raw
-    /// prefix to the OS. Expand before invoking, or accept that
-    /// `~/...` patterns resolve to nothing.
-    ///
-    /// Patterns with no literal path prefix (e.g. `**/*.pem`, `*.lua`)
-    /// would have to start their walk from `/` — virtually never what
-    /// the caller wants. Such patterns produce an empty result with a
-    /// single [`PatchError::NoWalkRoot`] entry instead of walking the entire
-    /// root filesystem.
+    /// `~` and `$VAR` are not expanded, so `~/...` patterns resolve to nothing unless expanded
+    /// first. A pattern with no literal path prefix would start at `/`, so it produces an empty
+    /// result with a single [`AttachmentError::NoWalkRoot`] entry instead.
     #[must_use]
-    pub fn resolve(&self, follow_links: bool) -> (Vec<HostPath>, Vec<PatchError>) {
+    pub fn resolve(&self, follow_links: bool) -> (Vec<HostPath>, Vec<AttachmentError>) {
         let Some(root) = self.walk_root() else {
             return (
                 Vec::new(),
-                vec![PatchError::NoWalkRoot {
+                vec![AttachmentError::NoWalkRoot {
                     pattern: self.pattern().to_owned(),
                 }],
             );
@@ -958,19 +748,18 @@ impl FileSet {
                 Ok(entry) if !entry.file_type().is_file() => {}
                 Ok(entry) => match Utf8PathBuf::from_path_buf(entry.into_path()) {
                     Ok(p) if self.is_match(&p) => {
-                        // walkdir yields concrete on-disk paths under `root`, so this
-                        // cannot climb; go through the constructor rather than
-                        // forging one, and skip anything that somehow does.
+                        // walkdir yields concrete on-disk paths under `root`, so this cannot climb.
+                        // Skip anything that somehow does rather than forging a path.
                         if let Ok(hp) = HostPath::try_new(p) {
                             paths.push(hp);
                         }
                     }
                     Ok(_) => {}
-                    Err(p) => errors.push(PatchError::NonUtf8Path {
+                    Err(p) => errors.push(AttachmentError::NonUtf8Path {
                         path_lossy: p.to_string_lossy().into_owned(),
                     }),
                 },
-                Err(source) => errors.push(PatchError::WalkFailure {
+                Err(source) => errors.push(AttachmentError::WalkFailure {
                     root: root_path.clone(),
                     source,
                 }),
@@ -1006,79 +795,51 @@ impl<'de> serde::Deserialize<'de> for FileSet {
     }
 }
 
-// =====================================================================
-// PatchDest
-// =====================================================================
-
-/// A validated patch destination, **relative to the sandbox user's
-/// home directory**.
+/// A validated attachment destination, relative to the sandbox user's home directory.
 ///
-/// Every patch lands somewhere under `$HOME` inside the sandbox. A
-/// future revision may introduce a separate type for non-home-rooted
-/// destinations; until then, `PatchDest` represents only the
-/// home-relative case.
+/// Rejected at construction: empty paths, absolute paths, and paths containing `..` components.
+/// `.` components and redundant slashes are dropped, so `etc/./foo//bar` becomes `etc/foo/bar`.
 ///
-/// Rejected at construction:
-/// - empty paths,
-/// - absolute paths (would escape the home anchor),
-/// - paths containing `..` components (path-traversal protection — the
-///   apply layer also canonicalizes, but rejecting at the config layer
-///   gives a config-line-number error and prevents the value from ever
-///   existing in memory).
-///
-/// **Normalized** at construction: `.` components and redundant slashes
-/// are dropped. `etc/./foo//bar` becomes `etc/foo/bar`. The original
-/// path is not preserved.
-///
-/// Wraps a [`SandboxRelPath`], so the realm tag is preserved through to
-/// the apply layer. No `AsRef<std::path::Path>` is provided on purpose:
-/// a destination path cannot be passed to host I/O without going through
-/// a [`paths::Translator`] first.
+/// There is no `AsRef<std::path::Path>`, so a destination cannot reach host I/O without going
+/// through a [`paths::Translator`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PatchDest(SandboxRelPath);
+pub struct AttachmentDest(SandboxRelPath);
 
-impl PatchDest {
-    /// Construct a `PatchDest` after validation and normalization.
+impl AttachmentDest {
+    /// Construct a `AttachmentDest` after validation and normalization.
     ///
     /// # Errors
     ///
-    /// Returns [`PatchError::EmptyDest`] for empty paths, or
-    /// [`PatchError::DestTraversal`] for paths containing `..` components.
-    pub fn try_new(path: impl Into<Utf8PathBuf>) -> Result<Self, PatchError> {
+    /// Returns [`AttachmentError::EmptyDest`] for empty paths, or
+    /// [`AttachmentError::DestTraversal`] for paths containing `..` components.
+    pub fn try_new(path: impl Into<Utf8PathBuf>) -> Result<Self, AttachmentError> {
         let path = path.into();
         if path.as_str().is_empty() {
-            return Err(PatchError::EmptyDest);
+            return Err(AttachmentError::EmptyDest);
         }
-        // Destinations are semantically relative to the sandbox user's
-        // home directory, so a leading `~/` is redundant — the package
-        // author who writes `path = "~/.claude"` in their mfile means
-        // "place `.claude` under sandbox home", not "place a literal
-        // `~` directory there." Strip the prefix once, here, so
-        // downstream consumers (tar packing, materialize) don't
-        // create paths like `/home/~/.claude`. A bare `~` becomes an
-        // empty path and re-hits the empty-dest check below.
+        // Destinations are relative to the sandbox home, so a leading `~/` means "under home",
+        // not a literal `~` directory. Strip it so no consumer creates `/home/~/.claude`. A bare
+        // `~` becomes empty and hits the empty-dest check below.
         let path: Utf8PathBuf = match path.as_str().strip_prefix("~/") {
             Some(rest) => rest.into(),
             None if path.as_str() == "~" => Utf8PathBuf::new(),
             None => path,
         };
         if path.as_str().is_empty() {
-            return Err(PatchError::EmptyDest);
+            return Err(AttachmentError::EmptyDest);
         }
-        // Walk components: drop CurDir, fail on ParentDir, keep the
-        // rest. RootDir (an absolute path) is allowed through here so
-        // SandboxRelPath::try_new can produce its own AbsoluteDestPath
-        // error — that gives a more specific message than failing here.
+        // Drop CurDir, fail on ParentDir, keep the rest. RootDir is let through so
+        // `SandboxRelPath::try_new` produces the more specific `AbsoluteDestPath` error.
         let mut normalized = Utf8PathBuf::new();
         for component in path.components() {
             match component {
                 Utf8Component::CurDir => {}
-                Utf8Component::ParentDir => return Err(PatchError::DestTraversal(path)),
+                Utf8Component::ParentDir => return Err(AttachmentError::DestTraversal(path)),
                 other => normalized.push(other.as_str()),
             }
         }
         Ok(Self(
-            SandboxRelPath::try_new(normalized).map_err(PatchError::AbsoluteDestPath)?,
+            SandboxRelPath::try_new(normalized).map_err(AttachmentError::AbsoluteDestPath)?,
         ))
     }
 
@@ -1089,55 +850,41 @@ impl PatchDest {
     }
 }
 
-impl serde::Serialize for PatchDest {
+impl serde::Serialize for AttachmentDest {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(ser)
     }
 }
 
-impl<'de> serde::Deserialize<'de> for PatchDest {
+impl<'de> serde::Deserialize<'de> for AttachmentDest {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let p = Utf8PathBuf::deserialize(deserializer)?;
         Self::try_new(p).map_err(serde::de::Error::custom)
     }
 }
 
-// =====================================================================
-// Patch / Patches
-// =====================================================================
-
-/// A single patch: a source path expression on the host and the
-/// destination inside the sandbox (relative to the sandbox user's home
-/// directory) where its content should land.
+/// A source path expression on the host and the destination inside the sandbox, relative to the
+/// sandbox user's home directory.
 ///
-/// `source` is the *raw, unexpanded* path string straight from the wire
-/// — it may contain `~/` or `$VAR` / `${VAR}` references. Expansion
-/// against the session's gated variables happens later (see
-/// [`crate::core::expansion::expand_source`]); attempting to parse it as a
-/// glob directly would silently match a literal `$VAR` directory name.
+/// `source` is the raw, unexpanded string from the wire and may contain `~/` or `$VAR` / `${VAR}`
+/// references. Parsing it as a glob directly would silently match a literal `$VAR` directory name,
+/// so expand it first with [`crate::core::expansion::expand_source`].
 ///
-/// For single-file sources, `dest` is the destination file path. For
-/// multi-file sources (lists, globs, directory copies), `dest` is the
-/// destination *directory*. Enforcing this invariant requires expanded
-/// paths and is the apply layer's responsibility.
-///
-/// Patches carry no provenance: which source declared a patch is known
-/// to the session-construction layer that combines a [`Loadout`], a
-/// project config, and package specs.
-///
-/// [`Loadout`]: crate::core::loadout::Loadout
+/// For a single-file source `dest` is the destination file path. For a multi-file source (lists,
+/// globs, directory copies) it is the destination directory. The apply layer enforces this,
+/// because it needs the expanded paths.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct Patch {
+pub struct Attachment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     source: String,
-    dest: PatchDest,
+    dest: AttachmentDest,
 }
 
-impl Patch {
-    /// Construct a new patch.
+impl Attachment {
+    /// Construct a new attachment.
     #[must_use]
-    pub fn new(source: impl Into<String>, dest: PatchDest) -> Self {
+    pub fn new(source: impl Into<String>, dest: AttachmentDest) -> Self {
         Self {
             source: source.into(),
             dest,
@@ -1153,23 +900,20 @@ impl Patch {
 
     /// The destination path inside the sandbox.
     #[must_use]
-    pub fn dest(&self) -> &PatchDest {
+    pub fn dest(&self) -> &AttachmentDest {
         &self.dest
     }
 }
 
-/// An ordered collection of [`Patch`] entries — the wire form of a
-/// `patches = [...]` array.
+/// An ordered collection of [`Attachment`] entries, the wire form of a `attachments = [...]` array.
 ///
-/// At the wire layer, a single row may carry either one `source` pattern
-/// or a list. List-shaped rows fan out into one [`Patch`] per pattern
-/// (the `description` and `dest` are shared across the fan-out). After
-/// deserialization every [`Patch`] holds exactly one [`FileSet`].
+/// A wire row with a list of sources fans out into one [`Attachment`] per pattern, sharing `description`
+/// and `dest`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(transparent)]
-pub struct Patches(Vec<Patch>);
+pub struct Attachments(Vec<Attachment>);
 
-impl<'de> serde::Deserialize<'de> for Patches {
+impl<'de> serde::Deserialize<'de> for Attachments {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
         #[serde(untagged)]
@@ -1182,7 +926,7 @@ impl<'de> serde::Deserialize<'de> for Patches {
             #[serde(default)]
             description: Option<String>,
             source: Source,
-            dest: PatchDest,
+            dest: AttachmentDest,
         }
         let rows: Vec<Row> = Vec::deserialize(deserializer)?;
         let mut out = Vec::with_capacity(rows.len());
@@ -1193,14 +937,14 @@ impl<'de> serde::Deserialize<'de> for Patches {
         } in rows
         {
             match source {
-                Source::One(s) => out.push(Patch {
+                Source::One(s) => out.push(Attachment {
                     description,
                     source: s,
                     dest,
                 }),
                 Source::Many(ss) => {
                     for s in ss {
-                        out.push(Patch {
+                        out.push(Attachment {
                             description: description.clone(),
                             source: s,
                             dest: dest.clone(),
@@ -1213,84 +957,79 @@ impl<'de> serde::Deserialize<'de> for Patches {
     }
 }
 
-impl Patches {
-    /// Construct an empty collection. Useful as the start of a builder
-    /// chain.
+impl Attachments {
+    /// Construct an empty collection.
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Construct from a vector of patches.
+    /// Construct from a vector of attachments.
     #[must_use]
-    pub fn new(patches: Vec<Patch>) -> Self {
-        Self(patches)
+    pub fn new(attachments: Vec<Attachment>) -> Self {
+        Self(attachments)
     }
 
-    /// Append a patch in place.
-    pub fn push(&mut self, patch: Patch) {
-        self.0.push(patch);
+    /// Append an attachment in place.
+    pub fn push(&mut self, attachment: Attachment) {
+        self.0.push(attachment);
     }
 
-    /// Returns `true` if there are no patches.
+    /// Returns `true` if there are no attachments.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Number of patches.
+    /// Number of attachments.
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Iterate over the patches.
-    pub fn iter(&self) -> std::slice::Iter<'_, Patch> {
+    /// Iterate over the attachments.
+    pub fn iter(&self) -> std::slice::Iter<'_, Attachment> {
         self.0.iter()
     }
 
-    /// Append all patches from another collection.
-    pub fn extend(&mut self, other: Patches) {
+    /// Append all attachments from another collection.
+    pub fn extend(&mut self, other: Attachments) {
         self.0.extend(other.0);
     }
 }
 
-impl FromIterator<Patch> for Patches {
-    fn from_iter<I: IntoIterator<Item = Patch>>(iter: I) -> Self {
+impl FromIterator<Attachment> for Attachments {
+    fn from_iter<I: IntoIterator<Item = Attachment>>(iter: I) -> Self {
         Self(iter.into_iter().collect())
     }
 }
 
-impl<'a> IntoIterator for &'a Patches {
-    type Item = &'a Patch;
-    type IntoIter = std::slice::Iter<'a, Patch>;
+impl<'a> IntoIterator for &'a Attachments {
+    type Item = &'a Attachment;
+    type IntoIter = std::slice::Iter<'a, Attachment>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter()
     }
 }
 
-impl IntoIterator for Patches {
-    type Item = Patch;
-    type IntoIter = std::vec::IntoIter<Patch>;
+impl IntoIterator for Attachments {
+    type Item = Attachment;
+    type IntoIter = std::vec::IntoIter<Attachment>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
     }
 }
 
-// =====================================================================
-// ResolvedPatch
-// =====================================================================
-
-/// A single patch's resolved endpoints: where the file lives on the
+/// A single attachment's resolved endpoints: where the file lives on the
 /// host, and where it lands inside the sandbox (relative to the
 /// sandbox user's home directory).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResolvedPatch {
+pub struct ResolvedAttachment {
     host_path: HostAbsPath,
     destination: SandboxRelPath,
 }
 
-impl ResolvedPatch {
+impl ResolvedAttachment {
     #[must_use]
     pub fn new(host_path: HostAbsPath, destination: SandboxRelPath) -> Self {
         Self {
@@ -1312,13 +1051,13 @@ impl ResolvedPatch {
         &self.destination
     }
 
-    /// Consume the [`ResolvedPatch`] and return `(host_path, destination)`.
+    /// Consume the [`ResolvedAttachment`] and return `(host_path, destination)`.
     pub fn into_parts(self) -> (HostAbsPath, SandboxRelPath) {
         (self.host_path, self.destination)
     }
 }
 
-impl core::fmt::Display for ResolvedPatch {
+impl core::fmt::Display for ResolvedAttachment {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
@@ -1329,18 +1068,14 @@ impl core::fmt::Display for ResolvedPatch {
     }
 }
 
-impl From<crate::wire::primitives::WireResolvedPatch> for ResolvedPatch {
-    fn from(p: crate::wire::primitives::WireResolvedPatch) -> Self {
+impl From<crate::wire::primitives::WireResolvedAttachment> for ResolvedAttachment {
+    fn from(p: crate::wire::primitives::WireResolvedAttachment) -> Self {
         Self {
             host_path: p.host_path,
             destination: p.destination,
         }
     }
 }
-
-// =====================================================================
-// Tests
-// =====================================================================
 
 #[cfg(test)]
 mod tests {
@@ -1384,8 +1119,6 @@ mod tests {
         toml::from_str::<Wrap<T>>(toml_str).unwrap().x
     }
 
-    // ---- StrictVarName ----
-
     #[test]
     fn strict_accepts_canonical_names() {
         for n in ["FOO", "_BAR", "MY_APP_HOME", "X1", "_"] {
@@ -1402,8 +1135,6 @@ mod tests {
         }
     }
 
-    // BOX-207: `env_vars` takes POSIX names, and a lower-case letter is
-    // one, so `http_proxy` is strict.
     #[test]
     fn strict_var_name_accepts_lower_case_names() {
         for n in ["http_proxy", "lowercase", "Mixed_Case1", "_x"] {
@@ -1432,8 +1163,6 @@ mod tests {
         assert_eq!(parsed, original);
     }
 
-    // ---- LenientVarName ----
-
     #[test]
     fn lenient_accepts_unusual_but_kernel_legal_names() {
         for n in ["weird-thing", "lowercase", "1foo", "foo.bar"] {
@@ -1447,8 +1176,6 @@ mod tests {
         assert!(LenientVarName::try_new("foo=bar").is_err());
         assert!(LenientVarName::try_new("foo\0bar").is_err());
     }
-
-    // ---- VarValue ----
 
     #[test]
     fn varvalue_rejects_inherit_false() {
@@ -1484,8 +1211,6 @@ mod tests {
         }
     }
 
-    // ---- VarValue helpers ----
-
     #[test]
     fn varvalue_specified_helper() {
         let v = VarValue::specified("vim");
@@ -1508,8 +1233,6 @@ mod tests {
         );
     }
 
-    // ---- Name FromStr ----
-
     #[test]
     fn strict_var_name_parses_via_from_str() {
         let n: StrictVarName = "EDITOR".parse().unwrap();
@@ -1525,8 +1248,6 @@ mod tests {
         let err = "foo=bar".parse::<LenientVarName>().unwrap_err();
         assert!(matches!(err, VarError::InvalidLenientName(_)));
     }
-
-    // ---- LenientVarEntry helpers ----
 
     #[test]
     fn lenient_entry_try_new_validates_name() {
@@ -1548,8 +1269,6 @@ mod tests {
         assert_eq!(e.name(), &n);
         assert_eq!(e.value(), &v);
     }
-
-    // ---- ResolvedVar ----
 
     fn make_lookup<'a>(
         entries: &'a [(&'a str, &'a str)],
@@ -1634,8 +1353,6 @@ mod tests {
         assert!(source.is_some(), "expected source on ResolutionFailure");
     }
 
-    // ---- FileSet ----
-
     #[test]
     fn fileset_from_bare_string() {
         let fs: FileSet = parse(r#"x = "~/.gitconfig""#);
@@ -1678,25 +1395,14 @@ mod tests {
         }
     }
 
-    /// Regression: `walk_root` must unescape `[X]` single-char bracket
-    /// classes. Without this, a substituted value containing a literal
-    /// glob metacharacter (e.g. a home directory named `u[1]`) would
-    /// get escaped to `[[]1[]]`, and `walk_root` would mistake the
-    /// inserted `[` for a real metacharacter and truncate to a
-    /// far-too-wide root (often `/home`).
     #[test]
     fn fileset_walk_root_unescapes_single_byte_bracket_class() {
         let cases = [
-            // Pattern with escape sequences (no real meta after).
-            // `[[]1[]]` is `[`, `1`, `]` — should yield `/home/u[1]/x`.
             ("/home/u[[]1[]]/x", Some("/home/u[1]/x")),
-            // Pattern with literal escapes followed by a real glob meta.
-            // walk root should be `/home/u[1]/dotfiles`.
             (
                 "/home/u[[]1[]]/dotfiles/**/*.lua",
                 Some("/home/u[1]/dotfiles"),
             ),
-            // Multi-char class is a real meta — truncate at the `[`.
             ("/foo/[abc]/bar", Some("/foo")),
         ];
         for (pattern, expected) in cases {
@@ -1706,28 +1412,24 @@ mod tests {
         }
     }
 
-    // ---- PatchDest ----
-
     #[test]
-    fn patchdest_rejects_empty() {
-        assert!(matches!(PatchDest::try_new(""), Err(PatchError::EmptyDest)));
-    }
-
-    #[test]
-    fn patchdest_rejects_traversal() {
+    fn attachmentdest_rejects_empty() {
         assert!(matches!(
-            PatchDest::try_new("foo/../bar"),
-            Err(PatchError::DestTraversal(_))
+            AttachmentDest::try_new(""),
+            Err(AttachmentError::EmptyDest)
         ));
     }
 
     #[test]
-    fn patchdest_strips_leading_home_tilde() {
-        // Package authors write `path = "~/.claude"` in their mfile
-        // meaning "map onto sandbox home"; destinations are already
-        // home-relative, so the tilde is redundant and must not
-        // survive into the tar entry or materialize target (else
-        // files land at `/home/~/.claude/...` inside the sandbox).
+    fn attachmentdest_rejects_traversal() {
+        assert!(matches!(
+            AttachmentDest::try_new("foo/../bar"),
+            Err(AttachmentError::DestTraversal(_))
+        ));
+    }
+
+    #[test]
+    fn attachmentdest_strips_leading_home_tilde() {
         let cases = [
             ("~/.claude", ".claude"),
             ("~/foo/bar", "foo/bar"),
@@ -1736,24 +1438,25 @@ mod tests {
         for (input, expected) in cases {
             if expected.is_empty() {
                 assert!(
-                    matches!(PatchDest::try_new(input), Err(PatchError::EmptyDest)),
+                    matches!(
+                        AttachmentDest::try_new(input),
+                        Err(AttachmentError::EmptyDest)
+                    ),
                     "input {input} should reject as empty after tilde strip",
                 );
             } else {
-                let dest = PatchDest::try_new(input).expect(input);
+                let dest = AttachmentDest::try_new(input).expect(input);
                 assert_eq!(dest.as_sandbox_path().as_str(), expected, "input: {input}");
             }
         }
-        // Bare `~` is also nonsensical as a destination — home root
-        // itself isn't a file target — so it rejects as empty too.
         assert!(matches!(
-            PatchDest::try_new("~"),
-            Err(PatchError::EmptyDest)
+            AttachmentDest::try_new("~"),
+            Err(AttachmentError::EmptyDest)
         ));
     }
 
     #[test]
-    fn patchdest_drops_curdir_and_redundant_slashes() {
+    fn attachmentdest_drops_curdir_and_redundant_slashes() {
         let cases = [
             ("etc/./foo", "etc/foo"),
             ("etc//foo", "etc/foo"),
@@ -1763,60 +1466,54 @@ mod tests {
             ("etc//.//foo", "etc/foo"),
         ];
         for (input, expected) in cases {
-            let dest = PatchDest::try_new(input).expect(input);
+            let dest = AttachmentDest::try_new(input).expect(input);
             assert_eq!(dest.as_sandbox_path().as_str(), expected, "input: {input}");
         }
     }
 
     #[test]
-    fn patchdest_traversal_check_runs_after_normalization_walk() {
-        // `etc/.././foo` simplifies to `foo` superficially, but the
-        // `..` is present in the *components*. PatchDest::try_new
-        // walks components and rejects on the first `..` regardless
-        // of what later normalization would produce.
+    fn attachmentdest_traversal_check_runs_after_normalization_walk() {
         assert!(matches!(
-            PatchDest::try_new("etc/.././foo"),
-            Err(PatchError::DestTraversal(_))
+            AttachmentDest::try_new("etc/.././foo"),
+            Err(AttachmentError::DestTraversal(_))
         ));
     }
 
     #[test]
-    fn patch_deserialize_rejects_bad_dest() {
-        let err = toml::from_str::<Wrap<Patch>>(r#"x = { dest = "foo/../bar", source = "a" }"#)
-            .unwrap_err();
+    fn attachment_deserialize_rejects_bad_dest() {
+        let err =
+            toml::from_str::<Wrap<Attachment>>(r#"x = { dest = "foo/../bar", source = "a" }"#)
+                .unwrap_err();
         assert!(err.to_string().contains(".."), "got: {err}");
     }
 
-    // ---- Patch / Patches ----
-
     #[test]
-    fn patch_with_string_source() {
-        let p: Patch = parse(r#"x = { dest = "etc/foo.conf", source = "./foo.conf" }"#);
+    fn attachment_with_string_source() {
+        let p: Attachment = parse(r#"x = { dest = "etc/foo.conf", source = "./foo.conf" }"#);
         assert_eq!(p.dest().as_sandbox_path().as_str(), "etc/foo.conf");
         assert_eq!(p.source(), "./foo.conf");
     }
 
     #[test]
-    fn patches_deserialize_from_array() {
+    fn attachments_deserialize_from_array() {
         let src = r#"
             x = [
                 { dest = "a", source = "a" },
                 { dest = "b", source = "b" },
             ]
         "#;
-        let ps: Patches = parse(src);
+        let ps: Attachments = parse(src);
         assert_eq!(ps.len(), 2);
     }
 
     #[test]
-    fn patches_fan_out_multi_pattern_source() {
+    fn attachments_fan_out_multi_pattern_source() {
         let src = r#"
             x = [
                 { dest = "wallpapers", source = ["a/*.jpg", "a/*.png"] },
             ]
         "#;
-        let ps: Patches = parse(src);
-        // One row, two patterns → two patches with the same dest.
+        let ps: Attachments = parse(src);
         assert_eq!(ps.len(), 2);
         let dests: Vec<_> = ps
             .iter()
@@ -1828,28 +1525,25 @@ mod tests {
     }
 
     #[test]
-    fn patches_fan_out_propagates_description() {
+    fn attachments_fan_out_propagates_description() {
         let src = r#"
             x = [
                 { description = "lovely-fonts", dest = "fonts", source = ["a.ttf", "b.ttf"] },
             ]
         "#;
-        let ps: Patches = parse(src);
+        let ps: Attachments = parse(src);
         assert_eq!(ps.len(), 2);
-        // `description` is private; the Debug output reveals it. Both
-        // fan-out entries must carry the same description as the source row.
+        // `description` is private, so read it from the Debug output.
         let dbg = format!("{ps:?}");
         assert_eq!(dbg.matches("lovely-fonts").count(), 2);
     }
 
-    // ---- Patches builders ----
-
     #[test]
-    fn patches_builder_surfaces_compose() {
-        let make = |s: &str| Patch::new(s, PatchDest::try_new(s).unwrap());
+    fn attachments_builder_surfaces_compose() {
+        let make = |s: &str| Attachment::new(s, AttachmentDest::try_new(s).unwrap());
 
-        let collected: Patches = ["a", "b"].into_iter().map(make).collect();
-        let mut built = Patches::empty();
+        let collected: Attachments = ["a", "b"].into_iter().map(make).collect();
+        let mut built = Attachments::empty();
         built.push(make("a"));
         built.push(make("b"));
         assert_eq!(collected, built);
@@ -1857,10 +1551,10 @@ mod tests {
     }
 
     #[test]
-    fn patches_extend_appends_other_collection() {
-        let make = |s: &str| Patch::new(s, PatchDest::try_new(s).unwrap());
-        let mut ps: Patches = ["a", "b"].into_iter().map(make).collect();
-        let extra: Patches = ["c", "d"].into_iter().map(make).collect();
+    fn attachments_extend_appends_other_collection() {
+        let make = |s: &str| Attachment::new(s, AttachmentDest::try_new(s).unwrap());
+        let mut ps: Attachments = ["a", "b"].into_iter().map(make).collect();
+        let extra: Attachments = ["c", "d"].into_iter().map(make).collect();
         ps.extend(extra);
         let dests: Vec<_> = ps
             .iter()

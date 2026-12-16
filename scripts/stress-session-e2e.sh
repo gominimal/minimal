@@ -2,8 +2,7 @@
 # Concurrency/stress proof: mint N sessions CONCURRENTLY against one daemon,
 # then bulk-tear-down. Where session-e2e.sh drives one session through its full
 # interactive lifecycle, this hammers the daemon's spawn/list/teardown paths
-# under parallel load — the "supervision under stress" surface of
-# docs/ci-strategy.md §6 that a single-session proof and an N-serial soak
+# under parallel load, which a single-session proof and an N-serial soak
 # (scripts/soak-session-e2e.sh loops session-e2e.sh one-at-a-time) never touch.
 #
 # The N starts fire in parallel from a cold state, so the FIRST auto-spawns

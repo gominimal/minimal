@@ -170,7 +170,7 @@ leaves out every directory named `target` or `node_modules`, at any depth,
 so a task cannot read a file below one. Put an input file in the project,
 outside those directories, before you run the task.
 
-A task table also has a `patches` key, which maps a file or a directory into
+A task table also has a `attachments` key, which maps a file or a directory into
 the box. In `min task run` it copies no file from the host. A `~/` path
 in that key names the home directory of the box, not your home directory on
 the host. The [tasks reference](../reference/tasks.md) describes the key.

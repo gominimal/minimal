@@ -181,7 +181,7 @@ another box reads from `/state`. A box that sets `state_key = ""` gets a
 
 Contributes to [sessions](../guide/glossary.md#session) started
 on this project (`min session start`). It carries the same primitives as a
-[loadout](./loadouts.md) (packages, environment variables, patches, lifecycle hooks), scoped to
+[loadout](./loadouts.md) (packages, environment variables, attachments, lifecycle hooks), scoped to
 the project rather than the developer: where a loadout says "what this
 developer wants everywhere", the session block says "what every session
 working on this codebase needs". There is at most one per `minimal.toml`, and
@@ -192,8 +192,8 @@ it has no name or description.
 # Toolchain every contributor's session gets.
 packages = ["rustc", "cargo", "postgresql-client"]
 
-# Config that lives in the repo, patched into the session's home.
-patches = [
+# Config that lives in the repo, attached into the session's home.
+attachments = [
     { dest = ".cargo/config.toml", source = "config/cargo.toml" },
     { dest = ".psqlrc",            source = "config/psqlrc" },
 ]
@@ -243,7 +243,7 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   shell makes the session's attach shell that shell instead of bash. See
   [`SHELL` in the loadout reference](./loadouts.md#session-shell) for
   the supported shells and the fallback behavior.
-- `patches` lists `{ source, dest }` rows that copy files into the session.
+- `attachments` lists `{ source, dest }` rows that copy files into the session.
   `dest` is relative to the session user's home directory; `source` resolves
   on the host, typically inside the repo. The one expansion a loadout has
   and a project does not is `$LOADOUT_ROOT`, which names a loadout's own
@@ -261,6 +261,15 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   `on_activate` hook fails, the session does not resume and stays stopped or
   exited. The error names the hook's source and its exit status. Without the
   key, a resume runs only the `on_attach` hooks.
+- `network` takes the keys of an entry's [`network`](#network) table, such as
+  `mode`, `egress`, `ingress` and [`uses`](#uses), and gives them to every
+  session entry. Each key merges on its own: an entry that sets a key, such
+  as `egress`, replaces the whole value of that key and keeps the others.
+  An entry that sets `mode = "none"` clears the `egress` and `ingress` it
+  would take from here. It keeps an inherited `uses`, and a service in it
+  that delivers a secret gives the box a grant, which fails with exit code 3
+  on a box with no network. To drop the inherited list, set `uses = []` in
+  the same entry.
 
 The field shapes and composition semantics (conflicts, policy gating) are the
 same as loadouts; see the [loadout reference](./loadouts.md) for the exact
@@ -304,7 +313,6 @@ every session entry, and the entry's own keys apply after them.
 description = "The web app, with its database client"
 packages = ["nodejs", "postgresql-client"]
 lifetime = "until_stopped"
-timeout = "8h"
 network = { mode = "own_ip", egress = { allow_dns_hosts = ["registry.npmjs.org"] } }
 file_exports = ["coverage/report.html"]
 
@@ -324,7 +332,7 @@ A session entry applies these keys:
 | `[box] name` | The box's name. A flat `name` sets it too. Setting both to different values fails with exit code 3. Without either, Minimal derives the name from the project and the entry |
 | `packages` | The packages installed in the box, with those of `[defaults]` and `[defaults.session]` |
 | `env_vars` | Environment variables in the box, as in [`[defaults.session]`](#session) |
-| `patches` | Files copied into the box's home, as in [`[defaults.session]`](#session) |
+| `attachments` | Files copied into the box's home, as in [`[defaults.session]`](#session) |
 | `lifecycle_hooks` | Scripts that run when Minimal activates, attaches, detaches or destroys the box. `--no-hooks` drops them |
 | `hooks_on_resume` | `true` runs the `on_activate` hooks again when the box resumes |
 | `loadout_mode` | `open`, the default for a session, applies your [loadouts](./loadouts.md). `sealed` applies none. An entry of the type `box` is `open` too, unless it sets `sealed` |
@@ -471,10 +479,13 @@ refuses the start of an entry of any other `[box_types]` type with exit code
 3. An entry of a built-in type still starts when the start names it. A
 start that names no entry and has to count the entries refuses on the
 broken one.
-A `[boxes.<name>]` entry whose type is `task`, or extends `task`, is a task
-in the same way as a `[tasks.<name>]` entry. It sets one action key, such as
-`exec` or `bash`. A run of such an entry that sets no action key, or that
-does not read as a task, fails with exit code 3.
+A `[boxes.<name>]` entry that sets one action key, such as `exec` or `bash`,
+and has no terminal runs in the same way as a `[tasks.<name>]` entry,
+whatever its type. `min box run` runs it. `min task run` runs it when its
+type is `task`, or extends `task`. A run of an entry that does not set an
+action key fails with exit code 2, and the refusal names the action keys. A
+run of an entry whose action key does not read as a task's fails with exit
+code 3.
 A `[tasks.<name>]` entry always has the type `task`, so an entry of a type
 that extends `task` is declared as `[boxes.<name>]`.
 `min session start` starts only session entries.
@@ -486,7 +497,7 @@ of these rules fails to load with exit code 3.
 
 An entry writes its settings as flat keys, such as `timeout` and
 `pty_enabled`, and as tables, such as `[box]`. [`[sessions.<name>]`](#sessions)
-lists the keys a session applies. `packages`, `patches`, `env_vars`, and
+lists the keys a session applies. `packages`, `attachments`, `env_vars`, and
 `lifecycle_hooks` mean the same in an entry as in
 [`[defaults.session]`](#session). [`trusted_cas`](#trusted_cas) is described
 below.
@@ -882,8 +893,8 @@ type's built-in root decides which type noun reaches it:
 - A type whose root is `session` starts with `min session start <entry>` or
   `min box start <entry>`.
 - A type whose root is `task` runs with `min task run <entry>` or
-  `min box run <entry>`. Set its `patch` table on the entry. A type whose
-  `defaults`, or whose `[defaults.<type>]`, sets a `patch` table fails to
+  `min box run <entry>`. Set its `attachments` table on the entry. A type whose
+  `defaults`, or whose `[defaults.<type>]`, sets a `attachments` table fails to
   run with exit code 3, and the error names the table.
 - A type whose root is `box` starts with `min box start <entry>` or runs
   with `min box run <entry>`.

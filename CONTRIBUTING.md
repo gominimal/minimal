@@ -48,8 +48,14 @@ A debug build writes the binaries to
 `target/debug/{min,mip,minimald,minvmd}`. On Linux, `just minvmd-build` writes
 `minvmd` to `target/<arch>-unknown-linux-musl/debug/` instead, where `<arch>`
 is `x86_64` or `aarch64`. A release build writes them to `target/release/`. Building the whole package registry needs 8 cores and at
-least 16 GB of RAM. [AGENTS.md](AGENTS.md#platform-matrix) has the platform
-matrix.
+least 16 GB of RAM.
+
+On Linux amd64 and arm64, `just ci` builds, lints and tests the whole
+workspace. On macOS arm64, `just test-cross` cross-compiles the Linux-only
+crates to musl in Docker and tests them. Its first run compiles under
+emulation and can take an hour. It needs a running Docker daemon and the
+x86_64 Linux toolchain, which rustup installs on an arm64 Mac only with
+`--force-non-host`. `just preflight` checks for both.
 
 ### Ubuntu 24.04 and later
 
@@ -123,8 +129,8 @@ Rust coding standards are documented in [docs/rust-coding-standards.md](docs/rus
 The CI layer is **frozen**: do not edit `.github/workflows/`. It is a thin
 scheduler over the tests, `scripts/`, and the `justfile` — all reviewed like any
 other code. The `.github/` tree is CODEOWNER-gated (the minimalists team owns the
-repo), so workflow edits need an owner review no matter who authored them. The
-full rationale and CI design are in [docs/ci-strategy.md](docs/ci-strategy.md).
+repo), so workflow edits need an owner review no matter who authored them.
+[docs/ci-strategy.md](docs/ci-strategy.md) lists the required checks and what each workflow runs.
 
 **Adding a test never requires a CI change** — the matching lane discovers it by
 where it lives and what it is named:

@@ -88,7 +88,7 @@ project's entries. See the
 
 ### Loadout
 
-Your own bundle of packages, environment variables, file patches and hooks.
+Your own bundle of packages, environment variables, file attachments and hooks.
 You keep it under `~/.config/minimal/loadouts/`, and `min` adds it to a box
 when the box's loadout mode allows it. See the
 [loadouts reference](../reference/loadouts.md).
@@ -99,9 +99,9 @@ The setting of a box, `loadout_mode`, that says whether `min` may add
 loadouts. A `sealed` box takes none and an `open` box takes them. Sessions and
 boxes of the type `box` are `open` by default. Tasks are `sealed` by default.
 
-### File patch
+### File attachment
 
-A row of the `patches` key in an entry or a loadout. For a session, `min`
+A row of the `attachments` key in an entry or a loadout. For a session, `min`
 copies the file or directory that the row names on your computer to a path
 in the box.
 
