@@ -1,52 +1,12 @@
-//! The stand-in for the Box Egress Proxy's own acceptor —
-//! test and e2e only, never a production surface.
+//! A stand-in acceptor for the Box Egress Proxy's socket, for tests and e2e only.
 //!
-//! The pool in `switch::bep_host` delivers a box's connection by dialing
-//! the proxy's unix socket and writing the per-boot token, then a fixed
-//! header naming the box's own switch address. The proxy that owns that
-//! socket is a later task; until it lands, something has to sit at the end
-//! of the delivery so the e2e lane and the unit tests can read what the
-//! pool actually presents. This module is that something: it binds the
-//! proxy socket path the supervisor names, presents the same refusals the
-//! proxy is promised to, and answers one line naming the source it saw —
-//! the same line shape the switch crate's pool tests accept, so both sides
-//! of the delivery speak one answer format.
-//!
-//! A stand-in must not be a hole. The socket gets the bridge-socket posture
-//! ([`crate::sock`]): a 0700 parent dir and 0600 on the socket itself, so
-//! only the same user can reach it at all. Every connection then proves,
-//! in order, what the pool's delivery is supposed to carry: the peer's uid
-//! against the daemon's own, then — where the kernel names the peer's
-//! process, which Linux does — that pid against the host daemon's, then
-//! the per-boot token, then the delivery header's version. Any mismatch is
-//! refused and audited: the connection is closed without an answer, one
-//! warn line records the reason, and the connection is never presented as
-//! a box. A same-uid host process that finds the socket's path can know
-//! neither the daemon's pid nor the token minted for this boot, so it can
-//! reach the stand-in but never arrive through it.
-//!
-//! Beyond the credentials and the token, the stand-in is the proxy's
-//! attribution rule too: it holds the host's attachment table
-//! ([`crate::bep_attach`]) and attributes a connection only to a live box
-//! that table holds an attachment for — a header whose source address
-//! resolves to nothing is refused, whatever else it says — and a box id the
-//! header carries is cross-checked against the attachment the source
-//! resolved to. One id names one box, and the mint cannot make
-//! zero, so a zero id is a header that was never filled from its
-//! attachment: it is refused and audited like a mismatch, exactly as the
-//! pool writes it.
-//!
-//! The supervisor ([`crate::cmd::run`]) starts the stand-in only when
-//! `MINVMD_BEP_STUB` is set in its environment — the e2e lane sets it for
-//! its daemon and nothing else does — and hands the same per-boot token it
-//! wired into the peer over the start-up channel this module receives.
-//! Nothing on a production boot ever listens at the proxy socket path: a
-//! box's connection to the proxy's address is reset there, exactly as an
-//! acceptor that is down is specified to answer.
+//! It binds the proxy socket path the supervisor names, answers one `source=... destination=...`
+//! line for each delivered connection, and refuses and audits any connection that fails the
+//! credential, token, header version or attachment checks. The supervisor starts it only when
+//! `MINVMD_BEP_STUB` is set.
 
 use std::io::{Read, Write};
-// Both peer-credential reads ask the kernel over the stream's own fd —
-// `SO_PEERCRED` on Linux, `getpeereid` off it — so the import is ungated.
+// Both `peer_credentials` variants read the stream's own fd, so the import is ungated.
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -60,49 +20,31 @@ use switch::bep_host::{DELIVERY_HEADER_LEN, DELIVERY_HEADER_VERSION, DeliveryHea
 
 use crate::bep_attach::Attachments;
 
-/// How long one connection may take to present its token and header. The
-/// pool writes both in one go, so this bound only catches a connection that
-/// is stalling; it must not let one hold the serving thread forever.
+/// The pool writes the token and header in one go, so this bound only catches a stalling
+/// connection that would otherwise hold the serving thread forever.
 const PRESENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Where the delivery header names the source a flow is presented from:
-/// bytes 17..21, the box's switch address, per the fixed layout
-/// [`DeliveryHeader`] documents. Read straight off the wire bytes because
-/// the type that owns the layout keeps its address as the switch crate's
-/// private stack type, which this crate sees no value of.
+/// Offset in the delivery header of the box's switch address, the source of the flow. Read off the
+/// wire bytes because [`DeliveryHeader`] keeps the address as the switch crate's private stack type.
 const SOURCE_OCTETS_START: usize = 17;
 
-/// The start-up facts the supervisor hands the stand-in over the channel it
-/// receives at [`spawn`]: the per-boot token minted for this boot — the same
-/// bytes wired into the peer — the host daemon's pid, the process the
-/// pool's deliveries are supposed to come from, and the proxy's attachment
-/// table, the stand-in's own facts about which boxes are attached.
 pub struct StubStart {
-    /// The token every delivered connection presents first.
     pub token: [u8; TOKEN_LEN],
     /// The host daemon's pid; on Linux a connection from any other process
     /// is refused before it presents anything.
     pub daemon_pid: u32,
-    /// The host's attachment table, fed by the box registry: what the
-    /// stand-in attributes a delivered connection by.
     pub attachments: Attachments,
 }
 
-/// What the stand-in holds for its caller: the handle of the serving thread
-/// — held for its lifetime, never joined; it ends with the process — and
-/// the two records the tests read, shared with every connection it serves.
+/// The serving thread is never joined and ends with the process. The two records are shared with
+/// every connection it serves.
 pub struct BepStub {
-    /// The answer lines sent, one per accepted connection.
     presented: Arc<Mutex<Vec<String>>>,
-    /// The refusal reasons audited, one per refused connection.
     refusals: Arc<Mutex<Vec<&'static str>>>,
-    /// The serving thread; dropped without joining, so the thread runs
-    /// until the process exits.
     _thread: JoinHandle<()>,
 }
 
 impl BepStub {
-    /// The answer lines the stand-in sent, in the order it sent them.
     pub fn presented(&self) -> Vec<String> {
         self.presented
             .lock()
@@ -110,7 +52,6 @@ impl BepStub {
             .clone()
     }
 
-    /// The reasons the stand-in refused connections for, in arrival order.
     pub fn refusals(&self) -> Vec<&'static str> {
         self.refusals
             .lock()
@@ -119,21 +60,9 @@ impl BepStub {
     }
 }
 
-/// Bind the stand-in acceptor at `sock_path` — the proxy socket path the
-/// supervisor names — and serve until the process exits, reading its
-/// start-up facts (the token, the daemon's pid) from `start`.
-///
-/// The bind happens on the calling thread so its failure surfaces to the
-/// supervisor's own startup error handling; the accept loop moves to the
-/// thread, in the shape of [`crate::control::spawn`]. The socket gets the
-/// bridge-socket posture: path-length check, a 0700 parent dir, a stale
-/// socket removed, and 0600 on the socket itself.
-///
-/// # Errors
-///
-/// Returns the I/O error if the socket path is too long, its parent dir
-/// cannot be prepared, a stale file cannot be removed, the bind fails, or
-/// the permissions cannot be enforced.
+/// Binds the stand-in at `sock_path` and serves until the process exits. The bind happens on the
+/// calling thread so its failure reaches the supervisor's startup error handling. The socket gets the
+/// bridge-socket posture ([`crate::sock`]): a 0700 parent dir and 0600 on the socket itself.
 pub fn spawn(sock_path: PathBuf, start: Receiver<StubStart>) -> std::io::Result<BepStub> {
     crate::sock::check_uds_path_len(&sock_path)?;
     crate::sock::prepare_socket_dir(&sock_path)?;
@@ -147,9 +76,8 @@ pub fn spawn(sock_path: PathBuf, start: Receiver<StubStart>) -> std::io::Result<
     let thread = std::thread::Builder::new()
         .name("minvmd-bep-stub".to_string())
         .spawn(move || {
-            // The supervisor hands the start facts once it has minted the
-            // token; a channel closed before then is a supervisor that went
-            // away, and there is nothing left to serve.
+            // A channel closed before the supervisor hands the start facts means the supervisor
+            // went away, and there is nothing left to serve.
             let Ok(start) = start.recv() else {
                 return;
             };
@@ -161,8 +89,8 @@ pub fn spawn(sock_path: PathBuf, start: Receiver<StubStart>) -> std::io::Result<
                 presented: thread_presented,
                 refusals: thread_refusals,
             });
-            // One thread per connection: a presentation that stalls must
-            // not hold up the next box's delivery behind it.
+            // One thread per connection: a stalled presentation must not hold up the next box's
+            // delivery.
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
@@ -184,32 +112,18 @@ pub fn spawn(sock_path: PathBuf, start: Receiver<StubStart>) -> std::io::Result<
     })
 }
 
-/// The facts every served connection is checked against, and the records
-/// it is audited into.
 struct Shared {
-    /// The per-boot token a delivered connection must present first.
     token: [u8; TOKEN_LEN],
-    /// The host daemon's pid: the only process the pool's deliveries come
-    /// from, so on Linux any other pid is refused.
     daemon_pid: u32,
-    /// The daemon's own uid: the peer's uid is checked against it before
-    /// anything is read.
     daemon_uid: u32,
-    /// The host's attachment table: what a delivered connection is
-    /// attributed by, looked up through and never written.
     attachments: Attachments,
-    /// The answer lines sent, one per accepted connection.
     presented: Arc<Mutex<Vec<String>>>,
-    /// The refusal reasons audited, one per refused connection.
     refusals: Arc<Mutex<Vec<&'static str>>>,
 }
 
-/// Which credential proof a connection failed, or `None` when it passed:
-/// the peer's uid first — only the same user may hold a connection to a
-/// 0600 socket, so a mismatch names a socket that is not this daemon's —
-/// then, where the kernel names the peer's process, that pid against the
-/// host daemon's: a same-uid host process is refused before it presents a
-/// byte, never on its bytes' merits.
+/// Which credential proof a connection failed, or `None`. The peer's uid is checked first, then,
+/// where the kernel names the peer's process, its pid against the host daemon's, so a same-uid host
+/// process is refused before it presents a byte.
 fn credential_refusal(
     peer_uid: u32,
     peer_pid: Option<u32>,
@@ -227,20 +141,14 @@ fn credential_refusal(
     None
 }
 
-/// The daemon's own uid: the peer's uid is checked against it.
 fn daemon_uid() -> u32 {
     // SAFETY: getuid() reads the calling user's real uid; it has no side
     // effects and cannot fail.
     unsafe { libc::getuid() }
 }
 
-/// Whether `presented` is this boot's token, decided in time independent
-/// of where the two first differ: the token is a shared secret, and a
-/// byte-at-a-time comparison would leak how many leading bytes a guess
-/// got right through the moment the refusal closes the connection — a
-/// channel a same-uid host process could read across guesses. Both
-/// arrays are the fixed [`TOKEN_LEN`], so the fold runs over every byte
-/// every time and only the accumulation of their differences decides.
+/// Compares in time independent of where the arrays first differ: a byte-at-a-time comparison would
+/// leak how many leading bytes a guess got right, through when the refusal closes the connection.
 fn token_matches(presented: &[u8; TOKEN_LEN], expected: &[u8; TOKEN_LEN]) -> bool {
     let mut diff = 0u8;
     for byte in 0..TOKEN_LEN {
@@ -249,10 +157,6 @@ fn token_matches(presented: &[u8; TOKEN_LEN], expected: &[u8; TOKEN_LEN]) -> boo
     diff == 0
 }
 
-/// The source address a delivered header names, as the octets the
-/// attachment table is keyed by: the box's switch address, the source the
-/// flow is presented from, at [`SOURCE_OCTETS_START`] in the fixed layout
-/// [`DeliveryHeader`] documents.
 fn source_octets(head: &[u8; DELIVERY_HEADER_LEN]) -> [u8; 4] {
     let mut octets = [0u8; 4];
     for (dst, src) in octets.iter_mut().zip(head.iter().skip(SOURCE_OCTETS_START)) {
@@ -261,10 +165,8 @@ fn source_octets(head: &[u8; DELIVERY_HEADER_LEN]) -> [u8; 4] {
     octets
 }
 
-/// The peer's credentials, the kernel's own answer for who holds the other
-/// end of `stream`: its uid, and its pid where the platform names one —
-/// Linux does. `SO_PEERCRED` is decided at connect time, so nothing the
-/// peer writes can influence what this reads.
+/// `SO_PEERCRED` is decided at connect time, so nothing the peer writes can influence what this
+/// reads.
 #[cfg(target_os = "linux")]
 fn peer_credentials(stream: &UnixStream) -> std::io::Result<(u32, Option<u32>)> {
     let mut cred = libc::ucred {
@@ -288,21 +190,15 @@ fn peer_credentials(stream: &UnixStream) -> std::io::Result<(u32, Option<u32>)> 
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // The pid the kernel reports is the peer's process's; zero is only the
-    // placeholder this read was seeded with, and no process holds it.
+    // Zero is only the placeholder this read was seeded with, and no process holds it.
     Ok((
         cred.uid,
         (cred.pid > 0).then(|| u32::try_from(cred.pid).unwrap_or(0)),
     ))
 }
 
-/// Off Linux the kernel offers one credential fact for a connected unix
-/// socket: the peer's uid, read with `getpeereid`. It comes with no pid,
-/// so the pid check is vacuous there — naming the peer's process is
-/// `SO_PEERCRED`'s, a Linux extra — but the uid check is real: a 0600
-/// socket in a 0700 dir bounds who may *connect*, and this bounds what
-/// the stand-in believes about the one who did, the same user this
-/// process runs as and no other.
+/// Off Linux the kernel gives only the peer's uid, through `getpeereid`, and no pid, so the pid
+/// check is vacuous there.
 #[cfg(not(target_os = "linux"))]
 fn peer_credentials(stream: &UnixStream) -> std::io::Result<(u32, Option<u32>)> {
     let mut uid = libc::uid_t::default();
@@ -317,21 +213,13 @@ fn peer_credentials(stream: &UnixStream) -> std::io::Result<(u32, Option<u32>)> 
     Ok((uid, None))
 }
 
-/// Serve one presented connection: check the credentials, read the token,
-/// then the header, attribute the connection to the live box the
-/// attachment table holds for the header's source — cross-checking the box
-/// id the header carries against it — and answer the one line naming the
-/// source; anything the presentation fails is refused and audited, closing
-/// the connection without an answer, so nothing refused is ever presented
-/// as a box.
 fn serve_connection(mut stream: UnixStream, shared: &Shared) {
     if let Err(error) = stream.set_read_timeout(Some(PRESENT_TIMEOUT)) {
         tracing::debug!(error = %error, "box egress proxy stand-in could not arm its read bound");
         return;
     }
-    // The credentials are read at accept, before any byte of the
-    // presentation: a foreign process is refused on what it is, not on what
-    // it says.
+    // The credentials are read before any byte of the presentation, so a foreign process is refused
+    // on what it is, not on what it says.
     let (peer_uid, peer_pid) = match peer_credentials(&stream) {
         Ok(cred) => cred,
         Err(error) => {
@@ -346,7 +234,6 @@ fn serve_connection(mut stream: UnixStream, shared: &Shared) {
         audit(shared, reason);
         return;
     }
-    // The token first: the proof the connection belongs to this boot.
     let mut token = [0u8; TOKEN_LEN];
     if stream.read_exact(&mut token).is_err() {
         audit(shared, "short");
@@ -356,7 +243,6 @@ fn serve_connection(mut stream: UnixStream, shared: &Shared) {
         audit(shared, "token");
         return;
     }
-    // Then the fixed header, and its version first of all.
     let mut head = [0u8; DELIVERY_HEADER_LEN];
     if stream.read_exact(&mut head).is_err() {
         audit(shared, "short");
@@ -368,21 +254,14 @@ fn serve_connection(mut stream: UnixStream, shared: &Shared) {
     }
     let header = DeliveryHeader::parse(&head)
         .expect("the header slice is exactly DELIVERY_HEADER_LEN bytes long");
-    // The proxy's attribution rule: a delivered connection
-    // belongs to a live box the attachment table holds one for, resolved
-    // by the source the flow is presented from. A source that resolves to
-    // nothing is not a box this proxy knows — refused, audited, never
-    // presented, whatever else its header says.
+    // A delivered connection belongs to a live box the attachment table holds one for, resolved by
+    // the source address. A source that resolves to nothing is refused.
     let Some(attachment) = shared.attachments.by_source(source_octets(&head)) else {
         audit(shared, "no_attachment");
         return;
     };
-    // A box id the header carries is cross-checked against the attachment
-    // the source resolved to: a mismatch names a header claiming another
-    // box's identity, and nothing about it is presented. One id names one
-    // box, and the mint cannot make zero, so a zero id is a
-    // header that was never filled from its attachment — refused and
-    // audited exactly like a mismatch, which is also how the pool writes it.
+    // An id naming another box is refused. The mint never makes zero, so an all-zero id, which the
+    // pool writes when no attachment named the box, never matches and is refused the same way.
     if header.box_id != attachment.box_id() {
         audit(shared, "box_id");
         return;
@@ -406,9 +285,8 @@ fn serve_connection(mut stream: UnixStream, shared: &Shared) {
         .push(line);
 }
 
-/// Refuse one connection for `reason`: audit it and close it without an
-/// answer, so the refusal carries no bytes a caller could mistake for a
-/// box being presented.
+/// Audits one refusal and closes without an answer, so it carries no bytes a caller could mistake
+/// for a presented box.
 fn audit(shared: &Shared, reason: &'static str) {
     tracing::warn!(
         reason,
@@ -431,23 +309,15 @@ mod tests {
     use switch::bep_host::test_util::{FIRST_CLIENT_PORT, State, TestLane};
     use switch::bep_host::{BepWire, DEFAULT_PER_SOURCE_CAP, PROXY_PORT};
 
-    /// The source address a hand-made presentation claims: a box's address
-    /// on the plan's lease run, the kind of address a host process would
-    /// have to steal to be mistaken for a box.
+    /// The source address a hand-made presentation claims: a box's address on the plan's lease run.
     fn claimed_source() -> Ipv4Addr {
         Ipv4Addr::from(SwitchSubnet::default().first_ptask())
     }
 
-    /// Present `token` and a header with `version`, `box_id` and `source` to
-    /// the stand-in at `sock` the way the pool's delivery writes one — token
-    /// first, then the fixed header — and return whatever it answered before
-    /// closing. A close with no answer reads as empty however the kernel
-    /// reports it: a refusal that stops reading mid-presentation closes on
-    /// unread bytes, which the kernel reports to the peer as a reset, and a
-    /// refusal decided on the credentials closes at accept, before a byte
-    /// is read — which can land before this side has written, so the
-    /// write itself fails with a broken pipe. The refusal's meaning —
-    /// nothing was answered — is the same every way.
+    /// Presents `token` and a header the way the pool's delivery writes one, and returns whatever the
+    /// stand-in answered before closing. A close with no answer reads as empty however the kernel
+    /// reports it: a refusal that stops reading mid-presentation resets the peer, and a refusal
+    /// decided on the credentials closes at accept, so the write itself can fail with a broken pipe.
     fn present(
         sock: &Path,
         token: &[u8],
@@ -470,9 +340,7 @@ mod tests {
         bytes.extend_from_slice(&head);
         match stream.write_all(&bytes) {
             Ok(()) => {}
-            // Closed before the presentation arrived: a refusal that was
-            // decided at accept. Nothing was answered, and the reason is
-            // in the audit the caller checks next.
+            // Closed at accept: nothing was answered.
             Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Vec::new(),
             Err(error) => panic!("the stand-in refused the presentation's bytes: {error}"),
         }
@@ -484,9 +352,8 @@ mod tests {
         }
     }
 
-    /// Poll `what` until it holds `reason`, or fail the test: the audit is
-    /// written before the connection closes, so the poll needs only the
-    /// serving thread's scheduling, not a window.
+    /// The audit is written before the connection closes, so the poll needs only the serving
+    /// thread's scheduling, not a window.
     fn await_refusal(stub: &BepStub, reason: &str) {
         for _ in 0..100 {
             if stub.refusals().contains(&reason) {
@@ -500,11 +367,8 @@ mod tests {
         );
     }
 
-    /// NET-132/T69: a same-uid host process without this boot's token — or
-    /// with the token but the wrong header version, or (on Linux, where the
-    /// kernel names the peer's process) from a process that is not the host
-    /// daemon — is refused and audited, and never arrives as a box: the
-    /// stand-in presents nothing to any of them.
+    /// A same-uid host process with a wrong token, a wrong header version, or (on Linux) a pid that
+    /// is not the host daemon's is refused and audited, and never presented as a box.
     #[test]
     fn host_process_never_arrives_from_a_box_address() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -520,15 +384,9 @@ mod tests {
             })
             .expect("the supervisor hands the start facts over the channel");
 
-        // The socket carries the bridge-socket posture: 0600, so only the
-        // same user can reach it at all.
         let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&sock).expect("socket"));
         assert_eq!(mode & 0o777, 0o600, "the stand-in's socket is mode 0600");
 
-        // A same-uid host process with the wrong token: the per-boot token
-        // is the proof of belonging to this boot, and it does not hold it.
-        // Its header carries a minted id — the shape a box's header holds —
-        // so nothing about the token refusal depends on what the id says.
         let answer = present(
             &sock,
             &[0u8; TOKEN_LEN],
@@ -539,8 +397,6 @@ mod tests {
         assert!(answer.is_empty(), "a wrong token is answered with nothing");
         await_refusal(&stub, "token");
 
-        // The right token with the wrong header version: refused for the
-        // version, never answered.
         let answer = present(
             &sock,
             &token,
@@ -554,20 +410,13 @@ mod tests {
         );
         await_refusal(&stub, "version");
 
-        // Nothing so far was presented as a box.
         assert!(
             stub.presented().is_empty(),
             "no refused connection was presented as a box"
         );
 
-        // A same-uid host process that is not the host daemon: the pid check
-        // refuses it before it presents anything, token or not. Naming the
-        // peer's process is `SO_PEERCRED`'s, a Linux socket option, so this
-        // leg of the proof runs only there: off Linux the stand-in has no
-        // pid to check (see `peer_credentials`) and the token is the whole
-        // of what a same-uid process must hold. The stand-in here claims a
-        // foreign daemon — init stands in for one — so this test process is
-        // the foreign one.
+        // `SO_PEERCRED` names the peer's process only on Linux, so this leg runs only there. The
+        // stand-in claims init as the daemon, which makes this test process the foreign one.
         #[cfg(target_os = "linux")]
         {
             let foreign_sock = dir.path().join("bep-stub-foreign.sock");
@@ -599,10 +448,7 @@ mod tests {
             );
         }
 
-        // The uid check decides before anything is read, so a foreign user
-        // is refused on the credential alone — no socket on this host can
-        // be held as that user to prove it end to end, and the decision is
-        // the fact to pin.
+        // No socket on this host can be held as another user, so the uid decision is pinned directly.
         let uid = daemon_uid();
         assert_eq!(credential_refusal(uid, None, uid, std::process::id()), None);
         assert_eq!(
@@ -616,10 +462,7 @@ mod tests {
         );
         assert_eq!(credential_refusal(uid, Some(3), uid, 3), None);
 
-        // Off Linux the kernel still names the peer's uid — `getpeereid`
-        // — and the stand-in reads it: this process's own uid, the fact
-        // the uid check runs on there. No pid comes with it, so the pid
-        // check is the Linux extra it has always been.
+        // Off Linux `getpeereid` names the peer's uid and no pid.
         #[cfg(not(target_os = "linux"))]
         {
             let stream = UnixStream::connect(&sock).expect("the stand-in's socket accepts");
@@ -634,15 +477,9 @@ mod tests {
         }
     }
 
-    /// NET-132/T69: a delivered connection arrives at the proxy's unix
-    /// socket from the box's own switch address — the delivery header's
-    /// source — with this boot's token ahead of it, and the stand-in's
-    /// answer names that source back to the box. Two boxes deliver at
-    /// once and each is named by its own address, never each other's; the
-    /// pool behind them is partitioned by the box rows the registry
-    /// holds, so each box's share is the per-source cap — and the node
-    /// namespace's row, which is not a box, buys no share: the daemon
-    /// address it holds is refused like any source no row speaks from.
+    /// Two boxes deliver at once and each is named by its own address. The pool is partitioned by
+    /// the box rows, so each box has the per-source cap as its share. The node namespace's row buys
+    /// none: the daemon address is refused like any source no row speaks from.
     #[tokio::test]
     async fn delivered_connection_arrives_from_the_boxs_switch_address() {
         let subnet = SwitchSubnet::default();
@@ -651,12 +488,8 @@ mod tests {
         let registry = crate::box_registry::BoxRegistry::new(subnet)
             .feeding_proxy_attachments(attachments.clone());
 
-        // The supervisor wires the peer before any client box exists: the
-        // node's own row is the one fact the host can name at boot, holding
-        // the default port pair it hands the guest when nothing overrides it
-        // (cmd/run.rs resolves the same pair at VM boot). It is the guest's
-        // own root netns, not a box, so it buys no share in the pool: the
-        // partition the delivery runs under is by boxes alone.
+        // The node's own row is registered first. It is the guest's root netns, not a box, so it
+        // buys no share in the pool.
         registry.register_node_namespace(7654);
         let dir = tempfile::tempdir().expect("tempdir");
         let proxy_sock = dir.path().join("bep-stub.sock");
@@ -690,9 +523,6 @@ mod tests {
             "the node namespace's row is not a box: it holds no share"
         );
 
-        // The two client boxes register the way the activating client
-        // registers them: rows the host allocates, from the plan's
-        // hand-out run, and the pool grows a share per box row.
         let box_a = registry
             .register_client_box(crate::box_registry::ClientBoxSpec {
                 name: "box-a".to_string(),
@@ -720,8 +550,6 @@ mod tests {
             "the two boxes' rows hold one share each; the node's adds none"
         );
 
-        // A box rides the lane at the address its row holds, the way a
-        // guest attaches with the address it was handed.
         lane.add_box(box_a.switch_addr());
         lane.add_box(box_b.switch_addr());
         drive(&mut lane, 1).await;
@@ -733,9 +561,6 @@ mod tests {
         let flow_b = lane.boxes_mut()[1].connect(proxy_ip, PROXY_PORT);
         drive(&mut lane, 40).await;
 
-        // Each box's answer names its own switch address as the source of
-        // the connection that reached the acceptor — the identity the
-        // delivery header carries, not the acceptor's guess.
         let answer_a = read_flow(&mut lane, 0, flow_a, 8).await;
         let answer_b = read_flow(&mut lane, 1, flow_b, 8).await;
         let expected_a = format!(
@@ -763,19 +588,14 @@ mod tests {
             "box B's connection arrived from its own switch address"
         );
 
-        // The stand-in answered both — and audited nothing: no host process
-        // reached the acceptor alongside the boxes' deliveries.
         assert!(stub.refusals().is_empty(), "no refusal was audited");
         let presented = stub.presented();
         assert_eq!(presented.len(), 2, "one answer per delivered connection");
         assert!(presented.contains(&expected_a), "box A was presented once");
         assert!(presented.contains(&expected_b), "box B was presented once");
 
-        // A connection from the daemon address — the address the node
-        // namespace's row holds — is reset: the source holds no share, so
-        // the pool's screen refuses it before any listener answers, and
-        // the daemon's own tap can never arrive through the boxes'
-        // delivery. Nothing about it was presented.
+        // A connection from the daemon address is reset: the source holds no share, so the pool's
+        // screen refuses it before any listener answers.
         let daemon_ip = subnet.daemon_ip();
         lane.add_box(daemon_ip);
         drive(&mut lane, 1).await;
@@ -801,13 +621,9 @@ mod tests {
         );
     }
 
-    /// NET-078/BEP-084: a host-address box delivers as the cohort. A
-    /// host-address box holds no row and no attachment: its connections
-    /// leave from the node's address, and the pool's id lookup answers that
-    /// address with the reserved cohort id while a resident host-address box
-    /// declares a credentialed lane, never a member's id. While no resident
-    /// box declares one, the node's address names nothing: the one source
-    /// the pool's no-attachment abort is for.
+    /// A host-address box holds no row and no attachment, and its connections leave from the node's
+    /// address. The pool's id lookup answers that address with the reserved cohort id while a resident
+    /// host-address box declares a credentialed lane, and with nothing otherwise.
     #[test]
     fn the_node_address_is_the_cohort_only_while_a_laned_host_address_box_is_resident() {
         use switch::bep_host::BepBoxSource;
@@ -821,7 +637,6 @@ mod tests {
         let source =
             crate::box_registry::RegisteredBoxes::new(registry.table(), attachments.clone());
 
-        // No resident host-address box: the node's address names nothing.
         assert_eq!(source.cohort_source(), None);
         assert_eq!(
             source.box_id_for_source(node),
@@ -829,7 +644,6 @@ mod tests {
             "with no resident box the node namespace resolves to nothing"
         );
 
-        // A resident box that declares no lane opens nothing.
         let laneless = boxes::SessionId::from_bytes([0x11; 16]);
         assert!(registry.admit_host_ip_box(laneless, None));
         assert_eq!(source.cohort_source(), None);
@@ -839,8 +653,6 @@ mod tests {
             "a resident box without a lane gives the node's address no id"
         );
 
-        // A resident box that declares one: the node's address answers the
-        // reserved cohort id, and no attachment is held for it.
         let laned = boxes::SessionId::from_bytes([0x22; 16]);
         assert!(registry.admit_host_ip_box_with_lane(laned, None, true));
         assert_eq!(source.cohort_source(), Some(node));
@@ -854,23 +666,13 @@ mod tests {
             "the cohort is found by its route, not by an attachment"
         );
 
-        // The lane closes with its box.
         assert!(registry.retire_host_ip_box(laned, minimald_rpc::HostIpBoxEnd::Stopped));
         assert_eq!(source.cohort_source(), None);
         assert_eq!(source.box_id_for_source(node), None);
     }
 
-    /// NET-133/T44: a box's attachment reaches the proxy before its first
-    /// connection. The attachment is issued host-side, by the registration
-    /// that publishes the box's row, and issued **ahead** of the row: the
-    /// box-egress pool grows the box's share within a turn of the row, and a
-    /// delivered connection can only exist through a share — so the
-    /// attachment is ahead of everything that could carry the box's first
-    /// connection. Pinned as the ordering itself: the attachment is held the
-    /// moment the registration returns, while the pool still holds no
-    /// socket for the box, and the first connection the box then makes is
-    /// delivered and answered, attributed by the attachment that was there
-    /// before it.
+    /// The registration issues a box's attachment ahead of its row, so the proxy holds it while the
+    /// pool still has no socket for the box, and the first connection is attributed by it.
     #[tokio::test]
     async fn proxy_attachment_given_before_first_connection() {
         let subnet = SwitchSubnet::default();
@@ -879,8 +681,6 @@ mod tests {
         let registry = crate::box_registry::BoxRegistry::new(subnet)
             .feeding_proxy_attachments(attachments.clone());
 
-        // The node's own row, as run.rs publishes it at boot: not a box, so
-        // no share and no attachment — pinned by the pool's emptiness below.
         registry.register_node_namespace(7654);
         let dir = tempfile::tempdir().expect("tempdir");
         let proxy_sock = dir.path().join("bep-stub.sock");
@@ -909,8 +709,6 @@ mod tests {
             "the node namespace's row is not a box: it holds no share"
         );
 
-        // The box is created: registered host-side, the way the activating
-        // client's registration does.
         let box_row = registry
             .register_client_box(crate::box_registry::ClientBoxSpec {
                 name: "web".to_string(),
@@ -922,9 +720,6 @@ mod tests {
             })
             .expect("the plan has a switch address to hand out");
 
-        // The attachment is in the proxy's table with the registration —
-        // ahead of the pool's own turn for the box, so ahead of any socket
-        // the box's first connection could ride.
         let attachment = attachments
             .by_source(box_row.switch_addr().octets())
             .expect("the registration issued the box's attachment");
@@ -947,7 +742,6 @@ mod tests {
              ahead of the box's first connection"
         );
 
-        // The share arrives only after, by the row the attachment led.
         drive(&mut lane, 2).await;
         assert_eq!(
             lane.pool_len(),
@@ -955,7 +749,6 @@ mod tests {
             "the box's share arrives after its attachment, by its row"
         );
 
-        // And the first connection is delivered and answered.
         lane.add_box(box_row.switch_addr());
         drive(&mut lane, 1).await;
         lane.boxes_mut()[0].arp_for(proxy_ip);
@@ -980,19 +773,10 @@ mod tests {
         );
     }
 
-    /// NET-133/T44: a delivered header's box id is cross-checked against the
-    /// acceptor's own facts, and a mismatch is refused and audited — never
-    /// presented as a box. The facts are the host's attachment table: the
-    /// attachment the header's source resolved to, issued by the box's
-    /// registration, and an id naming another box is refused whatever the
-    /// header's credentials were. One id names one box and the
-    /// mint cannot make zero, so an all-zero id is not a claim an acceptor
-    /// answers: it is a header that was never filled from its attachment,
-    /// refused and audited exactly like a mismatch. And a source the table
-    /// holds no attachment for is not a box at all: the node namespace's row
-    /// is not one, and an ended box's attachment is gone with its row, so
-    /// its values are refused from the moment the host observed the end,
-    /// even though the box's revocation was never recorded.
+    /// A header's box id is cross-checked against the attachment its source resolved to: another
+    /// box's id and an all-zero id are refused and audited. A source the table holds no attachment
+    /// for is refused too: the node namespace is not a box, and an ended box's attachment goes with
+    /// its row.
     #[test]
     fn mismatched_box_id_in_delivery_header_is_refused() {
         let subnet = SwitchSubnet::default();
@@ -1000,9 +784,6 @@ mod tests {
         let registry = crate::box_registry::BoxRegistry::new(subnet)
             .feeding_proxy_attachments(attachments.clone());
 
-        // The guest node's row — the namespace the host publishes at boot —
-        // and one client box, registered the way the activating client
-        // registers one.
         registry.register_node_namespace(7654);
         let box_row = registry
             .register_client_box(crate::box_registry::ClientBoxSpec {
@@ -1028,9 +809,6 @@ mod tests {
             })
             .expect("the supervisor hands the start facts over the channel");
 
-        // The acceptor's own fact: the attachment the box's registration
-        // issued, keyed by the address the box's connections arrive from,
-        // naming the box by the id its row holds.
         let attachment = attachments
             .by_source(box_row.switch_addr().octets())
             .expect("the box's registration issued its attachment");
@@ -1049,8 +827,6 @@ mod tests {
             "the node namespace is not a box: its row buys no attachment"
         );
 
-        // The box's own id is answered: the cross-check passes, and the
-        // answer names the box's address as the connection's source.
         let answer = present(
             &sock,
             &token,
@@ -1065,7 +841,6 @@ mod tests {
         );
         assert_eq!(stub.presented().len(), 1, "one answer so far");
 
-        // Another box's id is a mismatch: refused, audited, never presented.
         let mut other = attachment.box_id();
         other[0] ^= 0xff;
         let answer = present(
@@ -1086,11 +861,7 @@ mod tests {
             "the mismatched header presented no box"
         );
 
-        // An all-zero id is refused and audited exactly like a mismatch:
-        // one id names one box, the mint cannot make zero, and a
-        // zero id is a header that was never filled from its attachment —
-        // the pool writes that shape only when no attachment named the box,
-        // and nothing about it is presented.
+        // An all-zero id is refused and audited like a mismatch.
         let answer = present(
             &sock,
             &token,
@@ -1117,9 +888,6 @@ mod tests {
             "the all-zero id presented no box"
         );
 
-        // A source no attachment holds is not a box: the node namespace's
-        // address — a row the host publishes, but not a box — is refused
-        // outright, id or not.
         let answer = present(
             &sock,
             &token,
@@ -1138,9 +906,7 @@ mod tests {
             "nothing unattached was presented as a box"
         );
 
-        // The box ends — its creator withdraws it, the way a destroy does —
-        // and its attachment goes with its row: the same presentation, the
-        // box's own id from its own address, is refused now.
+        // The box's attachment goes with its row, so the same presentation is refused afterwards.
         assert!(
             registry
                 .withdraw_client_box("web", box_row.switch_addr(), box_row.loopback_addr(), None)
@@ -1174,16 +940,12 @@ mod tests {
         );
     }
 
-    /// Drive the lane for `rounds` turns, letting the delivery tasks run
-    /// between them.
     async fn drive(lane: &mut TestLane, rounds: usize) {
         for _ in 0..rounds {
             lane.step().await;
         }
     }
 
-    /// Read what a flow has received so far, driving the lane while it
-    /// stays empty.
     async fn read_flow(lane: &mut TestLane, box_idx: usize, flow: usize, rounds: usize) -> Vec<u8> {
         let mut out = Vec::new();
         for _ in 0..rounds {
