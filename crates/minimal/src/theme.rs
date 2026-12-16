@@ -2,9 +2,7 @@
 
 use inquire::ui::{Attributes, Color, RenderConfig, StyleSheet, Styled};
 
-/// The prompt theme. Monochrome like the website: white on near-black
-/// with gray secondary text, no color accents. The `▸` marker matches
-/// the `min dash` TUI's selection cursor.
+/// The monochrome prompt theme. The `▸` marker matches the `min dash` selection cursor.
 pub fn theme() -> RenderConfig<'static> {
     let mut config = RenderConfig::default()
         .with_prompt_prefix(Styled::new("▸").with_fg(Color::White))
@@ -20,14 +18,12 @@ pub fn theme() -> RenderConfig<'static> {
                 .with_fg(Color::White)
                 .with_attr(Attributes::BOLD),
         )
-        // Empty stylesheet: help text inherits the terminal default, the
-        // same color as the prompt message itself.
+        // Empty stylesheet: help text inherits the terminal default.
         .with_help_message(StyleSheet::new());
     config.placeholder = StyleSheet::new().with_fg(Color::Grey);
     config
 }
 
-/// Install the theme process-wide; every inquire prompt inherits it.
 pub fn install() {
     inquire::set_global_render_config(theme());
 }

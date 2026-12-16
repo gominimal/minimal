@@ -261,6 +261,15 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   `on_activate` hook fails, the session does not resume and stays stopped or
   exited. The error names the hook's source and its exit status. Without the
   key, a resume runs only the `on_attach` hooks.
+- `network` takes the keys of an entry's [`network`](#network) table, such as
+  `mode`, `egress`, `ingress` and [`uses`](#uses), and gives them to every
+  session entry. Each key merges on its own: an entry that sets a key, such
+  as `egress`, replaces the whole value of that key and keeps the others.
+  An entry that sets `mode = "none"` clears the `egress` and `ingress` it
+  would take from here. It keeps an inherited `uses`, and a service in it
+  that delivers a secret gives the box a grant, which fails with exit code 3
+  on a box with no network. To drop the inherited list, set `uses = []` in
+  the same entry.
 
 The field shapes and composition semantics (conflicts, policy gating) are the
 same as loadouts; see the [loadout reference](./loadouts.md) for the exact
@@ -304,7 +313,6 @@ every session entry, and the entry's own keys apply after them.
 description = "The web app, with its database client"
 packages = ["nodejs", "postgresql-client"]
 lifetime = "until_stopped"
-timeout = "8h"
 network = { mode = "own_ip", egress = { allow_dns_hosts = ["registry.npmjs.org"] } }
 file_exports = ["coverage/report.html"]
 
@@ -453,8 +461,9 @@ among them. So `min session start` starts an entry whose type extends
 `session`, and `min task run` runs an entry whose type extends `task`.
 A task's box takes the `packages`, the `network` keys and the `env_vars`
 of every layer the task expands from, `[defaults]` included, as a session
-box does. Put a key meant only for sessions in `[defaults.session]`. A
-task's box takes its
+box does. No box applies `network.dynamic_ingress` from the file: only the
+`--dynamic-ingress` flag sets that stance. Put a key meant only for sessions
+in `[defaults.session]`. A task's box takes its
 [`timeout`](#timeout), `exec_enabled` and `hooks_on_resume` from every layer
 the task expands from, `[defaults]` included, and the task's own table wins.
 A `lifetime` other than `until_complete` in any of those layers refuses the
@@ -470,10 +479,13 @@ refuses the start of an entry of any other `[box_types]` type with exit code
 3. An entry of a built-in type still starts when the start names it. A
 start that names no entry and has to count the entries refuses on the
 broken one.
-A `[boxes.<name>]` entry whose type is `task`, or extends `task`, is a task
-in the same way as a `[tasks.<name>]` entry. It sets one action key, such as
-`exec` or `bash`. A run of such an entry that sets no action key, or that
-does not read as a task, fails with exit code 3.
+A `[boxes.<name>]` entry that sets one action key, such as `exec` or `bash`,
+and has no terminal runs in the same way as a `[tasks.<name>]` entry,
+whatever its type. `min box run` runs it. `min task run` runs it when its
+type is `task`, or extends `task`. A run of an entry that does not set an
+action key fails with exit code 2, and the refusal names the action keys. A
+run of an entry whose action key does not read as a task's fails with exit
+code 3.
 A `[tasks.<name>]` entry always has the type `task`, so an entry of a type
 that extends `task` is declared as `[boxes.<name>]`.
 `min session start` starts only session entries.
@@ -1018,7 +1030,6 @@ Minimal reads one, it prints a hint that names the change to make.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-| `profile` under `[defaults]` | no `profile`: list its packages in `packages`, as the paragraph below this table says |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
@@ -1035,7 +1046,8 @@ such as `A-B`, fails as the same name in `env_vars` fails. Rename the
 variable to a POSIX-shaped name, such as `A_B`. Then update each script
 and file that reads the old name.
 
-`profile` is deprecated. A box still starts from a table that sets
-`profile`, and loading the file prints a warning that names the table. List
-the packages a box needs in `packages` instead.
+Minimal has no profiles. A start or a run of an entry fails with exit code
+3 when a table that the entry takes its settings from sets `profile`,
+`[defaults]` included. The error names the table. List the packages a box
+needs in `packages` of that table instead.
 A task's own `args` key is not a legacy spelling, and it keeps its meaning.

@@ -14,11 +14,8 @@ pub enum Error {
         command: String,
         /// The stderr output from the failed command
         stderr: String,
-        /// How the process terminated (`std::process::ExitStatus`, rendered):
-        /// an exit code (`exit status: N`) or a signal (`signal: 9 (SIGKILL)`).
-        /// Distinguishes a git-reported failure from an externally killed
-        /// process — a signal kill leaves only whatever git wrote before dying,
-        /// which can be a misleadingly benign line (e.g. a templates warning).
+        /// The rendered `std::process::ExitStatus`. A signal kill leaves only what git wrote
+        /// before dying, which can be a benign line such as a templates warning.
         status: String,
     },
 
@@ -35,8 +32,7 @@ pub enum Error {
     OptionLike {
         /// `"repository URL"` or `"ref"`.
         what: &'static str,
-        /// The refused value; a URL without its userinfo, query or fragment,
-        /// as `scrubbed_remote` gives it.
+        /// The refused value. A URL has its userinfo, query and fragment removed.
         value: String,
     },
 
@@ -55,9 +51,7 @@ pub enum Error {
     #[error("statefile invalid: {0}")]
     StatefileInvalid(#[source] serde_json_lenient::Error),
 
-    /// The manager is in offline mode and the requested checkout would require a
-    /// network operation (clone of an unknown remote, or fetch of a known remote).
-    /// Caller asked for a ref we'd need to download, but `--no-fetch` is set.
+    /// Offline mode is set and the checkout would need a clone or a fetch.
     #[error(
         "offline cache miss for git remote {remote} — \
          --offline is set; pre-populate the vcs/ cache or remove the flag"

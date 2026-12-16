@@ -491,13 +491,13 @@ the setup, such as `min finalize-install --show`.
 
 ```
 min session logs [-f|--follow] [--raw] <BOX>
+min session logs --exec <EXEC_ID> <BOX>
 min session stop [--force | --exec <EXEC_ID>] <BOX>
 min session rm [--force] <BOX>
 ```
 
 These are the [`box logs`](#box-logs), [`box stop`](#box-stop) and
 [`box rm`](#box-rm) commands for session boxes only, with the same flags.
-`min session logs` does not take `--exec`.
 
 ### `task run`
 
@@ -510,12 +510,15 @@ A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
 `task` or a `[box_types]` type that extends `task`. A `[boxes.<name>]` entry of
 the type `box` is no task: the command refuses it with exit code 4, and names
 `min box run <name>` when that command fits the entry. The command refuses an
-entry with a terminal, without an action key, or whose `lifetime` is
-`until_stopped` with exit code 2, as on [`box run`](#box-run). The box takes the
+entry without an action key with exit code 3. It refuses an entry with a
+terminal, or whose `lifetime` is `until_stopped`, with exit code 2, as on
+[`box run`](#box-run). The box takes the
 `packages` of the `defaults` of the entry's type and of each type it
 extends. The box applies every `network` key of the entry, of
 `[defaults.<type>]`, of `[defaults]` and of the `defaults` of those types,
-as a session box does. `network.ingress` needs an `own_ip` box, so the
+as a session box does. `network.dynamic_ingress` is the one exception: the
+file accepts the key, and no box applies it. Only `--dynamic-ingress` sets
+that stance. `network.ingress` needs an `own_ip` box, so the
 command refuses it on any other mode. The box takes the `env_vars` of each
 of those tables, by name, and the entry's own value wins. This holds for a
 `[tasks.<name>]` entry too. Put a `network` key or a variable meant only
@@ -590,6 +593,7 @@ the entry's `[box] name`.
 ```
 min task list [--all] [--parent <BOX>] [--json | -o|--output json|wide]
 min task logs [-f|--follow] [--raw] <BOX>
+min task logs --exec <EXEC_ID> <BOX>
 min task stop [--force | --exec <EXEC_ID>] <BOX>
 min task rm [--force] <BOX>
 ```
@@ -603,7 +607,7 @@ box of the type `box` is not a task box, even when `min box run` ran it, so
 `min task list` leaves it out. `min box list` and `min ls` show it. A task
 that ended shows its exit code in the list, such as `exited (exit 3)`, until
 `min box prune` removes it. `--json` writes the same JSON array as `-o json`,
-and cannot be combined with `-o`. `min task logs` does not take `--exec`.
+and cannot be combined with `-o`.
 
 ### `box start`
 

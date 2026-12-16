@@ -189,7 +189,7 @@ impl HostPipes {
     /// The first run did not take the output in time: the host reads it
     /// into the log only, and closes the entrypoint's stdin, which no run
     /// can write now.
-    pub(super) fn first_relay_missed(&mut self, session: &str) {
+    pub(super) fn first_relay_missed(&mut self, box_name: &str) {
         self.first_relay_deadline = None;
         self.missed = true;
         if self.relay.is_none() {
@@ -199,7 +199,7 @@ impl HostPipes {
             // released launch that no run asked for lets go by design: info.
             if self.lapse_is_trouble() {
                 tracing::warn!(
-                    session,
+                    session = box_name,
                     hold_from = self.hold_from(),
                     since_build_secs = secs_since(self.built),
                     since_release_secs = ?self.released.map(secs_since),
@@ -209,7 +209,7 @@ impl HostPipes {
                 );
             } else {
                 tracing::info!(
-                    session,
+                    session = box_name,
                     hold_from = self.hold_from(),
                     since_build_secs = secs_since(self.built),
                     since_release_secs = ?self.released.map(secs_since),
@@ -225,13 +225,13 @@ impl HostPipes {
     /// and no run took the streams, so the hold did not run out: a kill
     /// ended it, or the process ended while the launch had not released
     /// it. A run that asks for the streams after this finds the host gone.
-    pub(super) fn note_end_untaken(&self, session: &str, requested: bool) {
+    pub(super) fn note_end_untaken(&self, box_name: &str, requested: bool) {
         if self.taken || self.missed {
             return;
         }
         if self.lapse_is_trouble() {
             tracing::warn!(
-                session,
+                session = box_name,
                 requested,
                 hold_from = self.hold_from(),
                 since_build_secs = secs_since(self.built),
@@ -241,7 +241,7 @@ impl HostPipes {
             );
         } else {
             tracing::info!(
-                session,
+                session = box_name,
                 requested,
                 hold_from = self.hold_from(),
                 since_build_secs = secs_since(self.built),

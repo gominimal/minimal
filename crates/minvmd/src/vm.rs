@@ -62,7 +62,7 @@ const COMMAND_LINE_SIZE: usize = 2048;
 /// Bytes libkrun appends to the line minvmd hands `krun_set_kernel`, so [`BOOT_LINE_BUDGET`] keeps
 /// the whole line inside [`COMMAND_LINE_SIZE`].
 ///
-/// For libkrun v1.19.4 and the context minvmd builds, libkrun appends `krun_env` (6 bytes),
+/// For libkrun v1.19.8 and the context minvmd builds, libkrun appends `krun_env` (6 bytes),
 /// `tsi_hijack` (11 bytes) and the ` -- ` epilog (5 bytes), 22 bytes in all. On aarch64 its
 /// capacity is 2048 and it panics inside `krun_start_enter` past that. On x86_64 its capacity is
 /// 64 KiB, but it also inserts one ` virtio_mmio.device=4K@0x........:NN` token of up to 36 bytes
@@ -339,7 +339,7 @@ impl VmConfig {
 /// A value must be exactly one token to both readers of the line:
 ///
 /// - libkrun's `Cmdline` accepts only `' '..='~'` and `unwrap`s the insert, so any other char
-///   panics inside `krun_start_enter` and aborts minvmd (libkrun v1.19.4).
+///   panics inside `krun_start_enter` and aborts minvmd (libkrun v1.19.8).
 /// - The kernel's `next_arg` (`lib/cmdline.c`) splits on `isspace` outside quotes, toggles quote
 ///   state on every `"`, and strips a quote pair around a value. Whitespace splits a value into
 ///   further tokens, and a `"` merges every later token into this one or unquotes it.
