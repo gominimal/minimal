@@ -9201,7 +9201,7 @@ axioms/REGISTRY.md:| Id | What became of it |
 
 ==== the verified count CI pins (scripts/verus.sh, or the script `--verus-script` names)
   expect netcore 716
-  the script, but for the other crates' counts: 65bfe3b6b1ea7dbc214943cc1c8844f84e296091a83c9013492ca7d0a65c9d9e
+  the script, but for the other crates' counts: 8bac4ef9bc4d1cef6d498bf745c88e7c42e89c04301b3fe2578f99ad12c0f48c
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
   a7831ae5fd72f100f3530fe4c4ecab087015f2608494983acbd40b4fd7880adf  results/README.md
