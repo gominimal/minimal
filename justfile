@@ -1,5 +1,5 @@
 # justfile — repo-wide task runner; the local twin of the frozen CI workflows
-# (docs/ci-strategy.md §8: CI YAML schedules, the logic lives here + scripts/).
+# (the CI YAML schedules, the logic lives here and in scripts/).
 # OS-specific recipes carry [linux]/[macos] attributes — `just --list` shows
 # only this host's. `just --list` renders ONLY the last comment line above a
 # recipe, so that line must be a standalone summary (warnings included);
@@ -29,6 +29,8 @@ minimald-bin := justfile_directory() / "target/debug/minimald"
 min-bin      := justfile_directory() / "target/debug/min"
 # State dir for the host-native minimald that `just up` runs on Linux.
 native-dir   := scratch / "native-state"
+# Home of the macOS `just shell`: its XDG dirs and the bin dir that leads PATH.
+dev-home     := scratch / "dev-home"
 
 # The workspace doesn't compile natively on macOS (minimald/lcache/mctx are
 # Linux-only): scope to the darwin-capable crates there; `just test-cross`
@@ -64,8 +66,7 @@ export MINVMD_LIFECYCLE_BOOT_TIMEOUT_SECS := env('MINVMD_LIFECYCLE_BOOT_TIMEOUT_
 default:
     @just --list
 
-# Installs nothing; each failed check prints the command that fixes it. The
-# list mirrors AGENTS.md §System dependencies.
+# It installs nothing. Each failed check prints the command that fixes it.
 #
 # Check this host for the tools the recipes need, and print a fix for each gap.
 preflight:
@@ -266,6 +267,12 @@ zoned-build:
 zoned-link-check: zoned-build
     scripts/check-zoned-links.sh target/debug/minzoned
 
+# The word patch no longer names a box's attachments; the script lists each line that says it.
+#
+# Check that no box code or user doc calls an attachment a patch.
+attachment-names-check:
+    scripts/check-attachment-names.sh
+
 # The .icns is committed (packaging/macos/AppIcon.icns); this re-renders it
 # from packaging/macos/app-icon.svg after a change to the source. Needs
 # rsvg-convert (`brew install librsvg`) and iconutil.
@@ -374,7 +381,124 @@ env:
       MINVMD_READY_TIMEOUT_SECS "$MINVMD_READY_TIMEOUT_SECS" \
       MINIMAL_SPAWN_TIMEOUT_SECS "$MINIMAL_SPAWN_TIMEOUT_SECS"
 
+# On macOS the shell behaves as if this checkout's debug build were the
+# installed Minimal, and reads nothing of the installed one:
+#
+# - .scratch/dev-home/bin leads PATH. It holds a wrapper for every program
+#   name the installer puts in ~/.local/bin: min, git-remote-min (the same
+#   binary under another name), minvmd and bep, plus a link for gvproxy-min.
+#   MINVMD_BEP_BIN and MINVMD_GVPROXY_BIN name the dev bep and gvproxy outright.
+# - Each wrapper sets XDG_STATE_HOME, XDG_CONFIG_HOME and XDG_DATA_HOME before
+#   it runs the dev build, so `min` dials its own minvmd socket and reads its
+#   own config.toml, loadouts and install records. Only Minimal's programs see
+#   them: the shell keeps its own, so fish, git and the rest keep their config
+#   and history. (On macOS the cache dir is ~/Library/Caches/minimal whatever
+#   XDG says; only `min dirs` prints it.)
+# - The programs `min` starts on the host (git, ssh, an editor) do see the
+#   dev XDG dirs, so those dirs link to every entry of the real ones except
+#   minimal's own: git still finds ~/.config/git.
+# - The state dir is ~/.local/state/mdev-<hash of this checkout's path>, not
+#   under .scratch: minvmd's sockets live in it, and macOS limits a unix
+#   socket path to 103 bytes. MINIMAL_DEV_STATE_HOME overrides it, and
+#   .scratch/dev-home/xdg/state links to it.
+# - Shell startup files can move ~/.local/bin back in front of the PATH they
+#   inherit (fish's fish_user_paths does), so the dev dir is put back in front
+#   after them: fish through -C, zsh through a ZDOTDIR that sources the user's
+#   own files first, bash through --rcfile.
+#
+# The login keychain is shared: `min secret` reads and writes the same
+# dev.minimal.secret items as the installed `min`. The macOS name-resolver
+# services that `min` installs are one per machine; don't install them here.
+#
+# The initramfs is rebuilt each time, as `just up` does: through `cross` when
+# Docker answers, else through zig (`initramfs-nodocker`). A VM already
+# running keeps the guest it booted: `minvmd stop` in the shell, then any
+# `min` command boots the new one. Don't use `just stop`, `just down` or
+# `just status` here: they run minvmd without the wrapper's XDG dirs, so they
+# reach the installed VM.
+#
+# Subshell where this checkout's build stands in for the installed Minimal (exit to leave).
+[macos]
+shell: artifacts gvproxy minvmd-build minimal-cli
+    #!/usr/bin/env sh
+    set -eu
+    # The guest minimald must come from this build too, or `min` refuses it.
+    if docker info >/dev/null 2>&1; then
+      "{{just_executable()}}" initramfs
+    else
+      "{{just_executable()}}" initramfs-nodocker
+    fi
+    home="{{dev-home}}"
+    hash=$(printf '%s' "{{justfile_directory()}}" | shasum | cut -c1-8)
+    state="${MINIMAL_DEV_STATE_HOME:-$HOME/.local/state/mdev-$hash}"
+    sock="$state/minimal/providers/local-minvmd0/guest-telemetry.sock"
+    if [ "${#sock}" -gt 103 ]; then
+      echo "The dev state dir $state is too long: minvmd's socket paths in it would pass the 103-byte limit macOS sets. Set MINIMAL_DEV_STATE_HOME to a shorter dir, then run \`just shell\` again." >&2
+      exit 1
+    fi
+    config="$home/xdg/config"
+    data="$home/xdg/data"
+    mkdir -p "$home/bin" "$home/libexec" "$home/zsh" "$state" "$config" "$data"
+    ln -sfn "$state" "$home/xdg/state"
+    # Link every entry of a real XDG dir into its dev twin, except Minimal's own.
+    mirror() {
+      for entry in "$1"/* "$1"/.[!.]*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name=$(basename "$entry")
+        case "$name" in minimal|mdev-*) continue ;; esac
+        ln -sfn "$entry" "$2/$name"
+      done
+    }
+    mirror "${XDG_STATE_HOME:-$HOME/.local/state}" "$state"
+    mirror "${XDG_CONFIG_HOME:-$HOME/.config}" "$config"
+    mirror "${XDG_DATA_HOME:-$HOME/.local/share}" "$data"
+    # git runs a helper by its name, and `min` acts as one when called by it.
+    ln -sf "{{min-bin}}" "$home/libexec/git-remote-min"
+    wrap() {
+      printf '%s\n' '#!/bin/sh' \
+        "export XDG_STATE_HOME=\"$state\" XDG_CONFIG_HOME=\"$config\" XDG_DATA_HOME=\"$data\"" \
+        "exec \"$2\" \"\$@\"" > "$home/bin/$1"
+      chmod +x "$home/bin/$1"
+    }
+    wrap min "{{min-bin}}"
+    wrap git-remote-min "$home/libexec/git-remote-min"
+    wrap minvmd "{{minvmd-bin}}"
+    wrap bep "{{minvmd-dir}}/bep"
+    ln -sf "{{gvproxy}}" "$home/bin/gvproxy-min"
+    export MINVMD_BEP_BIN="{{minvmd-dir}}/bep" MINVMD_GVPROXY_BIN="{{gvproxy}}"
+    dev_path="$home/bin"
+    export MINIMAL_DEV_PATH="$dev_path" PATH="$dev_path:$PATH"
+    echo "minimal dev shell: this checkout's min, minvmd and bep, state in $state (exit to leave)"
+    sh="${SHELL:-sh}"
+    case "$(basename "$sh")" in
+      fish)
+        exec "$sh" -C 'set -gx PATH (string split : $MINIMAL_DEV_PATH) $PATH' ;;
+      zsh)
+        orig="${ZDOTDIR:-$HOME}"
+        printf '%s\n' \
+          "[ -f \"$orig/.zshenv\" ] && . \"$orig/.zshenv\"" \
+          > "$home/zsh/.zshenv"
+        printf '%s\n' \
+          "[ -f \"$orig/.zprofile\" ] && . \"$orig/.zprofile\"" \
+          > "$home/zsh/.zprofile"
+        printf '%s\n' \
+          "[ -f \"$orig/.zshrc\" ] && . \"$orig/.zshrc\"" \
+          'export PATH="$MINIMAL_DEV_PATH:$PATH"' \
+          "ZDOTDIR=\"$orig\"" \
+          > "$home/zsh/.zshrc"
+        ZDOTDIR="$home/zsh" exec "$sh" ;;
+      bash)
+        printf '%s\n' \
+          '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"' \
+          'export PATH="$MINIMAL_DEV_PATH:$PATH"' \
+          > "$home/bashrc"
+        exec "$sh" --rcfile "$home/bashrc" ;;
+      *)
+        exec "$sh" ;;
+    esac
+
 # Subshell with the dev env loaded (exit to leave).
+[linux]
 shell:
     @echo "minimal dev shell: target/debug on PATH, MINVMD_* set (exit to leave)"
     @MINVMD_GVPROXY_BIN="{{gvproxy}}" "${SHELL:-sh}"
@@ -483,7 +607,7 @@ clippy-strict BASE="":
 # graphs), `static` does not. On macOS the compiling collectors take the darwin
 # crate pair and the snapshot is marked darwin. Exit 2 is a failed gate, 3 an
 # incomplete snapshot; neither reads as clean.
-# CI: metrics.yml, dispatched alone or called by nightly-tests.yml (see docs/ci-strategy.md §6).
+# CI: metrics.yml, dispatched alone or called by nightly-tests.yml.
 #
 # Install the metrics tools at their pinned versions (scripts/metrics/install-tools.sh).
 metrics-tools:
@@ -556,8 +680,8 @@ deny: (_need "cargo-deny" "cargo install cargo-deny --locked")
 msrv: (_need "cargo-hack" "cargo install cargo-hack --locked")
     cargo hack check --rust-version --workspace --all-targets --locked
 
-# miri on `switch` — the vsock/subnet/MAC primitives (docs/ci-strategy.md §6
-# "vsock framing"). Zero deps + pure integer/IP tests, so it compiles and
+# miri on `switch`, which holds the vsock, subnet and MAC helpers. It has zero dependencies and pure
+# integer/IP tests, so it compiles and
 # interprets under miri in seconds. Needs the nightly toolchain + miri component:
 #   rustup toolchain install nightly && rustup +nightly component add miri
 # CI: nightly-tests.yml `miri` (non-blocking). Widen the set as more crates prove clean.
@@ -719,12 +843,12 @@ hooks:
 #
 # The local PR gate set, cheapest first.
 [linux]
-ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest test-ignored zoned-link-check secret-service-links
+ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest test-ignored zoned-link-check secret-service-links attachment-names-check
     @echo "ci: local PR gates green"
 
 # The local PR gate set, cheapest first (`just test-cross` covers the Linux-only crates).
 [macos]
-ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest zoned-link-check secret-service-links
+ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest zoned-link-check secret-service-links attachment-names-check
     @echo "ci: local PR gates green"
 
 # Run the curl|sh installer's tests under every POSIX sh. CI: ci-shell-installer.yml.
@@ -753,9 +877,8 @@ lint-shell:
     bash scripts/lint-shell.sh
 
 # Names and descriptions come from each member's Cargo.toml, so the list cannot
-# drift from the workspace. Fails if any member lacks a description, which keeps
-# AGENTS.md §Workspace crates honest. Stdlib-only python3 is already a
-# prerequisite (AGENTS.md §System dependencies), so this adds no tool to any host.
+# drift from the workspace. Fails if any member lacks a description. It needs
+# only a stdlib python3, which `just preflight` already checks for.
 #
 # List workspace crates with their descriptions.
 crates:
@@ -912,7 +1035,7 @@ bulk-upload n="5": _kvm artifacts gvproxy initramfs minimal-cli minvmd-build
     {{e2e-env}} MINVMD_GVPROXY_BIN="{{gvproxy}}" ./scripts/bulk-upload-e2e.sh {{n}}
 
 # Mints N sessions CONCURRENTLY against one daemon (vs. the soak's N-serial reps),
-# then bulk-tears-down — the supervision-under-load surface of ci-strategy §6.
+# then bulk-tears-down, to test the daemon's supervision under load.
 #
 # Concurrency stress proof. CI: a non-fatal step in nightly-tests.yml `session-e2e-soak`.
 stress n="5": _kvm artifacts gvproxy initramfs minimal-cli minvmd-build

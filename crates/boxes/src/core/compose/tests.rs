@@ -1,11 +1,7 @@
 use super::*;
-use crate::core::primitives::{Patch, PatchDest, VarValue};
+use crate::core::primitives::{Attachment, AttachmentDest, VarValue};
 use camino::Utf8Path;
 use std::cell::RefCell;
-
-// =================================================================
-// Shared helpers + hook fixtures
-// =================================================================
 
 fn user_source() -> Source {
     Source::UserLoadout {
@@ -28,12 +24,8 @@ fn pv(name: &str) -> ProvenancedVar {
 }
 
 fn pv_value(name: &str, value: &str, source: Source) -> ProvenancedVar {
-    // Model an env-derived var so `carries_user_data` is true —
-    // otherwise the policy gate would auto-approve and every test
-    // that checks deny/ignore/allow semantics would trivially
-    // pass. Tests that specifically care about the
-    // hardcoded-literal path build their `ResolvedVar` directly
-    // with `VarValue::specified`.
+    // Inherit makes `carries_user_data` true. A hardcoded literal would let the policy gate
+    // auto-approve, and the deny/ignore/allow tests would pass trivially.
     ProvenancedVar::new(
         ResolvedVar::resolve_with(name.into(), VarValue::Inherit, |_| Ok(value.to_string()))
             .unwrap(),
@@ -41,22 +33,15 @@ fn pv_value(name: &str, value: &str, source: Source) -> ProvenancedVar {
     )
 }
 
-fn pp(source_pattern: &str, dest: &str, prov: Source) -> ProvenancedPatch {
-    ProvenancedPatch::new(
-        Patch::new(source_pattern, PatchDest::try_new(dest).unwrap()),
+fn pp(source_pattern: &str, dest: &str, prov: Source) -> ProvenancedAttachment {
+    ProvenancedAttachment::new(
+        Attachment::new(source_pattern, AttachmentDest::try_new(dest).unwrap()),
         prov,
     )
 }
 
-/// The core of the daemon-resolves-inherited-vars fix: a project
-/// `Inherit` var composed daemon-side must be shipped to the client
-/// as an `Inherit` *spec*, never as a `Specified` carrying whatever
-/// value the daemon's own environment held — and the client then
-/// resolves it against the *user's* env.
 #[test]
 fn daemon_ships_inherit_spec_and_client_resolves_from_user_env() {
-    // Daemon-side resolution uses `deferring_env`, so no host lookup
-    // happens and the placeholder value is a discardable "".
     let env = deferring_env();
     let daemon = ResolvedVar::resolve_with("LANG".into(), VarValue::Inherit, &env).unwrap();
     let transform = contribution_to_pending(
@@ -65,10 +50,8 @@ fn daemon_ships_inherit_spec_and_client_resolves_from_user_env() {
         vec![],
     );
     let wire = &transform.wire.vars[0];
-    // Shipped as the spec, not the daemon's baked-in value.
     assert_eq!(wire.spec, crate::wire::primitives::WireVarSpec::Inherit);
 
-    // The client resolves against the USER's env — not the daemon's.
     let user_env = |name: &str| {
         if name == "LANG" {
             Ok("en_US.UTF-8".to_string())
@@ -81,9 +64,6 @@ fn daemon_ships_inherit_spec_and_client_resolves_from_user_env() {
     assert!(pending.provenanced().var().carries_user_data());
 }
 
-/// `InheritWithDefault` ships its default in the spec so the client
-/// falls back correctly when the user's env is unset (and marks it
-/// not-user-data), yet uses the user's value when present.
 #[test]
 fn daemon_ships_inherit_with_default_and_client_resolves_both_ways() {
     let env = deferring_env();
@@ -103,13 +83,11 @@ fn daemon_ships_inherit_with_default_and_client_resolves_both_ways() {
         }
     );
 
-    // User env unset → default, not user data.
     let miss = |_: &str| Err(std::env::VarError::NotPresent);
     let pending = PendingVar::from_wire(wire.clone(), &miss).unwrap();
     assert_eq!(pending.provenanced().var().value(), "UTC");
     assert!(!pending.provenanced().var().carries_user_data());
 
-    // User env set → the user's value, marked as user data.
     let hit = |name: &str| {
         if name == "TZ" {
             Ok("America/New_York".to_string())
@@ -171,18 +149,15 @@ impl PolicyHooks for ScriptedHook {
         }
     }
 
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _policy: PatchesPolicy,
+        _policy: AttachmentsPolicy,
         _items: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
-        panic!("patch hook not expected in these tests")
+    ) -> HookResult<AttachmentsPolicy> {
+        panic!("attachment hook not expected in these tests")
     }
 }
 
-/// Hook that panics on either domain. Used by tests asserting that
-/// the hook MUST NOT be reached — typically because a bypass or
-/// other short-circuit was supposed to fire first.
 struct PanicHook;
 impl PolicyHooks for PanicHook {
     fn on_var_unapproved(
@@ -192,17 +167,15 @@ impl PolicyHooks for PanicHook {
     ) -> HookResult<VarsPolicy> {
         panic!("var hook should not have been invoked")
     }
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _: PatchesPolicy,
+        _: AttachmentsPolicy,
         _: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
-        panic!("patch hook should not have been invoked")
+    ) -> HookResult<AttachmentsPolicy> {
+        panic!("attachment hook should not have been invoked")
     }
 }
 
-/// Hook that approves everything (`AllowOnce` for every item). Used
-/// when the test cares about flow rather than hook semantics.
 struct PassThroughHook;
 impl PolicyHooks for PassThroughHook {
     fn on_var_unapproved(
@@ -212,31 +185,24 @@ impl PolicyHooks for PassThroughHook {
     ) -> HookResult<VarsPolicy> {
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _: PatchesPolicy,
+        _: AttachmentsPolicy,
         items: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
+    ) -> HookResult<AttachmentsPolicy> {
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
 }
 
-/// Build a `Patch` with a single-file source rooted at a tempdir.
-fn single_file_patch(name: &str, dest: &str) -> (tempfile::TempDir, Patch) {
+fn single_file_attachment(name: &str, dest: &str) -> (tempfile::TempDir, Attachment) {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap().to_path_buf();
     let file = root.join(name);
     std::fs::write(file.as_std_path(), "x").unwrap();
-    let patch = Patch::new(file.as_str(), PatchDest::try_new(dest).unwrap());
-    (tmp, patch)
+    let attachment = Attachment::new(file.as_str(), AttachmentDest::try_new(dest).unwrap());
+    (tmp, attachment)
 }
 
-// =================================================================
-// `$LOADOUT_ROOT` anchoring
-// =================================================================
-
-/// Where a patch's `$LOADOUT_ROOT` resolves is decided per patch,
-/// from the provenance it carries — not once for the whole batch.
 mod loadout_root_anchoring {
     use super::*;
 
@@ -244,11 +210,11 @@ mod loadout_root_anchoring {
         paths::HostAbsPath::try_new("/cfg/minimal/loadouts").unwrap()
     }
 
-    fn rooted_patch(loadout: &str) -> ProvenancedPatch {
-        ProvenancedPatch::new(
-            Patch::new(
+    fn rooted_attachment(loadout: &str) -> ProvenancedAttachment {
+        ProvenancedAttachment::new(
+            Attachment::new(
                 "$LOADOUT_ROOT/conf.toml",
-                PatchDest::try_new("conf.toml").unwrap(),
+                AttachmentDest::try_new("conf.toml").unwrap(),
             ),
             Source::UserLoadout {
                 name: loadout.into(),
@@ -256,16 +222,13 @@ mod loadout_root_anchoring {
         )
     }
 
-    /// Two loadouts declaring the identical pattern resolve to
-    /// their own directories — this is what makes the reference
-    /// mean "beside *me*" rather than "in the loadouts directory".
     #[test]
-    fn each_patch_anchors_at_its_own_loadouts_subdirectory() {
+    fn each_attachment_anchors_at_its_own_loadouts_subdirectory() {
         let dir = loadouts_dir();
-        let expanded = expand_patch_sources(
-            vec![rooted_patch("dev"), rooted_patch("ops")],
+        let expanded = expand_attachment_sources(
+            vec![rooted_attachment("dev"), rooted_attachment("ops")],
             &[],
-            PatchAnchors::default().with_loadouts_dir(Some(&dir)),
+            AttachmentAnchors::default().with_loadouts_dir(Some(&dir)),
             false,
         )
         .unwrap();
@@ -279,27 +242,23 @@ mod loadout_root_anchoring {
         );
     }
 
-    /// A project's patch has no loadout to be beside, even when a
-    /// loadouts directory is in play for the same composition.
     #[test]
-    fn a_non_loadout_patch_has_no_anchor() {
-        let pp = ProvenancedPatch::new(
-            Patch::new(
+    fn a_non_loadout_attachment_has_no_anchor() {
+        let pp = ProvenancedAttachment::new(
+            Attachment::new(
                 "$LOADOUT_ROOT/conf.toml",
-                PatchDest::try_new("conf.toml").unwrap(),
+                AttachmentDest::try_new("conf.toml").unwrap(),
             ),
             project_source(),
         );
-        // let-else rather than `unwrap_err`: the Ok side isn't
-        // `Debug`, and printing an expanded patch set adds nothing
-        // to the failure message anyway.
-        let Err(err) = expand_patch_sources(
+        // let-else because the Ok side isn't `Debug`, so `unwrap_err` does not compile.
+        let Err(err) = expand_attachment_sources(
             vec![pp],
             &[],
-            PatchAnchors::default().with_loadouts_dir(Some(&loadouts_dir())),
+            AttachmentAnchors::default().with_loadouts_dir(Some(&loadouts_dir())),
             false,
         ) else {
-            panic!("a project patch must not resolve `$LOADOUT_ROOT`");
+            panic!("a project attachment must not resolve `$LOADOUT_ROOT`");
         };
         assert!(
             matches!(
@@ -312,15 +271,12 @@ mod loadout_root_anchoring {
         );
     }
 
-    /// A caller that never supplied a loadouts directory — the
-    /// daemon-response path — can't anchor a loadout patch either,
-    /// rather than guessing a directory.
     #[test]
-    fn without_a_loadouts_dir_even_a_loadout_patch_has_no_anchor() {
-        let Err(err) = expand_patch_sources(
-            vec![rooted_patch("dev")],
+    fn without_a_loadouts_dir_even_a_loadout_attachment_has_no_anchor() {
+        let Err(err) = expand_attachment_sources(
+            vec![rooted_attachment("dev")],
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
             false,
         ) else {
             panic!("no loadouts dir means no anchor to resolve against");
@@ -336,16 +292,14 @@ mod loadout_root_anchoring {
         );
     }
 
-    /// A loadout name that isn't a path component that stays put
-    /// gets no anchor: the name is joined into a path that is then
-    /// read from. `LoadoutName` already rejects these, but wire
-    /// provenance carries an unvetted string.
+    /// Wire provenance carries an unvetted loadout name, so a name that is not a plain path
+    /// component gets no anchor.
     #[test]
     fn a_name_that_is_not_a_path_component_gets_no_anchor() {
-        let Err(err) = expand_patch_sources(
-            vec![rooted_patch("..")],
+        let Err(err) = expand_attachment_sources(
+            vec![rooted_attachment("..")],
             &[],
-            PatchAnchors::default().with_loadouts_dir(Some(&loadouts_dir())),
+            AttachmentAnchors::default().with_loadouts_dir(Some(&loadouts_dir())),
             false,
         ) else {
             panic!("`..` must not be joined into an anchor path");
@@ -362,38 +316,30 @@ mod loadout_root_anchoring {
     }
 }
 
-// =================================================================
-// Project-root anchoring
-// =================================================================
-
-/// A project-declared patch with a repo-relative source is joined
-/// onto the project root so the absoluteness check passes.
 mod project_root_anchoring {
     use super::*;
 
-    /// A project patch with a relative source resolves against the
-    /// project root carried in its provenance.
     #[test]
-    fn project_patch_relative_source_anchors_at_project_root() {
-        let pp = ProvenancedPatch::new(
-            Patch::new("config/myrc", PatchDest::try_new("~/.myrc").unwrap()),
+    fn project_attachment_relative_source_anchors_at_project_root() {
+        let pp = ProvenancedAttachment::new(
+            Attachment::new("config/myrc", AttachmentDest::try_new("~/.myrc").unwrap()),
             project_source(),
         );
-        let expanded = expand_patch_sources(vec![pp], &[], PatchAnchors::default(), false).unwrap();
+        let expanded =
+            expand_attachment_sources(vec![pp], &[], AttachmentAnchors::default(), false).unwrap();
         assert_eq!(expanded[0].source.pattern(), "/repo/config/myrc");
     }
 
-    /// A loadout patch with a relative source still fails with
-    /// `NotAbsolute` — only project patches get the project-root
-    /// anchor.
     #[test]
-    fn loadout_patch_relative_source_is_still_not_absolute() {
-        let pp = ProvenancedPatch::new(
-            Patch::new("config/myrc", PatchDest::try_new("~/.myrc").unwrap()),
+    fn loadout_attachment_relative_source_is_still_not_absolute() {
+        let pp = ProvenancedAttachment::new(
+            Attachment::new("config/myrc", AttachmentDest::try_new("~/.myrc").unwrap()),
             user_source(),
         );
-        let Err(err) = expand_patch_sources(vec![pp], &[], PatchAnchors::default(), false) else {
-            panic!("a loadout patch with a relative source must fail");
+        let Err(err) =
+            expand_attachment_sources(vec![pp], &[], AttachmentAnchors::default(), false)
+        else {
+            panic!("a loadout attachment with a relative source must fail");
         };
         assert!(
             matches!(
@@ -404,25 +350,26 @@ mod project_root_anchoring {
         );
     }
 
-    /// An already-absolute project patch source is left alone.
     #[test]
-    fn project_patch_absolute_source_is_unchanged() {
-        let pp = ProvenancedPatch::new(
-            Patch::new("/etc/foo", PatchDest::try_new("~/.foo").unwrap()),
+    fn project_attachment_absolute_source_is_unchanged() {
+        let pp = ProvenancedAttachment::new(
+            Attachment::new("/etc/foo", AttachmentDest::try_new("~/.foo").unwrap()),
             project_source(),
         );
-        let expanded = expand_patch_sources(vec![pp], &[], PatchAnchors::default(), false).unwrap();
+        let expanded =
+            expand_attachment_sources(vec![pp], &[], AttachmentAnchors::default(), false).unwrap();
         assert_eq!(expanded[0].source.pattern(), "/etc/foo");
     }
 
-    /// `..` in a project-relative source is still rejected.
     #[test]
-    fn project_patch_relative_source_rejects_parent_traversal() {
-        let pp = ProvenancedPatch::new(
-            Patch::new("../escape", PatchDest::try_new("~/.escape").unwrap()),
+    fn project_attachment_relative_source_rejects_parent_traversal() {
+        let pp = ProvenancedAttachment::new(
+            Attachment::new("../escape", AttachmentDest::try_new("~/.escape").unwrap()),
             project_source(),
         );
-        let Err(err) = expand_patch_sources(vec![pp], &[], PatchAnchors::default(), false) else {
+        let Err(err) =
+            expand_attachment_sources(vec![pp], &[], AttachmentAnchors::default(), false)
+        else {
             panic!("`..` must be rejected even with a project root");
         };
         assert!(
@@ -435,24 +382,14 @@ mod project_root_anchoring {
     }
 }
 
-// =================================================================
-// Vars gating
-// =================================================================
-
 mod vars_gating {
-    /// A batch holding both a denied name and an merely-unapproved one
-    /// fails on the denial without the hook ever being consulted.
-    ///
-    /// `deny` is the emergency stop. Prompting about a neighbour first
-    /// wastes the answer — and can persist a rule to `user_policy.toml`
-    /// — for a composition that was never going to succeed. The
-    /// hook here panics if called, so the order is enforced rather
-    /// than described.
+    /// `deny` wins before any prompt. Prompting first can persist a rule to `user_policy.toml`
+    /// for a composition that fails anyway.
     #[test]
     fn a_denial_short_circuits_before_any_hook_runs() {
         use super::super::{ComposeError, gate_names};
         use crate::core::hooks::{HookResult, PolicyHooks, Unapproved};
-        use crate::core::policy::{PatchesPolicy, VarsPolicy};
+        use crate::core::policy::{AttachmentsPolicy, VarsPolicy};
         use crate::core::source::Source;
 
         struct NeverAsked;
@@ -464,11 +401,11 @@ mod vars_gating {
             ) -> HookResult<VarsPolicy> {
                 panic!("a denial must stop the batch first; asked about {items:?}");
             }
-            fn on_patch_unapproved(
+            fn on_attachment_unapproved(
                 &self,
-                _p: PatchesPolicy,
+                _p: AttachmentsPolicy,
                 _i: &[Unapproved<'_, camino::Utf8Path>],
-            ) -> HookResult<PatchesPolicy> {
+            ) -> HookResult<AttachmentsPolicy> {
                 unreachable!()
             }
         }
@@ -477,7 +414,7 @@ mod vars_gating {
             path: paths::HostPath::try_new(camino::Utf8PathBuf::from("/p")).unwrap(),
         };
         let policy = VarsPolicy::empty().try_with_deny(["DENIED"]).unwrap();
-        // Sorted so the denied name is not simply first by luck.
+        // The unlisted name comes first, so a gate that prompts in input order fails here.
         let items = [("ALSO_UNLISTED", &source), ("DENIED", &source)];
 
         let err = gate_names(&items, policy, Some(&NeverAsked))
@@ -513,10 +450,6 @@ mod vars_gating {
         assert!(matches!(err, ComposeError::Denied { .. }), "got: {err:?}");
     }
 
-    /// User-origin items are still subject to `deny` — the user
-    /// is the authority for what's *in* their loadout, but a deny
-    /// rule explicitly overrides that. `PanicHook` ensures the
-    /// denial fires at Pass 1 without going through a prompt.
     #[test]
     fn user_loadout_honors_deny() {
         let policy = VarsPolicy::empty().try_with_deny(["AWS_*"]).unwrap();
@@ -529,9 +462,6 @@ mod vars_gating {
         assert!(matches!(err, ComposeError::Denied { .. }), "got: {err:?}");
     }
 
-    /// User-origin items bypass the `allow` requirement — no need
-    /// to explicitly allow what's in your own loadout — and don't
-    /// trigger a prompt. `PanicHook` proves the auto-allow path.
     #[test]
     fn user_loadout_bypasses_allow_requirement() {
         let policy = VarsPolicy::empty();
@@ -632,8 +562,6 @@ mod vars_gating {
         assert_eq!(names, ["FIRST", "MIDDLE_OK", "LAST"]);
     }
 
-    /// A non-user-origin var that the policy can't auto-decide,
-    /// fed into the hook-less path, surfaces as `HookRequired`.
     #[test]
     fn no_hook_with_unapproved_item_errors() {
         let policy = VarsPolicy::empty();
@@ -644,9 +572,6 @@ mod vars_gating {
         );
     }
 
-    /// User-origin items in the hook-less path still work: with
-    /// an empty policy, the allow step auto-passes and produces
-    /// `Decided`, so the hook is never consulted.
     #[test]
     fn no_hook_with_user_origin_succeeds() {
         let policy = VarsPolicy::empty();
@@ -655,25 +580,21 @@ mod vars_gating {
     }
 }
 
-// =================================================================
-// Patches gating
-// =================================================================
-
-mod patches_gating {
+mod attachments_gating {
     use super::*;
 
     #[test]
     fn user_origin_single_file_short_circuits() {
-        let (_tmp, patch) = single_file_patch("hello.txt", "config/hello.txt");
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty();
-        let (resolved, _) = gate_patches(
+        let (_tmp, attachment) = single_file_attachment("hello.txt", "config/hello.txt");
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty();
+        let (resolved, _) = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
         assert_eq!(resolved.len(), 1);
@@ -682,16 +603,16 @@ mod patches_gating {
 
     #[test]
     fn project_origin_goes_through_prompt() {
-        let (_tmp, patch) = single_file_patch("conf.toml", "etc/conf.toml");
-        let pp = ProvenancedPatch::new(patch, project_source());
-        let policy = PatchesPolicy::empty();
-        let (resolved, _) = gate_patches(
+        let (_tmp, attachment) = single_file_attachment("conf.toml", "etc/conf.toml");
+        let pp = ProvenancedAttachment::new(attachment, project_source());
+        let policy = AttachmentsPolicy::empty();
+        let (resolved, _) = gate_attachments(
             vec![pp],
             policy,
             Some(&PassThroughHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
         assert_eq!(resolved.len(), 1);
@@ -700,35 +621,33 @@ mod patches_gating {
 
     #[test]
     fn deny_via_policy_errors() {
-        let (_tmp, patch) = single_file_patch("secret.pem", "config/x");
-        let pp = ProvenancedPatch::new(patch, project_source());
-        let policy = PatchesPolicy::empty().with_deny(["/**/*.pem"]);
-        let err = gate_patches(
+        let (_tmp, attachment) = single_file_attachment("secret.pem", "config/x");
+        let pp = ProvenancedAttachment::new(attachment, project_source());
+        let policy = AttachmentsPolicy::empty().with_deny(["/**/*.pem"]);
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&PassThroughHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ComposeError::Denied { .. }), "got: {err:?}");
     }
 
-    /// User-origin patches are still subject to `deny` — a deny
-    /// rule overrides the user's own loadout declaration.
     #[test]
     fn user_loadout_honors_deny() {
-        let (_tmp, patch) = single_file_patch("secret.pem", "config/x");
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty().with_deny(["/**/*.pem"]);
-        let err = gate_patches(
+        let (_tmp, attachment) = single_file_attachment("secret.pem", "config/x");
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty().with_deny(["/**/*.pem"]);
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ComposeError::Denied { .. }), "got: {err:?}");
@@ -736,23 +655,21 @@ mod patches_gating {
 
     #[test]
     fn user_loadout_still_honors_ignore() {
-        let (_tmp, patch) = single_file_patch("trash.bak", "config/x");
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty().with_ignore(["/**/*.bak"]);
-        let (resolved, _) = gate_patches(
+        let (_tmp, attachment) = single_file_attachment("trash.bak", "config/x");
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty().with_ignore(["/**/*.bak"]);
+        let (resolved, _) = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
         assert!(resolved.is_empty(), "expected empty, got {resolved:?}");
     }
 
-    /// Build a [`SessionVar`] for tests where the gating step expects
-    /// a value to substitute into `$VAR` or `~/` references.
     fn home_var(value: &str) -> SessionVar {
         let resolved = ResolvedVar::resolve_with("HOME".into(), VarValue::specified(value), |_| {
             Err(std::env::VarError::NotPresent)
@@ -771,104 +688,97 @@ mod patches_gating {
         std::fs::write(root.join("skip.txt").as_std_path(), "x").unwrap();
 
         let pattern = format!("{root}/**/*.lua");
-        let patch = Patch::new(pattern, PatchDest::try_new("nvim").unwrap());
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty();
-        let (mut resolved, _) = gate_patches(
+        let attachment = Attachment::new(pattern, AttachmentDest::try_new("nvim").unwrap());
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty();
+        let (mut resolved, _) = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
-        resolved.sort_by_key(|sp| sp.patch().destination().as_str().to_owned());
+        resolved.sort_by_key(|sp| sp.attachment().destination().as_str().to_owned());
         let dests: Vec<_> = resolved
             .iter()
-            .map(|sp| sp.patch().destination().as_str())
+            .map(|sp| sp.attachment().destination().as_str())
             .collect();
         assert_eq!(dests, ["nvim/a.lua", "nvim/sub/b.lua"]);
     }
 
-    /// A patch whose walk root doesn't exist on the host is
-    /// silently dropped with a `tracing::warn!`, not surfaced as
-    /// [`ComposeError::PatchWalk`]. A user activating a loadout
-    /// that opportunistically patches something absent (e.g. a
-    /// missing dotfile tree) shouldn't have activation fail.
     #[test]
-    fn missing_patch_source_is_dropped_not_error() {
-        let patch = Patch::new(
+    fn missing_attachment_source_is_dropped_not_error() {
+        let attachment = Attachment::new(
             "/definitely/does/not/exist/*",
-            PatchDest::try_new("x").unwrap(),
+            AttachmentDest::try_new("x").unwrap(),
         );
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty();
-        let (patches, _policy) = gate_patches(
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty();
+        let (attachments, _policy) = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .expect("missing walk root should not error");
         assert!(
-            patches.is_empty(),
-            "missing source should yield no patches, got {patches:?}",
+            attachments.is_empty(),
+            "missing source should yield no attachments, got {attachments:?}",
         );
     }
 
-    /// A batch mixing missing and present patch sources keeps
-    /// the present ones through and warn-drops the missing —
-    /// one bad path doesn't sink the whole activation.
     #[test]
-    fn missing_and_present_patches_partition_cleanly() {
+    fn missing_and_present_attachments_partition_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap().to_path_buf();
         std::fs::write(root.join("real.txt").as_std_path(), "x").unwrap();
         let real_pattern = format!("{root}/real.txt");
 
-        let present = ProvenancedPatch::new(
-            Patch::new(&real_pattern, PatchDest::try_new("real.txt").unwrap()),
+        let present = ProvenancedAttachment::new(
+            Attachment::new(&real_pattern, AttachmentDest::try_new("real.txt").unwrap()),
             user_source(),
         );
-        let missing = ProvenancedPatch::new(
-            Patch::new(
+        let missing = ProvenancedAttachment::new(
+            Attachment::new(
                 "/definitely/does/not/exist/*",
-                PatchDest::try_new("m").unwrap(),
+                AttachmentDest::try_new("m").unwrap(),
             ),
             user_source(),
         );
-        let policy = PatchesPolicy::empty();
-        let (patches, _) = gate_patches(
+        let policy = AttachmentsPolicy::empty();
+        let (attachments, _) = gate_attachments(
             vec![present, missing],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .expect("mixed batch should not error");
-        let dests: Vec<&str> = patches
+        let dests: Vec<&str> = attachments
             .iter()
-            .map(|sp| sp.patch().destination().as_str())
+            .map(|sp| sp.attachment().destination().as_str())
             .collect();
         assert_eq!(dests, ["real.txt"]);
     }
 
     #[test]
     fn tilde_pattern_with_missing_home_var_errors() {
-        let patch = Patch::new("~/dotfiles/conf", PatchDest::try_new("conf").unwrap());
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty();
-        let err = gate_patches(
+        let attachment =
+            Attachment::new("~/dotfiles/conf", AttachmentDest::try_new("conf").unwrap());
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty();
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(
@@ -888,22 +798,23 @@ mod patches_gating {
         std::fs::create_dir_all(root.join("dotfiles").as_std_path()).unwrap();
         std::fs::write(root.join("dotfiles/conf").as_std_path(), "x").unwrap();
 
-        let patch = Patch::new("~/dotfiles/conf", PatchDest::try_new("conf").unwrap());
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty();
+        let attachment =
+            Attachment::new("~/dotfiles/conf", AttachmentDest::try_new("conf").unwrap());
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty();
         let vars = [home_var(root.as_str())];
-        let (resolved, _) = gate_patches(
+        let (resolved, _) = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &vars,
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
         assert_eq!(resolved.len(), 1);
         assert_eq!(
-            resolved[0].patch().host_path().as_str(),
+            resolved[0].attachment().host_path().as_str(),
             root.join("dotfiles/conf").as_str(),
         );
     }
@@ -915,22 +826,22 @@ mod patches_gating {
         std::fs::create_dir_all(root.join(".ssh").as_std_path()).unwrap();
         std::fs::write(root.join(".ssh/id_rsa").as_std_path(), "secret").unwrap();
 
-        let patch = Patch::new(
+        let attachment = Attachment::new(
             root.join(".ssh/id_rsa").as_str(),
-            PatchDest::try_new("id_rsa").unwrap(),
+            AttachmentDest::try_new("id_rsa").unwrap(),
         );
-        let pp = ProvenancedPatch::new(patch, project_source());
+        let pp = ProvenancedAttachment::new(attachment, project_source());
 
-        let policy = PatchesPolicy::empty().with_deny(["~/.ssh/**"]);
+        let policy = AttachmentsPolicy::empty().with_deny(["~/.ssh/**"]);
         let vars = [home_var(root.as_str())];
 
-        let err = gate_patches(
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&PassThroughHook),
             ComposeOptions::default(),
             &vars,
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ComposeError::Denied { .. }), "got: {err:?}");
@@ -938,16 +849,16 @@ mod patches_gating {
 
     #[test]
     fn policy_tilde_pattern_without_home_var_errors() {
-        let (_tmp, patch) = single_file_patch("conf.toml", "conf");
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty().with_deny(["~/.ssh/**"]);
-        let err = gate_patches(
+        let (_tmp, attachment) = single_file_attachment("conf.toml", "conf");
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty().with_deny(["~/.ssh/**"]);
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(
@@ -960,21 +871,19 @@ mod patches_gating {
         );
     }
 
-    /// `~someuser/…` (per-user tilde) is rejected at expansion —
-    /// only bare `~` and `~/…` are supported. Silent noop
-    /// otherwise: the pattern would be literal and never match.
+    /// Only bare `~` and `~/…` expand. `~someuser/…` would stay literal and silently never match.
     #[test]
     fn user_prefixed_tilde_is_rejected() {
-        let (_tmp, patch) = single_file_patch("conf.toml", "conf");
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty().with_deny(["~someuser/.ssh/**"]);
-        let err = gate_patches(
+        let (_tmp, attachment) = single_file_attachment("conf.toml", "conf");
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty().with_deny(["~someuser/.ssh/**"]);
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(
@@ -995,19 +904,20 @@ mod patches_gating {
         let file = root.join("hello.txt");
         std::fs::write(file.as_std_path(), "x").unwrap();
 
-        let patch = Patch::new(file.as_str(), PatchDest::try_new("hello.txt").unwrap());
-        let pp = ProvenancedPatch::new(patch, user_source());
+        let attachment =
+            Attachment::new(file.as_str(), AttachmentDest::try_new("hello.txt").unwrap());
+        let pp = ProvenancedAttachment::new(attachment, user_source());
 
-        let policy = PatchesPolicy::empty().with_allow(["~/.config/**"]);
+        let policy = AttachmentsPolicy::empty().with_allow(["~/.config/**"]);
         let vars = [home_var(root.as_str())];
 
-        let (_resolved, policy_out) = gate_patches(
+        let (_resolved, policy_out) = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &vars,
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
 
@@ -1025,11 +935,11 @@ mod patches_gating {
             ) -> HookResult<VarsPolicy> {
                 HookResult::decided(vec![ItemDecision::UseRule; items.len()])
             }
-            fn on_patch_unapproved(
+            fn on_attachment_unapproved(
                 &self,
-                policy: PatchesPolicy,
+                policy: AttachmentsPolicy,
                 items: &[Unapproved<'_, camino::Utf8Path>],
-            ) -> HookResult<PatchesPolicy> {
+            ) -> HookResult<AttachmentsPolicy> {
                 let updated = policy.with_deny(["~/*.pem"]);
                 HookResult::decided_with_policy(vec![ItemDecision::UseRule; items.len()], updated)
             }
@@ -1040,19 +950,22 @@ mod patches_gating {
         let file = root.join("secret.pem");
         std::fs::write(file.as_std_path(), "x").unwrap();
 
-        let patch = Patch::new(file.as_str(), PatchDest::try_new("secret.pem").unwrap());
-        let pp = ProvenancedPatch::new(patch, project_source());
+        let attachment = Attachment::new(
+            file.as_str(),
+            AttachmentDest::try_new("secret.pem").unwrap(),
+        );
+        let pp = ProvenancedAttachment::new(attachment, project_source());
 
-        let policy = PatchesPolicy::empty();
+        let policy = AttachmentsPolicy::empty();
         let vars = [home_var(root.as_str())];
 
-        let err = gate_patches(
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&TildeDenyAddingHook),
             ComposeOptions::default(),
             &vars,
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ComposeError::Denied { .. }), "got: {err:?}");
@@ -1069,25 +982,25 @@ mod patches_gating {
             ) -> HookResult<VarsPolicy> {
                 HookResult::decided(vec![ItemDecision::UseRule; items.len()])
             }
-            fn on_patch_unapproved(
+            fn on_attachment_unapproved(
                 &self,
-                policy: PatchesPolicy,
+                policy: AttachmentsPolicy,
                 items: &[Unapproved<'_, camino::Utf8Path>],
-            ) -> HookResult<PatchesPolicy> {
+            ) -> HookResult<AttachmentsPolicy> {
                 let updated = policy.with_deny(["$NOT_RESOLVED/*"]);
                 HookResult::decided_with_policy(vec![ItemDecision::UseRule; items.len()], updated)
             }
         }
-        let (_tmp, patch) = single_file_patch("conf.toml", "conf");
-        let pp = ProvenancedPatch::new(patch, project_source());
-        let policy = PatchesPolicy::empty();
-        let err = gate_patches(
+        let (_tmp, attachment) = single_file_attachment("conf.toml", "conf");
+        let pp = ProvenancedAttachment::new(attachment, project_source());
+        let policy = AttachmentsPolicy::empty();
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&UnknownVarHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(
@@ -1116,13 +1029,13 @@ mod patches_gating {
         let link = tmp_root.join("link");
         symlink(real.as_std_path(), link.as_std_path());
 
-        let patch = Patch::new(
+        let attachment = Attachment::new(
             format!("{link}/**/*.toml"),
-            PatchDest::try_new("etc").unwrap(),
+            AttachmentDest::try_new("etc").unwrap(),
         );
-        let pp = ProvenancedPatch::new(patch, user_source());
-        let policy = PatchesPolicy::empty();
-        let (resolved, _) = gate_patches(
+        let pp = ProvenancedAttachment::new(attachment, user_source());
+        let policy = AttachmentsPolicy::empty();
+        let (resolved, _) = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
@@ -1130,7 +1043,7 @@ mod patches_gating {
                 follow_symlinks: true,
             },
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
         assert_eq!(resolved.len(), 1);
@@ -1151,13 +1064,13 @@ mod patches_gating {
         let link_file = allowed_dir.join("secret");
         symlink(target_file.as_std_path(), link_file.as_std_path());
 
-        let patch = Patch::new(
+        let attachment = Attachment::new(
             format!("{allowed_dir}/**"),
-            PatchDest::try_new("etc").unwrap(),
+            AttachmentDest::try_new("etc").unwrap(),
         );
-        let pp = ProvenancedPatch::new(patch, project_source());
-        let policy = PatchesPolicy::empty().with_deny([format!("{denied_dir}/**")]);
-        let err = gate_patches(
+        let pp = ProvenancedAttachment::new(attachment, project_source());
+        let policy = AttachmentsPolicy::empty().with_deny([format!("{denied_dir}/**")]);
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&PassThroughHook),
@@ -1165,19 +1078,14 @@ mod patches_gating {
                 follow_symlinks: true,
             },
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ComposeError::Denied { .. }), "got: {err:?}");
     }
 
-    /// Mirror of the test above: the LINK path is denied while the
-    /// TARGET it resolves to is allowed. This is the sole live-fire
-    /// coverage of the link-path arm of the dual check at
-    /// `policy.rs` `check()` — mutation testing (Kani PR #1217
-    /// review) showed that deleting that arm passes the whole suite
-    /// AND all lattice proofs: the proofs discharge the combine
-    /// algebra, not the wiring that feeds it.
+    /// Only live-fire coverage of the link-path arm of the dual check in `policy.rs` `check()`.
+    /// The lattice proofs cover the combine algebra, not the wiring that feeds it.
     #[cfg(unix)]
     #[test]
     fn symlink_link_denied_wins_over_allowed_target() {
@@ -1193,13 +1101,13 @@ mod patches_gating {
         let link_file = denied_dir.join("route");
         symlink(target_file.as_std_path(), link_file.as_std_path());
 
-        let patch = Patch::new(
+        let attachment = Attachment::new(
             format!("{denied_dir}/**"),
-            PatchDest::try_new("etc").unwrap(),
+            AttachmentDest::try_new("etc").unwrap(),
         );
-        let pp = ProvenancedPatch::new(patch, project_source());
-        let policy = PatchesPolicy::empty().with_deny([format!("{denied_dir}/**")]);
-        let err = gate_patches(
+        let pp = ProvenancedAttachment::new(attachment, project_source());
+        let policy = AttachmentsPolicy::empty().with_deny([format!("{denied_dir}/**")]);
+        let err = gate_attachments(
             vec![pp],
             policy,
             Some(&PassThroughHook),
@@ -1207,7 +1115,7 @@ mod patches_gating {
                 follow_symlinks: true,
             },
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ComposeError::Denied { .. }), "got: {err:?}");
@@ -1220,13 +1128,13 @@ mod patches_gating {
         let canonical = std::fs::canonicalize(tmp.path()).unwrap();
         let root = Utf8Path::from_path(&canonical).unwrap().to_path_buf();
         std::fs::write(root.join("ok.txt").as_std_path(), "x").unwrap();
-        let patch = Patch::new(
+        let attachment = Attachment::new(
             format!("{root}/**/*.txt"),
-            PatchDest::try_new("etc").unwrap(),
+            AttachmentDest::try_new("etc").unwrap(),
         );
-        let pp = ProvenancedPatch::new(patch, project_source());
-        let policy = PatchesPolicy::empty().with_allow([format!("{root}/**")]);
-        let (resolved, _) = gate_patches(
+        let pp = ProvenancedAttachment::new(attachment, project_source());
+        let policy = AttachmentsPolicy::empty().with_allow([format!("{root}/**")]);
+        let (resolved, _) = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
@@ -1234,19 +1142,15 @@ mod patches_gating {
                 follow_symlinks: true,
             },
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
         assert_eq!(resolved.len(), 1);
     }
 
-    /// Regression for the macOS-style symlinked walk-root prefix
-    /// case (e.g. `/tmp` → `/private/tmp`). With
-    /// `follow_symlinks: false` — the default — canonicalization
-    /// must NOT happen, otherwise policy patterns written against
-    /// the user-visible prefix mis-match the canonical target
-    /// prefix and innocent files silently fall through to
-    /// `NeedsApproval`.
+    /// With `follow_symlinks: false`, the default, the walk root must not be canonicalized.
+    /// Otherwise policy patterns written against the user-visible prefix (macOS `/tmp` to
+    /// `/private/tmp`) miss and innocent files fall through to `NeedsApproval`.
     #[cfg(unix)]
     #[test]
     fn symlinked_prefix_in_default_mode_matches_link_form_policy() {
@@ -1258,29 +1162,25 @@ mod patches_gating {
         let link = tmp_root.join("link_dir");
         symlink(real.as_std_path(), link.as_std_path());
 
-        let patch = Patch::new(
+        let attachment = Attachment::new(
             format!("{link}/**/*.toml"),
-            PatchDest::try_new("etc").unwrap(),
+            AttachmentDest::try_new("etc").unwrap(),
         );
-        let pp = ProvenancedPatch::new(patch, project_source());
+        let pp = ProvenancedAttachment::new(attachment, project_source());
 
-        let policy = PatchesPolicy::empty().with_allow([format!("{link}/**")]);
-        let (resolved, _) = gate_patches(
+        let policy = AttachmentsPolicy::empty().with_allow([format!("{link}/**")]);
+        let (resolved, _) = gate_attachments(
             vec![pp],
             policy,
             Some(&PanicHook),
             ComposeOptions::default(),
             &[],
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
         assert_eq!(resolved.len(), 1);
     }
 }
-
-// =================================================================
-// Display snapshots
-// =================================================================
 
 mod display_snapshots {
     use super::*;
@@ -1343,8 +1243,8 @@ mod display_snapshots {
     }
 
     #[test]
-    fn conflict_patch_source_mismatch() {
-        let c = Conflict::PatchSourceMismatch {
+    fn conflict_attachment_source_mismatch() {
+        let c = Conflict::AttachmentSourceMismatch {
             dest: paths::SandboxRelPath::try_new(".config/helix/themes").unwrap(),
             disagreeing_sources: vec![
                 (
@@ -1361,11 +1261,11 @@ mod display_snapshots {
         };
         assert_eq!(
             c.to_string(),
-            "patch destination `.config/helix/themes` has conflicting sources:\n  \
+            "attachment destination `.config/helix/themes` has conflicting sources:\n  \
                  - \"/usr/share/helix/themes/nord.toml\" (from package `helix`)\n  \
                  - \"/home/u/dotfiles/themes/nord.toml\" (from user loadout `dev`)\n\
                  hint: add a pattern matching the conflicting source path(s) above \
-                 to your patch policy's ignore list to drop both, \
+                 to your attachment policy's ignore list to drop both, \
                  or remove one of the contributors",
         );
     }
@@ -1384,20 +1284,13 @@ mod display_snapshots {
                 ),
             ],
         };
-        // `#[from]` lets `?` propagate Conflict through ComposeError.
         let err: ComposeError = conflict.into();
         assert!(matches!(err, ComposeError::Conflict { .. }));
     }
 }
 
-// =================================================================
-// Merge-time conflict detection helpers
-// =================================================================
-
 mod conflict_helpers {
     use super::*;
-
-    // ---------------- check_var_mismatches ----------------
 
     #[test]
     fn vars_empty_is_ok() {
@@ -1416,7 +1309,6 @@ mod conflict_helpers {
 
     #[test]
     fn vars_same_name_same_value_ok() {
-        // Two contributors agreeing on a var is harmless.
         let items = vec![
             pv_value("EDITOR", "hx", project_source()),
             pv_value("EDITOR", "hx", user_source()),
@@ -1455,9 +1347,6 @@ mod conflict_helpers {
 
     #[test]
     fn vars_conflict_keeps_all_contributors_under_that_name() {
-        // Three contributors: two agree on "hx", one says "vim".
-        // The conflict's `disagreeing_values` lists all three so the
-        // user sees the full picture.
         let items = vec![
             pv_value(
                 "EDITOR",
@@ -1478,46 +1367,43 @@ mod conflict_helpers {
         else {
             panic!("expected VarValueMismatch");
         };
-        // Three EDITOR contributors; LANG excluded.
         assert_eq!(disagreeing_values.len(), 3);
     }
 
-    // ---------------- check_patch_mismatches ----------------
-
     #[test]
-    fn patches_distinct_dests_ok() {
+    fn attachments_distinct_dests_ok() {
         let items = vec![
             pp("/etc/foo", "config/foo", project_source()),
             pp("/etc/bar", "config/bar", user_source()),
         ];
         assert!(
-            check_patch_mismatches(
+            check_attachment_mismatches(
                 &items,
-                |p| p.patch().dest().as_sandbox_path(),
-                |p| p.patch().source(),
+                |p| p.attachment().dest().as_sandbox_path(),
+                |p| p.attachment().source(),
             )
             .is_ok()
         );
     }
 
     #[test]
-    fn patches_same_dest_same_source_ok() {
+    fn attachments_same_dest_same_source_ok() {
         let items = vec![
             pp("/etc/foo", "config/foo", project_source()),
             pp("/etc/foo", "config/foo", user_source()),
         ];
         assert!(
-            check_patch_mismatches(
+            check_attachment_mismatches(
                 &items,
-                |p| p.patch().dest().as_sandbox_path(),
-                |p| p.patch().source(),
+                |p| p.attachment().dest().as_sandbox_path(),
+                |p| p.attachment().source(),
             )
             .is_ok()
         );
     }
 
     #[test]
-    fn patches_same_dest_different_source_errors() {
+    fn attachments_same_dest_different_source_errors() {
         let items = vec![
             pp(
                 "/usr/share/nord.toml",
@@ -1532,14 +1418,14 @@ mod conflict_helpers {
                 Source::UserLoadout { name: "dev".into() },
             ),
         ];
-        let err = check_patch_mismatches(
+        let err = check_attachment_mismatches(
             &items,
-            |p| p.patch().dest().as_sandbox_path(),
-            |p| p.patch().source(),
+            |p| p.attachment().dest().as_sandbox_path(),
+            |p| p.attachment().source(),
         )
         .unwrap_err();
         match err {
-            Conflict::PatchSourceMismatch {
+            Conflict::AttachmentSourceMismatch {
                 dest,
                 disagreeing_sources,
             } => {
@@ -1550,55 +1436,44 @@ mod conflict_helpers {
         }
     }
 
-    // ---------------- check_patch_prefix_collisions ----------------
-
     #[test]
     fn prefix_collision_sibling_dests_ok() {
-        // Nothing overlaps: two files in the same dir don't
-        // collide, they just coexist under `<home>/config/`.
         let items = vec![
             pp("/etc/foo", "config/foo", project_source()),
             pp("/etc/bar", "config/bar", user_source()),
         ];
         assert!(
-            check_patch_prefix_collisions(&items, |p| p.patch().dest().as_sandbox_path()).is_ok()
+            check_attachment_prefix_collisions(&items, |p| p.attachment().dest().as_sandbox_path())
+                .is_ok()
         );
     }
 
     #[test]
     fn prefix_collision_same_dest_ok() {
-        // Exact-equal destinations are the
-        // `PatchSourceMismatch` case, not this one. This check
-        // must not fire on them regardless of whether the
-        // sources agree.
         let items = vec![
             pp("/etc/foo", "config/foo", project_source()),
             pp("/etc/foo", "config/foo", user_source()),
         ];
         assert!(
-            check_patch_prefix_collisions(&items, |p| p.patch().dest().as_sandbox_path()).is_ok()
+            check_attachment_prefix_collisions(&items, |p| p.attachment().dest().as_sandbox_path())
+                .is_ok()
         );
     }
 
     #[test]
     fn prefix_collision_shared_string_prefix_ok() {
-        // Component boundary matters: `foo` isn't a prefix of
-        // `foobar` — those are just two independent files at the
-        // same level.
         let items = vec![
             pp("/etc/foo", "foo", project_source()),
             pp("/etc/foobar", "foobar", user_source()),
         ];
         assert!(
-            check_patch_prefix_collisions(&items, |p| p.patch().dest().as_sandbox_path()).is_ok()
+            check_attachment_prefix_collisions(&items, |p| p.attachment().dest().as_sandbox_path())
+                .is_ok()
         );
     }
 
     #[test]
     fn prefix_collision_nested_dests_errors() {
-        // Concrete example: one contributor wants a file at
-        // `foo`, another wants a file at `foo/bar`. Materialize
-        // would fail on whichever ran second.
         let items = vec![
             pp("/etc/foo.txt", "foo", project_source()),
             pp(
@@ -1607,10 +1482,11 @@ mod conflict_helpers {
                 Source::UserLoadout { name: "dev".into() },
             ),
         ];
-        let err = check_patch_prefix_collisions(&items, |p| p.patch().dest().as_sandbox_path())
-            .unwrap_err();
+        let err =
+            check_attachment_prefix_collisions(&items, |p| p.attachment().dest().as_sandbox_path())
+                .unwrap_err();
         match err {
-            Conflict::PatchDestPrefixCollision {
+            Conflict::AttachmentDestPrefixCollision {
                 shorter,
                 longer,
                 contributors,
@@ -1625,9 +1501,6 @@ mod conflict_helpers {
 
     #[test]
     fn prefix_collision_input_order_independent() {
-        // The check fires whichever order the two destinations
-        // appear in the batch. Guards against a future
-        // refactor that only compares "later against earlier".
         let a = pp("/etc/foo.txt", "foo", project_source());
         let b = pp(
             "/etc/bar.txt",
@@ -1635,18 +1508,20 @@ mod conflict_helpers {
             Source::UserLoadout { name: "dev".into() },
         );
         assert!(
-            check_patch_prefix_collisions(&[a.clone(), b.clone()], |p| p
-                .patch()
+            check_attachment_prefix_collisions(&[a.clone(), b.clone()], |p| p
+                .attachment()
                 .dest()
                 .as_sandbox_path())
             .is_err()
         );
         assert!(
-            check_patch_prefix_collisions(&[b, a], |p| p.patch().dest().as_sandbox_path()).is_err()
+            check_attachment_prefix_collisions(&[b, a], |p| p
+                .attachment()
+                .dest()
+                .as_sandbox_path())
+            .is_err()
         );
     }
-
-    // ---------------- dedupe_by_name ----------------
 
     #[test]
     fn dedupe_empty_is_noop() {
@@ -1669,9 +1544,6 @@ mod conflict_helpers {
         assert_eq!(items, vec!["helix", "ripgrep", "fd"]);
     }
 
-    /// Sanity check against the real caller shape: same-named
-    /// packages from different sources collapse to the first
-    /// occurrence (source provenance comes from that entry).
     #[test]
     fn dedupe_provenanced_packages_keeps_first_source() {
         let first = ProvenancedPackage::new("helix", project_source());
@@ -1679,15 +1551,9 @@ mod conflict_helpers {
         let third = ProvenancedPackage::new("ripgrep", user_source());
         let mut items = vec![first.clone(), second, third.clone()];
         dedupe_by_name(&mut items, ProvenancedPackage::package);
-        // `second` was dropped; provenance on the surviving `helix`
-        // entry is the first contributor's.
         assert_eq!(items, vec![first, third]);
     }
 }
-
-// =================================================================
-// Contribution::merge
-// =================================================================
 
 mod merge {
     use super::*;
@@ -1707,13 +1573,13 @@ mod merge {
 
     fn contribution_with(
         vars: Vec<ProvenancedVar>,
-        patches: Vec<ProvenancedPatch>,
+        attachments: Vec<ProvenancedAttachment>,
         packages: Vec<ProvenancedPackage>,
         hooks: Vec<ProvenancedHook>,
     ) -> Contribution {
         Contribution {
             vars,
-            patches,
+            attachments,
             packages,
             lifecycle_hooks: hooks,
         }
@@ -1725,9 +1591,9 @@ mod merge {
         left.merge(Contribution::new()).unwrap();
         assert!(left.vars.is_empty(), "expected empty, got {:?}", left.vars);
         assert!(
-            left.patches.is_empty(),
+            left.attachments.is_empty(),
             "expected empty, got {:?}",
-            left.patches
+            left.attachments
         );
         assert!(
             left.packages.is_empty(),
@@ -1740,8 +1606,6 @@ mod merge {
             left.lifecycle_hooks
         );
     }
-
-    // ---------------- vars ----------------
 
     #[test]
     fn vars_distinct_names_merge_cleanly() {
@@ -1763,8 +1627,6 @@ mod merge {
 
     #[test]
     fn vars_same_name_same_value_both_kept() {
-        // Two contributors agreeing on a var is not a conflict;
-        // both entries survive (Source provenance is preserved).
         let mut left = contribution_with(
             vec![pv_value(
                 "EDITOR",
@@ -1787,9 +1649,6 @@ mod merge {
         assert_eq!(left.vars.len(), 2);
     }
 
-    /// merge is now pure aggregation: disagreeing values land
-    /// in `self.vars` and are detected later, post-gate. The
-    /// merge itself succeeds.
     #[test]
     fn vars_same_name_different_value_no_longer_errors_at_merge() {
         let mut left = contribution_with(
@@ -1818,10 +1677,8 @@ mod merge {
         assert_eq!(left.vars.len(), 2);
     }
 
-    // ---------------- patches ----------------
-
     #[test]
-    fn patches_distinct_dests_merge_cleanly() {
+    fn attachments_distinct_dests_merge_cleanly() {
         let mut left = contribution_with(
             vec![],
             vec![pp("/etc/foo", "config/foo", project_source())],
@@ -1835,14 +1692,11 @@ mod merge {
             vec![],
         );
         left.merge(right).unwrap();
-        assert_eq!(left.patches.len(), 2);
+        assert_eq!(left.attachments.len(), 2);
     }
 
-    /// Same: patches with the same dest but different sources
-    /// land in `self.patches`; conflict detection happens
-    /// later, post-gate.
     #[test]
-    fn patches_same_dest_different_source_no_longer_errors_at_merge() {
+    fn attachments_same_dest_different_source_no_longer_errors_at_merge() {
         let mut left = contribution_with(
             vec![],
             vec![pp(
@@ -1866,10 +1720,8 @@ mod merge {
             vec![],
         );
         left.merge(right).unwrap();
-        assert_eq!(left.patches.len(), 2);
+        assert_eq!(left.attachments.len(), 2);
     }
-
-    // ---------------- packages ----------------
 
     #[test]
     fn packages_dedupe_by_name_across_sides() {
@@ -1894,16 +1746,11 @@ mod merge {
             .iter()
             .map(ProvenancedPackage::package)
             .collect();
-        // helix appears once (first-occurrence wins).
         assert_eq!(names, vec!["helix", "ripgrep", "fd"]);
     }
 
-    // ---------------- hooks ----------------
-
     #[test]
     fn hooks_concatenate_unconditionally() {
-        // Two identical hook scripts are both kept — hooks are
-        // code that runs, no dedupe.
         let mut left = contribution_with(
             vec![],
             vec![],
@@ -1915,28 +1762,15 @@ mod merge {
         assert_eq!(left.lifecycle_hooks.len(), 2);
     }
 
-    // ---------------- hook ordering contract ----------------
-
-    /// The composed hook list is project-first, loadouts-after, and
-    /// the teardown view is its exact reverse.
-    ///
-    /// This is the property project maintainers depend on — set up
-    /// before any developer's personal hooks, tear down after them —
-    /// and it falls out of *how* a composition is assembled (daemon
-    /// pass-through first, client contribution appended), so nothing
-    /// but a test stops a future refactor of that assembly from
-    /// silently inverting it.
+    /// Setup order is project hooks, then loadout hooks. Teardown is the exact reverse.
     #[test]
     fn hooks_compose_project_first_and_tear_down_in_reverse() {
         use crate::wire::request::WireContribution;
 
-        // Daemon side: the project's hooks are installed first.
         let mut composition = Composition::from_daemon_passthrough(
             Vec::new(),
             vec![hook("project", project_source())],
         );
-        // Client side: the loadouts' hooks arrive already gated and
-        // are appended.
         composition
             .extend_from_wire(WireContribution {
                 lifecycle_hooks: vec![hook("loadout", user_source()).into()],
@@ -1966,9 +1800,6 @@ mod merge {
         );
     }
 
-    /// The teardown view is a pure reordering: same hooks, same
-    /// count, nothing dropped. Guards against a future
-    /// implementation that filters while reversing.
     #[test]
     fn teardown_view_is_a_pure_reversal() {
         let mut composition = Composition::from_daemon_passthrough(
@@ -1979,8 +1810,6 @@ mod merge {
                 hook("c", user_source()),
             ],
         );
-        // Touch `composition` mutably so the borrow shape matches
-        // real use, then compare the two views.
         let forward: Vec<_> = composition.lifecycle_hooks().to_vec();
         let mut reversed: Vec<_> = composition.lifecycle_hooks_teardown().cloned().collect();
         assert_eq!(reversed.len(), forward.len());
@@ -1989,20 +1818,12 @@ mod merge {
         let _ = &mut composition;
     }
 
-    // ---------------- package-supplied fs / user-data filter ----------------
-
-    /// A package may not supply patches, nor vars that carry user
-    /// data (env-inherited values). Both are dropped; a package's
-    /// static var and every non-package item survive.
     #[test]
-    fn package_supplied_patches_and_user_data_vars_are_dropped() {
+    fn package_supplied_attachments_and_user_data_vars_are_dropped() {
         let pkg_src = || Source::Package { name: "go".into() };
         let mut c = Contribution::new();
-        // Patches: one from a package (dropped), one from the project (kept).
-        c.push_patch(pp("pkg/src", "etc/pkg.conf", pkg_src()));
-        c.push_patch(pp("proj/src", "etc/proj.conf", project_source()));
-        // Vars: package env-inherited (dropped), package static (kept),
-        // project env-inherited (kept).
+        c.push_attachment(pp("pkg/src", "etc/pkg.conf", pkg_src()));
+        c.push_attachment(pp("proj/src", "etc/proj.conf", project_source()));
         c.push_var(ProvenancedVar::new(
             ResolvedVar::from_env_value("SECRET".into(), "s".into()),
             pkg_src(),
@@ -2013,14 +1834,14 @@ mod merge {
         ));
         c.push_var(pv_value("EDITOR", "hx", project_source()));
 
-        c.drop_package_supplied_patches_and_user_data_vars();
+        c.drop_package_supplied_attachments_and_user_data_vars();
 
-        // Only the project patch survives.
-        assert_eq!(c.patches().len(), 1);
-        assert!(matches!(c.patches()[0].source(), Source::Project { .. }));
+        assert_eq!(c.attachments().len(), 1);
+        assert!(matches!(
+            c.attachments()[0].source(),
+            Source::Project { .. }
+        ));
 
-        // The package's env-inherited var is gone; its static var and
-        // the project var remain.
         let names: Vec<&str> = c.vars().iter().map(|v| v.var().name()).collect();
         assert_eq!(names.len(), 2);
         assert!(
@@ -2034,40 +1855,30 @@ mod merge {
         );
     }
 
-    /// An item requested by a package *and* another source still
-    /// composes in: dropping the package's own entry leaves the
-    /// project/loadout entry (same patch dest / var name) intact,
-    /// because vars and patches are never deduped across sources.
     #[test]
     fn item_from_package_and_another_source_survives_via_the_other_source() {
         let pkg_src = || Source::Package { name: "go".into() };
         let mut c = Contribution::new();
-        // Same patch destination from a package and the project.
-        c.push_patch(pp("pkg/src", "etc/shared.conf", pkg_src()));
-        c.push_patch(pp("proj/src", "etc/shared.conf", project_source()));
-        // Same env-inherited var name from a package and a loadout.
+        c.push_attachment(pp("pkg/src", "etc/shared.conf", pkg_src()));
+        c.push_attachment(pp("proj/src", "etc/shared.conf", project_source()));
         c.push_var(ProvenancedVar::new(
             ResolvedVar::from_env_value("TOKEN".into(), "t".into()),
             pkg_src(),
         ));
         c.push_var(pv_value("TOKEN", "t", user_source()));
 
-        c.drop_package_supplied_patches_and_user_data_vars();
+        c.drop_package_supplied_attachments_and_user_data_vars();
 
-        // The shared patch destination still composes — via the project.
-        assert_eq!(c.patches().len(), 1);
-        assert!(matches!(c.patches()[0].source(), Source::Project { .. }));
-        // The shared var still composes — via the loadout.
+        assert_eq!(c.attachments().len(), 1);
+        assert!(matches!(
+            c.attachments()[0].source(),
+            Source::Project { .. }
+        ));
         assert_eq!(c.vars().len(), 1);
         assert!(matches!(c.vars()[0].source(), Source::UserLoadout { .. }));
         assert_eq!(c.vars()[0].var().name(), "TOKEN");
     }
 
-    // ---------------- pure aggregation (no conflict check) ----------------
-
-    /// Multiple disagreeing contributions across every domain are
-    /// all accumulated by merge — no error. Conflict detection
-    /// is the job of [`compose_contribution`], post-gate.
     #[test]
     fn merge_aggregates_disagreement_without_erroring() {
         let mut left = contribution_with(
@@ -2083,16 +1894,10 @@ mod merge {
             vec![hook("echo b", user_source())],
         );
         left.merge(right).unwrap();
-        // Both disagreeing values survive; conflict will surface
-        // later (post-gate) in `compose_contribution`.
         assert_eq!(left.vars.len(), 2);
-        assert_eq!(left.patches.len(), 2);
+        assert_eq!(left.attachments.len(), 2);
     }
 }
-
-// =================================================================
-// compose_contribution — post-gate conflict detection
-// =================================================================
 
 mod compose_conflicts {
     use super::*;
@@ -2107,22 +1912,19 @@ mod compose_conflicts {
         ) -> crate::core::hooks::HookResult<VarsPolicy> {
             panic!("hook should not have been invoked")
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             _: &[crate::core::hooks::Unapproved<'_, camino::Utf8Path>],
-        ) -> crate::core::hooks::HookResult<PatchesPolicy> {
+        ) -> crate::core::hooks::HookResult<AttachmentsPolicy> {
             panic!("hook should not have been invoked")
         }
     }
 
-    /// Two contributors disagreeing on the same var name surface
-    /// post-gate as `ComposeError::Conflict { VarValueMismatch }`.
     #[test]
     fn post_gate_var_disagreement_errors() {
         let mut contribution = Contribution::new();
-        // Both contributors are user-loadout origin so the gate
-        // auto-allows them; both reach the conflict check.
+        // User-loadout origin, so the gate auto-allows both and they reach the conflict check.
         contribution.push_var(pv_value(
             "EDITOR",
             "hx",
@@ -2144,7 +1946,7 @@ mod compose_conflicts {
             policy,
             Some(&PanicHooks),
             ComposeOptions::default(),
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap_err();
         assert!(
@@ -2158,10 +1960,6 @@ mod compose_conflicts {
         );
     }
 
-    /// Documented mitigation: adding the var to the `ignore`
-    /// list drops the conflicting contributors during the gate,
-    /// so the post-gate check has nothing to compare and the
-    /// composition succeeds with no `EDITOR` set.
     #[test]
     fn ignore_policy_drops_conflicting_contributors_before_check() {
         let mut contribution = Contribution::new();
@@ -2187,7 +1985,7 @@ mod compose_conflicts {
             policy,
             Some(&PanicHooks),
             ComposeOptions::default(),
-            PatchAnchors::default(),
+            AttachmentAnchors::default(),
         )
         .unwrap();
         assert!(
@@ -2200,19 +1998,13 @@ mod compose_conflicts {
     }
 }
 
-// =================================================================
-// Composition::extend_from_wire
-// =================================================================
-
 mod extend_from_wire {
     use super::*;
     use crate::wire::primitives::{
-        WireLifecycleHook, WireOrientation, WirePackageRef, WireProvenancedHook, WireResolvedPatch,
-        WireResolvedVar, WireSessionPatch, WireSessionVar, WireSource,
+        WireLifecycleHook, WireOrientation, WirePackageRef, WireProvenancedHook,
+        WireResolvedAttachment, WireResolvedVar, WireSessionAttachment, WireSessionVar, WireSource,
     };
     use crate::wire::request::WireContribution;
-
-    // ---------------- helpers ----------------
 
     fn dev_loadout() -> WireSource {
         WireSource::UserLoadout { name: "dev".into() }
@@ -2229,9 +2021,9 @@ mod extend_from_wire {
         }
     }
 
-    fn wire_patch(host: &str, dest: &str) -> WireSessionPatch {
-        WireSessionPatch {
-            patch: WireResolvedPatch {
+    fn wire_attachment(host: &str, dest: &str) -> WireSessionAttachment {
+        WireSessionAttachment {
+            attachment: WireResolvedAttachment {
                 host_path: paths::HostAbsPath::try_new(host).unwrap(),
                 destination: paths::SandboxRelPath::try_new(dest).unwrap(),
             },
@@ -2249,9 +2041,9 @@ mod extend_from_wire {
         )
     }
 
-    fn session_patch(host: &str, dest: &str, source: Source) -> SessionPatch {
-        SessionPatch {
-            patch: ResolvedPatch::new(
+    fn session_attachment(host: &str, dest: &str, source: Source) -> SessionAttachment {
+        SessionAttachment {
+            attachment: ResolvedAttachment::new(
                 paths::HostAbsPath::try_new(host).unwrap(),
                 paths::SandboxRelPath::try_new(dest).unwrap(),
             ),
@@ -2259,20 +2051,23 @@ mod extend_from_wire {
         }
     }
 
-    fn composition_with(vars: Vec<SessionVar>, patches: Vec<SessionPatch>) -> Composition {
+    fn composition_with(vars: Vec<SessionVar>, attachments: Vec<SessionAttachment>) -> Composition {
         Composition {
             vars,
-            patches,
+            attachments,
             packages: Vec::new(),
             lifecycle_hooks: Vec::new(),
             orientation: Orientation::default(),
         }
     }
 
-    fn wire_with(vars: Vec<WireSessionVar>, patches: Vec<WireSessionPatch>) -> WireContribution {
+    fn wire_with(
+        vars: Vec<WireSessionVar>,
+        attachments: Vec<WireSessionAttachment>,
+    ) -> WireContribution {
         WireContribution {
             vars,
-            patches,
+            attachments,
             requested_packages: vec![],
             lifecycle_hooks: vec![],
             orientation: WireOrientation::default(),
@@ -2280,11 +2075,6 @@ mod extend_from_wire {
         }
     }
 
-    /// A wire contribution carrying a malformed lifecycle hook (all
-    /// three callbacks empty) must error without partially extending
-    /// the [`Composition`]. The vars, patches, packages, and any
-    /// well-formed hooks in the same wire payload must not appear
-    /// in the [`Composition`] after the failed call.
     #[test]
     fn malformed_lifecycle_hook_leaves_composition_untouched() {
         let wire = WireContribution {
@@ -2296,13 +2086,11 @@ mod extend_from_wire {
                 },
                 source: WireSource::UserLoadout { name: "dev".into() },
             }],
-            patches: vec![],
+            attachments: vec![],
             requested_packages: vec![WirePackageRef {
                 name: "helix".into(),
                 source: WireSource::UserLoadout { name: "dev".into() },
             }],
-            // The empty hook fails the TryFrom<WireLifecycleHook>
-            // conversion — at least one callback must be set.
             lifecycle_hooks: vec![WireProvenancedHook {
                 hook: WireLifecycleHook::default(),
                 source: WireSource::UserLoadout { name: "dev".into() },
@@ -2321,10 +2109,6 @@ mod extend_from_wire {
         assert_eq!(after, before, "Composition mutated despite error");
     }
 
-    // ---------------- cross-process conflict detection ----------------
-
-    /// Daemon-side `EDITOR=hx` meets a wire `EDITOR=hx` from the
-    /// client. Same value → no conflict; both entries survive.
     #[test]
     fn same_var_same_value_across_boundary_keeps_both() {
         let mut composition = composition_with(
@@ -2342,14 +2126,11 @@ mod extend_from_wire {
         assert_eq!(composition.vars.len(), 2);
     }
 
-    /// Patch-side parity for `same_var_same_value_across_boundary_keeps_both`:
-    /// same dest + same `host_path` on both sides → no conflict,
-    /// both entries survive.
     #[test]
-    fn same_patch_same_source_across_boundary_keeps_both() {
+    fn same_attachment_same_source_across_boundary_keeps_both() {
         let mut composition = composition_with(
             vec![],
-            vec![session_patch(
+            vec![session_attachment(
                 "/usr/share/nord.toml",
                 "config/themes",
                 Source::Package {
@@ -2359,16 +2140,12 @@ mod extend_from_wire {
         );
         let wire = wire_with(
             vec![],
-            vec![wire_patch("/usr/share/nord.toml", "config/themes")],
+            vec![wire_attachment("/usr/share/nord.toml", "config/themes")],
         );
         composition.extend_from_wire(wire).unwrap();
-        assert_eq!(composition.patches.len(), 2);
+        assert_eq!(composition.attachments.len(), 2);
     }
 
-    /// A `WireContribution` carrying two vars with the same name
-    /// and different values trips the conflict check even with no
-    /// daemon-side contribution. The check runs over the chained
-    /// iterator, so wire-vs-wire disagreement is caught.
     #[test]
     fn wire_self_var_conflict_is_caught() {
         let mut composition = Composition::default();
@@ -2390,8 +2167,6 @@ mod extend_from_wire {
         assert_eq!(composition, snapshot);
     }
 
-    /// Daemon `EDITOR=hx` vs wire `EDITOR=vim` → `Conflict::VarValueMismatch`,
-    /// wrapped in `ComposeError::Conflict`.
     #[test]
     fn var_value_mismatch_across_boundary_errors_atomically() {
         let mut composition = composition_with(
@@ -2405,11 +2180,9 @@ mod extend_from_wire {
             vec![],
         );
         let snapshot = composition.clone();
-        // Wire also carries a hook + package that would normally
-        // land — none of them should appear after the failed call.
         let wire = WireContribution {
             vars: vec![wire_var("EDITOR", "vim")],
-            patches: vec![],
+            attachments: vec![],
             requested_packages: vec![WirePackageRef {
                 name: "ripgrep".into(),
                 source: dev_loadout(),
@@ -2428,15 +2201,11 @@ mod extend_from_wire {
             ),
             "got: {err:?}",
         );
-        // No partial mutation: vars, packages, hooks all unchanged.
         assert_eq!(composition, snapshot);
     }
 
-    /// Patch dest collision across the boundary → `Conflict::PatchSourceMismatch`.
-    /// Var check passes but patch check fails — vars must NOT have
-    /// been pre-extended.
     #[test]
-    fn patch_source_mismatch_after_var_check_passes_still_atomic() {
+    fn attachment_source_mismatch_after_var_check_passes_still_atomic() {
         let mut composition = composition_with(
             vec![session_var(
                 "EDITOR",
@@ -2445,7 +2214,7 @@ mod extend_from_wire {
                     name: "helix".into(),
                 },
             )],
-            vec![session_patch(
+            vec![session_attachment(
                 "/usr/share/nord.toml",
                 "config/themes",
                 Source::Package {
@@ -2455,32 +2224,27 @@ mod extend_from_wire {
         );
         let snapshot = composition.clone();
         let wire = wire_with(
-            // Distinct name → var check passes.
             vec![wire_var("LANG", "C")],
-            // Same dest, different host_path → patch check fails.
-            vec![wire_patch("/home/u/nord.toml", "config/themes")],
+            vec![wire_attachment("/home/u/nord.toml", "config/themes")],
         );
         let err = composition.extend_from_wire(wire).unwrap_err();
         assert!(
             matches!(
                 err,
                 ComposeError::Conflict {
-                    source: Conflict::PatchSourceMismatch { .. }
+                    source: Conflict::AttachmentSourceMismatch { .. }
                 }
             ),
             "got: {err:?}",
         );
-        // Crucially: vars were NOT pre-extended despite passing
-        // their own check.
         assert_eq!(composition, snapshot);
     }
 
-    /// Same package on both sides → one entry post-merge.
     #[test]
     fn packages_dedupe_across_boundary() {
         let mut composition = Composition {
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             packages: vec![ProvenancedPackage::new(
                 "helix",
                 Source::Package {
@@ -2492,7 +2256,7 @@ mod extend_from_wire {
         };
         let wire = WireContribution {
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             requested_packages: vec![
                 WirePackageRef {
                     name: "helix".into(),
@@ -2513,7 +2277,6 @@ mod extend_from_wire {
             .iter()
             .map(ProvenancedPackage::package)
             .collect();
-        // helix appears once (daemon side wins); ripgrep added.
         assert_eq!(names, vec!["helix", "ripgrep"]);
     }
 }
