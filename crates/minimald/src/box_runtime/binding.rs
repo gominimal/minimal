@@ -25,13 +25,13 @@ pub(crate) const SHELL_EXIT_DELETE_CLEAN: &str =
 pub(crate) const SHELL_EXIT_DELETE: &str = "Delete, all in-session files permanently deleted";
 
 /// The shell-exit prompt's Delete item for a box that holds work the prompt
-/// lists and cannot save, such as commits that no remote has (#4309). It
+/// lists and cannot save, such as commits that no remote has. It
 /// opens [`SHELL_EXIT_CONFIRM_LOSING`], as `min box rm` refuses such a box
 /// unless `--force` is given.
 pub(crate) const SHELL_EXIT_DELETE_LOSING: &str = "Delete, losing the work listed above";
 
 /// The shell-exit prompt's Delete item for a box whose files could not be
-/// checked (#4309). It opens [`SHELL_EXIT_CONFIRM_UNCHECKED`].
+/// checked. It opens [`SHELL_EXIT_CONFIRM_UNCHECKED`].
 pub(crate) const SHELL_EXIT_DELETE_UNCHECKED: &str = "Delete, although work in it may be lost";
 
 /// The question a [`SHELL_EXIT_DELETE_LOSING`] choice asks before it
@@ -159,10 +159,10 @@ impl MainloopExitReason {
     }
 
     /// The exit status a binding sends its client, where an entrypoint
-    /// that returned `ends_box` when the box ends with it (BOX-038). That
+    /// that returned `ends_box` when the box ends with it. That
     /// end is the caller's, but it is not a detach: the client is told
     /// with [`minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS`], since
-    /// the record that says so can come after the attach ends (#4278).
+    /// the record that says so can come after the attach ends.
     pub(super) fn attach_exit_status(&self, ends_box: bool) -> u32 {
         match self {
             Self::ProcessExited if ends_box => minimald_rpc::ATTACH_ENTRYPOINT_ENDED_EXIT_STATUS,
@@ -1116,14 +1116,14 @@ impl Binding {
         let _ = w.write_all(b"\r\n").await;
 
         // Lead with what a "delete" would lose, read as `min box rm` reads
-        // it (#4309): changed files and commits that no remote has. A box
+        // it: changed files and commits that no remote has. A box
         // with no baseline, or whose check failed, is treated as holding
         // work, as `min box rm` refuses it.
         let at_risk = match delta {
             Some(delta) => delta.at_risk().await,
             None => minimald_rpc::SessionDeltaResponse::Unavailable,
         };
-        // A registered box's host-side row ends with its shell (NET-138); the
+        // A registered box's host-side row ends with its shell; the
         // client resumes it before the next attach or exec, so the Keep item
         // says the registration comes back rather than that nothing does.
         let keep_item = if holds_host_row {
@@ -1207,7 +1207,7 @@ impl Binding {
                     ExitChoice::Delete => break true,
                     // A box with work this prompt cannot save asks again,
                     // with keeping it first: Enter keeps, and only an
-                    // explicit yes deletes (#4309).
+                    // explicit yes deletes.
                     ExitChoice::ConfirmThenDelete(question) => {
                         let confirm =
                             async_dialog::Select::new()
@@ -1277,7 +1277,7 @@ pub(super) struct ExitPromptPlan {
     pub(super) items: Vec<(String, ExitChoice)>,
 }
 
-/// The shell-exit prompt for box `name`, whose work reads `at_risk` (#4309).
+/// The shell-exit prompt for box `name`, whose work reads `at_risk`.
 /// A box that holds nothing a removal deletes says so, and its Delete says
 /// nothing is lost. A box with changed files lists them and offers to save
 /// them to `archive_dest` first. A box that holds commits that no remote

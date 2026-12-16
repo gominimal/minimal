@@ -3165,7 +3165,7 @@ impl HangupStop {
             }
             // A container that cannot be pinned could not be signalled
             // safely once its helper hangs up, so it is refused, as a stop
-            // of the box refuses it (BOX-013), with the same words.
+            // of the box refuses it, with the same words.
             let container = crate::box_runtime::pin_task_container(supervisor).map_err(|e| {
                 std::io::Error::other(crate::box_runtime::TaskContainerRefused::Unpinned(e))
             })?;

@@ -6977,7 +6977,7 @@ async fn shell_exit_keep_item_names_the_restored_registration_for_a_registered_b
     );
 }
 
-/// #4309: the shell-exit prompt names what a delete loses, read as
+/// The shell-exit prompt names what a delete loses, read as
 /// `min box rm` reads it. A box that holds nothing says so. A box with
 /// changed files lists them and offers to save them. A box with commits
 /// that no remote has lists them, never says nothing is lost, offers no
@@ -7229,7 +7229,7 @@ async fn the_shell_exit_prompt_keeps_a_box_whose_only_work_is_a_commit() {
     );
 }
 
-/// BEP-007: a grant's sealed value is placed in the grant's environment
+/// A grant's sealed value is placed in the grant's environment
 /// variable, over any value the session's environment held there, and is
 /// the only value the variable holds: in the published per-attach files the
 /// shell re-reads before every command, and in what the host runs in the
@@ -9234,7 +9234,7 @@ async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
     );
 }
 
-/// BOX-155: the box's output is in its log from the start, with no client
+/// The box's output is in its log from the start, with no client
 /// attached. An attached client reads the same output as a second reader,
 /// and after the client drops, the log holds what came before, during and
 /// after the attach.

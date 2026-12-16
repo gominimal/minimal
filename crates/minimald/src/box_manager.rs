@@ -3764,7 +3764,7 @@ impl BoxManagerHandle {
             .ok_or_else(unknown)?;
         match record.state() {
             Ok(boxes::core::record::RecordState::Running) => {}
-            // #4279: the create is still in flight, and its client finishes
+            // The create is still in flight, and its client finishes
             // it. A stop here would leave that create to bring the box up.
             Ok(
                 state @ (boxes::core::record::RecordState::Pending
@@ -3781,7 +3781,7 @@ impl BoxManagerHandle {
                 ));
             }
             // The box already exited: the stop answers that, as a stop that
-            // the entrypoint's return beat does (BOX-038), and `min box
+            // the entrypoint's return beat does, and `min box
             // stop` says the box was already stopped. A stopped box stays a
             // refusal: the CLI reads that state before it stops.
             Ok(state @ boxes::core::record::RecordState::Exited(_)) => {
@@ -6337,7 +6337,7 @@ impl BoxManager {
 }
 
 /// How long a prune waits for the check of one box's work: the bound
-/// `min box rm` gives the same check (gominimal/minimal#4276).
+/// `min box rm` gives the same check.
 const PRUNE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// How long a forced reap waits for a resume in flight to end.

@@ -57,7 +57,7 @@ pub(crate) struct DeltaSource {
 
 impl DeltaSource {
     /// What removing the box would lose, read as `min box rm` reads a box
-    /// that is not running (#4309): the files that changed since the box
+    /// that is not running: the files that changed since the box
     /// started, and the commits made in it that no remote has, through
     /// [`assess_baseline_first`]. Every answer but a clean one is work that
     /// a removal deletes, an answer that could not be read included.
@@ -2272,7 +2272,7 @@ mod tests {
     }
 
     /// A submodule at a path with a space is found, in use and covered,
-    /// beside a tracked file whose name holds a newline (#4179).
+    /// beside a tracked file whose name holds a newline.
     #[tokio::test]
     async fn a_submodule_at_a_path_with_a_space_is_found() {
         let Some(dir) = repo() else {
@@ -2437,7 +2437,7 @@ mod tests {
 
     /// A filter driver the box's config names, through `.gitattributes` and
     /// through a config file the repository includes, never runs when git
-    /// reads the status of a changed file (#4179).
+    /// reads the status of a changed file.
     #[tokio::test]
     async fn git_status_runs_no_filter_driver_the_box_names() {
         use std::os::unix::fs::PermissionsExt as _;

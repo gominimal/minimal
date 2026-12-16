@@ -39,8 +39,8 @@ pub(super) enum Message {
     /// sender.
     HoldOutputForRun(oneshot::Sender<()>),
 
-    /// Ask the attached human whether the box may publish `port` at runtime
-    /// (NET-045): the box's `dynamic_ingress` is `ask`, so the bound client
+    /// Ask the attached human whether the box may publish `port` at runtime:
+    /// the box's `dynamic_ingress` is `ask`, so the bound client
     /// decides. Answered with the answer the human gave, or `None` when
     /// nobody is attached — a box outlives its client, and an unanswered ask
     /// is a refusal, never a publish.

@@ -5793,7 +5793,7 @@ async fn stop_of_an_exited_box_answers_that_it_already_exited() {
     );
 }
 
-/// BOX-013, BOX-038: a stop reads the box as running, and the entrypoint
+/// A stop reads the box as running, and the entrypoint
 /// returns before the stop reaches the box's actor. The daemon ends the box
 /// as `exited` with the code, and the stop answers that the box already
 /// exited, with that code. The stop writes no second ending: the record
@@ -9069,7 +9069,7 @@ async fn box_process_cannot_write_name_origin_project_name_or_entry() {
     assert_eq!(record.entry.as_deref(), Some("lint"));
 }
 
-/// #4279: a stop of a box whose create is still in flight is refused at
+/// A stop of a box whose create is still in flight is refused at
 /// each stage of the create, and leaves the create to finish: while the
 /// record is `pending`, while it is `materializing`, and while its
 /// finalize is queued on the box. The refusal says the box is still being

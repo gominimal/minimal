@@ -2062,7 +2062,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     }
                     Message::TakeEntrypointIo(reply) => self.answer_take_entrypoint_io(reply),
                     Message::HoldOutputForRun(reply) => self.answer_hold_for_run(reply),
-                    // NET-045: forward the ask to the attached client, whose
+                    // Forward the ask to the attached client, whose
                     // binding renders the exit prompt's own dialog. Nobody
                     // attached — no binding, or one whose mailbox is wedged —
                     // answers `None` so the session refuses with the typed
