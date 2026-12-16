@@ -651,8 +651,8 @@ mod tests {
     #[test]
     fn split_user_host_dir_design_names_every_socket_owner_of_fixed_list() {
         let _g = UDS_ENV_LOCK.lock().unwrap();
-        let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/design/2026-10-25-split-user-vmm-provider-dir.md");
+        let doc_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/socket-ownership.md");
         let doc = std::fs::read_to_string(&doc_path)
             .unwrap_or_else(|e| panic!("reading {}: {e}", doc_path.display()));
 
