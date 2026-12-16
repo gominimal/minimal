@@ -24,8 +24,6 @@ impl<'a> Runnable for SubsetBuild<'a> {
         };
         let out = opts.cache.write_dir(&subset_hash).unwrap();
 
-        // Collect the set of files which should be copied from the upstream build
-        // to the subset.
         let mut files: Vec<_> = self
             .subset
             .outputs
@@ -44,7 +42,6 @@ impl<'a> Runnable for SubsetBuild<'a> {
         files.sort();
         files.dedup();
 
-        // Copy all matched files into the under-construction subset
         let out_base = out.path();
         for file in files.into_iter() {
             let trimmed = file.strip_prefix(&build_dir).unwrap();
@@ -73,7 +70,6 @@ mod tests {
         let tmp_dir = TempDir::new().unwrap();
         let cache = Cache::at_dir(tmp_dir.path()).unwrap();
 
-        // Make a fake upstream build.
         let dg = Graph::new()
             .ingest(
                 Layer::new_for_test(
@@ -96,7 +92,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        // Write some files into a cache entry to fake existence of a completed build of it.
         let build_hash = dg.spec_hash(dg.by_name("fake build").unwrap());
         let build_files_dir = cache.write_dir(&build_hash).unwrap();
         for letter in &["a", "b", "c"] {
@@ -113,7 +108,6 @@ mod tests {
             })
             .unwrap();
 
-        // Make + run a subset with just outputs a and c.
         let mut sb = SubsetBuild {
             subset: &SubsetInput {
                 from: *dg.by_name("fake build").unwrap(),
@@ -144,7 +138,6 @@ mod tests {
             })
             .unwrap();
 
-        // Check that only a and c were present.
         let out_dir = cache.read_dir(&dg.subset_hash(sb.subset)).unwrap();
         assert!(out_dir.path().join("a").exists());
         assert!(!out_dir.path().join("b").exists());

@@ -1,58 +1,30 @@
-//! The `[patches]` gate for the tasks `mip` runs by name (inbox#1128).
+//! The `[patches]` gate for the tasks `mip` runs by name.
 //!
-//! A task's `patch.dir` and `patch.file` entries come from the project's
-//! `minimal.toml`, which is untrusted input: an entry can name any host path
-//! the invoking user can read, and the task's sandbox binds it in. `min`
-//! judges a project's patches against the user's `[patches]` policy in
-//! `user_policy.toml`. This module judges a task's entries against the same
-//! file, with the same precedence, before the sandbox is built.
+//! A task's `attachments.dir` and `attachments.file` entries come from the project's `minimal.toml`, which is
+//! untrusted input. [`UserPolicyGate`] judges them against the user's `[patches]` policy in
+//! `user_policy.toml`, with the precedence `min` uses, before the sandbox is built. It lives here
+//! and not in `mctx` because its types are in `boxes`, which the build-plane facade may not
+//! depend on.
 //!
-//! [`UserPolicyGate`] is the gate. `mip` builds every context with
-//! [`mctx::TaskPatchPolicy::Gated`] holding one (see `base_config`), and
-//! both ways a task is run by name in a [`mctx::Context`] reach it through
-//! [`mctx::gate_task_patches`], the hook in `mctx`: `mip run <task>` on the
-//! host, and a nested `run <task>` that a sandbox sends over its
-//! `/run/minenv_sock` channel (the in-sandbox `min run <task>` helper). The
-//! policy lives here, not in `mctx`, because its types are in `boxes`, a
-//! session-plane crate the build-plane facade may not depend on.
+//! Each entry is decided as one path, since the sandbox binds it whole. The declared path and,
+//! when a symlink resolves it elsewhere, the resolved path must both pass, and the stricter
+//! decision wins. For a directory, a bounded probe of what it holds denies the entry when a `deny`
+//! matches a contained path. The probe runs only when some `deny` pattern can reach inside the
+//! directory and the entry would be mounted, and a tree it cannot read whole is refused.
 //!
-//! Each entry is decided as one path, since the sandbox binds it whole:
+//! The gate judges the entries as they are on disk when it runs, and `Context::make_env` binds
+//! them afterwards from the declared path. Nothing is checked again in between: a symlink swapped
+//! in for an entry, or a path created inside a directory entry, after the check goes unseen. Only
+//! someone who can write the entry or its parent directory can do that, which includes a sandbox
+//! given a read-write mount of it. Binding the resolved path would close the symlink half, but no
+//! check before the mount closes the other, because a bind mount shows the directory live.
 //!
-//! - The declared path (`~/` expanded against the invoking user's home, the
-//!   home the sandbox mounts it from) and, when it resolves somewhere else on
-//!   this machine through a symlink, the resolved path. Both must pass, and
-//!   the stricter decision wins, so a symlink cannot carry an entry past a
-//!   deny on its target or onto a target no rule allows.
-//! - For a directory, a probe of what it holds: a `deny` that matches a
-//!   contained path denies the entry, since the mount would expose it. The
-//!   probe runs only when some `deny` pattern can reach inside the directory
-//!   and the entry would otherwise be mounted (an ignored entry exposes
-//!   nothing, so it is not probed), and it is bounded: a tree it cannot read
-//!   whole is refused, not mounted. A symlink the directory holds that
-//!   resolves inside the directory is followed, and what it leads to is
-//!   judged under the link's name too, since the mount exposes it there.
+//! A denied entry refuses the run. An ignored entry is dropped from the sandbox, and the caller
+//! says so. An entry no rule decides refuses the run with the `[patches] allow` snippet that would
+//! approve it, since `mip` has no prompt.
 //!
-//! The gate judges the entries as they are on disk when it runs, and
-//! `Context::make_env` binds them afterwards, from the declared path. Nothing
-//! is checked again in between or later: a symlink swapped in for an entry
-//! after the check is followed by the bind, and a path created inside a
-//! directory entry after the check is visible through the mount. Only
-//! someone who can write the entry's parent directory, or the directory
-//! itself, can do that: the user, a process running as the user, or a
-//! sandbox the user gave a read-write mount of that directory (whose nested
-//! `run <task>` is gated here as well). Binding the path the gate resolved
-//! would close the first half; nothing checked before the mount closes the
-//! second, since a bind mount shows the directory live.
-//!
-//! A denied entry refuses the run (`policy denied ...`). An ignored entry is
-//! dropped from the sandbox, and the caller says so. An entry no rule decides
-//! needs approval, and `mip` has no prompt, so the run is refused with the
-//! `[patches] allow` snippet that would approve it, as `min` does when it
-//! cannot prompt.
-//!
-//! Package-declared mappings (`env_dir_mappings` / `env_file_mappings`) are
-//! not judged here: they join the task's patches inside `Env::build`, from
-//! the package set, and are a separate issue.
+//! Package-declared mappings (`env_dir_mappings` / `env_file_mappings`) are not judged here. They
+//! join the task's attachments inside `Env::build`.
 
 use std::path::{Path, PathBuf};
 
@@ -60,39 +32,31 @@ use anyhow::{Context as _, anyhow};
 use boxes::core::compose::ComposeError;
 use boxes::core::decision::{CheckOutcome, Decision};
 use boxes::core::expansion::VarLookup;
-use boxes::core::policy::{ExpandedPatchesPolicy, PatchesPolicy, UserPolicy};
+use boxes::core::policy::{AttachmentsPolicy, ExpandedAttachmentsPolicy, UserPolicy};
 use boxes::core::source::{Provenanced, Source};
 use camino::{Utf8Path, Utf8PathBuf};
-use mctx::{Context, Error, GatedTask, PatchHome, TaskPatchGate};
+use mctx::{AttachmentHome, Context, Error, GatedTask, TaskAttachmentGate};
 
-/// The most entries a directory's deny probe walks before it refuses the
-/// entry rather than mount a tree it has not checked whole.
+/// The most entries a directory's deny probe walks before it refuses the entry.
 pub(crate) const DIR_PROBE_LIMIT: usize = 10_000;
 
-/// The `[patches]` gate `mip` runs a named task's patches through
-/// (inbox#1128), behind [`mctx::TaskPatchGate`].
-///
-/// Judges the `patch.dir` / `patch.file` entries a task declares against the
-/// user policy, and returns the task with only the entries the sandbox may
-/// mount. `~/` expands against [`PatchHome::Ambient`], the home both callers
-/// hand to `Context::make_env`.
+/// Judges the `attachments.dir` / `attachments.file` entries a task declares against the user policy, and
+/// returns the task with only the entries the sandbox may mount. `~/` expands against
+/// [`AttachmentHome::Ambient`], the home both callers hand to `Context::make_env`.
 #[derive(Debug)]
 pub struct UserPolicyGate {
     /// The policy file; `None` for the user's own
     /// `<config>/minimal/user_policy.toml`, resolved only when a task has
-    /// patches.
+    /// attachments.
     policy_file: Option<PathBuf>,
 }
 
 impl UserPolicyGate {
-    /// Judge against the `[patches]` section of the user's
-    /// `<config>/minimal/user_policy.toml`, the file `min` reads.
     #[must_use]
     pub fn user() -> Self {
         Self { policy_file: None }
     }
 
-    /// Judge against the policy in `policy_file`.
     #[cfg(test)]
     #[must_use]
     pub fn at(policy_file: PathBuf) -> Self {
@@ -102,23 +66,14 @@ impl UserPolicyGate {
     }
 }
 
-impl TaskPatchGate for UserPolicyGate {
-    /// # Errors
-    ///
-    /// - `policy denied ...` when a `deny` rule matches an entry, its
-    ///   resolved path, or a path a directory entry holds.
-    /// - A refusal carrying the `[patches] allow` snippet when an entry is
-    ///   undecided: there is no prompt.
-    /// - The policy file cannot be found, read or parsed; a pattern in it
-    ///   does not expand; a directory's contents cannot be checked whole; or
-    ///   a path cannot be resolved.
+impl TaskAttachmentGate for UserPolicyGate {
     fn gate(
         &self,
         ctx: &Context,
         task_name: &str,
         mut task: mfile::Task,
     ) -> Result<GatedTask, Error> {
-        if task.patch.dir.is_empty() && task.patch.file.is_empty() {
+        if task.attachment.dir.is_empty() && task.attachment.file.is_empty() {
             return Ok(GatedTask {
                 task,
                 ignored: Vec::new(),
@@ -130,27 +85,26 @@ impl TaskPatchGate for UserPolicyGate {
         };
         let policy = boxes::core::policy::read_user_policy_or_default(&policy_path)
             .map_err(|e| Error::Other(anyhow!("{e}")))?;
-        let (kept, ignored) = judge_task_patches(
+        let (kept, ignored) = judge_task_attachments(
             task_name,
-            &task.patch,
+            &task.attachment,
             &policy,
             &policy_path,
             ctx.repo_dir()?,
-            PatchHome::Ambient.resolve().as_deref(),
+            AttachmentHome::Ambient.resolve().as_deref(),
             &ProcessEnv::current(),
         )
         .map_err(Error::Other)?;
         // judged as the entries are now; the module docs say what can change
         // before `make_env` binds them
-        task.patch = kept;
+        task.attachment = kept;
         Ok(GatedTask { task, ignored })
     }
 }
 
-/// What the policy says about one path. Ordered by strictness, so the
-/// combined decision over several paths is their [`Ord::max`]: `Denied` >
-/// `Ignored` > `NeedsApproval` > `Allowed`, the precedence `min`'s patch
-/// gate combines a link and its target with.
+/// What the policy says about one path. Ordered by strictness, so the combined decision over
+/// several paths is their [`Ord::max`], the precedence `min`'s attachment gate combines a link and its
+/// target with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Verdict {
     Allowed,
@@ -159,8 +113,7 @@ enum Verdict {
     Denied,
 }
 
-/// The provenance the policy check reads. Every entry gated here is the
-/// project's, so the allow step applies to all of them.
+/// Every entry gated here is the project's, so the allow step applies to all of them.
 struct Entry<'a> {
     source: &'a Source,
 }
@@ -177,9 +130,8 @@ impl Provenanced for Entry<'_> {
 struct ProcessEnv(Vec<(String, String)>);
 
 impl ProcessEnv {
-    /// This process's environment. A variable whose name or value is not
-    /// UTF-8 is left out, so a pattern naming it fails to expand and the
-    /// run is refused.
+    /// A variable whose name or value is not UTF-8 is left out, so a pattern naming it fails to
+    /// expand and the run is refused.
     fn current() -> Self {
         Self(
             std::env::vars_os()
@@ -208,13 +160,8 @@ impl VarLookup for ProcessEnv {
     }
 }
 
-/// `<config>/minimal/user_policy.toml`, the file `min` reads its policy
-/// from (without `min`'s `--config-dir` override, which `mip` does not have).
-///
-/// # Errors
-///
-/// When there is no config directory to name: `XDG_CONFIG_HOME` is not an
-/// absolute path and there is no home directory.
+/// `<config>/minimal/user_policy.toml`, the file `min` reads its policy from. `mip` has no
+/// `--config-dir` override.
 fn user_policy_path() -> anyhow::Result<PathBuf> {
     // the one resolution `paths` makes, without its panics: `None` when no
     // config directory can be named at all
@@ -222,45 +169,32 @@ fn user_policy_path() -> anyhow::Result<PathBuf> {
         .map(|dir| dir.join("user_policy.toml"))
         .ok_or_else(|| {
             anyhow!(
-                "cannot find user_policy.toml to check this task's patches against: \
+                "cannot find user_policy.toml to check this task's attachments against: \
                  XDG_CONFIG_HOME is not set to an absolute path and there is no home directory \
                  whose path is valid UTF-8"
             )
         })
 }
 
-/// Judge `patches`, the entries task `task_name` declares, against `policy`
-/// (read from `policy_path`, which the refusal names). Returns the entries
-/// the sandbox may mount, every allowed one, and the declared form of each
-/// entry an `ignore` rule dropped.
-///
-/// `project_root` is the project the entries come from, named in a denial.
-/// `home` is what `~/` expands to, the home the sandbox mounts them from.
-///
-/// # Errors
-///
-/// - `policy denied ...` when a `deny` rule matches an entry, its resolved
-///   path, or a path a directory entry holds. The first denial is returned,
-///   before any undecided entry is reported.
-/// - A refusal carrying the `[patches] allow` snippet when an entry is
-///   undecided: there is no prompt.
-/// - A directory entry whose contents cannot be checked whole, a path that
-///   cannot be resolved, or a policy pattern that does not expand.
-fn judge_task_patches(
+/// Judges `attachments`, the entries task `task_name` declares, against `policy`, read from
+/// `policy_path`. Returns the entries the sandbox may mount and the declared form of each entry an
+/// `ignore` rule dropped. `home` is what `~/` expands to. The first denial is returned, before any
+/// undecided entry is reported.
+fn judge_task_attachments(
     task_name: &str,
-    patches: &mfile::EnvPatches,
+    attachments: &mfile::EnvAttachments,
     policy: &UserPolicy,
     policy_path: &Path,
     project_root: &Path,
     home: Option<&Path>,
     vars: &ProcessEnv,
-) -> anyhow::Result<(mfile::EnvPatches, Vec<String>)> {
-    if patches.dir.is_empty() && patches.file.is_empty() {
-        return Ok((patches.clone(), Vec::new()));
+) -> anyhow::Result<(mfile::EnvAttachments, Vec<String>)> {
+    if attachments.dir.is_empty() && attachments.file.is_empty() {
+        return Ok((attachments.clone(), Vec::new()));
     }
     let home_str = home.and_then(Path::to_str);
     let expanded = policy
-        .patches()
+        .attachments()
         .expand_with(vars, home_str)
         .map_err(|e| anyhow!("`[patches]` in {}: {e}", policy_path.display()))?;
     let root = Utf8PathBuf::from_path_buf(project_root.to_path_buf())
@@ -269,21 +203,23 @@ fn judge_task_patches(
         path: paths::HostPath::try_new(root).context("invalid project directory")?,
     };
 
-    let mut kept = mfile::EnvPatches::default();
+    let mut kept = mfile::EnvAttachments::default();
     let mut ignored: Vec<String> = Vec::new();
     let mut undecided: Vec<String> = Vec::new();
-    for (is_file, entries) in [(false, &patches.dir), (true, &patches.file)] {
+    for (is_file, entries) in [(false, &attachments.dir), (true, &attachments.file)] {
         for (declared, setting) in entries {
-            let kind = if is_file { "patch.file" } else { "patch.dir" };
-            let at = mfile::EnvPatches::expand_home(declared, home)
+            let kind = if is_file {
+                "attachments.file"
+            } else {
+                "attachments.dir"
+            };
+            let at = mfile::EnvAttachments::expand_home(declared, home)
                 .map_err(|e| anyhow!("task `{task_name}`: {e}"))?;
             let at = Utf8PathBuf::from(at);
             let decided = decide_entry(&expanded, &source, &at, is_file).map_err(|e| {
-                // The policy file is named only where a rule in it is one of
-                // the things the person can change: a probe the `deny`
-                // pattern reaching inside the directory set off. A path that
-                // cannot be judged (a `..` segment, a dangling link, an
-                // unreadable ancestor) is the entry's own.
+                // The policy file is named only for a probe refusal, where a `deny` rule is
+                // something the person can change. A path that cannot be judged is the entry's
+                // own.
                 let rules = if e.downcast_ref::<ProbeRefusal>().is_some() {
                     format!(" The `[patches]` rules are in {}.", policy_path.display())
                 } else {
@@ -332,7 +268,7 @@ fn judge_task_patches(
     let count = undecided.len();
     let snippet = allow_snippet(undecided)?;
     Err(anyhow!(
-        "{count} patch path{s} declared by task `{task_name}` would require approval, \
+        "{count} attachment path{s} declared by task `{task_name}` would require approval, \
          but there is no prompt to ask for it.\n\n\
          Add the following to {}:\n\n{snippet}\n\
          Then re-run this command.",
@@ -345,11 +281,10 @@ fn judge_task_patches(
 /// serializer so a path that needs TOML escaping still yields a snippet that
 /// parses.
 fn allow_snippet(paths: Vec<String>) -> anyhow::Result<String> {
-    let policy = UserPolicy::empty().with_patches(PatchesPolicy::empty().with_allow(paths));
+    let policy = UserPolicy::empty().with_attachments(AttachmentsPolicy::empty().with_allow(paths));
     toml::to_string(&policy).context("formatting the `[patches] allow` snippet")
 }
 
-/// One entry's decision.
 struct Decided {
     verdict: Verdict,
     /// For a denial, the path the `deny` rule matched, when it is not the
@@ -363,7 +298,7 @@ struct Decided {
 
 /// Decide one entry at `at`, its declared path with `~/` expanded.
 fn decide_entry(
-    expanded: &ExpandedPatchesPolicy,
+    expanded: &ExpandedAttachmentsPolicy,
     source: &Source,
     at: &Utf8Path,
     is_file: bool,
@@ -382,9 +317,8 @@ fn decide_entry(
         (Some(r), Some(Verdict::Denied)) if own != Verdict::Denied => Some(r.to_string()),
         _ => None,
     };
-    // Only an entry that would be mounted is probed: an ignored one is
-    // dropped from the sandbox and exposes nothing, so a `deny` hit inside
-    // it, or a part of it that cannot be read, refuses nothing.
+    // An ignored entry is dropped from the sandbox and exposes nothing, so only an entry that
+    // would be mounted is probed.
     if matches!(verdict, Verdict::Allowed | Verdict::NeedsApproval)
         && !is_file
         && !expanded.deny().is_empty()
@@ -411,8 +345,7 @@ fn decide_entry(
     })
 }
 
-/// The policy's decision about one path, as a project-origin item.
-fn decide(expanded: &ExpandedPatchesPolicy, source: &Source, path: &Utf8Path) -> Verdict {
+fn decide(expanded: &ExpandedAttachmentsPolicy, source: &Source, path: &Utf8Path) -> Verdict {
     match expanded.check(None, path, Entry { source }) {
         CheckOutcome::Decided(Decision::Allowed(_)) => Verdict::Allowed,
         CheckOutcome::Decided(Decision::Ignored) => Verdict::Ignored,
@@ -421,15 +354,12 @@ fn decide(expanded: &ExpandedPatchesPolicy, source: &Source, path: &Utf8Path) ->
     }
 }
 
-/// Where `path` leads on this machine: its deepest existing ancestor
-/// canonicalized, with the missing tail joined back on. `None` when no
-/// ancestor exists.
+/// Where `path` leads on this machine: its deepest existing ancestor canonicalized, with the
+/// missing tail joined back on. `None` when no ancestor exists.
 ///
-/// # Errors
-///
-/// When the answer cannot be trusted: a symlink on the way that does not
-/// resolve (a read-write mapping would create its target, wherever that
-/// is), an error other than "not found", or a result that is not UTF-8.
+/// It is an error when the answer cannot be trusted: a symlink on the way that does not resolve
+/// (a read-write mapping would create its target, wherever that is), an error other than "not
+/// found", or a result that is not UTF-8.
 fn resolve(path: &Utf8Path) -> anyhow::Result<Option<Utf8PathBuf>> {
     let mut tail: Vec<&str> = Vec::new();
     let mut cur = path;
@@ -470,10 +400,8 @@ fn resolve(path: &Utf8Path) -> anyhow::Result<Option<Utf8PathBuf>> {
     }
 }
 
-/// A directory entry the deny probe could not check whole. It is the one
-/// refusal a `[patches]` rule sets off (the `deny` pattern that reaches
-/// inside the directory is one of the two things the person can narrow),
-/// so the refusal that reaches the person names the policy file for it.
+/// A directory entry the deny probe could not check whole. The refusal names the policy file,
+/// since narrowing the `deny` pattern that reaches inside the directory is one way to fix it.
 #[derive(Debug)]
 struct ProbeRefusal(String);
 
@@ -485,43 +413,34 @@ impl std::fmt::Display for ProbeRefusal {
 
 impl std::error::Error for ProbeRefusal {}
 
-/// Look inside the directory entry for a path a `deny` rule matches. The
-/// directory is walked at `on_disk` (its resolved form) and every path in it
-/// is checked both there and under `declared`, the path the mount exposes.
-/// Returns the first denied path.
+/// Looks inside the directory entry for a path a `deny` rule matches, and returns the first. The
+/// directory is walked at `on_disk` (its resolved form), and every path in it is checked there and
+/// under `declared`, the path the mount exposes. Nothing is walked when no `deny` pattern can
+/// reach inside the directory. A missing directory holds nothing yet, because a read-write
+/// mapping creates it.
 ///
-/// A symlink inside the directory is judged by its own name, and where it
-/// leads decides whether the probe looks further:
+/// A symlink inside the directory is judged by its own name, and where it leads decides whether
+/// the probe looks further:
 ///
-/// - A link that resolves to a directory inside `on_disk` is followed, and
-///   every path under its target is judged under the link's name as well as
-///   its own. The bind mount mirrors the directory one-for-one, so in the
-///   sandbox the link resolves inside the same mount and exposes the target
-///   under the link's name: with `patch.dir."~"` and `~/.ssh -> dotfiles/ssh`,
-///   the sandbox reads `~/.ssh/id_ed25519`, and `deny = ["**/.ssh/**"]` must
-///   see that name. Such a link is followed whether the walk covers the whole
-///   directory or starts at a deny's own root, so every spelling of a deny
-///   reaches the same paths.
-/// - A link that leads out of `on_disk` is not followed. The sandbox resolves
-///   it in its own mount namespace, where a host target is reachable only if
-///   some entry mounts it, and that entry is gated on its own.
-/// - A link whose target holds the link (a link to an ancestor), or a link
-///   already followed on the way to it, is not followed again, so a cycle
-///   ends. What it would add are further names, such as `a/up/a/...`, for
-///   paths the walk already judges under their own names: a deny that
-///   matches a path only under such a looped name is not seen.
-///
-/// Nothing is walked when no `deny` pattern can reach inside the directory.
-/// A missing directory holds nothing yet (a read-write mapping creates it).
+/// - A link that resolves to a directory inside `on_disk` is followed, and every path under its
+///   target is judged under the link's name too. The bind mount mirrors the directory, so the
+///   sandbox exposes the target under the link's name: with `attachments.dir."~"` and
+///   `~/.ssh -> dotfiles/ssh`, it reads `~/.ssh/id_ed25519`, and `deny = ["**/.ssh/**"]` must see
+///   that name. This holds whether the walk covers the whole directory or starts at a deny's own
+///   root.
+/// - A link that leads out of `on_disk` is not followed. The sandbox resolves it in its own mount
+///   namespace, where a host target is reachable only if some entry mounts it, and that entry is
+///   gated on its own.
+/// - A link whose target holds the link, or a link already followed on the way to it, is not
+///   followed again, so a cycle ends. A deny that matches a path only under such a looped name
+///   is not seen.
 ///
 /// # Errors
 ///
-/// When the walk cannot check the tree whole: more than
-/// [`DIR_PROBE_LIMIT`] entries, counting those under followed links, or a
-/// part it cannot read. The entry is then refused rather than mounted
-/// unchecked.
+/// When the walk cannot check the tree whole: more than [`DIR_PROBE_LIMIT`] entries, counting
+/// those under followed links, or a part it cannot read.
 fn probe_dir_for_deny(
-    expanded: &ExpandedPatchesPolicy,
+    expanded: &ExpandedAttachmentsPolicy,
     source: &Source,
     declared: &Utf8Path,
     on_disk: &Utf8Path,
@@ -568,11 +487,10 @@ impl ProbeStart {
     }
 }
 
-/// The state of one directory's deny probe: what it judges against, and how
-/// many entries its walks have met so far, shared by every walk so the
-/// probe stays within [`DIR_PROBE_LIMIT`] however many links it follows.
+/// The state of one directory's deny probe. `seen` is shared by every walk, so the probe stays
+/// within [`DIR_PROBE_LIMIT`] however many links it follows.
 struct Probe<'a> {
-    expanded: &'a ExpandedPatchesPolicy,
+    expanded: &'a ExpandedAttachmentsPolicy,
     source: &'a Source,
     declared: &'a Utf8Path,
     on_disk: &'a Utf8Path,
@@ -706,12 +624,12 @@ fn contained_target(
 /// Where the probe of a directory walks: `None` when no `deny` can reach
 /// inside it, else the roots to walk, each mapped into `on_disk`. A deny
 /// whose literal prefix lies under the directory can match only under that
-/// prefix, so only that part is walked: `~/.ssh/**` against `patch.dir."~"`
+/// prefix, so only that part is walked: `~/.ssh/**` against `attachments.dir."~"`
 /// counts the entries of `~/.ssh`, not of the home. A deny with no prefix,
 /// or one whose prefix is the directory or above it, walks the directory
 /// whole, and one such deny makes the whole walk the only one.
 fn probe_starts(
-    expanded: &ExpandedPatchesPolicy,
+    expanded: &ExpandedAttachmentsPolicy,
     declared: &Utf8Path,
     on_disk: &Utf8Path,
 ) -> Option<Vec<ProbeStart>> {
@@ -803,7 +721,7 @@ fn deny_reaches_inside(fs: &boxes::core::primitives::FileSet, dir: &str) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mfile::{EnvPatches, PatchSetting};
+    use mfile::{AttachmentSetting, EnvAttachments};
 
     /// A scratch tree under a canonical root, so no symlinked prefix (macOS's
     /// `/var` → `/private/var`) gives the entries a second, resolved form.
@@ -838,26 +756,27 @@ mod tests {
         toml::from_str(text).unwrap()
     }
 
-    fn dir_patch(path: &Utf8Path) -> EnvPatches {
-        let mut p = EnvPatches::default();
-        p.dir.insert(path.to_string(), PatchSetting::ReadOnly);
+    fn dir_attachment(path: &Utf8Path) -> EnvAttachments {
+        let mut p = EnvAttachments::default();
+        p.dir.insert(path.to_string(), AttachmentSetting::ReadOnly);
         p
     }
 
-    fn file_patch(path: &Utf8Path) -> EnvPatches {
-        let mut p = EnvPatches::default();
-        p.file.insert(path.to_string(), PatchSetting::ReadWrite);
+    fn file_attachment(path: &Utf8Path) -> EnvAttachments {
+        let mut p = EnvAttachments::default();
+        p.file
+            .insert(path.to_string(), AttachmentSetting::ReadWrite);
         p
     }
 
     fn judge(
         t: &Tree,
-        patches: &EnvPatches,
+        attachments: &EnvAttachments,
         policy: &UserPolicy,
-    ) -> anyhow::Result<(EnvPatches, Vec<String>)> {
-        judge_task_patches(
+    ) -> anyhow::Result<(EnvAttachments, Vec<String>)> {
+        judge_task_attachments(
             "peek",
-            patches,
+            attachments,
             policy,
             Path::new("/cfg/minimal/user_policy.toml"),
             t.root.join("proj").as_std_path(),
@@ -866,63 +785,62 @@ mod tests {
         )
     }
 
-    /// The entries `judge` keeps, for the tests that only look at those.
-    fn gate(t: &Tree, patches: &EnvPatches, policy: &UserPolicy) -> anyhow::Result<EnvPatches> {
-        judge(t, patches, policy).map(|(kept, _)| kept)
+    fn gate(
+        t: &Tree,
+        attachments: &EnvAttachments,
+        policy: &UserPolicy,
+    ) -> anyhow::Result<EnvAttachments> {
+        judge(t, attachments, policy).map(|(kept, _)| kept)
     }
 
-    /// The shape scenario 812 runs: a directory `[patches] deny` names,
-    /// declared as a task's `patch.dir`. The run is refused with the policy
-    /// text, naming the entry and the policy file.
     #[test]
-    fn mip_run_refuses_a_patch_the_policy_denies() {
+    fn mip_run_refuses_an_attachment_the_policy_denies() {
         let t = Tree::new();
         let sec = t.dir("s812sec");
         t.file("s812sec/key.txt");
         let pol = policy(&format!("[patches]\ndeny = [\"{sec}\", \"{sec}/**\"]\n"));
-        let err = gate(&t, &dir_patch(&sec), &pol).unwrap_err().to_string();
+        let err = gate(&t, &dir_attachment(&sec), &pol)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("policy denied"), "{err}");
-        assert!(err.contains(&format!("patch.dir.\"{sec}\"")), "{err}");
+        assert!(err.contains(&format!("attachments.dir.\"{sec}\"")), "{err}");
         assert!(err.contains("/cfg/minimal/user_policy.toml"), "{err}");
     }
 
-    /// An entry the policy allows is mounted as declared, mode and all.
     #[test]
-    fn mip_run_allows_a_patch_the_policy_permits() {
+    fn mip_run_allows_an_attachment_the_policy_permits() {
         let t = Tree::new();
         let ok = t.dir("cache");
         let pol = policy(&format!("[patches]\nallow = [\"{ok}\"]\n"));
-        let kept = gate(&t, &dir_patch(&ok), &pol).unwrap();
-        assert_eq!(kept, dir_patch(&ok));
+        let kept = gate(&t, &dir_attachment(&ok), &pol).unwrap();
+        assert_eq!(kept, dir_attachment(&ok));
 
         let f = t.file("conf/tool.toml");
         let pol = policy(&format!(
             "[patches]\nallow = [\"{}/**\"]\n",
             t.root.join("conf")
         ));
-        assert_eq!(gate(&t, &file_patch(&f), &pol).unwrap(), file_patch(&f));
-    }
-
-    /// A task without patches never reads the policy's patterns: even one
-    /// that cannot expand does not stop it.
-    #[test]
-    fn a_task_without_patches_passes_untouched() {
-        let t = Tree::new();
-        let pol = policy("[patches]\ndeny = [\"$UNSET_IN_THIS_TEST/**\"]\n");
         assert_eq!(
-            gate(&t, &EnvPatches::default(), &pol).unwrap(),
-            EnvPatches::default()
+            gate(&t, &file_attachment(&f), &pol).unwrap(),
+            file_attachment(&f)
         );
     }
 
-    /// No rule decides the entry: there is no prompt, so the run is refused
-    /// with the `[patches] allow` snippet, and the snippet parses back into a
-    /// policy that lets the same entry through.
     #[test]
-    fn an_undecided_patch_is_refused_with_the_allow_snippet() {
+    fn a_task_without_attachments_passes_untouched() {
+        let t = Tree::new();
+        let pol = policy("[patches]\ndeny = [\"$UNSET_IN_THIS_TEST/**\"]\n");
+        assert_eq!(
+            gate(&t, &EnvAttachments::default(), &pol).unwrap(),
+            EnvAttachments::default()
+        );
+    }
+
+    #[test]
+    fn an_undecided_attachment_is_refused_with_the_allow_snippet() {
         let t = Tree::new();
         let d = t.dir("data");
-        let err = gate(&t, &dir_patch(&d), &UserPolicy::empty())
+        let err = gate(&t, &dir_attachment(&d), &UserPolicy::empty())
             .unwrap_err()
             .to_string();
         assert!(err.contains("no prompt"), "{err}");
@@ -933,23 +851,25 @@ mod tests {
             .unwrap();
         assert!(snippet.contains("[patches]"), "{snippet}");
         let approved: UserPolicy = toml::from_str(snippet).unwrap();
-        assert_eq!(gate(&t, &dir_patch(&d), &approved).unwrap(), dir_patch(&d));
+        assert_eq!(
+            gate(&t, &dir_attachment(&d), &approved).unwrap(),
+            dir_attachment(&d)
+        );
     }
 
-    /// An `ignore` on the entry drops it from the sandbox without failing the
-    /// run; the other entries stay. The dropped entry is reported, so the
-    /// caller can say why a mount is missing.
     #[test]
-    fn an_ignored_patch_is_dropped_and_reported() {
+    fn an_ignored_attachment_is_dropped_and_reported() {
         let t = Tree::new();
         let keep = t.dir("keep");
         let drop = t.dir("drop");
-        let mut patches = dir_patch(&keep);
-        patches.dir.insert(drop.to_string(), PatchSetting::ReadOnly);
+        let mut attachments = dir_attachment(&keep);
+        attachments
+            .dir
+            .insert(drop.to_string(), AttachmentSetting::ReadOnly);
         let rules = format!("[patches]\nallow = [\"{keep}\"]\nignore = [\"{drop}\"]\n");
         let pol = policy(&rules);
-        let (kept, ignored) = judge(&t, &patches, &pol).unwrap();
-        assert_eq!(kept, dir_patch(&keep));
+        let (kept, ignored) = judge(&t, &attachments, &pol).unwrap();
+        assert_eq!(kept, dir_attachment(&keep));
         assert_eq!(ignored, vec![drop.to_string()]);
         let gated = GatedTask {
             task: mfile::Task::default(),
@@ -959,37 +879,30 @@ mod tests {
         assert!(notice.contains(drop.as_str()), "{notice}");
     }
 
-    /// An ignored entry is dropped from the sandbox and exposes nothing, so
-    /// what it holds is not probed: a `deny` that refuses the same directory
-    /// as an allowed entry refuses nothing here, and the run goes on without
-    /// the entry.
     #[test]
     fn an_ignored_directory_is_not_probed() {
         let t = Tree::new();
         let keep = t.dir("keep");
         let drop = t.dir("drop");
         t.file("drop/nested/id.pem");
-        let mut patches = dir_patch(&keep);
-        patches.dir.insert(drop.to_string(), PatchSetting::ReadOnly);
+        let mut attachments = dir_attachment(&keep);
+        attachments
+            .dir
+            .insert(drop.to_string(), AttachmentSetting::ReadOnly);
         let rules = format!(
             "[patches]\nallow = [\"{keep}\"]\nignore = [\"{drop}\"]\ndeny = [\"**/*.pem\"]\n"
         );
-        let (kept, ignored) = judge(&t, &patches, &policy(&rules)).unwrap();
-        assert_eq!(kept, dir_patch(&keep));
+        let (kept, ignored) = judge(&t, &attachments, &policy(&rules)).unwrap();
+        assert_eq!(kept, dir_attachment(&keep));
         assert_eq!(ignored, vec![drop.to_string()]);
-        // The same directory as an allowed entry is probed, and refused.
         let allowed =
             format!("[patches]\nallow = [\"{keep}\", \"{drop}\"]\ndeny = [\"**/*.pem\"]\n");
-        let err = judge(&t, &patches, &policy(&allowed))
+        let err = judge(&t, &attachments, &policy(&allowed))
             .unwrap_err()
             .to_string();
         assert!(err.contains("policy denied"), "{err}");
     }
 
-    /// What the person at `mip run` reads when an entry cannot be judged:
-    /// that the run was refused because of the entry, then why. The policy
-    /// file is named only for a probe a `deny` pattern set off; a path that
-    /// cannot be resolved names no rule, since none caused it.
     #[cfg(unix)]
     #[test]
     fn a_refusal_names_the_entry_and_the_policy_file_only_for_a_probe() {
@@ -998,21 +911,17 @@ mod tests {
         let dangling = t.root.join("cfg/gone");
         std::os::unix::fs::symlink("/nowhere/at/all", &dangling).unwrap();
         let pol = policy(&format!("[patches]\nallow = [\"{d}\"]\n"));
-        let err = gate(&t, &dir_patch(&dangling), &pol)
+        let err = gate(&t, &dir_attachment(&dangling), &pol)
             .unwrap_err()
             .to_string();
         let head =
-            format!("task `peek`: the run was refused because of patch.dir.\"{dangling}\". ");
+            format!("task `peek`: the run was refused because of attachments.dir.\"{dangling}\". ");
         assert!(err.starts_with(&head), "{err}");
         assert!(err.contains("does not resolve"), "{err}");
         assert!(!err.contains("rules are in"), "{err}");
         assert!(!err.contains("not mounted"), "{err}");
     }
 
-    /// A `deny` with a fixed root inside the directory is probed under that
-    /// root alone: a home past the probe limit with `deny = ["<home>/.ssh/**"]`
-    /// is not walked whole, so it is not refused for its size, and a key under
-    /// `.ssh` is still found; a `deny` with no fixed root walks it whole.
     #[test]
     fn the_probe_walks_from_each_denys_root_not_the_whole_directory() {
         let t = Tree::new();
@@ -1023,27 +932,22 @@ mod tests {
         }
         let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/.ssh/**\"]\n");
         assert_eq!(
-            gate(&t, &dir_patch(&home), &policy(&rules)).unwrap(),
-            dir_patch(&home)
+            gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+            dir_attachment(&home)
         );
         t.file("home/.ssh/id_ed25519");
-        let err = gate(&t, &dir_patch(&home), &policy(&rules))
+        let err = gate(&t, &dir_attachment(&home), &policy(&rules))
             .unwrap_err()
             .to_string();
         assert!(err.contains("policy denied"), "{err}");
         assert!(err.contains("id_ed25519"), "{err}");
         let whole = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"**/*.pem\"]\n");
-        let err = gate(&t, &dir_patch(&home), &policy(&whole))
+        let err = gate(&t, &dir_attachment(&home), &policy(&whole))
             .unwrap_err()
             .to_string();
         assert!(err.contains("too many to check"), "{err}");
     }
 
-    /// A symlink inside an allowed directory that leads out of it is judged
-    /// as the link: the mount carries the link, which resolves in the
-    /// sandbox's namespace, where its host target is not mounted. The target
-    /// is not followed, so the result does not depend on whether some `deny`
-    /// reaches inside the directory.
     #[cfg(unix)]
     #[test]
     fn a_contained_symlink_is_judged_as_the_link() {
@@ -1054,26 +958,18 @@ mod tests {
         std::os::unix::fs::symlink(&sec, d.join("to-secret")).unwrap();
         let rules = format!("[patches]\nallow = [\"{d}\"]\ndeny = [\"{sec}\", \"{sec}/**\"]\n");
         assert_eq!(
-            gate(&t, &dir_patch(&d), &policy(&rules)).unwrap(),
-            dir_patch(&d)
+            gate(&t, &dir_attachment(&d), &policy(&rules)).unwrap(),
+            dir_attachment(&d)
         );
-        // With a deny that reaches inside, the walk runs and still judges the
-        // link by its own path, which no rule denies.
         let rules = format!(
             "[patches]\nallow = [\"{d}\"]\ndeny = [\"{sec}\", \"{sec}/**\", \"{d}/*.pem\"]\n"
         );
         assert_eq!(
-            gate(&t, &dir_patch(&d), &policy(&rules)).unwrap(),
-            dir_patch(&d)
+            gate(&t, &dir_attachment(&d), &policy(&rules)).unwrap(),
+            dir_attachment(&d)
         );
     }
 
-    /// A `deny` whose root lies under a symlink out of the directory does not
-    /// narrow the probe through the link: a walk rooted past the link would
-    /// read the link's host target, which the probe does not follow. The link
-    /// is judged as the link, as when the directory is walked whole, while
-    /// the same `deny` under a real subdirectory still narrows and finds what
-    /// it names.
     #[cfg(unix)]
     #[test]
     fn the_probe_does_not_narrow_through_a_contained_symlink() {
@@ -1086,8 +982,8 @@ mod tests {
         let rules =
             format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/link/sub/*.pem\"]\n");
         assert_eq!(
-            gate(&t, &dir_patch(&home), &policy(&rules)).unwrap(),
-            dir_patch(&home)
+            gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+            dir_attachment(&home)
         );
 
         let key = t.file("home/real/sub/id.pem");
@@ -1097,18 +993,13 @@ mod tests {
         );
         let rules =
             format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/real/sub/*.pem\"]\n");
-        let err = gate(&t, &dir_patch(&home), &policy(&rules))
+        let err = gate(&t, &dir_attachment(&home), &policy(&rules))
             .unwrap_err()
             .to_string();
         assert!(err.contains("policy denied"), "{err}");
         assert!(err.contains(key.as_str()), "{err}");
     }
 
-    /// A stow layout: `patch.dir` is the home, and `~/.ssh` is a link to a
-    /// directory inside it. The mount mirrors the home, so the sandbox reads
-    /// the key as `~/.ssh/id_ed25519`, and both spellings of the deny refuse
-    /// the entry: one with no root, which walks the home and follows the
-    /// link, and one rooted at `~/.ssh`, which narrows through the link.
     #[cfg(unix)]
     #[test]
     fn a_link_inside_the_directory_is_judged_under_its_name() {
@@ -1125,7 +1016,7 @@ mod tests {
         );
         for deny in ["**/.ssh/**".to_owned(), format!("{home}/.ssh/**")] {
             let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{deny}\"]\n");
-            let err = gate(&t, &dir_patch(&home), &policy(&rules))
+            let err = gate(&t, &dir_attachment(&home), &policy(&rules))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("policy denied"), "{deny}: {err}");
@@ -1134,9 +1025,6 @@ mod tests {
         }
     }
 
-    /// A link out of the directory is not followed, with or without a root
-    /// on the deny: its target is reachable in the sandbox only if another
-    /// entry mounts it, and that entry is gated on its own.
     #[cfg(unix)]
     #[test]
     fn a_link_out_of_the_directory_is_not_followed() {
@@ -1149,16 +1037,13 @@ mod tests {
         for deny in ["**/.ssh/**".to_owned(), format!("{home}/.ssh/**")] {
             let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{deny}\"]\n");
             assert_eq!(
-                gate(&t, &dir_patch(&home), &policy(&rules)).unwrap(),
-                dir_patch(&home),
+                gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+                dir_attachment(&home),
                 "{deny}"
             );
         }
     }
 
-    /// Link cycles inside the directory end: a link to an ancestor, two
-    /// links into each other, and a link to itself. The probe stays far
-    /// below its limit, and a denied file inside the loop is still found.
     #[cfg(unix)]
     #[test]
     fn a_link_cycle_inside_the_directory_ends() {
@@ -1172,43 +1057,36 @@ mod tests {
         std::os::unix::fs::symlink("self", home.join("self")).unwrap();
         let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"**/*.pem\"]\n");
         assert_eq!(
-            gate(&t, &dir_patch(&home), &policy(&rules)).unwrap(),
-            dir_patch(&home)
+            gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+            dir_attachment(&home)
         );
         let key = t.file("home/b/id.pem");
-        let err = gate(&t, &dir_patch(&home), &policy(&rules))
+        let err = gate(&t, &dir_attachment(&home), &policy(&rules))
             .unwrap_err()
             .to_string();
         assert!(err.contains("policy denied"), "{err}");
         assert!(err.contains(key.as_str()), "{err}");
     }
 
-    /// A `deny` root under the directory that is not there holds nothing to
-    /// match; one the probe cannot look at is a part of the tree left
-    /// unchecked, so the entry is refused, not mounted. Here the lookup fails
-    /// because the name is longer than a file name may be.
     #[test]
     fn a_probe_root_that_cannot_be_looked_at_refuses_the_entry() {
         let t = Tree::new();
         let home = t.dir("home");
         let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/.ssh/**\"]\n");
         assert_eq!(
-            gate(&t, &dir_patch(&home), &policy(&rules)).unwrap(),
-            dir_patch(&home)
+            gate(&t, &dir_attachment(&home), &policy(&rules)).unwrap(),
+            dir_attachment(&home)
         );
 
         let long = "n".repeat(300);
         let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/{long}/**\"]\n");
-        let err = gate(&t, &dir_patch(&home), &policy(&rules))
+        let err = gate(&t, &dir_attachment(&home), &policy(&rules))
             .unwrap_err()
             .to_string();
         assert!(err.contains("cannot be read to check it"), "{err}");
         assert!(err.contains("rules are in"), "{err}");
     }
 
-    /// As above, for the case the probe exists for: a `deny` root under a
-    /// directory the user cannot search. Skipped when the process can read
-    /// the directory anyway (it runs as root).
     #[cfg(unix)]
     #[test]
     fn a_probe_root_under_an_unsearchable_directory_refuses_the_entry() {
@@ -1220,7 +1098,7 @@ mod tests {
         let privileged = std::fs::read_dir(&locked).is_ok();
         let rules =
             format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/locked/.ssh/**\"]\n");
-        let judged = gate(&t, &dir_patch(&home), &policy(&rules));
+        let judged = gate(&t, &dir_attachment(&home), &policy(&rules));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         if privileged {
             return;
@@ -1230,9 +1108,6 @@ mod tests {
         assert!(err.contains("locked/.ssh"), "{err}");
     }
 
-    /// The gate as `mip`'s contexts carry it, through the hook in `mctx`: the
-    /// fixture's task `peek-denied` declares a patch the policy file denies,
-    /// and the refusal names that file. A task without patches passes.
     #[test]
     fn the_user_policy_gate_refuses_through_the_context_hook() {
         let state = tempfile::tempdir().unwrap();
@@ -1250,27 +1125,26 @@ mod tests {
             .with_repo_dir(manifest_dir.join("../mctx/testdata/patchrepo"))
             .with_stdlib_dir(manifest_dir.join("../stdlib/minimal-ncl"))
             .with_no_fetch(true)
-            .with_task_patch_policy(mctx::TaskPatchPolicy::Gated(std::sync::Arc::new(user_gate)))
+            .with_task_attachment_policy(mctx::TaskAttachmentPolicy::Gated(std::sync::Arc::new(
+                user_gate,
+            )))
             .build()
             .unwrap();
         let mut ctx = Context::new(config).unwrap();
         let graph = ctx.graph_from_all_packages().unwrap();
         let (task, graph) = ctx.task(graph, "peek-denied").unwrap().unwrap();
-        let err = mctx::gate_task_patches(&ctx, "peek-denied", task)
+        let err = mctx::gate_task_attachments(&ctx, "peek-denied", task)
             .unwrap_err()
             .to_string();
         assert!(err.contains("policy denied"), "{err}");
         assert!(err.contains("/min-test-1128-denied"), "{err}");
         assert!(err.contains(policy_file.to_str().unwrap()), "{err}");
 
-        let (task, _) = ctx.task(graph, "no-patches").unwrap().unwrap();
-        let gated = mctx::gate_task_patches(&ctx, "no-patches", task).unwrap();
-        assert!(gated.task.patch.dir.is_empty() && gated.task.patch.file.is_empty());
+        let (task, _) = ctx.task(graph, "no-attachments").unwrap().unwrap();
+        let gated = mctx::gate_task_attachments(&ctx, "no-attachments", task).unwrap();
+        assert!(gated.task.attachment.dir.is_empty() && gated.task.attachment.file.is_empty());
     }
 
-    /// Deny outranks allow: an allowed directory holding a denied file is
-    /// refused, since the mount would expose the file, and the refusal names
-    /// the file.
     #[test]
     fn a_directory_holding_a_denied_file_is_refused() {
         let t = Tree::new();
@@ -1279,14 +1153,11 @@ mod tests {
         let pol = policy(&format!(
             "[patches]\nallow = [\"{d}\"]\ndeny = [\"**/*.pem\"]\n"
         ));
-        let err = gate(&t, &dir_patch(&d), &pol).unwrap_err().to_string();
+        let err = gate(&t, &dir_attachment(&d), &pol).unwrap_err().to_string();
         assert!(err.contains("policy denied"), "{err}");
         assert!(err.contains(key.as_str()), "{err}");
     }
 
-    /// Which `deny` patterns make the gate walk a directory entry: only those
-    /// that can match a path inside it, so a deny elsewhere leaves a large
-    /// allowed tree unwalked.
     #[test]
     fn a_deny_elsewhere_does_not_walk_the_directory() {
         let reaches = |pattern: &str, dir: &str| {
@@ -1302,28 +1173,22 @@ mod tests {
         assert!(reaches("/home/u/.ssh/**", "/home/u"));
         assert!(reaches("/home/u/**", "/home/u/cache"));
         assert!(reaches("**/*.pem", "/home/u/cache"));
-        // A root that is a prefix of the name, not of the path, reaches no
-        // further than its own directory.
         assert!(!reaches("/home/u/**", "/home/user/cache"));
     }
 
-    /// `~/` expands against the home `mip` mounts from, and the policy's own
-    /// `~/` expands against the same home, so a `~/` deny meets a `~/` entry.
     #[test]
     fn a_home_relative_entry_meets_a_home_relative_deny() {
         let t = Tree::new();
         t.file("home/.ssh/id_ed25519");
-        let mut patches = EnvPatches::default();
-        patches
+        let mut attachments = EnvAttachments::default();
+        attachments
             .dir
-            .insert("~/.ssh".to_owned(), PatchSetting::ReadOnly);
+            .insert("~/.ssh".to_owned(), AttachmentSetting::ReadOnly);
         let pol = policy("[patches]\ndeny = [\"~/.ssh/**\"]\n");
-        let err = gate(&t, &patches, &pol).unwrap_err().to_string();
+        let err = gate(&t, &attachments, &pol).unwrap_err().to_string();
         assert!(err.contains("policy denied"), "{err}");
     }
 
-    /// A symlink cannot launder a denied target: the entry is checked where
-    /// it resolves as well as where it is declared.
     #[cfg(unix)]
     #[test]
     fn a_symlink_to_a_denied_directory_is_refused() {
@@ -1335,23 +1200,21 @@ mod tests {
         let ok = t.root.join("ok");
         let rules = format!("[patches]\nallow = [\"{ok}/**\"]\ndeny = [\"{sec}\", \"{sec}/**\"]\n");
         let pol = policy(&rules);
-        let err = gate(&t, &dir_patch(&link), &pol).unwrap_err().to_string();
+        let err = gate(&t, &dir_attachment(&link), &pol)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("policy denied"), "{err}");
     }
 
-    /// A `..` segment is refused outright: under a parent that does not exist
-    /// yet it resolves nowhere, and a read-write mapping would create it.
     #[test]
     fn a_parent_dir_segment_is_refused() {
         let t = Tree::new();
         let p = t.root.join("missing/../elsewhere");
         let pol = policy(&format!("[patches]\nallow = [\"{}/**\"]\n", t.root));
-        let err = gate(&t, &dir_patch(&p), &pol).unwrap_err().to_string();
+        let err = gate(&t, &dir_attachment(&p), &pol).unwrap_err().to_string();
         assert!(err.contains("`..` segment"), "{err}");
     }
 
-    /// A dangling symlink is refused: a read-write mapping would create its
-    /// target, and the gate cannot say where that is.
     #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_is_refused() {
@@ -1362,20 +1225,20 @@ mod tests {
             "[patches]\nallow = [\"{}/**\"]\n",
             t.root.join("ok")
         ));
-        let err = gate(&t, &file_patch(&link), &pol).unwrap_err().to_string();
+        let err = gate(&t, &file_attachment(&link), &pol)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("does not resolve"), "{err}");
     }
 
-    /// A `$NAME` in the policy expands against the invoking user's
-    /// environment.
     #[test]
     fn policy_variables_expand_against_the_process_environment() {
         let t = Tree::new();
         let sec = t.dir("vault");
         let env = ProcessEnv::from_pairs(&[("VAULT", sec.as_str())]);
-        let err = judge_task_patches(
+        let err = judge_task_attachments(
             "peek",
-            &dir_patch(&sec),
+            &dir_attachment(&sec),
             &policy("[patches]\ndeny = [\"$VAULT\"]\n"),
             Path::new("/cfg/minimal/user_policy.toml"),
             t.root.as_std_path(),

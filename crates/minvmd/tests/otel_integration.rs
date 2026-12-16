@@ -1,13 +1,10 @@
-//! minvmd's OpenTelemetry through the real binary (spec 25: TEL-001,
-//! TEL-009, TEL-032, TEL-033, TEL-034, TEL-036): the trace context crosses
-//! the `min` → minvmd process boundary, the resource names the service, and
-//! with telemetry off minvmd writes nothing.
+//! minvmd's OpenTelemetry through the real binary: the trace context crosses the `min` to minvmd
+//! process boundary, the resource names the service, and with telemetry off minvmd writes nothing.
 //!
-//! Like `config_cli_integration`, most of these run `minvmd status` or
-//! `minvmd stop` against an isolated state dir and need no VM. They read
-//! the local OTLP-JSON spool (`MINIMAL_OTEL_SPOOL_DIR`), so no collector is
-//! involved either. One, `a_boot_and_stop_share_one_trace_with_the_guest_daemon`,
-//! boots a VM and is gated like `otel_vsock_integration`.
+//! Most tests run `minvmd status` or `minvmd stop` against an isolated state dir, need no VM, and
+//! read the local OTLP-JSON spool (`MINIMAL_OTEL_SPOOL_DIR`).
+//! `a_boot_and_stop_share_one_trace_with_the_guest_daemon` boots a VM and is gated like
+//! `otel_vsock_integration`.
 
 use std::path::Path;
 use std::process::Command;
@@ -115,8 +112,6 @@ fn spool_lines_settled(spool: &Path) -> Vec<serde_json_lenient::Value> {
     reason = "a test helper: an unreadable or malformed spool must fail the test loudly"
 )]
 fn spool_lines(spool: &Path) -> Vec<serde_json_lenient::Value> {
-    // The host's own files, and the per-VM guest spools under `guest/<vm>/`
-    // (where the VM channel's lines land): all of it reached the host.
     let mut out = Vec::new();
     for p in spool_files(spool) {
         for l in std::fs::read_to_string(&p).unwrap().lines() {
@@ -170,7 +165,6 @@ fn a_minvmd_root_span_is_a_child_of_the_callers_traceparent() {
     assert_eq!(root.0, "minvmd", "service.name");
     assert_eq!(root.1["traceId"], TRACE_ID);
     assert_eq!(root.1["parentSpanId"], PARENT_ID);
-    // The subcommand is on the root span.
     let cmd = root.1["attributes"]
         .as_array()
         .into_iter()
@@ -234,8 +228,7 @@ fn attr<'a>(span: &'a serde_json_lenient::Value, key: &str) -> Option<&'a str> {
         .and_then(|a| a["value"]["stringValue"].as_str())
 }
 
-/// TEL-036: `RUST_LOG` filters the
-/// console only. With `RUST_LOG=warn` minvmd still spools its info-level
+/// `RUST_LOG` filters the console only: with `RUST_LOG=warn` minvmd still spools its info-level
 /// root span, in the caller's trace.
 #[test]
 fn rust_log_warn_does_not_silence_the_spool() {
@@ -259,9 +252,8 @@ fn rust_log_warn_does_not_silence_the_spool() {
     assert_eq!(root.1["traceId"], TRACE_ID);
 }
 
-/// TEL-032: `minvmd stop` exports a `vm.stop` span under the
-/// `minvmd` root (`cmd=stop`), in the caller's trace. A fresh state dir
-/// takes the idempotent "not running" return, so no VM is needed.
+/// `minvmd stop` exports a `vm.stop` span under the `minvmd` root (`cmd=stop`), in the caller's
+/// trace. A fresh state dir takes the idempotent "not running" return, so no VM is needed.
 #[test]
 fn a_stop_is_a_vm_stop_span_under_the_minvmd_root() {
     let dir = tempfile::tempdir().unwrap();
@@ -291,8 +283,6 @@ fn a_stop_is_a_vm_stop_span_under_the_minvmd_root() {
         "vm.stop under the root"
     );
 }
-
-// ---- plan T15: a booted VM ----
 
 /// The VM test's own state dir, under /tmp so its sockets fit `sun_path`.
 #[cfg(minvmd_libkrun)]
@@ -344,9 +334,8 @@ fn boot_and_stop(
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    // The VM is stopped whatever happens from here: a panic in `during`
-    // (the `guest.ready` wait, say) or in a later assertion must not leave
-    // a detached supervisor and VMM on the host after the state dir is gone.
+    // A panic in `during` or in a later assertion must not leave a detached supervisor and VMM on
+    // the host after the state dir is gone.
     let mut guard = StopOnDrop {
         state: state.path().to_path_buf(),
         env: env
@@ -416,22 +405,15 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Boot a microVM
-/// with telemetry on, inside a caller's trace, and stop it. `minvmd run`'s
-/// `vm.boot` and `minvmd stop`'s `vm.stop` are in the caller's trace, and so
-/// are the guest daemon's spans, which reach the host spool over vsock:
-/// `guest.ready` is `vm.boot`'s child, and every guest span in the trace
-/// descends from `vm.boot` or, for the guest's shutdown, from `vm.stop`.
-/// The supervisor's start phase (`supervisor.start` and its root `minvmd`)
-/// is in the host spool at READY, before the stop.
-/// The boot line, as minvmd logs it, carries only allowlisted telemetry
-/// keys, no endpoint and no header (the values are logged as `…`; that the
-/// caller's trace crossed is `guest.ready` under `vm.boot`). With telemetry
-/// off it is the line of a boot with no telemetry environment at all: the
-/// two comparison boots are given the same node proxy port, and the
-/// publish generation, drawn fresh for every boot, is the one token
-/// compared by key. The byte-for-byte check of the composition is `vm`'s
-/// `the_boot_line_carries_only_allowlisted_settings_and_off_is_byte_identical`.
+/// Boot a microVM with telemetry on, inside a caller's trace, and stop it. `vm.boot`, `vm.stop` and
+/// the guest daemon's spans, which reach the host spool over vsock, are all in the caller's trace:
+/// `guest.ready` is `vm.boot`'s child, and every guest span descends from `vm.boot` or, for the
+/// guest's shutdown, from `vm.stop`. The supervisor's start phase is in the host spool at READY,
+/// before the stop.
+///
+/// The logged boot line carries only allowlisted telemetry keys, no endpoint and no header (the
+/// values are logged as `…`). With telemetry off it is the line of a boot with no telemetry
+/// environment at all.
 ///
 /// Gates, as `otel_vsock_integration`: `#[cfg(minvmd_libkrun)]`,
 /// `#[ignore]`, `MINVMD_E2E=1`, and `MINVMD_KERNEL_PATH`,
@@ -466,7 +448,6 @@ fn a_boot_and_stop_share_one_trace_with_the_guest_daemon() {
         );
     }
 
-    // Telemetry on, in the caller's trace.
     let spool_root = tempfile::tempdir().unwrap();
     let spool = spool_root.path().join("spool");
     let tp = format!("00-{TRACE_ID}-{PARENT_ID}-01");
@@ -498,10 +479,8 @@ fn a_boot_and_stop_share_one_trace_with_the_guest_daemon() {
             );
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        // TEL-032: the start phase is exported at READY, while the VM runs:
-        // `supervisor.start` and its parent, the supervisor's root `minvmd`,
-        // are in the host spool before the stop. `run --detach` returns once
-        // the state is Running, which is written just before the
+        // `supervisor.start` and its parent, the supervisor's root `minvmd`, are exported at READY.
+        // `run --detach` returns once the state is Running, which is written just before the
         // supervisor's bounded READY flush, so wait for them.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
@@ -548,8 +527,6 @@ fn a_boot_and_stop_share_one_trace_with_the_guest_daemon() {
         ready.1["parentSpanId"], boot["spanId"],
         "guest.ready is vm.boot's child"
     );
-    // Every guest span in the trace descends from the host's: from vm.boot
-    // (the guest's boot) or from vm.stop (its shutdown, asked by the stop).
     let by_id = |id: &serde_json_lenient::Value| in_trace.iter().find(|(_, s)| s["spanId"] == *id);
     for (service, span) in in_trace.iter().filter(|(svc, _)| svc == "minimald") {
         let mut at = span;
@@ -565,7 +542,6 @@ fn a_boot_and_stop_share_one_trace_with_the_guest_daemon() {
         }
     }
 
-    // The boot line the guest got: allowlisted keys only, nothing secret.
     let telemetry_keys: Vec<&str> = on_line
         .split_whitespace()
         .filter_map(|w| w.split_once('=').map(|(k, _)| k))
@@ -594,7 +570,6 @@ fn a_boot_and_stop_share_one_trace_with_the_guest_daemon() {
         );
     }
 
-    // Telemetry off: the line of a boot with no telemetry environment.
     let off = vec![
         ("DO_NOT_TRACK", "1".to_owned()),
         ("MINIMAL_TELEMETRY", "1".to_owned()),
@@ -604,8 +579,8 @@ fn a_boot_and_stop_share_one_trace_with_the_guest_daemon() {
             "http://127.0.0.1:9".to_owned(),
         ),
     ];
-    // Both boots get the same node proxy port (the operator's override),
-    // so the lines can differ only by telemetry and the generation.
+    // Both boots get the same node proxy port (the operator's override), so the lines can differ
+    // only by telemetry and the publish generation, which is fresh for every boot.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

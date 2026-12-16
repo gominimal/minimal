@@ -34,11 +34,11 @@
 //! | `state_dir` | bound at `/state`, read-write, recursive | the same |
 //! | `<base>/run` | bound at `/run`, read-write | the same |
 //! | `wd`: `Isolated` | `<base>/build` at `/build` | the same |
-//! | `wd`: `BoundDir` | the host path at its own path (or stripped by `MINIMAL_INTERNAL_PATCH_STRIP`), read-only as asked | the same |
+//! | `wd`: `BoundDir` | the host path at its own path (or stripped by `MINIMAL_INTERNAL_ATTACHMENT_STRIP`), read-only as asked | the same |
 //! | `wd`: `Session` | home at `/home`, working at `/workbench` (or its override), read-write | the same |
-//! | `fs_mappings` (patches) of a box that is no session (`BoundDir`) | bound at their paths, on top of what holds them | the work dir is the box's tree, as a session's home is: a patch whose mount point is in it is opened and placed beneath it (`place_tree_patches`), one that lands outside it is bound by its host path under the rule of the next row, and one read from the work dir that would land outside it is refused in words of its own |
-//! | `fs_mappings` (patches) of a session, outside its trees | bound at their paths, on top of what holds them | the same where the mount point already exists, reached through no link, in the host directory behind the bind that holds it (the rootfs, a work dir, another patch), or lies in the root or a tmpfs; a missing one is refused ([`Refusal::MountPointMissing`]): the launcher makes nothing inside a bind (see `check_mount_points`). Of two at one target the later is bound |
-//! | `fs_mappings` whose mount point is in a session's home or workbench | sorted out by `session_bind::plan` and bound by the box's pre-exec closure through handles opened beneath the tree (`session_bind::bind_all`) | the same split, and the same resolution beneath the tree, made by the daemon when the box is planned (`place_tree_patches`): a relative link that stays in its tree is followed, a path that leaves it is refused in the same words ([`Refusal::PatchRefused`]), a missing mount point is made in the tree, and of two patches at one place the later is bound. What cannot be placed so is refused ([`Refusal::PatchPath`]) |
+//! | `fs_mappings` (attachments) of a box that is no session (`BoundDir`) | bound at their paths, on top of what holds them | the work dir is the box's tree, as a session's home is: an attachment whose mount point is in it is opened and placed beneath it (`place_tree_attachments`), one that lands outside it is bound by its host path under the rule of the next row, and one read from the work dir that would land outside it is refused in words of its own |
+//! | `fs_mappings` (attachments) of a session, outside its trees | bound at their paths, on top of what holds them | the same where the mount point already exists, reached through no link, in the host directory behind the bind that holds it (the rootfs, a work dir, another attachment), or lies in the root or a tmpfs; a missing one is refused ([`Refusal::MountPointMissing`]): the launcher makes nothing inside a bind (see `check_mount_points`). Of two at one target the later is bound |
+//! | `fs_mappings` whose mount point is in a session's home or workbench | sorted out by `session_bind::plan` and bound by the box's pre-exec closure through handles opened beneath the tree (`session_bind::bind_all`) | the same split, and the same resolution beneath the tree, made by the daemon when the box is planned (`place_tree_attachments`): a relative link that stays in its tree is followed, a path that leaves it is refused in the same words ([`Refusal::AttachmentRefused`]), a missing mount point is made in the tree, and of two attachments at one place the later is bound. What cannot be placed so is refused ([`Refusal::AttachmentPath`]) |
 //! | `needs_bin_symlink` and friends | links `/bin`, `/lib64`, `/lib` into `/usr` | the same links, exactly when the same functions say so (`BoxRoot::with_links`) |
 //! | `hostname` | UTS namespace, host name, `/etc/hostname` written if missing | the same (`LaunchSpec::with_hostname`); a name the kernel would not take is refused |
 //! | the plan's resolver and hosts | `/etc/resolv.conf`, `/etc/hosts` written before the spawn | the same functions, called the same way |
@@ -85,14 +85,14 @@
 //!   ([`BoxStreams::Given`]) that happen to be a terminal get no console, and
 //!   that terminal has no name in the box.
 //!
-//! * **Patches of a session's trees**
-//!   (`a_patched_session_looks_the_same_from_both_launchers` finds no
-//!   difference in what the box sees). The launcher has no stage: a patch
+//! * **Attachments of a session's trees**
+//!   (`a_session_with_attachments_looks_the_same_from_both_launchers` finds no
+//!   difference in what the box sees). The launcher has no stage: an attachment
 //!   read from outside the session is bound from its own descriptor, so the
-//!   box's root has no `/.minimal-patch`. A path that leaves its tree is
+//!   box's root has no `/.minimal-attachment`. A path that leaves its tree is
 //!   refused when the box is planned, where hakoniwa's box starts and exits
-//!   before its program. A mount point below another patch is resolved in
-//!   that patch's source alone: a link there that leaves the patch and
+//!   before its program. A mount point below another attachment is resolved in
+//!   that attachment's source alone: a link there that leaves the attachment and
 //!   stays in the tree, which the box would follow, is refused by name.
 //!
 //! Also by the launcher's design, not seen by that test: every bind is
@@ -119,7 +119,7 @@
 //! Sources are opened here, once, by descriptor, with `O_PATH`: the
 //! rootfs's directories, `/run` and `/build` without following a final link
 //! (the sandbox made them; a link there is not the sandbox's), the
-//! configured host paths (`state_dir`, the work dir, home, working, a patch's
+//! configured host paths (`state_dir`, the work dir, home, working, an attachment's
 //! source) following one, as `mount(2)` does with a path.
 
 use std::collections::BTreeMap;
@@ -210,7 +210,7 @@ pub enum Refusal {
          {inside}, where the launcher would make its mount point"
     )]
     MountInside {
-        /// What the mount is (`a patch`, `the work dir`).
+        /// What the mount is (`an attachment`, `the work dir`).
         what: &'static str,
         /// Its target in the box.
         target: String,
@@ -239,36 +239,36 @@ pub enum Refusal {
         /// Its target in the box.
         target: String,
     },
-    /// A patch whose source is not what it says it is: a directory, or for a
-    /// file patch a regular file.
-    #[error("the box launcher cannot launch this box yet: the patch source {host} {why}")]
-    PatchSource {
+    /// An attachment whose source is not what it says it is: a directory, or for a
+    /// file attachment a regular file.
+    #[error("the box launcher cannot launch this box yet: the attachment source {host} {why}")]
+    AttachmentSource {
         /// The source on the host.
         host: String,
         /// What is wrong with it.
         why: &'static str,
     },
-    /// A patch in the session's home or workbench that cannot be read or
+    /// An attachment in the session's home or workbench that cannot be read or
     /// placed, as the hakoniwa path's box fails on it and in its words: a
     /// path that leaves its tree through a link or `..`, a source that is
     /// not there.
     #[error("{what} failed: {why}")]
-    PatchRefused {
+    AttachmentRefused {
         /// What was being done, as the hakoniwa path's box says it.
         what: String,
         /// Why it failed, and what to do.
         why: String,
     },
-    /// A patch in the session's home or workbench that the launcher cannot
+    /// An attachment in the session's home or workbench that the launcher cannot
     /// place as the hakoniwa path does.
-    #[error("the box launcher cannot launch this box yet: the patch at {target} {why}")]
-    PatchPath {
+    #[error("the box launcher cannot launch this box yet: the attachment at {target} {why}")]
+    AttachmentPath {
         /// Its target in the box.
         target: String,
         /// What about it the launcher does not do.
         why: String,
     },
-    /// Two mounts at one target, of which at least one is no patch.
+    /// Two mounts at one target, of which at least one is no attachment.
     #[error("the box launcher cannot launch this box yet: two mounts at {0}")]
     SharedTarget(String),
     /// A top-level entry of the rootfs the launcher does not translate.
@@ -369,7 +369,7 @@ pub enum Origin {
     /// A session's working directory, at `/workbench` or its override.
     Workbench,
     /// A file mapping (`fs_mappings`).
-    Patch,
+    Attachment,
     /// A path or file of the host, read-only (`read_only_host_paths`,
     /// `read_only_files`).
     Host,
@@ -386,7 +386,7 @@ impl Origin {
             Origin::WorkDir => "the work dir",
             Origin::Home => "the session home",
             Origin::Workbench => "the session working directory",
-            Origin::Patch => "a patch",
+            Origin::Attachment => "an attachment",
             Origin::Host => "a host path",
         }
     }
@@ -401,7 +401,7 @@ impl Origin {
             | Origin::WorkDir
             | Origin::Home
             | Origin::Workbench
-            | Origin::Patch
+            | Origin::Attachment
             | Origin::Host => true,
         }
     }
@@ -546,15 +546,15 @@ struct Translation {
     leaf: Option<PathBuf>,
     /// The network.
     network: BoxNetwork,
-    /// Every mount but the patches of a session's trees.
+    /// Every mount but the attachments of a session's trees.
     mounts: Vec<PlannedMount>,
     /// The session's home and workbench, which the box owns; none for a box
     /// that is no session.
     trees: Vec<Tree>,
-    /// The patches whose mount point is in one of `trees`, sorted by mount
-    /// point as the hakoniwa path binds them. [`place_tree_patches`] opens
+    /// The attachments whose mount point is in one of `trees`, sorted by mount
+    /// point as the hakoniwa path binds them. [`place_tree_attachments`] opens
     /// and places them.
-    tree_patches: Vec<SessionBind>,
+    tree_attachments: Vec<SessionBind>,
     /// The host path of each of those whose source is outside the trees, by
     /// the stage the hakoniwa path would bind it at.
     staged: BTreeMap<String, PathBuf>,
@@ -584,7 +584,7 @@ pub struct PlannedBox {
     cwd: String,
     /// Each bind's source, open: the launch opens the same path again in its
     /// own namespace and goes on only if it finds the same device and inode,
-    /// which these keep from being reused. A patch read from a session's
+    /// which these keep from being reused. An attachment read from a session's
     /// tree was opened beneath that tree, so what the launch must find is an
     /// object of the tree whatever the box did to the path since.
     _sources: Vec<OwnedFd>,
@@ -866,17 +866,17 @@ impl<C: Channel> Sandbox<C> {
         let mut translation =
             self.translate(plan, wiring, program, args, env, cwd, &Host::this())?;
         before_sources_are_opened();
-        // Each of the session's trees, opened once. Its patches are read and
+        // Each of the session's trees, opened once. Its attachments are read and
         // placed beneath this descriptor, and the tree's own bind is made
-        // from it, so a patch lies in the directory the box is given there.
+        // from it, so an attachment lies in the directory the box is given there.
         let roots = open_trees(&translation.trees)?;
-        // The patches of the session's trees: each source and each mount
+        // The attachments of the session's trees: each source and each mount
         // point opened once, beneath its tree. Their mounts join the others
         // under the targets they resolved to, with their sources open.
-        let placed = place_tree_patches(
+        let placed = place_tree_attachments(
             &translation.trees,
             &roots,
-            &translation.tree_patches,
+            &translation.tree_attachments,
             &translation.staged,
         )?;
         let mut opened = translation
@@ -1120,7 +1120,7 @@ impl<C: Channel> Sandbox<C> {
 
     /// The box `new_container` and `command` would make, as the launcher's
     /// terms, or what of it the launcher cannot make. Reads the rootfs and
-    /// the patch sources; writes nothing and opens nothing. `wiring` says
+    /// the attachment sources; writes nothing and opens nothing. `wiring` says
     /// whether the caller holds the provider's attach, when there is one.
     #[expect(
         clippy::too_many_arguments,
@@ -1238,9 +1238,9 @@ impl<C: Channel> Sandbox<C> {
                 ));
             }
         }
-        // The patches. One whose mount point is in a tree of the box's (a
+        // The attachments. One whose mount point is in a tree of the box's (a
         // session's home or workbench, the work dir of a box bound to one)
-        // is not planned by its path here: [`place_tree_patches`] opens it
+        // is not planned by its path here: [`place_tree_attachments`] opens it
         // beneath its tree. The hakoniwa path's own split decides which
         // those are.
         let trees = match &config.wd {
@@ -1295,26 +1295,28 @@ impl<C: Channel> Sandbox<C> {
                 None
             };
             if let Some(why) = wrong {
-                return Err(Refusal::PatchSource {
+                return Err(Refusal::AttachmentSource {
                     host: mapping.host_path.clone(),
                     why,
                 }
                 .into());
             }
-            // Of two patches at one target the later is the one the box
+            // Of two attachments at one target the later is the one the box
             // sees, as the hakoniwa path's later mount lands on top.
-            mounts.retain(|mount| mount.target != target || mount.origin() != Some(Origin::Patch));
+            mounts.retain(|mount| {
+                mount.target != target || mount.origin() != Some(Origin::Attachment)
+            });
             mounts.push(PlannedMount::new(
                 target,
                 Mounted::Bind {
                     source: PathBuf::from(&mapping.host_path),
                     read_only: mapping.read_only,
                     file: mapping.is_file,
-                    origin: Origin::Patch,
+                    origin: Origin::Attachment,
                 },
             ));
         }
-        let tree_patches = split.binds;
+        let tree_attachments = split.binds;
 
         // The rootfs's top-level directories, read-only, and its top-level
         // links, as links; except where another mount covers one exactly:
@@ -1475,7 +1477,7 @@ impl<C: Channel> Sandbox<C> {
             network,
             mounts,
             trees,
-            tree_patches,
+            tree_attachments,
             staged,
             links,
             argv,
@@ -1499,12 +1501,12 @@ fn box_path(target: &str) -> Result<BoxPath, Refusal> {
 /// Refuses two mounts at one target, and a mount whose mount point the
 /// launcher would have to make anywhere but in the box's own root or a
 /// tmpfs. Inside a bind (a rootfs directory, a session's home, a work dir,
-/// another patch) the launcher makes nothing: the point must already be in
+/// another attachment) the launcher makes nothing: the point must already be in
 /// the host directory behind that bind, reached through no link. In `/dev`
 /// or `/proc` it is not the launcher's to make.
 ///
-/// The patches of a session's home and workbench come here already placed
-/// ([`place_tree_patches`]): each at a path that held no link and existed
+/// The attachments of a session's home and workbench come here already placed
+/// ([`place_tree_attachments`]): each at a path that held no link and existed
 /// when it was resolved beneath its tree. For them this is a second look by
 /// path that can only refuse; the launch itself follows no link on the way
 /// to a mount point. For the rest, today's code makes no such point on the
@@ -1573,7 +1575,7 @@ fn check_mount_points(mounts: &[PlannedMount]) -> Result<(), PlanError> {
     Ok(())
 }
 
-/// The patches of a session's trees, opened and placed as the hakoniwa
+/// The attachments of a session's trees, opened and placed as the hakoniwa
 /// path's box binds them ([`session_bind::bind_all`]), by the daemon and on
 /// the host's side of the trees: each as the mount the launcher makes, under
 /// the target its mount point resolved to, with its source open.
@@ -1584,26 +1586,26 @@ fn check_mount_points(mounts: &[PlannedMount]) -> Result<(), PlanError> {
 /// link that stays in the tree is followed and anything that leaves it is
 /// refused; one outside the trees by its host path, which is not the box's.
 /// Then, in the order of the mount points, each mount point is resolved the
-/// same way, made first when it is missing, and the patch is planned at the
+/// same way, made first when it is missing, and the attachment is planned at the
 /// path the kernel gives for what was reached, which holds no link. The
 /// launch walks that path without following a link and opens each source's
 /// path again only to find the same object, so a link swapped in after
 /// this fails the launch and redirects nothing.
 ///
-/// A mount point below another patch is resolved in that patch's source,
-/// as the box would find it under the mount. Of two patches that resolve to
+/// A mount point below another attachment is resolved in that attachment's source,
+/// as the box would find it under the mount. Of two attachments that resolve to
 /// one place the later stays. What the launcher cannot place as the
-/// hakoniwa path does is refused by name ([`Refusal::PatchPath`]); what
+/// hakoniwa path does is refused by name ([`Refusal::AttachmentPath`]); what
 /// that path's box would fail on is refused in its words
-/// ([`Refusal::PatchRefused`]).
-fn place_tree_patches(
+/// ([`Refusal::AttachmentRefused`]).
+fn place_tree_attachments(
     trees: &[Tree],
     roots: &[OwnedFd],
-    patches: &[SessionBind],
+    attachments: &[SessionBind],
     staged: &BTreeMap<String, PathBuf>,
 ) -> Result<Vec<(PlannedMount, OwnedFd)>, PlanError> {
     struct Placed {
-        /// The mount point as the patch names it.
+        /// The mount point as the attachment names it.
         given: String,
         /// The mount point as it resolved: a path with no link in it.
         placed: String,
@@ -1612,9 +1614,9 @@ fn place_tree_patches(
         host: PathBuf,
         read_only: bool,
         file: bool,
-        /// The earlier patch this one's mount point lies in, by index.
+        /// The earlier attachment this one's mount point lies in, by index.
         inside: Option<usize>,
-        /// A later patch resolved to the same place.
+        /// A later attachment resolved to the same place.
         replaced: bool,
     }
     // A tree, with its directory as [`open_trees`] opened it.
@@ -1625,53 +1627,53 @@ fn place_tree_patches(
             .find(|(tree, _)| tree.mount == mount)
             .map(|(tree, root)| (tree, root.as_fd()))
             .ok_or_else(|| {
-                PlanError::Refused(Refusal::PatchPath {
+                PlanError::Refused(Refusal::AttachmentPath {
                     target: mount.to_owned(),
                     why: "names a tree this session does not have".to_owned(),
                 })
             })
     };
-    let failed = |patch: &SessionBind, step: Step, e: io::Error| {
-        PlanError::Refused(Refusal::PatchRefused {
-            what: patch.failure(step),
-            why: session_bind::explain_failure(&patch.target, e).to_string(),
+    let failed = |attachment: &SessionBind, step: Step, e: io::Error| {
+        PlanError::Refused(Refusal::AttachmentRefused {
+            what: attachment.failure(step),
+            why: session_bind::explain_failure(&attachment.target, e).to_string(),
         })
     };
     let opening = |path: &Path, e: io::Error| {
         PlanError::Sandbox(Error::IO(
-            "holding a session tree open for its patches",
+            "holding a session tree open for its attachments",
             path.to_path_buf(),
             e,
         ))
     };
 
     // Every source, before any mount point is made.
-    let mut sources = Vec::with_capacity(patches.len());
-    for patch in patches {
-        let (source, host) = match &patch.source {
+    let mut sources = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let (source, host) = match &attachment.source {
             session_bind::Source::Tree { mount, name, rel } => {
                 let (tree, root) = tree_of(mount)?;
                 let view = TreeView::of(mount, name);
                 let source = session_bind::resolve(root, view, rel)
-                    .map_err(|e| failed(patch, Step::Source, e))?;
+                    .map_err(|e| failed(attachment, Step::Source, e))?;
                 (source, tree.host.join(rel))
             }
             session_bind::Source::Staged { stage } => {
                 let host = staged.get(stage).ok_or_else(|| {
-                    PlanError::Refused(Refusal::PatchPath {
-                        target: patch.target.clone(),
+                    PlanError::Refused(Refusal::AttachmentPath {
+                        target: attachment.target.clone(),
                         why: "has no source".to_owned(),
                     })
                 })?;
-                (open_source(host, patch.is_file, true)?, host.clone())
+                (open_source(host, attachment.is_file, true)?, host.clone())
             }
         };
-        if is_directory(source.as_fd()).map_err(|e| failed(patch, Step::Source, e))?
-            == patch.is_file
+        if is_directory(source.as_fd()).map_err(|e| failed(attachment, Step::Source, e))?
+            == attachment.is_file
         {
-            return Err(Refusal::PatchSource {
+            return Err(Refusal::AttachmentSource {
                 host: host.display().to_string(),
-                why: if patch.is_file {
+                why: if attachment.is_file {
                     "is mapped as a file and is not a regular file"
                 } else {
                     "is mapped as a directory and is not one"
@@ -1683,72 +1685,74 @@ fn place_tree_patches(
     }
 
     // Each mount point, in order.
-    let mut placed: Vec<Placed> = Vec::with_capacity(patches.len());
-    for (patch, (source, host)) in patches.iter().zip(sources) {
-        // The patch this mount point lies in: the deepest placed before it
+    let mut placed: Vec<Placed> = Vec::with_capacity(attachments.len());
+    for (attachment, (source, host)) in attachments.iter().zip(sources) {
+        // The attachment this mount point lies in: the deepest placed before it
         // whose own mount point is above this one, and of two at one mount
         // point the later, which is the one the box sees there.
         let inside = placed
             .iter()
             .enumerate()
-            .filter(|(_, earlier)| !earlier.replaced && lies_below(&patch.target, &earlier.given))
+            .filter(|(_, earlier)| {
+                !earlier.replaced && lies_below(&attachment.target, &earlier.given)
+            })
             .max_by_key(|(index, earlier)| (earlier.given.len(), *index))
             .map(|(index, _)| index);
-        let (tree, root) = tree_of(&patch.mount)?;
-        let view = TreeView::of(&patch.mount, patch.name);
+        let (tree, root) = tree_of(&attachment.mount)?;
+        let view = TreeView::of(&attachment.mount, attachment.name);
         let (anchor, anchored_at, rel, may_make) = match inside {
             None => (
                 root.try_clone_to_owned()
                     .map_err(|e| opening(&tree.host, e))?,
-                patch.mount.clone(),
-                patch.rel.clone(),
+                attachment.mount.clone(),
+                attachment.rel.clone(),
                 true,
             ),
             Some(index) => {
                 let holder = &placed[index];
                 if holder.file {
                     return Err(failed(
-                        patch,
+                        attachment,
                         Step::MountPoint,
                         io::Error::from_raw_os_error(libc::ENOTDIR),
                     ));
                 }
-                let rel = Path::new(&patch.target)
+                let rel = Path::new(&attachment.target)
                     .strip_prefix(&holder.given)
                     .unwrap_or(Path::new(""))
                     .to_path_buf();
                 let anchor = holder
                     .source
                     .try_clone()
-                    .map_err(|e| failed(patch, Step::MountPoint, e))?;
-                // The box could not make a mount point in a patch bound
+                    .map_err(|e| failed(attachment, Step::MountPoint, e))?;
+                // The box could not make a mount point in an attachment bound
                 // read-only before it, and neither does this.
                 (anchor, holder.placed.clone(), rel, !holder.read_only)
             }
         };
         let reached = if may_make {
-            session_bind::resolve_or_create(anchor.as_fd(), view, &rel, patch.is_file)
+            session_bind::resolve_or_create(anchor.as_fd(), view, &rel, attachment.is_file)
         } else {
             session_bind::resolve(anchor.as_fd(), view, &rel)
         };
         let reached = match reached {
             Ok(reached) => reached,
-            // In the box a link in another patch is read from the tree's
-            // mount, where it may stay in the tree and leave that patch.
+            // In the box a link in another attachment is read from the tree's
+            // mount, where it may stay in the tree and leave that attachment.
             Err(e) if inside.is_some() && session_bind::refusal(&e).is_some() => {
-                return Err(Refusal::PatchPath {
-                    target: patch.target.clone(),
-                    why: "has a mount point that leaves the patch it lies in through a link \
+                return Err(Refusal::AttachmentPath {
+                    target: attachment.target.clone(),
+                    why: "has a mount point that leaves the attachment it lies in through a link \
                           or `..`"
                         .to_owned(),
                 }
                 .into());
             }
-            Err(e) => return Err(failed(patch, Step::MountPoint, e)),
+            Err(e) => return Err(failed(attachment, Step::MountPoint, e)),
         };
-        let mount_point = |e: io::Error| failed(patch, Step::MountPoint, e);
-        if is_directory(reached.as_fd()).map_err(mount_point)? == patch.is_file {
-            let wrong = if patch.is_file {
+        let mount_point = |e: io::Error| failed(attachment, Step::MountPoint, e);
+        if is_directory(reached.as_fd()).map_err(mount_point)? == attachment.is_file {
+            let wrong = if attachment.is_file {
                 libc::EISDIR
             } else {
                 libc::ENOTDIR
@@ -1761,15 +1765,15 @@ fn place_tree_patches(
             .and_then(|reached| Ok((reached, path_of(anchor.as_fd())?)))
             .map_err(mount_point)?;
         let Ok(below) = below.0.strip_prefix(&below.1) else {
-            return Err(Refusal::PatchPath {
-                target: patch.target.clone(),
+            return Err(Refusal::AttachmentPath {
+                target: attachment.target.clone(),
                 why: "has a mount point the kernel does not place below its tree".to_owned(),
             }
             .into());
         };
         let Some(below) = below.to_str() else {
             return Err(Refusal::Path {
-                path: patch.target.clone(),
+                path: attachment.target.clone(),
                 why: "its mount point is not valid UTF-8".to_owned(),
             }
             .into());
@@ -1785,14 +1789,14 @@ fn place_tree_patches(
             }
             let earlier = &placed[index].placed;
             let why = if *earlier == at {
-                // The later of two patches at one place is the one the box
-                // sees. A patch placed inside the earlier one has lost what
+                // The later of two attachments at one place is the one the box
+                // sees. An attachment placed inside the earlier one has lost what
                 // it was placed in.
                 if let Some(orphan) = placed.iter().find(|p| p.inside == Some(index)) {
-                    return Err(Refusal::PatchPath {
+                    return Err(Refusal::AttachmentPath {
                         target: orphan.given.clone(),
                         why: format!(
-                            "lies in the patch at {}, which a later patch at the same place \
+                            "lies in the attachment at {}, which a later attachment at the same place \
                              replaces",
                             placed[index].given
                         ),
@@ -1803,48 +1807,48 @@ fn place_tree_patches(
                 continue;
             } else if lies_below(&at, earlier) {
                 format!(
-                    "is reached through a link into the patch at {}",
+                    "is reached through a link into the attachment at {}",
                     placed[index].given
                 )
             } else if lies_below(earlier, &at) {
                 format!(
-                    "lands above the patch at {}, which is placed before it",
+                    "lands above the attachment at {}, which is placed before it",
                     placed[index].given
                 )
             } else {
                 continue;
             };
-            return Err(Refusal::PatchPath {
-                target: patch.target.clone(),
+            return Err(Refusal::AttachmentPath {
+                target: attachment.target.clone(),
                 why,
             }
             .into());
         }
         placed.push(Placed {
-            given: patch.target.clone(),
+            given: attachment.target.clone(),
             placed: at,
             source,
             host,
-            read_only: patch.read_only,
-            file: patch.is_file,
+            read_only: attachment.read_only,
+            file: attachment.is_file,
             inside,
             replaced: false,
         });
     }
     Ok(placed
         .into_iter()
-        .filter(|patch| !patch.replaced)
-        .map(|patch| {
+        .filter(|attachment| !attachment.replaced)
+        .map(|attachment| {
             let mount = PlannedMount::new(
-                patch.placed,
+                attachment.placed,
                 Mounted::Bind {
-                    source: patch.host,
-                    read_only: patch.read_only,
-                    file: patch.file,
-                    origin: Origin::Patch,
+                    source: attachment.host,
+                    read_only: attachment.read_only,
+                    file: attachment.file,
+                    origin: Origin::Attachment,
                 },
             );
-            (mount, patch.source)
+            (mount, attachment.source)
         })
         .collect())
 }
@@ -1859,7 +1863,7 @@ fn open_trees(trees: &[Tree]) -> Result<Vec<OwnedFd>, Error> {
 }
 
 /// The open directory of the session tree that `mount` binds, when it binds
-/// one: the descriptor [`open_trees`] made, which the tree's patches were
+/// one: the descriptor [`open_trees`] made, which the tree's attachments were
 /// placed beneath.
 fn tree_root(
     mount: &PlannedMount,
@@ -2116,22 +2120,25 @@ mod tests {
     }
 
     /// A session's config over a new, empty home and working directory,
-    /// with `patches`. The directories last as long as the first value.
-    fn session_config(name: &str, patches: Vec<common::FsMapping>) -> (tempfile::TempDir, Config) {
+    /// with `attachments`. The directories last as long as the first value.
+    fn session_config(
+        name: &str,
+        attachments: Vec<common::FsMapping>,
+    ) -> (tempfile::TempDir, Config) {
         let dirs = tempfile::TempDir::new().unwrap();
         let (home, work) = (dirs.path().join("home"), dirs.path().join("work"));
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&work).unwrap();
-        let config = Config::new(name).with_session_dirs_mapped(home, work, patches);
+        let config = Config::new(name).with_session_dirs_mapped(home, work, attachments);
         (dirs, config)
     }
 
-    /// The patches of the session's trees as [`place_tree_patches`] places
+    /// The attachments of the session's trees as [`place_tree_attachments`] places
     /// them for `sandbox`: each mount, with its source open.
     fn placed(sandbox: &Sandbox) -> Result<Vec<(PlannedMount, OwnedFd)>, PlanError> {
         let t = translate(sandbox, &NetPlan::none())?;
         let roots = open_trees(&t.trees)?;
-        place_tree_patches(&t.trees, &roots, &t.tree_patches, &t.staged)
+        place_tree_attachments(&t.trees, &roots, &t.tree_attachments, &t.staged)
     }
 
     /// The device and inode of what `fd` names.
@@ -2149,11 +2156,11 @@ mod tests {
     }
 
     /// A session sandbox over a new home and working directory with
-    /// `patches`, which `layout` is given the home to prepare for.
+    /// `attachments`, which `layout` is given the home to prepare for.
     fn session(
         name: &str,
         layout: impl FnOnce(&Path),
-        patches: impl FnOnce(&Path) -> Vec<common::FsMapping>,
+        attachments: impl FnOnce(&Path) -> Vec<common::FsMapping>,
     ) -> (tempfile::TempDir, tempfile::TempDir, Sandbox, PathBuf) {
         let dirs = tempfile::TempDir::new().unwrap();
         let home = dirs.path().join("home");
@@ -2163,13 +2170,13 @@ mod tests {
         let config = Config::new(name).with_session_dirs_mapped(
             home.clone(),
             dirs.path().join("work"),
-            patches(&home),
+            attachments(&home),
         );
         let (tmp, sandbox) = make_sandbox(config, |_| {});
         (dirs, tmp, sandbox, home)
     }
 
-    fn patch_refusal(result: Result<Vec<(PlannedMount, OwnedFd)>, PlanError>) -> Refusal {
+    fn attachment_refusal(result: Result<Vec<(PlannedMount, OwnedFd)>, PlanError>) -> Refusal {
         match result {
             Err(PlanError::Refused(refusal)) => refusal,
             Err(other) => panic!("expected a refusal, got {other:?}"),
@@ -2318,15 +2325,15 @@ mod tests {
     }
 
     #[test]
-    fn a_patch_in_the_rootfs_is_bound_over_its_mount_point() {
+    fn an_attachment_in_the_rootfs_is_bound_over_its_mount_point() {
         let source = tempfile::TempDir::new().unwrap();
-        let patch = mapping(source.path(), "/opt/data", false);
-        let (_dirs, config) = session_config("plan-patch", vec![patch]);
+        let attachment = mapping(source.path(), "/opt/data", false);
+        let (_dirs, config) = session_config("plan-attachment", vec![attachment]);
         let (_tmp, sandbox) = make_sandbox(config, |_| {});
         let t = translate(&sandbox, &NetPlan::none()).unwrap();
         assert_eq!(
             mount(&t, "/opt/data"),
-            Some(&bind(source.path().to_path_buf(), true, Origin::Patch))
+            Some(&bind(source.path().to_path_buf(), true, Origin::Attachment))
         );
         assert_eq!(
             mount(&t, "/opt"),
@@ -2334,7 +2341,7 @@ mod tests {
         );
     }
 
-    /// A patch source outside the session's trees is read by its host path,
+    /// An attachment source outside the session's trees is read by its host path,
     /// which is not the box's to change: a link there is followed, as
     /// `mount(2)` follows one for the hakoniwa path, and what it names is
     /// what is bound.
@@ -2344,26 +2351,26 @@ mod tests {
         let (named, other) = (dirs.path().join("named"), dirs.path().join("other"));
         fs::create_dir(&named).unwrap();
         fs::create_dir(&other).unwrap();
-        let direct = open_source(&named, false, Origin::Patch.follows_links()).unwrap();
+        let direct = open_source(&named, false, Origin::Attachment.follows_links()).unwrap();
         assert_eq!(object(&direct), object_at(&named));
 
         fs::rename(&named, dirs.path().join("named-moved")).unwrap();
         std::os::unix::fs::symlink(&other, &named).unwrap();
-        let through = open_source(&named, false, Origin::Patch.follows_links()).unwrap();
+        let through = open_source(&named, false, Origin::Attachment.follows_links()).unwrap();
         assert_eq!(object(&through), object_at(&other));
     }
 
     /// A box bound to a host directory has that directory for its tree. A
-    /// patch that lands outside it is bound by its host path, as a
+    /// attachment that lands outside it is bound by its host path, as a
     /// session's is; one that lands in it is placed beneath it.
     #[test]
-    fn a_bound_boxs_patches_are_split_at_its_work_dir() {
+    fn a_bound_boxs_attachments_are_split_at_its_work_dir() {
         let dirs = tempfile::TempDir::new().unwrap();
         let (work, source) = (dirs.path().join("work"), dirs.path().join("source"));
         fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(&source).unwrap();
         let inside = format!("{}/data", work.display());
-        let config = Config::new("plan-patch-bound").with_wd(
+        let config = Config::new("plan-attachment-bound").with_wd(
             work.clone(),
             false,
             vec![
@@ -2375,7 +2382,7 @@ mod tests {
         let t = translate(&sandbox, &NetPlan::none()).unwrap();
         assert_eq!(
             mount(&t, "/opt/data"),
-            Some(&bind(source.clone(), true, Origin::Patch))
+            Some(&bind(source.clone(), true, Origin::Attachment))
         );
         assert_eq!(mount(&t, &inside), None);
         let placed = placed(&sandbox).unwrap();
@@ -2384,14 +2391,14 @@ mod tests {
         assert!(work.join("data").is_dir());
     }
 
-    /// A patch read from the work dir lands in the work dir or is refused,
+    /// An attachment read from the work dir lands in the work dir or is refused,
     /// as one read from a session's tree is.
     #[test]
-    fn a_patch_read_from_the_work_dir_must_land_in_it() {
+    fn an_attachment_read_from_the_work_dir_must_land_in_it() {
         let dirs = tempfile::TempDir::new().unwrap();
         let work = dirs.path().join("work");
         fs::create_dir_all(work.join("kept")).unwrap();
-        let config = Config::new("plan-patch-leaves").with_wd(
+        let config = Config::new("plan-attachment-leaves").with_wd(
             work.clone(),
             false,
             vec![mapping(&work.join("kept"), "/opt/kept", false)],
@@ -2724,13 +2731,13 @@ mod tests {
         );
     }
 
-    /// A session patch as mctx makes one: its source lies in the home, and
+    /// A session attachment as mctx makes one: its source lies in the home, and
     /// it is retargeted to the same place under `/home`, so its mount point
     /// is its own source.
     #[test]
-    fn a_patch_in_the_session_home_over_its_own_source_is_bound() {
+    fn an_attachment_in_the_session_home_over_its_own_source_is_bound() {
         let (_dirs, _tmp, sandbox, home) = session(
-            "plan-patch-home",
+            "plan-attachment-home",
             |home| fs::create_dir_all(home.join(".config/app")).unwrap(),
             |home| {
                 vec![mapping(
@@ -2742,7 +2749,7 @@ mod tests {
         );
         let app = home.join(".config/app");
         let t = translate(&sandbox, &NetPlan::none()).unwrap();
-        // The home is the box's: a patch in it is no mount of the
+        // The home is the box's: an attachment in it is no mount of the
         // translation, which opens nothing.
         assert_eq!(mount(&t, "/home/.config/app"), None);
         assert_eq!(mount(&t, "/home"), Some(&bind(home, false, Origin::Home)));
@@ -2752,18 +2759,21 @@ mod tests {
         };
         assert_eq!(
             *mount,
-            PlannedMount::new("/home/.config/app", bind(app.clone(), true, Origin::Patch))
+            PlannedMount::new(
+                "/home/.config/app",
+                bind(app.clone(), true, Origin::Attachment)
+            )
         );
         assert_eq!(object(source), object_at(&app));
     }
 
-    /// A tree is opened once. Its patches are read beneath what was opened,
+    /// A tree is opened once. Its attachments are read beneath what was opened,
     /// and its own bind is made from it: another directory put at the
     /// tree's host path afterwards is read by neither.
     #[test]
-    fn a_tree_s_patches_are_read_beneath_the_directory_opened_for_it() {
+    fn a_tree_s_attachments_are_read_beneath_the_directory_opened_for_it() {
         let (dirs, _tmp, sandbox, home) = session(
-            "plan-patch-one-root",
+            "plan-attachment-one-root",
             |home| {
                 fs::create_dir_all(home.join("notes-src")).unwrap();
                 fs::create_dir_all(home.join("notes")).unwrap();
@@ -2779,7 +2789,8 @@ mod tests {
         fs::create_dir_all(home.join("notes-src")).unwrap();
         fs::create_dir_all(home.join("notes")).unwrap();
 
-        let placed = place_tree_patches(&t.trees, &roots, &t.tree_patches, &t.staged).unwrap();
+        let placed =
+            place_tree_attachments(&t.trees, &roots, &t.tree_attachments, &t.staged).unwrap();
         let [(_, opened)] = placed.as_slice() else {
             panic!("{placed:?}");
         };
@@ -2805,7 +2816,7 @@ mod tests {
     fn a_missing_mount_point_in_the_session_home_is_made_in_the_home() {
         let outside = tempfile::TempDir::new().unwrap();
         let (_dirs, _tmp, sandbox, home) = session(
-            "plan-patch-home-missing",
+            "plan-attachment-home-missing",
             |_| {},
             |_| vec![mapping(outside.path(), "/home/.config/app", false)],
         );
@@ -2826,16 +2837,16 @@ mod tests {
         let elsewhere = tempfile::TempDir::new().unwrap();
         let source = tempfile::TempDir::new().unwrap();
         let (_dirs, _tmp, sandbox, _home) = session(
-            "plan-patch-home-link",
+            "plan-attachment-home-link",
             |home| std::os::unix::fs::symlink(elsewhere.path(), home.join(".config")).unwrap(),
             |_| vec![mapping(source.path(), "/home/.config/app", false)],
         );
-        let Refusal::PatchRefused { what, why } = patch_refusal(placed(&sandbox)) else {
+        let Refusal::AttachmentRefused { what, why } = attachment_refusal(placed(&sandbox)) else {
             panic!("not refused in the box's words");
         };
         assert_eq!(
             what,
-            "placing the patch from outside the session at `/home/.config/app`"
+            "placing the attachment from outside the session at `/home/.config/app`"
         );
         assert!(why.contains("~/.config"), "{why}");
         assert!(!elsewhere.path().join("app").exists());
@@ -2869,7 +2880,7 @@ mod tests {
         for (way, make) in ways {
             let made = std::cell::RefCell::new(PathBuf::new());
             let (_dirs, _tmp, sandbox, _home) = session(
-                &format!("plan-patch-leaves-{way}"),
+                &format!("plan-attachment-leaves-{way}"),
                 |home| {
                     fs::create_dir_all(home.join("x")).unwrap();
                     fs::create_dir_all(home.join("target")).unwrap();
@@ -2877,11 +2888,12 @@ mod tests {
                 },
                 |_| vec![mapping(&made.borrow(), "/home/target", false)],
             );
-            let Refusal::PatchRefused { what, why } = patch_refusal(placed(&sandbox)) else {
+            let Refusal::AttachmentRefused { what, why } = attachment_refusal(placed(&sandbox))
+            else {
                 panic!("{way}: not refused in the box's words");
             };
             assert_eq!(
-                what, "reading the patch for `/home/target` from the session's home",
+                what, "reading the attachment for `/home/target` from the session's home",
                 "{way}"
             );
             assert!(why.contains("home"), "{way}: {why}");
@@ -2889,12 +2901,12 @@ mod tests {
     }
 
     /// A stow link in the home, relative and climbing above its own
-    /// directory, is followed: the patch is read from what it names and
+    /// directory, is followed: the attachment is read from what it names and
     /// placed at the path that holds no link.
     #[test]
     fn a_stow_link_that_stays_in_the_home_is_followed() {
         let (_dirs, _tmp, sandbox, home) = session(
-            "plan-patch-stow",
+            "plan-attachment-stow",
             |home| {
                 fs::create_dir_all(home.join("dotfiles/nvim/.config/nvim")).unwrap();
                 fs::create_dir_all(home.join(".config")).unwrap();
@@ -2924,12 +2936,12 @@ mod tests {
     }
 
     /// A dangling link that stays in the home gets its target made in the
-    /// home, and the patch is placed there.
+    /// home, and the attachment is placed there.
     #[test]
     fn a_dangling_link_in_the_home_gets_its_target_made_in_the_home() {
         let outside = tempfile::TempDir::new().unwrap();
         let (_dirs, _tmp, sandbox, home) = session(
-            "plan-patch-dangling",
+            "plan-attachment-dangling",
             |home| std::os::unix::fs::symlink("real/deep", home.join("link")).unwrap(),
             |_| vec![mapping(outside.path(), "/home/link", false)],
         );
@@ -2941,9 +2953,9 @@ mod tests {
     /// `~/a` and `~/a/b`: both sources are the home's own, opened before
     /// either is placed, and the inner mount point is the outer source's.
     #[test]
-    fn a_patch_nested_in_another_is_read_from_the_home_and_placed_in_the_outer() {
+    fn an_attachment_nested_in_another_is_read_from_the_home_and_placed_in_the_outer() {
         let (_dirs, _tmp, sandbox, home) = session(
-            "plan-patch-nested-home",
+            "plan-attachment-nested-home",
             |home| fs::create_dir_all(home.join("a/b")).unwrap(),
             |home| {
                 vec![
@@ -2959,14 +2971,14 @@ mod tests {
         assert_eq!(object(&placed[1].1), object_at(&home.join("a/b")));
     }
 
-    /// A mount point missing in a patch bound read-only is not made: the
+    /// A mount point missing in an attachment bound read-only is not made: the
     /// box could not make it there either.
     #[test]
-    fn a_mount_point_missing_in_a_read_only_patch_is_refused() {
+    fn a_mount_point_missing_in_a_read_only_attachment_is_refused() {
         let outer = tempfile::TempDir::new().unwrap();
         let inner = tempfile::TempDir::new().unwrap();
         let (_dirs, _tmp, sandbox, _home) = session(
-            "plan-patch-nested-ro",
+            "plan-attachment-nested-ro",
             |home| fs::create_dir_all(home.join("a")).unwrap(),
             |_| {
                 vec![
@@ -2975,22 +2987,22 @@ mod tests {
                 ]
             },
         );
-        let Refusal::PatchRefused { what, .. } = patch_refusal(placed(&sandbox)) else {
+        let Refusal::AttachmentRefused { what, .. } = attachment_refusal(placed(&sandbox)) else {
             panic!("not refused in the box's words");
         };
         assert_eq!(
             what,
-            "placing the patch from outside the session at `/home/a/b`"
+            "placing the attachment from outside the session at `/home/a/b`"
         );
         assert!(!outer.path().join("b").exists());
     }
 
-    /// Of two patches at one place the later is the one the box sees,
+    /// Of two attachments at one place the later is the one the box sees,
     /// whether they name the place the same way or through a link.
     #[test]
-    fn of_two_patches_at_one_place_the_later_stays() {
+    fn of_two_attachments_at_one_place_the_later_stays() {
         let (_dirs, _tmp, sandbox, home) = session(
-            "plan-patch-twice-home",
+            "plan-attachment-twice-home",
             |home| {
                 for dir in ["one", "two", "three", "dup", "real"] {
                     fs::create_dir_all(home.join(dir)).unwrap();
@@ -3012,7 +3024,7 @@ mod tests {
             .map(|(m, source)| (m.target.as_str(), object(source)))
             .collect();
         // Sorted by the mount point as written, `/home/alias` is before
-        // `/home/real`, so `/home/real`'s own patch is the later of the two.
+        // `/home/real`, so `/home/real`'s own attachment is the later of the two.
         assert_eq!(
             seen,
             [
@@ -3022,12 +3034,12 @@ mod tests {
         );
     }
 
-    /// A patch read from the home lands in the home or the workbench, or
+    /// An attachment read from the home lands in the home or the workbench, or
     /// the box is refused as `new_container` refuses it.
     #[test]
-    fn a_patch_read_from_the_home_that_lands_outside_the_trees_is_refused() {
+    fn an_attachment_read_from_the_home_that_lands_outside_the_trees_is_refused() {
         let (_dirs, _tmp, sandbox, _home) = session(
-            "plan-patch-out",
+            "plan-attachment-out",
             |home| fs::create_dir_all(home.join("x")).unwrap(),
             |home| vec![mapping(&home.join("x"), "/opt/x", false)],
         );
@@ -3044,22 +3056,24 @@ mod tests {
     }
 
     #[test]
-    fn a_patch_inside_another_patch_is_bound_where_its_point_exists() {
+    fn an_attachment_inside_another_attachment_is_bound_where_its_point_exists() {
         let outer = tempfile::TempDir::new().unwrap();
         let inner = tempfile::TempDir::new().unwrap();
-        let patches = |outer: &Path, inner: &Path| {
+        let attachments = |outer: &Path, inner: &Path| {
             vec![
                 mapping(outer, "/opt/outer", false),
                 mapping(inner, "/opt/outer/inner", false),
             ]
         };
-        let (_dirs, config) =
-            session_config("plan-patch-nested", patches(outer.path(), inner.path()));
+        let (_dirs, config) = session_config(
+            "plan-attachment-nested",
+            attachments(outer.path(), inner.path()),
+        );
         let (_tmp, sandbox) = make_sandbox(config, |_| {});
         assert_eq!(
             refusal(translate(&sandbox, &NetPlan::none())),
             Refusal::MountPointMissing {
-                what: "a patch",
+                what: "an attachment",
                 target: "/opt/outer/inner".to_owned(),
             }
         );
@@ -3067,22 +3081,22 @@ mod tests {
         let t = translate(&sandbox, &NetPlan::none()).unwrap();
         assert_eq!(
             mount(&t, "/opt/outer/inner"),
-            Some(&bind(inner.path().to_path_buf(), true, Origin::Patch))
+            Some(&bind(inner.path().to_path_buf(), true, Origin::Attachment))
         );
     }
 
     #[test]
-    fn a_patch_inside_proc_is_refused() {
+    fn an_attachment_inside_proc_is_refused() {
         let source = tempfile::TempDir::new().unwrap();
         let (_dirs, config) = session_config(
-            "plan-patch-proc",
+            "plan-attachment-proc",
             vec![mapping(source.path(), "/proc/sys/x", false)],
         );
         let (_tmp, sandbox) = make_sandbox(config, |_| {});
         assert_eq!(
             refusal(translate(&sandbox, &NetPlan::none())),
             Refusal::MountInside {
-                what: "a patch",
+                what: "an attachment",
                 target: "/proc/sys/x".to_owned(),
                 inside: "/proc".to_owned(),
             }
@@ -3280,31 +3294,31 @@ mod tests {
     }
 
     #[test]
-    fn a_file_patch_with_no_mount_point_in_the_rootfs_is_refused() {
+    fn a_file_attachment_with_no_mount_point_in_the_rootfs_is_refused() {
         let source = tempfile::TempDir::new().unwrap();
         let file = source.path().join("app.conf");
         fs::write(&file, "x").unwrap();
         let (_dirs, config) = session_config(
-            "plan-patch-file",
+            "plan-attachment-file",
             vec![mapping(&file, "/etc/app.conf", true)],
         );
         let (_tmp, sandbox) = make_sandbox(config, |_| {});
         assert_eq!(
             refusal(translate(&sandbox, &NetPlan::none())),
             Refusal::MountPointMissing {
-                what: "a patch",
+                what: "an attachment",
                 target: "/etc/app.conf".to_owned(),
             }
         );
     }
 
     #[test]
-    fn a_file_patch_over_a_file_in_the_rootfs_is_bound() {
+    fn a_file_attachment_over_a_file_in_the_rootfs_is_bound() {
         let source = tempfile::TempDir::new().unwrap();
         let file = source.path().join("app.conf");
         fs::write(&file, "x").unwrap();
         let (_dirs, config) = session_config(
-            "plan-patch-file-ok",
+            "plan-attachment-file-ok",
             vec![mapping(&file, "/etc/app.conf", true)],
         );
         let (_tmp, sandbox) = make_sandbox(config, |synth| {
@@ -3317,31 +3331,31 @@ mod tests {
                 source: file,
                 read_only: true,
                 file: true,
-                origin: Origin::Patch,
+                origin: Origin::Attachment,
             })
         );
     }
 
     #[test]
-    fn a_patch_whose_source_is_not_what_it_says_is_refused() {
+    fn an_attachment_whose_source_is_not_what_it_says_is_refused() {
         let source = tempfile::TempDir::new().unwrap();
         let (_dirs, config) = session_config(
-            "plan-patch-kind",
+            "plan-attachment-kind",
             vec![mapping(source.path(), "/opt/data", true)],
         );
         let (_tmp, sandbox) = make_sandbox(config, |_| {});
         assert!(matches!(
             refusal(translate(&sandbox, &NetPlan::none())),
-            Refusal::PatchSource { .. }
+            Refusal::AttachmentSource { .. }
         ));
     }
 
     #[test]
-    fn of_two_patches_at_one_target_the_later_is_bound() {
+    fn of_two_attachments_at_one_target_the_later_is_bound() {
         let first = tempfile::TempDir::new().unwrap();
         let second = tempfile::TempDir::new().unwrap();
         let (_dirs, config) = session_config(
-            "plan-patch-twice",
+            "plan-attachment-twice",
             vec![
                 mapping(first.path(), "/opt/data", false),
                 mapping(second.path(), "/opt/data", false),
@@ -3355,7 +3369,7 @@ mod tests {
                 .filter(|mount| mount.target == "/opt/data")
                 .map(|mount| &mount.what)
                 .collect::<Vec<_>>(),
-            [&bind(second.path().to_path_buf(), true, Origin::Patch)]
+            [&bind(second.path().to_path_buf(), true, Origin::Attachment)]
         );
     }
 
@@ -4159,12 +4173,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    /// A session as minimald makes one, with a read-only patch whose source
+    /// A session as minimald makes one, with a read-only attachment whose source
     /// lies in the home and whose mount point is that source: the home is
-    /// writable, the patch over it is not.
+    /// writable, the attachment over it is not.
     #[tokio::test]
-    async fn a_read_only_patch_in_the_session_home_is_bound_over_it() {
-        let name = "a_read_only_patch_in_the_session_home_is_bound_over_it";
+    async fn a_read_only_attachment_in_the_session_home_is_bound_over_it() {
+        let name = "a_read_only_attachment_in_the_session_home_is_bound_over_it";
         let Some(Probe {
             base_dir,
             build,
@@ -4223,10 +4237,10 @@ int main(int argc, char **argv) {
         assert_eq!(fs::read_to_string(home.join("y")).unwrap(), "/workbench\n");
     }
 
-    /// A session with one read-only directory patch read from `notes-src` in
+    /// A session with one read-only directory attachment read from `notes-src` in
     /// its home and placed at `~/notes`, and a directory outside the home
     /// that holds `key`. Returns the sandbox and the two directories.
-    async fn session_with_a_patch_and_a_secret(
+    async fn session_with_an_attachment_and_a_secret(
         probe: &Probe,
         name: &str,
     ) -> (tempfile::TempDir, Sandbox, PathBuf, PathBuf) {
@@ -4256,7 +4270,7 @@ int main(int argc, char **argv) {
         (sandbox_home, sandbox, source, secret)
     }
 
-    /// A patch's source in the session's home is the box's to rename. One
+    /// An attachment's source in the session's home is the box's to rename. One
     /// swapped for a link out of the home after the box was translated, and
     /// before its sources are opened, is not followed: the plan is refused,
     /// or the launch fails, and no box lists the directory the link names.
@@ -4267,7 +4281,7 @@ int main(int argc, char **argv) {
             return;
         };
         let (_sandbox_home, sandbox, source, secret) =
-            session_with_a_patch_and_a_secret(&probe, "plan-swap-early").await;
+            session_with_an_attachment_and_a_secret(&probe, "plan-swap-early").await;
         let moved = source.with_file_name("notes-moved");
         let (from, to) = (source.clone(), secret.clone());
         BEFORE_SOURCES.with(|hook| {
@@ -4332,7 +4346,7 @@ int main(int argc, char **argv) {
             return;
         };
         let (_sandbox_home, sandbox, source, secret) =
-            session_with_a_patch_and_a_secret(&probe, "plan-swap-late").await;
+            session_with_an_attachment_and_a_secret(&probe, "plan-swap-late").await;
         let mut planned = sandbox
             .boxlaunch_spec(
                 &NetPlan::none(),
@@ -4386,7 +4400,7 @@ int main(int argc, char **argv) {
         assert_eq!(said, "", "the program ran");
     }
 
-    /// A file patch's mount point in the home, swapped for a link once the
+    /// A file attachment's mount point in the home, swapped for a link once the
     /// box is planned: the launch does not mount on a link, and fails at its
     /// mounts.
     #[tokio::test]
@@ -4476,18 +4490,18 @@ int main(int argc, char **argv) {
             .collect()
     }
 
-    /// One session with patches of every kind, launched by the box launcher
+    /// One session with attachments of every kind, launched by the box launcher
     /// and then by hakoniwa: a file read-only and one read-write that the
     /// build creates, a directory each way, `~/a` and `~/a/b`, a stow link
-    /// that stays in the home, two patches at one place, and a source from
+    /// that stays in the home, two attachments at one place, and a source from
     /// outside the session whose mount point is missing. Each box sees the
     /// same files, may write the same places, and differs from the other in
     /// nothing but what is known.
     #[tokio::test]
-    async fn a_patched_session_looks_the_same_from_both_launchers() {
+    async fn a_session_with_attachments_looks_the_same_from_both_launchers() {
         use std::io::Write as _;
 
-        let name = "a_patched_session_looks_the_same_from_both_launchers";
+        let name = "a_session_with_attachments_looks_the_same_from_both_launchers";
         let Some(probe) = probe(name) else {
             return;
         };
@@ -4518,29 +4532,30 @@ int main(int argc, char **argv) {
         let outside = probe.build.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("ext"), "").unwrap();
-        let patch = |from: &Path, at: &str, read_only: bool, is_file: bool| common::FsMapping {
-            host_path: from.to_str().unwrap().to_owned(),
-            sandbox_path: Some(at.to_owned()),
-            read_only,
-            is_file,
-            create_if_missing: true,
-        };
-        let patches = vec![
-            patch(&home.join("ro.txt"), "/home/ro.txt", true, true),
-            patch(&home.join("made.json"), "/home/made.json", false, true),
-            patch(&home.join("dro"), "/home/dro", true, false),
-            patch(&home.join("drw"), "/home/drw", false, false),
-            patch(&home.join("a/b"), "/home/a/b", true, false),
-            patch(&home.join("a"), "/home/a", false, false),
-            patch(&home.join(".config/app"), "/home/.config/app", true, false),
-            patch(&home.join("one"), "/home/dup", true, false),
-            patch(&home.join("two"), "/home/dup", true, false),
-            patch(&outside, "/home/ext/new", true, false),
+        let attachment =
+            |from: &Path, at: &str, read_only: bool, is_file: bool| common::FsMapping {
+                host_path: from.to_str().unwrap().to_owned(),
+                sandbox_path: Some(at.to_owned()),
+                read_only,
+                is_file,
+                create_if_missing: true,
+            };
+        let attachments = vec![
+            attachment(&home.join("ro.txt"), "/home/ro.txt", true, true),
+            attachment(&home.join("made.json"), "/home/made.json", false, true),
+            attachment(&home.join("dro"), "/home/dro", true, false),
+            attachment(&home.join("drw"), "/home/drw", false, false),
+            attachment(&home.join("a/b"), "/home/a/b", true, false),
+            attachment(&home.join("a"), "/home/a", false, false),
+            attachment(&home.join(".config/app"), "/home/.config/app", true, false),
+            attachment(&home.join("one"), "/home/dup", true, false),
+            attachment(&home.join("two"), "/home/dup", true, false),
+            attachment(&outside, "/home/ext/new", true, false),
         ];
-        let config = launchable("plan-patched")
+        let config = launchable("plan-attachmented")
             .with_rootfs(std::iter::once(SandboxMapped::Dir(probe.rootfs.clone())))
             .with_dns(false)
-            .with_session_dirs_mapped(home.clone(), working, patches);
+            .with_session_dirs_mapped(home.clone(), working, attachments);
         let sandbox_home = tempfile::tempdir_in(&probe.base_dir).unwrap();
         let mut sandbox = config
             .build(sandbox_home.path().join("sandbox"), ())
@@ -4653,11 +4668,11 @@ int main(int argc, char **argv) {
         );
 
         let launcher = without_the_known_flags(&launcher);
-        // hakoniwa's box shows the directory its patches were staged in;
-        // the launcher binds each patch where it goes and stages none.
+        // hakoniwa's box shows the directory its attachments were staged in;
+        // the launcher binds each attachment where it goes and stages none.
         let hakoniwa: Vec<String> = report(&hakoniwa_out)
             .into_iter()
-            .filter(|line| !line.starts_with("own /.minimal-patch "))
+            .filter(|line| !line.starts_with("own /.minimal-attachment "))
             .collect();
         let only_launcher: Vec<&str> = launcher
             .iter()
@@ -4669,7 +4684,7 @@ int main(int argc, char **argv) {
             .filter(|l| !launcher.contains(l))
             .map(String::as_str)
             .collect();
-        // The session, as for a box with no patch, and nothing else.
+        // The session, as for a box with no attachment, and nothing else.
         let (known_launcher, known_hakoniwa) = known_differences();
         assert_eq!(
             (only_launcher.as_slice(), only_hakoniwa.as_slice()),
@@ -4679,12 +4694,12 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// A patch whose source leaves the home is refused by both launchers in
+    /// An attachment whose source leaves the home is refused by both launchers in
     /// the same words: by the box launcher when the box is planned, by
     /// hakoniwa's box before its program runs.
     #[tokio::test]
-    async fn a_patch_that_leaves_the_home_is_refused_in_the_same_words_by_both() {
-        let name = "a_patch_that_leaves_the_home_is_refused_in_the_same_words_by_both";
+    async fn an_attachment_that_leaves_the_home_is_refused_in_the_same_words_by_both() {
+        let name = "an_attachment_that_leaves_the_home_is_refused_in_the_same_words_by_both";
         let Some(probe) = probe(name) else {
             return;
         };
@@ -4729,7 +4744,7 @@ int main(int argc, char **argv) {
                 None,
                 BoxStreams::Pipes,
             ) {
-                Err(PlanError::Refused(refused @ Refusal::PatchRefused { .. })) => {
+                Err(PlanError::Refused(refused @ Refusal::AttachmentRefused { .. })) => {
                     refused.to_string()
                 }
                 other => panic!("{way}: the launcher's plan: {other:?}"),
@@ -5226,15 +5241,15 @@ int main(int argc, char **argv) {
         assert_eq!(ran[0], ran[1]);
     }
 
-    /// A box bound to a host directory, with one patch that lands in that
+    /// A box bound to a host directory, with one attachment that lands in that
     /// directory and one that lands outside it, runs the same through both
     /// launchers.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_bound_box_with_patches_runs_the_same_from_both_launchers() {
+    async fn a_bound_box_with_attachments_runs_the_same_from_both_launchers() {
         const SCRIPT: &str = "cat data/f /opt/data/f; \
             if : 2>/dev/null >data/written; then echo wrote; else echo read-only; fi; \
             if : 2>/dev/null >made; then echo made; else echo refused; fi; pwd";
-        let name = "a_bound_box_with_patches_runs_the_same_from_both_launchers";
+        let name = "a_bound_box_with_attachments_runs_the_same_from_both_launchers";
         if let Some(why) = host_refuses() {
             skip(name, &why);
             return;
@@ -5248,7 +5263,7 @@ int main(int argc, char **argv) {
         let (work, source) = (dirs.path().join("work"), dirs.path().join("source"));
         fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("f"), "patched\n").unwrap();
+        fs::write(source.join("f"), "attachmented\n").unwrap();
         let inside = format!("{}/data", work.display());
         let mut ran = Vec::new();
         for launcher in [
@@ -5256,7 +5271,7 @@ int main(int argc, char **argv) {
             crate::config::BoxLauncherChoice::Boxlaunch,
         ] {
             let home = tempfile::tempdir_in(&base_dir).unwrap();
-            let mut sandbox = launchable("bound-patches")
+            let mut sandbox = launchable("bound-attachments")
                 .with_launcher(launcher)
                 .with_wd(
                     work.clone(),
@@ -5297,7 +5312,9 @@ int main(int argc, char **argv) {
         }
         assert_eq!(ran[0].0, Ok(()), "{:?}", ran[0]);
         assert!(
-            ran[0].1.starts_with("patched\npatched\nread-only\nmade\n"),
+            ran[0]
+                .1
+                .starts_with("attachmented\nattachmented\nread-only\nmade\n"),
             "{:?}",
             ran[0]
         );

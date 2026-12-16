@@ -39,7 +39,7 @@ use crate::traced::spawn_blocking;
 use camino::{Utf8Path, Utf8PathBuf};
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives};
 use mctx::{AddDepMode, Context, Error};
-use mfile::{EnvPatches, EnvVarValue};
+use mfile::{EnvAttachments, EnvVarValue};
 use op::Runnable;
 use ot::OpTracker;
 use paths::{DaemonAbsPath, DaemonRelPath, SandboxAbsPath};
@@ -131,10 +131,10 @@ const ATTACH_ENV_HOOK_BASH: &str = constcat::concat!(
 /// The second half of the bash rc: the user's own startup file.
 ///
 /// A session bash is started `--noprofile --rcfile <this file>`, so this is
-/// the only place a `~/.bashrc` patched into the session home can be reached
-/// from. Without it bash is the one shell whose startup file a loadout patch
+/// the only place a `~/.bashrc` attached into the session home can be reached
+/// from. Without it bash is the one shell whose startup file a loadout attachment
 /// cannot reach — zsh, fish, and nushell all read theirs out of the session
-/// home, which is where patches land, on their own.
+/// home, which is where attachments land, on their own.
 ///
 /// Sourced *after* the hook above, which is the ordering every other shell
 /// gets from its own vendor integration point (`/etc/zsh/zshrc` runs before
@@ -154,7 +154,7 @@ const ATTACH_ENV_HOOK_BASH: &str = constcat::concat!(
 /// login_shell` as off has no business running files whose whole purpose is
 /// once-per-login setup (agent startup, unguarded `PATH` prepends). A
 /// dotfiles tree that keeps its bash setup in `~/.bash_profile` reaches this
-/// shell by naming the patch `dest = ".bashrc"` — the destination is the
+/// shell by naming the attachment `dest = ".bashrc"` — the destination is the
 /// user's to choose, unlike the layout of a real home directory.
 const ATTACH_ENV_BASH_USER_RC: &str = r#"# minimal: user startup file
 if [ -n "${HOME:-}" ] && [ -r "$HOME/.bashrc" ]; then
@@ -263,9 +263,9 @@ pub struct EnvArgs {
     state_base_dir: DaemonAbsPath,
 
     packages: Vec<String>,
-    /// The `patch` table of the task the box runs as its first process,
+    /// The `attachment` table of the task the box runs as its first process,
     /// with the task's name, mounted over the box's home and tree.
-    patches: Option<(String, EnvPatches)>,
+    attachments: Option<(String, EnvAttachments)>,
     env_vars: Option<BTreeMap<String, EnvVarValue>>,
     ot: Option<OpTracker>,
     network: sandbox::NetPlan,
@@ -280,7 +280,7 @@ pub struct EnvArgs {
     /// When true (default), [`Env::build`] consumes package
     /// [`SetupForPackages`] output for `env_vars`/`fs_mappings`.
     /// When false, the caller supplies both via `env_vars` /
-    /// `patches` and `state_dirs` is derived from resolved values
+    /// `attachments` and `state_dirs` is derived from resolved values
     /// shaped `/state/<prefix>`.
     ///
     /// [`SetupForPackages`]: graph::SetupForPackages
@@ -322,7 +322,7 @@ impl EnvArgs {
             home: home.into(),
             state_base_dir: state_base_dir.into(),
             packages: Vec::new(),
-            patches: None,
+            attachments: None,
             env_vars: None,
             ot: None,
             network: sandbox::NetPlan::host(),
@@ -347,7 +347,7 @@ impl EnvArgs {
     /// Opts out of consuming `env_vars` / `fs_mappings` from
     /// `SetupForPackages`. Callers on this path must funnel package
     /// contributions through `.with_resolved_env_vars` /
-    /// `.with_patches` themselves.
+    /// `.with_attachments` themselves.
     #[must_use]
     pub fn without_package_attr_wiring(mut self) -> Self {
         self.include_package_attr_wiring = false;
@@ -365,14 +365,18 @@ impl EnvArgs {
         self
     }
 
-    /// Mounts the own `patch` table of task `task`, the box's first
+    /// Mounts the own `attachment` table of task `task`, the box's first
     /// process, in the session layout: `~/` is the box's home, as when the
-    /// daemon ran the task in its own sandbox (`mctx::session_patch_mappings`).
+    /// daemon ran the task in its own sandbox (`mctx::session_attachment_mappings`).
     /// The caller refuses an entry that is not under `~/` first
-    /// (`crate::task_patches::refuse_patches_outside_home`).
+    /// (`crate::task_attachments::refuse_attachments_outside_home`).
     #[must_use]
-    pub fn with_patches(mut self, task: impl Into<String>, patches: EnvPatches) -> Self {
-        self.patches = Some((task.into(), patches));
+    pub fn with_attachments(
+        mut self,
+        task: impl Into<String>,
+        attachments: EnvAttachments,
+    ) -> Self {
+        self.attachments = Some((task.into(), attachments));
         self
     }
 
@@ -694,10 +698,10 @@ impl Env {
         crate::box_runtime::layer_trust_env(&mut pkg_env_vars, any_ca, ships_bundle);
 
         let home = args.home.as_utf8_path().as_std_path();
-        let fs_mappings = match &args.patches {
-            Some((task, patch)) => mctx::session_patch_mappings(
+        let fs_mappings = match &args.attachments {
+            Some((task, attachment)) => mctx::session_attachment_mappings(
                 task,
-                patch,
+                attachment,
                 home,
                 args.cwd.as_utf8_path().as_std_path(),
             )
@@ -710,7 +714,7 @@ impl Env {
                 args.cwd.as_utf8_path().as_std_path().to_path_buf(),
                 fs_mappings,
             )
-            //.with_wd(args.cwd.as_utf8_path(), false, patch.into())
+            //.with_wd(args.cwd.as_utf8_path(), false, attachment.into())
             .with_rootfs(
                 rootfs_dirs
                     .into_iter()
@@ -759,12 +763,12 @@ impl Env {
             .build(base_dir, BridgeChannel { tx })
             .await
             .map_err(|e| {
-                // A task's patch entry behind the failure is named as declared.
-                match args.patches.as_ref().and_then(|(task, patch)| {
-                    mctx::session_patch_error(
+                // A task's attachment entry behind the failure is named as declared.
+                match args.attachments.as_ref().and_then(|(task, attachment)| {
+                    mctx::session_attachment_error(
                         &e,
                         task,
-                        patch,
+                        attachment,
                         args.home.as_utf8_path().as_std_path(),
                     )
                 }) {
@@ -1013,7 +1017,7 @@ fn install_min_helpers(rootfs: &Path) -> std::io::Result<()> {
 ///
 /// These live in the *rootfs*, at each shell's own vendor/system integration
 /// point, for two reasons. They are outside the session home, which is where
-/// loadout patches land — so nothing a loadout does can collide with them or
+/// loadout attachments land — so nothing a loadout does can collide with them or
 /// remove them. And they are installed by the daemon for every session, so no
 /// loadout or project author has to know the mechanism exists, which a
 /// composed `PROMPT_COMMAND` recipe would have required.
@@ -1914,10 +1918,10 @@ impl BoxChannel {
         };
 
         // inbox#602: the task comes from the box's own minimal.toml, which
-        // anything in the box can edit, and no policy judged its patches. Only
+        // anything in the box can edit, and no policy judged its attachments. Only
         // entries under `~/`, the session's home, are mounted.
         if let Err(refusal) =
-            crate::task_patches::refuse_patches_outside_home(task_name, &task.patch)
+            crate::task_attachments::refuse_attachments_outside_home(task_name, &task.attachment)
         {
             let _ = writeln!(stream, "error: {refusal}");
             return relay_refusal_exit(stream, relays, task_name, EXIT_CONFIG);
@@ -2020,7 +2024,7 @@ impl BoxChannel {
                     // an `inherit_cwd` task.
                     None,
                     task.state_key.as_ref(),
-                    Some(&task.patch),
+                    Some(&task.attachment),
                     Some(&task.vars),
                     task.packages.clone(),
                     network,
@@ -2029,7 +2033,7 @@ impl BoxChannel {
                     // home would expand a package's `~/.claude.json` onto the
                     // read-only rootfs (#1204); the session has a real,
                     // writable home and this channel already holds it.
-                    mctx::PatchHome::Session(self.home.clone()),
+                    mctx::AttachmentHome::Session(self.home.clone()),
                     mctx::WdLayout::Session {
                         home: self.home.as_utf8_path().to_path_buf().into(),
                         working: self.working.as_utf8_path().to_path_buf().into(),
@@ -4601,7 +4605,7 @@ mod tests {
     /// shell we support, at that shell's own vendor/system integration point
     /// — installed by the daemon, so no loadout or project author has to know
     /// the mechanism exists, and outside the session home, so no loadout
-    /// patch can collide with one.
+    /// attachment can collide with one.
     #[test]
     fn every_session_rootfs_carries_the_attach_env_hooks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4741,12 +4745,12 @@ mod tests {
         (tmp, rootfs, home)
     }
 
-    /// The point of the whole file: a `~/.bashrc` patched into the session
+    /// The point of the whole file: a `~/.bashrc` attached into the session
     /// home runs, and runs *after* the daemon's hook is in place — so the
-    /// same `dest = ".bashrc"` patch that works for `.zshrc` and
+    /// same `dest = ".bashrc"` attachment that works for `.zshrc` and
     /// `config.fish` works for bash.
     #[test]
-    fn a_patched_bashrc_is_sourced_after_the_hook() {
+    fn an_attached_bashrc_is_sourced_after_the_hook() {
         let (_tmp, rootfs, home) = rootfs_and_home();
         std::fs::write(
             home.join(".bashrc"),
@@ -4795,7 +4799,7 @@ mod tests {
 
     /// And a home carrying *only* a login-chain file gets nothing — the same
     /// silence `docker exec -it … bash` or a Linux terminal emulator gives
-    /// it. The fix is the patch's `dest`, which is the user's to name.
+    /// it. The fix is the attachment's `dest`, which is the user's to name.
     #[test]
     fn a_login_chain_file_alone_is_not_a_bashrc() {
         for file in [".bash_profile", ".bash_login", ".profile"] {
@@ -7135,14 +7139,14 @@ exit $rc
         );
     }
 
-    /// An in-box `min task run` refuses a task whose patch entry is not under
+    /// An in-box `min task run` refuses a task whose attachment entry is not under
     /// `~/` before it reaches the session, with exit 3 for a helper that
-    /// relays it, and lets a `~/` entry and a task with no patches through to
+    /// relays it, and lets a `~/` entry and a task with no attachments through to
     /// the session, which is gone in this harness (inbox#602). An entry the
     /// box adds to its own minimal.toml after the channel started is refused
     /// the same way, since each run reads the file again.
     #[tokio::test]
-    async fn in_box_run_refuses_a_patch_outside_home() {
+    async fn in_box_run_refuses_an_attachment_outside_home() {
         let repo = tempdir().unwrap();
         let fakepkgs = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../mctx/testdata/fakepkgs")
@@ -7151,9 +7155,9 @@ exit $rc
         let manifest = format!(
             "[upstream]\ndir = {:?}\n\n\
              [tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
-             patch.dir.\"/etc\" = \"read-only\"\n\n\
+             attachment.dir.\"/etc\" = \"read-only\"\n\n\
              [tasks.home]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
-             patch.dir.\"~/.cache/tool\" = \"read-write\"\n\n\
+             attachment.dir.\"~/.cache/tool\" = \"read-write\"\n\n\
              [tasks.plain]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n",
             fakepkgs.display().to_string()
         );
@@ -7163,8 +7167,8 @@ exit $rc
             "web",
             repo.path(),
         );
-        let refusal = "error: refused task 'abs': its `patch.dir` entry `/etc` is not under \
-                       `~/`, the session's home, and a task may patch in only paths there; a \
+        let refusal = "error: refused task 'abs': its `attachments.dir` entry `/etc` is not under \
+                       `~/`, the session's home, and a task may attach in only paths there; a \
                        loadout copies host files in at activation, not as a live mount";
         for (line, want) in [
             ("run%abs", vec![refusal.to_string()]),
@@ -7188,7 +7192,7 @@ exit $rc
 
         std::fs::write(
             repo.path().join("minimal.toml"),
-            format!("{manifest}patch.file.\"/run/x.sock\" = \"read-only\"\n"),
+            format!("{manifest}attachment.file.\"/run/x.sock\" = \"read-only\"\n"),
         )
         .unwrap();
         let (mut ours, theirs) = UnixStream::pair().unwrap();
@@ -7203,7 +7207,7 @@ exit $rc
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
             lines[0].starts_with(
-                "error: refused task 'plain': its `patch.file` entry `/run/x.sock` is not \
+                "error: refused task 'plain': its `attachments.file` entry `/run/x.sock` is not \
                  under `~/`"
             ),
             "{lines:?}"
@@ -7312,13 +7316,12 @@ exit $rc
 
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id =
-            crate::test_harness::create_configured_session(&mut client, "runweb", "/tmp").await;
+        let id = crate::test_harness::create_configured_box(&mut client, "runweb", "/tmp").await;
         let handle = server
             .state
-            .sessions_manager()
+            .box_manager()
             .await
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the session resolves");
@@ -8487,11 +8490,10 @@ exit $rc
         // channel's, which knows the name without the record.
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id =
-            crate::test_harness::create_configured_session(&mut client, "recweb", "/tmp").await;
-        let manager = server.state.sessions_manager().await;
+        let id = crate::test_harness::create_configured_box(&mut client, "recweb", "/tmp").await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the session resolves");
@@ -8664,9 +8666,9 @@ exit $rc
         let mut client = server.connect().await;
         // The hand vouched for, so the registry publishes it: both publishes
         // below bind at the box's own address.
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
-        let web = crate::box_actor::tests::finalize_declared_dynamic_ingress_session(
+        let web = crate::box_actor::tests::finalize_declared_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 51),
@@ -8674,7 +8676,7 @@ exit $rc
         )
         .await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -8760,7 +8762,7 @@ exit $rc
     async fn expose_deny_reply_names_the_way_forward() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id = crate::box_actor::tests::finalize_dynamic_ingress_session(
+        let id = crate::box_actor::tests::finalize_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 52),
@@ -8769,9 +8771,9 @@ exit $rc
             None,
         )
         .await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -8795,7 +8797,7 @@ exit $rc
     async fn expose_reply_names_the_renamed_box() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id = crate::box_actor::tests::finalize_dynamic_ingress_session(
+        let id = crate::box_actor::tests::finalize_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 54),
@@ -8804,9 +8806,9 @@ exit $rc
             None,
         )
         .await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -8860,9 +8862,9 @@ exit $rc
             })
             .await
             .unwrap();
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -8883,7 +8885,7 @@ exit $rc
     async fn expose_ask_unattended_reply_names_the_way_forward() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id = crate::box_actor::tests::finalize_dynamic_ingress_session(
+        let id = crate::box_actor::tests::finalize_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 53),
@@ -8892,9 +8894,9 @@ exit $rc
             Some((3000, 3999)),
         )
         .await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -8918,10 +8920,10 @@ exit $rc
     async fn expose_host_address_reply_is_a_plain_message() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let id = crate::test_harness::create_configured_session(&mut client, "web", "/uwu").await;
-        let manager = server.state.sessions_manager().await;
+        let id = crate::test_harness::create_configured_box(&mut client, "web", "/uwu").await;
+        let manager = server.state.box_manager().await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(id))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(id))
             .await
             .unwrap()
             .expect("the box resolves");
@@ -8942,7 +8944,7 @@ exit $rc
     async fn expose_reply_on_a_listen_published_port_is_a_plain_message() {
         let server = crate::test_harness::TestServer::new().await;
         let mut client = server.connect().await;
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         let listener = crate::box_actor::tests::listening_socket();
         let port = crate::box_actor::tests::port_of(&listener);
         let loopback = std::net::Ipv4Addr::new(127, 0, 64, 86);
@@ -8985,9 +8987,9 @@ exit $rc
         let mut client = server.connect().await;
         // The hand vouched for, so the registry publishes it: the allowed
         // publish below binds at the box's own address.
-        let manager = server.state.sessions_manager().await;
+        let manager = server.state.box_manager().await;
         manager.land_range_verdict(crate::net::dns::RangeVerdict::Present);
-        let web = crate::box_actor::tests::finalize_dynamic_ingress_session(
+        let web = crate::box_actor::tests::finalize_dynamic_ingress_box(
             &mut client,
             "web",
             std::net::Ipv4Addr::new(100, 64, 128, 61),
@@ -8997,7 +8999,7 @@ exit $rc
         )
         .await;
         let handle = manager
-            .get_session(crate::box_manager::BoxKeyPredicate::Id(web))
+            .get_box(crate::box_manager::BoxKeyPredicate::Id(web))
             .await
             .unwrap()
             .expect("the box resolves");

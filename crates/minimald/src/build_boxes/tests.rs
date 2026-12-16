@@ -7,7 +7,7 @@ use super::BoxBuildBoxes;
 /// A box record for these tests, in `mode` and under `egress`.
 fn record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -> boxes::Record {
     boxes::Record {
-        id: boxes::SessionId::nil(),
+        id: boxes::BoxId::nil(),
         name: Some("sealed".to_string()),
         username: None,
         project_path: paths::HostAbsPath::try_new("/tmp/project").unwrap(),
@@ -136,7 +136,7 @@ async fn workspace_build_refused_in_deny_all_box() {
 async fn install_through_minenv_sock_takes_the_same_lookup() {
     let state = tempfile::tempdir().unwrap();
     let sealed = boxes_of(boxes::NetworkMode::OwnIp, None, state.path());
-    super::file_table(state.path(), boxes::SessionId::nil(), &table_of(&hash(1))).unwrap();
+    super::file_table(state.path(), boxes::BoxId::nil(), &table_of(&hash(1))).unwrap();
 
     let added = sealed.build_box("claude-code", Vec::new(), &hash(1), true);
     assert!(added.network().await.is_some());
@@ -151,7 +151,7 @@ async fn install_through_minenv_sock_takes_the_same_lookup() {
 async fn a_none_box_build_opens_no_grant() {
     let state = tempfile::tempdir().unwrap();
     let none = boxes_of(boxes::NetworkMode::NoNet, None, state.path());
-    super::file_table(state.path(), boxes::SessionId::nil(), &table_of(&hash(1))).unwrap();
+    super::file_table(state.path(), boxes::BoxId::nil(), &table_of(&hash(1))).unwrap();
 
     let build_box = none.build_box("pkg", Vec::new(), &hash(1), true);
     assert!(
@@ -170,14 +170,14 @@ async fn a_none_box_build_opens_no_grant() {
 async fn grant_applies_only_to_the_expanded_spec_hash() {
     let state = tempfile::tempdir().unwrap();
     let sealed = boxes_of(boxes::NetworkMode::OwnIp, None, state.path());
-    super::file_table(state.path(), boxes::SessionId::nil(), &table_of(&hash(1))).unwrap();
+    super::file_table(state.path(), boxes::BoxId::nil(), &table_of(&hash(1))).unwrap();
 
     let other = sealed.build_box("pkg", Vec::new(), &hash(2), true);
     assert!(other.network().await.is_none());
     let granted = sealed.build_box("another-name", Vec::new(), &hash(1), true);
     assert!(granted.network().await.is_some());
 
-    super::drop_table(state.path(), boxes::SessionId::nil(), &switch()).await;
+    super::drop_table(state.path(), boxes::BoxId::nil(), &switch()).await;
     let ended = sealed.build_box("pkg", Vec::new(), &hash(1), true);
     assert!(ended.network().await.is_none());
 }
@@ -209,7 +209,7 @@ async fn a_box_refuses_a_source_host_it_does_not_list() {
     assert!(reach(Some(open_egress()), None).admits_source("elsewhere.example"));
     assert!(reach(None, None).admits_source("elsewhere.example"));
 
-    super::file_table(state.path(), boxes::SessionId::nil(), &table_of(&hash(1))).unwrap();
+    super::file_table(state.path(), boxes::BoxId::nil(), &table_of(&hash(1))).unwrap();
     let granted = reach(Some(listed), Some(hash(1).0.to_hex().to_string()));
     assert!(granted.open().await.is_some());
     assert!(granted.admits_source("elsewhere.example"));
@@ -221,7 +221,7 @@ async fn a_box_refuses_a_source_host_it_does_not_list() {
 async fn a_running_build_box_lists_until_its_build_ends() {
     let state = tempfile::tempdir().unwrap();
     let mut listed = record(boxes::NetworkMode::OwnIp, None);
-    listed.id = boxes::SessionId::mint();
+    listed.id = boxes::BoxId::mint();
     let id = listed.id;
     let box_id = id.to_string();
     let expanded = hash(1);
@@ -256,7 +256,7 @@ async fn a_running_build_box_lists_until_its_build_ends() {
 async fn builds_of_one_package_at_two_spec_hashes_list_apart() {
     let state = tempfile::tempdir().unwrap();
     let mut listed = record(boxes::NetworkMode::OwnIp, None);
-    listed.id = boxes::SessionId::mint();
+    listed.id = boxes::BoxId::mint();
     let box_id = listed.id.to_string();
     let boxes = BoxBuildBoxes::new(listed, switch(), false, state.path().to_path_buf());
 
@@ -291,7 +291,7 @@ async fn builds_of_one_package_at_two_spec_hashes_list_apart() {
 async fn two_builds_at_one_spec_hash_list_apart_until_both_end() {
     let state = tempfile::tempdir().unwrap();
     let mut listed = record(boxes::NetworkMode::OwnIp, None);
-    listed.id = boxes::SessionId::mint();
+    listed.id = boxes::BoxId::mint();
     let box_id = listed.id.to_string();
     let boxes = BoxBuildBoxes::new(listed, switch(), false, state.path().to_path_buf());
 
@@ -326,13 +326,13 @@ async fn two_builds_at_one_spec_hash_list_apart_until_both_end() {
 async fn an_unreadable_table_grants_nothing() {
     let state = tempfile::tempdir().unwrap();
     let sealed = boxes_of(boxes::NetworkMode::OwnIp, None, state.path());
-    let path = super::table_path(state.path(), boxes::SessionId::nil());
+    let path = super::table_path(state.path(), boxes::BoxId::nil());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"{ not json").unwrap();
     let build_box = sealed.build_box("pkg", Vec::new(), &hash(1), true);
     assert!(build_box.network().await.is_none());
 
-    super::file_table(state.path(), boxes::SessionId::nil(), &table_of(&hash(1))).unwrap();
+    super::file_table(state.path(), boxes::BoxId::nil(), &table_of(&hash(1))).unwrap();
     let build_box = sealed.build_box("pkg", Vec::new(), &hash(1), true);
     assert!(build_box.network().await.is_some());
 }
