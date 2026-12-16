@@ -660,6 +660,7 @@ BBF_SEED_DIR="" # the build-box fetch proof's seed; removed on teardown
 EBR_LISTENER_PID="" # its host listener; killed on teardown
 EBR_LISTEN_PORT="" # the port the listener binds, beside the escape-union band
 HRF_SEED_DIR="" # the host_ip rules proof's seed; removed on teardown
+TP_HOST_DIR="" # the task run parity proof's host attachment dir; removed on teardown
 EBR_EXPECTED="" # the record the leg in progress expects; printed on failure
 NET080_SEED_DIR="" # seeded by the daemon-fetch proof below; removed on teardown
 # The classifier tree+table the daemon-fetch proof installs when the lane has
@@ -1629,6 +1630,7 @@ teardown() {
   [ -n "$EBR_SEED_DIR" ] && rm -rf "$EBR_SEED_DIR"
   [ -n "$BBF_SEED_DIR" ] && rm -rf "$BBF_SEED_DIR"
   [ -n "$HRF_SEED_DIR" ] && rm -rf "$HRF_SEED_DIR"
+  [ -n "$TP_HOST_DIR" ] && rm -rf "$TP_HOST_DIR"
   if [ -n "$EBR_LISTENER_PID" ]; then
     kill "$EBR_LISTENER_PID" 2>/dev/null || true
   fi
@@ -8434,10 +8436,6 @@ bash = "test -f ~/.e2e-p-attachment && echo ATTACHED"
 attachments.file."/etc/hostname" = "read-only"
 bash = "cat /etc/hostname"
 
-[tasks.e2e-p-attachment-host]
-attachments.dir."/var/tmp/mnl-e2e-p-host" = "read-write"
-bash = "echo FROM_THE_BOX > /var/tmp/mnl-e2e-p-host/mark && echo WROTE"
-
 [tasks.e2e-p-export]
 bash = "mkdir -p out && echo EXPORTED > out/e2e-p.txt"
 
@@ -8619,12 +8617,16 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   # An entry the policy allows is mounted in a box of a native daemon, at
   # the path it names: the host reads what the task wrote. A daemon in a VM
   # does not see this machine's paths, and refuses the create.
-  mkdir -p /var/tmp/mnl-e2e-p-host
-  e2e_policy '[patches]
-allow = ["/var/tmp/mnl-e2e-p-host", "/private/var/tmp/mnl-e2e-p-host"]'
+  # The directory is this run's own, so the teardown removes only what the
+  # test made; hook_mktemp prints it with no symbolic link on the way.
+  TP_HOST_DIR="$(hook_mktemp /var/tmp/mnl-e2e-p-host.XXXXXX)"
+  printf '\n[tasks.e2e-p-attachment-host]\nattachments.dir."%s" = "read-write"\nbash = "echo FROM_THE_BOX > %s/mark && echo WROTE"\n' \
+    "$TP_HOST_DIR" "$TP_HOST_DIR" >> "$TP_DIR/minimal.toml"
+  e2e_policy "[patches]
+allow = [\"$TP_HOST_DIR\"]"
   if [ -z "$E2E_VM" ] && [ "$(uname -s)" = Linux ]; then
     tp_expect 0 "WROTE" e2e-p-attachment-host
-    [ "$(cat /var/tmp/mnl-e2e-p-host/mark 2>/dev/null)" = FROM_THE_BOX ] \
+    [ "$(cat "$TP_HOST_DIR/mark" 2>/dev/null)" = FROM_THE_BOX ] \
       || tp_fail "the host did not see the file the task wrote in its approved attachment"
     echo "task run parity e2e-p-attachment-host: an approved attachment outside ~/ mounted OK"
   else
@@ -8634,7 +8636,8 @@ allow = ["/var/tmp/mnl-e2e-p-host", "/private/var/tmp/mnl-e2e-p-host"]'
     echo "task run parity e2e-p-attachment-host: refused by a daemon in a VM OK"
   fi
   e2e_policy
-  rm -r /var/tmp/mnl-e2e-p-host
+  rm -rf "$TP_HOST_DIR"
+  TP_HOST_DIR=""
 
   rm -rf "$TP_DIR/out"
   tp_expect 0 "" e2e-p-export
