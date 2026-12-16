@@ -8609,10 +8609,11 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   # so the user's `[patches]` policy decides it. No rule decides this one and
   # the run has no terminal to ask on, so it is refused with no box created.
   tp_run "$TP_DIR" e2e-p-attachment-out
-  { [ "$tp_rc" != 0 ] && [ -z "$tp_box" ] \
+  { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
     && grep -qF "would require approval" "$WORK/tp.err" \
-    && grep -qF "/etc/hostname" "$WORK/tp.err"; } \
-    || tp_fail "an undecided task attachment outside ~/ was not refused before the create"
+    && grep -qF "/etc/hostname" "$WORK/tp.err" \
+    && grep -qF "No box was created." "$WORK/tp.err"; } \
+    || tp_fail "an undecided task attachment outside ~/ was not refused with exit 3 before the create"
   echo "task run parity e2e-p-attachment-out: an undecided attachment outside ~/ refused OK"
   # An entry the policy allows is mounted in a box of a native daemon, at
   # the path it names: the host reads what the task wrote. A daemon in a VM
@@ -8631,7 +8632,8 @@ allow = [\"$TP_HOST_DIR\"]"
     echo "task run parity e2e-p-attachment-host: an approved attachment outside ~/ mounted OK"
   else
     tp_run "$TP_DIR" e2e-p-attachment-host
-    { [ "$tp_rc" != 0 ] && grep -qF "this box runs in a VM" "$WORK/tp.err"; } \
+    { [ "$tp_rc" = 3 ] && grep -qF "this box runs in a VM" "$WORK/tp.err" \
+      && grep -qF "No box was created." "$WORK/tp.err"; } \
       || tp_fail "a daemon in a VM did not refuse an approved task attachment outside ~/"
     echo "task run parity e2e-p-attachment-host: refused by a daemon in a VM OK"
   fi

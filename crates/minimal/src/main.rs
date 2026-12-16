@@ -347,6 +347,11 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     {
         return minimal::task::RunSetsConnectionVar::EXIT_CODE;
     }
+    if e.downcast_ref::<minimal::task::TaskAttachmentsRefused>()
+        .is_some()
+    {
+        return minimal::task::TaskAttachmentsRefused::EXIT_CODE;
+    }
     if e.downcast_ref::<minimal::task::RunFlagMisplaced>()
         .is_some()
     {
@@ -1934,6 +1939,40 @@ mod tests {
             ExitCode::from(2)
         );
         minimal::output::json_fixtures::assert_fixture("box-show-network-yaml.jsonl", &object);
+    }
+
+    /// A run its task's attachment entries outside `~/` refuse before the
+    /// create ends with 3, the code the launch gives such an entry, so a
+    /// script tells it from the task's own exit.
+    #[test]
+    fn a_task_attachment_refusal_exits_3() {
+        let task = mfile::EnvAttachments {
+            dir: [(
+                "/work/build-cache".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let policy = tempfile::tempdir().unwrap();
+        let refusal = mfile::task_attachment_policy::judge_task_attachments(
+            "cache",
+            &task,
+            &boxes::core::policy::UserPolicy::empty(),
+            &policy.path().join("user_policy.toml"),
+            policy.path(),
+            None,
+            &mfile::task_attachment_policy::ProcessEnv::current(),
+        )
+        .expect_err("no rule decides the entry and no one can be asked");
+        let e = anyhow::Error::new(minimal::task::TaskAttachmentsRefused::new(refusal));
+        assert_eq!(failure_exit_code(&e), 3);
+        let mut stderr = Vec::new();
+        let code = answer_failure(&e, false, false, None, &mut stderr);
+        let printed = String::from_utf8(stderr).unwrap();
+        assert_eq!(code, ExitCode::from(3), "{printed}");
+        assert!(printed.contains("would require approval"), "{printed}");
+        assert!(printed.contains("No box was created."), "{printed}");
     }
 
     #[test]

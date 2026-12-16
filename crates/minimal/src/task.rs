@@ -316,6 +316,39 @@ pub(crate) fn refuse_connection_vars(
     refused.map_or(Ok(()), Err)
 }
 
+/// The refusal of a run by the judgement of its task's attachment entries
+/// outside `~/` ([`gate_task_attachments`]): an entry the user's
+/// `[patches]` policy denies, one no rule decides where no one can be
+/// asked, one the person did not approve, or one that is neither under `~/`
+/// nor an absolute path. The run refuses it before it creates anything, and
+/// `main.rs` ends the command with [`Self::EXIT_CODE`], the code the box
+/// host's launch gives an entry outside `~/` that no run approved.
+#[derive(Debug)]
+pub struct TaskAttachmentsRefused(anyhow::Error);
+
+impl TaskAttachmentsRefused {
+    pub const EXIT_CODE: u8 = 3;
+
+    /// The refusal whose reason is `error`.
+    #[must_use]
+    pub fn new(error: anyhow::Error) -> Self {
+        Self(error)
+    }
+}
+
+impl std::fmt::Display for TaskAttachmentsRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}\nNo box was created.", self.0)
+    }
+}
+
+impl std::error::Error for TaskAttachmentsRefused {}
+
+/// `error` as a [`TaskAttachmentsRefused`].
+fn attachments_refused(error: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(TaskAttachmentsRefused::new(error))
+}
+
 /// The refusal of a run whose arguments do not match its task's `args`
 /// schema. The run refuses it before it creates anything, and `main.rs`
 /// ends the command with [`Self::EXIT_CODE`]. It prints the styled usage on
@@ -1240,7 +1273,8 @@ pub(crate) fn gate_task_attachments(
     use boxes::core::hooks::{HookResult, PolicyHooks as _, Unapproved};
     use mfile::task_attachment_policy as judge;
 
-    let outside = host_attachment_entries(task_name, &declared.attachment)?;
+    let outside =
+        host_attachment_entries(task_name, &declared.attachment).map_err(attachments_refused)?;
     if outside.dir.is_empty() && outside.file.is_empty() {
         return Ok((Vec::new(), user_policy));
     }
@@ -1264,7 +1298,8 @@ pub(crate) fn gate_task_attachments(
             project.as_std_path(),
             home.as_deref(),
             &vars,
-        )?;
+        )
+        .map_err(attachments_refused)?;
         return Ok((report(&kept, &ignored), user_policy));
     }
     let judged = |policy: &boxes::core::policy::UserPolicy| {
@@ -1278,7 +1313,7 @@ pub(crate) fn gate_task_attachments(
             &vars,
         )
     };
-    let first = judged(&user_policy)?;
+    let first = judged(&user_policy).map_err(attachments_refused)?;
     if first.undecided.is_empty() {
         return Ok((report(&first.kept, &first.ignored), user_policy));
     }
@@ -1296,7 +1331,9 @@ pub(crate) fn gate_task_attachments(
     let after = hooks.into_final_policy();
     save_amended_policy(policy_path, &user_policy, &after);
     let HookResult::Decided { decisions, .. } = answer else {
-        bail!("task '{task_name}' was not run: an attachment it declares was not approved");
+        return Err(attachments_refused(anyhow::anyhow!(
+            "task '{task_name}' was not run: an attachment it declares was not approved"
+        )));
     };
     // A choice made for this run alone joins a copy of the policy that is
     // judged once more and never saved.
@@ -1325,7 +1362,8 @@ pub(crate) fn gate_task_attachments(
         project.as_std_path(),
         home.as_deref(),
         &vars,
-    )?;
+    )
+    .map_err(attachments_refused)?;
     // Print what was not saved, and fail for a write that failed.
     crate::client_file::finish_after_attach(Ok(()))?;
     Ok((report(&kept, &ignored), after))
@@ -3083,6 +3121,7 @@ mod tests {
                 .expect_err("an entry no rule decides is refused where no one can be asked")
                 .to_string();
         assert!(undecided.contains("would require approval"), "{undecided}");
+        assert!(undecided.ends_with("No box was created."), "{undecided}");
         assert!(undecided.contains(file.to_str().unwrap()), "{undecided}");
         assert!(!undecided.contains("build-cache"), "{undecided}");
 
@@ -3091,8 +3130,12 @@ mod tests {
             &file,
             &format!("[patches]\nallow = [{dir:?}, {file:?}]\ndeny = [{file:?}]\n"),
         )
-        .expect_err("a denied entry refuses the run")
-        .to_string();
+        .expect_err("a denied entry refuses the run");
+        assert!(
+            denied.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+            "{denied:?}"
+        );
+        let denied = denied.to_string();
         assert!(denied.contains("attachments.file"), "{denied}");
     }
 
@@ -3124,8 +3167,12 @@ mod tests {
         let declared = declared_task(&project, "rel", true).expect("the task loads");
         let refused =
             gate_task_attachments(&global, &declared, "rel", &project, policy, &policy_path)
-                .expect_err("a relative entry names no path")
-                .to_string();
+                .expect_err("a relative entry names no path");
+        assert!(
+            refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+            "{refused:?}"
+        );
+        let refused = refused.to_string();
         assert!(
             refused.contains("neither under `~/` nor an absolute path"),
             "{refused}"

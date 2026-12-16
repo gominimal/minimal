@@ -87,7 +87,7 @@ pub(crate) fn refuse_host_entries_in_a_vm(
         Some(entry) if in_microvm => Err(format!(
             "the task's attachment `{entry}` is not under `~/`: it names a path on the machine \
              `min` runs on, and this box runs in a VM, which does not see that path. Only a box \
-             of a native Linux daemon can attach one",
+             of a native Linux daemon can attach one. No box was created.",
             entry = entry.path.escape_debug(),
         )),
         _ => Ok(()),
