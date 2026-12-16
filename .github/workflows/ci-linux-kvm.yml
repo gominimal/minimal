@@ -388,7 +388,7 @@ jobs:
       - name: Session e2e via the CLI (activate/exec/destroy; autospawns minvmd)
         # The SAME unified proof every target lane runs (scripts/session-e2e.sh)
         # against Deployment Model 3 (native Linux + VM — the target this
-        # lane owns; see docs/specs/03-spec-networking): from a clean state
+        # lane owns): from a clean state
         # `minimal --provider local-minvmd activate` must auto-spawn minvmd, boot the microVM,
         # and round-trip a session exec over the vsock bridge — the Linux/KVM
         # counterpart of the macOS lane's CLI gate. Since #748 activate uploads

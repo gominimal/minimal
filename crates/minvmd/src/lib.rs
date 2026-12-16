@@ -1,14 +1,8 @@
-//! `minvmd` — the host daemon that brings up a Linux microVM via libkrun,
-//! supervises its lifecycle, and bridges a host UDS to a vsock port inside the
-//! VM so the `minimal` CLI can talk to `minimald` transparently.
+//! The host daemon that boots a Linux microVM via libkrun and bridges a host UDS to a vsock port.
 //!
-//! The real (libkrun-linking) implementation is gated on the `minvmd_libkrun`
-//! cfg emitted by the build script: always set on macOS (Hypervisor.framework),
-//! and set on Linux when libkrun is installed (KVM). Without it the crate
-//! compiles to a runtime-bailing stub so stock Linux CI — which has no libkrun —
-//! stays green. The `krun` module links libkrun and so compiles only under that
-//! cfg; the portable surface (errors, state, image resolution) compiles
-//! everywhere.
+//! The `krun` module links libkrun and compiles only under the `minvmd_libkrun` cfg, which the
+//! build script sets on macOS and on Linux when libkrun is installed. Without it the crate builds
+//! a stub that bails at runtime.
 
 pub mod bep_attach;
 pub mod box_registry;
@@ -37,24 +31,15 @@ pub mod krun;
 
 pub use error::VmError;
 
-/// Env marker set on the re-exec'd child by `run --detach`. When present,
-/// the process routes tracing output to the daily-rotated
-/// `<state_dir>/logs/minvmd.log` instead of stdout — a detached supervisor's
-/// stdout goes nowhere, and field diagnostics (`min bug`) need the history
-/// on disk. Lives here (not `main.rs`) because the detach spawn in
-/// `cmd::run` sets it and the binary entry point reads it.
+/// Set on the re-exec'd child by `run --detach`. When present, tracing goes to the rotated
+/// `<state_dir>/logs/minvmd.log` instead of stdout, which a detached supervisor does not have.
 pub const DETACHED_ENV: &str = "MINVMD_DETACHED";
 
-/// Rotated files retained on disk. Two weeks comfortably covers the usual
-/// "what happened last week" window and bounds the on-disk footprint.
+/// Two weeks of daily files.
 pub const LOG_KEEP_FILES: usize = 14;
 
-/// The daily-rotated, retention-bounded file appender both daemon log paths
-/// use (minvmd here; minimald mirrors the same scheme on the data volume).
-/// Files carry a date suffix (`minvmd.log.2026-07-20`); rotation and
-/// pruning are inline (no background thread, no partial intermediates), so
-/// dropping the appender — at process exit or before a volume unmount —
-/// needs no shutdown handshake.
+/// A daily-rotated file appender that keeps `LOG_KEEP_FILES` files. Rotation and pruning run
+/// inline with writes, so dropping the appender needs no shutdown step.
 pub fn build_log_appender(
     dir: &std::path::Path,
     prefix: &str,
@@ -95,26 +80,9 @@ mod log_appender {
 
 #[cfg(test)]
 mod integration_naming_convention {
-    //! Guards the integration-test auto-discovery contract. The KVM and macOS
-    //! lanes select these harnesses by binary-name suffix —
-    //! `binary(/_integration$/)` for the non-root step, `binary(/_root_integration$/)`
-    //! for the root step — instead of an explicit per-test list, so a new
-    //! `crates/minvmd/tests/*_integration.rs` file runs with no workflow edit. A
-    //! harness whose name lacks the suffix would silently drop out of every VM
-    //! lane; this normal unit test (runs in `core-tests`, no libkrun needed)
-    //! fails loudly instead. Shared, non-harness helpers live in subdirectories
-    //! (e.g. `tests/common/mod.rs`) and are excluded here because they are not
-    //! top-level `*.rs` files.
-    //!
-    //! When to reach for which:
-    //! - `*_integration.rs` (add `_root` → `*_root_integration.rs` if it needs
-    //!   `CAP_NET_ADMIN`): a component/subsystem proof that needs real resources
-    //!   a unit test can't provide — boot a microVM, round-trip the vsock bridge,
-    //!   drive the libkrun FFI, check a real ext4 volume. Scope is one component;
-    //!   drop the file in `tests/` and the target lane runs it, no CI edit.
-    //! - A full-system, user's-eye proof that drives the `minimal` CLI end to end
-    //!   is NOT an integration harness — those live as scripts under `scripts/`
-    //!   (e.g. `session-e2e.sh`) and are wired per lane.
+    //! The VM lanes select integration harnesses by binary-name suffix (`_integration`,
+    //! `_root_integration`), so a test file without the suffix would silently never run.
+    //! Helpers in subdirectories are not top-level `*.rs` files and are excluded.
 
     #[test]
     fn every_integration_test_binary_ends_in_integration() {

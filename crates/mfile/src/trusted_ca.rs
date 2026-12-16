@@ -1,11 +1,6 @@
-//! Trusted CA certificates: reading, checking and the canonical form.
-//!
-//! A box's `trusted_cas` and `infrastructure_cas` list CA certificates,
-//! each as one canonical PEM block. This module reads a source's text (PEM
-//! with one or more `CERTIFICATE` blocks, or one DER certificate), checks
-//! that each certificate is a CA within its validity, and writes the
-//! canonical form. Every function is pure: the caller reads files and
-//! stores, and passes the time to check validity against.
+//! Reads trusted CA certificates from PEM or DER text, checks that each is a CA within its validity,
+//! and writes the canonical PEM form. Every function is pure: the caller reads files and stores, and
+//! passes the time to check validity against.
 
 use std::fmt;
 
@@ -153,12 +148,10 @@ impl fmt::Display for CaProblem {
     }
 }
 
-/// `text` as a message shows it: each control character, and each
-/// character that reorders or hides text on a terminal (bidirectional
-/// overrides and isolates, zero-width marks), written as its `\u{..}`
-/// escape, so text from a certificate or a path can neither move the
-/// cursor, end the line, nor look like other text. Every other character
-/// stays as it is.
+/// `text` with each control character, and each character that reorders or hides text on a
+/// terminal (bidirectional overrides and isolates, zero-width marks), written as its `\u{..}`
+/// escape, so text from a certificate or a path can neither move the cursor, end the line, nor
+/// look like other text.
 #[must_use]
 pub fn shown_text(text: &str) -> String {
     let hidden = |c: char| {
@@ -184,9 +177,7 @@ impl std::error::Error for CaProblem {}
 /// What a box's CA list shows of one certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaFacts {
-    /// The subject's distinguished name.
     pub subject: String,
-    /// The issuer's distinguished name.
     pub issuer: String,
     /// The end of the validity, RFC 3339 in UTC.
     pub not_after: String,
@@ -432,7 +423,6 @@ fn rfc3339(secs: i64) -> String {
     )
 }
 
-/// Certificates minted for tests.
 #[cfg(test)]
 pub(crate) mod test_certs {
     use rcgen::{
@@ -443,7 +433,6 @@ pub(crate) mod test_certs {
     /// 2026-06-01T00:00:00Z.
     pub(crate) const NOW: i64 = 1_780_272_000;
 
-    /// One minted certificate, with what signs under it.
     pub(crate) struct Minted {
         pub der: Vec<u8>,
         pub pem: String,
@@ -451,7 +440,6 @@ pub(crate) mod test_certs {
         params: CertificateParams,
     }
 
-    /// The parameters of a certificate for `cn`, valid from `from` to `to`.
     pub(crate) fn params(
         cn: &str,
         ca: bool,
@@ -482,7 +470,6 @@ pub(crate) mod test_certs {
         }
     }
 
-    /// A root CA for `cn`, valid from 2020 to 2040.
     pub(crate) fn root(cn: &str) -> Minted {
         self_signed(params(cn, true, (2020, 1, 1), (2040, 1, 1)))
     }
@@ -513,14 +500,12 @@ mod tests {
         assert!(canonical.starts_with("-----BEGIN CERTIFICATE-----\n"));
         assert!(canonical.ends_with("\n-----END CERTIFICATE-----\n"));
         assert!(canonical.lines().all(|l| l.len() <= 64));
-        // rcgen's PEM, CRLF line ends and DER all give the same text.
         let crlf = ca.pem.replace('\n', "\r\n");
         for input in [ca.pem.as_bytes(), crlf.as_bytes(), ca.der.as_slice()] {
             assert_eq!(canonical_cas(input, NOW).unwrap(), vec![canonical.clone()]);
         }
         assert_eq!(canonical_der(&canonical).as_deref(), Some(&ca.der[..]));
         assert_eq!(check_canonical(&canonical, NOW).unwrap(), ca.der);
-        // A PEM that is not canonical is not accepted as stored.
         assert!(canonical_der(&crlf).is_none());
         assert!(check_canonical(&format!("{canonical}{canonical}"), NOW).is_err());
     }
@@ -581,14 +566,11 @@ mod tests {
             check_ca(&future.der, NOW),
             Err(CaProblem::NotYetValid { .. })
         ));
-        // A bundle with one bad certificate is refused whole.
         let good = root("good");
         let bundle = format!("{}{}", good.pem, leaf.pem);
         assert!(canonical_cas(bundle.as_bytes(), NOW).is_err());
     }
 
-    // A CA's key usage, when present, must include keyCertSign. With no key
-    // usage the key may sign anything.
     #[test]
     fn a_ca_whose_key_usage_omits_key_cert_sign_is_refused() {
         use rcgen::KeyUsagePurpose;
@@ -668,9 +650,6 @@ mod tests {
         assert!(TrustedCaSource::from_value(&toml::Value::String("ca.pem".into())).is_err());
     }
 
-    // A subject, a label or a reason that holds a terminal's control
-    // sequences, a line break or a bidirectional override is shown
-    // escaped, so it cannot act on the terminal or forge a line.
     #[test]
     fn a_problem_shows_certificate_text_escaped() {
         assert_eq!(shown_text("CN=Corp Root"), "CN=Corp Root");

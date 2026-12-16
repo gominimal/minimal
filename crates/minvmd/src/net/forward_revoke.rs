@@ -1,40 +1,9 @@
-//! Host-side ingress revocation at box end (design §7.1, NET-121, NET-017).
+//! Host-side revocation of a box's published forwards when the box ends: the per-connection
+//! tracking, the reset frames, and the switch exchanges (expose, unexpose and frame injection).
 //!
-//! On a VM-backed host every forward a box publishes is a listener the host
-//! switch binds on the host loopback. A declared port's forward is the
-//! host's to hold for the box's lifetime: the egress gate refuses any
-//! withdrawal of it the guest asks for (NET-081's withdrawal rule), because
-//! nothing inside the VM may unbind it. So when the box ends, the host
-//! unbinds it. The egress gate subscribes to row withdrawals
-//! ([`crate::box_registry::BoxTable::subscribe_row_withdrawals`]), and for
-//! each withdrawn row it does two things:
-//!
-//! 1. It asks the switch to unexpose every forward its ledger holds at the
-//!    row's switch address ([`unexpose`]). From then on a host connect to
-//!    the published address is refused, rather than accepted by a listener
-//!    with nothing behind it.
-//! 2. It terminates the connections those forwards still carry. The
-//!    switch's unexpose closes the listener only, and an established
-//!    connection's switch-side endpoint would otherwise wait out its TCP
-//!    timeouts against a box that is gone. The gate writes a reset to the
-//!    switch for each connection it tracked ([`ForwardedFlows`],
-//!    [`reset_frames`], [`inject`]). The reset comes from the box's address,
-//!    at the sequence number the switch expects next. A reset at any other
-//!    in-window number draws a challenge ACK (RFC 5961) carrying the exact
-//!    number, and the gate answers that with one more reset, once per
-//!    connection. The resets go out only once the switch has answered a
-//!    probe on that connection ([`arp_probe`]): gvproxy hijacks the
-//!    connection out of its HTTP server, and every byte the server read
-//!    ahead of the hijack is dropped with the server's buffer, so a reset
-//!    written in the same breath as the upgrade never reaches the switch.
-//!
-//! The long-term home for the second step is the switch itself: gvproxy's
-//! forwarder should close the connections it accepted on a listener when
-//! that listener is unexposed. That is an upstream change. Until it lands,
-//! the gate's reset injection stands in for it.
-//!
-//! This module holds the pieces that do not read the gate's ledger: the
-//! per-connection tracking, the reset frames, and the two switch exchanges.
+//! An established connection's switch-side endpoint would wait out its TCP timeouts against a box
+//! that is gone, so after the unexpose the gate also resets the connections it tracked
+//! ([`ForwardedFlows`], [`reset_frames`], [`inject`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -47,66 +16,51 @@ use boxes::core::egress::{IPPROTO_TCP, IPPROTO_UDP, TCP_ACK, TCP_FIN, TCP_RST, T
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 
-/// Ethernet II header length.
 const ETH_HDR: usize = 14;
 
-/// EtherType for IPv4.
 const ETHERTYPE_IPV4: u16 = 0x0800;
 
-/// EtherType for ARP.
 const ETHERTYPE_ARP: u16 = 0x0806;
 
-/// An ARP request's operation code.
 const ARP_REQUEST: u16 = 1;
 
-/// An ARP reply's operation code.
 const ARP_REPLY: u16 = 2;
 
-/// How long one frame connection is given to answer the gate's probe before
-/// the gate drops it and dials again. gVisor's stack answers an ARP request
-/// for its own address at once, so a connection that stays silent this long
-/// lost the probe to the hijack ([`dial_frames`]).
+/// How long one frame connection has to answer the probe. gVisor's stack answers an ARP request
+/// for its own address at once, so a silent connection lost the probe to the hijack
+/// ([`dial_frames`]).
 const PROBE_WINDOW: Duration = Duration::from_millis(250);
 
-/// How long the gate waits after writing the upgrade before it writes the
-/// probe, on the first dial. Each later dial waits one step longer, so a
-/// switch slow to hijack is given more room every time.
+/// How long the gate waits between writing the upgrade and the probe on the first dial. Each later
+/// dial waits one step longer.
 const UPGRADE_SETTLE: Duration = Duration::from_millis(10);
 
-/// The bound on one switch exchange made at box end: an unexpose, or the
-/// write of the resets. A switch that accepts the connection and then
+/// The bound on one switch exchange made at box end. A switch that accepts the connection and then
 /// stalls must not hold the revocation of the next withdrawn box.
 pub(crate) const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How many forwarded connections the gate tracks across every box. Each
-/// entry is a handful of bytes. At the bound the entry seen longest ago is
-/// evicted, which can only leave that one connection to its TCP timeouts
-/// at box end.
+/// How many forwarded connections the gate tracks across every box. At the bound the entry seen
+/// longest ago is evicted, which only leaves that connection to its TCP timeouts at box end.
 const FORWARDED_FLOWS_TRACKED: usize = 4096;
 
-/// The cap on bytes read from one switch answer to an unexpose. gvproxy's
-/// answers are a status line and a short body.
+/// The cap in bytes on one switch answer. gvproxy's answers are a status line and a short body.
 const MAX_ANSWER: usize = 64 * 1024;
 
-/// How long the gate listens on its reset connection for a challenge ACK
-/// (RFC 5961) after writing the resets. gVisor's stack answers an in-window
-/// reset at the wrong sequence number at once, so a short window is enough.
+/// How long the gate listens for a challenge ACK (RFC 5961) after writing the resets. gVisor's
+/// stack answers an in-window reset at the wrong sequence number at once.
 pub(crate) const CHALLENGE_WINDOW: Duration = Duration::from_millis(500);
 
-/// The body gvproxy answers an unexpose with when no forward is bound at the
-/// listener (`PortsForwarder::Unexpose`, as an HTTP 500): the goal state
-/// already holds.
+/// The body gvproxy answers an unexpose with, as an HTTP 500, when no forward is bound at the
+/// listener (`PortsForwarder::Unexpose`).
 const NOT_BOUND_BODY: &str = "proxy not found";
 
-/// The body gvproxy answers an expose with when a forward is already bound
-/// at the listener (`PortsForwarder::Expose`, as an HTTP 500). The gate
-/// answers a publish it holds back with the same status and body
-/// ([`held_answer`]), so the guest reads what the switch itself would say.
+/// The body gvproxy answers an expose with, as an HTTP 500, when a forward is already bound at the
+/// listener (`PortsForwarder::Expose`). The gate gives a publish it holds back the same answer
+/// ([`held_answer`]).
 const ALREADY_BOUND_BODY: &str = "proxy already running";
 
-/// The whole answer gvproxy gives an expose of a listener it already holds,
-/// as the daemon's client reads it: the status, and a body framed by its
-/// `Content-Length`.
+/// The answer gvproxy gives an expose of a listener it already holds, as the daemon's client reads
+/// it.
 pub(crate) fn held_answer() -> Vec<u8> {
     format!(
         "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\n\
@@ -116,38 +70,29 @@ pub(crate) fn held_answer() -> Vec<u8> {
     .into_bytes()
 }
 
-/// The answer gvproxy gives an expose it bound, as the daemon's client
-/// reads it: a 2xx status and no body. The gate answers with it a publish
-/// of a forward its own expose already bound for the publishing box
-/// ([`expose`]), so the guest reads what the switch would have said had it
-/// bound the forward for that request.
+/// The answer gvproxy gives an expose it bound. The gate gives it for a publish of a forward its own
+/// expose already bound for the box ([`expose`]).
 pub(crate) fn bound_answer() -> &'static [u8] {
     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 }
 
-/// One forwarded TCP connection, keyed from the box's side: the box's
-/// address and port, then the peer's address and port. The peer is the
-/// switch's own stack, which dials the box for the host-side listener.
+/// One forwarded TCP connection, keyed from the box's side: the box's address and port, then the
+/// peer's. The peer is the switch's own stack, which dials the box for the host-side listener.
 pub(crate) type FlowKey = ([u8; 4], u16, [u8; 4], u16);
 
-/// What a reset for a tracked connection is built from: both ends'
-/// hardware addresses, and the two readings of the sequence number the
-/// switch expects next from the box.
+/// What a reset for a tracked connection is built from: both hardware addresses and two readings of
+/// the sequence number the switch expects next from the box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FlowTail {
-    /// The box's hardware address, the destination of the switch's frames.
     box_mac: [u8; 6],
-    /// The switch stack's hardware address, the source of its frames.
     peer_mac: [u8; 6],
     /// The acknowledgement number the switch last sent toward the box.
     peer_ack: Option<u32>,
     /// The sequence number just past the box's last segment.
     box_next: Option<u32>,
-    /// When either side was last seen, for the eviction order.
     seen: Instant,
 }
 
-/// The TCP header fields a reset is built from, read off one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TcpSegment {
     pub(crate) dst_mac: [u8; 6],
@@ -159,14 +104,12 @@ pub(crate) struct TcpSegment {
     pub(crate) seq: u32,
     pub(crate) ack: u32,
     pub(crate) flags: u8,
-    /// Payload bytes, plus one each for SYN and FIN: how far the segment
-    /// advances its sender's sequence number.
+    /// Payload bytes plus one each for SYN and FIN.
     pub(crate) advance: u32,
 }
 
-/// Reads an Ethernet II + IPv4 + TCP frame's addressing and sequence state.
-/// `None` for anything else, for a fragment, and for a short or malformed
-/// frame. A hostile frame yields `None`, never an out-of-bounds read.
+/// `None` for anything but a whole Ethernet II + IPv4 + TCP frame. A hostile frame yields `None`,
+/// never an out-of-bounds read.
 pub(crate) fn parse_tcp_segment(frame: &[u8]) -> Option<TcpSegment> {
     let eth = frame.get(..ETH_HDR)?;
     if u16::from_be_bytes([*eth.get(12)?, *eth.get(13)?]) != ETHERTYPE_IPV4 {
@@ -208,21 +151,16 @@ pub(crate) fn parse_tcp_segment(frame: &[u8]) -> Option<TcpSegment> {
     })
 }
 
-/// The forwarded connections the gate has seen, each with the state a reset
-/// for it is built from. An entry is opened only by a frame the gate
-/// delivered toward a box at a port one of its applied publishes dials, so
-/// only a connection through a published forward is ever tracked. The box's
-/// own frames update an entry and never open one. A reset seen either way
-/// closes it, and the box's end takes every entry at its address
-/// ([`Self::take_at`]).
+/// The forwarded connections the gate has seen. An entry is opened only by a frame delivered toward
+/// a box at a port one of its applied publishes dials, so only connections through a published
+/// forward are tracked. The box's own frames update an entry and never open one. A reset either way
+/// closes it.
 #[derive(Debug, Default)]
 pub(crate) struct ForwardedFlows {
     flows: Mutex<BTreeMap<FlowKey, FlowTail>>,
 }
 
 impl ForwardedFlows {
-    /// Notes a frame the gate is delivering from the switch toward a box,
-    /// at a port one of the box's applied publishes dials.
     pub(crate) fn observe_toward_box(&self, segment: &TcpSegment, now: Instant) {
         let key = (segment.dst, segment.dst_port, segment.src, segment.src_port);
         let mut flows = self.lock();
@@ -254,8 +192,6 @@ impl ForwardedFlows {
         tail.seen = now;
     }
 
-    /// Notes a frame the gate admitted from a box toward the switch. Only an
-    /// entry the switch's side opened is updated.
     pub(crate) fn observe_from_box(&self, segment: &TcpSegment, now: Instant) {
         let key = (segment.src, segment.src_port, segment.dst, segment.dst_port);
         let mut flows = self.lock();
@@ -269,9 +205,6 @@ impl ForwardedFlows {
         }
     }
 
-    /// Takes every connection tracked at the box address `addr`, leaving
-    /// none behind: the box has ended, and these are the connections its
-    /// forwards still carry.
     pub(crate) fn take_at(&self, addr: [u8; 4]) -> Vec<(FlowKey, FlowTail)> {
         let mut flows = self.lock();
         let taken: Vec<FlowKey> = flows
@@ -285,9 +218,6 @@ impl ForwardedFlows {
             .collect()
     }
 
-    /// Takes every connection tracked at the box address `addr` and the box
-    /// port `port`, leaving the others: one forward's listener is undone,
-    /// and these are the connections that forward still carries.
     #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
     pub(crate) fn take_at_port(&self, addr: [u8; 4], port: u16) -> Vec<(FlowKey, FlowTail)> {
         let mut flows = self.lock();
@@ -309,14 +239,11 @@ impl ForwardedFlows {
     }
 }
 
-/// The resets that end one tracked connection at the switch: from the box's
-/// address and port, toward the switch stack's. The switch accepts a reset
-/// only at the exact sequence number it expects next, so one reset goes out
-/// at each reading the gate holds of that number: past the box's last
-/// segment, and the switch's own last acknowledgement. When they agree, one
-/// reset is enough. A reset at a reading that is stale is ignored by the
-/// switch or answered with an acknowledgement toward an address no box
-/// holds any more. Either way nothing is reset that should not be.
+/// The resets that end one tracked connection. The switch accepts a reset only at the exact
+/// sequence number it expects next, so one goes out at each reading the gate holds: past the box's
+/// last segment, and the switch's last acknowledgement. A stale reading is ignored by the switch or
+/// answered with an ACK toward an address no box holds any more, so nothing is reset that should not
+/// be.
 pub(crate) fn reset_frames(key: &FlowKey, tail: &FlowTail) -> Vec<Vec<u8>> {
     let mut seqs: Vec<u32> = tail.box_next.into_iter().chain(tail.peer_ack).collect();
     seqs.dedup();
@@ -325,13 +252,10 @@ pub(crate) fn reset_frames(key: &FlowKey, tail: &FlowTail) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// The reset that answers a challenge ACK, when `frame` is one: a bare ACK
-/// from the switch's stack toward the box, on one of `flows`, that `answered`
-/// has not answered yet. gVisor follows RFC 5961: a reset inside the receive
-/// window but not at the exact next sequence number draws an ACK whose
-/// acknowledgement number is that exact number. A reset at it closes the
-/// connection. One answer per connection, so a peer that keeps acknowledging
-/// cannot turn the gate into a reset loop.
+/// The reset that answers a challenge ACK, when `frame` is one. gVisor follows RFC 5961: a reset
+/// inside the receive window but not at the exact next sequence number draws an ACK carrying that
+/// number. One answer per connection keeps a peer that keeps acknowledging from turning the gate into
+/// a reset loop.
 pub(crate) fn challenge_reset(
     frame: &[u8],
     flows: &[(FlowKey, FlowTail)],
@@ -354,7 +278,6 @@ pub(crate) fn challenge_reset(
     Some(rst_frame(&key, &tail, segment.ack))
 }
 
-/// One reset segment, as a whole Ethernet frame with both checksums.
 fn rst_frame(key: &FlowKey, tail: &FlowTail, seq: u32) -> Vec<u8> {
     let (box_addr, box_port, peer_addr, peer_port) = *key;
     let mut ip = Vec::with_capacity(40);
@@ -398,7 +321,6 @@ fn rst_frame(key: &FlowKey, tail: &FlowTail, seq: u32) -> Vec<u8> {
     frame
 }
 
-/// The TCP pseudo-header's contribution to the checksum, unfolded.
 fn pseudo_header_sum(src: [u8; 4], dst: [u8; 4], tcp_len: u16) -> u32 {
     let words = |addr: [u8; 4]| {
         u32::from(u16::from_be_bytes([addr[0], addr[1]]))
@@ -407,7 +329,6 @@ fn pseudo_header_sum(src: [u8; 4], dst: [u8; 4], tcp_len: u16) -> u32 {
     words(src) + words(dst) + u32::from(IPPROTO_TCP) + u32::from(tcp_len)
 }
 
-/// The Internet checksum of `bytes`, seeded with `initial`.
 fn checksum(bytes: &[u8], initial: u32) -> u16 {
     let mut sum = bytes
         .chunks(2)
@@ -423,8 +344,6 @@ fn checksum(bytes: &[u8], initial: u32) -> u16 {
     !u16::try_from(sum).expect("the fold leaves at most sixteen bits")
 }
 
-/// The switch's wire spelling of a ledger protocol number. `None` for a
-/// number the daemon's client never publishes.
 pub(crate) fn protocol_name(proto: u8) -> Option<&'static str> {
     match proto {
         IPPROTO_TCP => Some("tcp"),
@@ -433,43 +352,26 @@ pub(crate) fn protocol_name(proto: u8) -> Option<&'static str> {
     }
 }
 
-/// The `local` an unexpose names for a ledger listener: the dotted quad and
-/// the port, spelled as the daemon's client spells its expose. The gate
-/// summarizes an expose only in that spelling, so the switch keys the
-/// forward by exactly this string.
+/// The switch keys a forward by this string, so it must be spelled as the daemon's client spells
+/// its expose.
 pub(crate) fn listener_local(addr: [u8; 4], port: u16) -> String {
     format!("{}:{port}", Ipv4Addr::from(addr))
 }
 
-/// The unexpose body, in the shape the daemon's own client sends.
 #[derive(serde::Serialize)]
 struct UnexposeBody<'a> {
     local: &'a str,
     protocol: &'a str,
 }
 
-/// What an unexpose the switch accepted came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unexposed {
-    /// The switch closed the listener.
     Unbound,
-    /// The switch held no forward at the listener: it was already unbound,
-    /// by an earlier try whose answer was lost or by the guest's own
-    /// retraction. The goal state holds, so a retry counts this as done.
+    /// The switch held no forward at the listener, so the goal state holds and a retry counts it as
+    /// done.
     NotBound,
 }
 
-/// Asks the switch at `switch_sock` to unexpose the forward bound at
-/// `local`, bounded by `bound`. The exchange is the one the daemon's own
-/// client makes: an HTTP/1.1 keep-alive request framed by `Content-Length`,
-/// answered by a status line. A 2xx status is [`Unexposed::Unbound`].
-/// gvproxy's 500 whose body says no proxy is bound there is
-/// [`Unexposed::NotBound`].
-///
-/// # Errors
-///
-/// The connect, write or read error, a timeout past `bound`, or any other
-/// status outside 2xx.
 pub(crate) async fn unexpose(
     switch_sock: &Path,
     local: &str,
@@ -492,7 +394,6 @@ pub(crate) async fn unexpose(
     }
 }
 
-/// The expose body, in the shape the daemon's own client sends.
 #[derive(serde::Serialize)]
 struct ExposeBody<'a> {
     local: &'a str,
@@ -500,48 +401,27 @@ struct ExposeBody<'a> {
     protocol: &'a str,
 }
 
-/// What an expose the switch accepted came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Exposed {
-    /// The switch bound the listener.
     Bound,
-    /// The switch already held a forward at the listener: an earlier try
-    /// whose answer was lost bound it, or the box's own publish did. The
-    /// goal state holds, so a retry counts this as done.
+    /// The switch already held a forward at the listener, so the goal state holds and a retry counts
+    /// it as done.
     AlreadyBound,
 }
 
-/// Why an expose did not come to an [`Exposed`]. The two answers a caller
-/// must tell apart: a switch that refused bound nothing, and a switch whose
-/// answer never arrived may have bound the listener all the same.
+/// A switch that refused bound nothing, but a switch whose answer never arrived may have bound the
+/// listener all the same.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ExposeError {
-    /// The switch answered with a status that refuses the expose: nothing
-    /// is bound at the listener for it.
     #[error("the switch answered the expose with HTTP {status}: {body:?}")]
     Refused { status: u16, body: String },
-    /// No status was read: the connect, write or read failed, or the bound
-    /// passed. The switch may have bound the listener before the answer was
-    /// lost.
+    /// The switch may have bound the listener before the answer was lost.
     #[error("the expose went unanswered: {0}")]
     Unanswered(#[from] io::Error),
-    /// The forward names a protocol the switch has no spelling for: nothing
-    /// was sent.
     #[error("the forward names a protocol the switch has no spelling for")]
     Unspellable,
 }
 
-/// Asks the switch at `switch_sock` to expose `local` toward `remote`,
-/// bounded by `bound`: the publish the daemon's own client makes, originated
-/// by the host for a forward that waited on its listener. A 2xx status is
-/// [`Exposed::Bound`]. gvproxy's 500 whose body says a proxy is already
-/// running there is [`Exposed::AlreadyBound`].
-///
-/// # Errors
-///
-/// [`ExposeError::Unanswered`] for the connect, write or read error and for
-/// a timeout past `bound`; [`ExposeError::Refused`] for any other status
-/// outside 2xx.
 pub(crate) async fn expose(
     switch_sock: &Path,
     local: &str,
@@ -569,8 +449,6 @@ pub(crate) async fn expose(
     }
 }
 
-/// One forwarder exchange with the switch at `switch_sock`, bounded by
-/// `bound`: `verb` posted with `body`, answered by a status and a body.
 async fn post_forwarder(
     switch_sock: &Path,
     verb: &str,
@@ -598,8 +476,6 @@ async fn post_forwarder(
     })?
 }
 
-/// Reads an HTTP answer and returns its status code and its body, as much
-/// of the body as its `Content-Length` names, within [`MAX_ANSWER`].
 async fn read_answer(switch: &mut UnixStream) -> io::Result<(u16, Vec<u8>)> {
     let mut answer = Vec::with_capacity(256);
     let mut chunk = [0u8; 512];
@@ -653,7 +529,6 @@ async fn read_answer(switch: &mut UnixStream) -> io::Result<(u16, Vec<u8>)> {
     Ok((status, body))
 }
 
-/// The `Content-Length` an HTTP head declares, when it declares one.
 fn content_length(head: &[u8]) -> Option<usize> {
     std::str::from_utf8(head).ok()?.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -664,7 +539,6 @@ fn content_length(head: &[u8]) -> Option<usize> {
     })
 }
 
-/// Appends each of `frames` to `stream` behind its little-endian length.
 fn frame_onto(stream: &mut Vec<u8>, frames: &[Vec<u8>]) -> io::Result<()> {
     for frame in frames {
         let len = u16::try_from(frame.len()).map_err(io::Error::other)?;
@@ -674,8 +548,6 @@ fn frame_onto(stream: &mut Vec<u8>, frames: &[Vec<u8>]) -> io::Result<()> {
     Ok(())
 }
 
-/// Takes one whole length-framed frame off the front of `buf`, when `buf`
-/// holds one.
 fn take_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     let len = usize::from(u16::from_le_bytes([*buf.first()?, *buf.get(1)?]));
     let frame = buf.get(2..2 + len)?.to_vec();
@@ -683,12 +555,9 @@ fn take_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     Some(frame)
 }
 
-/// The probe that proves a frame connection reaches the switch: an ARP
-/// request from the box's hardware and network address for the address of
-/// the switch's stack. The stack answers it toward the box's hardware
-/// address, which the switch has just learned on this connection, so the
-/// answer comes back here ([`is_probe_answer`]). It teaches the switch
-/// nothing the resets would not: they come from the same hardware address.
+/// The probe that proves a frame connection reaches the switch: an ARP request from the box's
+/// addresses for the switch stack's address. The switch learns the box's hardware address from it,
+/// so the answer and any later challenge ACK come back on this connection.
 pub(crate) fn arp_probe(key: &FlowKey, tail: &FlowTail) -> Vec<u8> {
     let (box_addr, _, peer_addr, _) = *key;
     let mut frame = Vec::with_capacity(ETH_HDR + 28);
@@ -706,8 +575,6 @@ pub(crate) fn arp_probe(key: &FlowKey, tail: &FlowTail) -> Vec<u8> {
     frame
 }
 
-/// Whether `frame` answers [`arp_probe`] for `key` and `tail`: an ARP reply
-/// from the switch stack's address, to the box's hardware address.
 pub(crate) fn is_probe_answer(frame: &[u8], key: &FlowKey, tail: &FlowTail) -> bool {
     let (_, _, peer_addr, _) = *key;
     frame.get(12..14) == Some(&ETHERTYPE_ARP.to_be_bytes()[..])
@@ -716,16 +583,12 @@ pub(crate) fn is_probe_answer(frame: &[u8], key: &FlowKey, tail: &FlowTail) -> b
         && frame.get(ETH_HDR + 18..ETH_HDR + 24) == Some(&tail.box_mac[..])
 }
 
-/// Dials the switch at `switch_sock` until a frame connection answers the
-/// probe for `probe_flow` ([`arp_probe`]), and returns that connection with
-/// whatever it read past the answer. gvproxy upgrades a connection by
-/// hijacking it out of its HTTP server and writes nothing back, and the
-/// bytes its server read ahead of the hijack are dropped with the server's
-/// buffer. So the gate writes the upgrade alone, waits, writes the probe,
-/// and takes an answer within [`PROBE_WINDOW`] as proof that its frames now
-/// reach the switch whole. A connection that stays silent lost the probe,
-/// or part of it, to the hijack, and is dropped for a fresh one that waits
-/// longer before its probe.
+/// Dials the switch until a frame connection answers the probe for `probe_flow`, and returns it with
+/// whatever it read past the answer. gvproxy upgrades a connection by hijacking it out of its HTTP
+/// server and writes nothing back, and the bytes the server read ahead of the hijack are dropped
+/// with its buffer. So the gate writes the upgrade alone, waits, writes the probe, and takes an
+/// answer within [`PROBE_WINDOW`] as proof that its frames now reach the switch whole. A silent
+/// connection is dropped for a fresh one that waits longer before its probe.
 async fn dial_frames(
     switch_sock: &Path,
     connect_request: &[u8],
@@ -759,20 +622,10 @@ async fn dial_frames(
     }
 }
 
-/// Ends the tracked connections `flows` at the switch at `switch_sock`,
-/// over a frame connection of the gate's own, bounded by `bound`. It writes
-/// the `connect_request` upgrade and waits for the switch to answer a probe
-/// on it ([`dial_frames`]), then writes each connection's resets
-/// ([`reset_frames`]), each frame behind its little-endian length. Then it
-/// listens for `challenge_window` and answers each challenge ACK with one
-/// reset at the number the ACK carries ([`challenge_reset`]), at most once
-/// per connection. The switch learns the box's hardware address from the
-/// probe, so it sends the challenge ACKs back over this connection. The
-/// gate then closes its side. Returns how many challenge ACKs it answered.
-///
-/// # Errors
-///
-/// The connect, read or write error, or a timeout past `bound`.
+/// Ends the tracked connections `flows` over a frame connection of the gate's own. It waits for the
+/// switch to answer a probe ([`dial_frames`]), writes each connection's resets, then for
+/// `challenge_window` answers each challenge ACK with one reset ([`challenge_reset`]) and closes its
+/// side. Returns how many challenge ACKs it answered.
 pub(crate) async fn inject(
     switch_sock: &Path,
     connect_request: &[u8],
@@ -835,8 +688,6 @@ pub(crate) mod tests {
     const BOX_MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
     const PEER_MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xdd];
 
-    /// The answer the switch's stack gives `request`, an ARP request, from
-    /// the address it asks for; `None` for any other frame.
     fn arp_answer(request: &[u8]) -> Option<Vec<u8>> {
         let asked = request.get(ETH_HDR..ETH_HDR + 28)?;
         if request.get(12..14)? != ETHERTYPE_ARP.to_be_bytes()
@@ -858,9 +709,6 @@ pub(crate) mod tests {
         Some(answer)
     }
 
-    /// Stands in for the switch on a frame connection the gate dialed, up to
-    /// its resets: reads the upgrade `connect_request`, then the gate's
-    /// probe, and answers the probe as the switch's stack does.
     pub(crate) async fn answer_the_probe(switch: &mut UnixStream, connect_request: &[u8]) {
         let mut head = vec![0u8; connect_request.len()];
         switch
@@ -887,12 +735,9 @@ pub(crate) mod tests {
             .expect("answering the probe");
     }
 
-    /// Stands in for gvproxy's switch socket as its HTTP server hands a
-    /// connection to the switch: the server reads the upgrade together with
-    /// whatever arrived behind it, the hijack drops all of that with the
-    /// server's buffer, and only the bytes read after it reach the switch.
-    /// Each ARP request that reaches it is answered as the switch's stack
-    /// answers it, and each reset is sent on `resets`.
+    /// Stands in for gvproxy's switch socket: the hijack drops the upgrade and whatever arrived
+    /// behind it, so only bytes read afterwards reach the switch. ARP requests are answered and each
+    /// reset is sent on `resets`.
     async fn hijacking_switch(
         listener: tokio::net::UnixListener,
         resets: tokio::sync::mpsc::UnboundedSender<TcpSegment>,
@@ -936,7 +781,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A TCP frame with sequence state and `payload` bytes of data.
     fn segment(
         (src_mac, src, src_port): ([u8; 6], [u8; 4], u16),
         (dst_mac, dst, dst_port): ([u8; 6], [u8; 4], u16),
@@ -1022,15 +866,10 @@ pub(crate) mod tests {
         assert!(parse_tcp_segment(&fragment).is_none());
     }
 
-    /// The switch opens an entry, the box's segments advance it, and the
-    /// resets go out at the box's next sequence number and the switch's
-    /// last acknowledgement, from the box toward the switch, with valid
-    /// checksums.
     #[test]
     fn a_tracked_connection_is_reset_at_the_sequence_the_switch_expects() {
         let flows = ForwardedFlows::default();
         let now = Instant::now();
-        // The box's frame first: it opens nothing.
         flows.observe_from_box(&from_box(500, 1, TCP_ACK, 10), now);
         assert!(flows.take_at(BOX).is_empty());
         flows.observe_toward_box(&toward_box(1, 0, TCP_SYN, 0), now);
@@ -1106,13 +945,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Design §7.1 against the switch as gvproxy hands it a connection: its
-    /// HTTP server reads the upgrade with whatever arrived behind it, and
-    /// the hijack drops all of that. Resets written in the same breath as
-    /// the upgrade were dropped every time, so a connection held through a
-    /// forward outlived its box. The gate holds its resets until the switch
-    /// has answered its probe, and they arrive, at both readings of the
-    /// sequence number the switch expects.
+    /// Resets written in the same breath as the upgrade are dropped by the hijack, so the gate holds
+    /// them until the switch has answered its probe.
     #[tokio::test]
     async fn the_resets_reach_a_switch_that_drops_what_was_read_before_its_hijack() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -1153,7 +987,6 @@ pub(crate) mod tests {
         switch.abort();
     }
 
-    /// The frames in `bytes`, each behind its little-endian length.
     fn frames_in(mut bytes: Vec<u8>) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         while let Some(frame) = take_frame(&mut bytes) {
@@ -1163,12 +996,8 @@ pub(crate) mod tests {
         frames
     }
 
-    /// C1, RFC 5961 at the switch's stack: a reset at an in-window number
-    /// other than the exact next one draws a challenge ACK whose
-    /// acknowledgement number is the exact one. The gate answers it with one
-    /// reset at that number, from the box toward the switch's stack. It
-    /// answers at most once per connection, and never answers an ACK on a
-    /// connection it is not ending.
+    /// A challenge ACK is answered once with a reset at its number, and an ACK on a connection the
+    /// gate is not ending is never answered.
     #[tokio::test]
     async fn a_challenge_ack_is_answered_once_with_a_reset_at_its_number() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
@@ -1196,8 +1025,6 @@ pub(crate) mod tests {
 
         let (mut switch, _) = listener.accept().await.expect("accepting the gate's dial");
         answer_the_probe(&mut switch, connect).await;
-        // The two first resets: past the box's last segment, and at the
-        // switch's last acknowledgement.
         let mut first = vec![0u8; 2 * (2 + ETH_HDR + 40)];
         switch
             .read_exact(&mut first)

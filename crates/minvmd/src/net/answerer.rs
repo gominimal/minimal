@@ -1,85 +1,27 @@
-//! The VM host daemon's zone answerer: the box zone (`*.min.internal`),
-//! answered on the host loopback from the host-authored table —
-//! the answering half a VM-backed host has on the *host*, which is the
-//! whole point of the split: the table this daemon fills outside the VM
-//! ([`crate::box_registry`]) is the one the zone must answer from, and the
-//! in-VM daemon no longer answers at all (`minimald` starts no answerer in
-//! a microVM; the host answerer owns the zone on this host).
+//! The VM host daemon's zone answerer for `*.min.internal`, served on the host loopback from the
+//! host-authored table in [`crate::box_registry`].
 //!
-//! The answer *semantics* are not this module's to invent: they are the
-//! shared decision ([`boxes::core::zone_answer`]) — the same one the
-//! native daemon's answerer calls — and what this module owns beside it is
-//! the DNS wire (decoding a query, encoding the reply the decision's
-//! verdict names, the SOA its negatives cite), the host loopback listener,
-//! and one machine-shaped rule below.
+//! Answer decisions come from [`boxes::core::zone_answer`]. This module owns the DNS wire, the
+//! loopback listener, the channel protocol and the choice of which process holds the answerer port.
 //!
-//! That rule is **who holds the answerer**. The answerer port is the
-//! machine's, so exactly one process on the host may serve it — and the one
-//! that should is the **installed host service** the privileged step
-//! installs (NET-122's sub-requirement): `minzoned`, which the service
-//! manager runs as the operator, its listener and its machine-global
-//! channel socket the manager's own, so the zone survives every session on
-//! the host. This daemon is one of that service's *nodes*. Whether the
-//! service is installed is its install marker's to say (the unit file),
-//! never the channel socket's existence: installed, the node connects to
-//! the machine-global channel and publishes its table's rows there — a
-//! connect is what starts a socket-activated service, so a channel that
-//! refuses or times out is an error surfaced at session start, never a
-//! reason to hold the port. Not installed, the node tries the interim's
-//! per-user channel, and only when that is absent does it host the
-//! answerer itself, as the recorded interim: it binds the port
-//! and the interim channel both, serves the zone from its own table merged
-//! with the rows of the operator's other nodes (named VMs and VMs under
-//! other state dirs alike), and they publish into it.
-//! Never both: a port held with no channel behind it is a surfaced
-//! collision, not a fallback. The privileged step hands the port over from
-//! a hosting daemon by asking it to release (over the control socket):
-//! the daemon frees the port, waits a bounded window for the service's
-//! channel, and re-binds the interim if the channel never comes.
+//! Exactly one process on the host serves the port. When the host service (`minzoned`) is
+//! installed, this daemon connects to its machine-global channel and publishes its table's rows
+//! there. The unit file (the install marker) says whether the service is installed, never the
+//! channel socket's existence. A channel that refuses or times out is an error at session start,
+//! never a reason to hold the port. When the service is not installed, the node tries the
+//! operator's per-user interim channel. When that is absent too, the node hosts the answerer
+//! itself: it binds the port and the interim channel and serves its own table merged with the rows
+//! other nodes publish. A port held with no channel behind it is reported as a collision. The
+//! privileged step takes the port over by asking the hosting daemon to release it over the control
+//! socket.
 //!
-//! The channel — the service's and the interim holder's, one wire for
-//! both, so a node's publish path is the same either way — carries a
-//! hello naming the node and the channel's protocol version
-//! ([`CHANNEL_PROTOCOL_VERSION`], the number the CLI's probe compares
-//! between an installed copy and the daemon, so an upgrade re-surfaces the
-//! privileged step), then one publish per line: a whole table's zone
-//! rows, with the connection's reply naming the rows it refused. A name
-//! belongs to the connection that first published it — a second node's
-//! publish of a held name is refused and reported — and a published A
-//! address outside the host-answerable range is refused with
-//! its reason. A publish is held while its connection lives and retired
-//! the moment it ends, so a restarted service holds nothing until its
-//! nodes connect again — and a node keeps its connection for the session,
-//! re-publishes idempotently on every table change, and reconnects with
-//! backoff the moment the service's end closes, so a service restart is a
-//! short absence window and never a session restart. The connection's
-//! peer uid is the service's own or the connection is refused: the
-//! channel is the operator's, not the machine's.
+//! The channel carries a hello (node id and [`CHANNEL_PROTOCOL_VERSION`]), then one publish per
+//! line. A name belongs to the connection that first published it. A publish is held only while its
+//! connection lives. The peer uid must be the service's own.
 //!
-//! Answer semantics, decided by the shared core and gated on the lookup
-//! originating on this machine (NET-006 — the zone leaves the machine with
-//! *nothing*, not even a refusal):
-//!
-//! | Lookup | Reply |
-//! |---|---|
-//! | A, held with a host-answerable address | that address |
-//! | A, held without one (a box's switch lease) | NODATA |
-//! | any other type, held name | NODATA |
-//! | held, stopped namespace | NODATA, never NXDOMAIN |
-//! | anything, name nothing holds | NXDOMAIN |
-//! | a name outside the box zone | REFUSED |
-//! | anything but a standard query | NOTIMP |
-//!
-//! Every negative carries the zone's SOA with a 15 s `minimum`,
-//! and every record the answerer emits holds a TTL of at most 15 s
-//! — the constants are the shared decision's.
-//!
-//! The observability contract, as the phase's diagnostics state it: one
-//! debug line per answered lookup naming the name, the type, and the answer
-//! class; one info line at daemon start naming publish-or-host, the hook
-//! port and the channel path; at the answerer service, one info line per
-//! node connection and disconnection, and one warn line per refused channel
-//! peer naming its uid.
+//! Only lookups that originate on this machine are answered, so the zone leaves the machine with
+//! nothing, not even a refusal. Every negative carries the zone's SOA and every record's TTL is at
+//! most 15 s, as the shared decision sets.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
@@ -102,143 +44,74 @@ use switch::loopback::RangeProbe;
 
 use crate::box_registry::{BoxRegistry, canonical_box_name, is_host_answerable};
 
-/// The `component` field every answerer log line carries — the same one the
-/// native daemon's answerer logs under, because it is the same zone service
-/// either daemon hosts, and a bundle's daemon log names whichever host holds
-/// it.
 const COMPONENT: &str = "zone-answerer";
 
-/// The machine's answerer port, above the hostname proxy on `:7654`,
-/// mirroring the native daemon's own default
-/// (`ANSWERER_PORT` in minimald's `net/answerer.rs`) — `minvmd` does not
-/// depend on the daemon, so the value is pinned here beside the one it
-/// mirrors, and the e2e lane names it in the resolver command it builds.
-///
-/// This is a rendezvous, not the node's handed pair: a daemon that finds it
-/// held registers with the holder at it, so it is never probed away to an
-/// OS-assigned port no resolver would be told about (the guest's handed
-/// answerer port — which the guest now binds nothing on — still is).
+/// Mirrors `ANSWERER_PORT` in minimald's `net/answerer.rs`, which `minvmd` does not depend on.
+/// The e2e lane names it in the resolver command it builds. A daemon that finds the port held registers with the holder at it, so it is never probed away
+/// to an OS-assigned port.
 pub const DEFAULT_ANSWERER_PORT: u16 = 7656;
 
-/// The interim answerer channel socket's file name inside a state dir's
-/// host dir. Deliberately beside [`crate::control`]'s
-/// `control.sock` rather than in the `paths` crate: this name only means
-/// something where two VM host daemons share a machine. Only the tests name
-/// a channel by it.
 #[cfg(test)]
 pub const CHANNEL_SOCK_FILE: &str = "answerer.sock";
 
-/// Largest datagram the answerer reads: a DNS query fits far below this
-/// (queries are tens of bytes), and a larger datagram is dropped rather than
-/// buffered unbounded.
 const MAX_DATAGRAM: usize = 4096;
 
-/// The channel's protocol version: bumped whenever the channel's wire
-/// changes, because a daemon and an installed answerer copy can be from
-/// different releases of this codebase — the service checks the number a
-/// node's hello carries against its own before it holds any of that node's
-/// rows, and the CLI's step probe runs `<installed copy>
-/// --protocol-version` and compares the printed number with the daemon's
-/// own (this constant, the same install), re-surfacing the privileged step
-/// on a mismatch so an upgrade re-runs it and the installed copy is never
-/// left speaking a wire the daemon no longer understands.
+/// Bumped whenever the channel's wire changes. The service checks a node's hello version against its
+/// own, and the CLI's step probe compares `<installed copy> --protocol-version` with this value, so
+/// an upgrade re-surfaces the privileged step.
 pub const CHANNEL_PROTOCOL_VERSION: u32 = zone_answer::CHANNEL_PROTOCOL_VERSION;
 
-/// How long the serving side waits for a connecting node's hello before
-/// dropping the connection: a connection that never speaks is a stray
-/// connect, not a node, and must not pin the per-connection slot.
+/// A connection that never speaks is a stray connect and must not pin the per-connection slot.
 const HELLO_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a node waits for the serving side's reply to its hello or a
-/// publish: a socket-activated service starts at the connect, so the bound
-/// only has to cover the manager's start latency, and a reply that misses
-/// it means the answerer is not serving — surfaced, retried with backoff,
-/// never hosted around.
+/// A socket-activated service starts at the connect, so the bound only has to cover the manager's
+/// start latency.
 const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The first backoff a node waits between attempts on a channel that is
-/// present but not answering, doubling each attempt up to [`PORT_RECHECK`]:
-/// a restarting service is back inside a second or two, and a broken one is
-/// retried at the re-check cadence rather than hammered.
 const CHANNEL_RETRY: Duration = Duration::from_millis(250);
 
-/// How often a served connection or listener is polled for a stop of the
-/// serving loops: the stop handle is the restart proof's, always unset in
-/// production, and the poll slice bounds how long after the flag a loop
-/// keeps serving (see [`read_line_resumable`] for why the slice is a read
-/// timeout and not a non-blocking flip).
+/// Slice at which the serving loops poll their stop flag. It is a read timeout and not a
+/// non-blocking flip, see [`read_line_resumable`].
 const CONNECTION_POLL: Duration = Duration::from_millis(250);
 
-/// How long a released interim waits for the installed service's channel
-/// before it re-binds on its own: longer than the privileged step's whole
-/// handover (2 s for the port, 5 s for the unit), so a daemon never re-binds
-/// while the unit is still starting, and short enough that the hook port is
-/// never left unanswered past it.
+/// Longer than the privileged step's whole handover (2 s for the port, 5 s for the unit), so a
+/// daemon never re-binds while the unit is still starting.
 const RELEASE_WINDOW: Duration = Duration::from_secs(15);
 
-/// How often a released interim retries the service's channel inside the
-/// release window, and polls for a cancel.
 const RELEASE_POLL: Duration = Duration::from_millis(250);
 
-/// How long the control socket waits for the acquisition to answer a
-/// release or a cancel: the release itself is a stop and a join, well
-/// inside this.
 const RELEASE_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The largest line either side of the channel will read: a publish
-/// carries one row per published namespace; anything past this bound is not
-/// one.
 const MAX_REQUEST_LINE: usize = 64 * 1024;
 
-/// How long a node waits before re-deciding the answerer when nothing woke
-/// it — a table change ping, or the held connection's end: long enough
-/// that a live answerer sees no chatter, short enough that a channel that
-/// came up while the node idled is found within half a minute.
 const PORT_RECHECK: Duration = Duration::from_secs(30);
 
-/// How long a node that finds the answerer port held waits for the holder's
-/// interim channel before it names the port as held with no channel:
-/// two VM host daemons that start together race, and the
-/// one that loses the port's bind can look for the channel before the
-/// winner has bound it. The winner binds the channel right after the port,
-/// so the bound only has to cover that gap on a loaded host; a holder with
-/// no channel at all (a native daemon, a foreign process) is named after
-/// it. It is also how long the control socket's status read keeps saying
-/// `starting` for a node whose first publish has not been acknowledged.
+/// Two daemons that start together race, and the loser of the port bind can look for the channel
+/// before the winner has bound it right after the port. A holder with no channel is named after
+/// this wait. It is also how long the status read says `starting` for a node whose first publish
+/// is unacknowledged.
 const HOLDER_CHANNEL_WAIT: Duration = Duration::from_secs(3);
 
-/// The machine-global channel socket the installed answerer service's unit
-/// holds (NET-122's host service): one per host, whatever any node's state
-/// dir — on Linux under the socket unit's own `RuntimeDirectory`, on macOS
-/// under the root-owned `Application Support` dir the privileged step
-/// makes (it survives a reboot, which `/var/run` does not).
+/// On Linux under the socket unit's `RuntimeDirectory`, on macOS under a root-owned
+/// `Application Support` dir that survives a reboot, which `/var/run` does not.
 #[cfg(target_os = "macos")]
 pub const GLOBAL_CHANNEL_SOCK: &str = "/Library/Application Support/minimal/run/answerer.sock";
-/// See the macOS arm.
 #[cfg(not(target_os = "macos"))]
 pub const GLOBAL_CHANNEL_SOCK: &str = "/run/minimal/answerer.sock";
 
-/// The installed service's marker: the unit file whose presence — and only
-/// whose presence — says the answerer service is installed on this host
-/// (the LaunchDaemon plist on macOS, the systemd socket unit on Linux).
-/// The channel socket's path existing never says so: a stale socket file
-/// with no marker beside it is a leftover, not a service.
+/// The unit file's presence alone says the service is installed. A stale socket file with no marker
+/// is a leftover.
 #[cfg(target_os = "macos")]
 pub const INSTALL_MARKER: &str = "/Library/LaunchDaemons/dev.gominimal.zone.plist";
-/// See the macOS arm.
 #[cfg(not(target_os = "macos"))]
 pub const INSTALL_MARKER: &str = "/etc/systemd/system/minzoned.socket";
 
-/// The variable that overrides [`GLOBAL_CHANNEL_SOCK`] — read only by test
-/// and debug builds (the e2e harness's), never by a release build, so no
-/// production configuration can point a node at another channel.
+/// Read only by test and debug builds, so no production configuration can point a node at another
+/// channel.
 pub const CHANNEL_SOCK_ENV: &str = "MINIMAL_ANSWERER_CHANNEL_SOCK";
 
-/// The variable that overrides [`INSTALL_MARKER`], under the same rule as
-/// [`CHANNEL_SOCK_ENV`].
 pub const INSTALL_MARKER_ENV: &str = "MINIMAL_ANSWERER_INSTALL_MARKER";
 
-/// A path override from `var`, honoured only in test and debug builds.
 fn debug_path_override(var: &str) -> Option<PathBuf> {
     #[cfg(any(test, debug_assertions))]
     {
@@ -253,41 +126,24 @@ fn debug_path_override(var: &str) -> Option<PathBuf> {
     }
 }
 
-/// The machine-global answerer channel's path from an override, when one
-/// is given — the pure half of [`resolve_channel_sock`]: no state dir, no
-/// VM name, nothing per node enters it.
 fn channel_sock_from(override_path: Option<PathBuf>) -> PathBuf {
     override_path.unwrap_or_else(|| PathBuf::from(GLOBAL_CHANNEL_SOCK))
 }
 
-/// Resolve the answerer channel socket's path: the one machine-global
-/// channel the installed service holds ([`GLOBAL_CHANNEL_SOCK`]), the same
-/// for every node on the host whatever its state dir. The one definition
-/// every reader shares — the node daemons that connect to it, and the CLI
-/// that renders the unit holding it.
 #[must_use]
 pub fn resolve_channel_sock() -> PathBuf {
     channel_sock_from(debug_path_override(CHANNEL_SOCK_ENV))
 }
 
-/// Resolve the installed service's marker ([`INSTALL_MARKER`]).
 #[must_use]
 pub fn resolve_install_marker() -> PathBuf {
     debug_path_override(INSTALL_MARKER_ENV).unwrap_or_else(|| PathBuf::from(INSTALL_MARKER))
 }
 
-/// The interim holder's channel's file name, in the operator's per-user
-/// run dir ([`interim_channel_sock`]).
 pub const INTERIM_CHANNEL_SOCK_FILE: &str = "answerer-interim.sock";
 
-/// The interim holder's channel for the operator: one per user, whatever
-/// the node's state dir, so every state dir the operator runs resolves the
-/// same path — the node that hosts the interim binds it, and every other
-/// node of the operator (a named VM, or a VM under another `--minimal-dir`)
-/// publishes into it instead of binding (NET-081: a second helper writes
-/// into it over the same channel). The pure half: `runtime_dir` is
-/// `$XDG_RUNTIME_DIR` on Linux, `home` the operator's home on macOS, and
-/// `uid` the operator's.
+/// One per user whatever the state dir, so every node of the operator resolves the same path.
+/// `runtime_dir` is `$XDG_RUNTIME_DIR` on Linux and `home` the operator's home on macOS.
 fn interim_channel_sock_from(
     runtime_dir: Option<PathBuf>,
     home: Option<PathBuf>,
@@ -307,8 +163,6 @@ fn interim_channel_sock_from(
     }
 }
 
-/// This operator's interim channel ([`interim_channel_sock_from`] over the
-/// process's own environment and uid).
 #[must_use]
 pub fn interim_channel_sock() -> PathBuf {
     // SAFETY: geteuid only reads the process's own uid.
@@ -322,10 +176,8 @@ pub fn interim_channel_sock() -> PathBuf {
     )
 }
 
-/// Makes the interim channel's directory ready to bind in: created 0700
-/// when absent; refused when it exists owned by another uid or open to
-/// group or other — the `/tmp/minimal-<uid>` fallback lives in a shared,
-/// sticky dir another user could have pre-created.
+/// The `/tmp/minimal-<uid>` fallback lives in a shared sticky dir another user could have
+/// pre-created, so an existing dir owned by another uid or open to group or other is refused.
 fn prepare_interim_dir(sock: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
     let Some(dir) = sock.parent() else {
@@ -357,17 +209,13 @@ fn prepare_interim_dir(sock: &Path) -> io::Result<()> {
     }
 }
 
-/// A node's id for a state base and VM name: the canonical state dir — so
-/// the id is the same across restarts and across symlinked spellings of one
-/// dir — and the VM's name. Name ownership on the channel is per node, so
-/// two nodes under different state dirs never share one even when both run
-/// the default VM.
+/// The canonical state dir keeps the id stable across restarts and symlinked spellings of one dir.
+/// Nodes under different state dirs never share an id even when both run the default VM.
 fn node_id_for(base: &Path, vm: &str) -> String {
     let canonical = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
     format!("{}#{vm}", canonical.display())
 }
 
-/// This daemon's node id ([`node_id_for`] over its own state base and VM).
 #[must_use]
 pub fn node_id() -> String {
     node_id_for(
@@ -376,157 +224,90 @@ pub fn node_id() -> String {
     )
 }
 
-/// The paths one acquisition decides over: the machine-global channel, the
-/// interim's per-user channel, the install marker that says whether
-/// the service is installed, and the release window a handover waits.
 #[derive(Debug, Clone)]
 struct ChannelPaths {
-    /// The installed service's machine-global channel.
     global: PathBuf,
-    /// The interim holder's per-user channel.
     interim: PathBuf,
-    /// The installed service's marker file.
     marker: PathBuf,
-    /// How long a released interim waits for the service's channel before
-    /// it re-binds ([`RELEASE_WINDOW`] in production).
     release_window: Duration,
 }
 
-// ── the channel's wire ───────────────────────────────────────────────────────
-
-/// One row of a registration: the zone name (`<name>.min.internal`), the
-/// host-answerable address a lookup may be told, and the row's liveness —
-/// the [`ZoneRow`] the sender's view holds, on the wire. The sender's
-/// registry built the row (NET-138: a registered row is host-authored by
-/// the daemon that owns the table it came from); the holder re-applies the
-/// address gate as it folds the row in, so no registration can put an
+/// The holder re-applies the address gate as it folds a row in, so no registration can put an
 /// address in the zone the host may not be told.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RegisteredRow {
-    /// The full zone name, as the sender's view held it.
     name: String,
-    /// The address an A lookup gets, if there is one to tell.
     address: Option<Ipv4Addr>,
-    /// Whether the namespace the name names is running.
     live: bool,
-    /// Whether the row only claims its address and holds no name: a
-    /// dormant creation's, whose box is away and may resume at it
-    /// ([`zone_rows`]). Such a row answers nothing, and it never takes a
-    /// name from another node's row. Absent on the wire when false, so a
-    /// row from a sender that predates it reads as a named row.
+    /// A dormant creation's row, whose box is away and may resume at the address. It answers
+    /// nothing and never takes a name from another node's row. Absent on the wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     address_only: bool,
-    /// Whether the row answers at its node's own address: a running
-    /// host-address box's name, which shares the address the node
-    /// holds in the book with every other such box on the node. Such a row
-    /// claims nothing in the book, so one box's end never frees the node's
-    /// address. Absent on the wire when false, so a row from a sender that
-    /// predates it reads as a row with an address of its own.
+    /// A running host-address box's name, which answers at the node's own address that every such
+    /// box on the node shares. Such a row claims nothing in the book, so one box's end never frees
+    /// the node's address. Absent on the wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     node_address: bool,
 }
 
-/// The first line a node sends on the channel: who is connecting, and which
-/// protocol its copy speaks. The node id is the node's canonical state dir
-/// and its VM's name ([`node_id`]), the handle name ownership is kept by
-/// and a service log names a connected machine by; the version is [`CHANNEL_PROTOCOL_VERSION`] as the
-/// connecting copy holds it, and a mismatch is the one reason a healthy
-/// channel refuses a node outright.
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
-    /// The connecting node's id: its canonical state dir and VM name.
     node: String,
-    /// The channel protocol version the connecting copy speaks.
     version: u32,
 }
 
-/// One publish over the channel: a whole table's zone rows, one line. The
-/// *message*, not the publish itself — that is the node's held connection
-/// ([`Registration`]), which outlives the line it arrived by for exactly as
-/// long as its rows are held.
 #[derive(Debug, Serialize, Deserialize)]
 struct PublishRequest {
-    /// The sender's zone rows, in the sender's name order.
     rows: Vec<RegisteredRow>,
 }
 
-/// A node's request for a box's published address (design §7.1): the
-/// answerer — the installed service, or the interim while it hosts — picks
-/// the lowest free address of the box range and records it against the
-/// node and the box, so co-resident nodes never self-assign and never
-/// meet. Asking again for the same box hands back the same address.
+/// The answerer picks the lowest free address of the box range, so co-resident nodes never
+/// self-assign. Asking again for the same box returns the same address.
 #[derive(Debug, Serialize, Deserialize)]
 struct AllocateRequest {
-    /// The box's name, as the node's registry holds it.
     allocate: String,
-    /// The address the box was created at, when a resume asks: the book
-    /// hands it back while no other box holds it, without reading the
-    /// range, so a resume never moves the box ([`AddressBook::allocate_keeping_at`]).
-    /// An answerer that predates the field ignores it.
+    /// The address the box was created at, when a resume asks. The book returns it while no other
+    /// box holds it, without reading the range, so a resume never moves the box
+    /// ([`AddressBook::allocate_keeping_at`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keep: Option<Ipv4Addr>,
 }
 
-/// A node's release of a box's published address: the box is gone, so the
-/// address returns to the range.
 #[derive(Debug, Serialize, Deserialize)]
 struct ReleaseAddressRequest {
-    /// The box's name, as the node's registry holds it.
     release: String,
 }
 
-/// Any line a node sends after its hello.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum NodeLine {
-    /// A whole table's zone rows.
     Publish(PublishRequest),
-    /// A box address request.
     Allocate(AllocateRequest),
-    /// A box address release.
     Release(ReleaseAddressRequest),
 }
 
-/// One row the serving side refused to hold, with the reason it named: the
-/// reply a publish carries names every row it did not take, so the node
-/// that sent it can warn about the name it lost — and about the address the
-/// host may not be told — at the moment it happens, not at the first lookup
-/// that finds the row absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RefusedRow {
-    /// The refused row's zone name.
     name: String,
-    /// Why the serving side refused it.
     reason: String,
 }
 
-/// The serving side's one-line reply to a hello or a publish: the ack a node
-/// waits for, so it knows its rows are answering before it stops trying —
-/// or the reason it is not — and, on a hello, which kind of answerer is
-/// holding the port (the installed service, or the interim holder
-/// daemon), the fact the node's own start line names.
 #[derive(Debug, Serialize, Deserialize)]
 struct RegistrationReply {
-    /// Whether the line was held.
     ok: bool,
-    /// The reason a line was refused, when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// The rows a publish carried that were not held, with their reasons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     refused: Vec<RefusedRow>,
-    /// Who answered a hello: `service` (the installed host service) or
-    /// `daemon` (the interim holder). Absent on a publish's reply, and on
-    /// old wires.
+    /// `service` (the installed host service) or `daemon` (the interim holder). Present only on a
+    /// hello's reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     holder: Option<String>,
-    /// The address an allocation handed out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<Ipv4Addr>,
 }
 
 impl RegistrationReply {
-    /// The ack a hello gets, naming the kind of answerer that gave it.
     fn hello(holder: impl Into<String>) -> Self {
         Self {
             ok: true,
@@ -537,7 +318,6 @@ impl RegistrationReply {
         }
     }
 
-    /// The ack a publish gets, carrying the rows it refused.
     fn published(refused: Vec<RefusedRow>) -> Self {
         Self {
             ok: true,
@@ -548,7 +328,6 @@ impl RegistrationReply {
         }
     }
 
-    /// The ack an allocation gets, carrying the address it handed out.
     fn allocated(address: Ipv4Addr) -> Self {
         Self {
             ok: true,
@@ -559,7 +338,6 @@ impl RegistrationReply {
         }
     }
 
-    /// A refusal carrying `reason`.
     fn refused(reason: impl Into<String>) -> Self {
         Self {
             ok: false,
@@ -571,63 +349,35 @@ impl RegistrationReply {
     }
 }
 
-/// Who holds the answerer's port, as the interim holder daemon names itself
-/// in a hello's reply — the other kind is the installed service's own
-/// ([`SERVICE_HOLDER`]); the node's start info line repeats the fact so a
-/// bundle says whether it published into the service or the interim.
 const DAEMON_HOLDER: &str = "daemon";
 
-/// Who holds the answerer's port, as the installed service names itself in
-/// a hello's reply (see [`DAEMON_HOLDER`]).
 pub(crate) const SERVICE_HOLDER: &str = "service";
 
-// ── the holder's registered tables ───────────────────────────────────────────
-
-/// One node's held publish: the id its hello named, and the rows its
-/// connection holds. The id rides in the map so a later publish's refusal
-/// can name the node that keeps the name, and the connect and disconnect
-/// lines can name the machine they are about.
 #[derive(Debug)]
 struct NodeRows {
-    /// The node id the connection's hello carried.
     node: String,
-    /// The rows the connection's last publish held.
     rows: Vec<RegisteredRow>,
 }
 
-/// Who holds a published box address: the node, and the box's zone name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AddressHolder {
-    /// The node id the holder's hello carried.
     node: String,
-    /// The box's canonical zone name.
     name: String,
 }
 
-/// The machine's box-address book (design §7.1): every published box
-/// address the answerer handed out or a publish claimed, against the node
-/// and box that hold it. Allocation is host-global and arbitrated here, so
-/// no two nodes' boxes share an address. An address is released when its
-/// box goes (the node's release line) and when its node goes (the node's
-/// last connection ends); a restarted answerer starts empty and the nodes'
-/// re-publishes claim their addresses back, so an address is session-stable
-/// and no guest lease ever keys it.
+/// Allocation is host-global, so no two nodes' boxes share an address. An address is released when
+/// its box goes and when its node's last connection ends. A restarted answerer starts empty and
+/// the nodes' re-publishes claim their addresses back.
 ///
-/// A released address is quarantined for [`REUSE_QUARANTINE`], the positive
-/// answer TTL the zone serves: until it passes, a host resolver may still
-/// hold the old name's answer, and a client connecting by it must not reach
-/// a different box. Only the box that held it may take it back early.
+/// A released address is quarantined for [`REUSE_QUARANTINE`] because a host resolver may still
+/// hold the old name's answer, and a client connecting by it must not reach a different box. Only
+/// the box that held it may take it back early.
 #[derive(Debug)]
 struct AddressBook {
     held: BTreeMap<Ipv4Addr, AddressHolder>,
-    /// Released addresses still inside their quarantine: who held each and
-    /// when it was released.
     released: BTreeMap<Ipv4Addr, (AddressHolder, Instant)>,
-    /// The probe [`Self::allocate`] runs over the box range before it hands
-    /// a fresh address: [`switch::loopback::probe`] in production.
     range_probe: fn() -> RangeProbe,
-    /// Whether the last probe read the box range absent: the interim
-    /// episode its warning is logged once for.
+    /// Whether the last probe read the range absent, so the warning logs once per episode.
     range_absent: bool,
 }
 
@@ -642,25 +392,19 @@ impl Default for AddressBook {
     }
 }
 
-/// The name the book holds a node's own address under when a host-address
-/// box's row claims it ([`AddressBook::claim_node_address`]). A box name
-/// holds no space, so no box's release can free it.
+/// A box name holds no space, so no box's release can free this holder.
 const NODE_ADDRESS_HOLDER: &str = "host_ip boxes";
 
-/// How long a released box address stays out of allocation: the positive
-/// TTL every zone answer carries ([`zone_answer::ANSWER_TTL_SECS`]), the
-/// longest a host resolver may keep answering the old name with it.
+/// The positive answer TTL, the longest a host resolver may keep answering the old name.
 const REUSE_QUARANTINE: Duration = Duration::from_secs(zone_answer::ANSWER_TTL_SECS as u64);
 
-/// Whether `address` is one the answerer hands a box.
 fn in_box_range(address: Ipv4Addr) -> bool {
     let (first, last) = switch::box_loopback_interior();
     first <= address && address <= last
 }
 
-/// The range probe a default [`AddressBook`] runs. Unit tests run on hosts
-/// that may lack the range aliases (macOS without the lo0 aliases), so their
-/// books read the range present; the tests of the interim inject their own.
+/// Unit tests may run on hosts without the range aliases (macOS without the lo0 aliases), so their
+/// books read the range present.
 #[cfg(not(test))]
 const HOST_RANGE_PROBE: fn() -> RangeProbe = switch::loopback::probe;
 #[cfg(test)]
@@ -671,13 +415,11 @@ const HOST_RANGE_PROBE: fn() -> RangeProbe = || RangeProbe {
 };
 
 impl AddressBook {
-    /// [`Self::allocate_keeping`] with no address to keep.
     #[cfg(test)]
     fn allocate(&mut self, node: &str, name: &str) -> Result<Ipv4Addr, String> {
         self.allocate_keeping(node, name, None)
     }
 
-    /// [`Self::allocate_keeping_at`], now, with the book's own range probe.
     fn allocate_keeping(
         &mut self,
         node: &str,
@@ -688,7 +430,6 @@ impl AddressBook {
         self.allocate_keeping_at(node, name, keep, Instant::now(), probe)
     }
 
-    /// [`Self::allocate_keeping_at`] with no address to keep.
     #[cfg(test)]
     fn allocate_at(
         &mut self,
@@ -700,25 +441,20 @@ impl AddressBook {
         self.allocate_keeping_at(node, name, None, now, range_probe)
     }
 
-    /// The address `name` of `node` holds, or the lowest free one whose
-    /// quarantine has passed by `now`, recorded against them. Idempotent per box; a box re-registered
-    /// inside its old address's quarantine gets that address back. When
-    /// every free address is still quarantined, the allocation fails
-    /// naming when the first one frees — it never hands an address out
-    /// early. A fresh address is handed out only when `range_probe` reads
-    /// the whole box range present: a range the host carries
-    /// none or only part of hands the caller the 127.0.0.1 interim
-    /// instead, recorded nowhere, so a name it publishes always answers
-    /// where something listens. A box's own address, held or quarantined,
-    /// comes back without the probe, so its address never moves under it.
-    /// A probe refused for any reason other than an absent address refuses
-    /// the allocation.
+    /// Returns the address `name` of `node` holds, or the lowest free one whose quarantine has
+    /// passed by `now`. Idempotent per box. A box re-registered inside its old address's quarantine
+    /// gets that address back. When every free address is quarantined the allocation fails naming
+    /// when the first frees.
     ///
-    /// `keep` is the address a resumed box was created at. The book can
-    /// hold no record of it, as after an answerer restart. It comes back
-    /// without the probe too, when it is in the box range and no other box
-    /// holds it or released it inside its quarantine. A taken one is not
-    /// kept, and the allocation goes on as for a fresh box.
+    /// A fresh address is handed out only when `range_probe` reads the whole box range present.
+    /// Otherwise the caller gets the 127.0.0.1 interim, recorded nowhere, so a published name
+    /// always answers where something listens. A box's own address comes back without the probe. A
+    /// probe refused for any reason other than an absent address refuses the allocation.
+    ///
+    /// `keep` is the address a resumed box was created at, which the book may hold no record of
+    /// after an answerer restart. It comes back without the probe when it is in the box range and
+    /// no other box holds it or released it inside its quarantine. Otherwise the allocation goes on
+    /// as for a fresh box.
     fn allocate_keeping_at(
         &mut self,
         node: &str,
@@ -766,9 +502,6 @@ impl AddressBook {
                 .values()
                 .map(|(_, at)| REUSE_QUARANTINE.saturating_sub(now.saturating_duration_since(*at)))
                 .min();
-            // The counts the refusal names: live, quarantined, and the
-            // range's capacity, so the line tells a full machine from one
-            // that frees an address in seconds.
             let capacity = u32::from(last)
                 .saturating_sub(u32::from(first))
                 .saturating_add(1);
@@ -825,14 +558,10 @@ impl AddressBook {
         Ok(free)
     }
 
-    /// [`Self::claim_at`], now.
     fn claim(&mut self, node: &str, name: &str, address: Ipv4Addr) -> Result<(), String> {
         self.claim_at(node, name, address, Instant::now())
     }
 
-    /// Records `address` against `name` of `node`, as a publish claims it;
-    /// refused when another node holds it, or when another box released it
-    /// less than the quarantine ago.
     fn claim_at(
         &mut self,
         node: &str,
@@ -868,10 +597,8 @@ impl AddressBook {
         Ok(())
     }
 
-    /// Holds `address` for `node` itself, as a host-address box's row
-    /// names it: an address the node already holds stays as it
-    /// is, under whatever name holds it, and a free one is claimed under
-    /// [`NODE_ADDRESS_HOLDER`]. Refused as [`Self::claim_at`] refuses.
+    /// An address the node already holds stays under whatever name holds it. A free one is claimed
+    /// under [`NODE_ADDRESS_HOLDER`].
     fn claim_node_address(&mut self, node: &str, address: Ipv4Addr) -> Result<(), String> {
         if self
             .held
@@ -883,13 +610,10 @@ impl AddressBook {
         self.claim(node, NODE_ADDRESS_HOLDER, address)
     }
 
-    /// [`Self::release_at`], now.
     fn release(&mut self, node: &str, name: &str) -> Option<Ipv4Addr> {
         self.release_at(node, name, Instant::now())
     }
 
-    /// Releases the address `name` of `node` holds, if any, into its
-    /// quarantine.
     fn release_at(&mut self, node: &str, name: &str, now: Instant) -> Option<Ipv4Addr> {
         let address = self
             .held
@@ -902,7 +626,6 @@ impl AddressBook {
         Some(address)
     }
 
-    /// Releases every address `node` holds into its quarantine.
     fn release_node(&mut self, node: &str) {
         let now = Instant::now();
         let gone: Vec<Ipv4Addr> = self
@@ -919,10 +642,8 @@ impl AddressBook {
     }
 }
 
-/// The canonical zone name of a box a node names by its registry name: the
-/// key the address book holds a box's address under, built from
-/// [`canonical_box_name`], so every name that folds to the same box shares
-/// one address.
+/// Built from [`canonical_box_name`], so every name that folds to the same box shares one
+/// address.
 fn box_zone_name(name: &str) -> String {
     canonical(&format!(
         "{}.{}",
@@ -931,50 +652,33 @@ fn box_zone_name(name: &str) -> String {
     ))
 }
 
-/// The rows other VM host daemons published over the channel, keyed by the
-/// connection that filed them: a publish is held while its connection
-/// lives, replaced by the connection's next line, and retired with the
-/// connection's end. Shared between the channel's serving threads (which
-/// install and retire) and the answerer (which answers), so a lookup and
-/// the channel never see different tables.
+/// The rows other VM host daemons published, keyed by the connection that filed them. The
+/// channel's serving threads and the answerer share it, so a lookup and the channel never see
+/// different tables.
 #[derive(Debug, Default)]
 struct RegisteredTables {
     rows: Mutex<BTreeMap<u64, NodeRows>>,
-    /// The box addresses handed out and claimed. Locked after `rows` when
-    /// both are held, never before.
+    /// Locked after `rows` when both are held, never before.
     book: Mutex<AddressBook>,
 }
 
-/// What one publish left in the tables: the rows the connection now holds,
-/// and the rows the answerer refused it with the reasons why — the ack the
-/// node waits for is built from the second half, and the first is the
-/// answerer's own log of what it now answers.
 struct PublishOutcome {
     held: Vec<RegisteredRow>,
     refused: Vec<RefusedRow>,
 }
 
 impl RegisteredTables {
-    /// No registered tables: a holder whose machine runs one daemon.
     fn new() -> Self {
         Self::default()
     }
 
-    /// Holds `rows` as the publish `connection` of the node `node` filed,
-    /// replacing whatever it held before — a re-publish is the whole table
-    /// again, so a row that went is gone in the same line — refusing the
-    /// rows this publish may not take and naming why, all under the one
-    /// lock so two publishes racing over a name are decided by the one
-    /// that entered first, which is the first writer the clash rule keeps.
+    /// Holds `rows` as the publish `connection` of `node` filed, replacing what it held before, and
+    /// refuses the rows it may not take with the reason. It runs under one lock, so two publishes
+    /// racing over a name are decided by the one that entered first.
     ///
-    /// The refusals are the channel's publish-time half of the rules the
-    /// fold re-applies as it answers, applied once as the rows arrive
-    /// rather than once per lookup: a name another node holds is the first
-    /// publisher's, a name in `reserved` — the answerer's own held names,
-    /// and the interim holder's own table's — is not a publish's to take,
-    /// and an A address outside the host-answerable range never
-    /// reaches the zone at all. Every refusal is *per row*: the publish's
-    /// other rows still hold.
+    /// A name another node holds is the first publisher's, a name in `reserved` is not a
+    /// publish's to take, and an A address outside the host-answerable range never reaches the
+    /// zone. Every refusal is per row.
     fn install_validated(
         &self,
         connection: u64,
@@ -988,16 +692,12 @@ impl RegisteredTables {
         );
         let mut accepted = Vec::with_capacity(rows.len());
         let mut refused = Vec::new();
-        // The box addresses this publish's earlier rows claimed: the book
-        // refuses another node's address, and this keeps one node's two
-        // boxes from sharing one either — the second would overwrite the
-        // first's holder record, so its release would free an address the
-        // first box still answers at.
+        // Box addresses claimed by earlier rows of this publish. Without it one node's two boxes
+        // could share an address, and the second's holder record would overwrite the first's, so
+        // its release would free an address the first box still answers at.
         let mut claimed: Vec<(Ipv4Addr, String)> = Vec::new();
         for row in rows {
             let name = canonical(&row.name);
-            // An address-only row holds no name, so the name rules below
-            // never refuse it: only its address is claimed.
             if !row.address_only && reserved.contains(&name) {
                 refused.push(RefusedRow {
                     name: row.name,
@@ -1005,11 +705,8 @@ impl RegisteredTables {
                 });
                 continue;
             }
-            // The node that first holds the name, if any: an earlier
-            // connection's row, or this one's own — a re-publish of a name
-            // the same node already holds is a replace, not a clash, so a
-            // reconnecting node never loses its own names to its own
-            // retired connection.
+            // A re-publish of a name the same node holds is a replace, not a clash, so a
+            // reconnecting node never loses its names to its own retired connection.
             let holder = held.values().find_map(|held| {
                 held.rows
                     .iter()
@@ -1041,11 +738,7 @@ impl RegisteredTables {
                 });
                 continue;
             }
-            // A host-address box's name answers at its node's own address:
-            // one the book holds for this node, or claims for it
-            // when no one holds it, as after this answerer restarted. The
-            // claim is the node's, never the box's, so the box's end frees
-            // nothing.
+            // The claim is the node's, never the box's, so the box's end frees nothing.
             if row.node_address {
                 let claimed = match row.address {
                     Some(address) if in_box_range(address) => {
@@ -1068,10 +761,8 @@ impl RegisteredTables {
                 }
                 continue;
             }
-            // A box's published address is the answerer's to hand out
-            // (design §7.1): one inside the box range that no other node
-            // holds is this node's, recorded so no allocation hands it on;
-            // any other address of the reserved range is never a box's.
+            // One inside the box range that no other node holds is recorded as this node's. Any
+            // other address of the reserved range is never a box's.
             if let Some(address) = row.address
                 && address != Ipv4Addr::LOCALHOST
             {
@@ -1124,12 +815,8 @@ impl RegisteredTables {
         outcome
     }
 
-    /// Retires the publish `connection` filed: the connection is over, so
-    /// its names answer nothing here anymore. The retired rows come back,
-    /// so the retirement's own log line can name them.
-    ///
-    /// The node's box addresses go with its last connection: a node that
-    /// left holds nothing, and its re-publish on reconnect claims them back.
+    /// The node's box addresses go with its last connection. Its re-publish on reconnect claims
+    /// them back.
     fn remove(&self, connection: u64) -> Option<NodeRows> {
         let mut rows = self.rows.lock().expect(
             "the registered tables' lock is never held across a panic, so it cannot \
@@ -1144,25 +831,22 @@ impl RegisteredTables {
         removed
     }
 
-    /// The address book, locked.
     fn book(&self) -> std::sync::MutexGuard<'_, AddressBook> {
         self.book
             .lock()
             .expect("the address book's lock is never held across a panic")
     }
 
-    /// Hands `name` of `node` a box address (see [`AddressBook::allocate`]).
     fn allocate(&self, node: &str, name: &str, keep: Option<Ipv4Addr>) -> Result<Ipv4Addr, String> {
         self.book().allocate_keeping(node, name, keep)
     }
 
-    /// Releases the box address `name` of `node` holds.
     fn release_address(&self, node: &str, name: &str) -> Option<Ipv4Addr> {
         self.book().release(node, name)
     }
 
-    /// Records the addresses of the hosting node's own rows, so the interim
-    /// never hands another node an address one of its own boxes holds.
+    /// Records the hosting node's own rows' addresses, so the interim never hands them to another
+    /// node.
     fn claim_own(&self, node: &str, rows: &[RegisteredRow]) {
         let mut book = self.book();
         for row in rows {
@@ -1179,11 +863,8 @@ impl RegisteredTables {
         }
     }
 
-    /// Every published row with the connection that filed it, flattened
-    /// across them in connection order — the earlier connection is the
-    /// earlier writer, which is the order the answerer's clash rule keeps
-    /// names in. The connection rides along so a refused row can be logged
-    /// naming the source that holds the name and the one that lost it.
+    /// The rows are in connection order, the earlier connection being the earlier writer that the
+    /// clash rule keeps. The connection rides along so a refused row's log can name both sources.
     fn rows(&self) -> Vec<(u64, RegisteredRow)> {
         self.rows
             .lock()
@@ -1196,9 +877,7 @@ impl RegisteredTables {
             .collect()
     }
 
-    /// Whether any publish is held — the installed service's own node row's
-    /// liveness: the node's shared name answers while some node is
-    /// connected, and nothing holds it when none is.
+    /// The service's node row is live while some node is connected.
     fn is_empty(&self) -> bool {
         self.rows
             .lock()
@@ -1209,12 +888,8 @@ impl RegisteredTables {
             .is_empty()
     }
 
-    /// Holds `rows` for `connection` unvalidated — the shape a publish
-    /// leaves in the tables once the serving side has accepted it. The
-    /// answerer's answer-time gates (the fold's clash refusal and address
-    /// re-gate) are still exercised on rows installed this way, which is
-    /// why this is here: the fold must hold even against a publish-time
-    /// gate that somehow let a row through.
+    /// Holds `rows` unvalidated, so the fold's answer-time gates are exercised even against a
+    /// publish-time gate that let a row through.
     #[cfg(test)]
     fn install(&self, connection: u64, rows: Vec<RegisteredRow>) {
         self.rows
@@ -1233,35 +908,19 @@ impl RegisteredTables {
     }
 }
 
-// ── the answerer ──────────────────────────────────────────────────────────────
-
-/// The host answerer: this daemon's own host-authored table, merged with the
-/// rows other VM host daemons published over the channel, behind the
-/// shared answer decision. Built once when the port is held and served for
-/// the holder's lifetime ([`serve`]).
 struct HostAnswerer {
-    /// This daemon's own table: the registry `run` fills. The
-    /// installed service's holds nothing — its own row is [`HOST_NAME`],
-    /// and the node's shared one — and answers only what nodes publish.
+    /// Empty for the installed service, which answers only what nodes publish.
     own: BoxRegistry,
-    /// The rows other VM host daemons published to this answerer.
     registered: Arc<RegisteredTables>,
-    /// The zone's SOA, carried by every negative, built once.
     soa: Record,
-    /// Whether this answerer holds the node's shared name itself: the
-    /// installed service does (no table of its own carries it, and every
-    /// node excludes it from its publishes — every VM's node row is the
-    /// same name); the interim holder does not, because its own table
-    /// holds its own node row.
+    /// The installed service holds the node's shared name itself, because every node excludes it
+    /// from its publishes. The interim holder does not, its own table holds its own node row.
     holds_node_row: bool,
-    /// The refused name clashes a warn has already named: one warn per clash,
-    /// not one per lookup, and a clash that clears is warnable again if it
-    /// comes back (see [`Self::zone_view`]).
+    /// One warn per clash, not one per lookup. A clash that clears is warnable again if it returns.
     warned: Mutex<BTreeSet<String>>,
 }
 
 impl HostAnswerer {
-    /// An answerer over `own`, answering the registered `rows` beside it.
     fn new(own: BoxRegistry, registered: Arc<RegisteredTables>) -> Self {
         Self {
             own,
@@ -1272,10 +931,6 @@ impl HostAnswerer {
         }
     }
 
-    /// The answerer of the installed host service: an empty table of its
-    /// own — a service holds no boxes; the nodes publish their rows to it —
-    /// with the host's own name and the node's shared name held by the
-    /// answerer itself.
     fn for_service(registered: Arc<RegisteredTables>) -> Self {
         Self {
             own: BoxRegistry::new(switch::DEFAULT_SUBNET),
@@ -1286,15 +941,9 @@ impl HostAnswerer {
         }
     }
 
-    /// The reply bytes for one datagram, or `None` to send nothing.
-    ///
-    /// `None` is a decision, not a failure: a source that did not originate
-    /// on this machine gets nothing at all, and so does a datagram
-    /// that is not a standard query — no question section to answer, no id
-    /// to echo an error to, and a response reflected back at a sender is a
-    /// reflection loop, not an answer. This is the answerer's whole
-    /// contract as a pure function of `(source, datagram)`, so the machine
-    /// rule and every answer class are testable without a socket.
+    /// Returns `None` to send nothing, for a source that did not originate on this machine and for
+    /// a datagram that is a response rather than a query, since answering one starts a reflection
+    /// loop.
     fn respond(&self, peer: SocketAddr, datagram: &[u8]) -> Option<Vec<u8>> {
         let request = match Message::from_vec(datagram) {
             Ok(request) => request,
@@ -1317,10 +966,6 @@ impl HostAnswerer {
         let asked = qname.to_lowercase().to_string();
         let asked = asked.strip_suffix('.').unwrap_or(&asked);
 
-        // The lookup and the view, both resolved from this answerer's own
-        // halves, then the shared decision over them: where the datagram
-        // came from and what the tables hold for the name are this module's
-        // to say; which answer class that lookup gets is the core's.
         let lookup = zone_answer::Lookup {
             name: asked.to_string(),
             record: if qtype == RecordType::A {
@@ -1332,8 +977,6 @@ impl HostAnswerer {
         };
         let view = self.zone_view();
         match zone_answer::decide(&lookup, &view) {
-            // Off-host: no reply, one warn line (the only per-lookup warn
-            // there is; every answered lookup gets its own debug line below).
             zone_answer::Verdict::Silent => {
                 tracing::warn!(
                     component = COMPONENT,
@@ -1344,9 +987,7 @@ impl HostAnswerer {
                 );
                 None
             }
-            // Not a standard query: answered, with the code that says so — but
-            // only where the decision answers at all: an off-host datagram
-            // already got its silence above, whatever it carried.
+            // After `Silent`, so an off-host datagram gets silence whatever it carried.
             _ if request.metadata.op_code != OpCode::Query => {
                 let reply = Message::error_msg(
                     request.metadata.id,
@@ -1362,10 +1003,6 @@ impl HostAnswerer {
                 );
                 reply.to_vec().ok()
             }
-            // Out of zone: this answerer is authoritative for the box zone
-            // and nothing else, so a name that strayed in (a too-broad
-            // resolver routing domain) is REFUSED — visibly, so the
-            // misconfiguration names itself — with no authority section.
             zone_answer::Verdict::Refused => {
                 let reply = self.reply(&request, query, ResponseCode::Refused, None, false);
                 tracing::debug!(
@@ -1415,42 +1052,23 @@ impl HostAnswerer {
         }
     }
 
-    /// The zone view this answerer answers from: this daemon's own
-    /// host-authored table — filed first, so a name both tables
-    /// hold is answered by this host's own row — the host's own name beside
-    /// it ([`HOST_NAME`], held by the answerer itself), and the rows other
-    /// VM host daemons registered over the channel folded in on top, the
-    /// registered address re-gated so no registration can put an address
-    /// in the zone the host may not be told.
+    /// The own table is filed first, so a name both tables hold is answered by this host's own row.
+    /// The host's own name follows, then the registered rows with their address re-gated, so no
+    /// registration can put an address in the zone the host may not be told.
     ///
-    /// A name two sources both hold is **not** folded twice: the first
-    /// writer keeps it and the later one is refused, so a clashing name's
-    /// answer is one fact, decided by the fold's order — this host's own
-    /// table, then the registrations in the order their connections filed
-    /// — and never by which row arrived last. The shared decision's
-    /// [`ZoneView::hold`] replaces, which is the behaviour a builder wants
-    /// over rows it knows are its own; here the rows come from daemons
-    /// this one does not control, so the fold refuses instead. Each
-    /// refusal is logged once per clash, at warn, naming the name and both
-    /// its sources — the keeper and the refused writer — because a name
-    /// two daemons both published is an operator's problem to see, not a
-    /// fact to settle by accident of arrival.
+    /// A name two sources both hold is folded once. The first writer keeps it and the later one is
+    /// refused, so the answer never depends on which row arrived last. [`ZoneView::hold`] replaces,
+    /// which suits rows a builder owns but not rows from daemons this one does not control. Each
+    /// refusal is logged once per clash at warn, naming both sources.
     fn zone_view(&self) -> ZoneView {
         let mut view = own_zone_view(&self.own);
-        // The source each folded name came from: the keeper a later writer
-        // is refused against, and the source the warn names.
+        // The source each folded name came from, for the clash warn.
         let mut held: BTreeMap<String, String> = view
             .rows()
             .map(|(name, _)| (name.to_string(), OWN_TABLE.to_string()))
             .collect();
-        // The host's own name (NET-003's host half): `host.min.internal` at
-        // the host loopback, held by the answerer itself, because it is the
-        // host's name, not a namespace any table publishes, and the shared
-        // decision holds no special case for it. Held after the own table,
-        // so a box named `host` cannot take the host's name — the row the
-        // answerer answers is the host's — and before the fold, so a
-        // registration for it from any node is refused like every name the
-        // answerer holds first.
+        // The host's own name is held by the answerer itself. Held after the own table, so a box
+        // named `host` cannot take it, and before the fold, so no registration can.
         held.insert(HOST_NAME.to_string(), HOST_ROW.to_string());
         view.hold(
             HOST_NAME,
@@ -1459,13 +1077,8 @@ impl HostAnswerer {
                 live: true,
             },
         );
-        // The node's own shared name, when this answerer is the installed
-        // service: no table of its own publishes it — every node excludes
-        // it from its publishes, because every VM's node row is the same
-        // name — so the service holds it itself, at the shared loopback
-        // address the node's namespace serves from, live while any node
-        // is connected and held by nothing once none is. The interim
-        // holder holds no such row: its own table carries its own.
+        // The installed service holds the node's shared name itself, because every node excludes it
+        // from its publishes. It is live while any node is connected.
         if self.holds_node_row {
             let node_name = crate::box_registry::node_zone_name();
             held.insert(node_name.clone(), THE_SERVICE_NODE_ROW.to_string());
@@ -1479,20 +1092,14 @@ impl HostAnswerer {
         }
         let mut refused: BTreeSet<String> = BTreeSet::new();
         for (connection, row) in self.registered.rows() {
-            // An address-only row claims an address in the book and
-            // answers nothing: it holds no name in the zone.
             if row.address_only {
                 continue;
             }
             let name = canonical(&row.name);
             if let Some(kept_by) = held.get(&name) {
                 refused.insert(name.clone());
-                // One warn per standing clash, not one per lookup that
-                // meets it: the set keeps the clashes already named, and a
-                // clash that cleared is forgotten below so a returning one
-                // warns again. `insert` returns whether this pass is the
-                // first to see the clash, and that pass is the one that
-                // warns.
+                // One warn per standing clash, not one per lookup. `insert` is true only on the
+                // first pass that sees the clash.
                 if self
                     .warned
                     .lock()
@@ -1523,7 +1130,6 @@ impl HostAnswerer {
                 },
             );
         }
-        // A clash that cleared is warnable again if it comes back.
         self.warned
             .lock()
             .expect(
@@ -1534,15 +1140,10 @@ impl HostAnswerer {
         view
     }
 
-    /// The reply bytes for one answered lookup: the envelope every
-    /// verdict's reply shares — the query echoed, the rcode named, and the
-    /// answer record in the answer section when there is one —
-    /// authoritative for the zone and for nothing else (the REFUSED reply
-    /// is not, so it never cites our SOA over someone else's namespace).
-    /// The negatives the zone certifies are its own — an authoritative
-    /// reply with no answer records, NODATA and NXDOMAIN — and every one of
-    /// them carries the zone's SOA in the authority section: the
-    /// record the host resolver needs to cache the negative at all.
+    /// The envelope every verdict's reply shares. An authoritative reply with no answer record
+    /// carries the zone's SOA in the authority section, which the host resolver needs to cache the
+    /// negative. REFUSED is not authoritative, so it never cites our SOA over someone else's
+    /// namespace.
     fn reply(
         &self,
         request: &Message,
@@ -1566,54 +1167,29 @@ impl HostAnswerer {
     }
 }
 
-/// The source a name this host's own table holds is named by in the clash
-/// warn — this host-authored table, the fold's first writer.
 const OWN_TABLE: &str = "this host's own table";
 
-/// The host's own name under the zone, as the answerer holds it (NET-003's
-/// host half): the name a lookup of the host itself gets, at the host
-/// loopback. Not a namespace any table publishes, and the shared decision
-/// holds no special case for it, so the row is the answerer's to hold — and
-/// the one the host-side facts read: the CLI's liveness query (the A query
-/// for this name at the reported port that proves the answerer serves) and
-/// the session e2e's dig both read it. A registration for it from any node
-/// is refused, like every name the answerer holds first.
-///
-/// Public so the CLI's query asks for the name this answerer holds — one
-/// definition, so the question and the answer cannot drift apart. The name
-/// itself is the sessions zone's host row, the one spelling every registry
-/// reads.
+/// The host's own name, held by the answerer itself at the host loopback. Public so the CLI's
+/// liveness query asks for the name this answerer holds.
 pub const HOST_NAME: &str = zone_answer::HOST_ROW_NAME;
 
-/// The source the answerer's own [`HOST_NAME`] row keeps its name under in
-/// the fold: the keeper a refused registration's warn names.
 const HOST_ROW: &str = "the host's own row";
 
-/// The source the installed service's node row keeps the node's shared
-/// name under in the fold (see [`HostAnswerer::for_service`]).
 const THE_SERVICE_NODE_ROW: &str = "the service's own node row";
 
-/// The source a name the registration `connection` filed is named by in
-/// the clash warn: which co-resident daemon's connection it rode, the only
-/// handle the holder has on a registrant that is not its own process.
 fn registration(connection: u64) -> String {
     format!("zone registration {connection}")
 }
 
-/// The canonical form of a registered row's name, mirroring the shared
-/// decision's own normalization (lower-case, no root dot) — the one form the
-/// view holds names in, so the fold's clash rule compares in it and no
-/// registrant can slip a case variant of a held name past the rule and take
-/// a name another source keeps.
+/// Lower-case with no root dot, as the shared decision normalizes, so no registrant can slip a case
+/// variant of a held name past the clash rule.
 fn canonical(name: &str) -> String {
     let lowered = name.to_ascii_lowercase();
     lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
 }
 
-/// Where a datagram from `peer` originated: the listener binds
-/// the host loopback, so only loopback peers reach it at all — the source
-/// is still checked per datagram, so a misbound socket can never serve the
-/// zone to the network.
+/// The source is checked per datagram even though the listener binds loopback, so a misbound
+/// socket never serves the zone to the network.
 fn origin_for(peer: SocketAddr) -> zone_answer::Origin {
     let on_machine = match peer.ip() {
         IpAddr::V4(ip) => ip.is_loopback(),
@@ -1626,12 +1202,9 @@ fn origin_for(peer: SocketAddr) -> zone_answer::Origin {
     }
 }
 
-/// The zone's SOA record, built once per answerer: the record every
-/// negative answer carries in its authority section, so the host
-/// resolver can cache it — RFC 2308's negative TTL is this record's TTL
-/// capped by its `minimum`. The zone has no secondaries, so every field
-/// but `minimum` is inert; all of them carry the shared decision's TTL
-/// ceiling so no number the answerer emits exceeds NET-126's bound.
+/// Every field but `minimum` is inert because the zone has no secondaries. All carry the shared
+/// TTL ceiling so no number the answerer emits exceeds it. RFC 2308's negative TTL is this
+/// record's TTL capped by its `minimum`.
 fn zone_soa() -> Record {
     let apex =
         Name::from_utf8(format!("{}.", zone_answer::ZONE_APEX)).expect("the zone apex parses");
@@ -1652,16 +1225,9 @@ fn zone_soa() -> Record {
     Record::from_rdata(apex, zone_answer::ANSWER_TTL_SECS, RData::SOA(soa))
 }
 
-// ── the channel's line codec ──────────────────────────────────────────────────
-
-/// Read one line (terminated by `\n`) from one side of the channel,
-/// resuming across read timeouts: the bytes read so far stay in `partial`
-/// when the read times out, so a caller that polls its connection between
-/// timeout slices (the serving loops' stop check) retries without losing
-/// a line the timeout split mid-write. A connection that closes before
-/// sending a line reads as no request; a line past [`MAX_REQUEST_LINE`]
-/// is refused. Bounded by the caller's read timeout, whatever it is: the
-/// serving side bounds the hello only, and everything after it polls.
+/// Resumes across read timeouts, keeping the bytes read so far in `partial`, so a caller that
+/// polls between timeout slices never loses a line the timeout split. A close before any byte
+/// reads as no request. A line past [`MAX_REQUEST_LINE`] is an error.
 #[expect(
     clippy::indexing_slicing,
     reason = "cut at `read`, the byte count `read()` reported, or at `newline`, an index `position` found inside `buf[..read]`"
@@ -1670,12 +1236,8 @@ fn read_line_resumable(
     stream: &mut UnixStream,
     partial: &mut Vec<u8>,
 ) -> io::Result<Option<String>> {
-    // A line that finished inside the last poll slice is still waiting in
-    // `partial`; answer it before reading more.
     if let Some(newline) = partial.iter().position(|byte| *byte == b'\n') {
         let line: Vec<u8> = partial.drain(..newline).collect();
-        // The newline itself goes with it: drain stopped before it, so the
-        // first byte left is it.
         partial.remove(0);
         return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
     }
@@ -1686,9 +1248,7 @@ fn read_line_resumable(
             return if partial.is_empty() {
                 Ok(None)
             } else {
-                // A partial line at EOF — a peer that died mid-write.
-                // Still answerable with a refusal, so hand what arrived
-                // back rather than hanging the slot on a timeout.
+                // A peer that died mid-write: hand back what arrived, not a hang until a timeout.
                 Ok(Some(String::from_utf8_lossy(partial).into_owned()))
             };
         }
@@ -1707,25 +1267,16 @@ fn read_line_resumable(
     }
 }
 
-/// One bounded read of a reply line: the whole line inside the read
-/// timeout the caller set, or the error that says it did not come. A
-/// reply is a single write on the other side, so a fresh buffer per read
-/// is all a reply ever needs.
-/// How long the uid gate waits for a refused peer's hello before it
-/// answers: the hello is read only so the reply is not written into a
-/// connection the peer is still writing to, never to act on it.
+/// The hello is read only so the reply is not written into a connection the peer is still writing
+/// to, never to act on it.
 const FOREIGN_PEER_HELLO_WAIT: Duration = Duration::from_secs(1);
 
-/// Answers a peer the uid gate refused with a one-line reason, so the
-/// operator behind it reads why rather than a bare closed channel: the
-/// service is one operator's (design §7.1 keeps multi-user hosts out of
-/// the profile), and another operator's daemons are turned away here. Its
-/// hello is drained unread, on a thread of its own, so a foreign peer that
-/// never writes cannot stall the gate's accept loop.
+/// The service is one operator's, so another operator's daemons are turned away with a one-line
+/// reason. The hello is drained on a thread of its own, so a peer that never writes cannot stall
+/// the accept loop.
 fn refuse_foreign_peer(mut stream: UnixStream, peer_uid: u32, service_uid: u32) {
-    // The refusals in flight are capped: past the cap a foreign peer is
-    // closed bare, and no peer can grow this service's threads or fds
-    // by connecting, however connectable the socket's mode left it.
+    // The refusals in flight are capped, so no peer can grow the service's threads or fds by
+    // connecting. Past the cap a foreign peer is closed bare.
     if FOREIGN_REFUSALS_IN_FLIGHT.fetch_add(1, Ordering::SeqCst) >= FOREIGN_REFUSALS_MAX {
         FOREIGN_REFUSALS_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
         return;
@@ -1751,24 +1302,16 @@ fn refuse_foreign_peer(mut stream: UnixStream, peer_uid: u32, service_uid: u32) 
     }
 }
 
-/// The most foreign-peer refusals answered at once ([`refuse_foreign_peer`]).
 const FOREIGN_REFUSALS_MAX: usize = 4;
 
-/// How many foreign-peer warns the accept loop writes per second: a
-/// burst of foreign connects is one operator-readable line's worth of
-/// news, not one line each — the refusals themselves are never limited,
-/// only the warns.
+/// Warns per second written for foreign peers. The refusals themselves are never limited.
 const FOREIGN_WARN_RATE_PER_SECOND: usize = 4;
 
-/// The window [`FOREIGN_WARN_RATE_PER_SECOND`] is counted over.
 const FOREIGN_WARN_WINDOW: Duration = Duration::from_secs(1);
 
-/// The foreign-peer refusals answering now.
 static FOREIGN_REFUSALS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// One refusal's hold on [`FOREIGN_REFUSALS_IN_FLIGHT`], released when the
-/// refusal's thread ends however it ends.
 struct RefusalSlot;
 
 impl Drop for RefusalSlot {
@@ -1777,27 +1320,22 @@ impl Drop for RefusalSlot {
     }
 }
 
+/// A reply is a single write on the other side, so a fresh buffer per read is all it needs.
 fn read_reply_line(stream: &mut UnixStream) -> io::Result<Option<String>> {
     let mut partial = Vec::new();
     read_line_resumable(stream, &mut partial)
 }
 
-/// Parses one hello line. A line that does not parse is refused, not
-/// fatal: the serving side answers with the reason and drops the
-/// connection.
 fn parse_hello(line: &str) -> Result<Hello, String> {
     serde_json_lenient::from_str(line).map_err(|error| error.to_string())
 }
 
-/// Parses one line a node sends after its hello, the same way
-/// ([`parse_hello`]).
 fn parse_node_line(line: &str) -> Result<NodeLine, String> {
     serde_json_lenient::from_str(line).map_err(|error| error.to_string())
 }
 
-/// Writes one line of the channel's wire: `message` serialized, one
-/// `\n`. Every message on the channel is a single line, so the read on
-/// the other side answers a whole message per call.
+/// Every message on the channel is a single line, so a read on the other side answers a whole
+/// message per call.
 fn write_line<T: ?Sized + Serialize>(stream: &mut UnixStream, message: &T) -> io::Result<()> {
     let mut line = serde_json_lenient::to_string(message).map_err(|error| {
         io::Error::new(
@@ -1810,18 +1348,12 @@ fn write_line<T: ?Sized + Serialize>(stream: &mut UnixStream, message: &T) -> io
     stream.flush()
 }
 
-/// Writes one reply line ([`write_line`], the reply's spelling).
 fn write_reply(stream: &mut UnixStream, reply: &RegistrationReply) -> io::Result<()> {
     write_line(stream, reply)
 }
 
-// ── the channel's serving side ───────────────────────────────────────────────
-
-/// The peer's uid, the kernel's own answer for who holds the other end of
-/// `stream` — the channel's trust gate: a publish is the operator's, so a
-/// connection whose peer is not the uid this answerer serves is refused
-/// before a byte of it is read. The credential is decided at connect
-/// time, so nothing the peer writes can influence what this reads.
+/// The kernel's answer for who holds the other end of `stream`. The credential is decided at
+/// connect time, so nothing the peer writes can influence it.
 #[cfg(target_os = "linux")]
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     let mut cred = libc::ucred {
@@ -1848,11 +1380,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(cred.uid)
 }
 
-/// Off Linux the kernel offers the same credential fact for a connected
-/// unix socket through `LOCAL_PEERCRED` (the BSD/macOS spelling of
-/// SO_PEERCRED): the kernel fills an `xucred` with the peer's uid, decided
-/// at connect time, so nothing the peer writes can influence what this
-/// reads — the same gate with the same answer ([`peer_uid`]'s Linux arm).
+/// `LOCAL_PEERCRED` is the BSD and macOS spelling of `SO_PEERCRED`.
 #[cfg(not(target_os = "linux"))]
 fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     let mut cred = libc::xucred {
@@ -1880,14 +1408,8 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(cred.cr_uid)
 }
 
-/// The names no publish may take, the answerer's own: the host's own name
-/// and the node's shared one ([`HostAnswerer::for_service`] holds both
-/// itself; the interim holder's own table holds its own node row, which
-/// reserving it too changes nothing but keeps the set one rule), and — for
-/// the interim holder, which has a table of its own — every name that
-/// table holds, so no node's publish can take a name this host authored.
-/// Computed per publish line, so a table that changed between two
-/// publishes is honoured without a second copy of the fold's bookkeeping.
+/// The host's own name and the node's shared one, and for the interim holder every name its own
+/// table holds. Computed per publish, so a table that changed between publishes is honoured.
 fn reserved_names(own: Option<&Arc<BoxRegistry>>) -> Vec<String> {
     let mut reserved = vec![HOST_NAME.to_string(), crate::box_registry::node_zone_name()];
     if let Some(own) = own {
@@ -1896,16 +1418,10 @@ fn reserved_names(own: Option<&Arc<BoxRegistry>>) -> Vec<String> {
     reserved
 }
 
-/// Binds the answerer channel's listener beside the interim holder's socket
-/// and serves publishes on a dedicated thread: one connection per
-/// co-resident VM host daemon, each connection's rows held while the
-/// connection lives. The bind happens on the calling thread so its failure
-/// surfaces where the answerer is started ([`acquire_loop_at`] warns and
-/// serves on); the socket gets the bridge socket's posture — path-length
-/// check, a 0700 parent dir, a stale socket removed, 0600 on the socket —
-/// so only the same user may connect, the same trust the control socket
-/// rests on, with the uid gate ([`peer_uid`]) as the wire's own check of
-/// it.
+/// The bind happens on the calling thread so its failure surfaces where the answerer is started.
+/// The socket gets the bridge socket's posture (path-length check, 0700 parent dir, stale socket
+/// removed, 0600 on the socket), so only the same user may connect. The uid gate ([`peer_uid`]) is
+/// the wire's own check.
 fn hold_channel(
     sock: &Path,
     registered: Arc<RegisteredTables>,
@@ -1917,8 +1433,7 @@ fn hold_channel(
     crate::sock::remove_stale_socket(sock)?;
     let listener = UnixListener::bind(sock)?;
     crate::sock::enforce_socket_permissions(sock)?;
-    // The interim holder's channel serves until a release stops it (the
-    // returned flag) or the daemon exits.
+    // Serves until a release sets the returned flag, or the daemon exits.
     let stop = Arc::new(AtomicBool::new(false));
     let serving = Arc::clone(&stop);
     std::thread::Builder::new()
@@ -1936,15 +1451,8 @@ fn hold_channel(
         .map(|_| stop)
 }
 
-/// Serves the answerer channel on `listener`: one thread per connection,
-/// each gated on the peer's uid before a byte of it is read, hello'd with
-/// its node id and protocol version, then publishing rows until the
-/// connection ends. `expected_uid` is the uid this answerer serves — the
-/// operator's, whoever the unit runs the service as; `holder` is how a
-/// hello's ack names this answerer, the installed service or the interim
-/// holder daemon, the fact the node's start line repeats; `stop` retires
-/// the loop — the interim's is never set, and the restart proof's is the
-/// one handle that cleanly stops a serving answerer's threads.
+/// One thread per connection. `expected_uid` is the operator's uid, whichever user the unit runs
+/// the service as. `holder` is how a hello's ack names this answerer.
 fn serve_channel(
     listener: UnixListener,
     registered: Arc<RegisteredTables>,
@@ -1965,9 +1473,8 @@ fn serve_channel(
         return;
     }
     let mut next: u64 = 0;
-    // The foreign-uid warns this loop wrote inside the current window:
-    // a connect storm is capped at a few lines a second, while every
-    // peer is still refused.
+    // Foreign-uid warns written inside the current window, so a connect storm is capped while
+    // every peer is still refused.
     let mut foreign_warns: std::collections::VecDeque<Instant> = Default::default();
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1990,12 +1497,8 @@ fn serve_channel(
                     );
                     continue;
                 }
-                // The uid gate, before any byte of the peer is read: a
-                // foreign process is refused on what it is, not on what
-                // it says, and the refusal is a warn naming its uid —
-                // rate-limited, since one line tells the operator as
-                // much as a storm of them — the one a misconfigured
-                // unit's service user answers at a glance.
+                // The uid gate runs before any byte of the peer is read. The refusal is a
+                // rate-limited warn naming the uid.
                 match peer_uid(&stream) {
                     Ok(uid) if uid == expected_uid => {
                         let connection = next;
@@ -2067,13 +1570,9 @@ fn serve_channel(
     }
 }
 
-/// Serves one node's connection: the hello first — bounded, because a
-/// connection that never speaks is a stray connect, not a node — then the
-/// publishes, each replacing the connection's rows, until the connection
-/// ends. The reads between publishes are polls ([`CONNECTION_POLL`], the
-/// stop handle's slice), resuming across them, so a harness can retire
-/// the loop without stranding a thread per connection; a node's exit —
-/// the one event that retires its rows — is the read's own EOF.
+/// The hello is bounded because a connection that never speaks is a stray connect. The reads
+/// between publishes are polls that resume across timeouts, so a harness can retire the loop
+/// without stranding a thread per connection. A node's exit is the read's EOF.
 fn serve_registration(
     connection: u64,
     mut stream: UnixStream,
@@ -2102,9 +1601,7 @@ fn serve_registration(
             return;
         }
     };
-    // The hello is the gate the whole connection rests on. The protocol
-    // version must match — a node running a different release of the wire
-    // than this answerer is refused outright, so the error surfaces at the
+    // A node on a different release of the wire is refused outright, so the error surfaces at the
     // node and the CLI's step probe re-runs the privileged install.
     let node = match parse_hello(&hello) {
         Ok(hello) if hello.version == CHANNEL_PROTOCOL_VERSION => hello.node,
@@ -2138,8 +1635,6 @@ fn serve_registration(
         tracing::debug!(component = COMPONENT, %error, "channel hello reply failed");
         return;
     }
-    // One info line per node connection — the observability contract's —
-    // naming the machine that connected.
     tracing::info!(
         component = COMPONENT,
         node = %node,
@@ -2171,9 +1666,7 @@ fn serve_registration(
                     break;
                 }
             }
-            // The node's end: the whole withdrawal. A stopped loop retires
-            // the rows the same way — a restarted answerer holds nothing
-            // until its nodes connect again.
+            // The node's end withdraws all its rows. A stopped loop retires them the same way.
             Ok(None) => break,
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
@@ -2192,9 +1685,6 @@ fn serve_registration(
         }
     }
     let withdrawn = registered.remove(connection);
-    // One info line per node disconnection, naming the machine that left
-    // and the rows that went with it — a node that exits never leaves
-    // names answering behind it.
     tracing::info!(
         component = COMPONENT,
         node = %node,
@@ -2211,10 +1701,8 @@ fn serve_registration(
     );
 }
 
-/// Holds or refuses one publish line, answering it. Returns whether the
-/// connection may carry on: a line that does not parse ends it, and its
-/// rows go; a publish whose rows were partly refused keeps the rest, and
-/// the reply names the refused ones with their reasons.
+/// Returns whether the connection may carry on. A line that does not parse ends it and its rows
+/// go. A publish with some rows refused keeps the rest.
 fn accept_publish(
     stream: &mut UnixStream,
     connection: u64,
@@ -2276,8 +1764,6 @@ fn accept_publish(
         Ok(publish) => {
             let outcome =
                 registered.install_validated(connection, node, publish.rows, &reserved_names(own));
-            // The publish's own line names each row it published and each
-            // it refused — the answerer's log says what the zone holds.
             let held: Vec<&str> = outcome.held.iter().map(|row| row.name.as_str()).collect();
             if held.is_empty() {
                 tracing::debug!(
@@ -2341,46 +1827,25 @@ fn reply_or_end(
     }
 }
 
-// ── the node: the publish's held connection ───────────────────────────────────
-
-/// One node's publish, held by the connection it arrived on: dropping this
-/// retires the rows — the connection's end is the whole withdrawal, so a
-/// daemon that exits never leaves names answering behind it — and
-/// [`send`](Self::send) re-publishes over the same connection, idempotent:
-/// the same table again replaces the same rows and changes nothing.
+/// Dropping this retires the rows, because the connection's end is the whole withdrawal.
 struct Registration {
-    /// The held connection: this publish's lifetime.
     stream: UnixStream,
 }
 
-/// What a node's first publish learned: the held connection, which kind of
-/// answerer holds the port (as its hello ack named it — the installed
-/// service, or the interim holder daemon; the fact the node's own start
-/// line repeats), and the rows the answerer refused.
 struct Published {
-    /// The held connection: this publish's lifetime.
     registration: Registration,
-    /// Which kind of answerer the rows went to.
     holder: String,
-    /// The rows the answerer refused, with its reasons.
     refused: Vec<RefusedRow>,
 }
 
 impl Registration {
-    /// Re-publishes `rows` over the held connection, waiting for the
-    /// answerer's ack: a publish that did not land is not held, and the
-    /// error tells the caller to connect again. The refused rows come
-    /// back with the ack, so the caller can warn about a name it lost —
-    /// and about an address the host may not be told — when it happens,
-    /// not at the first lookup that finds the row absent.
+    /// A publish that did not land is not held, so the error tells the caller to connect again.
     fn send(&mut self, rows: Vec<RegisteredRow>) -> io::Result<Vec<RefusedRow>> {
         let reply = self.request(&PublishRequest { rows })?;
         if !reply.ok {
             return Err(io::Error::new(
-                // PermissionDenied, not ConnectionRefused: the answerer is
-                // there and answered no — ConnectionRefused is reserved for
-                // the connect itself, the marker of a channel socket file
-                // with no listener behind it.
+                // PermissionDenied, not ConnectionRefused, which is reserved for the connect itself,
+                // the marker of a socket file with no listener behind it.
                 io::ErrorKind::PermissionDenied,
                 reply
                     .error
@@ -2390,9 +1855,8 @@ impl Registration {
         Ok(reply.refused)
     }
 
-    /// Asks the answerer for box `name`'s published address over the held
-    /// connection. The outer error is the connection's (the caller
-    /// reconnects); the inner one is the answerer's refusal.
+    /// The outer error is the connection's (the caller reconnects), the inner one is the answerer's
+    /// refusal.
     fn allocate(
         &mut self,
         name: &str,
@@ -2413,7 +1877,6 @@ impl Registration {
         })
     }
 
-    /// Releases box `name`'s published address over the held connection.
     fn release_address(&mut self, name: &str) -> io::Result<()> {
         self.request(&ReleaseAddressRequest {
             release: name.to_string(),
@@ -2421,8 +1884,6 @@ impl Registration {
         .map(|_| ())
     }
 
-    /// One request line and its reply, bounded like every reply the node
-    /// waits for.
     fn request<T: Serialize>(&mut self, line: &T) -> io::Result<RegistrationReply> {
         let _ = self.stream.set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT));
         write_line(&mut self.stream, line)?;
@@ -2440,11 +1901,8 @@ impl Registration {
         })
     }
 
-    /// Whether the answerer's end of the connection is still there: a peek
-    /// of one byte, never consuming — nothing the peek sees is lost, and a
-    /// reply the next publish waits for is still its next read's. The peek
-    /// carries `MSG_DONTWAIT`, so it returns at once however idle the
-    /// stream is; the caller's own wait bounds the slices between peeks.
+    /// Peeks one byte without consuming it, so a reply the next publish waits for is still its next
+    /// read's. `MSG_DONTWAIT` returns at once however idle the stream is.
     fn answerer_alive(&self) -> io::Result<bool> {
         let mut probe = 0u8;
         // SAFETY: recv writes at most one byte into `probe`, whose length is
@@ -2463,16 +1921,14 @@ impl Registration {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::TimedOut
             {
-                // Nothing waiting: the answerer's end has said nothing —
-                // which a live one that has nothing to say is exactly how.
+                // Nothing waiting is how a live answerer with nothing to say looks.
                 return Ok(true);
             }
             return Err(error);
         }
-        // The answerer's end closed (zero bytes): a service that restarted,
-        // or an interim holder that went. The rows this connection held are
-        // gone with it; the next pass reconnects and re-publishes. Any
-        // buffered byte at all means the end is still there.
+        // Zero bytes means the answerer's end closed (a restarted service or a gone interim
+        // holder) and the rows this connection held went with it. Any buffered byte means the end
+        // is still there.
         Ok(seen != 0)
     }
 }
@@ -2485,16 +1941,11 @@ impl Drop for Registration {
     }
 }
 
-/// What a connect the channel socket's own mode refused means: the
-/// socket is owner-only, so the host's DNS service is another account's.
-/// The gate's refusal says the same once a connect gets through
-/// ([`refuse_foreign_peer`]).
+/// The channel socket is owner-only, so a connect its mode refused means the host's DNS service is
+/// another account's.
 const FOREIGN_CHANNEL_CONNECT: &str = "the host's DNS service belongs to another \
      account; hosts with more than one operator are not supported";
 
-/// A channel connect's error, with a refusal by the socket's mode (an
-/// owner-only socket another account holds) said as
-/// [`FOREIGN_CHANNEL_CONNECT`] rather than a bare `Permission denied`.
 /// The kind stays `PermissionDenied`, the kind the gate's refusal carries.
 fn foreign_channel_connect(error: io::Error) -> io::Error {
     if error.kind() == io::ErrorKind::PermissionDenied {
@@ -2504,24 +1955,16 @@ fn foreign_channel_connect(error: io::Error) -> io::Error {
     }
 }
 
-/// One node's first publish: connect to the answerer channel, say the
-/// hello — the node's id, the protocol version this copy speaks — wait
-/// for the answerer's ack, then publish `rows` and wait for the ack that
-/// says they are held. A connect is what starts a socket-activated
-/// answerer, so this is the first thing a daemon does on the channel. Two
-/// of the ways it can fail — a socket path absent, and a connect refused
-/// (the socket file of a dead holder with no listener behind it) — mean
-/// the channel is nobody's, and the acquisition loop hosts; every other
-/// way (a hello that never gets its ack or gets it refused) is a distinct
-/// error the loop surfaces, never a reason to host.
+/// A connect is what starts a socket-activated answerer. A socket path that is absent and a connect
+/// that is refused (a dead holder's socket file with no listener) mean the channel is nobody's,
+/// and the acquisition loop hosts. Every other failure, such as a hello that gets no ack or gets
+/// refused, surfaces and is never a reason to host.
 fn connect_and_publish(sock: &Path, node: &str, rows: Vec<RegisteredRow>) -> io::Result<Published> {
     let mut registration = Registration {
         stream: UnixStream::connect(sock).map_err(foreign_channel_connect)?,
     };
-    // The hello and its reply are bounded like a publish's: a service
-    // manager starts a socket-activated answerer at the connect, so the
-    // bound only has to cover the start, and an answerer that never
-    // answers inside it is broken, not busy.
+    // The bound only has to cover the start of a socket-activated answerer, and one that does not
+    // answer inside it is broken, not busy.
     let _ = registration
         .stream
         .set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT));
@@ -2547,10 +1990,8 @@ fn connect_and_publish(sock: &Path, node: &str, rows: Vec<RegisteredRow>) -> io:
         })?;
     if !reply.ok {
         return Err(io::Error::new(
-            // PermissionDenied, not ConnectionRefused: the answerer accepted
-            // the connect and answered no, so the channel is alive and
-            // somebody's — ConnectionRefused stays the connect's own kind,
-            // the marker of a socket file with no listener behind it.
+            // PermissionDenied, not ConnectionRefused: the answerer accepted the connect and
+            // answered no, and ConnectionRefused stays the connect's own kind.
             io::ErrorKind::PermissionDenied,
             reply
                 .error
@@ -2566,8 +2007,6 @@ fn connect_and_publish(sock: &Path, node: &str, rows: Vec<RegisteredRow>) -> io:
     })
 }
 
-/// What a host-address box's held name answers on this node:
-/// the node's address, or NODATA and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostAddressAnswer {
     /// The box is running and the node's binds are mirrored at `0`.
@@ -2579,7 +2018,6 @@ enum HostAddressAnswer {
 }
 
 impl HostAddressAnswer {
-    /// The answer and its reason, as the debug line names them.
     fn describe(self) -> String {
         match self {
             Self::Address(address) => format!("A {address}"),
@@ -2594,16 +2032,12 @@ impl HostAddressAnswer {
     }
 }
 
-/// What each host-address box's held name answers in `registry`'s zone,
-/// keyed by its canonical zone name. A held name a row also
-/// publishes is the row's, so it is not here. A held name answers the
-/// node's one address while the session the hold is for is a resident
-/// `host_ip` box — the host's end of the attachment holds it running
-/// ([`BoxRegistry::admit_host_ip_box`]) — and the node's binds are
-/// mirrored there ([`crate::box_registry::NodeMirror::mirrored_address`]).
-/// Otherwise it answers NODATA, so the name returns to NODATA
-/// when the node's last running host-address box ends. A hold that names
-/// no session cannot be matched to a running box, so it answers NODATA.
+/// Keyed by canonical zone name. A held name a row also publishes is the row's, so it is not
+/// here. A held name answers the node's address while the session the hold is for is a resident
+/// `host_ip` box that the host's end of the attachment holds running
+/// ([`BoxRegistry::admit_host_ip_box`]) and the node's binds are mirrored there
+/// ([`crate::box_registry::NodeMirror::mirrored_address`]). Otherwise it answers NODATA, which
+/// includes a hold that names no session.
 fn host_address_answers(registry: &BoxRegistry) -> BTreeMap<String, HostAddressAnswer> {
     let running: BTreeSet<boxes::SessionId> = registry
         .table()
@@ -2635,16 +2069,11 @@ fn host_address_answers(registry: &BoxRegistry) -> BTreeMap<String, HostAddressA
     answers
 }
 
-/// The last answer each host-address name carried, for the debug line
-/// that names each change: the view is rebuilt for every lookup and every
-/// publish, and a line per rebuild would bury the change. Process-wide,
-/// because a process runs one VM host daemon and so one node.
+/// The view is rebuilt for every lookup and publish, so a line per rebuild would bury the change.
+/// Process-wide because a process runs one VM host daemon and so one node.
 static HOST_ADDRESS_ANSWERS: std::sync::LazyLock<Mutex<BTreeMap<String, HostAddressAnswer>>> =
     std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-/// Logs at debug each host-address name whose answer changed since the
-/// last view, with the address it carries or NODATA and why, and each
-/// name that is no longer held.
 fn log_host_address_answer_changes(answers: &BTreeMap<String, HostAddressAnswer>) {
     let mut last = HOST_ADDRESS_ANSWERS
         .lock()
@@ -2669,15 +2098,12 @@ fn log_host_address_answer_changes(answers: &BTreeMap<String, HostAddressAnswer>
     last.clone_from(answers);
 }
 
-/// `registry`'s zone view with each running host-address box's held name
-/// answering its node's address, the view this host's own
-/// answers, its publishes and the zone-table dump ([`crate::diag`]) come
-/// from.
+/// `registry`'s zone view with each running host-address box's held name answering its node's
+/// address.
 pub(crate) fn own_zone_view(registry: &BoxRegistry) -> ZoneView {
     own_zone_view_with(registry, &host_address_answers(registry))
 }
 
-/// [`own_zone_view`] over answers already read.
 fn own_zone_view_with(
     registry: &BoxRegistry,
     host_address: &BTreeMap<String, HostAddressAnswer>,
@@ -2697,23 +2123,16 @@ fn own_zone_view_with(
     view
 }
 
-/// The zone rows of `registry`'s table, as the publish wire carries them:
-/// the same view the holder's own answers come from, encoded — one row per
-/// published namespace, its name under the zone, its host-answerable
-/// address, and its liveness — minus the node namespace's row, which never
-/// travels the channel: every VM host daemon's table holds the same name
-/// (`minimald.min.internal`), so the answerer answers it itself — the
-/// interim holder from its own table, the installed service from its own
-/// held row — and a second VM's publish of it would only be refused as a
-/// clash, the by-construction refusal this exclusion takes out. The host's
-/// own name is in no table's view (the answerer holds it itself), so
-/// nothing else needs excluding here. Beside the published rows fold the
-/// host's own dormant creations — boxes whose rows were withdrawn but whose
-/// creations kept their addresses ([`BoxRegistry::dormant_creation_rows`]).
-/// Each one travels as an address-only row: it answers nothing and holds no
-/// name, so it never wins a name from another node's live box. Its address
-/// is one the holder's book must keep claimed, or a fresh book hands it to
-/// a new box and the dormant box can never resume.
+/// The view the holder's own answers come from, encoded for the publish wire, minus the node
+/// namespace's row. Every VM host daemon's table holds that name (`minimald.min.internal`) and the
+/// answerer answers it itself, so a second VM's publish of it would only be refused as a clash.
+/// The host's own name is in no table's view.
+///
+/// The host's dormant creations (boxes whose rows were withdrawn but whose creations kept their
+/// addresses, [`BoxRegistry::dormant_creation_rows`]) travel as address-only rows. Such a row
+/// holds no name, so it never wins a name from another node's live box. Its address must stay
+/// claimed in the holder's book, or a fresh book hands it to a new box and the dormant box can
+/// never resume.
 fn zone_rows(registry: &BoxRegistry) -> Vec<RegisteredRow> {
     let node = crate::box_registry::node_zone_name();
     let host_address = host_address_answers(registry);
@@ -2758,38 +2177,19 @@ fn zone_rows(registry: &BoxRegistry) -> Vec<RegisteredRow> {
     rows
 }
 
-// ── the start ────────────────────────────────────────────────────────────────
-
-/// The answerer's state as the control socket's status read serves it
-/// (NET-138's interim surfaced at session start and on `min ls`): what the
-/// acquisition loop last decided the machine's answerer is — this daemon
-/// holding the port, another VM host daemon holding it with this table's
-/// rows registered with it, or the port held by a process with no channel —
-/// written by the loop at every pass and read where the CLI asks for it.
-///
-/// The status says where to look and who holds the port; whether the
-/// answerer is *live* at the named port is the client's own A query for
-/// `host.min.internal` to prove — the row the answerer itself holds —
-/// because a host fact the host's client reads itself is the only one
-/// inside the escape boundary's trust. The state before the loop's first
-/// pass is [`ZoneAnswererStatus::Starting`]: the daemon has not said which
-/// it is, and a read that lands there prints nothing, the arm that cannot
-/// misreport.
+/// The answerer's state as the control socket's status read serves it, written by the acquisition
+/// loop at every pass. It says where to look and who holds the port. Whether the answerer is live
+/// at the named port is for the client's own A query for `host.min.internal` to prove, because
+/// only a host fact the host's client reads itself is inside the escape boundary's trust. Before
+/// the loop's first pass the state is [`ZoneAnswererStatus::Starting`], which prints nothing.
 #[derive(Debug, Clone)]
 pub struct AnswererStatus(Arc<AnswererShared>);
 
-/// What the acquisition and the control socket share: the status cell, and
-/// the handover's door — whether this daemon hosts the interim (the only
-/// state a release or a cancel can act on), and the sender the acquisition
-/// listens on for both.
 #[derive(Debug)]
 struct AnswererShared {
     status: Mutex<ZoneAnswererStatus>,
-    /// Whether the status is a verdict the status read may report: set by
-    /// the node's first acknowledged publish (or its hosting), or by the
-    /// acquisition when it gives up on a first publish past its bound.
-    /// Until then the read reports `starting`, so a registration still in
-    /// flight never reads as a failure.
+    /// Whether the status is a verdict the status read may report. Until then the read reports
+    /// `starting`, so a registration still in flight never reads as a failure.
     settled: AtomicBool,
     /// When the acquisition began its first publish: the start of the
     /// bound past which an error it surfaces settles the status.
@@ -2798,7 +2198,6 @@ struct AnswererShared {
     commands: Mutex<Option<std::sync::mpsc::Sender<HandoverCommand>>>,
 }
 
-/// One handover request, carrying where its answer goes.
 #[derive(Debug)]
 enum HandoverCommand {
     /// Stop the interim and free the port; wait for the service's channel.
@@ -2809,23 +2208,15 @@ enum HandoverCommand {
     /// daemon reaches: its own book while it hosts the interim, the
     /// answerer's over the channel otherwise.
     Allocate {
-        /// The box's registry name.
         name: String,
         /// The address a resumed box was created at, kept while it is free.
         keep: Option<Ipv4Addr>,
-        /// Where the address (or the refusal) goes.
         reply: std::sync::mpsc::Sender<Result<Ipv4Addr, String>>,
     },
     /// Release box `name`'s published address.
-    ReleaseAddress {
-        /// The box's registry name.
-        name: String,
-    },
+    ReleaseAddress { name: String },
 }
 
-/// Answers a command the current state cannot serve: an allocation is
-/// refused with `why`, a handover request is a no-op, a release has
-/// nothing to release.
 fn refuse_command(command: HandoverCommand, why: &str) {
     match command {
         HandoverCommand::Release(reply) | HandoverCommand::Cancel(reply) => {
@@ -2840,10 +2231,8 @@ fn refuse_command(command: HandoverCommand, why: &str) {
     }
 }
 
-/// Waits `bound` for a table ping while refusing every command that
-/// arrives with `why`: the acquisition's wait in a state with no answerer
-/// to allocate from, so a registration hears the reason at once rather
-/// than at its own timeout.
+/// Refuses every command that arrives while waiting `bound` for a table ping, so a registration
+/// hears `why` at once rather than at its own timeout.
 fn wait_refusing(
     pings: &std::sync::mpsc::Receiver<()>,
     commands: &Commands,
@@ -2869,10 +2258,8 @@ fn wait_refusing(
     }
 }
 
-/// The acquisition's end of the command door: the channel, behind the
-/// commands a pass took and put back for the next pass to serve. A command
-/// put back is read again before any command still in the channel, so no
-/// later request for the same box overtakes it.
+/// The acquisition's end of the command channel. Commands put back by a pass are read before any
+/// command still in the channel, so no later request for the same box overtakes them.
 struct Commands {
     channel: std::sync::mpsc::Receiver<HandoverCommand>,
     put_back: std::cell::RefCell<std::collections::VecDeque<HandoverCommand>>,
@@ -2886,8 +2273,7 @@ impl Commands {
         }
     }
 
-    /// Puts `taken`, in the order it was read, in front of every command
-    /// not yet read.
+    /// Puts `taken` in front of every unread command, keeping its order.
     fn put_back(&self, taken: impl IntoIterator<Item = HandoverCommand>) {
         let mut put_back = self.put_back.borrow_mut();
         let taken: Vec<HandoverCommand> = taken.into_iter().collect();
@@ -2918,11 +2304,8 @@ impl Commands {
     }
 }
 
-/// [`wait_refusing`] for a hook port held by a process with no answerer
-/// channel, where every box address request checks the port again. Still
-/// held, the request is refused naming the holder that holds it now. Free,
-/// the request is put back and the wait ends, so the next pass takes the
-/// port and answers it before any later request.
+/// Like [`wait_refusing`], but each box address request rechecks the hook port. If the port is
+/// free, the request is put back and the wait ends so the next pass serves it first.
 fn wait_refusing_held_port(
     pings: &std::sync::mpsc::Receiver<()>,
     commands: &Commands,
@@ -2941,8 +2324,6 @@ fn wait_refusing_held_port(
                 refuse_command(command, &channelless_holder_error(port, holder));
                 continue;
             }
-            // The probe's socket is dropped here, so the next pass binds the
-            // port and serves the command first.
             commands.put_back([command]);
             return;
         }
@@ -2960,10 +2341,8 @@ fn wait_refusing_held_port(
     }
 }
 
-/// The process holding UDP `127.0.0.1:port`, as its pid and executable,
-/// when the host lets this process see it: on Linux by the socket's inode
-/// in `/proc/net/udp` and the fd that names it, on macOS by `lsof`. `None`
-/// when it is not knowable (another user's process, no `lsof`).
+/// The pid and executable of the process holding UDP `127.0.0.1:port`, or `None` when this
+/// process cannot see it (another user's process, no `lsof`).
 fn hook_port_holder(port: u16) -> Option<(u32, String)> {
     #[cfg(target_os = "linux")]
     {
@@ -3030,10 +2409,8 @@ fn hook_port_holder(port: u16) -> Option<(u32, String)> {
     }
 }
 
-/// The host directory of the native daemon `pid`: the
-/// `providers/local-minimald<N>` directory whose `minimald.lock` it holds
-/// open for its whole life. Read from its open files on Linux; `None` where
-/// they cannot be read or none is such a lock.
+/// The `providers/local-minimald<N>` directory whose `minimald.lock` the native daemon `pid` holds
+/// open. `None` off Linux or when it holds no such lock.
 fn native_host_dir(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -3055,8 +2432,6 @@ fn native_host_dir(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// The instance of the native host directory `dir`,
-/// `<state>/providers/local-minimald<N>`, or `None` for any other path.
 fn native_instance_of(dir: &Path) -> Option<u32> {
     if dir.parent()?.file_name()? != "providers" {
         return None;
@@ -3067,11 +2442,9 @@ fn native_instance_of(dir: &Path) -> Option<u32> {
     (instance.to_string() == digits).then_some(instance)
 }
 
-/// The `min` command that stops the native daemon whose host directory is
-/// `dir`, when `dir` names one: `min host stop local<N>`, with
-/// `--minimal-dir <state>` unless `<state>` is `default_state`, the state
-/// directory `min` resolves without the flag. `None` when `dir` is no host
-/// directory, or its state directory does not print as one shell word.
+/// The `min` command that stops the native daemon with host directory `dir`. It adds
+/// `--minimal-dir` unless the state directory is `default_state`, and returns `None` if the state
+/// path is not a single shell word.
 fn native_stop_command(dir: &Path, default_state: Option<&Path>) -> Option<String> {
     let instance = native_instance_of(dir)?;
     let state = dir.parent()?.parent()?;
@@ -3089,9 +2462,6 @@ fn native_stop_command(dir: &Path, default_state: Option<&Path>) -> Option<Strin
         .then(|| format!("min --minimal-dir {state} host stop local{instance}"))
 }
 
-/// The error a node with no answerer channel and the hook port held
-/// surfaces, and every box registration fails with: the port, the holder
-/// when known, and the remedy for its kind.
 fn channelless_holder_error(port: u16, holder: Option<(u32, String)>) -> String {
     let stop = holder.as_ref().and_then(|(pid, _)| {
         let default_state = paths::try_minimal_state_dir();
@@ -3105,8 +2475,6 @@ fn channelless_holder_error(port: u16, holder: Option<(u32, String)>) -> String 
     holder_error(port, holder, stop.as_deref())
 }
 
-/// [`channelless_holder_error`] with the command that stops a native
-/// holder, `stop`, when it is known.
 fn holder_error(port: u16, holder: Option<(u32, String)>, stop: Option<&str>) -> String {
     let native = holder.as_ref().is_some_and(|(_, exe)| {
         Path::new(exe)
@@ -3138,34 +2506,23 @@ fn holder_error(port: u16, holder: Option<(u32, String)>, stop: Option<&str>) ->
     }
 }
 
-/// Why a box cannot be handed an address while this daemon reaches no
-/// answerer.
 const NO_ANSWERER: &str = "the running VM cannot reach Minimal's DNS service for box names, so \
                            this box cannot be given an address; run `min finalize-install --show` \
                            to check the service's setup, or see minvmd.log for the cause (`min \
                            dirs` shows where logs are kept)";
 
-/// Why a box cannot be handed an address while the installed DNS service
-/// speaks an older channel protocol than this daemon and refuses its hello.
-/// `min finalize-install` replaces that service with this release's copy.
 const OLDER_ANSWERER: &str = "Minimal's DNS service on this machine is from an older release \
                               and does not work with this version of Minimal, so this box cannot \
                               be given an address; run `min finalize-install` to replace the \
                               service, then start the box again";
 
-/// The start of the reason an answerer gives when it refuses a hello for
-/// its protocol version. Answerers from earlier releases send this text, so
-/// it must not change.
+/// Answerers from earlier releases send this text, so it must not change.
 const PROTOCOL_REFUSAL_PREFIX: &str = "this answerer speaks channel protocol ";
 
-/// The reason an answerer that speaks protocol `speaks` gives a node whose
-/// hello said `said`.
 fn protocol_refusal(speaks: u32, said: u32) -> String {
     format!("{PROTOCOL_REFUSAL_PREFIX}{speaks}; the node said {said}")
 }
 
-/// The protocol version the answerer speaks, when `error` is its refusal
-/// of this daemon's hello for the version the hello said.
 fn refusing_answerer_protocol(error: &io::Error) -> Option<u32> {
     if error.kind() != io::ErrorKind::PermissionDenied {
         return None;
@@ -3177,10 +2534,6 @@ fn refusing_answerer_protocol(error: &io::Error) -> Option<u32> {
     speaks.parse().ok()
 }
 
-/// Why a box cannot be handed an address after the installed service's
-/// channel answered a connect with `error`: [`OLDER_ANSWERER`] when the
-/// service refused the hello and speaks an older protocol, and
-/// [`NO_ANSWERER`] for every other cause.
 fn no_installed_answerer(error: &io::Error) -> &'static str {
     match refusing_answerer_protocol(error) {
         Some(speaks) if speaks < CHANNEL_PROTOCOL_VERSION => OLDER_ANSWERER,
@@ -3188,13 +2541,9 @@ fn no_installed_answerer(error: &io::Error) -> &'static str {
     }
 }
 
-/// The answer to a release or a cancel: whether it changed anything, and
-/// a sentence saying what the daemon did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseReply {
-    /// Whether the request changed anything.
     pub acted: bool,
-    /// What the daemon did.
     pub detail: String,
 }
 
@@ -3215,7 +2564,6 @@ impl ReleaseReply {
 }
 
 impl AnswererStatus {
-    /// A status whose acquisition loop has not run yet.
     #[must_use]
     pub fn starting() -> Self {
         Self(Arc::new(AnswererShared {
@@ -3227,7 +2575,6 @@ impl AnswererStatus {
         }))
     }
 
-    /// The state the acquisition loop last wrote.
     #[must_use]
     pub fn get(&self) -> ZoneAnswererStatus {
         self.0
@@ -3237,11 +2584,7 @@ impl AnswererStatus {
             .clone()
     }
 
-    /// The acquisition loop's own writer: called at every pass, with the
-    /// state that pass left the machine's answerer in.
     pub(crate) fn set(&self, status: ZoneAnswererStatus) {
-        // A publish the answerer acknowledged, or this daemon holding the
-        // port, settles the status for good.
         let acknowledged = matches!(
             status,
             ZoneAnswererStatus::Holder { .. }
@@ -3258,14 +2601,11 @@ impl AnswererStatus {
         }
     }
 
-    /// Lets the status read report the state the loop last wrote, before
-    /// any publish was acknowledged: the acquisition gave up on its first
-    /// publish past its bound, so the state it wrote is a verdict.
+    /// Lets `reported` return the state the loop last wrote without an acknowledged publish.
     pub(crate) fn settle(&self) {
         self.0.settled.store(true, Ordering::SeqCst);
     }
 
-    /// Marks the start of the acquisition's first publish.
     fn begin_acquiring(&self) {
         *self
             .0
@@ -3274,10 +2614,8 @@ impl AnswererStatus {
             .expect("the answerer status lock is never held across a panic") = Some(Instant::now());
     }
 
-    /// Settles the status when the first publish has been in flight for
-    /// [`HOLDER_CHANNEL_WAIT`] or longer: an error surfaced inside the bound
-    /// can still be a channel that is starting, an error past it is a
-    /// verdict.
+    /// An error inside the bound can be a channel that is still starting. An error past it is
+    /// final.
     fn settle_past_bound(&self) {
         let since = *self
             .0
@@ -3289,11 +2627,9 @@ impl AnswererStatus {
         }
     }
 
-    /// The state the control socket's status read reports: `starting` until
-    /// the node's first publish is acknowledged or the acquisition gives up
-    /// on it, then the state the loop last wrote. An activation that reads
-    /// it while the node's registration is still in flight is told nothing,
-    /// never a failure.
+    /// `Starting` until the node's first publish is acknowledged or the acquisition gives up on it,
+    /// then the state the loop last wrote. An activation that reads it while the registration is
+    /// in flight is told nothing, never a failure.
     #[must_use]
     pub fn reported(&self) -> ZoneAnswererStatus {
         if self.0.settled.load(Ordering::SeqCst) {
@@ -3303,14 +2639,12 @@ impl AnswererStatus {
         }
     }
 
-    /// Marks whether this daemon hosts the interim (or is inside a release
-    /// window it may re-bind from).
+    /// Whether this daemon hosts the interim answerer, or is in a release window it may re-bind
+    /// from.
     fn set_hosting(&self, hosting: bool) {
         self.0.hosting.store(hosting, Ordering::SeqCst);
     }
 
-    /// The acquisition's end of the handover door: every release and cancel
-    /// from now on reaches the returned receiver.
     fn attach_commands(&self) -> std::sync::mpsc::Receiver<HandoverCommand> {
         let (sender, receiver) = std::sync::mpsc::channel();
         *self
@@ -3321,40 +2655,27 @@ impl AnswererStatus {
         receiver
     }
 
-    /// Asks the acquisition to release its interim answerer (NET-122's
-    /// handover): answered once the port is free, or as a no-op by a
-    /// daemon that hosts no interim.
+    /// Asks the acquisition to release its interim answerer. Answered once the port is free, or as
+    /// a no-op by a daemon that hosts no interim.
     #[must_use]
     pub fn release(&self) -> ReleaseReply {
         self.ask(HandoverCommand::Release, "nothing to release")
     }
 
-    /// Asks the acquisition to cancel a release and re-bind its interim at
-    /// once; a no-op where no release is pending.
     #[must_use]
     pub fn release_cancel(&self) -> ReleaseReply {
         self.ask(HandoverCommand::Cancel, "nothing to re-bind")
     }
 
-    /// Asks the machine's answerer for box `name`'s published address
-    /// (design §7.1): allocation is host-global, arbitrated by the answerer
-    /// this daemon reaches, so co-resident nodes never self-assign.
-    ///
-    /// # Errors
-    ///
-    /// The reason no address was handed out: no answerer reachable, the
-    /// range exhausted, or no answer in time.
+    /// Asks the machine's answerer for box `name`'s published address. Allocation is host-global
+    /// and arbitrated by the answerer this daemon reaches, so co-resident nodes never self-assign.
     pub fn allocate(&self, name: &str) -> Result<Ipv4Addr, String> {
         self.allocate_keeping(name, None)
     }
 
-    /// [`Self::allocate`] for a resumed box created at `keep`: the answerer
-    /// hands `keep` back while no other box holds it, even where the host
-    /// cannot bind the box range now, so a resume never moves the box.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::allocate`].
+    /// [`Self::allocate`] for a resumed box created at `keep`. The answerer hands `keep` back while
+    /// no other box holds it, even where the host cannot bind the box range now, so a resume never
+    /// moves the box.
     pub fn allocate_keeping(&self, name: &str, keep: Option<Ipv4Addr>) -> Result<Ipv4Addr, String> {
         let Some(sender) = self.sender() else {
             return Err(NO_ANSWERER.to_string());
@@ -3382,7 +2703,6 @@ impl AnswererStatus {
             })
     }
 
-    /// Releases box `name`'s published address: the box is gone.
     pub fn release_address(&self, name: &str) {
         if let Some(sender) = self.sender() {
             let _ = sender.send(HandoverCommand::ReleaseAddress {
@@ -3399,21 +2719,18 @@ impl AnswererStatus {
             .clone()
     }
 
-    /// A status whose allocations a test thread answers from its own book,
-    /// as node `node` — the stand-in for the acquisition loop in tests that
-    /// register boxes without one.
+    /// A status whose allocations a test thread answers from its own book as node `node`, in place
+    /// of the acquisition loop.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn allocating_for_tests(node: &str) -> Self {
         Self::allocating_for_tests_with(node, || None, |_, _| {})
     }
 
-    /// [`Self::allocating_for_tests`] that asks `hold_reply` after each
-    /// allocation, and runs `on_release` with the box's name and the address
-    /// it freed, if it held one, after each release. When `hold_reply`
-    /// hands back a gate, the allocation's reply is held until the gate
-    /// opens (a send or a drop) while the book goes on serving: a slow
-    /// answerer's late reply, the address already recorded against the box.
+    /// [`Self::allocating_for_tests`] that asks `hold_reply` after each allocation and runs
+    /// `on_release` with the box's name and the address it freed after each release. If
+    /// `hold_reply` returns a gate, the reply is held until the gate opens (a send or a drop) while
+    /// the book keeps serving.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn allocating_for_tests_with(
@@ -3428,9 +2745,9 @@ impl AnswererStatus {
         })
     }
 
-    /// [`Self::allocating_for_tests_with`] whose book reads the box range
-    /// with `range_probe` before each fresh address, so a test can stand in
-    /// for a host that lacks the range aliases, or gains them mid-test.
+    /// [`Self::allocating_for_tests_with`] whose book reads the box range with `range_probe`
+    /// before each fresh address, so a test can stand in for a host that lacks the range aliases
+    /// or gains them mid-test.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn allocating_for_tests_probed(
@@ -3512,22 +2829,14 @@ impl AnswererStatus {
     }
 }
 
-/// Starts the host answerer: this daemon's publish-or-host acquisition, for
-/// the daemon's lifetime. The acquisition connects to the answerer channel
-/// first and publishes this table's zone rows to whichever answerer holds
-/// the port — the installed host service, or the interim holder daemon —
-/// and only hosts the answerer itself when no channel socket exists and
-/// the port is free. Every pass the acquisition takes writes the state it
-/// left the machine in to `status`, the one place the control socket's
-/// status read serves it from. One background thread, for the daemon's
-/// lifetime, the way the control socket serves; a thread the host could
-/// not spare is the only failure returned, because an answerer somebody
-/// else holds is the normal multi-VM case, not an error to fail a boot
-/// over.
+/// Starts the host answerer thread for the daemon's lifetime. It publishes this table's zone rows
+/// to the answerer that holds the port, and hosts one itself only when no channel socket exists
+/// and the port is free. Each pass writes its resulting state to `status`.
 ///
 /// # Errors
 ///
-/// Returns the OS error when the thread cannot be spawned.
+/// Returns the OS error when the thread cannot be spawned. An answerer held by someone else is the
+/// normal multi-VM case and is not an error.
 pub fn spawn(
     registry: BoxRegistry,
     port: u16,
@@ -3538,8 +2847,6 @@ pub fn spawn(
         .spawn(move || acquire_loop(registry, port, status))
 }
 
-/// Acquires the machine's answerer — by publishing to it or by hosting it —
-/// for this daemon's lifetime.
 fn acquire_loop(registry: BoxRegistry, port: u16, status: AnswererStatus) {
     let paths = ChannelPaths {
         global: resolve_channel_sock(),
@@ -3550,12 +2857,7 @@ fn acquire_loop(registry: BoxRegistry, port: u16, status: AnswererStatus) {
     acquire(registry, port, &paths, &node_id(), &status);
 }
 
-/// The acquisition over one channel, for the tests that drive it on a
-/// temporary channel: `channel` is the interim's, and no service is
-/// installed (the marker and the global channel are paths nothing holds),
-/// so the decision is the interim's publish-or-host alone.
-/// Makes the dir a test's interim channel sits in mode 0700, the per-user
-/// run dir's mode [`prepare_interim_dir`] requires.
+/// Makes the directory of a test's interim channel mode 0700, as [`prepare_interim_dir`] requires.
 #[cfg(test)]
 fn private_test_dir(sock: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -3566,9 +2868,6 @@ fn private_test_dir(sock: &Path) {
 
 #[cfg(test)]
 fn acquire_loop_at(registry: BoxRegistry, port: u16, channel: PathBuf, status: AnswererStatus) {
-    // The interim's dir must be the operator's alone; a test's temp dir is
-    // created with the umask's mode, so make it private as the per-user run
-    // dir is.
     private_test_dir(&channel);
     let paths = ChannelPaths {
         global: channel.with_file_name("no-global-channel.sock"),
@@ -3579,8 +2878,6 @@ fn acquire_loop_at(registry: BoxRegistry, port: u16, channel: PathBuf, status: A
     acquire(registry, port, &paths, crate::state::vm_name(), &status);
 }
 
-/// [`acquire_loop_at`] as the node `node`, for the tests that run two
-/// nodes at once and must tell them apart.
 #[cfg(test)]
 fn acquire_loop_as(
     registry: BoxRegistry,
@@ -3599,28 +2896,17 @@ fn acquire_loop_as(
     acquire(registry, port, &paths, node, &status);
 }
 
-/// What woke the acquisition's wait ([`wait_for_wake`]): a table change (a
-/// row that must be re-published), the held connection's end (the
-/// answerer's side went), or the cadence bound.
 enum Wake {
-    /// The registry pinged: the table changed.
     Table,
-    /// The held connection's end closed.
     Loss,
-    /// The cadence bound ran out.
     Cadence,
-    /// A command arrived for the held connection to serve.
     Command(HandoverCommand),
 }
 
-/// Waits for the next wake after a publish lands: the registry's table
-/// change ping, the held connection's end, or the [`PORT_RECHECK`] bound.
-/// The connection's end is peeked — never consuming, so a reply the next
-/// publish waits for stays its next read's — once per slice, because two
-/// blocking reads cannot be selected on std and the table ping holds the
-/// wait; the peek is the whole point, though: an answerer that goes is
-/// known at the slice, not at the next cadence, which is what keeps a
-/// service restart a short absence window.
+/// Waits for a table change ping, a command, the end of the held connection, or `bound`. The
+/// connection is peeked, never read, so a reply the next publish waits for stays unread. std cannot
+/// select on two blocking reads, so the peek runs once per slice, which notices a departed answerer
+/// long before the next cadence.
 fn wait_for_wake(
     pings: &mut std::sync::mpsc::Receiver<()>,
     commands: &Commands,
@@ -3649,11 +2935,9 @@ fn wait_for_wake(
     }
 }
 
-/// Waits for the next wake after a publish landed, keeping the connection
-/// when it survived it: a table change or the cadence keeps it; its end
-/// drops it — entering an error episode, since this table's rows answer
-/// nothing from the moment the answerer's side closes until the next pass
-/// reconnects — and the caller reconnects next pass.
+/// Waits for the next wake after a publish landed. A lost connection is dropped and starts an
+/// error episode, because this table's rows answer nothing from the moment the answerer's side
+/// closes. The caller reconnects next pass.
 fn wait_out_wake(
     pings: &mut std::sync::mpsc::Receiver<()>,
     commands: &Commands,
@@ -3690,10 +2974,8 @@ fn wait_out_wake(
     }
 }
 
-/// Serves one command over the held connection: an allocation or a
-/// release goes to the answerer that holds the port; a handover request
-/// is a no-op for a daemon that hosts nothing. Returns whether the
-/// connection survived.
+/// Serves one command over the held connection and returns whether the connection survived. A
+/// handover request is a no-op for a daemon that hosts nothing.
 fn serve_over_channel(registration: &mut Registration, command: HandoverCommand) -> bool {
     match command {
         HandoverCommand::Allocate { name, keep, reply } => match registration.allocate(&name, keep)
@@ -3717,11 +2999,9 @@ fn serve_over_channel(registration: &mut Registration, command: HandoverCommand)
     }
 }
 
-/// Enters an error episode: the status names the port as held with nothing
-/// answering this table's names, the first entry into an episode warns with
-/// `why`, and the passes inside it stay at debug — until a publish lands
-/// again, which re-arms the warn (the caller resets `erroring`), so an
-/// unrelated later failure warns on its own.
+/// Enters an error episode. The first entry warns with `why` and later passes log at debug, until
+/// a publish lands and the caller resets `erroring`, which re-arms the warn for an unrelated later
+/// failure.
 fn surface_error(status: &AnswererStatus, port: u16, erroring: &mut bool, why: &str) {
     status.set(ZoneAnswererStatus::PortHeldNoChannel { port });
     status.settle_past_bound();
@@ -3740,11 +3020,8 @@ fn surface_error(status: &AnswererStatus, port: u16, erroring: &mut bool, why: &
     }
 }
 
-/// Warns the rows an answerer refused this table's publish, each with its
-/// reason: a name this table lost to the node that first published it, or
-/// an address the host may not be told — the operator's problem to see at
-/// the moment it happens, not at the first lookup that finds the row
-/// absent.
+/// Warns each row an answerer refused, with its reason, so the operator sees it when it happens
+/// and not at the first lookup that finds the row absent.
 fn warn_refused(node: &str, refused: Vec<RefusedRow>) {
     for row in refused {
         tracing::warn!(
@@ -3757,30 +3034,15 @@ fn warn_refused(node: &str, refused: Vec<RefusedRow>) {
     }
 }
 
-/// The acquisition over named channel paths, so the whole publish-or-host
-/// machinery is drivable where the channels are not the machine's own (the
-/// tests below run daemons and the installed service's serving loops on
-/// temporary channels).
+/// The acquisition over named channel paths. The install marker, not the channel socket's
+/// existence, says whether the service is installed. With the marker, the node publishes only to
+/// the global channel, because a connect is what starts a socket-activated service, so a refusal
+/// or timeout is an error and never a reason to host. Without it, a socket at the global path is a
+/// leftover, and the node tries the interim channel, then hosts the answerer itself only if the
+/// port is free. A port held by a process with no channel is an error.
 ///
-/// Whether the service is installed is the install marker's to say, never
-/// the channel socket's existence. With the marker present the node
-/// publishes to the machine-global channel and nowhere else: a connect is
-/// what starts a socket-activated service, so a channel that refuses or
-/// times out is an error surfaced at session start, never a reason to host.
-/// With the marker absent, a socket at the global path is a leftover and
-/// is logged as one; the node then tries the interim's per-user
-/// channel — present and answering, it publishes there — and only when that
-/// is absent (or a dead holder's corpse) does the port decide: free, this
-/// daemon hosts the answerer itself as the recorded interim and holds the
-/// interim channel beside it for the operator's other nodes; held by a
-/// process with no channel, the error is surfaced. Never both.
-///
-/// A publish that lands lives for the session: the loop re-publishes the
-/// whole table on every change ping — idempotent, so a row that went is
-/// gone in the same line — and on the [`PORT_RECHECK`] cadence, and the
-/// moment the answerer's end of the connection closes it reconnects with
-/// backoff and re-publishes, so a service restart is a short absence
-/// window and never a session restart.
+/// After a publish lands, the loop re-publishes the whole table on every change ping and on the
+/// [`PORT_RECHECK`] cadence, and reconnects with backoff when the answerer's end closes.
 fn acquire(
     registry: BoxRegistry,
     port: u16,
@@ -3788,33 +3050,25 @@ fn acquire(
     node: &str,
     status: &AnswererStatus,
 ) {
-    // Subscribed before the first connect, so no change lands unpinged in
-    // the window before the answerer is decided.
+    // Subscribed before the first connect, so no change goes unpinged before the answerer is
+    // decided.
     let mut pings = registry.subscribe_table_pings();
     let commands = Commands::new(status.attach_commands());
     status.begin_acquiring();
     let mut held: Option<Registration> = None;
-    // The once-only start info line: the first publish that lands says
-    // which answerer the rows went to, whatever the passes before it
-    // warned.
+    // Set once the first publish lands, which logs the answerer the rows went to.
     let mut published_once = false;
-    // Whether the loop is inside an error episode ([`surface_error`]).
     let mut erroring = false;
-    // Whether a leftover socket file has been said already: a corpse logs
-    // once, not per pass of a collision episode.
+    // A leftover socket file is logged once, not per pass of a collision episode.
     let mut stale_once = false;
     let mut stale_global_once = false;
-    // The backoff between attempts on a channel that is present but not
-    // answering, doubling to the re-check cadence.
+    // Backoff for a channel that is present but not answering, doubling up to `PORT_RECHECK`.
     let mut retry = CHANNEL_RETRY;
-    // The status a held connection reports: which answerer took the rows,
-    // as the last publish's hello ack named it.
+    // The status a held connection reports, as the last publish's hello ack named the answerer.
     let mut held_status = ZoneAnswererStatus::Registered { port };
     loop {
-        // ── the publish arm, a held connection: re-publish the whole
-        // table, idempotent. A send that fails is the connection's end —
-        // the next pass reconnects, immediately, because a restarted
-        // answerer is most likely back.
+        // Held connection: re-publish the whole table. A failed send ends the connection, and the
+        // next pass reconnects at once because a restarted answerer is most likely back.
         if let Some(mut registration) = held.take() {
             match registration.send(zone_rows(&registry)) {
                 Ok(refused) => {
@@ -3841,8 +3095,7 @@ fn acquire(
             }
             continue;
         }
-        // ── the publish arm, fresh. The installed service first, decided by
-        // its marker: its channel or nothing.
+        // The installed service is decided by its marker: its channel or nothing.
         let installed = paths.marker.exists();
         let channel = if installed {
             &paths.global
@@ -3899,13 +3152,10 @@ fn acquire(
                 retry = (retry * 2).min(PORT_RECHECK);
                 continue;
             }
-            // The interim channel's path is absent: the answerer is
-            // nobody's, and the host arm below decides this daemon's.
+            // The interim channel's path is absent, so the host arm below decides.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            // A refused connect names a corpse: a socket file with no
-            // listener behind it, the leftover of an interim holder that
-            // died. The host arm takes the machine's answerer and replaces
-            // the leftover when it binds the channel.
+            // A refused connect means a socket file with no listener, left by a dead interim
+            // holder. The host arm replaces it when it binds the channel.
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                 if !stale_once {
                     stale_once = true;
@@ -3932,17 +3182,16 @@ fn acquire(
                 continue;
             }
         }
-        // ── the host arm: no service, no interim channel — this daemon
-        // hosts the answerer itself, when the port is free.
+        // Host arm: with no service and no interim channel, this daemon hosts the answerer itself
+        // if the port is free.
         match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
             Ok(socket) => {
                 if let Some(published) =
                     host_interim(&registry, port, paths, node, status, &commands, socket)
                 {
-                    // A release handed the port to the service and the
-                    // publish landed there: from now on this daemon is a
-                    // channel client. Pings filed while it hosted are moot —
-                    // the publish just carried the whole table.
+                    // A release handed the port to the service and the publish landed there, so
+                    // this daemon is now a channel client. Pings filed while it hosted are moot
+                    // because the publish carried the whole table.
                     while pings.try_recv().is_ok() {}
                     erroring = false;
                     retry = CHANNEL_RETRY;
@@ -3959,17 +3208,14 @@ fn acquire(
                     );
                 }
             }
-            // No answerer channel and the hook port held: the holder is no
-            // node of this operator's (those publish over the per-user
-            // interim channel), so nothing here can answer or allocate. A
-            // loud error naming the port, the holder and the remedy — every
-            // box registration fails with it until the port frees.
+            // No answerer channel and the hook port held. The holder is not a node of this
+            // operator's (those publish over the per-user interim channel), so nothing here can
+            // answer or allocate, and every box registration fails with a loud error until the
+            // port frees.
             //
-            // Unless the holder is a node that started beside this one and
-            // won the port's bind: it binds its interim channel right
-            // after the port, so wait a bounded window for that channel
-            // and register into it before naming the port
-            // as held with no channel.
+            // Unless the holder is a node that started beside this one and won the bind. It binds
+            // its interim channel right after the port, so wait a bounded window for that channel
+            // and register into it first.
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                 match await_holder_channel(
                     &registry,
@@ -4060,17 +3306,13 @@ fn acquire(
     }
 }
 
-/// Waits up to `bound` for the interim channel of the node that holds the
-/// answerer port, and publishes this table into it once it answers. The
-/// node that won the port's bind binds that channel right after it, so a
-/// node that lost the bind to a node starting beside it registers here
-/// instead of naming the port as held with no channel.
+/// Waits up to `bound` for the interim channel of the node that holds the answerer port, then
+/// publishes this table into it. The holder binds that channel right after the port, so a node
+/// that lost the bind registers here instead of naming the port held with no channel.
 ///
-/// Box address requests that arrive inside the window are queued, never
-/// refused: they are returned with the publish, for the caller to serve
-/// over the new connection, or with the last attempt's error when the
-/// window runs out. A handover request is a no-op here, since this node
-/// hosts nothing.
+/// Box address requests that arrive in the window are queued, never refused, and returned with the
+/// publish or with the last attempt's error for the caller to serve. A handover request is a no-op
+/// here, since this node hosts nothing.
 fn await_holder_channel(
     registry: &BoxRegistry,
     channel: &Path,
@@ -4111,9 +3353,6 @@ fn await_holder_channel(
     }
 }
 
-/// The status a node that published its rows reports, by the holder its
-/// hello ack named: the manager-held service, or another VM host daemon
-/// hosting the single-operator interim.
 fn registered_status(holder: &str, port: u16) -> ZoneAnswererStatus {
     if holder == SERVICE_HOLDER {
         ZoneAnswererStatus::ManagerHeld { port }
@@ -4122,9 +3361,6 @@ fn registered_status(holder: &str, port: u16) -> ZoneAnswererStatus {
     }
 }
 
-/// The one info line at a node's first publish, the diagnostics contract's:
-/// publish-or-host, the hook port, the channel path — and which answerer
-/// holds the port, as its hello ack named it.
 fn announce_publish(holder: &str, port: u16, channel: &Path, node: &str) {
     let whose = match holder {
         SERVICE_HOLDER => "the manager-held answerer service",
@@ -4142,28 +3378,21 @@ fn announce_publish(holder: &str, port: u16, channel: &Path, node: &str) {
     );
 }
 
-/// How a release window ended.
 enum WindowEnd {
-    /// The service's channel took this node's publish.
     Switched(Published),
     /// A cancel arrived: re-bind now, answering it once bound.
     Cancelled(std::sync::mpsc::Sender<ReleaseReply>),
-    /// The window ran out with no channel and no cancel.
     TimedOut,
 }
 
-/// Hosts the interim answerer on `socket` (NET-138's recorded interim) until
-/// a release hands the port to the installed service and this node's
-/// publish lands on the service's channel — returned, for the caller to
-/// hold as a channel client. Never returns otherwise: a cancelled or timed
-/// out release re-binds the interim and keeps hosting, and a re-bind that
-/// finds the port taken returns `None` for the caller's next pass to
-/// surface.
+/// Hosts the interim answerer on `socket` until a release hands the port to the installed service
+/// and this node's publish lands on the service's channel, which is returned for the caller to
+/// hold as a channel client. A cancelled or timed out release re-binds and keeps hosting, and a
+/// re-bind that finds the port taken returns `None` for the caller's next pass to surface.
 ///
-/// The interim holds its per-user channel beside the port, so the
-/// operator's other nodes, whatever their state dir, publish into it; a release stops both,
-/// removes the channel's socket file, and answers the release once the
-/// port is free.
+/// The interim holds its per-user channel beside the port, so the operator's other nodes publish
+/// into it whatever their state dir. A release stops both, removes the channel's socket file, and
+/// answers once the port is free.
 fn host_interim(
     registry: &BoxRegistry,
     port: u16,
@@ -4195,12 +3424,9 @@ fn host_interim(
              the interim channel at {}",
             paths.interim.display()
         );
-        // One table of published rows, shared by the answers and the
-        // channel that fills them.
         let registered = Arc::new(RegisteredTables::new());
-        // This node's own boxes keep their addresses: the book the interim
-        // hands addresses from starts with them, so no co-resident node is
-        // handed one of them.
+        // This node's own boxes keep their addresses: the interim's book starts with them, so no
+        // co-resident node is handed one.
         registered.claim_own(node, &zone_rows(registry));
         let answerer = HostAnswerer::new(registry.clone(), Arc::clone(&registered));
         let channel_stop = match hold_channel(
@@ -4243,7 +3469,6 @@ fn host_interim(
                 "the running VM is answering box names on 127.0.0.1:{port} again"
             )));
         }
-        // ── hosting: wait for a release.
         let release = loop {
             match commands.recv() {
                 Ok(HandoverCommand::Release(reply_to)) => break reply_to,
@@ -4260,15 +3485,13 @@ fn host_interim(
                 Ok(HandoverCommand::ReleaseAddress { name }) => {
                     registered.release_address(node, &box_zone_name(&name));
                 }
-                // The door closed (the status went with its daemon): serve
-                // for the process's life, as the interim always did.
+                // The command channel closed with its daemon: serve for the process's life.
                 Err(_) => {
                     let _ = server.join();
                     return None;
                 }
             }
         };
-        // ── the release: stop answering, free the port, retire the channel.
         serve_stop.store(true, Ordering::SeqCst);
         let _ = server.join();
         if let Some(stop) = channel_stop {
@@ -4288,11 +3511,9 @@ fn host_interim(
              service can take over; it resumes after {} s if the handover has not finished",
             paths.release_window.as_secs()
         )));
-        // ── the window: the service's channel, a cancel, or the bound.
         let deadline = Instant::now() + paths.release_window;
-        // Box address requests that arrive mid-handover wait for the
-        // service's channel, for the rest of the window, rather than being
-        // refused: they are served there once it answers.
+        // Box address requests that arrive mid-handover wait for the service's channel and are
+        // served there once it answers, not refused.
         let mut queued: Vec<HandoverCommand> = Vec::new();
         let end = loop {
             match commands.recv_timeout(RELEASE_POLL) {
@@ -4372,11 +3593,9 @@ fn host_interim(
     }
 }
 
-/// The serving loop both holders share. Without a stop flag it serves
-/// forever (the interim's daemon-held lifetime); with one it polls
-/// [`CONNECTION_POLL`] between receives, so a service asked to stop stops
-/// inside a poll slice instead of blocking in `recv_from` until the next
-/// datagram.
+/// The serving loop both holders share. Without a stop flag it serves forever. With one it polls
+/// [`CONNECTION_POLL`] between receives, so a stop takes effect within a slice instead of blocking
+/// in `recv_from` until the next datagram.
 fn serve_with_stop(socket: UdpSocket, answerer: HostAnswerer, stop: Option<Arc<AtomicBool>>) {
     if stop.is_some() {
         let _ = socket.set_read_timeout(Some(CONNECTION_POLL));
@@ -4421,18 +3640,10 @@ fn serve_with_stop(socket: UdpSocket, answerer: HostAnswerer, stop: Option<Arc<A
     }
 }
 
-/// Serves the answerer as the installed host service: the listener the
-/// service manager holds (the hook port on the host loopback) and the
-/// channel socket it holds beside it, both inherited, answering with the
-/// shared zone decision from the rows node daemons publish over the
-/// channel. Rows live only while their node's connection is up — a service
-/// restart holds nothing until the nodes reconnect and re-publish, which
-/// they do unprompted, in backoff time.
-///
-/// The uid gate is the channel's whole security posture: a peer whose uid
-/// is not this service's own is refused before a byte of its payload is
-/// read ([`serve_channel`]), so only the operator's own daemons — and the
-/// tests — can publish.
+/// Serves the answerer as the installed host service on the inherited listener and channel
+/// socket. Rows live only while their node's connection is up, so a service restart holds nothing
+/// until the nodes reconnect and re-publish. A peer whose uid is not the service's own is refused
+/// before a byte of its payload is read ([`serve_channel`]).
 pub(crate) fn serve_service(
     listener: UdpSocket,
     channel: UnixListener,
@@ -4441,11 +3652,9 @@ pub(crate) fn serve_service(
 ) {
     let registered = Arc::new(RegisteredTables::new());
     let answerer = HostAnswerer::for_service(Arc::clone(&registered));
-    // The answers are served on their own thread, so a slow DNS exchange
-    // never delays a publish — and the channel is served here, on the
-    // calling thread: a service has nothing else to do, and its per-node
-    // connect and disconnect lines then come from the one thread a service
-    // manager's journal reads them from.
+    // The answers run on their own thread so a slow DNS exchange never delays a publish. The
+    // channel is served on the calling thread, so a service manager's journal reads the per-node
+    // connect and disconnect lines from one thread.
     let answer_stop = Arc::clone(&stop);
     std::thread::Builder::new()
         .name("minvmd-zone-answers".to_string())
@@ -4461,8 +3670,6 @@ pub(crate) fn serve_service(
     );
 }
 
-// ── tests ─────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -4474,19 +3681,16 @@ mod tests {
 
     use super::*;
 
-    /// The answerer's own row is the sessions zone's host row, byte for byte:
-    /// the CLI's liveness query reads [`HOST_NAME`], so a spelling that drifts
-    /// from the zone fails here rather than as a dead liveness probe.
+    /// The CLI's liveness query reads [`HOST_NAME`], so a spelling that drifts from the zone must
+    /// fail here.
     #[test]
     fn host_name_is_the_zone_host_row() {
         assert_eq!(HOST_NAME, "host.min.internal");
         assert_eq!(HOST_NAME, zone_answer::HOST_ROW_NAME);
     }
 
-    /// A `MakeWriter` accumulating everything written into a shared buffer, so
-    /// a test can assert on the structured fields a `tracing` event emitted —
-    /// the same scaffolding the native daemon's answerer tests build, because
-    /// the two answerers prove the same log lines.
+    /// A `MakeWriter` that accumulates everything written into a shared buffer, so a test can
+    /// assert on the fields a `tracing` event emitted.
     #[derive(Clone, Default)]
     struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -4519,14 +3723,8 @@ mod tests {
         }
     }
 
-    /// The plan's default subnet: the one the daemon's own registry is
-    /// built with, so a test registry's rows sit at the addresses
-    /// production's do.
     const SUBNET: switch::SwitchSubnet = switch::DEFAULT_SUBNET;
 
-    /// One query datagram, the wire form the answerer reads: `name` as an
-    /// FQDN (root dot included) at `rtype` — the same scaffolding the native
-    /// daemon's answerer tests drive, so the two prove the same wire.
     fn encode_query(name: &str, rtype: RecordType) -> Vec<u8> {
         let qname = Name::from_utf8(name).expect("query name parses");
         let mut msg = Message::query();
@@ -4534,10 +3732,8 @@ mod tests {
         msg.to_vec().expect("query encodes")
     }
 
-    /// A registry holding one published box, `web`, at an address from the
-    /// reserved local range, beside the node's own namespace — the table the
-    /// daemon's start path fills. Returns the registry and the box's
-    /// published loopback address, the address its name must answer with.
+    /// One published box, `web`, beside the node's own namespace. Returns the registry and the
+    /// box's published loopback address.
     fn web_registry() -> (BoxRegistry, Ipv4Addr) {
         let registry = BoxRegistry::new(SUBNET);
         registry.register_node_namespace(7654);
@@ -4550,36 +3746,29 @@ mod tests {
         (registry, web)
     }
 
-    /// The answerer over `own`, with its registered tables filled by
-    /// `install` — the rows a co-resident daemon would have filed over the
-    /// channel.
+    /// The answerer over `own`, with `install` filling the rows a co-resident daemon would have
+    /// filed over the channel.
     fn answerer_over(own: BoxRegistry, install: impl FnOnce(&RegisteredTables)) -> HostAnswerer {
         let registered = Arc::new(RegisteredTables::new());
         install(&registered);
         HostAnswerer::new(own, registered)
     }
 
-    /// The answerer over `own` alone — the lone-daemon shape, holding the
-    /// port and answering from its own table only.
     fn answerer(own: BoxRegistry) -> HostAnswerer {
         answerer_over(own, |_| {})
     }
 
-    /// A source on this machine: a host resolver's datagram, from loopback.
     fn on_host() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353)
     }
 
-    /// Sends `datagram` to `answerer` as if from `peer`, and decodes the
-    /// reply it produced, if any.
     fn exchange(answerer: &HostAnswerer, peer: SocketAddr, datagram: &[u8]) -> Option<Message> {
         let reply = answerer.respond(peer, datagram)?;
         Some(Message::from_vec(&reply).expect("the answerer's reply decodes"))
     }
 
-    /// One real query-exchange against the answerer listening on `port`:
-    /// a datagram from this machine's loopback, the reply decoded. `None`
-    /// when nothing answered inside the read window.
+    /// One query exchange against the answerer on `port`, `None` if nothing answers inside the
+    /// read window.
     fn query(port: u16, name: &str, rtype: RecordType) -> Option<Message> {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the probe binds loopback");
         socket
@@ -4595,11 +3784,8 @@ mod tests {
         }
     }
 
-    /// Waits until `probe` — one `query` attempt per try — returns `Some`,
-    /// failing the test on `what` when the deadline passes. The holder's
-    /// serve loop and a registrant's EOF are the two genuinely asynchronous
-    /// turns these tests wait on; everything else is already decided when
-    /// the call that made it so returns.
+    /// Waits until `probe` returns `Some`. The holder's serve loop and a registrant's EOF are the
+    /// only asynchronous turns these tests wait on.
     fn await_answer(probe: impl Fn() -> Option<Message>, what: &str) -> Message {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -4614,11 +3800,8 @@ mod tests {
         }
     }
 
-    /// Waits until `probe` returns a reply that carries an answer record —
-    /// not merely any reply — failing the test on `what` past the deadline.
-    /// The wait a freshly restarted answerer makes: it answers its nodes'
-    /// names with negatives until the nodes reconnect and re-publish, and
-    /// the window between is the restart's whole absence.
+    /// Waits until `probe` returns a reply with an answer record. A freshly restarted answerer
+    /// answers its nodes' names with negatives until the nodes reconnect and re-publish.
     fn await_a_record(probe: impl Fn() -> Option<Message>, what: &str) -> Message {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -4635,11 +3818,8 @@ mod tests {
         }
     }
 
-    /// Waits until `probe` — one status read per try — reports a state the
-    /// acquisition has decided, failing the test on `what` when the deadline
-    /// passes. The acquisition's first pass is asynchronous from the thread
-    /// spawn that starts it; every state after it is already decided when
-    /// the call that made it so returns.
+    /// Waits until `probe` reports a state other than `Starting`. Only the acquisition's first
+    /// pass is asynchronous.
     fn await_status(probe: impl Fn() -> ZoneAnswererStatus, what: &str) -> ZoneAnswererStatus {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -4655,7 +3835,6 @@ mod tests {
         }
     }
 
-    /// The A record a reply answered with, when it answered with one.
     fn a_answer(reply: &Message) -> Ipv4Addr {
         let [record] = &reply.answers[..] else {
             panic!("an A answer holds exactly one record");
@@ -4671,9 +3850,7 @@ mod tests {
         *address
     }
 
-    /// The zone's SOA, which every negative reply carries in its authority
-    /// section — the record a host resolver needs to cache the
-    /// negative at all.
+    /// The zone's SOA, which a host resolver needs to cache a negative reply.
     fn soa_of(reply: &Message) -> &Record {
         let [record] = &reply.authorities[..] else {
             panic!("a negative carries exactly the zone's SOA");
@@ -4687,8 +3864,6 @@ mod tests {
         record
     }
 
-    /// One published row, the shape a publish line carries: a zone name, the
-    /// address its A lookup gets, and a live namespace behind it.
     fn published_row(name: &str, address: Ipv4Addr) -> RegisteredRow {
         RegisteredRow {
             name: format!("{name}.{}", zone_answer::ZONE_APEX),
@@ -4699,10 +3874,8 @@ mod tests {
         }
     }
 
-    /// A registry holding one published box named `name` at the reserved-range
-    /// address whose tail is `tail` — [`web_registry`]'s shape, at a name and
-    /// address the caller picks, so two daemons in one test hold rows that
-    /// cannot meet.
+    /// [`web_registry`] with a caller-chosen name and address, so two daemons in one test hold
+    /// rows that cannot meet.
     fn named_box_registry(name: &str, tail: u8) -> (BoxRegistry, Ipv4Addr) {
         let registry = BoxRegistry::new(SUBNET);
         registry.register_node_namespace(7654);
@@ -4715,11 +3888,8 @@ mod tests {
         (registry, web)
     }
 
-    /// The installed service's two sockets, bound by the test the way the
-    /// service manager binds them for socket activation: the listener at a
-    /// free hook port and the channel beside it, both handed to the service
-    /// rather than bound by it. Returns the port, the channel's path, and
-    /// the two sockets.
+    /// The installed service's two sockets, bound as the service manager binds them for socket
+    /// activation: the listener at a free hook port and the channel beside it.
     fn service_sockets(dir: &tempfile::TempDir) -> (u16, PathBuf, UdpSocket, UnixListener) {
         let channel = dir.path().join(CHANNEL_SOCK_FILE);
         let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the probe binds loopback");
@@ -4731,11 +3901,8 @@ mod tests {
         (port, channel, listener, channel_listener)
     }
 
-    /// Starts the installed service's serving loops ([`serve_service`]) over
-    /// sockets the test holds, as the service manager's activation hands them
-    /// over, on its own thread. Returns the stop flag that retires it and
-    /// the thread's handle — the pair a restart proof needs to end one run
-    /// before starting the next.
+    /// Runs [`serve_service`] on its own thread over sockets the test holds. Returns the stop flag
+    /// and the thread handle, so a restart proof can end one run before starting the next.
     fn start_service(
         listener: UdpSocket,
         channel: UnixListener,
@@ -4753,10 +3920,8 @@ mod tests {
         (stop, handle)
     }
 
-    /// Waits until `probe` reads exactly `wanted`, failing the test on `what`
-    /// when the deadline passes — the wait for a state an acquisition has
-    /// been through before, which its once-only lines make the re-deciding
-    /// one every time.
+    /// Waits until `probe` reads exactly `wanted`. Unlike [`await_status`], it can wait for a state
+    /// the acquisition held before.
     fn await_status_is(probe: &AnswererStatus, wanted: ZoneAnswererStatus, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -4771,16 +3936,13 @@ mod tests {
         }
     }
 
-    /// The tests that take [`FOREIGN_REFUSALS_IN_FLIGHT`]'s slots — every
-    /// test that drives the gate with a foreign uid, and the one that sets
-    /// the count by hand — run one at a time: the count is process-global,
-    /// so a parallel burst would close another test's peer bare, or a
-    /// hand-set count would underflow under a live refusal's release.
+    /// Serializes the tests that take [`FOREIGN_REFUSALS_IN_FLIGHT`]'s slots. The count is
+    /// process-global, so a parallel burst would close another test's peer bare, and a hand-set
+    /// count would underflow under a live refusal's release.
     static REFUSAL_SLOTS: Mutex<()> = Mutex::new(());
 
-    /// A test's exclusive hold on the refusal slots: taken once every
-    /// slot is free, and released only once every refusal the test caused
-    /// has ended, so the next holder starts from a count of zero.
+    /// A test's exclusive hold on the refusal slots, released only once every refusal the test
+    /// caused has ended, so the next holder starts from a count of zero.
     struct RefusalSlotsHeld(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
     fn hold_refusal_slots() -> RefusalSlotsHeld {
@@ -4795,7 +3957,6 @@ mod tests {
         }
     }
 
-    /// Waits, bounded, for every refusal thread to release its slot.
     fn await_refusal_slots_free() {
         let deadline = Instant::now() + Duration::from_secs(10);
         while FOREIGN_REFUSALS_IN_FLIGHT.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
@@ -4803,12 +3964,9 @@ mod tests {
         }
     }
 
-    /// Waits until some captured log line satisfies `matches`, failing the
-    /// test on `what` when the deadline passes. A thread's logging races the
-    /// fact that made its caller return: the connect line is written before
-    /// the ack the caller waits for, but the disconnect line is written
-    /// after the withdrawal a negative lookup observes — so the assert
-    /// waits, not the reader.
+    /// Waits until some captured log line satisfies `says`. A thread's logging races the fact that
+    /// made its caller return: the disconnect line is written after the withdrawal a negative
+    /// lookup observes, so the assert waits.
     fn await_log(buf: &CaptureWriter, says: impl Fn(&str) -> bool, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -4824,13 +3982,6 @@ mod tests {
         }
     }
 
-    /// The holder answers the zone from the host-authored table:
-    /// a published box's name answers its published loopback address, the
-    /// node's own namespace — a row like any other — answers the shared
-    /// loopback address, and the host's own name answers the host loopback
-    /// (NET-003's host half), the row the answerer itself holds. The same
-    /// decision the native daemon's answerer answers over, from a table
-    /// this daemon authored on the host.
     #[test]
     fn host_answerer_answers_zone_from_table() {
         let (registry, web) = web_registry();
@@ -4865,10 +4016,7 @@ mod tests {
             "the node row answers the shared loopback address"
         );
 
-        // NET-003's host half, held by the answerer itself: the host's own
-        // name answers the host loopback, the row the CLI's liveness query
-        // reads at the reported port and the session e2e digs — the proof
-        // the answerer serves, not a row any table published.
+        // The host's own name is a row the answerer holds itself, not one any table published.
         let reply = exchange(
             &answerer,
             on_host(),
@@ -4887,10 +4035,8 @@ mod tests {
         );
     }
 
-    /// A record type other than A is NODATA on a held name — never
-    /// NXDOMAIN, which negative-caches the name away, and never an address
-    /// the type did not ask for — and the NODATA carries the zone's SOA so
-    /// the host resolver can cache it.
+    /// A record type other than A is NODATA on a held name, never NXDOMAIN, which negative-caches
+    /// the name away. The NODATA carries the zone's SOA so the host resolver can cache it.
     #[test]
     fn host_answerer_non_a_is_nodata() {
         let (registry, _) = web_registry();
@@ -4916,8 +4062,6 @@ mod tests {
         }
     }
 
-    /// An in-zone name nothing holds is NXDOMAIN, authoritative
-    /// and carrying the zone's SOA — a negative the host resolver can cache.
     #[test]
     fn host_answerer_unknown_name_is_nxdomain() {
         let (registry, _) = web_registry();
@@ -4940,8 +4084,6 @@ mod tests {
         );
         soa_of(&reply);
 
-        // A name outside the zone is none of this answerer's to answer:
-        // REFUSED, and no SOA of ours certifying someone else's namespace.
         let reply = exchange(
             &answerer,
             on_host(),
@@ -4955,17 +4097,14 @@ mod tests {
         );
     }
 
-    /// Every record the answerer emits holds a TTL of at most 15 s
-    /// — the A answers, and the SOA its negatives carry, minimum
-    /// included, which is the negative's own TTL — and a registered row is
-    /// re-gated on arrival: an address the host may not be told answers
-    /// NODATA, not the address, while one it may answers.
+    /// Every record the answerer emits, including the SOA `minimum` that is a negative's TTL, has a
+    /// TTL of at most `ANSWER_TTL_SECS`. A registered row is re-gated on arrival: an address the
+    /// host may not be told answers NODATA.
     #[test]
     fn host_answerer_short_ttl_and_local_addresses_only() {
         let (registry, _) = web_registry();
         let answerer = answerer(registry.clone());
 
-        // The TTL ceiling, on every record of a positive answer...
         let reply = exchange(
             &answerer,
             on_host(),
@@ -4982,8 +4121,7 @@ mod tests {
             );
         }
 
-        // ...and on every record of a negative, whose SOA's `minimum` is the
-        // negative's own TTL (RFC 2308).
+        // A negative's SOA `minimum` is its own TTL (RFC 2308).
         let reply = exchange(
             &answerer,
             on_host(),
@@ -5005,9 +4143,8 @@ mod tests {
             rdata.minimum
         );
 
-        // The registered rows, as a co-resident daemon would file them: one
-        // at an address the host may not be told — a box's switch lease,
-        // inside the guest's fabric — and one at an address it may.
+        // One row at an address the host may not be told (a box's switch lease, inside the
+        // guest's fabric) and one at an address it may.
         let answerer = answerer_over(registry, |registered| {
             registered.install(
                 0,
@@ -5060,9 +4197,6 @@ mod tests {
         );
     }
 
-    /// A row withdrawn from the table takes its name with it: the name is
-    /// held by nothing and answers NXDOMAIN — never a name held
-    /// forever, and never an address nothing is answering on.
     #[test]
     fn host_answerer_withdrawn_row_is_nxdomain() {
         let (registry, web) = web_registry();
@@ -5095,12 +4229,9 @@ mod tests {
         soa_of(&reply);
     }
 
-    /// A name two sources both hold is the first writer's: this host's own
-    /// table is filed first, so a registered row for a name it already holds
-    /// is refused and never overwrites it — the answer stays the host's own
-    /// row — and the host's own name is refused from any node the same way,
-    /// because the answerer holds it before the fold. The registrant's rows
-    /// beside the refused ones still answer.
+    /// The first writer keeps a name. This host's own table is filed first, so a registered row
+    /// for a name it holds is refused, and the host's own name is refused from any node the same
+    /// way because the answerer holds it before the fold.
     #[test]
     fn registered_row_does_not_take_a_held_name() {
         let (registry, web) = web_registry();
@@ -5145,9 +4276,7 @@ mod tests {
             "the first writer keeps the name; a registrant does not overwrite it"
         );
 
-        // The host's own name is refused from any node through the channel:
-        // the answerer holds it itself (NET-003's host half), and no
-        // registration — whatever address it carried — moves it.
+        // The answerer holds its own name itself, so no registration moves it.
         let reply = exchange(
             &answerer,
             on_host(),
@@ -5173,30 +4302,20 @@ mod tests {
         );
     }
 
-    /// Two VM host daemons on one machine: the one that holds the answerer
-    /// port answers for both, because the other registers its table's zone
-    /// rows with it over the channel — its box names with no row refused,
-    /// its node row never sent (every VM's node row is the same name, so
-    /// the channel would refuse it by construction) — and the
-    /// registration's lifetime is its connection, so a daemon that exits
-    /// never leaves names answering behind it. Driven through a real UDP
-    /// socket and a real channel socket, the way the two daemons run: the
-    /// holder through its own acquisition loop, the registrant through the
-    /// registration that loop performs.
+    /// A daemon that does not hold the port registers its box names over the channel, never its
+    /// node row, because every VM's node row is the same name and the channel would refuse it. The
+    /// registration lasts as long as its connection, so an exited daemon leaves no names answering.
     #[test]
     fn second_vm_host_daemon_registers_names_with_holder() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let channel = dir.path().join(CHANNEL_SOCK_FILE);
-        // A free loopback port: reserved only to learn a free number, then
-        // released for the holder to bind.
+        // Reserve a free port number, then release it for the holder to bind.
         let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the probe binds loopback");
         let port = probe.local_addr().expect("the probe names its port").port();
         drop(probe);
 
-        // The holder: its acquisition loop takes the port, holds the channel
-        // beside it, and serves the zone from its own table. Its status cell
-        // stays observable here — a clone rides into the thread, this one is
-        // asserted on below.
+        // The holder: its acquisition loop takes the port and holds the channel beside it. A
+        // clone of its status is kept for the assertions below.
         let (holder_registry, holder_web) = web_registry();
         let holder_channel = channel.clone();
         let holder_status = AnswererStatus::starting();
@@ -5218,15 +4337,8 @@ mod tests {
             "the holder answers its own table's name"
         );
 
-        // The second daemon's table, registered the way its own acquisition
-        // loop would: one connection, one registration line, one ack — and
-        // the rows are held before the ack is written, so they answer by the
-        // time this returns. Its table holds the node row every VM host
-        // daemon's does (`minimald.min.internal`), the very row the channel
-        // must not carry: one name for every VM means the second VM's
-        // registration of it would be refused as a clash by construction —
-        // the holder answers its own, and a second VM's box names register
-        // with no refusal at all.
+        // The second daemon's table, registered as its own acquisition loop would. The rows are
+        // held before the ack is written, so they answer by the time this returns.
         let second = BoxRegistry::new(SUBNET);
         second.register_node_namespace(7654);
         let second_web = Ipv4Addr::new(127, 0, 64, 11);
@@ -5260,10 +4372,6 @@ mod tests {
         );
         let registration = published.registration;
 
-        // Both VMs' box names are published and no row is refused: every
-        // row the second daemon sent answers through the holder at the
-        // address it sent — a refused row would answer with its keeper's
-        // address or nothing, and the sent set is the whole second table.
         for row in &rows {
             let reply = query(port, &format!("{}.", row.name), RecordType::A)
                 .unwrap_or_else(|| panic!("the holder answers {}", row.name));
@@ -5293,9 +4401,8 @@ mod tests {
             "the second daemon's name answers at its own address, through the first's socket"
         );
 
-        // The node's name the channel did not carry still answers — the
-        // holder's own node row, the one the zone answers host-side; inside
-        // the guest the second VM's own DNS layer answers its own.
+        // The holder's own node row answers host-side. Inside the guest the second VM's own DNS
+        // layer answers its own.
         let reply = query(port, "minimald.min.internal.", RecordType::A)
             .expect("the node's name is answered by the holder's own row");
         assert_eq!(
@@ -5304,8 +4411,6 @@ mod tests {
             "the node's name answers the holder's own row host-side"
         );
 
-        // The connection is the registration's lifetime: dropped, the
-        // holder retires its rows and the name it held answers NXDOMAIN.
         drop(registration);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -5322,7 +4427,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        // The holder's own table is untouched by the registrant's exit.
         let reply = query(port, "web.min.internal.", RecordType::A).expect("the holder answers");
         assert_eq!(
             a_answer(&reply),
@@ -5330,21 +4434,14 @@ mod tests {
             "the holder's own table still answers after a registrant exited"
         );
 
-        // The holder's own status cell says what its loop decided the
-        // machine's answerer is: this daemon, holding the port — the state
-        // the control socket serves to the verbs that surface it.
         assert_eq!(
             holder_status_probe.get(),
             ZoneAnswererStatus::Holder { port },
             "the holder reports itself holding the machine's answerer port"
         );
 
-        // And the second daemon's own acquisition loop — the way `run`
-        // starts it, not the manual registration above — reports the state
-        // it finds the machine in: another VM host daemon holds the port and
-        // this table's rows answer through it. Its own registration keeps
-        // the second VM's box name answering after the manual one exited,
-        // which is the re-registration the loop's change pings ride.
+        // The second daemon's own acquisition loop, as `run` starts it, reports the registered
+        // state and keeps the second VM's box name answering after the manual registration exited.
         let second_channel = channel.clone();
         let second_status = AnswererStatus::starting();
         let second_status_probe = second_status.clone();
@@ -5370,11 +4467,8 @@ mod tests {
         );
     }
 
-    /// A dormant creation keeps its loopback in the answerer's zone view —
-    /// a daemon restarted after the creation detached still claims the
-    /// address its earlier run handed out, and a fresh box's name draws an
-    /// address other than the dormant one — because the creation's resume
-    /// would otherwise hand its address to a second box.
+    /// A dormant creation keeps its loopback in the answerer's zone view, because its resume would
+    /// otherwise hand its address to a second box.
     #[test]
     fn a_dormant_creation_keeps_its_loopback_in_the_zone_view() {
         let registry = BoxRegistry::new(SUBNET);
@@ -5412,10 +4506,9 @@ mod tests {
         assert_ne!(peer, web.loopback_addr());
     }
 
-    /// A dormant creation's row claims its address and holds no name, so a
-    /// name hold with no address does not stop the claim, and a row that
-    /// already carries the address stops it: two rows on one loopback
-    /// address would each answer for it.
+    /// A dormant creation's row claims its address and holds no name. A row that already carries
+    /// the address stops the claim, because two rows on one loopback address would each answer for
+    /// it.
     #[test]
     fn a_dormant_creation_claims_only_an_address_no_row_carries() {
         let registry = BoxRegistry::new(SUBNET);
@@ -5460,10 +4553,8 @@ mod tests {
         );
     }
 
-    /// A dormant creation's address-only row never takes a name from
-    /// another node's live box: at publish time the live row is accepted
-    /// under the name, and the zone answers it with the live box's
-    /// address. The dormant address stays claimed against the other node.
+    /// A dormant creation's address-only row never takes a name from another node's live box, and
+    /// its address stays claimed against the other node.
     #[test]
     fn an_address_only_row_wins_no_name_against_a_live_box() {
         let registered = RegisteredTables::new();
@@ -5504,12 +4595,9 @@ mod tests {
         assert_eq!(held, vec![Some(live)], "the zone answers the live box");
     }
 
-    /// #1116 on the machine's service: once a box is renamed on its node,
-    /// the node's next publish carries the row under the new name at the
-    /// address it had, and the service's book moves the address to that
-    /// name. The service answers the new name with the address and the old
-    /// one with NXDOMAIN, and the destroy's release by the new name frees
-    /// the address, where a release by the old name frees nothing.
+    /// After a box is renamed on its node, the node's next publish carries the row under the new
+    /// name at the same address, and the service's book moves the address to that name. A release
+    /// by the old name frees nothing.
     #[test]
     fn a_publish_under_a_new_name_moves_the_address_to_it() {
         let registry = BoxRegistry::new(SUBNET);
@@ -5561,14 +4649,12 @@ mod tests {
         );
     }
 
-    // NET-027: a second VM host daemon that finds the
-    // answerer port held waits for the holder's channel and registers into
+    // A node that finds the answerer port held waits for the holder's channel and registers into
     // it, and two daemons that start together end with exactly one holder.
     #[test]
     fn second_vm_registers_into_the_running_holder() {
-        // ── the race, held open: the port is bound and the holder's channel
-        // is not yet, the window a losing node used to read as a port held
-        // with no channel.
+        // The race held open: the port is bound and the holder's channel is not yet, the window a
+        // losing node must not read as a port held with no channel.
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let channel = dir.path().join(CHANNEL_SOCK_FILE);
         let hold = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the hold binds loopback");
@@ -5613,8 +4699,6 @@ mod tests {
         );
         drop(hold);
 
-        // ── two daemons started together: exactly one holds the port, the
-        // other registers into it, and both daemons' box names answer.
         for round in 0..3 {
             let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
             let channel = dir.path().join(CHANNEL_SOCK_FILE);
@@ -5679,18 +4763,13 @@ mod tests {
         }
     }
 
-    /// A port held by a process with no channel — a native minimald, a
-    /// foreign process — is the state the acquisition must name rather than
-    /// paper over: the status says the port is held with nothing this VM's
-    /// names answer through, which is what the CLI surfaces as "this VM's
-    /// names are not answered on the host; the proxy remains the surface".
+    /// A port held by a process with no channel (a native minimald, a foreign process) is
+    /// reported, not papered over.
     #[test]
     fn a_port_held_with_no_channel_reports_it() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
-        // The channel is never bound: nothing answers a registration, the
-        // shape of a native daemon's or a foreign process's hold.
+        // The channel is never bound, the shape of a native daemon's or a foreign process's hold.
         let channel = dir.path().join(CHANNEL_SOCK_FILE);
-        // The machine's answerer port, held by this test and nothing else.
         let held = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the hold binds loopback");
         let port = held.local_addr().expect("the hold names its port").port();
         let (registry, _) = web_registry();
@@ -5710,17 +4789,9 @@ mod tests {
         );
     }
 
-    /// The first registration still names its holder at info when an earlier
-    /// pass warned: a daemon that boots against a port held by a process with
-    /// no channel — a native minimald, a foreign squatter — and later finds a
-    /// holder must announce that registration, because the diagnostics
-    /// contract's one info line is this daemon's or its listener's, and the
-    /// e2e's log greps read the info level. The warn's own once-only gate must
-    /// not take the registration's with it. Driven without racing the port
-    /// between two daemons: the foreign hold stays for the whole test, and it
-    /// is the channel that comes up beside it — the holder's half is all a
-    /// registration needs, so the daemon's next pass can only register, never
-    /// bind.
+    /// The once-only warn for a port held with no channel must not suppress the info line that
+    /// announces the daemon's first registration. The foreign hold stays for the whole test, so
+    /// the daemon's later passes can only register, never bind.
     #[test]
     fn a_warned_daemon_announces_its_first_registration() {
         let buf = CaptureWriter::default();
@@ -5728,26 +4799,17 @@ mod tests {
             .with_writer(buf.clone())
             .with_ansi(false)
             .finish();
-        // The global default, not the thread-local one the crate's other
-        // captures use: the acquisition loop logs from its own thread. The
-        // default `fmt` filter is info, so the registration's info line is
-        // captured while the re-registration's debug line is not — the level
-        // split this test is about.
+        // The global default, not a thread-local one: the acquisition loop logs from its own thread.
+        // The default `fmt` filter is info, so the registration's info line is captured and the
+        // re-registration's debug line is not.
         tracing::subscriber::set_global_default(subscriber)
             .expect("the capturing subscriber installs once per test process");
 
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let channel = dir.path().join(CHANNEL_SOCK_FILE);
-        // A foreign hold on the answerer port — a plain socket, no channel
-        // answering beside it — kept for the whole test, so every pass the
-        // daemon makes finds the port held.
         let held = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the hold binds loopback");
         let port = held.local_addr().expect("the hold names its port").port();
         let (registry, _) = web_registry();
-        // A clone shares the table and its change pings — the way a daemon's
-        // other threads reach the one registry its answerer holds — so a
-        // registration from here is a table change the loop is pinged for,
-        // exactly the way a live daemon's own callers wake it.
         let pinger = registry.clone();
         let daemon_channel = channel.clone();
         let status = AnswererStatus::starting();
@@ -5765,8 +4827,6 @@ mod tests {
             "the first pass against a hold with no channel warns, exactly once"
         );
 
-        // The holder comes up beside the hold: the channel alone, the half a
-        // publish needs, while the foreign socket keeps the port.
         hold_channel(
             &channel,
             Arc::new(RegisteredTables::new()),
@@ -5775,10 +4835,7 @@ mod tests {
             unsafe { libc::geteuid() },
         )
         .expect("the holder's channel binds beside the foreign hold");
-        // A table change wakes the loop now, at its ping, rather than at the
-        // port-recheck cadence — the way a live daemon's box registration
-        // reaches the answerer — so the registration this test is about
-        // happens inside the wait below, not the next half minute.
+        // A table change wakes the loop at once instead of at the port-recheck cadence.
         pinger.register(BoxRegistration::new(
             "late",
             Ipv4Addr::new(100, 64, 0, 11),
@@ -5799,13 +4856,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        // The publish that got through is the first, so it is the info
-        // line naming the holder — on a line that names this test's channel,
-        // so a co-resident test's own publish cannot speak for it — and
-        // not the re-publish's debug line a warn-suppressed first publish
-        // would have been left with. Awaited, not read once: the loop
-        // writes the Registered status before it logs the announcement,
-        // so the status alone does not mean the line has landed.
+        // Awaited, because the loop writes the Registered status before it logs the announcement.
+        // The line must name this test's channel so a co-resident test's publish cannot satisfy it.
         let channel_text = channel.to_string_lossy().into_owned();
         await_log(
             &buf,
@@ -5819,21 +4871,12 @@ mod tests {
 
     // ── the installed service ───────────────────────────────────────────────
 
-    /// The service the privileged step installs answers both nodes' names
-    /// from the one answerer the service manager holds: two nodes, each over
-    /// its own channel connection, publish one name each, and both answer
-    /// through the one listener — beside the answerer's own held rows, the
-    /// host's name and the node's shared one, which no node publishes and
-    /// the service holds itself.
     #[test]
     fn answerer_service_answers_rows_from_two_nodes() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let (port, channel, listener, channel_listener) = service_sockets(&dir);
         let (stop, _handle) = start_service(listener, channel_listener);
 
-        // Two nodes on one machine: each connects, says its hello, and
-        // publishes its rows over its own connection, the way two VM host
-        // daemons publish to the installed service.
         let a = connect_and_publish(
             &channel,
             "vm-a",
@@ -5861,8 +4904,6 @@ mod tests {
             b.refused
         );
 
-        // Both nodes' names answer through the one listener, each at the
-        // address its node published.
         let reply = await_answer(
             || query(port, "web-a.min.internal.", RecordType::A),
             "the service never answered the first node's name",
@@ -5882,9 +4923,6 @@ mod tests {
             "the second node's name answers at the address it published"
         );
 
-        // The answerer's own held rows answer beside the nodes': the host's
-        // own name, and the node's shared one, live while any node is
-        // connected.
         let reply = await_answer(
             || query(port, "host.min.internal.", RecordType::A),
             "the service never answered the host's own name",
@@ -5905,22 +4943,13 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
     }
 
-    /// A helper daemon that finds the hook port held by the installed service
-    /// publishes its rows over the channel instead of binding and says so at
-    /// start: its status reports its rows answering through the holder, its
-    /// box name answers at its own address through the service's listener,
-    /// and its start line names the manager-held service and the channel it
-    /// published over — the one info line the diagnostics contract asks for.
     #[test]
     fn helper_publishes_when_service_holds_the_port() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let (port, channel, listener, channel_listener) = service_sockets(&dir);
         let (stop, _handle) = start_service(listener, channel_listener);
 
-        // The helper daemon: its acquisition loop exactly as `run` starts
-        // it, on a thread whose logging this test captures — the thread-local
-        // capture the crate's other tests use, because the acquisition logs
-        // from its own thread.
+        // The subscriber is set inside the spawned thread, which is where the acquisition logs.
         let buf = CaptureWriter::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buf.clone())
@@ -5938,9 +4967,6 @@ mod tests {
             })
             .expect("the helper's thread spawns");
 
-        // The helper found the channel and published there: its status says
-        // its rows answer through the manager-held service, never that it
-        // holds the port.
         assert_eq!(
             await_status(
                 || probe.get(),
@@ -5950,8 +4976,6 @@ mod tests {
             "a daemon whose channel the service holds publishes, and reports the service"
         );
 
-        // Its box name answers through the service's listener, at its own
-        // published address.
         let reply = await_answer(
             || query(port, "web.min.internal.", RecordType::A),
             "the helper's name never answered through the service",
@@ -5962,8 +4986,6 @@ mod tests {
             "the helper's name answers at its own address, through the service"
         );
 
-        // And its start line says so: publish-or-host, naming the
-        // manager-held service and the channel path.
         let channel_text = channel.to_string_lossy().into_owned();
         await_log(
             &buf,
@@ -5978,11 +5000,6 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
     }
 
-    /// A channel peer whose uid is not the service's own is refused before a
-    /// byte of its payload is read: the connection closes without an ack,
-    /// its rows are never held, and the refusal is the one warn line that
-    /// names the peer's uid — the line a misconfigured unit's service user
-    /// answers at a glance.
     #[test]
     fn answerer_channel_refuses_foreign_uid() {
         let _slots = hold_refusal_slots();
@@ -5991,11 +5008,8 @@ mod tests {
         let listener = UnixListener::bind(&channel).expect("the channel binds");
         let registered = Arc::new(RegisteredTables::new());
         let tables = Arc::clone(&registered);
-        // The uid this answerer serves: not this test process's own, so this
-        // test's connect is a foreign peer's. The xor flips the low bit, so
-        // it can never equal the real one.
-        //
-        // SAFETY: geteuid only reads the process's own uid.
+        // SAFETY: geteuid only reads the process's own uid. The xor flips the low bit, so the uid
+        // is never the test process's own.
         let expected_uid = unsafe { libc::geteuid() } ^ 1;
 
         let buf = CaptureWriter::default();
@@ -6020,8 +5034,6 @@ mod tests {
             })
             .expect("the gate's thread spawns");
 
-        // The foreign peer's publish is refused, and the refusal names its
-        // cause: the uid the service serves, and the peer's own.
         let refused = connect_and_publish(
             &channel,
             "vm-a",
@@ -6041,13 +5053,8 @@ mod tests {
             "the refusal names both uids and why: {reason}"
         );
 
-        // And nothing it sent was held: the gate refused the peer before a
-        // byte of its payload was read.
         assert!(tables.is_empty(), "the refused peer's rows were never held");
 
-        // The refusal is the warn line naming the peer's uid — the gate's
-        // own record of who it turned away.
-        //
         // SAFETY: geteuid only reads the process's own uid.
         let own_uid = unsafe { libc::geteuid() };
         await_log(
@@ -6066,15 +5073,12 @@ mod tests {
             .expect("the gate's thread ends when its stop is set");
     }
 
-    /// A channel socket whose mode refuses the connect itself (the
-    /// owner-only socket of another account's service) is said in a plain
-    /// sentence, the gate's own, never a bare `Permission denied`.
     #[test]
     fn a_connect_the_socket_mode_refuses_names_the_other_account() {
         use std::os::unix::fs::PermissionsExt as _;
         // SAFETY: geteuid only reads the process's own uid.
         if unsafe { libc::geteuid() } == 0 {
-            // Root connects through any mode; there is no refusal to see.
+            // Root connects through any mode, so there is no refusal to see.
             return;
         }
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
@@ -6089,9 +5093,6 @@ mod tests {
         assert_eq!(refused.to_string(), FOREIGN_CHANNEL_CONNECT);
     }
 
-    /// A burst of foreign connects is one line's worth of news: every
-    /// peer is refused, but the warns naming them are capped at a few
-    /// per second, so a connect storm cannot flood the service's log.
     #[test]
     fn foreign_refusal_warns_are_rate_limited() {
         let _slots = hold_refusal_slots();
@@ -6126,12 +5127,7 @@ mod tests {
             })
             .expect("the gate's thread spawns");
 
-        // A burst inside one window: far more foreign connects than the
-        // warn rate. The connects are made in parallel so they are
-        // accepted back-to-back, inside the window, rather than one per
-        // accept-poll slice apart; past the in-flight cap the later ones
-        // are closed bare (that cap is the other test's proof), but none
-        // is served.
+        // The connects run in parallel so the gate accepts them back-to-back inside one window.
         let connects = std::thread::scope(|scope| {
             (0..(FOREIGN_WARN_RATE_PER_SECOND * 4))
                 .map(|_| {
@@ -6154,11 +5150,8 @@ mod tests {
         );
         assert!(tables.is_empty(), "none of the burst's rows were ever held");
 
-        // The warns are capped at the rate, and there were enough
-        // refusals to prove the cap bit: a rate's worth of lines per
-        // window, not one per peer. The scope joined every connect, and
-        // the accept loop writes each warn before the refusal it names,
-        // so by the time one warn is visible they have all been written.
+        // The scope joined every connect and the accept loop writes each warn before the refusal
+        // it names, so once one warn is visible they have all been written.
         await_log(
             &buf,
             |line| line.contains("refused an answerer channel connection from a foreign uid"),
@@ -6171,8 +5164,7 @@ mod tests {
                 line.contains("refused an answerer channel connection from a foreign uid")
             })
             .count();
-        // A loaded runner can spread the burst over a second window, so
-        // the bound is two windows' worth — still fewer lines than peers.
+        // A loaded runner can spread the burst over a second window.
         assert!(
             (1..=FOREIGN_WARN_RATE_PER_SECOND * 2).contains(&warns),
             "a burst is capped at the warn rate, not one line per peer: {warns}"
@@ -6240,9 +5232,6 @@ mod tests {
             .expect("the channel's thread ends when its stop is set");
     }
 
-    /// The answerer refuses a node that speaks the previous protocol
-    /// version at its hello. The reason names both numbers, and the
-    /// answerer holds none of the node's rows.
     #[test]
     fn answerer_channel_refuses_a_hello_from_the_previous_protocol_version() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
@@ -6310,10 +5299,6 @@ mod tests {
             .expect("the channel's thread ends when its stop is set");
     }
 
-    /// The installed service is from an older release: it refuses this
-    /// daemon's hello for its protocol version. A box that asks for an
-    /// address is then told to run `min finalize-install`, and every other
-    /// refusal keeps the general reason.
     #[test]
     fn an_older_installed_service_names_finalize_install_in_the_address_refusal() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
@@ -6322,7 +5307,7 @@ mod tests {
         let marker = dir.path().join("install-marker");
         std::fs::write(&marker, b"").expect("the install marker writes");
         let listener = UnixListener::bind(&channel).expect("the service's channel binds");
-        // The reply a 0.7 service gives, as that release wrote it.
+        // The reply the previous protocol version's service gives, verbatim.
         let previous = CHANNEL_PROTOCOL_VERSION - 1;
         let refusal = format!(
             "{{\"ok\":false,\"error\":\"this answerer speaks channel protocol {previous}; the \
@@ -6374,8 +5359,6 @@ mod tests {
             "{refused}"
         );
 
-        // A service that speaks a newer protocol, a refusal for another
-        // cause, and a channel that never answered keep the general reason.
         let denied = |reason: String| io::Error::new(io::ErrorKind::PermissionDenied, reason);
         assert_eq!(
             no_installed_answerer(&denied(protocol_refusal(
@@ -6404,8 +5387,6 @@ mod tests {
     #[test]
     fn foreign_refusals_past_the_cap_close_bare() {
         let _slots = hold_refusal_slots();
-        // Every refusal slot taken: the next foreign peer is closed without
-        // a thread or a reply, and the count is left as it was.
         FOREIGN_REFUSALS_IN_FLIGHT.store(FOREIGN_REFUSALS_MAX, Ordering::SeqCst);
         let (served, mut peer) = UnixStream::pair().expect("a socket pair");
         refuse_foreign_peer(served, 1001, 1000);
@@ -6420,24 +5401,15 @@ mod tests {
         assert_eq!(read, 0, "past the cap the peer is closed bare: {buf:?}");
         FOREIGN_REFUSALS_IN_FLIGHT.store(0, Ordering::SeqCst);
     }
-    /// The installed service holds a node's rows only while the node's
-    /// connection is up (NET-124's context, the answerer's half): the
-    /// connection's end is the whole withdrawal — the name answers nothing,
-    /// and a restart of the service holds nothing until the nodes reconnect
-    /// — and the service's own log names the node's connection, its
-    /// publish, and the rows that went with its disconnection.
+
     #[test]
     fn answerer_service_forgets_rows_of_a_gone_node() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let (port, channel, listener, channel_listener) = service_sockets(&dir);
 
-        // The service's own log captured, so the connect, publish, and
-        // disconnect lines the observability contract asks for are the
-        // asserts this test reads. The global default, not a thread-local
-        // guard: the per-node lines are logged from the channel's
-        // per-connection threads, which no thread-local capture reaches.
-        // One per test process — nextest runs each test as its own process,
-        // the assumption the crate's other global capture makes.
+        // The global default, not a thread-local one: the per-node lines are logged from the
+        // channel's per-connection threads. It installs once per process because nextest runs each
+        // test in its own process.
         let buf = CaptureWriter::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buf.clone())
@@ -6468,8 +5440,6 @@ mod tests {
             "the node's name answers while its connection is up"
         );
 
-        // The service's log named the node's connection and its publish —
-        // the one info line per connection and per publish.
         await_log(
             &buf,
             |line| {
@@ -6487,8 +5457,6 @@ mod tests {
             "the service never logged the node's publish",
         );
 
-        // The connection's end is the whole withdrawal: the name answers
-        // NXDOMAIN, the negative the zone certifies with its SOA.
         drop(published);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -6506,8 +5474,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        // And the service's log named the disconnection and the rows that
-        // went with it.
         await_log(
             &buf,
             |line| {
@@ -6517,8 +5483,6 @@ mod tests {
             "the service never logged the node's withdrawal",
         );
 
-        // The node's shared name — live while any node is connected, held by
-        // the service itself — answers nothing once none is.
         let reply = query(port, "minimald.min.internal.", RecordType::A)
             .expect("the service still answers the node's name with a negative");
         assert!(
@@ -6530,11 +5494,6 @@ mod tests {
         let _ = handle;
     }
 
-    /// A name belongs to the node that first published it: a second node's
-    /// publish of a held name is refused and reported — the ack names the
-    /// row and the reason names the node that keeps it — while the rest of
-    /// the second node's publish still holds, exactly the per-row refusal
-    /// the channel's rules promise.
     #[test]
     fn second_node_publishing_a_held_name_is_refused() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
@@ -6557,9 +5516,6 @@ mod tests {
             a.refused
         );
 
-        // The second node publishes the held name beside one of its own: the
-        // connection is kept — a refusal is a row's, not a node's — and the
-        // ack names the refused row and the node that keeps it.
         let b = connect_and_publish(
             &channel,
             "vm-b",
@@ -6583,7 +5539,6 @@ mod tests {
             refused.reason
         );
 
-        // The first publisher keeps the name, at its own address…
         let reply = await_answer(
             || query(port, "shared.min.internal.", RecordType::A),
             "the held name never answered",
@@ -6593,8 +5548,6 @@ mod tests {
             shared,
             "the first publisher keeps the name at its own address"
         );
-        // …the refused node's other row still answers — the refusal is per
-        // row, so the second node's table holds its own names…
         let reply = await_answer(
             || query(port, "only-b.min.internal.", RecordType::A),
             "the second node's other name never answered",
@@ -6604,7 +5557,6 @@ mod tests {
             Ipv4Addr::new(127, 0, 64, 12),
             "the second node's other row holds, refused row or no"
         );
-        // …and the first node's own rows are untouched.
         let reply = query(port, "only-a.min.internal.", RecordType::A)
             .expect("the first node's other name answers");
         assert_eq!(
@@ -6616,12 +5568,6 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
     }
 
-    /// Every published A address must fall inside the answer rule — the
-    /// reserved local range or the host loopback — and is refused otherwise
-    /// (the publish-time half): a row at a box's switch lease, an
-    /// address inside the guest's fabric the host cannot reach, never
-    /// reaches the zone, while the same publish's rows at host-answerable
-    /// addresses hold.
     #[test]
     fn answerer_refuses_an_address_outside_the_answer_rule() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
@@ -6654,8 +5600,6 @@ mod tests {
             refused.reason
         );
 
-        // The rows the rule admits answer: one at the reserved local range
-        // the address plan publishes boxes at, one at the host loopback.
         let reply = await_answer(
             || query(port, "near.min.internal.", RecordType::A),
             "the reserved-range name never answered",
@@ -6673,8 +5617,6 @@ mod tests {
             "the host-loopback row holds"
         );
 
-        // The refused row never reached the zone: its name answers the
-        // negative, NXDOMAIN with the zone's SOA.
         let reply = await_answer(
             || query(port, "far.min.internal.", RecordType::A),
             "the refused name never answered its negative",
@@ -6689,14 +5631,6 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
     }
 
-    /// A service restart is a short absence window and never a session
-    /// restart: two daemons hold their published rows through one, because
-    /// the channel connection each holds is reconnected and re-published on
-    /// loss, unprompted — and the service manager's restart hands the same
-    /// listening sockets to the new run, the way systemd re-activates a
-    /// socket-activated service. A restart holds nothing until the nodes
-    /// reconnect and re-publish; both names answer again with no session
-    /// action.
     #[test]
     fn nodes_republish_after_a_service_restart() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
@@ -6704,15 +5638,10 @@ mod tests {
         let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the probe binds loopback");
         let port = probe.local_addr().expect("the probe names its port").port();
         drop(probe);
-        // The manager's sockets: bound here, handed to each run of the
-        // service, and never closed by a restart — the socket-activation
-        // shape, which is what makes the restart a window and not a rebind.
         let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
             .expect("the service's listener binds the hook port");
         let channel_listener = UnixListener::bind(&channel).expect("the service's channel binds");
 
-        // The first run of the service, over the manager's sockets, before
-        // the daemons that publish to it.
         let (stop, handle) = start_service(
             listener
                 .try_clone()
@@ -6722,8 +5651,6 @@ mod tests {
                 .expect("the manager re-hands its channel"),
         );
 
-        // Two daemons with rows that cannot meet, their acquisition loops
-        // exactly as `run` starts them.
         let (a_registry, a_web) = named_box_registry("web-a", 9);
         let (b_registry, b_web) = named_box_registry("web-b", 10);
         let a_status = AnswererStatus::starting();
@@ -6741,8 +5668,6 @@ mod tests {
             .spawn(move || acquire_loop_at(b_registry, port, b_channel, b_status))
             .expect("the second daemon's thread spawns");
 
-        // Both daemons published: their statuses say so, and both names
-        // answer through the service.
         assert_eq!(
             await_status(
                 || a_probe.get(),
@@ -6776,11 +5701,8 @@ mod tests {
             "the second daemon's name answers at its own address"
         );
 
-        // ── the restart: the manager stops the service, then starts it
-        // again over the same listening sockets. The new run accepts on the
-        // same sockets, so the old run's channel thread must be gone before
-        // it does: a stop is honoured within one poll slice, and three of
-        // them is far past the whole loop.
+        // The old run's channel thread must be gone before the new run accepts on the same sockets.
+        // A stop is honoured within one poll slice, and three slices is far past the whole loop.
         stop.store(true, Ordering::SeqCst);
         handle.join().expect("the service's first run ends");
         std::thread::sleep(CONNECTION_POLL * 3);
@@ -6793,9 +5715,6 @@ mod tests {
                 .expect("the manager re-hands its channel"),
         );
 
-        // Both names answer again — with no session action, no daemon
-        // restart, nothing but the daemons' own reconnect-and-republish on
-        // the connection loss the restart is.
         let reply = await_a_record(
             || query(port, "web-a.min.internal.", RecordType::A),
             "the first daemon never re-published after the restart",
@@ -6814,11 +5733,8 @@ mod tests {
             b_web,
             "the second daemon's name answers again, at its own address"
         );
-        // The negative the restarted service serves is no longer-lived than
-        // the positive: the SOA minimum a host resolver caches a negative by
-        // (RFC 2308) is at most the A answer's TTL, so a lookup that landed
-        // in the restart's absence window cannot outlive the window in the
-        // host resolver's negative cache.
+        // The SOA minimum a host resolver caches a negative by (RFC 2308) must not exceed the A
+        // answer's TTL, so a lookup in the restart window cannot outlive it in the negative cache.
         let positive = reply
             .answers
             .first()
@@ -6838,8 +5754,6 @@ mod tests {
             rdata.minimum,
             soa.ttl
         );
-        // And both daemons' statuses are back to the published state — the
-        // episode the restart opened is over.
         await_status_is(
             &a_probe,
             ZoneAnswererStatus::ManagerHeld { port },
@@ -6855,23 +5769,14 @@ mod tests {
         let _ = handle;
     }
 
-    /// A channel socket path that is present but refuses is an error
-    /// surfaced at session start, never a reason to host: the daemon that
-    /// finds one does not take the hook port even with it free — a connect
-    /// starts a socket-activated service, so an answerer that is installed
-    /// and healthy always answers a connect, and one that does not is
-    /// broken, not absent. The status names the port held with nothing
-    /// answering this table's names, the warn says why, and nothing binds.
+    /// A present channel that refuses is an error and never a reason to host. A connect starts a
+    /// socket-activated service, so a healthy answerer always answers one.
     #[test]
     fn present_channel_that_refuses_is_an_error_not_a_host() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let channel = dir.path().join(CHANNEL_SOCK_FILE);
-        // A channel that is alive and says no: it accepts the connect — the
-        // connect is what starts a socket-activated answerer — and answers
-        // the hello with a refusal, the wire a version-mismatched or
-        // misconfigured service answers with. The machine has an answerer
-        // whose answer this table is not in; hosting a second one over it
-        // would fork the machine's one answerer.
+        // A channel that accepts the connect and refuses the hello, as a version-mismatched
+        // service does.
         let listener = UnixListener::bind(&channel).expect("the refusing channel binds");
         let stop = Arc::new(AtomicBool::new(false));
         let gate = Arc::clone(&stop);
@@ -6883,8 +5788,6 @@ mod tests {
                         break;
                     }
                     let Ok(mut stream) = stream else { continue };
-                    // Read the hello, refuse it: one line in, one refusal
-                    // line out, whatever this daemon keeps sending.
                     let mut line = String::new();
                     let mut byte = [0u8; 1];
                     while !line.contains('\n') {
@@ -6900,8 +5803,6 @@ mod tests {
             })
             .expect("the refusing service's thread spawns");
 
-        // The hook port is free — hosting it would be possible, and must not
-        // happen.
         let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the probe binds loopback");
         let port = probe.local_addr().expect("the probe names its port").port();
         drop(probe);
@@ -6922,9 +5823,6 @@ mod tests {
             })
             .expect("the daemon's thread spawns");
 
-        // The status surfaces the error: the port is named as held with
-        // nothing this table's names answer through — the state the CLI
-        // shows as "this VM's names are not answered on the host".
         assert_eq!(
             await_status(
                 || status_probe.get(),
@@ -6934,14 +5832,12 @@ mod tests {
             "a present channel that refuses is surfaced as an error"
         );
 
-        // The daemon never took the free port: nothing answers there.
         assert!(
             query(port, "host.min.internal.", RecordType::A).is_none(),
             "the daemon must not host the answerer over a present channel, \
              even with the hook port free"
         );
 
-        // And the warn says why, at the first pass of the error episode.
         await_log(
             &buf,
             |line| line.contains("did not answer"),
@@ -6952,20 +5848,13 @@ mod tests {
         let _ = std::fs::remove_file(dir.path().join(CHANNEL_SOCK_FILE));
     }
 
-    /// The crash shape an interim holder leaves: its channel socket file
-    /// stays on the disk with nothing listening behind it, and the next
-    /// daemon to start must not read the leftover as a machine that has an
-    /// answerer. A service manager's socket never refuses a connect — the
-    /// manager accepts it and starts the answerer — so a refused connect
-    /// names the leftover as nobody's, and the daemon takes the machine's
-    /// answerer, replacing the dead file with its own live channel. This is
-    /// the fresh-daemon half of the KVM lane's `min ls` after a stopped
-    /// session: the line must name the VM host daemon again.
+    /// A leftover socket file with no listener is not a machine answerer. A service manager's
+    /// socket never refuses a connect, so the daemon takes the answerer and replaces the file with
+    /// its own channel.
     #[test]
     fn a_dead_holders_socket_file_does_not_wedge_the_machine() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
         let channel = dir.path().join(CHANNEL_SOCK_FILE);
-        // The corpse: a channel socket file present, its holder gone.
         let listener = UnixListener::bind(&channel).expect("the dead channel binds");
         drop(listener);
 
@@ -6982,9 +5871,6 @@ mod tests {
             .spawn(move || acquire_loop_at(registry, port, channel_probe, status))
             .expect("the daemon's thread spawns");
 
-        // The daemon hosts, not errors: the machine's answerer is nobody's,
-        // so this one takes it — the recorded interim, same as a machine
-        // whose channel never existed.
         assert_eq!(
             await_status(
                 || status_probe.get(),
@@ -6994,7 +5880,6 @@ mod tests {
             "a dead holder's socket file is not a channel: the next daemon hosts"
         );
 
-        // And the box zone answers here, from this daemon's own table.
         let reply = query(port, "web.min.internal.", RecordType::A)
             .expect("the recovering daemon answers the zone");
         assert_eq!(
@@ -7003,10 +5888,7 @@ mod tests {
             "the box zone answers from the daemon that took over the leftover"
         );
 
-        // The leftover is replaced by a live channel: a connect to the path
-        // now reaches the holder's own gate, so the next daemon publishes
-        // instead of hosting.
-        // Bound right after the holder's status flips, so polled briefly.
+        // The channel is bound right after the holder's status flips, so poll briefly.
         let deadline = Instant::now() + Duration::from_secs(5);
         while UnixStream::connect(&channel).is_err() {
             assert!(
@@ -7017,9 +5899,6 @@ mod tests {
         }
     }
 
-    /// The channel paths a test acquisition decides over, all in `dir`: the
-    /// service's global channel, the interim's, and the install marker —
-    /// none of them created here.
     fn test_paths(dir: &tempfile::TempDir, window: Duration) -> ChannelPaths {
         private_test_dir(&dir.path().join(CHANNEL_SOCK_FILE));
         ChannelPaths {
@@ -7030,13 +5909,11 @@ mod tests {
         }
     }
 
-    /// A free loopback port, reserved only to learn its number.
     fn free_port() -> u16 {
         let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the probe binds loopback");
         probe.local_addr().expect("the probe names its port").port()
     }
 
-    /// Starts one daemon's acquisition over `paths` on its own thread.
     fn start_daemon(
         registry: BoxRegistry,
         port: u16,
@@ -7053,11 +5930,6 @@ mod tests {
         probe
     }
 
-    /// With no answerer service installed (no marker), no channel and the
-    /// hook port free, a node hosts the interim and hands its own boxes
-    /// their addresses: nothing about the host's resolver (no
-    /// systemd-resolved, no resolver hook at all) enters the acquisition,
-    /// so own-address box registration never depends on it.
     #[test]
     fn interim_host_allocates_without_a_service_or_a_resolver_hook() {
         let dir = tempfile::TempDir::new().expect("a temp dir");
@@ -7083,14 +5955,8 @@ mod tests {
         );
     }
 
-    /// A released box address is quarantined for the positive answer TTL
-    /// (design §7.1): a host resolver may still answer the old name with it
-    /// that long, so no other box is handed it before then — the lowest
-    /// address whose quarantine has passed goes first, an older free
-    /// address is preferred, and with nothing else free the allocation
-    /// fails naming the wait rather than handing the address out early. A
-    /// claim by another box is refused the same way; the box that held it
-    /// may take it back. Driven on an injected clock, no sleeps.
+    /// A released address is quarantined for the positive answer TTL, because a host resolver may
+    /// still answer the old name with it that long. Driven on an injected clock.
     #[test]
     fn released_address_is_not_reused_within_the_answer_ttl() {
         let ttl = Duration::from_secs(u64::from(zone_answer::ANSWER_TTL_SECS));
@@ -7111,7 +5977,6 @@ mod tests {
             (Ipv4Addr::new(127, 0, 64, 2), Ipv4Addr::new(127, 0, 64, 3))
         );
 
-        // .2 is released; inside the TTL another box is handed .4, not .2.
         assert_eq!(book.release_at("node-a", "a", t0), Some(a));
         let inside = (t0 + ttl).checked_sub(Duration::from_millis(1)).unwrap();
         let c = book
@@ -7127,8 +5992,6 @@ mod tests {
             "another box's claim of a quarantined address is refused"
         );
 
-        // An older free address is preferred: .4 released later than .2,
-        // and once .2's quarantine has passed it goes first.
         assert_eq!(
             book.release_at("node-b", "c", t0 + Duration::from_secs(5)),
             Some(c)
@@ -7148,7 +6011,6 @@ mod tests {
             "the still-quarantined .4 is skipped"
         );
 
-        // The box that held a quarantined address may take it back.
         assert_eq!(book.release_at("node-a", "b", after_a), Some(b));
         assert_eq!(
             book.allocate_at("node-a", "b", after_a, range_present),
@@ -7156,8 +6018,6 @@ mod tests {
             "a box re-registered gets its own address back"
         );
 
-        // With every other address held, the allocation fails naming the
-        // wait — it never hands the quarantined address out early.
         let mut full = AddressBook::default();
         let (first, last) = switch::box_loopback_interior();
         for (index, _) in (u32::from(first)..=u32::from(last)).enumerate() {
@@ -7184,10 +6044,6 @@ mod tests {
         );
     }
 
-    /// A host that cannot bind the box range is never handed a dead
-    /// address: the allocation answers the 127.0.0.1 interim instead and
-    /// records nothing, so the hand never collides with a later one and a
-    /// re-ask redraws. Driven on an injected bindability probe, no sleeps.
     #[test]
     fn an_unbindable_host_is_handed_the_interim_and_the_book_stays_empty() {
         let now = Instant::now();
@@ -7219,7 +6075,6 @@ mod tests {
         );
     }
 
-    /// The box range as a host whose `lo0` carries every alias reads it.
     fn range_present() -> RangeProbe {
         switch::loopback::probe_over(switch::loopback::range_hosts(), |_| Ok(()))
     }
@@ -7232,12 +6087,9 @@ mod tests {
         })
     }
 
-    /// The interim hand is only a stand-in for a box created while the
-    /// host lacks the range: once the host binds the range again (the
-    /// aliases have arrived) a NEW box gets a range address. The box created
-    /// at the interim keeps 127.0.0.1: its resume never asks the book
-    /// (`control::resume_reply`, proved by
-    /// `control::tests::an_interim_box_keeps_the_interim_across_a_resume`).
+    /// The interim hand stands in for a box created while the host lacks the range. A box created
+    /// at the interim keeps 127.0.0.1 because its resume never asks the book
+    /// (`control::resume_reply`).
     #[test]
     fn a_host_that_becomes_bindable_hands_out_range_addresses_again() {
         let now = Instant::now();
@@ -7261,10 +6113,8 @@ mod tests {
         );
     }
 
-    /// The probe's verdict is whole-range (`switch::loopback`): a host
-    /// that carries only some of the aliases reads absent and hands the
-    /// interim, even when the address the book would pick is one it carries,
-    /// consistent with `min list` advising `min finalize-install`.
+    /// The probe's verdict is whole-range (`switch::loopback`): a host with only some of the
+    /// aliases reads absent and hands the interim.
     #[test]
     fn a_partial_alias_set_is_handed_the_interim() {
         let mut book = AddressBook::default();
@@ -7285,9 +6135,6 @@ mod tests {
         assert!(book.held.is_empty() && book.released.is_empty());
     }
 
-    /// A box's own address comes back without the probe: one it holds, and
-    /// one it released inside the quarantine, even when the host has since
-    /// lost the range. Its address never moves under it.
     #[test]
     fn a_box_gets_its_own_address_back_without_the_probe() {
         let t0 = Instant::now();
@@ -7308,11 +6155,6 @@ mod tests {
         );
     }
 
-    /// A resumed box asks to keep the address it was created at. A book
-    /// with no record of it, as after a restart, hands it back without the
-    /// probe and records it, even where the host lacks the range. A kept
-    /// address another box holds is not handed out: that ask is a fresh
-    /// one, and it gets the interim.
     #[test]
     fn a_resume_keeps_its_address_in_a_book_with_no_record_of_it() {
         let mut book = AddressBook::default();
@@ -7346,9 +6188,6 @@ mod tests {
         );
     }
 
-    /// A probe refused for a reason other than an absent address refuses
-    /// the allocation and names the refusal, rather than moving the box to
-    /// the shared 127.0.0.1. Nothing is recorded.
     #[test]
     fn a_probe_error_refuses_the_allocation() {
         let mut book = AddressBook::default();
@@ -7367,9 +6206,8 @@ mod tests {
         assert!(book.held.is_empty() && book.released.is_empty());
     }
 
-    /// A default book reads the range with the probe it was built with.
-    /// Under test that probe reads the range present, so the service-path
-    /// tests hand distinct range addresses on hosts without the aliases.
+    /// Under test the default probe reads the range present, so service-path tests hand distinct
+    /// range addresses on hosts without the aliases.
     #[test]
     fn a_default_book_allocates_through_its_own_probe() {
         let mut book = AddressBook::default();
@@ -7380,13 +6218,6 @@ mod tests {
         assert_eq!(book.allocate("node-a", "api"), Ok(Ipv4Addr::LOCALHOST));
     }
 
-    /// Box addresses are host-global (design §7.1): the answerer hands
-    /// each node's boxes the lowest free address of `.2`-`.254`, so two
-    /// nodes under separate state dirs never share one, even for boxes of
-    /// the same name; a publish of an address another node holds, or of an
-    /// address outside the box range, is refused; and an address released
-    /// by its box or its departed node is not handed to another box inside
-    /// the answer TTL.
     #[test]
     fn two_nodes_never_share_a_box_address() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the service");
@@ -7418,8 +6249,6 @@ mod tests {
             "node b never reached the service",
         );
 
-        // Two nodes' boxes of the same name: distinct addresses, both in
-        // the box range, the lowest first.
         let a_web = a
             .allocate("web")
             .expect("node a's box is handed an address");
@@ -7448,8 +6277,6 @@ mod tests {
             "a third box takes a third address: {a_db}"
         );
 
-        // A publish of another node's address is refused, and so is every
-        // address of the reserved range outside the box range.
         let node_c = node_id_for(&dir.path().join("state-c"), "default");
         let intruder = connect_and_publish(
             &channel,
@@ -7482,9 +6309,6 @@ mod tests {
         }
         drop(intruder);
 
-        // One node's two boxes carrying one free address in one publish:
-        // the first claims it, the second is refused rather than taking
-        // over the first's holder record.
         let shared = Ipv4Addr::new(127, 0, 64, 200);
         let twins = connect_and_publish(
             &channel,
@@ -7515,10 +6339,6 @@ mod tests {
         );
         drop(twins);
 
-        // A released box's address leaves the holder's book, but not into
-        // another box's hands inside the answer TTL: the next box is handed
-        // a fresh address (the reuse after the TTL is
-        // `released_address_is_not_reused_within_the_answer_ttl`'s).
         a.release_address("db");
         let deadline = Instant::now() + Duration::from_secs(10);
         let b_api = loop {
@@ -7534,8 +6354,6 @@ mod tests {
             "a released address is not handed to another box within the answer TTL: {b_api}"
         );
 
-        // A node that leaves releases its addresses — into the same
-        // quarantine, so the node that arrives next is handed another one.
         let node_d = node_id_for(&dir.path().join("state-d"), "default");
         let mut leaving = connect_and_publish(&channel, &node_d, Vec::new())
             .expect("node d connects")
@@ -7563,11 +6381,7 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
     }
 
-    /// The machine-global channel is one path per host and the interim's
-    /// channel one path per operator: nothing of a node's state dir or VM
-    /// name enters either, so every state dir of one operator meets on the
-    /// same interim (and, once installed, on the one global channel), while
-    /// the node id stays per state dir.
+    /// Nothing of a node's state dir or VM name enters either channel path.
     #[test]
     fn channel_path_is_machine_global_across_state_dirs() {
         assert_eq!(
@@ -7617,9 +6431,6 @@ mod tests {
         );
     }
 
-    /// The interim's per-user dir is refused when another uid could have
-    /// placed it: a dir open to group or other is not bound in, and an
-    /// absent one is created 0700.
     #[test]
     fn interim_dir_is_created_private_and_a_wide_one_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -7644,18 +6455,10 @@ mod tests {
         );
     }
 
-    /// Two state dirs of one operator, no service installed: the first node
-    /// hosts the interim on the hook port and binds the per-user interim
-    /// channel; the second, from its own state dir, finds that channel and
-    /// publishes into it instead of colliding on the port — its name
-    /// answers through the first node's interim, and its status says it is
-    /// registered with another node's interim.
     #[test]
     fn second_state_dir_publishes_into_the_first_ones_interim() {
         let dir = tempfile::TempDir::new().expect("a temp dir");
         let port = free_port();
-        // One operator's paths, shared by both state dirs: the interim is
-        // per user, not per state dir.
         let paths = || test_paths(&dir, RELEASE_WINDOW);
         let node_a = node_id_for(&dir.path().join("state-a"), "default");
         let node_b = node_id_for(&dir.path().join("state-b"), "default");
@@ -7687,8 +6490,6 @@ mod tests {
                 "{name} answers through a's interim"
             );
         }
-        // And b's boxes are handed addresses from the interim's book, so
-        // they never meet a's.
         let a_box = a.allocate("box").expect("a's box");
         let b_box = b.allocate("box").expect("b's box, through a's interim");
         assert_ne!(
@@ -7697,11 +6498,6 @@ mod tests {
         );
     }
 
-    /// Name ownership is per node, not per uid: two nodes of one operator
-    /// (one uid) are two owners, so the second node's publish of the first's
-    /// name is refused and names the owner; the owner itself, reconnecting
-    /// after a service restart from a symlinked spelling of its state dir,
-    /// is the same node and keeps its name.
     #[test]
     fn name_ownership_is_per_node_not_per_uid() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the service");
@@ -7743,8 +6539,6 @@ mod tests {
         drop(second);
         drop(first);
 
-        // ── the service restarts; node a re-publishes first, from the
-        // symlinked spelling of its state dir.
         stop.store(true, Ordering::SeqCst);
         handle.join().expect("the service's first run ends");
         std::thread::sleep(CONNECTION_POLL * 3);
@@ -7761,7 +6555,6 @@ mod tests {
         let again = connect_and_publish(&channel, &relinked, vec![published_row("owned", address)])
             .expect("node a re-publishes after the restart");
         assert!(again.refused.is_empty(), "node a keeps its name");
-        // A second connection of the same node is the same owner too.
         let same = connect_and_publish(&channel, &node_a, vec![published_row("owned", address)])
             .expect("node a's second connection is served");
         assert!(
@@ -7781,11 +6574,6 @@ mod tests {
         let _ = handle;
     }
 
-    /// A release frees the hook port and switches the node to the service:
-    /// the hosting daemon answers the release once the port is free, the
-    /// service binds it, and the daemon's rows answer through the service's
-    /// channel — the handover the privileged step drives. A daemon that
-    /// hosts nothing answers a release as a no-op.
     #[test]
     fn release_frees_the_port_and_switches_to_the_channel() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channels");
@@ -7800,7 +6588,6 @@ mod tests {
         );
         assert!(paths.interim.exists(), "the interim holds its channel");
 
-        // The step installs the units (the marker), then asks the release.
         std::fs::write(&paths.marker, b"").expect("the marker is written");
         let reply = status.release();
         assert!(reply.acted, "the hosting daemon releases: {reply:?}");
@@ -7841,10 +6628,6 @@ mod tests {
         let _ = handle;
     }
 
-    /// A box address request that arrives mid-handover waits for the
-    /// service's channel instead of being refused: once the service
-    /// answers, inside the window, the request is served there and the
-    /// box gets an address of the box range.
     #[test]
     fn allocation_during_handover_waits_then_proceeds() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channels");
@@ -7859,7 +6642,6 @@ mod tests {
         std::fs::write(&paths.marker, b"").expect("the marker is written");
         assert!(status.release().acted, "the hosting daemon releases");
 
-        // Mid-handover: the request is asked now, with no answerer up.
         let asking = status.clone();
         let asked = Instant::now();
         let request = std::thread::spawn(move || asking.allocate("mid-handover"));
@@ -7869,7 +6651,6 @@ mod tests {
             "the request waits instead of being refused"
         );
 
-        // The service comes up inside the window; the request proceeds.
         let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).expect("the port is free");
         let channel_listener =
             UnixListener::bind(&paths.global).expect("the service's channel binds");
@@ -7891,11 +6672,6 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
     }
 
-    /// With no answerer channel and the hook port held by a process that
-    /// has none, the node cannot host and nothing can allocate: every box
-    /// registration fails loudly, naming the port, the holder (here this
-    /// test process, which holds the port) and the remedy — never a
-    /// fallback to a node-local address.
     #[test]
     fn registration_fails_naming_a_channelless_hook_port_holder() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channels");
@@ -7928,8 +6704,6 @@ mod tests {
             refused.contains("free the port, then try again"),
             "the error gives the remedy: {refused}"
         );
-        // A minimald holder whose host directory is known: the command
-        // that stops it.
         let native = holder_error(
             port,
             Some((42, "/usr/bin/minimald".to_string())),
@@ -7944,8 +6718,6 @@ mod tests {
                  daemon and the boxes running on it, then try again"
             )
         );
-        // Unknown: how to find the host to stop, and which daemons that
-        // misses, never a host name that could stop another daemon.
         let unknown = channelless_holder_error(port, Some((0, "/usr/bin/minimald".to_string())));
         assert_eq!(
             unknown,
@@ -7961,9 +6733,6 @@ mod tests {
         drop(squatter);
     }
 
-    /// A box registration checks the held port again: once the holder lets
-    /// it go, the next registration is answered at once, not after the
-    /// re-check cadence, and no refusal names the holder that left.
     #[test]
     fn registration_after_the_holder_leaves_is_answered() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channels");
@@ -7996,9 +6765,6 @@ mod tests {
         );
     }
 
-    /// Commands put back are read again in the order they were taken, and
-    /// before every command still in the channel: a release taken before
-    /// a later allocation for the same box still runs first.
     #[test]
     fn put_back_commands_are_read_before_later_ones() {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -8026,9 +6792,6 @@ mod tests {
         assert_eq!(names, ["first", "second", "later", "sent after"]);
     }
 
-    /// The stop command names the instance of the holder's host directory,
-    /// and its state directory unless it is the one `min` resolves on its
-    /// own; any other directory names no command.
     #[test]
     fn native_stop_command_names_the_holders_host() {
         let default = Path::new("/home/u/.local/state/minimal");
@@ -8051,9 +6814,7 @@ mod tests {
         assert_eq!(stop("/srv/m/other/local-minimald0"), None);
     }
 
-    /// A native daemon's host directory is the one whose lock it holds
-    /// open: here this test process, holding a lock in a temp state
-    /// directory, so the refusal names that directory's host.
+    /// A native daemon's host directory is the one whose lock it holds open.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_refusal_names_the_host_whose_lock_the_holder_holds() {
@@ -8077,9 +6838,6 @@ mod tests {
         );
     }
 
-    /// A release whose service never comes re-binds the interim on its own
-    /// when the window runs out: the hook port is never left unanswered
-    /// past the bound.
     #[test]
     fn release_rebinds_the_interim_when_the_channel_never_comes() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channels");
@@ -8116,8 +6874,6 @@ mod tests {
         );
     }
 
-    /// A cancel re-binds the interim at once, well inside the window, and
-    /// says so; a cancel with no release pending is a no-op.
     #[test]
     fn release_cancel_rebinds_immediately() {
         let dir = tempfile::TempDir::new().expect("a temp dir for the channels");
@@ -8159,10 +6915,6 @@ mod tests {
         );
     }
 
-    /// A socket at the global channel path without the install marker is a
-    /// leftover, not a service: the daemon logs the stale path, ignores it,
-    /// and hosts the interim — while the marker's presence with a channel
-    /// that refuses is an error, never a host.
     #[test]
     fn stale_channel_without_install_marker_hosts_the_interim() {
         let buf = CaptureWriter::default();
@@ -8173,7 +6925,6 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         let dir = tempfile::TempDir::new().expect("a temp dir for the channels");
         let paths = test_paths(&dir, Duration::from_secs(15));
-        // The leftover: a socket file a dead service left, nothing behind it.
         drop(UnixListener::bind(&paths.global).expect("the leftover binds"));
         assert!(paths.global.exists(), "the leftover socket file stays");
         let port = free_port();
@@ -8207,7 +6958,6 @@ mod tests {
             "the stale global channel path was never logged",
         );
 
-        // The marker present over a channel that refuses: an error, no host.
         let other = tempfile::TempDir::new().expect("a second temp dir");
         let installed = test_paths(&other, Duration::from_secs(15));
         drop(UnixListener::bind(&installed.global).expect("the refusing socket binds"));
@@ -8226,9 +6976,6 @@ mod tests {
         );
     }
 
-    /// A VM node's registry with its node row and a mirror that binds
-    /// through a test binder, plus the reserved-range address the node's
-    /// binds are mirrored at once the mirror opens.
     fn host_address_node() -> (BoxRegistry, Ipv4Addr) {
         let registry = BoxRegistry::new(SUBNET)
             .with_mirror_binder(Arc::new(crate::box_registry::TestMirrorBinder::default()));
@@ -8241,7 +6988,6 @@ mod tests {
             .expect("a session id")
     }
 
-    /// The reply to an A lookup of `name` from this machine.
     fn ask_a(answerer: &HostAnswerer, name: &str) -> Message {
         exchange(
             answerer,
@@ -8251,18 +6997,12 @@ mod tests {
         .expect("an in-zone name is answered")
     }
 
-    /// Asserts `reply` is NODATA: the name is held, and no A record.
     fn assert_nodata(reply: &Message, why: &str) {
         assert_eq!(reply.metadata.response_code, ResponseCode::NoError, "{why}");
         assert!(reply.answers.is_empty(), "{why}");
         soa_of(reply);
     }
 
-    /// NET-129 on a VM host: a host-address box's held name answers its
-    /// node's one reserved-range address while the box is running — a
-    /// resident `host_ip` box, as the host's end of the attachment holds
-    /// it — and the node's binds are mirrored there. NODATA before the box
-    /// runs, while the binds are not mirrored, and again once the box ends.
     #[test]
     fn host_address_name_answers_node_loopback_on_vm_host() {
         let (registry, node) = host_address_node();
@@ -8295,8 +7035,6 @@ mod tests {
             "a running host-address box answers its node's address"
         );
 
-        // The publish carries the same answer, marked as the node's
-        // address, so the machine's service answers it too.
         let rows = zone_rows(&registry);
         let row = rows
             .iter()
@@ -8305,8 +7043,6 @@ mod tests {
         assert_eq!(row.address, Some(node));
         assert!(row.live && row.node_address, "{row:?}");
 
-        // The zone-table dump reads the same view, so it shows the
-        // address a lookup answers.
         let dumped = own_zone_view(&registry);
         let dumped_row = dumped
             .rows()
@@ -8318,8 +7054,8 @@ mod tests {
             "the dump disagrees with a lookup"
         );
 
-        // A failing probe republishes at once: a table ping arrives, so the
-        // installed service drops the node's address with no recheck wait.
+        // A failing probe pings a table change, so the installed service drops the node's address
+        // without waiting for a recheck.
         let pings = registry.subscribe_table_pings();
         registry.set_node_range_probe(false);
         assert!(
@@ -8357,10 +7093,6 @@ mod tests {
         assert!(!row.node_address, "{row:?}");
     }
 
-    /// NET-129: two host-address boxes on one VM node answer the same node
-    /// address, and the machine's service holds both names at it without
-    /// claiming it for either box. One box's end returns only its own name
-    /// to NODATA.
     #[test]
     fn two_host_address_boxes_answer_one_node_address() {
         let (registry, node) = host_address_node();
@@ -8376,8 +7108,6 @@ mod tests {
         assert_eq!(a_answer(&ask_a(&own, "web")), node);
         assert_eq!(a_answer(&ask_a(&own, "api")), node);
 
-        // The machine's service: the node's allocation holds the address,
-        // and the publish carries both names at it.
         let registered = Arc::new(RegisteredTables::new());
         registered
             .book()
@@ -8394,7 +7124,6 @@ mod tests {
             "no box's name holds the node's address, so no box's release frees it"
         );
 
-        // Another node cannot point a name at this node's address.
         let foreign = registered.install_validated(
             2,
             "b-node",
@@ -8409,7 +7138,6 @@ mod tests {
         );
         assert_eq!(foreign.held, Vec::new(), "{:?}", foreign.refused);
 
-        // One box ends: its name answers NODATA, the other keeps the address.
         assert!(registry.retire_host_ip_box(web, minimald_rpc::HostIpBoxEnd::Destroyed));
         assert_nodata(&ask_a(&own, "web"), "the ended box's name answers NODATA");
         assert_eq!(a_answer(&ask_a(&own, "api")), node);
@@ -8439,7 +7167,6 @@ mod tests {
         }};
     }
 
-    /// One wire value with every optional field left out.
     fn minimal_sample<T: Serialize>(sample: &T) -> serde_json_lenient::Value {
         serde_json_lenient::to_value(sample).expect("the sample serializes")
     }

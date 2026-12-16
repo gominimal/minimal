@@ -1,15 +1,8 @@
 //! The kernel ring buffer, read straight from `/dev/kmsg`.
 //!
-//! A guest bundle fetched on its own carries no kernel evidence otherwise.
-//! Kernel messages reach the host only over the `console=hvc0` stream the
-//! *host* collector captures into `boot.log`, and that file is recreated per
-//! boot and tail-capped — so the banner naming the running kernel, written
-//! first, is the first thing a long-lived VM drops. The microVM rootfs ships
-//! no `dmesg` either, which is fine: `/dev/kmsg` needs no tool, just one
-//! `read(2)` per record.
-//!
-//! Mechanics only, per this crate's split — where the capture lands and how
-//! much of it is kept are the caller's policy.
+//! A guest bundle has no other kernel evidence. The host's `boot.log` is recreated per boot and
+//! tail-capped, so a long-lived VM loses the kernel banner first. The microVM rootfs ships no
+//! `dmesg`.
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
@@ -18,30 +11,21 @@ use crate::bundle::{BundleSink, BundleWriter, scoped};
 #[cfg(target_os = "linux")]
 use crate::manifest::Redaction;
 
-/// One `read(2)` on `/dev/kmsg` returns exactly one record, and fails with
-/// `EINVAL` rather than truncating when the buffer cannot hold it whole. The
-/// kernel's own record limit is `PRINTK_MESSAGE_MAX` (2 KiB); 8 KiB leaves
-/// room for the dictionary half a record may carry.
+/// One `read(2)` on `/dev/kmsg` returns one record, and fails with `EINVAL` rather than truncating
+/// when the buffer is too small. The kernel's record limit is `PRINTK_MESSAGE_MAX` (2 KiB), and
+/// 8 KiB leaves room for the dictionary.
 #[cfg(target_os = "linux")]
 const RECORD_BUF: usize = 8 * 1024;
 
-/// Bound on records consumed in one pass. The read stops at `EAGAIN` — the end
-/// of the buffer — but a kernel logging faster than this loop drains it would
-/// never produce one, so the pass is bounded by count as well.
+/// Bound on records consumed in one pass. The read stops at `EAGAIN`, but a kernel logging faster
+/// than the loop drains would never produce one.
 #[cfg(target_os = "linux")]
 const RECORDS_MAX: usize = 64 * 1024;
 
-/// `<dest>/logs/kmsg.txt`: the tail of the kernel ring buffer, at most `cap`
-/// bytes, in the kernel's own order and format.
+/// `<dest>/logs/kmsg.txt`: the tail of the kernel ring buffer, at most `cap` bytes.
 ///
-/// Raw records, not decoded — the `priority,sequence,timestamp,flags;message`
-/// prefix is data (the sequence numbers show what the buffer dropped), and
-/// fidelity beats prettiness here for the same reason it does in
-/// [`crate::net::proc_net_tables`].
-///
-/// Absence, unreadability and capping are each recorded rather than silent: on
-/// a restricted or stripped host "no kernel evidence" is itself the finding,
-/// and a reader must be able to tell it from a collector that never ran.
+/// Records stay raw because the sequence numbers in their prefix show what the buffer dropped.
+/// Absence, unreadability and capping are each recorded in the manifest.
 pub async fn kmsg_tail<W: BundleSink>(
     w: &mut BundleWriter<W>,
     dest: &str,
@@ -57,9 +41,7 @@ pub async fn kmsg_tail<W: BundleSink>(
     #[cfg(target_os = "linux")]
     {
         use anyhow::Context as _;
-        // Up to `RECORDS_MAX` synchronous reads — off the caller's runtime, the
-        // same discipline the `/proc` walks use. `O_NONBLOCK` means no single
-        // read waits on the kernel, but the pass is still a syscall loop.
+        // Up to `RECORDS_MAX` synchronous reads, so they run off the caller's runtime.
         let read = tokio::task::spawn_blocking(move || read_kmsg(cap))
             .await
             .context("kmsg worker")?;
@@ -79,8 +61,7 @@ pub async fn kmsg_tail<W: BundleSink>(
                 );
                 Ok(())
             }
-            // Most often `EACCES`/`EPERM`: not root, or `kernel.dmesg_restrict`
-            // is set. Either way the errno is the answer, so it travels as-is.
+            // Most often `EACCES`/`EPERM`: not root, or `kernel.dmesg_restrict` is set.
             Err(e) => {
                 w.skip(path, format!("unreadable: {e}"));
                 Ok(())
@@ -89,14 +70,11 @@ pub async fn kmsg_tail<W: BundleSink>(
     }
 }
 
-/// Reads the ring buffer to its end, keeping the last `cap` bytes of it.
+/// Reads the ring buffer to its end, keeping the last `cap` bytes. Returns the bytes and whether
+/// anything older is missing.
 ///
-/// `O_NONBLOCK` is what makes "read to the end" terminate at all: without it
-/// the read that exhausts the buffer blocks until the kernel logs something
-/// new, which on the quiet wedged guest this capture exists for may be never.
-/// The end of the buffer is therefore `EAGAIN`, not EOF.
-///
-/// Returns the bytes and whether anything older than them is missing.
+/// `O_NONBLOCK` makes the read terminate: without it the read that exhausts the buffer blocks
+/// until the kernel logs again, so the end of the buffer is `EAGAIN`, not EOF.
 #[cfg(target_os = "linux")]
 fn read_kmsg(cap: u64) -> std::io::Result<(Vec<u8>, bool)> {
     use std::io::Read as _;
@@ -118,21 +96,20 @@ fn read_kmsg(cap: u64) -> std::io::Result<(Vec<u8>, bool)> {
                 break;
             }
             Ok(n) => tail.push(buf[..n].to_vec()),
-            // `EAGAIN`: the buffer is drained, which is the only end there is.
+            // `EAGAIN` is the end of the buffer.
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 drained = true;
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            // `EPIPE`: records were overwritten between reads. The file
-            // position has already advanced to the oldest surviving record, so
-            // carry on — what was lost is exactly what a tail drops anyway.
+            // `EPIPE`: records were overwritten between reads. The file position has already
+            // advanced to the oldest surviving record.
             Err(e) if e.raw_os_error() == Some(libc::EPIPE) => overwritten = true,
             Err(e) => return Err(e),
         }
     }
-    // Hitting the count bound truncates the *newest* end, the opposite of what
-    // a tail promises, so it is stated in the capture rather than inferred.
+    // Hitting the count bound truncates the newest end, the opposite of a tail, so the capture
+    // says so.
     if !drained {
         tail.push(
             format!("<kmsg: stopped after {RECORDS_MAX} records; newer messages were not read>\n")
@@ -143,11 +120,8 @@ fn read_kmsg(cap: u64) -> std::io::Result<(Vec<u8>, bool)> {
     Ok((bytes, dropped || overwritten || !drained))
 }
 
-/// A bounded tail of whole records: pushing past `cap` drops the oldest.
-///
-/// Whole records only. The cap is a size bound, not a line budget, and half a
-/// kmsg record is a corrupt line rather than a shorter one — so the newest
-/// record is kept even when it alone exceeds the cap.
+/// A bounded tail of whole records: pushing past `cap` drops the oldest. Half a kmsg record is
+/// a corrupt line, so the newest record is kept even when it alone exceeds the cap.
 #[cfg(any(target_os = "linux", test))]
 struct RecordTail {
     kept: VecDeque<Vec<u8>>,
@@ -206,8 +180,6 @@ mod tests {
         assert_eq!(tail.into_bytes(), (b"one\ntwo\n".to_vec(), false));
     }
 
-    /// A single record over the cap is kept whole: half a record is a corrupt
-    /// line, and dropping the newest message defeats the point of the capture.
     #[test]
     fn record_tail_keeps_a_record_larger_than_the_cap() {
         let mut tail = RecordTail::new(4);
@@ -218,8 +190,6 @@ mod tests {
         assert!(dropped);
     }
 
-    /// Whatever the host permits, the bundle explains itself: the buffer is
-    /// either collected or the manifest says why it is not.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn kmsg_is_either_collected_or_explained() {
