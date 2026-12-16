@@ -14,8 +14,8 @@
 //! ([`boxes::Record::host_task_attachments`]). A launch mounts an entry outside
 //! `~/` only as the record holds it ([`launch_attachments`]), and refuses the
 //! task for any other before anything is read or mounted. A daemon in a VM
-//! refuses a create that carries one ([`refuse_host_entries_in_a_vm`]). A
-//! loadout's attachments, which `min` judges against the policy too, copy host
+//! refuses a create that carries one to be mounted
+//! ([`refuse_host_entries_in_a_vm`]). A loadout's attachments, which `min` judges against the policy too, copy host
 //! files into the box at activation; they are not a live mount.
 //!
 //! A nested `run <task>` that a task's sandbox sends over its environment
