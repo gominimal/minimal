@@ -8637,6 +8637,20 @@ allow = [\"$TP_HOST_DIR\"]"
       || tp_fail "a daemon in a VM did not refuse an approved task attachment outside ~/"
     echo "task run parity e2e-p-attachment-host: refused by a daemon in a VM OK"
   fi
+  # A `deny` rule wins over the `allow` that names the same path: the run is
+  # refused with exit 3 before the create, on every lane, and writes nothing.
+  e2e_policy "[patches]
+allow = [\"$TP_HOST_DIR\"]
+deny = [\"$TP_HOST_DIR\"]"
+  rm -f "$TP_HOST_DIR/mark"
+  tp_run "$TP_DIR" e2e-p-attachment-host
+  # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
+  { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
+    && grep -qF 'The rule is in `[patches]`' "$WORK/tp.err" \
+    && grep -qF "No box was created." "$WORK/tp.err" \
+    && [ ! -e "$TP_HOST_DIR/mark" ]; } \
+    || tp_fail "a task attachment the policy denies was not refused with exit 3 before the create"
+  echo "task run parity e2e-p-attachment-host: a denied attachment outside ~/ refused OK"
   e2e_policy
   rm -rf "$TP_HOST_DIR"
   TP_HOST_DIR=""
