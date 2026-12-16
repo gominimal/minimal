@@ -1,30 +1,17 @@
 //! Raw `extern "C"` FFI declarations for libkrun.
 //!
-//! Declarations mirror `libkrun.h` exactly (`/opt/homebrew/include/libkrun.h`
-//! on Homebrew installs). They cover only the subset `minvmd` actually calls;
-//! grow the surface as new wrappers in [`super::ctx`] need it.
-//!
-//! Reference: libkrun v1.18+ (slp/krun Homebrew tap). The build script
-//! ([`crate::build`]) emits the link-search and rpath; we declare the link
-//! requirement here so it travels with the symbols themselves.
+//! The declarations mirror `libkrun.h` and cover only the subset `minvmd` calls.
 
 use std::ffi::{c_char, c_int};
 use std::io;
 
 use crate::error::VmError;
 
-/// Kernel image format for `krun_set_kernel`. Values match libkrun.h (full enum:
-/// RAW=0, ELF=1, PE_GZ=2, IMAGE_BZ2=3, IMAGE_GZ=4, IMAGE_ZSTD=5; the unused ones
-/// are omitted). minvmd targets:
-/// - aarch64 `virtio-linux` ships `Image.gz` → `PeGz`. The aarch64 loader
-///   implements only RAW and PE_GZ; PE_GZ scans for the gzip magic and
-///   decompresses. `ImageGz` (=4) is x86_64-only and returns
-///   `KernelFormatUnsupported` on aarch64.
-/// - x86_64 `virtio-linux` ships a `bzImage` → `ImageGz` (=4). A bzImage embeds
-///   the `vmlinux` ELF as a gzip member; libkrun's `ImageGz` loader scans for
-///   the gzip magic, inflates it, and ELF-loads the result. `IMAGE_BZ2` (=3) is
-///   the bzip2 variant, and `Elf` (=1) would (wrongly) hand the PE/`MZ`
-///   container straight to the ELF loader.
+/// Kernel image format for `krun_set_kernel`, with the values from libkrun.h.
+/// - aarch64 ships `Image.gz`, which needs `PeGz`. The aarch64 loader implements only RAW and
+///   PE_GZ, and `ImageGz` returns `KernelFormatUnsupported` there.
+/// - x86_64 ships a `bzImage`, which needs `ImageGz`. `Elf` would hand the PE/`MZ` container
+///   straight to the ELF loader.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KernelFormat {
@@ -34,17 +21,14 @@ pub enum KernelFormat {
     ImageGz = 4,
 }
 
-/// Disk image format for `krun_add_disk2`/`krun_add_disk3`. A squashfs or ext4
-/// image is a `Raw` block device (the filesystem lives inside it; no partition
-/// table). QCOW2=1, VMDK=2 are not used by minvmd (see spec Non-Goals).
+/// Disk image format for `krun_add_disk2`/`krun_add_disk3`. A squashfs or ext4 image is a `Raw`
+/// block device with no partition table.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiskFormat {
     Raw = 0,
 }
 
-/// Log verbosity for `krun_init_log`. Values match the `KRUN_LOG_LEVEL_*`
-/// constants in libkrun.h; higher is more verbose.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogLevel {
@@ -56,30 +40,21 @@ pub enum LogLevel {
     Trace = 5,
 }
 
-/// `KRUN_LOG_TARGET_DEFAULT`: the `target_fd` value directing `krun_init_log`
-/// at libkrun's default sink (stderr).
+/// `KRUN_LOG_TARGET_DEFAULT`: libkrun's default sink, stderr.
 pub const LOG_TARGET_DEFAULT: c_int = -1;
 
-/// `KRUN_LOG_STYLE_AUTO`: auto-detect whether the target supports terminal
-/// colour escape sequences.
+/// `KRUN_LOG_STYLE_AUTO`: detect whether the target supports colour escapes.
 pub const LOG_STYLE_AUTO: u32 = 0;
 
 /// `KRUN_LOG_OPTION_NO_ENV`: ignore `RUST_LOG` and `RUST_LOG_STYLE`, so the
 /// level passed to `krun_init_log` is the level libkrun logs at.
 pub const LOG_OPTION_NO_ENV: u32 = 1;
 
-/// Flush/sync behaviour for `krun_add_disk3`'s `sync_mode` argument.
-///
-/// Mirrors `KRUN_SYNC_{NONE,RELAXED,FULL}` in libkrun.h. **Note:** the header
-/// types this argument as `uint32_t`, a tri-state — *not* the `bool` the
-/// original spec (R1.1) described. The three modes trade durability against
-/// throughput:
-/// - [`None`][Self::None] (0) — ignore `VIRTIO_BLK_F_FLUSH`; fastest, may lose
-///   data on host crash.
-/// - [`Relaxed`][Self::Relaxed] (1) — honour flush but, on macOS, flush only the
-///   OS buffers (not the drive's). libkrun documents this as the recommended
-///   mode; on Linux it is identical to `Full`.
-/// - [`Full`][Self::Full] (2) — honour flush and force buffers to physical disk.
+/// The `sync_mode` argument of `krun_add_disk3`, `KRUN_SYNC_{NONE,RELAXED,FULL}`.
+/// - [`None`][Self::None] ignores `VIRTIO_BLK_F_FLUSH` and may lose data on host crash.
+/// - [`Relaxed`][Self::Relaxed] honours flush but on macOS flushes only the OS buffers, not the
+///   drive's. On Linux it is identical to `Full`.
+/// - [`Full`][Self::Full] honours flush and forces buffers to physical disk.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SyncMode {
@@ -116,31 +91,20 @@ pub enum SyncMode {
 #[cfg_attr(minvmd_libkrun_static, link(name = "krun", kind = "static"))]
 #[cfg_attr(not(minvmd_libkrun_static), link(name = "krun"))]
 unsafe extern "C" {
-    // ----- smoke-test bring-up surface -----
-
-    /// Create a new configuration context. Returns the ctx id (>= 0) on
-    /// success or a negative errno on failure.
+    /// Returns the ctx id (>= 0) on success or a negative errno on failure.
     pub fn krun_create_ctx() -> i32;
 
-    /// Free a previously created context. Returns 0 on success or a negative
-    /// errno on failure. Safe to call exactly once per `krun_create_ctx`.
+    /// Must be called exactly once per `krun_create_ctx`.
     pub fn krun_free_ctx(ctx_id: u32) -> i32;
 
-    /// Initialize the library's logging. Global (not per-context) and NOT
-    /// idempotent — the underlying logger can only be installed once per
-    /// process, so a second call fails. `target_fd` selects the sink
-    /// (`KRUN_LOG_TARGET_DEFAULT` = stderr); `level` is one of
-    /// `KRUN_LOG_LEVEL_*` (0=off … 5=trace); `style` is one of
-    /// `KRUN_LOG_STYLE_*`; `options` is a bitmask (`0` = defaults). Returns 0
-    /// on success or a negative errno on failure.
+    /// Global, not per-context, and not idempotent: the logger can be installed once per process,
+    /// so a second call fails.
     pub fn krun_init_log(target_fd: c_int, level: u32, style: u32, options: u32) -> i32;
 
-    /// Set the microVM's basic config: vcpu count and RAM in MiB.
     pub fn krun_set_vm_config(ctx_id: u32, num_vcpus: u8, ram_mib: u32) -> i32;
 
-    /// Set the executable path (relative to the guest root) and its argv +
-    /// envp. `argv` and `envp` must be NULL-terminated arrays of
-    /// NUL-terminated strings; `envp == NULL` means inherit the host env.
+    /// `argv` and `envp` must be NULL-terminated arrays of NUL-terminated strings. `envp == NULL`
+    /// means inherit the host env.
     pub fn krun_set_exec(
         ctx_id: u32,
         exec_path: *const c_char,
@@ -148,19 +112,14 @@ unsafe extern "C" {
         envp: *const *const c_char,
     ) -> i32;
 
-    /// Start the microVM. Consumes the configuration. On success, libkrun
-    /// takes over the process and calls `exit()` with the guest workload's
-    /// exit code — i.e. this function only returns on error.
+    /// Consumes the configuration. On success libkrun calls `exit()` with the guest workload's
+    /// exit code, so this function only returns on error.
     pub fn krun_start_enter(ctx_id: u32) -> i32;
 
-    // ----- boot surface: kernel + rootfs + vsock marker -----
-
-    /// Set the host directory to be used as the guest's root filesystem,
-    /// surfaced as virtio-fs at `/dev/root` (`KRUN_FS_ROOT_TAG`).
+    /// The directory is surfaced to the guest as virtio-fs at `/dev/root` (`KRUN_FS_ROOT_TAG`).
     pub fn krun_set_root(ctx_id: u32, root_path: *const c_char) -> i32;
 
-    /// Set the kernel image to boot. `kernel_format` is one of
-    /// `KRUN_KERNEL_FORMAT_*`. `initramfs` and `cmdline` may be NULL.
+    /// `initramfs` and `cmdline` may be NULL.
     pub fn krun_set_kernel(
         ctx_id: u32,
         kernel_path: *const c_char,
@@ -169,21 +128,14 @@ unsafe extern "C" {
         cmdline: *const c_char,
     ) -> i32;
 
-    /// Register a host UNIX socket path that the guest will be able to reach
-    /// over the given vsock port (`vhost-vsock`-style port-to-path mapping).
-    /// Used by minvmd for the `READY\n` boot marker and, once the bridge
-    /// lands, the host→guest path to minimald.
+    /// Maps a guest vsock port to a host UNIX socket path.
     pub fn krun_add_vsock_port(ctx_id: u32, port: u32, c_filepath: *const c_char) -> i32;
 
-    /// Register a host UNIX socket path with direction control.
+    /// `listen = true`: libkrun listens on the host UDS and bridges each accepted connection to a
+    /// guest process listening on `port`.
     ///
-    /// `listen = true`: libkrun listens on the host UDS and bridges each
-    /// accepted connection to a guest process listening on `port`. Used for
-    /// the host→guest minimald bridge (R3.1).
-    ///
-    /// `listen = false`: equivalent to `krun_add_vsock_port`; the host UDS
-    /// listens and the guest connects outbound. Used for the READY marker
-    /// (R2.4).
+    /// `listen = false`: equivalent to `krun_add_vsock_port`. The host UDS listens and the guest
+    /// connects outbound.
     pub fn krun_add_vsock_port2(
         ctx_id: u32,
         port: u32,
@@ -191,13 +143,8 @@ unsafe extern "C" {
         listen: bool,
     ) -> i32;
 
-    /// Redirect the implicit console output to a host file. Used by the
-    /// supervisor to capture early-boot kernel output for diagnostics.
     pub fn krun_set_console_output(ctx_id: u32, c_filepath: *const c_char) -> i32;
 
-    /// Add a disk image as a virtio-blk block device. `block_id` names the
-    /// partition; `disk_format` is one of `KRUN_DISK_FORMAT_*`. Used to back
-    /// the guest root with a squashfs/ext4 image instead of virtiofs.
     pub fn krun_add_disk2(
         ctx_id: u32,
         block_id: *const c_char,
@@ -206,11 +153,7 @@ unsafe extern "C" {
         read_only: bool,
     ) -> i32;
 
-    /// Add a disk image as a virtio-blk device with cache/sync control.
-    /// `direct_io` bypasses the host page cache; `sync_mode` is one of
-    /// `KRUN_SYNC_{NONE,RELAXED,FULL}` ([`SyncMode`]) and governs how
-    /// `VIRTIO_BLK_F_FLUSH` is honoured. Used to attach the per-VM writable
-    /// data volume (`/dev/vdb`) with a bounded crash data-loss window.
+    /// `direct_io` bypasses the host page cache. `sync_mode` is a [`SyncMode`].
     pub fn krun_add_disk3(
         ctx_id: u32,
         block_id: *const c_char,
@@ -222,15 +165,8 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-/// Translate a libkrun return code into a `Result`.
-///
-/// libkrun returns zero (or a positive id) on success and a negative errno on
-/// failure. The errno magnitude is preserved by negating into an [`io::Error`]
-/// via [`io::Error::from_raw_os_error`]; the pathological `i32::MIN` (no
-/// representable negation) falls back to `EOVERFLOW`.
-///
-/// Lives next to the FFI declarations it guards rather than on `VmError`, so
-/// the negative-errno convention stays with the bindings that produce it.
+/// libkrun returns zero or a positive id on success and a negative errno on failure. `i32::MIN`
+/// has no negation and maps to `EOVERFLOW`.
 pub(crate) fn check_backend(op: &'static str, ret: i32) -> Result<i32, VmError> {
     if ret < 0 {
         let errno = ret.checked_neg().unwrap_or(libc::EOVERFLOW);

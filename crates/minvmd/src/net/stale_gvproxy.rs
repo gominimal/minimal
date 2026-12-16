@@ -1,21 +1,13 @@
-//! Reap a gvproxy switch left behind by a crashed supervisor.
+//! Reaps a gvproxy switch left behind by a crashed supervisor.
 //!
-//! A crashed or `SIGKILL`ed `minvmd` cannot run its clean teardown: the
-//! supervisor's stop paths ([`super::GvproxySupervisor::stop`] and its `Drop`)
-//! fire only on an orderly exit, so its gvproxy, which holds no alive lock,
-//! survives with the host-side forwards still bound.
-//! Unlinking the stale switch socket ([`crate::sock::remove_stale_socket`])
-//! then lets the new gvproxy start while the leftover still holds the ports,
-//! leaving two switches silently overlapping. [`reap_stale_gvproxy`] kills
-//! the leftover first.
+//! A `SIGKILL`ed `minvmd` skips its teardown, so its gvproxy, which holds no alive lock, survives
+//! with the host-side forwards still bound. Unlinking the stale switch socket alone would let a new
+//! gvproxy start beside it, leaving two overlapping switches. [`reap_stale_gvproxy`] kills the
+//! leftover before a new one starts.
 //!
-//! The process scan reads each process's exact argv: `/proc/<pid>/cmdline`
-//! on Linux, `sysctl(KERN_PROCARGS2)` on macOS. A match needs both anchors
-//! as whole argv tokens: argv\[0\] is the gvproxy binary path, and the token
-//! after `-listen` is `unix://<this VM's switch socket>`. Those are exactly
-//! the tokens [`super::GvproxyConfig::argv`] and its spawn hand gvproxy, so
-//! another VM's switch (another socket), another checkout's (another binary)
-//! or a path that merely shares a prefix never match.
+//! A process matches only when argv\[0\] is the gvproxy binary path and the token after `-listen`
+//! is `unix://<this VM's switch socket>`, both as whole argv tokens. Another VM's switch, another
+//! checkout's binary and a path that merely shares a prefix never match.
 
 #![cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 
@@ -28,31 +20,24 @@ const STALE_GONE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Reap a leftover gvproxy of this VM before a fresh one is spawned.
 ///
-/// The caller holds this VM's alive lock, so no other supervisor of this VM
-/// is live and any process matching both anchors is a dead supervisor's
-/// leftover. A match whose parent is a live `minvmd` breaks that invariant:
-/// the start fails closed with an error instead of spawning a duplicate
-/// switch, and nothing is killed. This process and its parent are never
-/// candidates.
+/// The caller holds this VM's alive lock, so any process matching both anchors is a dead
+/// supervisor's leftover. A match whose parent is a live `minvmd` breaks that invariant: the start
+/// fails with an error and nothing is killed. This process and its parent are never candidates.
 ///
-/// Each kill re-verifies the argv against the pid it signals. On Linux the
-/// signal goes through a pidfd opened before that check, so it cannot land on
-/// a recycled pid. On macOS, which has no pidfd, the re-check runs immediately
-/// before `kill(2)`. The residual window is that one syscall gap, and a pid
-/// would have to be freed and reused inside it.
+/// Each kill re-verifies the argv against the pid it signals. Linux signals through a pidfd opened
+/// before the check, so the signal cannot land on a recycled pid. macOS has no pidfd, so the
+/// re-check runs just before `kill(2)` and a pid freed and reused inside that gap would be hit.
 ///
-/// The wait for the leftovers to go is bounded to [`STALE_GONE_TIMEOUT`] in
-/// total. It blocks the calling thread, which is the synchronous supervisor
-/// thread and never a tokio worker. Apart from the live-owner error, the reap
-/// is best-effort: a leftover that cannot be signalled or outlives the wait
-/// is warned about and never fails the boot.
+/// The wait for the leftovers to go is bounded by [`STALE_GONE_TIMEOUT`] and blocks the calling
+/// thread, which is the synchronous supervisor thread and never a tokio worker. Apart from the
+/// live-owner error, a leftover that cannot be signalled or outlives the wait is warned about and
+/// never fails the boot.
 pub(crate) fn reap_stale_gvproxy(binary: &Path, switch_sock: &Path) -> anyhow::Result<()> {
     reap_with(&HostProcesses, binary, switch_sock)
 }
 
-/// The process lookups the reap decides on: the scan and the parent lookup.
-/// A seam so a test can stage a live-minvmd-owned match without a real
-/// `minvmd` parent process.
+/// The process lookups the reap decides on. A seam so a test can stage a live-minvmd-owned match
+/// without a real `minvmd` parent.
 trait ProcessLookup {
     fn all_pids(&self) -> Vec<u32>;
     fn argv(&self, pid: u32) -> Option<Vec<Vec<u8>>>;
@@ -78,10 +63,8 @@ fn reap_with(procs: &impl ProcessLookup, binary: &Path, switch_sock: &Path) -> a
     let me = std::process::id();
     // SAFETY: getppid(2) takes no arguments and cannot fail.
     let my_parent = unsafe { libc::getppid() } as u32;
-    // Collect the candidates first, then signal each after a fresh check.
-    // A pid whose argv cannot be read is skipped, not retried: a real
-    // leftover is long past its exec and reads stably. The skipped pids are
-    // logged, so a leftover ever skipped this way leaves a trace.
+    // A pid whose argv cannot be read is skipped, not retried: a real leftover is long past its
+    // exec and reads stably.
     let mut unreadable = Vec::new();
     let candidates: Vec<u32> = procs
         .all_pids()
@@ -102,9 +85,8 @@ fn reap_with(procs: &impl ProcessLookup, binary: &Path, switch_sock: &Path) -> a
             "stale gvproxy scan skipped processes whose argv could not be read"
         );
     }
-    // Fail closed before killing anything: a live minvmd owning this VM's
-    // switch means the alive-lock invariant is broken, and spawning would
-    // bind a second switch beside it.
+    // Fail closed before killing anything: a live minvmd owning this VM's switch means the
+    // alive-lock invariant is broken, and spawning would bind a second switch beside it.
     for &pid in &candidates {
         if let Some(parent) = procs
             .ppid(pid)
@@ -183,7 +165,6 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
     let argc = usize::try_from(argc).ok()?;
     let rest = &buf[4..];
-    // Skip the exec path, then the NUL padding after it.
     let path_end = rest.iter().position(|&b| b == 0)?;
     let mut rest = &rest[path_end..];
     let first_arg = rest.iter().position(|&b| b != 0)?;
@@ -197,7 +178,6 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     (!argv.is_empty()).then_some(argv)
 }
 
-/// The `/proc`-and-pidfd half of the reap.
 #[cfg(target_os = "linux")]
 mod os {
     use std::io;
@@ -217,7 +197,6 @@ mod os {
         }
     }
 
-    /// Every numeric `/proc` entry.
     pub(super) fn all_pids() -> Vec<u32> {
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
@@ -228,13 +207,12 @@ mod os {
             .collect()
     }
 
-    /// The exact argv of `pid`, from `/proc/<pid>/cmdline`.
     pub(super) fn argv(pid: u32) -> Option<Vec<Vec<u8>>> {
         super::split_nul_argv(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?)
     }
 
-    /// The parent pid of `pid`, from `/proc/<pid>/stat`. The fields follow
-    /// the last `)`, since comm can embed spaces or parentheses.
+    /// The parent pid of `pid`, from `/proc/<pid>/stat`. The fields follow the last `)`, since comm
+    /// can embed spaces or parentheses.
     pub(super) fn ppid(pid: u32) -> Option<u32> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let (_, rest) = stat.rsplit_once(')')?;
@@ -242,10 +220,9 @@ mod os {
         rest.split_whitespace().nth(1)?.parse().ok()
     }
 
-    /// Pin `pid` with a pidfd, re-check its argv, and SIGKILL it through the
-    /// pidfd. If the pid exited and was reused before the pidfd opened, the
-    /// re-check sees the new argv and nothing is signalled. If it exits after
-    /// the pidfd opened, the signal gets `ESRCH` and lands on nothing.
+    /// Pin `pid` with a pidfd, re-check its argv, and SIGKILL it through the pidfd. A pid reused
+    /// before the pidfd opened fails the re-check, and an exit after it makes the signal fail with
+    /// `ESRCH`.
     pub(super) fn kill_if_still_stale(pid: u32, binary: &Path, sock: &Path) -> Option<Victim> {
         // SAFETY: pidfd_open(2) takes a pid and flags=0, touches no memory and
         // returns an fd or -1.
@@ -316,7 +293,6 @@ mod os {
     }
 }
 
-/// The libproc-and-sysctl half of the reap.
 #[cfg(target_os = "macos")]
 mod os {
     use std::io;
@@ -338,7 +314,6 @@ mod os {
         }
     }
 
-    /// Every pid on the host, from `proc_listallpids`.
     pub(super) fn all_pids() -> Vec<u32> {
         // SAFETY: a null buffer asks only for the current count.
         let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -429,14 +404,12 @@ mod os {
         }
     }
 
-    /// The parent pid of `pid`.
     pub(super) fn ppid(pid: u32) -> Option<u32> {
         bsdinfo(pid).ok().map(|info| info.pbi_ppid)
     }
 
-    /// Re-check `pid`'s argv and SIGKILL it immediately after. macOS has no
-    /// pidfd: the residual pid-reuse window is the gap between these two
-    /// syscalls (see [`super::reap_stale_gvproxy`]).
+    /// Re-check `pid`'s argv and SIGKILL it immediately after. macOS has no pidfd, so a pid reused
+    /// in the gap between the two syscalls would be hit.
     pub(super) fn kill_if_still_stale(pid: u32, binary: &Path, sock: &Path) -> Option<Victim> {
         if !argv(pid).is_some_and(|a| super::argv_is_stale_gvproxy(&a, binary, sock)) {
             return None;
@@ -453,10 +426,9 @@ mod os {
         Some(Victim { pid })
     }
 
-    /// Whether `pid` has exited: `kill(pid, 0)` fails, or it is a zombie,
-    /// whose sockets and ports were released when it exited. `kill(pid, 0)`
-    /// still succeeds on a zombie while `proc_pidinfo` answers `ESRCH`, so
-    /// that pair (or an `SZOMB` status) is the zombie test.
+    /// Whether `pid` has exited, counting a zombie, whose sockets and ports were released at exit.
+    /// `kill(pid, 0)` still succeeds on a zombie while `proc_pidinfo` answers `ESRCH`, so that pair
+    /// (or an `SZOMB` status) is the zombie test.
     fn is_gone(pid: u32) -> bool {
         let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
             return true;
@@ -471,8 +443,6 @@ mod os {
         }
     }
 
-    /// Wait, polling, until `victim` has exited or `deadline` passes. `true`
-    /// when gone.
     pub(super) fn wait_gone(victim: &Victim, deadline: Instant) -> bool {
         loop {
             if is_gone(victim.pid) {
@@ -628,11 +598,9 @@ mod tests {
         );
     }
 
-    /// A stand-in gvproxy whose argv is the one the real spawn hands gvproxy:
-    /// argv[0] is `binary` (via `arg0`; the file need not exist) and the
-    /// `-listen unix://<sock>` pair is present as separate tokens. `/bin/sh`
-    /// keeps argv[0] as given on both Linux and macOS, and the loop keeps it
-    /// alive until signalled, whatever arguments follow the script.
+    /// A stand-in gvproxy with the argv the real spawn uses: argv[0] is `binary` (via `arg0`, the
+    /// file need not exist) and `-listen unix://<sock>` are separate tokens. `/bin/sh` keeps
+    /// argv[0] as given on Linux and macOS, and the loop stays alive until signalled.
     fn spawn_stand_in(binary: &Path, sock: &Path) -> Child {
         Command::new("/bin/sh")
             .arg0(binary)
@@ -678,15 +646,10 @@ mod tests {
 
         reap_stale_gvproxy(&binary, &sock).expect("reap");
 
-        // The reap returns once the leftover is gone (a zombie, here, since
-        // this test is its parent), so the exit is reapable without a wait.
-        // A stand-in spawned moments earlier may not have finished its exec,
-        // though: macOS's /bin/sh re-execs a shell, and while that exec is in
-        // flight the stand-in's argv (KERN_PROCARGS2) is unreadable or still
-        // the parent's, so a scan in that window skips it and the reap still
-        // returns Ok. While the leftover lives, the reap runs again; it is
-        // idempotent, since a killed leftover is a zombie the scan no longer
-        // matches.
+        // The reap returns once the leftover is a zombie, since this test is its parent. A
+        // stand-in whose exec is still in flight (macOS's /bin/sh re-execs a shell) has an
+        // unreadable or the parent's argv, so a scan then skips it. The reap is idempotent, so it
+        // repeats while the leftover lives.
         let by = Instant::now() + Duration::from_secs(5);
         let status = loop {
             if let Some(status) = child.try_wait().expect("try_wait stand-in") {
@@ -720,10 +683,8 @@ mod tests {
 
         reap_stale_gvproxy(&binary, &sock).expect("reap");
 
-        // The reap returns once the leftover is gone (a zombie, since this
-        // test is its parent). The leftover is re-reaped while it lives, as
-        // in `reap_kills_this_vms_leftover`; the other stand-ins can never
-        // match this VM's tokens, so the repeats cannot touch them.
+        // The leftover is re-reaped while it lives, as in `reap_kills_this_vms_leftover`. The other
+        // stand-ins never match this VM's tokens, so the repeats cannot touch them.
         let by = Instant::now() + Duration::from_secs(5);
         let status = loop {
             if let Some(status) = ours.try_wait().expect("try_wait ours") {
