@@ -68,17 +68,22 @@ pub(crate) fn refuse_attachments_outside_home(
 
 /// Refuses a create that carries `held`, task attachment entries outside
 /// `~/`, on a daemon that runs in a VM (`in_microvm`, the daemon's own
-/// [`crate::server::Config::in_microvm`]). Each names a path on the machine
-/// `min` runs on, and in a guest the same path names something else.
+/// [`crate::server::Config::in_microvm`]), when one of them is to be mounted.
+/// Each names a path on the machine `min` runs on, and in a guest the same
+/// path names something else. An entry the policy ignored is left out of the
+/// box ([`launch_attachments`]), so it needs no path of either machine.
 ///
 /// # Errors
 ///
-/// The refusal text, naming the first entry.
+/// The refusal text, naming the first entry to be mounted.
 pub(crate) fn refuse_host_entries_in_a_vm(
     in_microvm: bool,
     held: &[boxes::HostTaskAttachment],
 ) -> Result<(), String> {
-    match held.first() {
+    let mounted = held
+        .iter()
+        .find(|entry| entry.decision != boxes::HostTaskAttachmentDecision::Ignored);
+    match mounted {
         Some(entry) if in_microvm => Err(format!(
             "the task's attachment `{entry}` is not under `~/`: it names a path on the machine \
              `min` runs on, and this box runs in a VM, which does not see that path. Only a box \
@@ -251,6 +256,33 @@ mod tests {
         );
         assert!(refuse_host_entries_in_a_vm(false, &held).is_ok());
         assert!(refuse_host_entries_in_a_vm(true, &[]).is_ok());
+    }
+
+    /// An entry the policy ignored is left out of the box, so a VM's daemon
+    /// admits a create whose every entry outside `~/` is ignored. Beside an
+    /// entry to be mounted, the refusal names that entry.
+    #[test]
+    fn a_daemon_in_a_vm_admits_a_create_whose_host_entries_are_all_ignored() {
+        use boxes::HostTaskAttachmentDecision as Decision;
+        let held = |path: &str, decision: Decision| boxes::HostTaskAttachment {
+            path: path.to_string(),
+            file: false,
+            decision,
+        };
+        let ignored = [held("/work/ignored", Decision::Ignored)];
+        assert!(refuse_host_entries_in_a_vm(true, &ignored).is_ok());
+
+        for decision in [Decision::ReadOnly, Decision::ReadWrite] {
+            let mixed = [
+                held("/work/ignored", Decision::Ignored),
+                held("/work/build-cache", decision),
+            ];
+            let refused = refuse_host_entries_in_a_vm(true, &mixed).unwrap_err();
+            assert!(
+                refused.contains("`/work/build-cache`") && !refused.contains("/work/ignored"),
+                "{decision:?}: {refused}"
+            );
+        }
     }
 
     fn attachments(dirs: &[&str], files: &[&str]) -> mfile::EnvAttachments {
