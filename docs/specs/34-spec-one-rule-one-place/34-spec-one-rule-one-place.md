@@ -44,18 +44,25 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
 
 ### The same network rules on every host
 
-- **ORP-001** WHILE a box runs with an address of its own, IF it opens a connection to a link-local address, to a loopback address, or to an address in `100.64.0.0/10` outside its box network THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
+- **ORP-001** WHILE a box runs with an address of its own, IF a connection that leaves the box goes to an IPv4 link-local address, to an IPv4 loopback address, or to an address in `100.64.0.0/10` outside its box network THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
   tier:     T3
   verify:   cargo nextest run -p minimald own_address_box_never_reaches_always_refused_ranges
   verify:   cargo nextest run -p minvmd own_address_box_never_reaches_always_refused_ranges_outside_vm
   property: for every box rule set and every IPv4 destination in the always-refused ranges that is not one of the openings of ORP-003, the decision is to refuse
   proof:    crates/netcore/src/row.rs#theorem_always_refused_is_never_admitted
-  <!-- S1/AC1; unwanted; the same ranges as NET-067, applied to a connection opened by address; link-local and loopback are proved today, and the theorem adds the shared range -->
+  <!-- S1/AC1; unwanted; the same ranges as NET-067, applied to a connection opened by address; link-local and loopback are proved today, and the theorem adds the shared range; a connection to the box's own localhost never leaves the box -->
+  - WHILE a box runs with an address of its own, IF an IPv6 packet leaves the box THEN THE SYSTEM SHALL refuse it, whatever its destination.
+    tier:   T0
+    verify: cargo nextest run -p minimald own_address_box_sends_no_ipv6
+    verify: cargo nextest run -p minvmd own_address_box_sends_no_ipv6_outside_vm
 
-- **ORP-002** WHERE the host decides for each box, WHILE a box shares the host's address, IF it opens a connection to a link-local address or to an address in `100.64.0.0/10` outside the host's box network THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
+- **ORP-002** WHERE the host decides for each box, WHILE a box shares the host's address, IF it opens a connection to an IPv4 or IPv6 link-local address, to an address in `100.64.0.0/10` outside the host's box network, or to the IPv6 metadata address of a cloud provider THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
   tier:     T0
   verify:   cargo nextest run -p minimald host_address_box_never_reaches_link_local_or_shared_range
   <!-- S1/AC1; unwanted; the classifier of NET-079 decides it on a native host -->
+  - THE SYSTEM SHALL treat fd00:ec2::254, fd20:ce::254 and fd00:c1::a9fe:a9fe as the IPv6 metadata addresses of this requirement.
+    tier:   T0
+    verify: cargo nextest run -p minimald ipv6_metadata_addresses_are_refused
   - WHERE the host decides for each box, WHEN a box that shares the host's address sends a DNS query to a DNS server the host itself is configured to use THE SYSTEM SHALL admit the query on the DNS port, wherever that server's address is, unless the box is declared deny-all.
     tier:   T0
     verify: cargo nextest run -p minimald host_address_box_reaches_the_hosts_dns_server
@@ -102,11 +109,11 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
   verify:   cargo nextest run -p minvmd refusal_reason_names_match_the_table_outside_vm
   <!-- S2/AC3; event-driven -->
 
-- **ORP-009** WHEN a box looks up a name that its allow list holds in the `xn--` form THE SYSTEM SHALL answer the lookup and admit the box's connection to the answered address.
+- **ORP-009** WHEN a box looks up a name that its allow list holds in the `xn--` form THE SYSTEM SHALL answer the lookup, and admit the box's connection to the answered address unless ORP-001, ORP-002 or another rule of the box refuses that address.
   tier:     T0
   verify:   cargo nextest run -p minimald allowed_xn_name_resolves_and_connects
   verify:   cargo nextest run -p minvmd allowed_xn_name_resolves_and_connects_outside_vm
-  <!-- S3/AC1; event-driven; the first slice -->
+  <!-- S3/AC1; event-driven; the first slice; gominimal/minimal#3942 -->
 
 - **ORP-010** IF a box with an allow list looks up a name with non-ASCII letters that the list does not hold THEN THE SYSTEM SHALL refuse the lookup and log the name in its `xn--` form.
   tier:     T0
@@ -141,9 +148,12 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
   tier:     T0
   verify:   cargo nextest run -p minimald decision_comparison_lists_each_difference
   <!-- S5/AC1; event-driven; generated connections and recorded test traffic only -->
-  - IF a listed difference is not one that ORP-001 to ORP-013 state THEN THE SYSTEM SHALL fail the comparison test.
+  - IF a listed difference matches no entry of the list of expected differences kept with the test THEN THE SYSTEM SHALL fail the comparison test.
     tier:   T0
     verify: cargo nextest run -p minimald decision_comparison_fails_on_an_unnamed_difference
+  - THE SYSTEM SHALL state in each entry of that list the connections it covers, both answers, and the one requirement of this document that gives the new answer.
+    tier:   T0
+    verify: cargo nextest run -p minimald expected_differences_each_name_one_requirement
 
 - **ORP-016** THE SYSTEM SHALL release no program that contains the comparison.
   tier:     T0
@@ -202,7 +212,10 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
 - **ORP-026** IF the daemon's networking, in-box helper, audit or hook part joins the daemon's largest import cycle THEN THE SYSTEM SHALL fail the CI check and name the part.
   tier:     T0
   verify:   bash scripts/metrics_test.sh named_parts_stay_outside_the_largest_cycle
-  <!-- S9/AC1; unwanted -->
+  <!-- S9/AC1 and the story; unwanted -->
+  - IF the daemon's networking part imports, outside its tests, a part of the daemon that creates, runs or ends boxes THEN THE SYSTEM SHALL fail the CI check and name both parts.
+    tier:   T0
+    verify: bash scripts/metrics_test.sh networking_imports_no_box_running_part
 
 - **ORP-027** THE SYSTEM SHALL pass the tests of the network rules on a machine that can start no box.
   tier:     T0
@@ -248,13 +261,10 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
   verify:   cargo nextest run -p minimald in_box_commands_answer_alike_in_every_box
   <!-- S14/AC2; event-driven -->
 
-- **ORP-035** THE SYSTEM SHALL use one implementation for each of these: control of the network switch, line-by-line JSON over a socket, reading the host's table of open sockets, HTTP parsing in the hostname proxy, safe replacement of a file, the daemon's access to its box store, and the table of boxes that the credential proxy reads.
+- **ORP-035** THE SYSTEM SHALL use one implementation for each of these, unless the list that the check reads states why two are kept: control of the network switch, line-by-line JSON over a socket, reading the host's table of open sockets, HTTP parsing in the hostname proxy, safe replacement of a file, the daemon's access to its box store, and the table of boxes that the credential proxy reads.
   tier:     T0
   verify:   bash scripts/metrics_test.sh listed_internals_have_one_implementation
   <!-- S14/AC3; ubiquitous -->
-  - WHERE two implementations of a listed item are kept THE SYSTEM SHALL state the reason beside the item in the list that the check reads.
-    tier:   T0
-    verify: bash scripts/metrics_test.sh a_kept_copy_states_its_reason
 
 - **ORP-036** THE SYSTEM SHALL read each box record that release 0.8.0 wrote, and keep the encoding of each message between the command line and the daemon that no requirement of a merged spec changes.
   tier:     T0
@@ -266,9 +276,9 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
 
 - Removal of the two commands that use a remote build server: they stay, because a remote build server is in use.
 - New verified decisions for starting a box, for its lifetime and for credential use: gominimal/inbox#1336.
-- Converting a name written in its own alphabet on an allow list: a later change to the allow list, if users ask. The list takes the `xn--` form.
+- Converting a name written in its own alphabet on an allow list: not planned. The list takes the `xn--` form, as today.
 - A mesh between hosts: the architecture of record plans it. This document removes only the code that no default build uses.
-- A review of the sandbox: not analysed yet, and it needs an issue of its own.
+- A search for duplicated rules in the sandbox code: gominimal/inbox#1407.
 - Merging the checks that look alike and have different jobs: the check inside the VM and the one outside it, the box check in the client and the one in the daemon, and the two list formats that older clients read. They stay.
 
 ## Design reasoning
@@ -278,6 +288,8 @@ One document links the existing specs, rather than editing each of them. The con
 The always-refused addresses cover boxes that share the host's address as well as boxes with their own. Covering only boxes with their own address was the simpler choice. It was rejected because the two kinds of box would then differ on addresses that neither needs. Loopback is the exception, because for a box that shares the host's address it is the host's own loopback and ordinary local use depends on it.
 
 A box that shares the host's address keeps the host's DNS server, on the DNS port, because some cloud machines place that server at a link-local address. It does not keep the rest of the shared range, so it cannot reach peers of a private network that uses that range, such as Tailscale. Keeping the whole range was rejected because the two kinds of box would differ.
+
+A box with an address of its own has no IPv6 path, so it is refused all IPv6. A box that shares the host's address can use the host's IPv6. It is therefore refused IPv6 link-local addresses and the IPv6 metadata addresses that three cloud providers document. Refusing the whole private IPv6 range was not chosen, because private networks use it.
 
 On a native host where `min finalize-install` has not run, a box that shares the host's address starts as it does today, and the existing note prints only when the box declares network rules. A note at every start was rejected because it would repeat until the command is run. Refusing the start was rejected because it breaks existing users and the architecture already rules against it.
 
@@ -303,7 +315,7 @@ ORP-001 and ORP-011 carry a full proof. A check up to a bound and named examples
 
 - **Invariant:** THE SYSTEM SHALL admit no connection from a box with an address of its own to an always-refused address, apart from the openings of ORP-003.
   checked by: ORP-001, ORP-003, ORP-004
-- **Invariant:** WHERE the host decides for each box THE SYSTEM SHALL admit no connection from a box that shares the host's address to a link-local or shared-range address, apart from the openings of ORP-002 and ORP-003.
+- **Invariant:** WHERE the host decides for each box THE SYSTEM SHALL admit no connection from a box that shares the host's address to an address that ORP-002 names, apart from the openings of ORP-002 and ORP-003.
   checked by: ORP-002, ORP-003
 - **Invariant:** WHERE the host is VM-backed THE SYSTEM SHALL keep a refusal in force when a process with root inside the VM bypasses the check there.
   checked by: ORP-014
