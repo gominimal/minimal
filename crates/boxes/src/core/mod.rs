@@ -1,6 +1,7 @@
 pub mod bep;
 pub mod compose;
 pub mod decision;
+pub mod dns_name;
 pub mod egress;
 pub mod enumerate;
 pub mod expansion;
