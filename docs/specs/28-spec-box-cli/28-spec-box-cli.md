@@ -630,6 +630,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF, after a command checked a declared entry and before the box is created, `minimal.toml` stops declaring that entry or gives it another `pty_enabled` or `lifetime`, THEN THE SYSTEM SHALL fail and create nothing. The refusal SHALL name the entry and say that it changed.
     tier:   T0
     verify: cargo nextest run -p minimal an_entry_that_changed_after_its_check_is_refused
+    verify: cargo nextest run -p minimal an_entry_that_changed_only_for_the_variable_filter_is_refused
     <!-- unwanted; the checks of a run and of a start hold only for the settings they read. A run of an entry that becomes `until_stopped` would leave a box that nothing ends, and a removed entry would give the box the settings of another one. The rule compares settings, so it holds for every command -->
   - IF an entry with a terminal declares `args` with no `default` THEN THE SYSTEM SHALL refuse its start with exit 3, say that a start passes no arguments, and name the `default` to set.
     tier:   T0

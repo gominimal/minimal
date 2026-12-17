@@ -6246,7 +6246,7 @@ pub(crate) fn put_box_entry(
         create.entry_args,
     )?;
     if let Some(checked) = create.entry_io {
-        refuse_changed_entry(request, create.dir, create.entry, checked)?;
+        refuse_changed_entry(request, create.dir, create.entry, checked, io)?;
     }
     if let Some(hooks) = spec_hooks {
         put_spec_hooks(request, hooks)?;
@@ -6261,7 +6261,9 @@ pub(crate) fn put_box_entry(
 
 /// Refuses the create of the declared `entry` whose `minimal.toml` changed
 /// after the caller checked it: the file is gone, it no longer declares the
-/// entry, or the spec on `request` has settings other than `checked`.
+/// entry, or the spec on `request` has settings other than `checked`. The
+/// entry sent leaves variables out by `filtered`, the settings read for it,
+/// so those must be `checked` too.
 /// Called after the spec is built, so a change during the build is seen.
 ///
 /// # Errors
@@ -6272,6 +6274,7 @@ fn refuse_changed_entry(
     dir: &camino::Utf8Path,
     entry: Option<&str>,
     checked: SpecIo,
+    filtered: SpecIo,
 ) -> anyhow::Result<()> {
     let Some(bytes) = project_file_bytes(dir)? else {
         return Err(crate::task::ProjectFileNotFound {
@@ -6286,7 +6289,7 @@ fn refuse_changed_entry(
         .map_err(|error| ProjectFileInvalid { error })?
         .iter()
         .any(|found| entry == Some(found.name.as_str()));
-    if declared && request_spec_io(request)? == checked {
+    if declared && filtered == checked && request_spec_io(request)? == checked {
         return Ok(());
     }
     anyhow::bail!(
@@ -9455,6 +9458,56 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// The entry sent leaves variables out by the settings read before the
+    /// spec is built. Settings that differ from the checked ones at that
+    /// read alone are refused too. Two directories stand for the two reads.
+    #[test]
+    fn an_entry_that_changed_only_for_the_variable_filter_is_refused() {
+        const CHECKED: &str = "[boxes.build]\nexec = [\"make\"]\nenv_vars = { OWN = \"mine\" }\n";
+        let filtered_from = tempfile::tempdir().unwrap();
+        let built_from = tempfile::tempdir().unwrap();
+        std::fs::write(
+            filtered_from.path().join(mfile::MFILE_NAME),
+            format!("{CHECKED}pty_enabled = true\n"),
+        )
+        .unwrap();
+        std::fs::write(built_from.path().join(mfile::MFILE_NAME), CHECKED).unwrap();
+        let root = camino::Utf8Path::from_path(filtered_from.path()).unwrap();
+        let dir = camino::Utf8Path::from_path(built_from.path()).unwrap();
+        let checked = entry_spec_io(dir, Some("build")).unwrap();
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        let error = put_box_entry(
+            &mut request,
+            &mut boxes::wire::request::WireContribution::default(),
+            &BoxEntryCreate {
+                dir,
+                project_root: root,
+                entry: Some("build"),
+                entry_io: Some(checked),
+                entry_args: &[],
+                box_name: None,
+                selected: &SelectedLoadouts::default(),
+                global: None,
+            },
+        )
+        .expect_err("the filter read another terminal setting");
+        assert_eq!(
+            request_spec_io(&request).unwrap(),
+            checked,
+            "the spec itself has the checked settings"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Cannot create the box: the entry build in minimal.toml changed while the box was \
+             being created. No box was created. Run the command again."
+        );
     }
 
     /// The stored command of a task is the one its run checked: its strings
