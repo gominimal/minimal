@@ -93,10 +93,10 @@ The installer ends on a short summary of what it did. To see each file it
 installed and where it keeps its install record, give it `-v`. `--help`
 lists every option.
 
-An upgrade from 0.8 needs only the install command. 0.8 read some older
-spellings with a hint: `[session]`, `[params]`, `vars`, `vars_lenient` and
-`profile`. 0.9 refuses each of them with exit code 3, and the error names the
-change to make.
+An upgrade from 0.8 needs only the install command. 0.8 read the older
+spellings `[session]`, `[params]`, `vars` and `vars_lenient` with a hint, and
+warned about `profile`. 0.9 refuses each of them with exit code 3, and the
+error names the change to make.
 [Legacy tables](../reference/minimal-dot-toml.md#legacy) lists them.
 
 To upgrade a 0.7 install, read [Upgrade from 0.7](./upgrade-from-0-7.md)

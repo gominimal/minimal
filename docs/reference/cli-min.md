@@ -366,7 +366,7 @@ The command refuses these starts before it creates a box:
 | Without `ENTRY`: several session entries, and none of them is named `default` | 2 |
 | Without `ENTRY`: no session entry, and an entry of another type is named `default` | 2 |
 | The entry's `pty_enabled` is not `true`. The refusal names the setting and its table, and the entry's action key, such as `exec` or `bash`, when it sets one. It names `min box run <entry>` where that fits. An entry with `pty_enabled = true` that sets an action key starts: its box runs that command on its terminal in place of the login shell | 2 |
-| The last table that sets `pty_enabled`, flat or under `[io]`, among the tables the entry takes its settings from, sets it to `false`. A session always has a terminal. The refusal names the key, the table and the entry's built-in type, as [`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says | 3 |
+| A table that the entry takes its settings from sets `pty_enabled = false`, and it is the last table that sets that spelling. The flat key and the key under `[io]` are checked one by one before the tables merge, so a `false` under `[defaults.session.io]` refuses the start even when `[sessions.dev]` sets a flat `true`. A session always has a terminal. The refusal names the key, the table and the entry's built-in type, as [`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says | 3 |
 | An entry in `minimal.toml` has a type that does not resolve to a built-in type. A type does not resolve when it is neither built in nor in `[box_types]`, or when its `extends` chain forms a cycle or names a type that does not exist. A `[box_types]` type that does not resolve also refuses the start of an entry of any other `[box_types]` type. The refusal names the entry or the type and says why. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 3 |
 | No terminal, and no `--detach` | 2 |
 | `--no-loadouts` and `--loadout` together | 2 |
@@ -633,10 +633,13 @@ login shell. The command refuses any other entry with exit code 2 before it
 creates a box. The refusal names the setting
 and the table that sets it. When the entry's type allows only
 `pty_enabled = false`, as `task` does, the refusal names that type instead.
-When the `pty_enabled` that the entry ends with is the value its built-in type
-excludes, such as `true` on a `task` entry, or is not a boolean, the command
-fails with exit code 3 instead, as
-[`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says.
+When `pty_enabled` has the value that the entry's built-in type excludes, such
+as `true` on a `task` entry, the command fails with exit code 3 instead, as
+[`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says. Minimal checks the
+flat key and the key under `[io]` one by one, before the tables merge. For
+each, the last table that sets it to true or false decides. A `pty_enabled`
+that is not a boolean also fails with exit code 3, unless a later table
+replaces it.
 Where `min box run <entry>` fits the entry, the refusal names that command.
 A `[boxes.<name>]` entry without `type` has the type `box`. That type adds
 one default, `loadout_mode = "open"`, so the entry's own keys and the
@@ -689,14 +692,16 @@ min box run [OPTIONS] <ENTRY> [ARGS]...
 Creates a box from an entry of the project, runs it without a terminal, and
 exits with its exit code. The entry sets an action key, such as `exec` or
 `bash`, its `pty_enabled` is `false`, and its `lifetime` is `until_complete`.
-The command refuses any other entry before it creates a box. When the
-`pty_enabled` that the entry ends with is the value its built-in type
-excludes, such as `false` on a `session` entry, or is not a boolean, the
-command fails with exit code 3, as
-[`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says. It refuses every
-other entry that does not fit with exit code 2. That refusal names the setting
-and the table that sets it. For an entry that `min box start` fits, it names
-that command. A `[boxes.<name>]` entry without `type` runs when it sets an
+The command refuses any other entry before it creates a box. When
+`pty_enabled` has the value that the entry's built-in type excludes, such as
+`false` on a `session` entry, the command fails with exit code 3, as
+[`pty_enabled`](./minimal-dot-toml.md#pty_enabled) says. Minimal checks the
+flat key and the key under `[io]` one by one, before the tables merge. For
+each, the last table that sets it to true or false decides. A `pty_enabled`
+that is not a boolean also fails with exit code 3, unless a later table
+replaces it. The command refuses every other entry that does not fit with exit
+code 2. That refusal names the setting and the table that sets it. For an
+entry that `min box start` fits, it names that command. A `[boxes.<name>]` entry without `type` runs when it sets an
 action key. The command's stdin, stdout and stderr are the box's. The box
 takes the name given with `--name`, else the entry's `[box] name`. Without
 either, the host names the box `<project>-<ENTRY>`, and adds `-<n>` when a box

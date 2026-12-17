@@ -526,13 +526,15 @@ terminal, and a task never has one. An entry whose type is `session`, or a
 type that extends `session`, can set only `pty_enabled = true`. An entry
 whose type is `task`, or a type that extends `task`, can set only
 `pty_enabled = false`. The other value fails with exit code 3, whether the
-table writes the key flat or under `[io]`. The error names the key, the
-table that set it and the entry's built-in type. `min box spec <name>`
-refuses the entry with the same error. An entry of the type `box` can set
+table writes the key flat or under `[io]`. Minimal checks the flat key and the
+key under `[io]` one by one, before the tables merge, and the last table that
+sets each to true or false decides. The error names the key, the table that
+set it and the entry's built-in type. `min box spec <name>` refuses
+the entry with the same error. An entry of the type `box` can set
 either value. An entry of the type `box` that does not set it has
 `pty_enabled = false`. A start needs `true`, and a run needs `false`. A
-`pty_enabled` that is not a boolean fails with exit code 3, and the error
-names the key.
+`pty_enabled` that is not a boolean fails with exit code 3, unless a later
+table replaces it, and the error names the key.
 
 #### `timeout` - How long a box runs {#timeout}
 

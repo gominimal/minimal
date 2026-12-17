@@ -126,7 +126,8 @@ reach this check. A service manager that starts the daemon with
 `LimitNOFILE=infinity` gives it a hard limit near 2^30.
 
 The box's first process exits with status 127 and writes this line to
-stderr. `<message>` is the C library's text for `EOVERFLOW`:
+stderr. For a box that `min box run` or `min task run` starts, the status is
+125 in place of 127. `<message>` is the C library's text for `EOVERFLOW`:
 
 ```
 minimal: sandbox: marking inherited descriptors close-on-exec failed: <message> (os error 75): the daemon's hard open-file limit is above 1048576. On this host, a box starts only when that limit is at most 1048576. Stop the daemon with `min host stop <host>`, which stops each running box first. `min host list` names the host. Then lower both limits in the shell you run min from: ulimit -Sn 1048576 && ulimit -Hn 1048576. The next min command starts the daemon with them. A daemon that a service unit starts takes LimitNOFILE=1048576 in that unit instead.
@@ -142,4 +143,6 @@ $ ulimit -Sn 1048576 && ulimit -Hn 1048576
 ```
 
 For a daemon that a service unit starts, set `LimitNOFILE=1048576` in that
-unit.
+unit. Then reload the unit files and restart the service, so the new daemon
+starts with the limit: `systemctl daemon-reload`, then `systemctl restart`
+with the name of the unit.

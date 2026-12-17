@@ -216,7 +216,9 @@ not POSIX-shaped in a `[[vars_lenient]]` table. A start and
 3, even when the loadout also sets `[env_vars]`. The error names the loadout
 file, and a hint names the change to make. To fix a loadout, rename
 `[vars]` to `[env_vars]`, and move each `[[vars_lenient]]` entry into
-`[env_vars]` as `<name> = <value>`.
+`[env_vars]` as `<name> = <value>`. When the loadout already has an
+`[env_vars]` table, merge the entries of `[vars]` into it instead, and keep
+each name once, because a second `[env_vars]` header fails to parse.
 
 `[env_vars]` refuses a name that is not POSIX-shaped, such as `A-B`, with
 exit code 3, and the error names the variable. Rename the variable to a

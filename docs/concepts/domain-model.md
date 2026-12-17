@@ -251,8 +251,9 @@ the other keys and commands that changed.
 | `min ls --raw` | `min ls -o json`, which writes the boxes as one JSON array |
 | `min session list --raw` | `min session list --all -o json`, which writes the session boxes of every project as one JSON array |
 
-`min` reads the provider name `local-minimald` as `local`, in `--provider`,
-in `MIN_PROVIDER` and in the `provider` key of `config.toml`. After such a
+`min` reads the provider name `local-minimald` as `local` in `--provider`.
+On Linux it reads it so in `MIN_PROVIDER` and in the `provider` key of
+`config.toml` too. On macOS `min` reads neither of those two. After such a
 command ends, `min` prints this line on stderr:
 
     local-minimald is now called local.

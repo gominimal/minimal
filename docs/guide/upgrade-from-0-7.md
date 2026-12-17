@@ -299,9 +299,10 @@ large sparse file. The copy commands below keep it sparse.
 
 A 0.7 daemon cannot read the state that 0.8 and later write. It can fail to
 start, or it can start without the boxes that the upgrade changed. Minimal 0.8
-and later stop and change nothing when they find box state from a newer
-release. The message says so. The boxes that you made after the upgrade are
-lost when you go back.
+and later stop and change nothing when the box index has a format version
+newer than the build supports. The message says so. A newer release that
+writes the same format version does not trigger this check. The boxes that you
+made after the upgrade are lost when you go back.
 
 1. Skip this step when the installer made the copy. That copy is beside the
    state directory already. For a copy that you made by hand, copy it into a
