@@ -1,0 +1,38 @@
+# One broken checker per row: the line of src/lib.rs to change (\n: a line end), what to change it to,
+# the assertion of proofs.rs that must then fail, and the harness it is in. Each row was written
+# before it was run.
+# The sorted control also drops the duplicate check, which the order check would otherwise cover.
+# name	line	replacement	fails	harness
+sorted	if a.state >= b.state {	if false {	no state twice	an_accepted_list_is_the_reachable_set
+root	if n.parent.is_some() || n.depth != 0 {	if false {	reachable, at its shortest depth	an_accepted_list_is_the_reachable_set
+past-bound	if bound.is_some_and(|b| n.depth > b) {	if false {	reachable, at its shortest depth	an_accepted_list_is_the_reachable_set
+second-root	return Err(CertError::SecondRoot { node });	continue;	reachable, at its shortest depth	an_accepted_list_is_the_reachable_set
+parent-missing	return Err(CertError::ParentMissing { node });	continue;	reachable, at its shortest depth	an_accepted_list_is_the_reachable_set
+parent-depth	if parent.depth.checked_add(1) != Some(n.depth) {	if false {	reachable, at its shortest depth	an_accepted_list_is_the_reachable_set
+parent-action	let Some(listed) = listed.filter(|_| Some(a) != without) else {	let Some(listed) = listed.or(Some(a)) else {	reachable, at its shortest depth	an_accepted_list_is_the_reachable_set
+parent-replay	if m.step(&parent.state, listed).as_ref() != Some(&n.state) {	if false {	reachable, at its shortest depth	an_accepted_list_is_the_reachable_set
+not-closed	return Err(CertError::NotClosed { node, action });	continue;	no reachable state missing	an_accepted_list_is_the_reachable_set
+not-shortest	if found.depth > n.depth.saturating_add(1) {	if false {	reachable, at its shortest depth	an_accepted_list_is_the_reachable_set
+# The judge. Not a control: dropping `next.depth == depth` in is_last changes nothing on an accepted list,
+# since a state one step from depth d - 1 is at most at d and no violating state is above d.
+least-depth	if broken(&n.state) && least.is_none_or(|l| n.depth < l) {	if broken(&n.state) && least.is_none_or(|l| n.depth > l) {	the least depth, or none	the_judge_names_the_least_depth_and_every_last_action
+last-level	if n.depth.checked_add(1) != Some(depth) {	if false {	every last action, and no other	the_judge_names_the_least_depth_and_every_last_action
+last-broken	.is_some_and(|(_, next)| next.depth == depth && broken(&next.state));	.is_some_and(|(_, next)| next.depth == depth);	every last action, and no other	the_judge_names_the_least_depth_and_every_last_action
+last-without	    if Some(a) == without {\n        return false;	    if false {\n        return false;	every last action, and no other	the_judge_names_the_least_depth_and_every_last_action
+path-order	path.reverse();	let _ = &path;	the path replays to a violation	the_judges_path_replays_to_a_violation
+path-target	.find(|n| n.depth == depth && broken(&n.state));	.find(|n| n.depth == depth);	the path replays to a violation	the_judges_path_replays_to_a_violation
+# One round of marking what stays within reach. The loop around it (the goals marked first, rounds until
+# none joins) is not under Kani: the exhaustive test and mutation testing cover it.
+reach-without	            Some(a) != without\n                && m.step(&n.state, a)	            true\n                && m.step(&n.state, a)	marked exactly when it was or is one step from a mark	a_round_marks_exactly_the_nodes_one_step_from_a_mark
+reach-successor	.is_some_and(|(to, _)| marked.get(to).copied().unwrap_or(false))	.is_some()	marked exactly when it was or is one step from a mark	a_round_marks_exactly_the_nodes_one_step_from_a_mark
+reach-keeps	*slot = was || steps_in;	*slot = steps_in;	marked exactly when it was or is one step from a mark	a_round_marks_exactly_the_nodes_one_step_from_a_mark
+reach-joined	joined |= !was && steps_in;	joined |= steps_in;	says whether a node joined	a_round_marks_exactly_the_nodes_one_step_from_a_mark
+# The comparison with a specification: the test of one state and of the two initial states. Putting it
+# together with the judge is not under Kani: tests/refine.rs compares it with a reference for every small
+# model, specification and view.
+outside-without	        if Some(a) == without {\n            continue;	        if false {\n            continue;	outside exactly when a step is neither hidden by the view nor the specification's	a_state_steps_outside_exactly_when_a_step_is_not_the_specifications
+outside-hidden	        if to == from {	        if false {	outside exactly when a step is neither hidden by the view nor the specification's	a_state_steps_outside_exactly_when_a_step_is_not_the_specifications
+outside-target	.any(|b| spec.step(&from, b).as_ref() == Some(&to))	.any(|b| spec.step(&from, b).is_some())	outside exactly when a step is neither hidden by the view nor the specification's	a_state_steps_outside_exactly_when_a_step_is_not_the_specifications
+outside-view	let to = view(&after);	let to = view(if true { s } else { &after });	outside exactly when a step is neither hidden by the view nor the specification's	a_state_steps_outside_exactly_when_a_step_is_not_the_specifications
+outside-offered	spec.actions(&from, &mut offered);	let _ = &mut offered;	outside exactly when a step is neither hidden by the view nor the specification's	a_state_steps_outside_exactly_when_a_step_is_not_the_specifications
+apart	    view(&m.init()) != spec.init()	    view(&m.init()) != spec.init() && false	apart exactly when the initial states differ under the view	a_state_steps_outside_exactly_when_a_step_is_not_the_specifications

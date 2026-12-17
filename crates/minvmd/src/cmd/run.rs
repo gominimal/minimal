@@ -982,9 +982,12 @@ fn run_foreground(root: tracing::span::EnteredSpan) -> Result<()> {
     // It starts before the guest boots, so the node row answers from the moment the VM does. A
     // thread that could not spawn is warned and the VM still boots.
     let mirror_answerer = answerer_status.clone();
-    if let Err(error) =
-        crate::net::answerer::spawn(boxes.clone(), DEFAULT_ANSWERER_PORT, answerer_status)
-    {
+    if let Err(error) = crate::net::answerer::spawn(
+        std::sync::Arc::new(boxes.clone()),
+        crate::net::answerer::ChannelPaths::on_this_host(),
+        DEFAULT_ANSWERER_PORT,
+        answerer_status,
+    ) {
         tracing::warn!(
             %error,
             "failed to start the zone answerer; this VM's box names answer only from \

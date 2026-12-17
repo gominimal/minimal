@@ -161,7 +161,7 @@ two seconds later to what is left of the group. The first two stop nothing
 else in the box. A process that the command moved out of its group with
 `setsid` runs on until the box stops. A stop of the box stops the task's
 command first and then every other process of the box, because the task is a
-process of the box.
+process of the box. A box that runs past its own timeout ends the same way.
 
 In the sandbox of a `mip run` task, the helper runs the task in a new
 sandbox.

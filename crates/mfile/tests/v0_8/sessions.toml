@@ -1,0 +1,55 @@
+# A project with session and box entries, in the spelling that release 0.8.0
+# reads with no warning.
+
+[upstream]
+repo = "https://github.com/gominimal/pkgs"
+branch = "main"
+locked_commit = "d39aaaa581f983d6b3ba5eaaf383485a602f37f0"
+
+[defaults]
+state_key = "dev"
+
+[defaults.env_vars]
+RUST_LOG = "info"
+
+[defaults.session]
+packages = ["rustc", "cargo", "postgresql-client"]
+patches = [
+    { dest = ".cargo/config.toml", source = "config/cargo.toml" },
+    { dest = ".psqlrc", source = "config/psqlrc" },
+]
+hooks_on_resume = true
+
+[defaults.session.env_vars]
+RUST_LOG = "debug"
+CARGO_TERM_COLOR = "always"
+DATABASE_URL = { inherit = true, default = "postgres://localhost/dev" }
+AWS_PROFILE = { inherit = true }
+
+[[defaults.session.lifecycle_hooks]]
+on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&1 || true" }
+
+[sessions.web]
+description = "The web app, with its database client"
+packages = ["nodejs", "postgresql-client"]
+lifetime = "until_stopped"
+timeout = "8h"
+file_exports = ["coverage/report.html"]
+
+[sessions.web.env_vars]
+NODE_ENV = "development"
+
+[[sessions.web.lifecycle_hooks]]
+on_activate = { type = "inline", value = "npm ci" }
+
+[sessions.dev]
+exec = "bash --noprofile -l"
+loadout_mode = "sealed"
+exec_enabled = false
+
+[boxes.shell]
+pty_enabled = true
+lifetime = "until_stopped"
+
+[boxes.report]
+bash = "make report"

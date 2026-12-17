@@ -9547,6 +9547,184 @@ impl switch::bep_host::BepBoxSource for RegisteredBoxes {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostAddressAnswer {
+    /// The box is running and the node's binds are mirrored at `0`.
+    Address(Ipv4Addr),
+    /// No attachment on the host holds the box as running.
+    NotRunning,
+    /// The node's binds are not mirrored at its reserved-range address.
+    NotMirrored,
+}
+
+impl HostAddressAnswer {
+    fn describe(self) -> String {
+        match self {
+            Self::Address(address) => format!("A {address}"),
+            Self::NotRunning => {
+                "NODATA: no attachment on the host holds the box as running".to_string()
+            }
+            Self::NotMirrored => {
+                "NODATA: the node's binds are not mirrored at its reserved-range address"
+                    .to_string()
+            }
+        }
+    }
+}
+
+/// Keyed by canonical zone name. A held name a row also publishes is the row's, so it is not
+/// here. A held name answers the node's address while the session the hold is for is a resident
+/// `host_ip` box that the host's end of the attachment holds running
+/// ([`BoxRegistry::admit_host_ip_box`]) and the node's binds are mirrored there
+/// ([`NodeMirror::mirrored_address`]). Otherwise it answers NODATA, which
+/// includes a hold that names no session.
+fn host_address_answers(registry: &BoxRegistry) -> BTreeMap<String, HostAddressAnswer> {
+    let running: BTreeSet<boxes::SessionId> = registry
+        .table()
+        .host_ip_boxes()
+        .iter()
+        .map(|rules| rules.session_id())
+        .collect();
+    let mirrored = registry.node_mirror().mirrored_address();
+    let answers: BTreeMap<String, HostAddressAnswer> = registry
+        .held_name_owners()
+        .into_iter()
+        .filter(|(name, _)| registry.row_by_name(name).is_none())
+        .map(|(name, owner)| {
+            let answer = match (
+                owner.is_some_and(|owner| running.contains(&owner)),
+                mirrored,
+            ) {
+                (false, _) => HostAddressAnswer::NotRunning,
+                (true, None) => HostAddressAnswer::NotMirrored,
+                (true, Some(address)) => HostAddressAnswer::Address(address),
+            };
+            (
+                crate::net::answerer::canonical(&format!("{name}.{}", zone_answer::ZONE_APEX)),
+                answer,
+            )
+        })
+        .collect();
+    log_host_address_answer_changes(&answers);
+    answers
+}
+
+/// The view is rebuilt for every lookup and publish, so a line per rebuild would bury the change.
+/// Process-wide because a process runs one VM host daemon and so one node.
+static HOST_ADDRESS_ANSWERS: std::sync::LazyLock<Mutex<BTreeMap<String, HostAddressAnswer>>> =
+    std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn log_host_address_answer_changes(answers: &BTreeMap<String, HostAddressAnswer>) {
+    let mut last = HOST_ADDRESS_ANSWERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (name, answer) in answers {
+        if last.get(name) != Some(answer) {
+            tracing::debug!(
+                component = crate::net::answerer::COMPONENT,
+                name = %name,
+                answer = %answer.describe(),
+                "a host-address box's name answers anew"
+            );
+        }
+    }
+    for name in last.keys().filter(|name| !answers.contains_key(*name)) {
+        tracing::debug!(
+            component = crate::net::answerer::COMPONENT,
+            name = %name,
+            "a host-address box's name is no longer held; it answers nothing"
+        );
+    }
+    last.clone_from(answers);
+}
+
+fn own_zone_view_with(
+    registry: &BoxRegistry,
+    host_address: &BTreeMap<String, HostAddressAnswer>,
+) -> zone_answer::ZoneView {
+    let mut view = registry.zone_view();
+    for (name, answer) in host_address {
+        if let HostAddressAnswer::Address(address) = answer {
+            view.hold(
+                name.clone(),
+                zone_answer::ZoneRow {
+                    address: Some(*address),
+                    live: true,
+                },
+            );
+        }
+    }
+    view
+}
+
+/// The view the holder's own answers come from, encoded for the publish wire, minus the node
+/// namespace's row. Every VM host daemon's table holds that name (`minimald.min.internal`) and the
+/// answerer answers it itself, so a second VM's publish of it would only be refused as a clash.
+/// The host's own name is in no table's view.
+///
+/// The host's dormant creations (boxes whose rows were withdrawn but whose creations kept their
+/// addresses, [`BoxRegistry::dormant_creation_rows`]) travel as address-only rows. Such a row
+/// holds no name, so it never wins a name from another node's live box. Its address must stay
+/// claimed in the holder's book, or a fresh book hands it to a new box and the dormant box can
+/// never resume.
+fn published_rows(registry: &BoxRegistry) -> Vec<zone_answer::RegisteredRow> {
+    let node = node_zone_name();
+    let host_address = host_address_answers(registry);
+    let mut rows: Vec<_> = own_zone_view_with(registry, &host_address)
+        .rows()
+        .filter(|(name, _)| **name != node)
+        .map(|(name, row)| zone_answer::RegisteredRow {
+            name: name.to_string(),
+            address: row.address,
+            live: row.live,
+            address_only: false,
+            node_address: matches!(
+                host_address.get(&crate::net::answerer::canonical(name)),
+                Some(HostAddressAnswer::Address(_))
+            ),
+        })
+        .collect();
+    for (name, address) in registry.dormant_creation_rows() {
+        if !crate::net::answerer::in_box_range(address) {
+            continue;
+        }
+        let row_name = crate::net::answerer::canonical(&name);
+        // A row that carries this address holds it already: a second claim
+        // at it would put two boxes on one loopback address. A row of the
+        // same name that carries an address holds the name's book entry.
+        // A name hold with no address claims nothing, so it does not stop
+        // the dormant creation's claim.
+        if rows.iter().any(|row| {
+            row.address == Some(address)
+                || (row.address.is_some() && crate::net::answerer::canonical(&row.name) == row_name)
+        }) {
+            continue;
+        }
+        rows.push(zone_answer::RegisteredRow {
+            name,
+            address: Some(address),
+            live: false,
+            address_only: true,
+            node_address: false,
+        });
+    }
+    rows
+}
+
+impl crate::net::answerer::OwnRows for BoxRegistry {
+    fn answer_view(&self) -> zone_answer::ZoneView {
+        own_zone_view_with(self, &host_address_answers(self))
+    }
+
+    fn published_rows(&self) -> Vec<zone_answer::RegisteredRow> {
+        published_rows(self)
+    }
+
+    fn subscribe_changes(&self) -> std::sync::mpsc::Receiver<()> {
+        self.subscribe_table_pings()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use minimald_rpc::HostIpBoxEnd;

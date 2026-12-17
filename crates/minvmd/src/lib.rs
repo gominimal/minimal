@@ -14,13 +14,11 @@ pub mod diag;
 pub mod error;
 pub mod guest_telemetry;
 pub mod image;
-pub mod lifecycle;
 pub(crate) mod loggable;
 pub mod metrics;
 pub mod net;
 pub(crate) mod rpc_client;
 pub mod sock;
-pub mod state;
 pub mod telemetry;
 pub mod timekeep;
 pub mod vm;
@@ -30,6 +28,7 @@ pub mod volume;
 pub mod krun;
 
 pub use error::VmError;
+pub use vmhost::{lifecycle, state};
 
 /// Set on the re-exec'd child by `run --detach`. When present, tracing goes to the rotated
 /// `<state_dir>/logs/minvmd.log` instead of stdout, which a detached supervisor does not have.
@@ -102,5 +101,27 @@ mod integration_naming_convention {
              (root harnesses in `_root_integration.rs`) so the VM lanes auto-discover it; \
              offenders: {offenders:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod state_dir {
+    use crate::state::StateDir;
+
+    #[test]
+    fn state_dir_still_holds_one_daemon() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sd = StateDir::new(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(StateDir::default_path(), crate::state::host_dir());
+
+        let held = sd.try_acquire_alive_lock().unwrap().expect("first daemon");
+        assert!(sd.daemon_alive().unwrap());
+
+        let second = StateDir::open_existing(tmp.path().to_path_buf());
+        assert!(
+            second.try_acquire_alive_lock().unwrap().is_none(),
+            "a second daemon must not take the alive lock while the first holds it"
+        );
+        drop(held);
     }
 }
