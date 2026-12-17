@@ -2821,20 +2821,20 @@ if [ "$ato_rc" != 0 ]; then
   ato_fail
 fi
 
-ato_json="$(mnl ls --all --json </dev/null 2>"$WORK/ato-ls-json.err")" || ato_json=""
+ato_json="$(mnl ls --json </dev/null 2>"$WORK/ato-ls-json.err")" || ato_json=""
 if ! printf '%s' "$ato_json" | jq -e --arg name "$ato_name" \
-  'map(select(.name == $name)) | length == 1 and .[0].state == "exited" and .[0].reason == "timeout"' \
+  'map(select(.name == $name)) | length == 1 and .[0].state == "exited" and .[0].reason == "timeout" and .[0].exit_code == null' \
   >/dev/null 2>&1; then
-  echo "::error::the listing: 'min ls --all --json' does not show $ato_name as exited with reason timeout"
-  echo "--- min ls --all --json ---"; printf '%s\n' "$ato_json"
+  echo "::error::the listing: 'min ls --json' does not show $ato_name as exited with reason timeout and no exit code"
+  echo "--- min ls --json ---"; printf '%s\n' "$ato_json"
   cat "$WORK/ato-ls-json.err" 2>/dev/null || true
   ato_fail
 fi
-ato_ls="$(mnl ls --all </dev/null 2>"$WORK/ato-ls.err")" || ato_ls=""
+ato_ls="$(mnl ls -o wide </dev/null 2>"$WORK/ato-ls.err")" || ato_ls=""
 ato_row="$(printf '%s\n' "$ato_ls" | grep -F " $ato_name " || true)"
 if ! grep -qF "exited (timeout)" <<<"$ato_row"; then
-  echo "::error::the listing: 'min ls --all' does not list $ato_name as 'exited (timeout)'"
-  echo "--- min ls --all ---"; printf '%s\n' "$ato_ls"
+  echo "::error::the listing: 'min ls -o wide' does not list $ato_name as 'exited (timeout)'"
+  echo "--- min ls -o wide ---"; printf '%s\n' "$ato_ls"
   cat "$WORK/ato-ls.err" 2>/dev/null || true
   ato_fail
 fi

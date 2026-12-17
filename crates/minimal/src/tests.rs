@@ -13519,7 +13519,6 @@ fn timed_out_box_reads_the_same_everywhere() {
     let target = ending_target("local0");
     let mut entry = ending_entry("exited");
     entry.reason = Some("timeout".to_owned());
-    entry.exit_code = Some(124);
     let after = BoxAfterAttach::Listed(entry.clone());
 
     let ending = box_attach_ending(
@@ -13563,7 +13562,10 @@ fn timed_out_box_reads_the_same_everywhere() {
     let json: serde_json_lenient::Value = serde_json_lenient::from_slice(&json).unwrap();
     assert_eq!(json[0]["state"], "exited", "the listing as JSON: {json}");
     assert_eq!(json[0]["reason"], "timeout", "the listing as JSON: {json}");
-    assert_eq!(json[0]["exit_code"], 124, "the listing as JSON: {json}");
+    assert!(
+        json[0]["exit_code"].is_null(),
+        "the listing as JSON carries no exit code for a timeout: {json}"
+    );
 }
 
 #[tokio::test]
