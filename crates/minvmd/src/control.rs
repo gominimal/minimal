@@ -2353,29 +2353,26 @@ fn write_json_line(stream: &mut UnixStream, reply: &impl serde::Serialize) -> st
 /// `None` when the socket is not there, the exchange fails or passes [`MIRROR_COLLISIONS_TIMEOUT`],
 /// or the daemon answers with a refusal because it predates the verb.
 pub async fn read_mirror_collisions(sock_path: &Path) -> Option<Vec<u16>> {
-    let sock_path = sock_path.to_path_buf();
-    let exchange = tokio::task::spawn_blocking(move || {
-        let mut stream = UnixStream::connect(&sock_path).ok()?;
-        stream
-            .set_read_timeout(Some(MIRROR_COLLISIONS_TIMEOUT))
+    use minimald_rpc::lines::{MAX_REPLY_LINE_BYTES, read_line, write_json_line};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+    let exchange = async {
+        let mut stream = tokio::net::UnixStream::connect(sock_path).await.ok()?;
+        let mut request = Vec::new();
+        write_json_line(&mut request, &HostReadRequest::MirrorCollisions).ok()?;
+        stream.write_all(&request).await.ok()?;
+        // One byte past the bound lets the shared reader tell a long line from a full one.
+        let mut reply = Vec::new();
+        tokio::io::BufReader::new((&mut stream).take(MAX_REPLY_LINE_BYTES as u64 + 1))
+            .read_until(b'\n', &mut reply)
+            .await
             .ok()?;
-        stream
-            .set_write_timeout(Some(MIRROR_COLLISIONS_TIMEOUT))
-            .ok()?;
-        minimald_rpc::lines::write_json_line(&mut stream, &HostReadRequest::MirrorCollisions)
-            .ok()?;
-        let reply = minimald_rpc::lines::read_line(
-            &mut std::io::BufReader::new(&mut stream),
-            minimald_rpc::lines::MAX_REPLY_LINE_BYTES,
-        )
-        .ok()??;
+        let reply = read_line(&mut reply.as_slice(), MAX_REPLY_LINE_BYTES).ok()??;
         serde_json_lenient::from_str::<MirrorCollisionsReply>(reply.trim())
             .ok()
             .map(|reply| reply.mirror_collisions)
-    });
+    };
     tokio::time::timeout(MIRROR_COLLISIONS_TIMEOUT, exchange)
         .await
-        .ok()?
         .ok()
         .flatten()
 }
