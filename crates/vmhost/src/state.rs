@@ -256,9 +256,13 @@ impl StateDir {
 }
 
 /// Serialise `value` to TOML and write it to `target` atomically: to a `.toml.tmp` sibling, fsync,
-/// then rename over the target. Shared by [`StateDir::write_state`] and
-/// [`crate::config::ResourceConfig::write`].
-pub(crate) fn atomic_write_toml<T: Serialize>(target: &Path, value: &T) -> io::Result<()> {
+/// then rename over the target. [`StateDir::write_state`] and the VM's resource configuration
+/// both write through it.
+///
+/// # Errors
+///
+/// Returns an error when `value` does not serialise to TOML or when a file operation fails.
+pub fn atomic_write_toml<T: Serialize>(target: &Path, value: &T) -> io::Result<()> {
     let tmp = target.with_extension("toml.tmp");
     let serialised =
         toml::to_string(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -429,6 +433,36 @@ mod tests {
         assert_eq!(s.lifecycle, Lifecycle::Running);
         assert_eq!(s.vmm_pid, Some(42));
         assert!(s.booted_vcpus.is_none() && s.booted_ram_mib.is_none());
+    }
+
+    #[test]
+    fn saved_state_reads_what_0_8_wrote() {
+        let tmp = temp_dir();
+        let sd = make_state_dir(&tmp);
+        std::fs::write(
+            sd.state_path(),
+            "lifecycle = \"running\"\nvmm_pid = 4242\nstarted_at = 1760000000\n\
+             booted_vcpus = 4\nbooted_ram_mib = 3072\n",
+        )
+        .expect("write 0.8 state file");
+
+        let s = sd.read_state().expect("read 0.8 state file");
+        assert_eq!(s.lifecycle, Lifecycle::Running);
+        assert_eq!(s.vmm_pid, Some(4242));
+        assert_eq!(s.started_at, Some(1_760_000_000));
+        assert_eq!(s.booted_vcpus, Some(4));
+        assert_eq!(s.booted_ram_mib, Some(3072));
+
+        for (text, lifecycle) in [
+            ("not_provisioned", Lifecycle::NotProvisioned),
+            ("stopped", Lifecycle::Stopped),
+            ("starting", Lifecycle::Starting),
+            ("stopping", Lifecycle::Stopping),
+        ] {
+            std::fs::write(sd.state_path(), format!("lifecycle = \"{text}\"\n"))
+                .expect("write state file");
+            assert_eq!(sd.read_state().expect("read").lifecycle, lifecycle);
+        }
     }
 
     #[test]
