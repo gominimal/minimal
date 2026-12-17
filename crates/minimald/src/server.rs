@@ -1846,10 +1846,71 @@ async fn start_host_proxies(
     }
     let hook_port = zone_answerer_port.unwrap_or(crate::net::answerer::ANSWERER_PORT);
     crate::traced::spawn(crate::net::answerer::acquire(
-        state.clone(),
+        answerer_inputs(state).await,
         hook_port,
         answerer_status,
+        state.shutdown_token().await,
     ));
+}
+
+/// What the zone answerer's acquisition is given: this daemon's state, its box name registry and
+/// the directory that holds its node id.
+pub(crate) async fn answerer_inputs(
+    state: &ServerStateHandle,
+) -> crate::net::answerer::AnswererInputs<ServerStateHandle> {
+    let identity_dir = match state.daemon_identity_dir().await {
+        Some(dir) => PathBuf::from(dir.as_str()),
+        None => PathBuf::from(state.minimal_state_dir().await.as_str()),
+    };
+    crate::net::answerer::AnswererInputs {
+        daemon: state.clone(),
+        registry: state.box_manager().await.hostnames(),
+        identity_dir,
+    }
+}
+
+impl crate::net::answerer::AnswererDaemon for ServerStateHandle {
+    async fn running_boxes(&self) -> Result<Vec<crate::net::answerer::RunningBox>, String> {
+        let manager = self.box_manager().await;
+        let infos = manager.list().await.map_err(|error| error.to_string())?;
+        let mut running = Vec::with_capacity(infos.len());
+        for info in infos {
+            // A box whose record is gone ended between the two reads.
+            let Some(record) = manager
+                .get_record(box_manager::BoxKeyPredicate::Id(info.id))
+                .await
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            running.push(crate::net::answerer::RunningBox {
+                name: info.name.clone().unwrap_or_else(|| info.id.to_string()),
+                placed_per_box: info.attrs.as_ref().is_some_and(|attrs| {
+                    attrs.host_ip_enforcement == Some(minimald_rpc::HostIpEnforcement::PerBox)
+                }),
+                network: record.network,
+                egress: record.policy.egress,
+            });
+        }
+        Ok(running)
+    }
+
+    fn can_decide_per_box(&self) -> bool {
+        crate::net::host_ip_enforcement_fact().can_decide_per_box()
+    }
+
+    async fn set_answerer_port(&self, port: u16) {
+        self.set_zone_answerer_port(port).await;
+    }
+
+    async fn clear_answerer_port(&self) {
+        self.clear_zone_answerer_port().await;
+    }
+
+    async fn hostname_proxy_port(&self) -> Option<u16> {
+        ServerStateHandle::hostname_proxy_port(self).await
+    }
 }
 
 /// Starts the host-address listen watcher of a daemon inside a microVM for
@@ -2764,7 +2825,7 @@ pub(crate) async fn drive_proxy_until_serving(
 /// `reachable` event, the serving event here) and each failure warns once
 /// with its reason, remedy and next retry. The serving moment is also when
 /// the daemon logs its half of NET-018's one observability line
-/// ([`crate::rpc::log_live_name_surface`]): the answerer's bind is the
+/// ([`crate::net::answerer::log_live_name_surface`]): the answerer's bind is the
 /// daemon's half of the native condition, so the bind's success is the
 /// earliest moment that fact is true — and it is the daemon's moment,
 /// logged whether or not any client ever asks. Unlike a routing proxy, the
@@ -3032,7 +3093,7 @@ pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
     // discovery field above carries, so a VM whose publication walked to a
     // host port of its own does not have its log point the host at a port
     // the host never sees.
-    crate::rpc::log_live_name_surface(&state, reached_port).await;
+    crate::net::answerer::log_live_name_surface(&state, reached_port).await;
 }
 
 /// Upper bound on one host-loopback publish attempt in
