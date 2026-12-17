@@ -1626,6 +1626,10 @@ impl BoxChannel {
     /// A refused run is answered here. An admitted one comes back as its
     /// run ([`AdmittedRun`]), which reads nothing of this channel, so the
     /// caller drives it beside the channel's other requests.
+    ///
+    /// Each line written to `stream`, here and in [`Self::end_task_run`], is
+    /// best-effort: a write fails only once the helper has gone, and then
+    /// nobody reads the line.
     async fn run_task(
         &mut self,
         stream: &mut UnixStream,
@@ -1814,8 +1818,11 @@ impl BoxChannel {
                 forwarded.as_mut(),
             );
             drop(task_run);
-            if let Some(forwarded) = forwarded {
-                let _ = spawn_blocking(move || forwarded.finish(FORWARDED_STDIN_CLOSE_WAIT)).await;
+            if let Some(forwarded) = forwarded
+                && let Err(error) =
+                    spawn_blocking(move || forwarded.finish(FORWARDED_STDIN_CLOSE_WAIT)).await
+            {
+                tracing::warn!(task = %task_name, %error, "the forwarded stdin's clean-up failed");
             }
         }))
     }
