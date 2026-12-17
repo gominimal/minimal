@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::commands::{self, BoxKind, InBoxCommand};
 use crate::{AddDepMode, Context, Error};
 use futures::stream::StreamExt;
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives, TransitivesDep};
@@ -425,8 +426,15 @@ impl sandbox::Channel for EnvChannel<'_> {
     fn handle(&mut self, stream: &mut UnixStream, line: &str, rootfs: &Path) {
         // handle, eg: echo 'add-ephemeral%mermaid-ascii' | socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock
 
-        let add_dep = match line.split_once("%") {
-            Some(("add-session", pkgs)) => match self.parse_pkgs_line(pkgs) {
+        let (command, data) = match commands::parse(line, BoxKind::Task) {
+            Ok(request) => request,
+            Err(refusal) => {
+                writeln!(stream, "{refusal}").ok();
+                return;
+            }
+        };
+        let add_dep = match command {
+            InBoxCommand::AddSession => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     writeln!(stream, "error: no such package '{}'", n).ok();
                     None
@@ -436,7 +444,7 @@ impl sandbox::Channel for EnvChannel<'_> {
                     None
                 }
             },
-            Some(("add-build", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddBuild => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     writeln!(stream, "error: no such package '{}'", n).ok();
                     None
@@ -446,7 +454,7 @@ impl sandbox::Channel for EnvChannel<'_> {
                     Some((AddDepMode::BuildPackages, pkgs))
                 }
             },
-            Some(("add-runtime", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddRuntime => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     writeln!(stream, "error: no such package '{}'", n).ok();
                     None
@@ -456,7 +464,7 @@ impl sandbox::Channel for EnvChannel<'_> {
                     Some((AddDepMode::RuntimePackages, pkgs))
                 }
             },
-            Some(("add-task", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddTask => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     writeln!(stream, "error: no such package '{}'", n).ok();
                     None
@@ -471,9 +479,9 @@ impl sandbox::Channel for EnvChannel<'_> {
                     ))
                 }
             },
-            Some(("search", term)) => {
+            InBoxCommand::Search => {
                 self.graph
-                    .fuzzy_name_search(term, 8)
+                    .fuzzy_name_search(data, 8)
                     .iter()
                     .for_each(|(bsr, m)| {
                         let b = self.graph.get(bsr).unwrap();
@@ -498,27 +506,31 @@ impl sandbox::Channel for EnvChannel<'_> {
                     });
                 None
             }
-            Some(("check", args)) => {
-                self.run_check(stream, rootfs, args);
+            InBoxCommand::Check => {
+                self.run_check(stream, rootfs, data);
 
                 None
             }
-            Some(("patched-pkg", name)) => {
-                self.run_patched_pkg(stream, rootfs, name);
+            InBoxCommand::PatchedPkg => {
+                self.run_patched_pkg(stream, rootfs, data);
 
                 None
             }
-            Some(("run", args)) => {
-                let (name, rest) = match args.split_once(" ") {
+            InBoxCommand::Run => {
+                let (name, rest) = match data.split_once(" ") {
                     Some(v) => v,
-                    None => (args, ""),
+                    None => (data, ""),
                 };
                 self.run_task(stream, rootfs, name, rest);
 
                 None
             }
-            _ => {
-                writeln!(stream, "error: unhandled input '{}'", line).ok();
+            InBoxCommand::AddTransient
+            | InBoxCommand::Build
+            | InBoxCommand::Materialize
+            | InBoxCommand::NetExpose
+            | InBoxCommand::NetExposePublic => {
+                writeln!(stream, "{}", commands::unknown_command(line, BoxKind::Task)).ok();
                 None
             }
         };
@@ -2911,7 +2923,7 @@ mod tests {
         let lines = read_lines(&theirs);
         assert_eq!(lines.len(), 1);
         assert!(
-            lines[0].contains("error: unhandled input 'garbage-input'"),
+            lines[0].starts_with("error: this box has no min command for 'garbage-input'."),
             "unexpected output: {:?}",
             lines
         );
