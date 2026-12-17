@@ -411,12 +411,30 @@ fn decide_entry(
 }
 
 fn decide(expanded: &ExpandedAttachmentsPolicy, source: &Source, path: &Utf8Path) -> Verdict {
+    if under_a_plain_deny(expanded, path) {
+        return Verdict::Denied;
+    }
     match expanded.check(None, path, Entry { source }) {
         CheckOutcome::Decided(Decision::Allowed(_)) => Verdict::Allowed,
         CheckOutcome::Decided(Decision::Ignored) => Verdict::Ignored,
         CheckOutcome::Decided(Decision::Denied(_)) => Verdict::Denied,
         CheckOutcome::NeedsApproval(_) => Verdict::NeedsApproval,
     }
+}
+
+/// Whether a `deny` rule with no glob character covers `path`. Such a rule names one path, and
+/// it covers that path and everything under it, compared by component, so a trailing `/` on the
+/// rule changes nothing. Read as a glob it would match its own text alone: a rule that ends in
+/// `/` would match no path, and a rule naming a directory would not decide a file inside it.
+///
+/// A rule whose text came from a variable that holds a glob character is escaped with brackets
+/// and is not read as plain.
+fn under_a_plain_deny(expanded: &ExpandedAttachmentsPolicy, path: &Utf8Path) -> bool {
+    expanded.deny().iter().any(|fs| {
+        let rule = fs.pattern();
+        let plain = !rule.is_empty() && !rule.contains(['*', '?', '[', '{', '\\']);
+        plain && path.starts_with(Utf8Path::new(rule))
+    })
 }
 
 /// Where `path` leads on this machine: its deepest existing ancestor canonicalized, with the
@@ -1315,16 +1333,19 @@ mod tests {
         assert!(!reaches("/home/u/**", "/home/user/cache"));
     }
 
-    /// An entry written with a repeated or a trailing `/` is judged as the path it names: a
-    /// `deny` that matches the path, or a path inside it, refuses the entry however it is
-    /// spelled, and an allowed entry is kept under the name the task declares.
+    /// An entry written with a repeated or a trailing `/` is judged as the path it names, and a
+    /// `deny` that names a directory covers it and everything under it, with or without a
+    /// trailing `/` or a `/**`. Each rule refuses the directory under every spelling, a file
+    /// and a directory inside it, and the directory above it; an entry beside it is kept under
+    /// the name the task declares.
     #[test]
-    fn an_entry_with_a_repeated_or_trailing_slash_is_judged_as_the_path_it_names() {
+    fn a_deny_of_a_directory_refuses_every_spelling_of_it_and_what_it_holds() {
         let t = Tree::new();
         let home = t.dir("home");
         t.file("home/.ssh/id_ed25519");
+        t.dir("home/.ssh/keys");
+        t.dir("home/.sshx");
         t.dir("home/cache");
-        let pol = policy("[patches]\nallow = [\"~/**\"]\ndeny = [\"~/.ssh/**\"]\n");
         let dir = |path: String| {
             let mut e = EnvAttachments::default();
             e.dir.insert(path, AttachmentSetting::ReadOnly);
@@ -1335,22 +1356,36 @@ mod tests {
             e.file.insert(path, AttachmentSetting::ReadOnly);
             e
         };
-        for entry in [
-            dir(format!("{home}/.ssh")),
-            dir(format!("{home}//.ssh")),
-            dir(format!("{home}/.ssh/")),
-            dir(format!("{home}//.ssh//")),
-            dir(format!("/{home}/.ssh")),
-            file(format!("{home}/.ssh//id_ed25519")),
-            file(format!("{home}//.ssh/id_ed25519")),
-        ] {
-            let err = gate(&t, &entry, &pol)
-                .expect_err(&format!("{entry:?}"))
-                .to_string();
-            assert!(err.contains("policy denied"), "{entry:?}: {err}");
-        }
-        for entry in [dir(format!("{home}//cache")), dir(format!("{home}/cache/"))] {
-            assert_eq!(gate(&t, &entry, &pol).unwrap(), entry);
+        for deny in ["~/.ssh/**", "~/.ssh", "~/.ssh/"] {
+            let pol = policy(&format!(
+                "[patches]\nallow = [\"~/**\"]\ndeny = [\"{deny}\"]\n"
+            ));
+            for entry in [
+                dir(format!("{home}/.ssh")),
+                dir(format!("{home}//.ssh")),
+                dir(format!("{home}/.ssh/")),
+                dir(format!("{home}//.ssh//")),
+                dir(format!("/{home}/.ssh")),
+                dir(format!("{home}/.ssh/keys")),
+                dir(format!("{home}/.ssh//keys/")),
+                file(format!("{home}/.ssh/id_ed25519")),
+                file(format!("{home}/.ssh//id_ed25519")),
+                file(format!("{home}//.ssh/id_ed25519")),
+                dir(home.to_string()),
+                dir(format!("{home}/")),
+            ] {
+                let err = gate(&t, &entry, &pol)
+                    .expect_err(&format!("{deny}: {entry:?}"))
+                    .to_string();
+                assert!(err.contains("policy denied"), "{deny}: {entry:?}: {err}");
+            }
+            for entry in [
+                dir(format!("{home}//cache")),
+                dir(format!("{home}/cache/")),
+                dir(format!("{home}/.sshx")),
+            ] {
+                assert_eq!(gate(&t, &entry, &pol).unwrap(), entry, "{deny}");
+            }
         }
     }
 

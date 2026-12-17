@@ -166,7 +166,11 @@ entry whole, so `mip` decides an entry as one path: the declared path with
 When a `deny` pattern can match inside a directory (`**/*.pem` can match in
 any directory, `~/.ssh/**` only under `~/.ssh`), `mip` checks the part of the
 directory it can reach. It refuses the entry when it finds a path the rule
-names, or more than 10,000 entries to check. `mip` also checks a symlink in
+names, or more than 10,000 entries to check. A `deny` pattern with no glob
+character names one path and covers everything under it, so `~/.ssh`,
+`~/.ssh/` and `~/.ssh/**` refuse the same entries. An entry is checked as
+the path it names, so a repeated or trailing `/` in it changes nothing.
+`mip` also checks a symlink in
 the directory that leads elsewhere in it under the link's name, since the
 sandbox sees it there. With `~/.ssh` a link to `~/dotfiles/ssh`,
 `**/.ssh/**` refuses a home with a key in it. `mip` mounts a directory that
