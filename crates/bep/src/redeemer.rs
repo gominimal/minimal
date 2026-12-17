@@ -2264,6 +2264,14 @@ mod tests {
 
     const NARROWED: &str = "ghu_the_narrowed_token";
 
+    /// The token [`NarrowEndpoint`] gives for `narrowing`, another for each.
+    fn narrowed_token(narrowing: &Narrowing) -> String {
+        format!(
+            "{NARROWED}_{}",
+            crate::audit::line_hash(&narrowing.to_string())
+        )
+    }
+
     fn acme_app() -> Narrowing {
         client_config::github_scope::narrowing(&["github:repo:acme/app:workflows:rw".to_owned()])
             .unwrap()
@@ -2318,7 +2326,7 @@ mod tests {
                 return Err(signin::RefreshError::Refused("422".into()));
             }
             Ok(signin::Narrowed {
-                token: NARROWED.into(),
+                token: narrowed_token(narrowing),
                 expires_at: (!self.no_expiry).then_some(NOW + 3600),
             })
         }
@@ -2424,6 +2432,50 @@ mod tests {
             *endpoint.got.lock().unwrap(),
             vec![(TOKEN.to_owned(), acme_app())]
         );
+    }
+
+    // Members of one sign-in with other repositories or other permissions
+    // each carry the token of their own narrowing, also when the tokens of the
+    // others are held.
+    #[test]
+    fn each_narrowing_carries_its_own_token() {
+        let endpoint = Arc::new(NarrowEndpoint::default());
+        let world = narrow_world(Arc::clone(&endpoint));
+        let narrowings: Vec<Narrowing> = [
+            &["github:repo:acme/app:contents:ro"][..],
+            &[
+                "github:repo:acme/app:contents:ro",
+                "github:repo:acme/site:contents:ro",
+            ],
+            &["github:repo:acme/app:contents:rw"],
+        ]
+        .iter()
+        .map(|scopes| {
+            let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
+            client_config::github_scope::narrowing(&scopes)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+        for _ in 0..2 {
+            for narrowing in &narrowings {
+                let sealed = sealed_with(&world, Breadth::Narrow, Some(narrowing.clone()));
+                let (upstream, end, _) = send(&world, "b1", &api(), "api.github.com", &sealed);
+                assert_eq!(refused(&end), None, "{end:?}");
+                assert!(
+                    upstream.contains(&format!("Bearer {}", narrowed_token(narrowing))),
+                    "{upstream}"
+                );
+            }
+        }
+        let asked: Vec<Narrowing> = endpoint
+            .got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, narrowing)| narrowing.clone())
+            .collect();
+        assert_eq!(asked, narrowings);
     }
 
     // A member whose breadth and handle disagree is refused, and no token
