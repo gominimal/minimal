@@ -3311,6 +3311,40 @@ mod tests {
         .expect("`cache2` is not inside `cache`");
     }
 
+    /// With input allowed but no terminal to ask on, the gate takes the
+    /// headless lane: an entry no rule decides is refused with the allow
+    /// lines, and nothing is asked. Where a terminal can prompt, as when the
+    /// tests run in one, there is nothing to check.
+    #[test]
+    fn with_no_terminal_the_gate_refuses_an_undecided_entry_without_asking() {
+        if crate::can_prompt_interactively() {
+            return;
+        }
+        let host = tempfile::tempdir().unwrap();
+        let dir = host.path().canonicalize().unwrap().join("build-cache");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.to_str().unwrap().to_owned();
+        let (_project_dir, project) = project_with(&format!(
+            "[tasks.cache]\nexec = 'true'\nattachments.dir.{dir:?} = \"read-write\"\n"
+        ));
+        let declared = declared_task(&project, "cache", true).expect("the task loads");
+        let config = tempfile::tempdir().unwrap();
+        let policy_path = config.path().join("user_policy.toml");
+        let global = GlobalArgs {
+            no_input: false,
+            ..Default::default()
+        };
+        let policy = boxes::core::policy::UserPolicy::empty();
+        let refused =
+            gate_task_attachments(&global, &declared, "cache", &project, policy, &policy_path)
+                .expect_err("an entry no rule decides is refused where no one can be asked")
+                .to_string();
+        assert!(
+            refused.contains("would require approval") && refused.contains(&dir),
+            "{refused}"
+        );
+    }
+
     /// Where the box would run in a VM, a refused host entry says that an
     /// approval would not let it start there; on the native provider the
     /// refusal does not say so.

@@ -817,6 +817,60 @@ mod tests {
         toml::from_str(text).unwrap()
     }
 
+    /// An entry inside, or at, a read-write directory entry is refused, compared by
+    /// component and on the resolved path too. A read-only or file outer entry, a lone
+    /// entry and a sibling whose name only starts with the other's are not refused.
+    #[test]
+    fn an_entry_inside_a_read_write_directory_entry_is_refused() {
+        use AttachmentSetting::{ReadOnly as Ro, ReadWrite as Rw};
+        let t = Tree::new();
+        let work = t.dir("work");
+        let cache = t.dir("work/cache");
+        let token = t.file("work/token");
+        let close = t.dir("cache");
+        let cache2 = t.dir("cache2");
+        let link = t.root.join("link");
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        let via_link = link.join("cache");
+        let entries = |dirs: &[(&Utf8PathBuf, AttachmentSetting)],
+                       files: &[(&Utf8PathBuf, AttachmentSetting)]| {
+            let mut e = EnvAttachments::default();
+            for (path, setting) in dirs {
+                e.dir.insert(path.to_string(), setting.clone());
+            }
+            for (path, setting) in files {
+                e.file.insert(path.to_string(), setting.clone());
+            }
+            e
+        };
+        let refused = |e: EnvAttachments, inner: &Utf8PathBuf| {
+            let error = refuse_entries_inside_read_write("t", &e, None)
+                .expect_err(inner.as_str())
+                .to_string();
+            assert!(
+                error.contains(&format!("\"{inner}\" inside the read-write"))
+                    && error.contains(&format!("attachments.dir.\"{work}\"")),
+                "{error}"
+            );
+        };
+        let allowed = |e: EnvAttachments| {
+            refuse_entries_inside_read_write("t", &e, None).unwrap();
+        };
+
+        refused(entries(&[(&work, Rw), (&cache, Ro)], &[]), &cache);
+        refused(entries(&[(&work, Rw)], &[(&token, Ro)]), &token);
+        // Declared elsewhere, the entry resolves inside the outer one.
+        refused(entries(&[(&work, Rw), (&via_link, Ro)], &[]), &via_link);
+        // The same path as a directory and as a file.
+        refused(entries(&[(&work, Rw)], &[(&work, Ro)]), &work);
+
+        allowed(entries(&[(&work, Ro), (&cache, Rw)], &[]));
+        allowed(entries(&[(&work, Rw)], &[]));
+        allowed(entries(&[(&close, Rw), (&cache2, Rw)], &[]));
+        // A file entry is never the outer one, read-write or not.
+        allowed(entries(&[(&work, Ro)], &[(&work, Rw)]));
+    }
+
     fn dir_attachment(path: &Utf8Path) -> EnvAttachments {
         let mut p = EnvAttachments::default();
         p.dir.insert(path.to_string(), AttachmentSetting::ReadOnly);
