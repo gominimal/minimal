@@ -370,6 +370,10 @@ fn decide_entry(
             "The path holds a `.` or `..` segment. Write the entry without one."
         ));
     }
+    // A repeated or a trailing `/` is no part of what a path names, and a rule's pattern is
+    // matched against the text, so the entry is judged as its components spell it.
+    let spelled: Utf8PathBuf = at.components().collect();
+    let at = spelled.as_path();
     let own = decide(expanded, source, at);
     let resolved = resolve(at)?.filter(|r| r.as_path() != at);
     let target = resolved.as_ref().map(|r| decide(expanded, source, r));
@@ -1309,6 +1313,45 @@ mod tests {
         assert!(reaches("/home/u/**", "/home/u/cache"));
         assert!(reaches("**/*.pem", "/home/u/cache"));
         assert!(!reaches("/home/u/**", "/home/user/cache"));
+    }
+
+    /// An entry written with a repeated or a trailing `/` is judged as the path it names: a
+    /// `deny` that matches the path, or a path inside it, refuses the entry however it is
+    /// spelled, and an allowed entry is kept under the name the task declares.
+    #[test]
+    fn an_entry_with_a_repeated_or_trailing_slash_is_judged_as_the_path_it_names() {
+        let t = Tree::new();
+        let home = t.dir("home");
+        t.file("home/.ssh/id_ed25519");
+        t.dir("home/cache");
+        let pol = policy("[patches]\nallow = [\"~/**\"]\ndeny = [\"~/.ssh/**\"]\n");
+        let dir = |path: String| {
+            let mut e = EnvAttachments::default();
+            e.dir.insert(path, AttachmentSetting::ReadOnly);
+            e
+        };
+        let file = |path: String| {
+            let mut e = EnvAttachments::default();
+            e.file.insert(path, AttachmentSetting::ReadOnly);
+            e
+        };
+        for entry in [
+            dir(format!("{home}/.ssh")),
+            dir(format!("{home}//.ssh")),
+            dir(format!("{home}/.ssh/")),
+            dir(format!("{home}//.ssh//")),
+            dir(format!("/{home}/.ssh")),
+            file(format!("{home}/.ssh//id_ed25519")),
+            file(format!("{home}//.ssh/id_ed25519")),
+        ] {
+            let err = gate(&t, &entry, &pol)
+                .expect_err(&format!("{entry:?}"))
+                .to_string();
+            assert!(err.contains("policy denied"), "{entry:?}: {err}");
+        }
+        for entry in [dir(format!("{home}//cache")), dir(format!("{home}/cache/"))] {
+            assert_eq!(gate(&t, &entry, &pol).unwrap(), entry);
+        }
     }
 
     #[test]
