@@ -8635,6 +8635,8 @@ mod tests {
         let ruleset = rendered_ruleset_with_resolv_conf(
             "# written by the host's DHCP client\n\
              nameserver 169.254.169.253\n\
+             nameserver 10.0.0.2\n\
+             nameserver 100.64.0.1\n\
              nameserver 100.100.100.100\n\
              nameserver fd00:ec2::253\n\
              nameserver 169.254.169.253\n\
@@ -8644,7 +8646,7 @@ mod tests {
             chain_rules(&ruleset, "shared_refuse").contains(
                 &"ip daddr { 169.254.169.253, 100.100.100.100 } meta l4proto { tcp, udp } th dport 53 accept"
             ),
-            "each IPv4 server is named once, in file order: {ruleset}"
+            "each IPv4 server in a refused range is named once, in file order: {ruleset}"
         );
         for server in ["169.254.169.253", "100.100.100.100"] {
             let server: Ipv4Addr = server.parse().expect("a test address");
@@ -8679,6 +8681,10 @@ mod tests {
     #[test]
     fn host_address_box_keeps_loopback() {
         let ruleset = rendered_ruleset_with_resolv_conf("nameserver 127.0.0.53\n");
+        assert!(
+            !ruleset.contains("th dport 53 accept"),
+            "a loopback DNS server is never refused, so the table names no DNS server: {ruleset}"
+        );
         for address in ["127.0.0.1", "127.0.0.53", "127.0.64.5", "127.255.255.254"] {
             let address: Ipv4Addr = address.parse().expect("a test address");
             for l4 in ["tcp", "udp"] {
