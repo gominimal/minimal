@@ -1309,7 +1309,7 @@ impl BoxChannel {
             pkgs.iter().map(|(_n, bsr)| *bsr).collect(),
             false,
         );
-        match SetupForPackages::build(
+        let env_vars = match SetupForPackages::build(
             &new_graph,
             transitives
                 .keys()
@@ -1324,15 +1324,13 @@ impl BoxChannel {
                         return;
                     }
                 }
-                for (k, v) in &setup.env_vars {
-                    self.announce_env(stream, k, v);
-                }
+                setup.env_vars
             }
             Err(e) => {
                 let _ = writeln!(stream, "error: {e}");
                 return;
             }
-        }
+        };
 
         let cache = self.ctx.local_cache();
 
@@ -1356,6 +1354,11 @@ impl BoxChannel {
         if let Err(e) = self.link_packages(newly_needed, pkg_dirs).await {
             let _ = writeln!(stream, "error: {e}");
             return;
+        }
+        // A variable is published only with its package's files, so an install that fails leaves
+        // none behind for the box's later processes.
+        for (k, v) in &env_vars {
+            self.announce_env(stream, k, v);
         }
 
         let _ = writeln!(
