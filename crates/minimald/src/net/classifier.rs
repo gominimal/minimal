@@ -2385,12 +2385,9 @@ fn clear_marker_records(root: &Path) -> Result<(), String> {
     })? {
         let record = record.map_err(|cause| format!("reading a record's name: {cause}"))?;
         let name = record.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| {
-                name.starts_with(MASK_RECORD_PREFIX) || name.starts_with(RULES_VERSION_RECORD_PREFIX)
-            })
-        {
+        if name.to_str().is_some_and(|name| {
+            name.starts_with(MASK_RECORD_PREFIX) || name.starts_with(RULES_VERSION_RECORD_PREFIX)
+        }) {
             std::fs::remove_dir(record.path()).map_err(|cause| {
                 format!(
                     "removing the stale ct-mark record {}: {cause}",
@@ -8505,7 +8502,10 @@ mod tests {
             panic!("the shared-range chain holds one rule: {jump:?}");
         };
         assert!(jump.ends_with("jump shared_refuse"), "{jump}");
-        if !daddr_matches(jump).iter().any(|range| v4_in(range, address)) {
+        if !daddr_matches(jump)
+            .iter()
+            .any(|range| v4_in(range, address))
+        {
             return false;
         }
         let admits = chain_rules(ruleset, "shared_refuse")
@@ -8605,9 +8605,15 @@ mod tests {
             .iter()
             .find(|rule| rule.starts_with("ip6 daddr {"))
             .unwrap_or_else(|| panic!("the IPv6 chain names addresses: {ipv6_out:?}"));
-        for address in ["fe80::/10", "fd00:ec2::254", "fd20:ce::254", "fd00:c1::a9fe:a9fe"] {
+        for address in [
+            "fe80::/10",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+        ] {
             assert!(
-                named.contains(&format!(" {address},")) || named.contains(&format!(" {address} }}")),
+                named.contains(&format!(" {address},"))
+                    || named.contains(&format!(" {address} }}")),
                 "{address} is refused by name: {named}"
             );
         }
@@ -8616,10 +8622,10 @@ mod tests {
             "the named addresses meet the IPv6 refusal: {named}"
         );
         assert!(
-            ipv6_out
-                .iter()
-                .any(|rule| rule.starts_with("meta nfproto ipv6 oifname != \"lo\"")
-                    && rule.ends_with("jump ipv6_refuse")),
+            ipv6_out.iter().any(
+                |rule| rule.starts_with("meta nfproto ipv6 oifname != \"lo\"")
+                    && rule.ends_with("jump ipv6_refuse")
+            ),
             "every other non-loopback IPv6 connection is still refused: {ipv6_out:?}"
         );
     }
