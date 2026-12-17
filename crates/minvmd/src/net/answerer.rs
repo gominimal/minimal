@@ -37,9 +37,12 @@ use hickory_proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use minimald_rpc::ZoneAnswererStatus;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use boxes::core::zone_answer::{self, ZoneRow, ZoneView};
+use boxes::core::zone_answer::{
+    self, AllocateRequest, DAEMON_HOLDER, Hello, NodeLine, PublishRequest, RefusedRow,
+    RegisteredRow, RegistrationReply, ReleaseAddressRequest, SERVICE_HOLDER, ZoneRow, ZoneView,
+};
 use switch::loopback::RangeProbe;
 
 use crate::box_registry::{BoxRegistry, canonical_box_name, is_host_answerable};
@@ -231,127 +234,6 @@ struct ChannelPaths {
     marker: PathBuf,
     release_window: Duration,
 }
-
-/// The holder re-applies the address gate as it folds a row in, so no registration can put an
-/// address in the zone the host may not be told.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RegisteredRow {
-    name: String,
-    address: Option<Ipv4Addr>,
-    live: bool,
-    /// A dormant creation's row, whose box is away and may resume at the address. It answers
-    /// nothing and never takes a name from another node's row. Absent on the wire when false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    address_only: bool,
-    /// A running host-address box's name, which answers at the node's own address that every such
-    /// box on the node shares. Such a row claims nothing in the book, so one box's end never frees
-    /// the node's address. Absent on the wire when false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    node_address: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Hello {
-    node: String,
-    version: u32,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PublishRequest {
-    rows: Vec<RegisteredRow>,
-}
-
-/// The answerer picks the lowest free address of the box range, so co-resident nodes never
-/// self-assign. Asking again for the same box returns the same address.
-#[derive(Debug, Serialize, Deserialize)]
-struct AllocateRequest {
-    allocate: String,
-    /// The address the box was created at, when a resume asks. The book returns it while no other
-    /// box holds it, without reading the range, so a resume never moves the box
-    /// ([`AddressBook::allocate_keeping_at`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    keep: Option<Ipv4Addr>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ReleaseAddressRequest {
-    release: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum NodeLine {
-    Publish(PublishRequest),
-    Allocate(AllocateRequest),
-    Release(ReleaseAddressRequest),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RefusedRow {
-    name: String,
-    reason: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct RegistrationReply {
-    ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    refused: Vec<RefusedRow>,
-    /// `service` (the installed host service) or `daemon` (the interim holder). Present only on a
-    /// hello's reply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    holder: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    address: Option<Ipv4Addr>,
-}
-
-impl RegistrationReply {
-    fn hello(holder: impl Into<String>) -> Self {
-        Self {
-            ok: true,
-            error: None,
-            refused: Vec::new(),
-            holder: Some(holder.into()),
-            address: None,
-        }
-    }
-
-    fn published(refused: Vec<RefusedRow>) -> Self {
-        Self {
-            ok: true,
-            error: None,
-            refused,
-            holder: None,
-            address: None,
-        }
-    }
-
-    fn allocated(address: Ipv4Addr) -> Self {
-        Self {
-            ok: true,
-            error: None,
-            refused: Vec::new(),
-            holder: None,
-            address: Some(address),
-        }
-    }
-
-    fn refused(reason: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            error: Some(reason.into()),
-            refused: Vec::new(),
-            holder: None,
-            address: None,
-        }
-    }
-}
-
-const DAEMON_HOLDER: &str = "daemon";
-
-pub(crate) const SERVICE_HOLDER: &str = "service";
 
 #[derive(Debug)]
 struct NodeRows {
@@ -7274,7 +7156,7 @@ mod tests {
     /// from an earlier release accepts any hello that carries its own
     /// number, so it would misread the changed line and report nothing.
     #[test]
-    fn channel_wire_matches_the_snapshot_for_its_protocol_version() {
+    fn box_name_messages_match_the_kept_bytes_outside_vm() {
         let document = wire_document();
         let mut actual =
             serde_json_lenient::to_string_pretty(&document).expect("the wire document renders");
@@ -7282,7 +7164,8 @@ mod tests {
         if actual != WIRE_SNAPSHOT {
             let pinned: serde_json_lenient::Value =
                 serde_json_lenient::from_str(WIRE_SNAPSHOT).expect("the snapshot is JSON");
-            let refresh = "ANSWERER_WIRE_BLESS=1 just test-one channel_wire_matches_the_snapshot";
+            let refresh =
+                "ANSWERER_WIRE_BLESS=1 just test-one box_name_messages_match_the_kept_bytes";
             if pinned["version"] == CHANNEL_PROTOCOL_VERSION {
                 panic!(
                     "The answerer channel's wire types changed and CHANNEL_PROTOCOL_VERSION is \
