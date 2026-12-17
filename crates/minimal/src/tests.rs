@@ -407,6 +407,7 @@ fn every_create_session_asserts_the_daemon_build() {
             // comment says otherwise.
             "cmd/boxes/create.rs::activation_puts_the_spec_on_the_create_request = asserts nothing",
             "cmd/boxes/create.rs::an_entry_that_changed_after_its_check_is_refused = asserts nothing",
+            "cmd/boxes/create.rs::an_entry_that_changed_only_for_the_variable_filter_is_refused = asserts nothing",
             "cmd/boxes/create.rs::create_from_a_subdirectory_sends_the_project_root = asserts nothing",
             "cmd/boxes/create.rs::create_notices = asserts nothing",
             "cmd/boxes/create.rs::create_notices_are_best_effort = asserts nothing",
@@ -34137,6 +34138,14 @@ async fn a_run_takes_the_variables_and_hooks_of_its_layers() {
     )
     .await
     .expect("the daemon takes the run");
+    // The client does not wait for the daemon to handle the request.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !log.lock().unwrap().iter().any(|step| step == "exec") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the request reaches the daemon");
     assert_eq!(log.lock().unwrap()[..], ["env OWN=mine", "exec"]);
 
     let mut contribution = boxes::wire::request::WireContribution::default();
