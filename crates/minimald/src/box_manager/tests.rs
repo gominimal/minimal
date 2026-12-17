@@ -168,7 +168,7 @@ async fn manager_over(state: &std::path::Path, cache: &std::path::Path) -> BoxMa
 }
 
 /// A manager whose boxes follow a link to a repository on this machine,
-/// as no daemon does today (inbox#1258): for a test whose upstream must
+/// as no daemon does today: for a test whose upstream must
 /// resolve offline.
 async fn manager_following_local_links() -> (TempDir, TempDir, BoxManagerHandle) {
     let state = TempDir::new().unwrap();
@@ -1938,7 +1938,7 @@ async fn finalize_refusal_names_the_upstream_pin() {
     }
 }
 
-/// inbox#1258: a box whose `[upstream]` names a repository on this
+/// A box whose `[upstream]` names a repository on this
 /// machine is refused at compose, before anything clones it, and the
 /// refusal says why; nothing is cloned into the daemon's checkouts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -982,8 +982,7 @@ impl BoxActor {
     /// repeats it as a backstop for boxes brought up from disk.
     pub(super) fn scaffold_mfile_if_missing(&self, wsp: &DaemonAbsPath) -> Result<(), String> {
         // Looked up beneath the workspace only: the box controls it, so a
-        // look-up by plain path would follow a link there out of it
-        // (inbox#1258).
+        // look-up by plain path would follow a link there out of it.
         match mfile::File::from_dir_within(wsp.as_utf8_path()) {
             Ok(_) => Ok(()),
             Err(mfile::Error::NotFound) => {

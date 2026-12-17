@@ -7138,7 +7138,7 @@ impl tokio::io::AsyncRead for Keystrokes {
     }
 }
 
-/// #4309, the issue's steps: a box whose only work is a commit that no
+/// A box whose only work is a commit that no
 /// remote has. Its shell-exit prompt lists the commit. Down then Enter takes
 /// Delete, which asks again with keeping it first, so a further Enter keeps
 /// the box. Only an explicit yes deletes it.
