@@ -425,5 +425,25 @@ mod tests {
         assert!(!fs::symlink_metadata(&link).unwrap().is_symlink());
         let mode = fs::metadata(&link).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o640);
+
+        // A link planted at the staging names the next replacement takes is
+        // not followed, and is left as it was.
+        let target = dir.path().join("target");
+        let next = NEXT.load(Ordering::Relaxed);
+        let planted: Vec<PathBuf> = (next..next + 4)
+            .map(|n| {
+                dir.path()
+                    .join(format!(".secret.{}.{n}.tmp", std::process::id()))
+            })
+            .collect();
+        for staged in &planted {
+            symlink(&target, staged).unwrap();
+        }
+        replace_file(&path, b"newer", 0o600).unwrap();
+        assert!(!target.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"newer");
+        for staged in &planted {
+            assert!(fs::symlink_metadata(staged).unwrap().is_symlink());
+        }
     }
 }

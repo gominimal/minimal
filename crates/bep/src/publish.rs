@@ -682,17 +682,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_identity_file_is_the_owners_alone() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::os::unix::fs::PermissionsExt as _;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bep/identity.json");
         let keys = load(&MemoryStore::default(), &[]).unwrap();
         let identity = Identity::of(&keys);
         std::fs::create_dir(dir.path().join("bep")).unwrap();
-        let target = dir.path().join("elsewhere");
-        symlink(&target, path.with_extension("json.new")).unwrap();
         identity.publish(&path).unwrap();
-        assert!(!target.exists());
 
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
