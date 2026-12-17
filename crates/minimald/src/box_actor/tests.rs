@@ -16146,9 +16146,9 @@ fn a_task_run_begun_during_a_stop_records_no_container_after_it() {
 
 /// Makes each box directory of `server` read-only, and gives their paths.
 /// A record write then cannot create its staging file, and record reads
-/// still work. Root ignores the mode, so the tests that use this run as
-/// another user.
-async fn make_box_dirs_read_only(server: &TestServer) -> Vec<std::path::PathBuf> {
+/// still work. Root ignores the mode, so where a probe write still succeeds
+/// this restores the directories and gives `None`, and the caller skips.
+async fn make_box_dirs_read_only(server: &TestServer) -> Option<Vec<std::path::PathBuf>> {
     use std::os::unix::fs::PermissionsExt as _;
     let sessions = server
         .state
@@ -16161,14 +16161,16 @@ async fn make_box_dirs_read_only(server: &TestServer) -> Vec<std::path::PathBuf>
         let dir = entry.unwrap().path();
         if dir.is_dir() {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-            assert!(
-                std::fs::write(dir.join("probe"), b"").is_err(),
-                "the test runs as a user that the directory mode binds"
-            );
+            let probe = dir.join("probe");
             dirs.push(dir);
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                restore_box_dirs(&dirs);
+                return None;
+            }
         }
     }
-    dirs
+    Some(dirs)
 }
 
 /// Gives each directory that [`make_box_dirs_read_only`] changed its owner's
@@ -16203,7 +16205,9 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
 
     // A box directory that takes no new file: every record write fails,
     // and record reads still work.
-    let staged = make_box_dirs_read_only(&server).await;
+    let Some(staged) = make_box_dirs_read_only(&server).await else {
+        return;
+    };
     assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
@@ -16273,7 +16277,9 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
 
     // A box directory that takes no new file: every record write fails,
     // and record reads still work.
-    let staged = make_box_dirs_read_only(&server).await;
+    let Some(staged) = make_box_dirs_read_only(&server).await else {
+        return;
+    };
     assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
