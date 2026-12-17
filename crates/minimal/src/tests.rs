@@ -19965,6 +19965,30 @@ fn loadout_refusals_carry_earlier_0_7_hints() {
 
 #[tokio::test]
 async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
+
+    // The project's own hook is empty, so its check refuses after a was read.
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[sessions.default]\nloadout_mode = \"open\"\n\n\
+         [[sessions.default.lifecycle_hooks]]\n\
+         on_activate = { type = \"inline\", value = \"\" }\n",
+    )
+    .unwrap();
+    let Err(error) = prepare(
+        loadouts::LoadoutSelection::Cli(vec!["a".to_owned()]),
+        loadouts::HookPrep::Enforce,
+    ) else {
+        panic!("the project's hook is empty");
+    };
+    let refusal = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the project hook's refusal carries a's hint: {error:#}"));
+    assert_eq!(refusal.diagnostics.lines(), [hint("a.toml")]);
+    assert!(
+        format!("{:#}", refusal.error).contains("empty inline script"),
+        "{:#}",
+        refusal.error
+    );
     // The grace window's behaviour: past it the legacy spelling is refused
     // at load, as mfile's legacy tests check, and nothing reads it here.
     if mfile::legacy::past_grace(mfile::legacy::this_release()) {
