@@ -4,13 +4,16 @@
 //! The new bytes go to a staging file beside the target, opened with
 //! `O_CREAT | O_EXCL` so it is never a file or a link that was already there.
 //! The staging file is synced, renamed over the target, and the directory is
-//! synced so the rename is on disk.
+//! synced so the rename is on disk. A staging file that a stopped process
+//! left is removed by a later replacement of the same file.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 /// A failed replacement of the file at [`path`](ReplaceError::path).
 #[derive(Debug)]
@@ -147,9 +150,24 @@ impl StagedFile {
     /// A [`ReplaceError`] that names the target when the rename or the
     /// directory sync fails.
     pub fn commit(self) -> Result<(), ReplaceError> {
+        let target = self.target.clone();
+        self.rename()?;
+        sync_dir(parent(&target)).map_err(|err| ReplaceError::new(&target, err))
+    }
+
+    /// Renames the staging file over the target, and does not sync the
+    /// directory. A crash before the caller syncs the directory can leave
+    /// the old file at the target.
+    ///
+    /// # Errors
+    ///
+    /// A [`ReplaceError`] that names the target when the rename fails. The
+    /// target is then left as it was.
+    pub fn rename(self) -> Result<(), ReplaceError> {
         fs::rename(&self.staged, &self.target)
-            .and_then(|()| sync_dir(parent(&self.target)))
-            .map_err(|err| ReplaceError::new(&self.target, err))
+            .map_err(|err| ReplaceError::new(&self.target, err))?;
+        remove_stale(&self.target);
+        Ok(())
     }
 
     /// Puts the staging file at the target only when nothing is there, and
@@ -167,6 +185,7 @@ impl StagedFile {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
             Err(err) => return Err(ReplaceError::new(&self.target, err)),
         }
+        remove_stale(&self.target);
         sync_dir(parent(&self.target)).map_err(|err| ReplaceError::new(&self.target, err))?;
         Ok(true)
     }
@@ -178,6 +197,60 @@ impl Drop for StagedFile {
         // Any other failure leaves a `.tmp` file that no reader opens.
         drop(fs::remove_file(&self.staged));
     }
+}
+
+/// How old a staging file of another write must be before
+/// [`remove_stale`] removes it. A write holds its staging file for the time
+/// it takes to sync and rename it, so a file this old was left by a process
+/// that stopped between the write and the rename.
+const STALE_AFTER: Duration = Duration::from_secs(600);
+
+/// Removes the staging files for `target` that are older than
+/// [`STALE_AFTER`]. A failure leaves the file, which no reader opens.
+fn remove_stale(target: &Path) {
+    let Some(name) = target.file_name() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent(target)) else {
+        return;
+    };
+    let Some(now) = SystemTime::now().checked_sub(STALE_AFTER) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        if !is_staging_name(&file_name, name) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified < now);
+        if stale {
+            drop(fs::remove_file(entry.path()));
+        }
+    }
+}
+
+/// Whether `candidate` is `.<name>.<digits>.<digits>.tmp`, the name
+/// [`StagedFile::write`] gives a staging file for a file named `name`.
+fn is_staging_name(candidate: &OsStr, name: &OsStr) -> bool {
+    let (Some(candidate), Some(name)) = (candidate.to_str(), name.to_str()) else {
+        return false;
+    };
+    let Some(rest) = candidate
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let digits = |part: Option<&str>| {
+        part.is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    digits(parts.next()) && digits(parts.next()) && parts.next().is_none()
 }
 
 fn parent(path: &Path) -> &Path {
@@ -278,6 +351,33 @@ mod tests {
             io::Error::from(err)
                 .to_string()
                 .contains(&missing.display().to_string())
+        );
+    }
+
+    #[test]
+    fn a_staging_file_left_by_a_stopped_process_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let old = dir.path().join(".record.json.1.0.tmp");
+        let fresh = dir.path().join(".record.json.2.0.tmp");
+        let other = dir.path().join(".record.json.x.1.0.tmp");
+        for left in [&old, &fresh, &other] {
+            fs::write(left, b"left").unwrap();
+        }
+        let long_ago = SystemTime::now() - STALE_AFTER * 2;
+        for left in [&old, &other] {
+            fs::File::options()
+                .write(true)
+                .open(left)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+
+        replace_file(&path, b"new", 0o600).unwrap();
+        assert_eq!(
+            names(dir.path()),
+            [".record.json.2.0.tmp", ".record.json.x.1.0.tmp", "record.json"]
         );
     }
 
