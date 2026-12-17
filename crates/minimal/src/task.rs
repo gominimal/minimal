@@ -1245,6 +1245,33 @@ fn held_attachments(
     held
 }
 
+/// Refuses a run that carries `held`, its task's attachment entries outside
+/// `~/`, while the version-skew override is set (`skew_override`,
+/// [`minimal_client::SKEW_OVERRIDE_VAR`]). The override sends the create no
+/// version assertion, so a daemon of another build accepts it, and one that
+/// predates the approval drops it and refuses the entry only at the launch,
+/// after the box exists. Refused here, no box is created.
+///
+/// # Errors
+///
+/// A [`TaskAttachmentsRefused`] naming the first entry and the variable.
+fn refuse_host_entries_under_skew(
+    task_name: &str,
+    held: &[boxes::HostTaskAttachment],
+    skew_override: bool,
+) -> Result<(), anyhow::Error> {
+    match held.first() {
+        Some(entry) if skew_override => Err(attachments_refused(anyhow::anyhow!(
+            "task '{task_name}' declares the attachment `{path}`, which is not under `~/`, \
+             and {var} is set. Under that override this run cannot tell whether the daemon \
+             reads the approval, so it is not run. Unset {var} to run it.",
+            path = entry.path.escape_debug(),
+            var = minimal_client::SKEW_OVERRIDE_VAR,
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Gate a task's `attachments` entries that are not under `~/` against the
 /// user's `[patches]` policy, in the lane the terminal allows: the
 /// interactive prompt on a real terminal, a refusal carrying the
@@ -1870,6 +1897,11 @@ pub(crate) async fn run_entry_with(
         &utf8_path,
         amended_policy,
         &policy_path,
+    )?;
+    refuse_host_entries_under_skew(
+        &args.entry,
+        &host_task_attachments,
+        minimal_client::skew_override_set(),
     )?;
 
     let mut create = args.activation(command, &task_env, amended_policy, proxy);
@@ -3137,6 +3169,33 @@ mod tests {
         );
         let denied = denied.to_string();
         assert!(denied.contains("attachments.file"), "{denied}");
+    }
+
+    /// Under the version-skew override a run that carries an entry outside
+    /// `~/` is refused before the create, with exit 3, naming the entry and
+    /// the variable. Without the override, or with no such entry, it goes on.
+    #[test]
+    fn a_host_entry_under_the_skew_override_is_refused_before_the_create() {
+        let held = [boxes::HostTaskAttachment {
+            path: "/work/build-cache".to_string(),
+            file: false,
+            decision: boxes::HostTaskAttachmentDecision::ReadWrite,
+        }];
+        let refused = refuse_host_entries_under_skew("cache", &held, true)
+            .expect_err("the override cannot tell whether the daemon reads the approval");
+        assert!(
+            refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+            "{refused:?}"
+        );
+        let text = refused.to_string();
+        assert!(
+            text.contains("`/work/build-cache`")
+                && text.contains(minimal_client::SKEW_OVERRIDE_VAR)
+                && text.ends_with("No box was created."),
+            "{text}"
+        );
+        assert!(refuse_host_entries_under_skew("cache", &held, false).is_ok());
+        assert!(refuse_host_entries_under_skew("cache", &[], true).is_ok());
     }
 
     #[test]
