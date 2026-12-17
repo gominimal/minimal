@@ -1,4 +1,4 @@
-//! User-level loadout: the packages, variables, patches and lifecycle hooks a user adds to their
+//! User-level loadout: the packages, variables, attachments and lifecycle hooks a user adds to their
 //! session.
 
 use std::collections::BTreeMap;
@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use nutype::nutype;
 
 use crate::core::lifecyclehook::LifecycleHook;
-use crate::core::primitives::{LenientVarEntry, Patch, Patches, StrictVarName, VarName, VarValue};
+use crate::core::primitives::{
+    Attachment, Attachments, LenientVarEntry, StrictVarName, VarName, VarValue,
+};
 
 /// A loadout's identifier: trimmed, non-empty, free of path separators and NUL bytes, and neither
 /// `.` nor `..`.
@@ -45,8 +47,13 @@ pub struct LoadoutFile {
     packages: Vec<String>,
     #[serde(default, skip_serializing_if = "EnvVars::is_empty")]
     env_vars: EnvVars,
-    #[serde(default, skip_serializing_if = "Patches::is_empty")]
-    patches: Patches,
+    #[serde(
+        default,
+        alias = "patches",
+        alias = "patch",
+        skip_serializing_if = "Attachments::is_empty"
+    )]
+    attachments: Attachments,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lifecycle_hooks: Vec<LifecycleHook>,
     /// `None` uses `ComposeOptions::follow_symlinks`.
@@ -271,10 +278,10 @@ impl Loadout {
         new
     }
 
-    /// Append a patch.
+    /// Append an attachment.
     #[must_use]
-    pub fn with_patch(mut self, patch: Patch) -> Self {
-        self.file.patches.push(patch);
+    pub fn with_attachment(mut self, attachment: Attachment) -> Self {
+        self.file.attachments.push(attachment);
         self
     }
 
@@ -297,7 +304,7 @@ impl Loadout {
     }
 
     /// Override the composer's default follow-symlinks behavior for
-    /// this loadout's patches.
+    /// this loadout's attachments.
     #[must_use]
     pub fn with_follow_symlinks(mut self, v: bool) -> Self {
         self.file.follow_symlinks = Some(v);
@@ -449,10 +456,10 @@ impl Loadout {
             .map(|(n, v)| (VarName::Strict(n.clone()), v))
     }
 
-    /// Patches contributed by this loadout.
+    /// Attachments contributed by this loadout.
     #[must_use]
-    pub fn patches(&self) -> &Patches {
-        &self.file.patches
+    pub fn attachments(&self) -> &Attachments {
+        &self.file.attachments
     }
 
     /// Lifecycle hooks attached to this loadout.
@@ -506,14 +513,14 @@ impl crate::core::compose::Composable for Loadout {
             self.file.packages,
             std::collections::BTreeMap::new(),
             Vec::new(),
-            self.file.patches,
+            self.file.attachments,
             self.file.lifecycle_hooks,
             env,
         )?;
         contribution.merge(std::mem::take(&mut rest)).ok();
 
         if let Some(follow) = self.file.follow_symlinks {
-            contribution.set_follow_symlinks_on_patches(Some(follow));
+            contribution.set_follow_symlinks_on_attachments(Some(follow));
         }
         Ok(contribution)
     }
@@ -577,7 +584,7 @@ fn resolve_var_declaration(
 mod tests {
     use super::*;
     use crate::core::lifecyclehook::HookScript;
-    use crate::core::primitives::PatchDest;
+    use crate::core::primitives::AttachmentDest;
 
     #[test]
     fn loader_keeps_the_raw_loadout_mode_key() {
@@ -862,7 +869,7 @@ mod tests {
             l.packages()
         );
         assert_eq!(l.all_vars().count(), 0);
-        assert!(l.patches().is_empty());
+        assert!(l.attachments().is_empty());
         assert!(
             l.lifecycle_hooks().is_empty(),
             "expected empty, got {:?}",
@@ -876,7 +883,7 @@ mod tests {
             .with_on_activate(HookScript::inline("echo hi"))
             .build()
             .unwrap();
-        let patch = Patch::new("a", PatchDest::try_new("a").unwrap());
+        let attachment = Attachment::new("a", AttachmentDest::try_new("a").unwrap());
 
         let l = Loadout::new(LoadoutName::try_new("Test").unwrap())
             .with_package("helix")
@@ -885,12 +892,12 @@ mod tests {
                 StrictVarName::try_new("EDITOR").unwrap(),
                 VarValue::specified("hx"),
             )
-            .with_patch(patch)
+            .with_attachment(attachment)
             .with_lifecycle_hook(hook);
 
         assert_eq!(l.packages(), &["helix", "zellij"]);
         assert_eq!(l.vars().len(), 1);
-        assert_eq!(l.patches().len(), 1);
+        assert_eq!(l.attachments().len(), 1);
         assert_eq!(l.lifecycle_hooks().len(), 1);
     }
 
@@ -905,13 +912,28 @@ mod tests {
     }
 
     #[test]
+    fn attachments_key_in_loadout() {
+        for key in ["attachments", "patches", "patch"] {
+            let src = format!("name = \"d\"\n{key} = [{{ dest = \"a\", source = \"/s\" }}]\n");
+            let l: Loadout = toml::from_str(&src).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(l.attachments().len(), 1, "{key}");
+            assert!(
+                toml::to_string(&l).unwrap().contains("attachments"),
+                "{key}"
+            );
+        }
+        let both = "name = \"d\"\nattachments = []\npatches = []\n";
+        toml::from_str::<Loadout>(both).unwrap_err();
+    }
+
+    #[test]
     fn full_loadout_round_trips_through_toml() {
         let src = r#"
             name        = "dev"
             description = "Editor + terminal multiplexer"
             packages    = ["helix", "zellij"]
 
-            patches = [
+            attachments = [
                 { dest = "etc/foo", source = "./foo" },
                 { dest = "etc/bar", source = ["b1", "b2"] },
                 { dest = "themes/", source = "./themes/**/*.toml" },
@@ -932,8 +954,8 @@ mod tests {
         assert_eq!(parsed.name().as_ref(), "dev");
         assert_eq!(parsed.description(), Some("Editor + terminal multiplexer"));
         assert_eq!(parsed.packages(), &["helix", "zellij"]);
-        // `source = ["b1", "b2"]` fans out into two patches.
-        assert_eq!(parsed.patches().len(), 4);
+        // `source = ["b1", "b2"]` fans out into two attachments.
+        assert_eq!(parsed.attachments().len(), 4);
         assert_eq!(parsed.vars().len(), 3);
         assert_eq!(parsed.lifecycle_hooks().len(), 1);
 

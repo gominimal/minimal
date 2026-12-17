@@ -1490,6 +1490,10 @@ pub(crate) fn plan_start_with(
     if !start.detach && !has_terminal {
         return Err(StartNeedsTerminal::new(&entry.name).into());
     }
+    let entry_io = bytes
+        .filter(|_| !entry.implicit)
+        .map(|bytes| picked_spec_io(bytes, &entry))
+        .transpose()?;
     let mut args = ActivateArgs::unflagged();
     args.name.clone_from(&start.name);
     args.attach = !start.detach;
@@ -1510,7 +1514,7 @@ pub(crate) fn plan_start_with(
         options: ActivationOptions {
             offer_scaffold: false,
             entry: Some(entry.name.clone()),
-            entry_declared: !entry.implicit,
+            entry_io,
             box_name: start.name.clone(),
             quic443: other.quic443,
             vpn_network_names: other.vpn_network_names.clone(),
@@ -1963,9 +1967,9 @@ pub struct ActivationOptions {
     pub offer_scaffold: bool,
     /// The session entry the box is created from, when it is not `default`.
     pub entry: Option<String>,
-    /// Whether `entry` was read from a `minimal.toml`. It is false for the
-    /// implicit `default` entry.
-    pub entry_declared: bool,
+    /// The settings that `entry` had in the `minimal.toml` the caller
+    /// checked it from. `None` for the implicit `default` entry.
+    pub entry_io: Option<SpecIo>,
     /// The `[box] name` of the box's spec.
     pub box_name: Option<String>,
     /// The `--quic443` of a start. `min session activate` does
@@ -2848,7 +2852,7 @@ fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<Proj
     entry_egress(&file, entry)
 }
 
-/// A mount table of a run command, `patch` or its alias `patches`, in a
+/// A mount table of a run command, `attachment` or its alias `attachments`, in a
 /// table of the project Box Type of the entry that runs the command. The
 /// box host reads these mounts from the entry's own table only. The
 /// command ends with exit 3 (`main.rs`), the code the architecture gives
@@ -2901,7 +2905,7 @@ fn refuse_type_run_mounts(
             .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
     );
     let found = layers.iter().find_map(|(layer, table)| {
-        ["patch", "patches"]
+        ["attachments", "attachment", "patches", "patch"]
             .into_iter()
             .find(|key| matches!(table.get(*key), Some(toml::Value::Table(_))))
             .map(|key| (layer, key))
@@ -3418,7 +3422,7 @@ pub(crate) fn loadout_layer(
     // and sets aside `network`.
     const APPLIED: [&str; 7] = [
         "packages",
-        "patches",
+        "attachments",
         mfile::expand::ENV_VARS_KEY,
         "lifecycle_hooks",
         mfile::expand::TRUSTED_CAS_KEY,
@@ -3731,12 +3735,12 @@ pub(crate) fn box_entry(
             .map_err(format_error)?;
     }
     wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
-    // `patches` written as a table is the alias of `patch`, the mounts of
+    // `attachments` written as a table is the alias of `attachment`, the mounts of
     // the entry's run command, which the box host reads from the entry.
     let run_command_mounts =
-        entry.sets_run_command() && matches!(spec.get("patches"), Some(toml::Value::Table(_)));
+        entry.sets_run_command() && matches!(spec.get("attachments"), Some(toml::Value::Table(_)));
     if !run_command_mounts {
-        wire.patches = list(spec, "patches").map_err(format_error)?;
+        wire.attachments = list(spec, "attachments").map_err(format_error)?;
     }
     tracing::info!(
         entry = %wire.name,
@@ -5232,7 +5236,7 @@ pub(crate) fn put_expanded_spec(
     put_spec(request, &spec)
 }
 
-const KEPT_EXPANDED_SECTIONS: [&str; 3] = ["secrets", "env_vars", "patches"];
+const KEPT_EXPANDED_SECTIONS: [&str; 3] = ["secrets", "env_vars", "attachments"];
 
 /// The expanded `trusted_cas`, one canonical certificate to an item, goes on the spec's own list.
 /// The client never sends `infrastructure_cas`: only the box's provider adds those.
@@ -5265,8 +5269,8 @@ pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: 
         entry = %spec.entry,
         secrets = count("secrets"),
         env_vars = count("env_vars"),
-        patches = count("patches"),
-        "put the expanded spec's secrets, env_vars and patches on the box spec"
+        attachments = count("attachments"),
+        "put the expanded spec's secrets, env_vars and attachments on the box spec"
     );
 }
 
@@ -5667,9 +5671,11 @@ pub(crate) fn plain_entry_box_spec(
 /// steps: whether the box has a terminal (`io.pty_enabled`) and its
 /// `box.lifetime`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SpecIo {
-    pub(crate) pty_enabled: bool,
-    pub(crate) lifetime: mfile::spec::Lifetime,
+pub struct SpecIo {
+    /// Whether the box has a terminal.
+    pub pty_enabled: bool,
+    /// When the box ends.
+    pub lifetime: mfile::spec::Lifetime,
 }
 
 impl SpecIo {
@@ -5718,11 +5724,24 @@ pub(crate) fn entry_spec_io(
         Some(found) => found.clone(),
         None => pick_start_entry(TypeFilter::SESSION, Some(&bytes), &entries, None)?,
     };
-    let facts = crate::loadouts::entry_verb_facts(Some(&bytes), &picked)
+    picked_spec_io(&bytes, &picked)
+}
+
+/// The [`SpecIo`] that `entry` gets from its layers in `bytes`, the
+/// project's `minimal.toml`.
+///
+/// # Errors
+///
+/// An invalid `minimal.toml` (exit 3).
+pub(crate) fn picked_spec_io(
+    bytes: &[u8],
+    entry: &mfile::entry::BoxEntry,
+) -> anyhow::Result<SpecIo> {
+    let facts = crate::loadouts::entry_verb_facts(Some(bytes), entry)
         .map_err(|error| ProjectFileInvalid { error })?;
     Ok(SpecIo {
         // A box with no run command runs its login shell on a terminal.
-        pty_enabled: !picked.sets_run_command() || facts.attributes.pty_enabled == Some(true),
+        pty_enabled: !entry.sets_run_command() || facts.attributes.pty_enabled == Some(true),
         lifetime: facts.attributes.lifetime,
     })
 }
@@ -5806,7 +5825,7 @@ fn entry_command(
         Some(task) => task,
         // An entry with a terminal is no task. Only its action keys and
         // its `args` schema are read as a task's: its other keys, such as
-        // its `patches` list, are not a task's settings.
+        // its `attachments` list, are not a task's settings.
         None => {
             let action: toml::Table = entry
                 .body
@@ -6028,9 +6047,11 @@ pub(crate) struct BoxEntryCreate<'a> {
     pub(crate) project_root: &'a camino::Utf8Path,
     /// The entry. `None` applies the session entry pick.
     pub(crate) entry: Option<&'a str>,
-    /// Whether the caller read the entry from a `minimal.toml`. Such an
-    /// entry never falls back to the implicit `default` entry.
-    pub(crate) entry_declared: bool,
+    /// The settings that the entry had in the `minimal.toml` the caller
+    /// checked it from. Such an entry never falls back to another one, and
+    /// the create refuses a spec with other settings. `None` for an entry
+    /// the file does not declare.
+    pub(crate) entry_io: Option<SpecIo>,
     /// The arguments typed after the entry's name, for its run command.
     pub(crate) entry_args: &'a [String],
     /// The spec's `[box] name`.
@@ -6092,15 +6113,8 @@ pub(crate) fn put_box_entry(
         create.selected,
         create.entry_args,
     )?;
-    // Checked after the spec is built, so a file that went away during the
-    // build is seen. The implicit entry has the name `default`, so the name
-    // cannot tell it from a declared one.
-    if create.entry_declared && project_file_bytes(create.dir)?.is_none() {
-        return Err(crate::task::ProjectFileNotFound {
-            dir: create.dir.as_std_path().to_path_buf(),
-            message: crate::task::project_file_not_found_message(create.dir),
-        }
-        .into());
+    if let Some(checked) = create.entry_io {
+        refuse_changed_entry(request, create.dir, create.entry, checked)?;
     }
     if let Some(hooks) = spec_hooks {
         put_spec_hooks(request, hooks)?;
@@ -6111,6 +6125,44 @@ pub(crate) fn put_box_entry(
         "put the entry's spec on the create request"
     );
     Ok(())
+}
+
+/// Refuses the create of the declared `entry` whose `minimal.toml` changed
+/// after the caller checked it: the file is gone, it no longer declares the
+/// entry, or the spec on `request` has settings other than `checked`.
+/// Called after the spec is built, so a change during the build is seen.
+///
+/// # Errors
+///
+/// That refusal, and an invalid `minimal.toml` (exit 3).
+fn refuse_changed_entry(
+    request: &minimald_rpc::CreateSessionRequest,
+    dir: &camino::Utf8Path,
+    entry: Option<&str>,
+    checked: SpecIo,
+) -> anyhow::Result<()> {
+    let Some(bytes) = project_file_bytes(dir)? else {
+        return Err(crate::task::ProjectFileNotFound {
+            dir: dir.as_std_path().to_path_buf(),
+            message: crate::task::project_file_not_found_message(dir),
+        }
+        .into());
+    };
+    // The implicit entry has the name `default`, so the name on the spec
+    // cannot tell it from a declared one.
+    let declared = mfile::entry::read_entries(&bytes)
+        .map_err(|error| ProjectFileInvalid { error })?
+        .iter()
+        .any(|found| entry == Some(found.name.as_str()));
+    if declared && request_spec_io(request)? == checked {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Cannot create the box: the entry {entry} in {file} changed while the box was being \
+         created. No box was created. Run the command again.",
+        entry = printable(entry.unwrap_or(mfile::entry::DEFAULT_ENTRY_NAME)),
+        file = mfile::MFILE_NAME,
+    )
 }
 
 /// The project root to record for an activation from `dir`. Tarball sync already resolved it as
@@ -7954,7 +8006,7 @@ pub(crate) async fn activate_box(
                         dir: &utf8_path,
                         project_root: &project_root,
                         entry: options.entry.as_deref(),
-                        entry_declared: options.entry_declared,
+                        entry_io: options.entry_io,
                         box_name: options.box_name.as_deref(),
                         selected: &selected,
                         global: Some(global),
@@ -8577,13 +8629,14 @@ pub(crate) async fn activate_box(
         })
         .await?;
 
-    // Collect the client-side patches before the wire contribution moves into the
+    // Collect the client-side attachments before the wire contribution moves into the
     // `ConfigureLoadout` RPC. These land in the final Composition whether the response is
-    // `Materialized` or `Pending`, so the client is authoritative for them. Any daemon-side patches
+    // `Materialized` or `Pending`, so the client is authoritative for them. Any daemon-side attachments
     // that come back through a `Pending` response's `SubmitVerdict` get appended below.
-    let mut collected_patches = ActivationStep::ComposeLoadout
+    let mut collected_attachments = ActivationStep::ComposeLoadout
         .run(async {
-            let mut collected_patches = minimal_client::contribution_patch_uploads(&contribution);
+            let mut collected_attachments =
+                minimal_client::contribution_attachment_uploads(&contribution);
 
             // Composing is a second round trip after the create, because the daemon's composer
             // reads the project config out of the session's workspace, not from a path on this
@@ -8641,7 +8694,7 @@ pub(crate) async fn activate_box(
                     args.no_prompt || global.no_input || !can_prompt_interactively();
                 if non_interactive {
                     // NoPromptHook fake-approves every unapproved item so handle_response finishes
-                    // both the var and patch gates and records everything in `summary`. If anything
+                    // both the var and attachment gates and records everything in `summary`. If anything
                     // was recorded, the abort comes before the verdict ships, as the daemon must
                     // not see those fake approvals. Only when `summary` is empty (every daemon-sent
                     // item was already handled by the user's policy) does the verdict submit and
@@ -8688,7 +8741,7 @@ pub(crate) async fn activate_box(
                             &summary.as_toml_snippet(),
                         ));
                     }
-                    collected_patches.extend(approved_patches_from_verdict(&verdict));
+                    collected_attachments.extend(approved_attachments_from_verdict(&verdict));
                     let submitted = submit_verdict_and_wait(&mut client, session_id, verdict).await;
                     if let Err(error) = submitted {
                         // The verdict never landed: the activation is abandoned with
@@ -8723,7 +8776,7 @@ pub(crate) async fn activate_box(
                     )
                     .await;
                     if let Ok((_, _, ref approved)) = result {
-                        collected_patches.extend(approved.iter().cloned());
+                        collected_attachments.extend(approved.iter().cloned());
                     }
                     let final_policy = hooks.into_final_policy();
                     if final_policy != initial_policy {
@@ -8761,7 +8814,7 @@ pub(crate) async fn activate_box(
             // On the Ready path `initial_policy` is only used inside the Pending branch, so the `_`
             // binding keeps the compiler from flagging it.
             let _ = initial_policy;
-            Ok::<_, anyhow::Error>(collected_patches)
+            Ok::<_, anyhow::Error>(collected_attachments)
         })
         .await?;
 
@@ -8795,7 +8848,7 @@ pub(crate) async fn activate_box(
         .await?;
 
     // Finalize has to happen before attach is allowed, as a Materializing session is not attachable
-    // and the launcher reads patches from `<workspace>/patches/`. Patches dedup by sandbox
+    // and the launcher reads attachments from `<workspace>/patches/`. Attachments dedup by sandbox
     // destination: the composer's post-gate check guarantees any duplicates are exact matches, so
     // collapsing is safe. The cleanup after a failed finalize settles the session and its row
     // itself and handles a Ctrl-C of its own (`cleanup_after_failed_finalize`), so the activation's
@@ -8804,7 +8857,7 @@ pub(crate) async fn activate_box(
     let mut interrupt_guard = Some(interrupt_guard);
     ActivationStep::Finalize
         .run(async {
-            minimal_client::dedup_patch_uploads(&mut collected_patches);
+            minimal_client::dedup_attachment_uploads(&mut collected_attachments);
             // The registration's lease is held across the finalize and, when
             // that fails, across the cleanup destroy too: only the destroy's
             // answer says whether a box is live behind the row.
@@ -8816,7 +8869,7 @@ pub(crate) async fn activate_box(
             if let Err(e) = upload_and_finalize(
                 &mut client,
                 id,
-                &collected_patches,
+                &collected_attachments,
                 &hook_scripts,
                 finalize_hook_budget,
             )
@@ -8828,11 +8881,8 @@ pub(crate) async fn activate_box(
                 // `min ls` doesn't fill with half-finalized sessions, and
                 // withdraw the row the registration bought with it,
                 // unless the session finished first and was kept, or may
-                // have been. A box that only its creator starts is destroyed
-                // whatever its finalize did: this command starts no
-                // entrypoint in it, and so nothing would end a kept one.
-                let outcome =
-                    best_effort_destroy(&mut client, id, !io.entrypoint_needs_its_creator()).await;
+                // have been.
+                let outcome = destroy_after_failed_finalize(&mut client, id, io).await;
                 // A session that is kept, or may be, keeps its egress: its
                 // destroy retires it.
                 if outcome != CleanupOutcome::Destroyed
@@ -8901,16 +8951,15 @@ pub(crate) async fn activate_box(
     // host refuses its report.
     ActivationStep::HoldName
         .run(async {
-            // A box with no terminal takes no hold: nobody attaches to it,
-            // so it is not reached by its name.
-            if !io.pty_enabled {
-                return Ok(());
-            }
-            if holds_name_with_vm_host(kind, request.config.network)
-                && let Some(name) = box_name.as_deref()
-            {
-                hold_box_name_with_vm_host(control_sock.clone(), name, Some(id), true).await;
-            }
+            hold_created_box_name(
+                io,
+                kind,
+                request.config.network,
+                control_sock.clone(),
+                box_name.as_deref(),
+                id,
+            )
+            .await;
             Ok::<_, anyhow::Error>(())
         })
         .await?;
@@ -8933,6 +8982,35 @@ pub(crate) async fn activate_box(
         project_root,
         timeout,
     })
+}
+
+/// The cleanup of the box `id` after a failed finalize. A box that only its creator starts is
+/// destroyed whatever its finalize did: this command starts no entrypoint in it, and so nothing
+/// would end a kept one. Any other box is kept when its finalize completed after all.
+pub(crate) async fn destroy_after_failed_finalize(
+    client: &mut client::Client,
+    id: boxes::SessionId,
+    io: SpecIo,
+) -> CleanupOutcome {
+    best_effort_destroy(client, id, !io.entrypoint_needs_its_creator()).await
+}
+
+/// Holds the name of the created box `id` with the VM host, where the host takes one. A box with
+/// no terminal takes no hold: nobody attaches to it, so it is not reached by its name.
+pub(crate) async fn hold_created_box_name(
+    io: SpecIo,
+    kind: paths::HostKind,
+    network: boxes::NetworkMode,
+    control_sock: Option<std::path::PathBuf>,
+    name: Option<&str>,
+    id: boxes::SessionId,
+) {
+    if io.pty_enabled
+        && holds_name_with_vm_host(kind, network)
+        && let Some(name) = name
+    {
+        hold_box_name_with_vm_host(control_sock, name, Some(id), true).await;
+    }
 }
 
 /// The normalized form of each subnet flag entry, such as `10.0.0.1/8` to `10.0.0.0/8`. Entries
@@ -8959,7 +9037,7 @@ mod tests {
     }
 
     /// [`entry_request`] with `selected` loadouts, for an entry that the
-    /// caller read from a `minimal.toml` when `entry_declared`.
+    /// caller checked from a `minimal.toml` when `entry_declared`.
     fn entry_request_with(
         root: &camino::Utf8Path,
         entry: &str,
@@ -8976,6 +9054,9 @@ mod tests {
             boxes::BoxPolicy::default(),
         );
         let mut contribution = boxes::wire::request::WireContribution::default();
+        let entry_io = entry_declared
+            .then(|| entry_spec_io(root, Some(entry)))
+            .transpose()?;
         put_box_entry(
             &mut request,
             &mut contribution,
@@ -8983,7 +9064,7 @@ mod tests {
                 dir: root,
                 project_root: root,
                 entry: Some(entry),
-                entry_declared,
+                entry_io,
                 entry_args: &[],
                 box_name: None,
                 selected,
@@ -9064,7 +9145,7 @@ mod tests {
                     }
                 })
                 .collect(),
-            patches: Vec::new(),
+            attachments: Vec::new(),
             lifecycle_hooks: Vec::new(),
         };
         let gate = |hooks: &crate::prompt::NoPromptHook, set: bool| {
@@ -9176,6 +9257,70 @@ mod tests {
         // entry.
         for selected in [&SelectedLoadouts::default(), &selected] {
             entry_request_with(root, "default", false, selected).expect("the implicit entry");
+        }
+    }
+
+    /// A create sends the settings its command checked. An entry that the
+    /// file no longer declares, or declares with another terminal or
+    /// lifetime, is refused, and no other entry takes its place.
+    #[test]
+    fn an_entry_that_changed_after_its_check_is_refused() {
+        const FILE: &str = "[sessions.dev]\n\n[tasks.build]\nexec = [\"make\"]\n";
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let write = |text: &str| std::fs::write(root.join(mfile::MFILE_NAME), text).unwrap();
+        let create = |entry: &str, checked: SpecIo| {
+            let mut request = minimald_rpc::CreateSessionRequest::new(
+                String::new(),
+                paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+                boxes::NetworkMode::HostNet,
+                boxes::BoxPolicy::default(),
+            );
+            put_box_entry(
+                &mut request,
+                &mut boxes::wire::request::WireContribution::default(),
+                &BoxEntryCreate {
+                    dir: root,
+                    project_root: root,
+                    entry: Some(entry),
+                    entry_io: Some(checked),
+                    entry_args: &[],
+                    box_name: None,
+                    selected: &SelectedLoadouts::default(),
+                    global: None,
+                },
+            )
+        };
+        write(FILE);
+        let build = entry_spec_io(root, Some("build")).unwrap();
+        let dev = entry_spec_io(root, Some("dev")).unwrap();
+        create("build", build).expect("an unchanged task entry");
+        create("dev", dev).expect("an unchanged session entry");
+
+        for (entry, checked, text) in [
+            ("build", build, "[sessions.dev]\n"),
+            (
+                "build",
+                build,
+                "[tasks.build]\nexec = [\"make\"]\nlifetime = \"until_stopped\"\n",
+            ),
+            (
+                "build",
+                build,
+                "[boxes.build]\nexec = [\"make\"]\npty_enabled = true\n",
+            ),
+            ("dev", dev, "[boxes.dev]\nexec = [\"make\"]\n"),
+        ] {
+            write(text);
+            let error = create(entry, checked).expect_err(text);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Cannot create the box: the entry {entry} in minimal.toml changed while the \
+                     box was being created. No box was created. Run the command again."
+                ),
+                "{text}"
+            );
         }
     }
 
@@ -9370,7 +9515,7 @@ mod tests {
                 dir: root,
                 project_root: root,
                 entry: None,
-                entry_declared: false,
+                entry_io: None,
                 box_name: None,
                 selected: &SelectedLoadouts::default(),
                 global: None,

@@ -1,31 +1,6 @@
-//! The configuration the verified network kernel (`netcore`) decides frames
-//! against, and the builders that make each part of it from the product's
-//! own facts.
-//!
-//! The kernel's [`Config`] changes only through its own operations, so the
-//! holder here starts it empty (no row, no member, the node's baseline not
-//! in force, no alias opening) and every part that goes in is built by one
-//! function of this module:
-//!
-//! - a row's rules come from the policy the registry registered the row
-//!   with, the policy after `boxes::effective_egress` filled it, read into
-//!   the kernel's [`Declared`] ([`declared`]) and made enforceable by
-//!   [`policy::effective`], the one way the kernel makes rules
-//!   ([`effective_of`]);
-//! - a row's names are numbers from one interner ([`NameIds`]): its own box
-//!   name, and the box-zone names its `allow_dns_hosts` lists;
-//! - a resident `host_ip` box's rules are kept by session beside the
-//!   configuration, because the kernel takes the whole member list each
-//!   time it changes and its rules cannot be copied;
-//! - the host alias's state comes from the product's own listeners and the
-//!   exposure table ([`alias_state`]).
-//!
-//! The registry keeps the configuration in step: every write section that
-//! changes a row or a resident `host_ip` box makes the matching change here,
-//! under its own lock, and a change the configuration cannot follow is
-//! counted, logged and repaired by rebuilding it from the registry in the
-//! same section. The egress gate decides every frame it relays, in both
-//! directions, by this configuration.
+//! The configuration the verified network kernel (`netcore`) decides frames against, and the
+//! builders that make each part of it from the product's own facts. The registry keeps it in step
+//! with its rows, and a change it cannot follow is repaired by rebuilding it from the registry.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -67,19 +42,13 @@ use crate::net::egress_gate::{REFUSAL_NOTES_PER_SOURCE, REFUSAL_WINDOW};
 use crate::net::host_exposures::{self, HostExposure};
 use crate::net::kernel_names::{NO_NAME, NameIds, listed_zone_names, names_host, zone_name};
 
-/// A lock a frame is decided under was poisoned: a panic happened while it
-/// was held, so what it guards may be half changed, and no frame is decided
-/// on it ([`unpoisoned`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Poisoned;
 
-/// Why a frame toward a guest is recorded nowhere and not delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unrecorded {
-    /// The configuration's lock or the box's tables' was poisoned.
     Poisoned,
-    /// The kernel's reading sends the frame to a row that has no tables. A
-    /// broken invariant: a row's tables exist while it holds its address.
+    /// Broken invariant: a row's tables exist while it holds its address.
     Misrouted,
 }
 
@@ -89,20 +58,12 @@ impl From<Poisoned> for Unrecorded {
     }
 }
 
-/// The guard `taken` holds, or [`Poisoned`] when its lock was poisoned: the
-/// one way the frame path takes the configuration's lock and a box's
-/// tables' locks. A poisoned lock is never decided on, and the frame it
-/// meets is dropped. The registry's write sections take the configuration's
-/// lock another way ([`crate::box_registry`]): they decide nothing, and go
-/// on keeping the configuration in step with the registry.
+/// A poisoned lock is never decided on: the frame that meets it is dropped.
 pub(crate) fn unpoisoned<G>(taken: LockResult<G>) -> Result<G, Poisoned> {
     taken.map_err(|_| Poisoned)
 }
 
-/// The guard `taken` holds, for a record a frame leaves in the kernel's
-/// tables while it decides nothing; `None` when the lock was poisoned
-/// ([`unpoisoned`]), said in a debug line: the record is skipped, nothing is
-/// touched, and the frame goes on as it was decided.
+/// A poisoned lock skips the record, and the frame goes on as it was decided.
 pub(crate) fn recordable<G>(taken: LockResult<G>) -> Option<G> {
     match unpoisoned(taken) {
         Ok(guard) => Some(guard),
@@ -113,64 +74,47 @@ pub(crate) fn recordable<G>(taken: LockResult<G>) -> Option<G> {
     }
 }
 
-/// What this host can enforce, as the kernel's policy reads it. The flag
-/// changes only what is reported as unenforced for a box at the host's
-/// address, and no rule: the kernel hands over the same policy either way.
+/// The flag changes only what is reported as unenforced for a box at the host's address, and no
+/// rule.
 const HOST: Abilities = Abilities {
     per_box_host_address: true,
 };
 
-/// The block that holds every IPv4 address: what an absent `allow_subnets`
-/// reaches in the product's compiled rules once `effective_egress` has left
-/// it absent (the allow-all reading before the deny-all default is in force,
-/// or behind the daemon's opt-out).
+/// What an absent `allow_subnets` reaches after `effective_egress` leaves it absent.
 const EVERY_SUBNET: Net = Net::V4(Cidr { addr: 0, prefix: 0 });
 
-/// The box zone's apex on the wire, `min.internal`: the name the kernel
-/// narrows a DNS query from a row that names nothing to.
+/// `min.internal` in wire format.
 pub(crate) const ZONE_APEX_WIRE: &[u8] = b"\x03min\x08internal\x00";
 
-/// The ICMP protocol number, as the product's compiled rules write it.
 const IPPROTO_ICMP: u8 = 1;
 
-/// Why the configuration could not be built or a row could not join it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum KernelConfigError {
-    /// The switch subnet is not a block the kernel can plan.
     #[error("the switch subnet is not a block the network kernel can plan: {0:?}")]
     Plan(PlanError),
-    /// Every name number has been given out.
     #[error("the network kernel's name numbers are exhausted")]
     NamesExhausted,
-    /// A row already holds the address, or it is not one a row may hold.
     #[error("the network kernel refused a row at {addr}")]
     RowRefused { addr: Ipv4Addr },
-    /// The kernel refused the configuration's starting row list.
     #[error("the network kernel refused an empty row list")]
     Sources,
-    /// A box's kernel tables cannot be made for `names` declared names: its
-    /// DNS table would need room for more admissions than the table holds.
     #[error("the network kernel cannot make tables for a box declaring {names} names")]
     TablesRefused { names: usize },
 }
 
-/// How long a TCP reply record lives after the first FIN, and after every
-/// later segment while one side has sent FIN and the other has not.
+/// Reply record lifetime after the first FIN, and after each later segment until the other side
+/// sends FIN.
 const TCP_CLOSING_WINDOW: Duration = Duration::from_secs(120);
 
-/// How long a TCP reply record lives after the second FIN, or a reset.
+/// Reply record lifetime after the second FIN, or a reset.
 const TCP_CLOSED_WINDOW: Duration = Duration::from_secs(10);
 
-/// `d` in whole milliseconds, as the kernel's clock counts.
 fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The limits of the DNS tables of a box whose declaration names `names`
-/// DNS hosts (the node: its baseline's endpoint names; the cohort: its
-/// members' names together): the gate's existing capacities and windows,
-/// with room for a name's full quota of admissions for each name, and for
-/// one name when none is declared.
+/// Reserves a name's full quota of admissions for each name, and for one name when none is
+/// declared.
 fn pin_limits(names: usize) -> pins::Limits {
     pins::Limits {
         asked_cap: DNS_OUTSTANDING_QUERY_CAP,
@@ -185,10 +129,6 @@ fn pin_limits(names: usize) -> pins::Limits {
     }
 }
 
-/// The limits of one box's three kernel tables, for a box whose
-/// declaration names `names` DNS hosts: the reply table's capacity, sweep
-/// interval and windows, the refusal notes' and the DNS tables', each the
-/// gate's existing value, and the closing windows.
 fn table_limits(names: usize) -> TableLimits {
     TableLimits {
         windows: Windows {
@@ -212,10 +152,8 @@ fn table_limits(names: usize) -> TableLimits {
     }
 }
 
-/// The DNS hosts `policy` declares, as the box's DNS table numbers them:
-/// each normalized as a question is matched against it
-/// ([`dns_pins::normalized`]), the first occurrence kept. A name's number is
-/// its position here.
+/// A name's number is its position here. Each host is normalized the way a question is matched, and
+/// the first occurrence is kept.
 pub(crate) fn dns_names(policy: Option<&EgressPolicy>) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for host in policy
@@ -231,39 +169,23 @@ pub(crate) fn dns_names(policy: Option<&EgressPolicy>) -> Vec<String> {
     names
 }
 
-/// One box's tables, or the cohort's DNS table, with the names its DNS
-/// table numbers by position, each table under its own lock. Beside each
-/// name, its encoding on the wire (labels of 1 to 63 bytes, lowered, at most
-/// 255 bytes in all), the form an answer's asked name is compared in;
-/// `None` for a name that cannot be encoded, which no answer matches.
+/// `wire[i]` is `names[i]` encoded for comparison with an answer's asked name. `None` means the
+/// name cannot be encoded, so no answer matches it.
 struct Held<T> {
     names: Vec<String>,
     wire: Vec<Option<Vec<u8>>>,
     tables: Mutex<T>,
-    /// A box's reply table has opened its first record since these tables
-    /// were made: the once-per-box line is said.
     first_flow: AtomicBool,
-    /// A box's reply table has reached its cap since these tables were made:
-    /// the once-per-box line is said.
     filled: AtomicBool,
-    /// The frames toward the box its reply table refused at its cap, for
-    /// the tests ([`KernelConfig::refused_at_cap_of`]).
     #[cfg(test)]
     refused_at_cap: AtomicU64,
-    /// The DNS table has admitted its first address since it was made: the
-    /// once-per-box line is said.
     first_pin: AtomicBool,
-    /// The addresses answers offered the DNS table that it refused for room,
-    /// for the tests ([`KernelConfig::refused_for_room_of`]).
     #[cfg(test)]
     refused_for_room: AtomicU64,
-    /// The DNS table's flow capacity, as it was made.
     dns_flows_cap: usize,
-    /// The frames the DNS table admitted on a window alone because its flows
-    /// were at their capacity.
     at_cap_admitted: AtomicU64,
-    /// When the at-capacity line was last said, in the kernel's clock;
-    /// `u64::MAX` before it ever was.
+    /// Kernel-clock milliseconds when the at-capacity line was last said, `u64::MAX` before it
+    /// ever was.
     at_cap_said_ms: AtomicU64,
 }
 
@@ -287,14 +209,11 @@ impl<T> Held<T> {
         }
     }
 
-    /// The number of the name `name`, by equality: its position.
     fn number_of(&self, name: &str) -> Option<u32> {
         let at = self.names.iter().position(|held| held == name)?;
         u32::try_from(at).ok()
     }
 
-    /// The number of the name whose wire encoding is `asked`, by byte
-    /// equality.
     fn number_of_wire(&self, asked: &[u8]) -> Option<u32> {
         let at = self
             .wire
@@ -304,9 +223,6 @@ impl<T> Held<T> {
     }
 }
 
-/// `name` (already normalized) on the wire: each label behind its length,
-/// letters lowered, ending in the root; `None` when a label is empty or
-/// longer than 63 bytes, or the whole is longer than 255.
 fn wire_of(name: &str) -> Option<Vec<u8>> {
     let mut wire = Vec::with_capacity(name.len() + 2);
     if !name.is_empty() {
@@ -322,8 +238,6 @@ fn wire_of(name: &str) -> Option<Vec<u8>> {
     (wire.len() <= 255).then_some(wire)
 }
 
-/// Says, once at a registration, each declared DNS host of the box at
-/// `addr` that cannot be encoded on the wire: no answer will match it.
 fn say_unencodable(addr: Ipv4Addr, names: &[String]) {
     for name in names.iter().filter(|name| wire_of(name).is_none()) {
         tracing::debug!(
@@ -335,8 +249,6 @@ fn say_unencodable(addr: Ipv4Addr, names: &[String]) {
     }
 }
 
-/// The three empty tables of the box at `addr` whose DNS table numbers
-/// `names`, made by the kernel's one constructor.
 fn row_held(addr: Ipv4Addr, names: Vec<String>) -> Result<Held<BoxTables>, KernelConfigError> {
     match tables_for(u32::from(addr), table_limits(names.len())) {
         Some(tables) => Ok(Held::new(names, tables)),
@@ -344,8 +256,6 @@ fn row_held(addr: Ipv4Addr, names: Vec<String>) -> Result<Held<BoxTables>, Kerne
     }
 }
 
-/// One answer's addresses as a DNS table is offered them: all it gave, the
-/// ones the floor kept, the switch's own addresses and the instant.
 struct Offered<'a> {
     plan: &'a Plan,
     given: &'a [u32],
@@ -355,7 +265,6 @@ struct Offered<'a> {
 }
 
 impl Offered<'_> {
-    /// For each kept address, whether `pins` admitted it before the answer.
     fn held_before(&self, pins: &Pins) -> Vec<bool> {
         self.kept
             .iter()
@@ -363,8 +272,6 @@ impl Offered<'_> {
             .collect()
     }
 
-    /// What the lines about `answer` read, from the table `held` names by
-    /// `number`, checked by `rules`.
     fn taken<T>(
         &self,
         whose: Whose,
@@ -423,8 +330,6 @@ impl Offered<'_> {
     }
 }
 
-/// What the lines about a frame toward a guest read, after the kernel's
-/// tables made `seen` of it: `before` is the reply table's fill before it.
 fn said_of(
     held: &Held<BoxTables>,
     flows: &netcore::flow::Flows,
@@ -449,9 +354,6 @@ fn said_of(
     }
 }
 
-/// A DNS table owned by `owner` with room for `names`; when the kernel
-/// cannot make one that large, an empty one at the largest size it makes,
-/// said in an error line: names past its room are refused for room.
 fn pins_or_largest(owner: u32, names: usize, whose: &'static str) -> Pins {
     if let Some(pins) = Pins::new(owner, pin_limits(names)) {
         return pins;
@@ -468,10 +370,7 @@ fn pins_or_largest(owner: u32, names: usize, whose: &'static str) -> Pins {
         .expect("a DNS table at the largest size the kernel makes is made")
 }
 
-/// The most distinct DNS hosts one box may declare: the most a DNS table
-/// holds room for, at a name's quota of admissions each. Derived once from
-/// the kernel's own refusal, so the number is written nowhere: the largest
-/// count whose DNS table the kernel makes.
+/// Derived from the kernel's own refusal by bisection, so the limit is written nowhere.
 pub(crate) fn most_declared_names() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
@@ -488,47 +387,29 @@ pub(crate) fn most_declared_names() -> usize {
     })
 }
 
-/// What a registration says of one row, as the registry holds it while the
-/// row is inserted.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RowFacts<'a> {
-    /// The box's name.
     pub(crate) name: &'a str,
-    /// The row's egress policy after `boxes::effective_egress`; `None` is
-    /// the allow-all that function leaves.
+    /// `None` is the allow-all that `boxes::effective_egress` leaves.
     pub(crate) policy: Option<&'a EgressPolicy>,
-    /// The box declares a credentialed upstream.
     pub(crate) laned: bool,
-    /// The row is a task row of a box: it has no name and no lane.
+    /// A task row has no name and no lane.
     pub(crate) task_row: bool,
-    /// The registry record's generation (`BoxRecord::generation`).
     pub(crate) generation: u64,
 }
 
-/// What the registry says of one row when its configuration is rebuilt:
-/// the row's policy is the one the holder kept for its address.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RowShape<'a> {
-    /// The box's name.
     pub(crate) name: &'a str,
-    /// The box declares a credentialed upstream.
     pub(crate) laned: bool,
-    /// The row is a task row of a box.
     pub(crate) task_row: bool,
-    /// The registry record's generation (`BoxRecord::generation`).
     pub(crate) generation: u64,
 }
 
-/// A change the configuration could not follow: the registry changed the
-/// row at `addr` and the kernel's operation found the configuration
-/// different from it. The registry repairs it ([`KernelConfig::rebuild`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Diverged {
-    /// The operation that failed.
     op: &'static str,
-    /// The row's address.
     addr: Ipv4Addr,
-    /// What refused it, when it was refused rather than not found.
     refused: Option<KernelConfigError>,
 }
 
@@ -550,28 +431,20 @@ impl Diverged {
     }
 }
 
-/// What an admit says of one resident `host_ip` box.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MemberFacts<'a> {
-    /// The box's egress policy after `boxes::effective_egress`; `None` is
-    /// the allow-all that function leaves.
+    /// `None` is the allow-all that `boxes::effective_egress` leaves.
     pub(crate) policy: Option<&'a EgressPolicy>,
-    /// The box declares a credentialed upstream.
     pub(crate) laned: bool,
 }
 
-/// The names one row holds in the interner, so its retirement gives them
-/// back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RowNames {
-    /// The row's own zone name; `None` for a task row.
+    /// `None` for a task row.
     own: Option<String>,
-    /// The box-zone names its `allow_dns_hosts` lists.
     listed: Vec<String>,
 }
 
-/// One resident `host_ip` box's enforced policy, and the DNS hosts it
-/// declares.
 struct MemberRules {
     effective: Effective,
     resolves_names: bool,
@@ -579,9 +452,6 @@ struct MemberRules {
     allow_subnets: Option<Vec<String>>,
 }
 
-/// What the alias's state is built from: the node row's ports, where the
-/// hostname proxy listens; the baseline's ports at the alias; and the
-/// exposure table.
 #[derive(Debug, Clone, Default)]
 struct AliasInputs {
     hostname_proxy: Vec<u16>,
@@ -589,43 +459,28 @@ struct AliasInputs {
     exposures: Vec<HostExposure>,
 }
 
-/// The kernel's whole decision for a frame a guest sent
-/// ([`KernelConfig::decide_egress`]): egress_first's answer, the finish
-/// step's outcome for a frame a judge decides, how many resident
-/// `host_ip` boxes the configuration holds, and the registry records the
-/// decision was made for ([`AskedFor`]), read under the same lock.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Decided {
     pub(crate) first: First,
     pub(crate) outcome: Option<Outcome>,
     pub(crate) members: usize,
     pub(crate) asked: AskedFor,
-    /// The frame was admitted on a DNS window alone because the table's
-    /// flows were at their capacity; `None` otherwise.
     pub(crate) at_cap: Option<AtCap>,
 }
 
-/// A frame a DNS table admitted on its window alone at its flow capacity:
-/// what the at-capacity line reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AtCap {
-    /// The table's flow capacity.
     pub(crate) cap: usize,
-    /// How many frames the table has so admitted, this one included.
     pub(crate) admitted_at_cap: u64,
-    /// The line is due: it was not said in the last minute.
     pub(crate) say: bool,
 }
 
-/// How often the at-capacity line is said for one table at most: once a
-/// minute, the existing window.
+/// The at-capacity line is said at most once a minute per table.
 const AT_CAP_LINE_MS: u64 = 60_000;
 
-/// Whether a frame `sent` a DNS table admitted with `egress`, the table's
-/// `pins` after it, was admitted on the window alone because the table's
-/// flows were at their capacity: a frame with ports, not a closing segment,
-/// admitted on the window with no flow, at a full flow table. A frame with
-/// no ports and a closing segment ride the window by their own shape.
+/// Counts a frame admitted on the DNS window alone because the table's flows are at capacity.
+/// Frames with no ports and closing segments ride the window by their own shape, so they are not
+/// counted.
 fn at_cap_of(
     held: &Held<impl Sized>,
     pins: &Pins,
@@ -663,170 +518,97 @@ fn at_cap_of(
     })
 }
 
-/// What the kernel's tables made of a frame toward a guest, with what the
-/// lines about it read from the box's reply table at that moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Recorded {
-    /// What the frame did to the tables.
     pub(crate) seen: Seen,
-    /// The frame opened the first record these tables have held.
     pub(crate) first_flow: bool,
-    /// The frame's record took the reply table to its cap, the first time
-    /// for these tables.
     pub(crate) filled: bool,
-    /// Records the frame ended: expired, or closed by the client.
     pub(crate) ended: usize,
-    /// Records the reply table holds after the frame, and its cap.
     pub(crate) held: usize,
     pub(crate) cap: usize,
-    /// The generation of the registry record whose row's tables these are
-    /// ([`KernelConfig::generation_at`]); `None` for the node's own tables.
+    /// `None` for the node's own tables.
     pub(crate) generation: Option<u64>,
 }
 
-/// A frame toward a guest after its second reading, the one it was recorded
-/// under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Toward {
-    /// The frame's destination is a row's address, the node's or the
-    /// cohort's, by the configuration this reading read.
+    /// The destination is a row's, the node's or the cohort's address, by the configuration this
+    /// reading read.
     pub(crate) observed: bool,
-    /// What the frame did to its box's tables, when it reached them.
     pub(crate) recorded: Option<Recorded>,
 }
 
-/// Whose DNS table took an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Whose {
-    /// The row's at this address.
     Row([u8; 4]),
-    /// The node's.
     Node,
-    /// The cohort's: the resident host_ip boxes' together.
     Cohort,
 }
 
-/// What one DNS table made of an answer, with what the lines about it read.
 pub(crate) struct Taken {
-    /// The table.
     pub(crate) whose: Whose,
-    /// The asked name, as the table's list holds it.
     pub(crate) name: String,
-    /// What the table did.
     pub(crate) answer: Answer,
-    /// The answer's addresses the floor kept, in the answer's order: the
-    /// ones the fates are for, one each.
+    /// In the answer's order, one per fate.
     pub(crate) offered: Vec<u32>,
-    /// For each of `offered`, whether the table admitted it before.
     pub(crate) held_before: Vec<bool>,
-    /// The answer's addresses the floor removed, each with the rule the
-    /// check gives it (the floor is below the check, so always a refusal).
+    /// The floor is below the check, so each rule is a refusal.
     pub(crate) floored: Vec<(u32, rebind::Rebind)>,
-    /// The answer gave the table its first admission since it was made.
     pub(crate) first_pin: bool,
-    /// For the node's table, the baseline's categories naming the name.
+    /// Node table only: the baseline's categories naming the name.
     pub(crate) entry: Option<String>,
 }
 
-/// What the kernel's DNS tables made of one answer toward a box.
 pub(crate) struct Answered {
-    /// A table at the answer's destination holds names an answer is matched
-    /// against, read or not.
+    /// A table at the destination holds names an answer is matched against, whether or not it was
+    /// read.
     pub(crate) tables: bool,
-    /// Why the kernel's reader did not read the datagram as an answer, when
-    /// it did not: no table was offered it.
     pub(crate) unread: Option<dnsa::Unread>,
-    /// The answer held more addresses, or its aliases reached more names,
-    /// than the kernel's reader keeps (`dnsa::MAX_ADDRS`,
-    /// `dnsa::MAX_CHAIN`): the rest were offered to no table.
+    /// The answer held more addresses or aliases than the kernel's reader keeps, so the rest were
+    /// offered to no table.
     pub(crate) cut: bool,
-    /// What each table offered the answer did, in the order offered.
     pub(crate) taken: Vec<Taken>,
-    /// The generation of the registry record whose row's tables are at the
-    /// answer's destination ([`KernelConfig::generation_at`]), and of the
-    /// resident `host_ip` boxes' record, as the configuration held them when
-    /// the answer was taken: a line names a box only while the registry holds
-    /// that record.
+    /// The generations as the configuration held them when the answer was taken. A line names a box
+    /// only while the registry holds that record.
     pub(crate) row_generation: Option<u64>,
     pub(crate) cohort_generation: Option<u64>,
 }
 
-/// The kernel's configuration, with what keeps it in step with the
-/// registry: the name numbers, the names and the policy of each row, each
-/// resident `host_ip` box's policy by session, what the alias is built
-/// from, and how many times the configuration was found different from the
-/// registry.
 pub(crate) struct KernelConfig {
     subnet: SwitchSubnet,
     config: Config,
     names: NameIds,
-    /// By row address: the names the row holds.
     row_names: BTreeMap<u32, RowNames>,
-    /// By row address: the policy the registry registered the row with,
-    /// after `boxes::effective_egress`. Kept for every row the registry
-    /// holds, so a rebuild reads each row's policy here.
+    /// Kept for every row the registry holds, so a rebuild reads each row's policy here.
     row_policies: BTreeMap<u32, Option<EgressPolicy>>,
-    /// By row address: the generation of the registry record the row was
-    /// made or last restated from ([`Self::generation_at`]).
     row_generations: BTreeMap<u32, u64>,
-    /// The generation of the resident `host_ip` boxes' record the members
-    /// were last given with (`BoxRegistry::host_ip_cohort`), `None` while
-    /// there is none.
     cohort_generation: Option<u64>,
-    /// By session: the resident `host_ip` boxes' policies, in session order.
     members: BTreeMap<SessionId, MemberRules>,
     alias_inputs: AliasInputs,
-    /// The exposure list last given ([`Self::set_exposures`]), kept so a
-    /// list the exposure table hands out again unchanged is known as given
-    /// without comparing its entries.
+    /// Lets a list the exposure table hands out again unchanged be recognized without comparing
+    /// entries.
     exposures_from: Option<Arc<[HostExposure]>>,
-    /// How many times an operation found the configuration different from
-    /// the registry and it was rebuilt.
     divergences: u64,
-    /// By row address: the row's kernel tables, with the names its DNS
-    /// table numbers. They exist exactly while a row holds the address: made
-    /// empty when the row is registered, made empty again when it is
-    /// registered again or at the end of a relay that carried it, and
-    /// dropped with the row. The node's own row has these too: they are the
-    /// ones its frames are decided by while the node's baseline is not in
-    /// force, when the node's address routes as its row both ways.
+    /// Exist exactly while a row holds the address, and are emptied when the row is registered
+    /// again or at the end of a relay that carried it. The node's own row has these too, and they
+    /// decide its frames while the baseline is not in force.
     row_tables: BTreeMap<u32, Held<BoxTables>>,
-    /// The node's tables, owned by the node's address, with its baseline's
-    /// endpoint names in the baseline's order. Reached while the baseline is
-    /// in force: by the node's unmarked frames and by frames toward the
-    /// node's address, and, under the mark spelling, by the cohort for its
-    /// reply records and notes. Its DNS table is made empty again when the
-    /// baseline changes.
+    /// Reached only while the baseline is in force: by the node's unmarked frames, by frames toward
+    /// the node's address, and under the mark spelling by the cohort for its reply records and
+    /// notes. The DNS table is emptied when the baseline changes.
     node_tables: Held<BoxTables>,
-    /// The cohort's DNS table, owned by the address the cohort sends from
-    /// under the configuration's spelling, with its members' names together,
-    /// normalized and sorted. Reached by the cohort's frames while the
-    /// baseline is in force. Made empty again when the members change.
+    /// Holds the members' names together, normalized and sorted. Reached by the cohort's frames
+    /// while the baseline is in force, and emptied when the members change.
     cohort_pins: Held<Pins>,
-    /// The rules a DNS answer to the node is checked by: the baseline's
-    /// blocks allowed, nothing denied (the gate's existing check takes the
-    /// grant's allowance for the baseline's names).
+    /// The baseline's blocks allowed, nothing denied.
     node_rules: netcore::policy::Rules,
-    /// The baseline's endpoints last adopted, as given and in their order:
-    /// its names and its blocks, which `node_rules` and the node's DNS
-    /// admissions were checked against.
     node_endpoints: Vec<String>,
-    /// For each name of the node's DNS table, the baseline's categories that
-    /// name it, as the node plane's pin line spells them (`registry,cache`):
-    /// labels for that line, deciding nothing.
+    /// Labels for the pin line, deciding nothing.
     node_labels: BTreeMap<String, String>,
-    /// The rules a DNS answer to the cohort is checked by: the union of the
-    /// resident members' allowed subnets of the members that name a DNS
-    /// host, nothing denied.
     cohort_rules: netcore::policy::Rules,
-    /// How many frames the kernel's finish step answered `Misrouted`: a
-    /// frame handed to the wrong kind's call, or with tables not its box's.
-    /// Zero in every test.
     misrouted: AtomicU64,
 }
 
-/// The rules made from a policy allowing `allow` and denying nothing, by the
-/// builders a registration uses.
 fn rules_from(allow: Option<Vec<String>>) -> netcore::policy::Rules {
     let policy = EgressPolicy {
         allow_subnets: allow,
@@ -837,8 +619,6 @@ fn rules_from(allow: Option<Vec<String>>) -> netcore::policy::Rules {
     effective_of(&declared(Some(&policy), false, false, "answer"), "answer").rules()
 }
 
-/// The cohort's answer rules, from its members: the allowed subnets of each
-/// member that names a DNS host, together, each once.
 fn cohort_rules(members: &BTreeMap<SessionId, MemberRules>) -> netcore::policy::Rules {
     let mut allow: Vec<String> = Vec::new();
     for member in members.values().filter(|member| member.resolves_names) {
@@ -851,8 +631,7 @@ fn cohort_rules(members: &BTreeMap<SessionId, MemberRules>) -> netcore::policy::
     rules_from(Some(allow))
 }
 
-/// The cohort's names: its members' DNS hosts together, normalized, each
-/// once, sorted (members come and go in no fixed order).
+/// Sorted, because members come and go in no fixed order.
 fn cohort_names(members: &BTreeMap<SessionId, MemberRules>) -> Vec<String> {
     let names: std::collections::BTreeSet<String> = members
         .values()
@@ -861,8 +640,6 @@ fn cohort_names(members: &BTreeMap<SessionId, MemberRules>) -> Vec<String> {
     names.into_iter().collect()
 }
 
-/// The address the cohort sends from under `sources`' spelling: the node's
-/// with the mark, or the plan's own cohort address.
 fn cohort_owner(sources: &Sources) -> u32 {
     let plan = sources.plan();
     match sources.spelling() {
@@ -883,11 +660,6 @@ impl fmt::Debug for KernelConfig {
 }
 
 impl KernelConfig {
-    /// The configuration of a switch with nothing registered: no row, no
-    /// member, the node's baseline not in force and nothing in it, and no
-    /// exposure open at the alias; Minimal's own listeners' ports held.
-    /// Host-address boxes are told apart from the node
-    /// by the mark on the node's address.
     pub(crate) fn new(subnet: SwitchSubnet) -> Result<Self, KernelConfigError> {
         let plan = plan_of(subnet).map_err(KernelConfigError::Plan)?;
         let sources = Sources::new(plan, Vec::new(), false, CohortSpelling::NodeWithMark)
@@ -925,10 +697,6 @@ impl KernelConfig {
         })
     }
 
-    /// The configuration of a switch whose registry holds `rows`, in the
-    /// order given, and the resident `host_ip` boxes `members`: each row and
-    /// each member built by the same builders a registration uses. The
-    /// node's baseline and the alias are as [`Self::new`] leaves them.
     #[cfg(test)]
     pub(crate) fn from_parts<'a>(
         subnet: SwitchSubnet,
@@ -947,26 +715,19 @@ impl KernelConfig {
         Ok(built)
     }
 
-    /// The kernel's configuration, to decide by.
     pub(crate) fn config(&self) -> &Config {
         &self.config
     }
 
-    /// The generation of the registry record the row at `addr` was made or
-    /// last restated from, when a row holds `addr`.
     pub(crate) fn generation_at(&self, addr: [u8; 4]) -> Option<u64> {
         self.row_generations.get(&u32::from_be_bytes(addr)).copied()
     }
 
-    /// The generation of the resident `host_ip` boxes' record, as the last
-    /// change of the members set it.
     pub(crate) fn cohort_generation(&self) -> Option<u64> {
         self.cohort_generation
     }
 
-    /// Adds a row at `addr`, after every row there is. Refused, with nothing
-    /// changed and no name held, when a row already holds `addr`, when `addr`
-    /// is not an address a row may hold, or when the name numbers run out.
+    /// A refused row changes nothing and holds no name.
     pub(crate) fn register_row(
         &mut self,
         addr: Ipv4Addr,
@@ -987,8 +748,7 @@ impl KernelConfig {
         }
     }
 
-    /// The declaration of one row, holding its names in the interner. On
-    /// an error no name is held.
+    /// Holds the row's names in the interner, and none on an error.
     fn row_decl(&mut self, facts: &RowFacts<'_>) -> Result<(RowDecl, RowNames), KernelConfigError> {
         let dns_hosts: &[String] = facts
             .policy
@@ -1026,10 +786,7 @@ impl KernelConfig {
         Ok((decl, RowNames { own, listed }))
     }
 
-    /// Whether a row may hold `addr`: an address the plan leases, the
-    /// node's, or the cohort's, which is an ordinary lease while host-address
-    /// boxes send from the node's address with the mark. Whether a row holds
-    /// it already is not asked.
+    /// The cohort's address is an ordinary lease only under the mark spelling.
     pub(crate) fn may_hold(&self, addr: Ipv4Addr) -> bool {
         let plan = self.config.sources.plan();
         let addr = u32::from(addr);
@@ -1039,14 +796,11 @@ impl KernelConfig {
                 && addr == plan.cohort())
     }
 
-    /// Keeps the policy the registry registered the row at `addr` with.
     pub(crate) fn note_policy(&mut self, addr: Ipv4Addr, policy: Option<&EgressPolicy>) {
         self.row_policies.insert(u32::from(addr), policy.cloned());
     }
 
-    /// Follows the registry's insert of a row at `addr`: a restate of the
-    /// row held there when the registry held one (`occupied`), so no other
-    /// row's index moves, and a registration otherwise.
+    /// A restate when the registry held a row there, so no other row's index moves.
     pub(crate) fn keep_row(
         &mut self,
         addr: Ipv4Addr,
@@ -1060,9 +814,8 @@ impl KernelConfig {
             .map_err(|error| Diverged::refused("register", addr, error))
     }
 
-    /// Replaces the declaration of the row at `addr` in place. The names the
-    /// new declaration holds are taken before the old ones are given back,
-    /// so a name both hold keeps its number.
+    /// The names the new declaration holds are taken before the old ones are given back, so a name
+    /// both hold keeps its number.
     fn restate_row(&mut self, addr: Ipv4Addr, facts: &RowFacts<'_>) -> Result<(), Diverged> {
         let tables = row_held(addr, dns_names(facts.policy))
             .map_err(|error| Diverged::refused("restate", addr, error))?;
@@ -1077,15 +830,12 @@ impl KernelConfig {
         if let Some(before) = self.row_names.insert(key, names) {
             self.release_names(&before);
         }
-        // A row registered again starts with empty tables.
         self.row_tables.insert(key, tables);
         self.row_generations.insert(key, facts.generation);
         Ok(())
     }
 
-    /// Follows the registry's removal of the row at `addr`: the row, its
-    /// names and its policy go. The node's row takes the hostname proxy's
-    /// ports at the alias with it.
+    /// Dropping the node's row also clears the hostname proxy's ports at the alias.
     pub(crate) fn drop_row(&mut self, addr: Ipv4Addr) -> Result<(), Diverged> {
         let key = u32::from(addr);
         self.row_policies.remove(&key);
@@ -1119,8 +869,7 @@ impl KernelConfig {
         }
     }
 
-    /// Follows the registry's rename of the row at `addr` to `name`. A task
-    /// row has no name, so only that it is held is checked.
+    /// A task row has no name, so only that it is held is checked.
     pub(crate) fn rename_row(&mut self, addr: Ipv4Addr, name: &str) -> Result<(), Diverged> {
         let key = u32::from(addr);
         let Some(task_row) = self.row_names.get(&key).map(|names| names.own.is_none()) else {
@@ -1153,11 +902,8 @@ impl KernelConfig {
         Ok(())
     }
 
-    /// Follows the admit of a resident `host_ip` box, or of new rules for
-    /// one: the members go to the kernel again, in session order, and
-    /// `generation` is the generation of the resident boxes' record after
-    /// the admit. Both change in this one call, so no frame is decided on
-    /// the new members under the old record's generation, or the reverse.
+    /// The members and `generation` change in this one call, so no frame is decided on the new
+    /// members under the old record's generation, or the reverse.
     pub(crate) fn keep_member(
         &mut self,
         session: SessionId,
@@ -1170,9 +916,6 @@ impl KernelConfig {
         self.cohort_generation = generation;
     }
 
-    /// Follows a resident `host_ip` box's leaving the union, with
-    /// `generation` the generation of the resident boxes' record after it,
-    /// as [`Self::keep_member`] takes it.
     pub(crate) fn drop_member(&mut self, session: SessionId, generation: Option<u64>) {
         if self.members.remove(&session).is_some() {
             self.sync_members();
@@ -1181,8 +924,6 @@ impl KernelConfig {
         self.cohort_generation = generation;
     }
 
-    /// Makes the cohort's DNS table empty again, numbering its members'
-    /// names together.
     fn renew_cohort_pins(&mut self) {
         let names = cohort_names(&self.members);
         let pins = pins_or_largest(
@@ -1194,8 +935,6 @@ impl KernelConfig {
         self.cohort_rules = cohort_rules(&self.members);
     }
 
-    /// Makes the tables of the row at `addr` empty again, when a row holds
-    /// it: the end of a relay that carried it. Nothing else changes.
     pub(crate) fn empty_tables_at(&mut self, addr: Ipv4Addr) {
         let key = u32::from(addr);
         if !self.row_tables.contains_key(&key) {
@@ -1221,21 +960,10 @@ impl KernelConfig {
         self.row_tables.insert(key, held);
     }
 
-    /// Adopts the node's baseline: whether it is in force, the blocks its
-    /// endpoints name (each endpoint the product's compiled rules read as an
-    /// IPv4 block), and its ports at the alias. An endpoint that is not such
-    /// a block is left out: a host name, which the node plane pins by its
-    /// answers, or a bare address, silently; a term spelled as a block, with
-    /// a warning.
-    /// `node_names` are the baseline's endpoint names in its order, each
-    /// once, as the node's DNS table numbers them. The node's DNS table is
-    /// kept when the baseline's in-force flag, its endpoints (names, and the
-    /// blocks the node's admissions were checked against) and its names are
-    /// unchanged; otherwise made empty, so no address admitted under an old
-    /// allow list outlives it. The node's address is the plan's, fixed for
-    /// the configuration's life, and an entry's category is not given: a
-    /// category is a label; it decides nothing the table holds. Node tables
-    /// whose lock was poisoned are never adopted: the node gets empty ones.
+    /// An endpoint that is not an IPv4 block is left out. The node's DNS table is kept only when
+    /// the in-force flag, the endpoints and the names are unchanged, so no address admitted under
+    /// an old allow list outlives it. Node tables whose lock was poisoned are never adopted: the
+    /// node gets empty ones.
     pub(crate) fn adopt_baseline<'a>(
         &mut self,
         in_force: bool,
@@ -1286,11 +1014,9 @@ impl KernelConfig {
             .filter_map(|endpoint| match net_of(endpoint) {
                 Net::V4(cidr) if cidr.prefix <= 32 => Some(cidr),
                 _ => {
-                    // A host name, and a bare address, are left out without
-                    // a word: the node plane pins a name by its answers, and
-                    // the baseline's reader warns of a bare address. A term
-                    // spelled as a block that is not one should never get
-                    // here, as both readers refuse it.
+                    // A host name is pinned by its answers, and the baseline's reader warns of a
+                    // bare address. A term spelled as a block that is not one should not get here,
+                    // as both readers refuse it.
                     if endpoint.contains('/') {
                         tracing::warn!(
                             endpoint = %endpoint,
@@ -1307,22 +1033,15 @@ impl KernelConfig {
         self.refresh_alias();
     }
 
-    /// Gives the node's DNS table its names' labels: for each name, the
-    /// baseline's categories that name it, as the node plane's pin line
-    /// spells them. Labels only; they decide nothing.
     pub(crate) fn set_node_labels(&mut self, labels: impl IntoIterator<Item = (String, String)>) {
         self.node_labels = labels.into_iter().collect();
     }
 
-    /// Sets the ports the node's row admits, where the hostname proxy
-    /// listens at the alias, and the alias's state from them.
     pub(crate) fn set_hostname_proxy(&mut self, ports: &[u16]) {
         self.alias_inputs.hostname_proxy = ports.to_vec();
         self.refresh_alias();
     }
 
-    /// Whether `open` is the exposure list last given, the same list the
-    /// exposure table handed out then.
     pub(crate) fn holds_exposures(&self, open: &Arc<[HostExposure]>) -> bool {
         // Identity, not contents: this relies on `HostExposures::current`
         // handing back the same `Arc` while neither the table nor the
@@ -1332,10 +1051,6 @@ impl KernelConfig {
             .is_some_and(|given| Arc::ptr_eq(given, open))
     }
 
-    /// Sets the host exposures the alias opens at, as the exposure table
-    /// gives them with Minimal's own listeners' ports left out, and the
-    /// alias's state from them. Whether the configuration changed: `false`
-    /// when the list holds the exposures already set.
     pub(crate) fn set_exposures(&mut self, open: &Arc<[HostExposure]>) -> bool {
         self.exposures_from = Some(Arc::clone(open));
         if self.alias_inputs.exposures.as_slice() == open.as_ref() {
@@ -1346,16 +1061,10 @@ impl KernelConfig {
         true
     }
 
-    /// Rebuilds the configuration from the registry's `rows` after `cause`
-    /// showed it different from them: counted, logged, and each row built
-    /// again from its kept policy by the builders a registration uses. The
-    /// members, the baseline and the alias are kept. Tables are kept only
-    /// for the registration they were made for, and never when their lock
-    /// was poisoned: such a row, the node or the cohort gets empty ones. A
-    /// row the builders refuse again is said and has no row in the
-    /// configuration afterwards, while the registry still holds it: its own
-    /// frames are dropped as an unregistered source's, and a frame toward it
-    /// is delivered and recorded nowhere.
+    /// Tables are kept only for the registration they were made for, and never when their lock was
+    /// poisoned. A row the builders refuse again has no row in the configuration while the registry
+    /// still holds it: its frames are dropped as an unregistered source's, and a frame toward it is
+    /// delivered and recorded nowhere.
     pub(crate) fn rebuild<'a>(
         &mut self,
         rows: impl IntoIterator<Item = (Ipv4Addr, RowShape<'a>)>,
@@ -1408,14 +1117,9 @@ impl KernelConfig {
                 );
             }
         }
-        // The reply records and notes of every row the rebuilt configuration
-        // holds are the ones it held: a rebuild repairs the rules, and keeps
-        // a row's records only for the registration they were made for. A
-        // row whose registration differs from the one its tables were made
-        // for, or whose tables' lock was poisoned, keeps the rebuilt row's
-        // empty tables, as a new registration's are. A row's DNS table is kept
-        // only while its names are numbered as before; otherwise it is the
-        // rebuilt row's empty one, so no admission is ever read under
+        // Reply records and notes are kept only for the registration they were made for, and never
+        // when their lock was poisoned: otherwise the rebuilt row's empty tables stand. A row's DNS
+        // table is kept only while its names are numbered as before, so no admission is read under
         // another name.
         for (key, held) in std::mem::take(&mut self.row_tables) {
             let Some(kept) = fresh.row_tables.get_mut(&key) else {
@@ -1450,12 +1154,9 @@ impl KernelConfig {
             }
             *rebuilt = tables;
         }
-        // The node's numbering comes from the baseline, which a rebuild
-        // keeps, and so do its endpoints, which the next adoption of the
-        // same baseline compares with, and its names' labels, which the
-        // node's DNS lines are said with. The node's tables belong to the
-        // node's own address, fixed for the configuration's life; they are
-        // kept unless their lock was poisoned.
+        // A rebuild keeps the node's baseline numbering, endpoints and labels. The node's tables
+        // belong to the node's address, which is fixed, so they are kept unless their lock was
+        // poisoned.
         if self.node_tables.tables.is_poisoned() {
             tracing::error!(
                 "the node's kernel tables' lock was poisoned by a panic; the rebuilt node's \
@@ -1483,8 +1184,6 @@ impl KernelConfig {
         fresh.row_policies = std::mem::take(&mut self.row_policies);
         fresh.members = std::mem::take(&mut self.members);
         fresh.cohort_rules = cohort_rules(&fresh.members);
-        // The cohort's tables were made for the resident boxes' record, which
-        // a rebuild keeps with its generation.
         fresh.cohort_generation = self.cohort_generation;
         if self.cohort_pins.tables.is_poisoned() {
             tracing::error!(
@@ -1513,20 +1212,16 @@ impl KernelConfig {
         *self = fresh;
     }
 
-    /// How many times the configuration was found different from the
-    /// registry and rebuilt.
     #[cfg(test)]
     pub(crate) fn divergences(&self) -> u64 {
         self.divergences
     }
 
-    /// Gives the kernel the members again, in session order.
     fn sync_members(&mut self) {
         let members = self.members_list();
         self.config.set_members(members);
     }
 
-    /// Gives the kernel the alias's state built from its inputs.
     fn refresh_alias(&mut self) {
         let alias = alias_state(
             &self.alias_inputs.hostname_proxy,
@@ -1536,7 +1231,6 @@ impl KernelConfig {
         self.config.set_alias(alias);
     }
 
-    /// Gives back every name one row holds.
     fn release_names(&mut self, names: &RowNames) {
         if let Some(own) = &names.own {
             self.names.release(own);
@@ -1544,8 +1238,6 @@ impl KernelConfig {
         self.names.release_all(&names.listed);
     }
 
-    /// The members, in session order, each with rules made afresh from its
-    /// kept policy.
     fn members_list(&self) -> Vec<Member> {
         self.members
             .values()
@@ -1556,15 +1248,10 @@ impl KernelConfig {
             .collect()
     }
 
-    /// The kernel's whole decision for a frame a guest sent: `egress_first`,
-    /// then for a frame it routes to a row, the node or the cohort, that
-    /// kind's `finish_*` on the box's tables, each locked inside the
-    /// configuration's read lock in this order: the cohort's DNS table, then
-    /// the node's tables, then a row's tables. A frame to the host alias is
-    /// decided only on a configuration that holds the exposure list `open`
-    /// the frame read, and `None` is returned before any table is touched
-    /// when it holds another or no list was read yet, for the caller to hand
-    /// the list over and ask again.
+    /// The tables are locked inside the configuration's read lock in this order: the cohort's DNS
+    /// table, then the node's tables, then a row's tables. A frame to the host alias is decided
+    /// only on a configuration that holds the exposure list `open` the frame read. Otherwise `None`
+    /// is returned before any table is touched, for the caller to hand the list over and ask again.
     pub(crate) fn decide_egress(
         &self,
         bytes: &[u8],
@@ -1585,13 +1272,10 @@ impl KernelConfig {
         self.decide_from(first, now).map(Some)
     }
 
-    /// The finish step for `first`: `finish_*` on the routed box's tables. A
-    /// frame no judge decides (no frame, a short header, a stray source, the
-    /// DNS refusal of a row or of the cohort) carries no outcome; its drop is
-    /// egress_first's. A `Misrouted` outcome, or a row egress_first routes to
-    /// that holds no tables, is said and counted, and the frame is dropped.
-    /// [`Poisoned`] when a table lock the decision takes was poisoned: no
-    /// table is touched, and nothing is decided.
+    /// A frame no judge decides carries no outcome, and its drop is egress_first's. A `Misrouted`
+    /// outcome, or a row routed to that holds no tables, is said and counted, and the frame is
+    /// dropped. [`Poisoned`] when a table lock was poisoned: no table is touched and nothing is
+    /// decided.
     fn decide_from(&self, first: First, now: KernelInstant) -> Result<Decided, Poisoned> {
         let members = self.config.members.len();
         let asked = AskedFor {
@@ -1621,11 +1305,8 @@ impl KernelConfig {
                     }
                     outcome
                 }
-                // A routed row with no tables is a broken invariant, not a
-                // case: tables exist exactly while a row holds its address,
-                // and the in-step check (`assert_tables_held`) asserts every
-                // registered row has its tables and the misrouted count is 0,
-                // so in every test this arm is never taken.
+                // A routed row with no tables is a broken invariant: tables exist exactly while a
+                // row holds its address.
                 None => Outcome::Misrouted,
             },
             Arm::Node(_) => {
@@ -1677,24 +1358,14 @@ impl KernelConfig {
         })
     }
 
-    /// How many frames the kernel's finish step answered `Misrouted`. Read
-    /// by the in-step check alone.
     #[cfg(test)]
     pub(crate) fn misrouted(&self) -> u64 {
         self.misrouted.load(Ordering::Relaxed)
     }
 
-    /// Ends the reply records of the box at `addr` whose box-side port is
-    /// `port` over `proto`, when the publication they were opened under is
-    /// retracted: in the row's tables, and at the node's address in the
-    /// node's tables too, where its frames toward a guest are recorded.
-    /// Returns how many records ended.
-    ///
-    /// The node's address has two sets of tables, the node row's (reached
-    /// only while the baseline is not in force) and the node's own; a port's
-    /// end there ends its records in both, wherever they live, and ending a
-    /// port in a set that holds none of its records changes nothing (the
-    /// kernel's own contract for `end_port`).
+    /// The node's address has two sets of tables, the node row's (reached only while the baseline
+    /// is not in force) and the node's own. Ending a port there ends its records in both, and
+    /// ending a port in a set that holds none of its records changes nothing.
     pub(crate) fn end_port_at(&self, addr: [u8; 4], proto: u8, port: u16) -> usize {
         let at = u32::from_be_bytes(addr);
         let mut ended = 0;
@@ -1718,11 +1389,6 @@ impl KernelConfig {
         ended
     }
 
-    /// Records a frame toward a guest in the kernel's tables of the box it is
-    /// for, as `finish_ingress` does: the
-    /// tables chosen by the kernel's own reading (`ingress_first`). `None`
-    /// when no box's tables take it, or their lock was poisoned. Decides
-    /// nothing.
     #[cfg(test)]
     pub(crate) fn record_toward_guest(
         &self,
@@ -1736,14 +1402,8 @@ impl KernelConfig {
             .map(|recorded| recorded.seen)
     }
 
-    /// [`Self::record_toward_guest`], with what the lines about the frame
-    /// read: whether it opened the box's first record or filled its reply
-    /// table (each once for these tables), how many records it ended, and
-    /// the table's fill after it; and whether the frame's destination has
-    /// tables at all, by this reading. [`Unrecorded`] when the tables' lock
-    /// was poisoned, or the frame is for a row that has no tables (counted
-    /// and said as the egress leg's misrouted frame is): nothing is
-    /// recorded, and the frame is not delivered.
+    /// [`Unrecorded`] when the tables' lock was poisoned, or the frame is for a row that has no
+    /// tables: nothing is recorded, and the frame is not delivered.
     pub(crate) fn record_toward_guest_said(
         &self,
         bytes: &[u8],
@@ -1787,10 +1447,6 @@ impl KernelConfig {
         })))
     }
 
-    /// [`Self::record_toward_guest_said`] on the tables of the row at
-    /// `tables_at` rather than the ones the kernel's reading chooses: the one
-    /// way a frame meets another box's tables. For a test of what the relay
-    /// does then.
     #[cfg(test)]
     pub(crate) fn record_toward_guest_into(
         &self,
@@ -1809,8 +1465,6 @@ impl KernelConfig {
         Some(said_of(held, &tables.flows, seen, before))
     }
 
-    /// The addresses answers offered the DNS table at `addr` that it refused
-    /// for room: the node's at the node's address, else the row's there.
     #[cfg(test)]
     pub(crate) fn refused_for_room_of(&self, addr: [u8; 4]) -> Option<u64> {
         let at = u32::from_be_bytes(addr);
@@ -1822,8 +1476,6 @@ impl KernelConfig {
         Some(held.refused_for_room.load(Ordering::Relaxed))
     }
 
-    /// The frames toward the box at `addr` its reply table refused at its
-    /// cap: the node's at the node's address, else the row's there.
     #[cfg(test)]
     pub(crate) fn refused_at_cap_of(&self, addr: [u8; 4]) -> Option<u64> {
         let at = u32::from_be_bytes(addr);
@@ -1835,12 +1487,8 @@ impl KernelConfig {
         Some(held.refused_at_cap.load(Ordering::Relaxed))
     }
 
-    /// Whether the DNS table a question from `src` is routed to (by its
-    /// source and `marked`, as [`Self::record_question`] routes it) is the
-    /// one of the registry record the frame's decision was made for
-    /// (`asked`): a row's table only while the row at `src` is that record's,
-    /// the cohort's only while the resident `host_ip` boxes' record is. The
-    /// node's own table belongs to no record.
+    /// A row's table matches only while the row at `src` is the record's, and the cohort's only
+    /// while the resident `host_ip` boxes' record is. The node's own table belongs to no record.
     pub(crate) fn asks_for(&self, src: [u8; 4], marked: bool, asked: AskedFor) -> bool {
         let dscp = if marked {
             boxes::core::egress::BOX_COHORT_DSCP
@@ -1859,13 +1507,6 @@ impl KernelConfig {
         }
     }
 
-    /// Records a DNS question a guest sent from `src` (the box's mark
-    /// `marked`) in the DNS table the kernel routes that source to: a row's,
-    /// the node's, or the cohort's. `name` is the question's name as the
-    /// rows' names are matched; it is asked under its position in that
-    /// table's list, and not at all when the list does not hold it. Only a
-    /// question addressed to the plan's resolver (`dst`) is asked. `None`
-    /// too when that table's lock was poisoned ([`Self::try_record_question`]).
     #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
@@ -1887,8 +1528,6 @@ impl KernelConfig {
             .flatten()
     }
 
-    /// [`Self::record_question`], as the relay records a question:
-    /// [`Poisoned`] when the table's lock was poisoned, and nothing is asked.
     #[expect(
         clippy::too_many_arguments,
         reason = "the source, its mark, where the question went, its name, id and port, and the \
@@ -1945,9 +1584,6 @@ impl KernelConfig {
         }
     }
 
-    /// Whether a question from `src` (the box's mark `marked`) meets a DNS
-    /// table that holds names, by the routing [`Self::record_question`]
-    /// asks by: the lines about a question are said only for such a box.
     pub(crate) fn asks_names(&self, src: [u8; 4], marked: bool) -> bool {
         let dscp = if marked {
             boxes::core::egress::BOX_COHORT_DSCP
@@ -1969,14 +1605,6 @@ impl KernelConfig {
         }
     }
 
-    /// Offers a DNS answer delivered toward `dst` at `port` to the kernel's
-    /// DNS tables, as `answer::answer` takes it: a
-    /// row's table for a row's address; at the node's address while its
-    /// baseline is in force, the node's table first and then the cohort's.
-    /// Each table is offered the asked name under its position in its own
-    /// list, compared in wire form, and is not offered when its list does
-    /// not hold it. What each table did, in the order offered. Decides
-    /// nothing.
     #[cfg(test)]
     pub(crate) fn record_answer(
         &self,
@@ -1993,9 +1621,8 @@ impl KernelConfig {
             .collect()
     }
 
-    /// [`Self::record_answer`], with what the lines about the answer read
-    /// ([`Answered`]). A table whose lock was poisoned is offered nothing,
-    /// and at the node's address neither is when one is ([`recordable`]).
+    /// A table whose lock was poisoned is offered nothing, and at the node's address neither table
+    /// is when one is poisoned ([`recordable`]).
     pub(crate) fn record_answer_said(
         &self,
         from: SocketAddrV4,
@@ -2028,7 +1655,6 @@ impl KernelConfig {
                 .get(&at)
                 .is_some_and(|held| !held.names.is_empty())
         };
-        // A datagram past the bound is offered to no table.
         if datagram.len() > dns_pins::MAX_DATAGRAM {
             return said;
         }
@@ -2059,11 +1685,9 @@ impl KernelConfig {
             }
         };
         said.cut = given.more || given.chain_cut;
-        // The floor first, applied here: `answer::answer` does not floor, so
-        // this call is what keeps an address of the plane or of the plan's own
-        // block out of a box's DNS table, wherever the plan lies. For a plan
-        // inside the plane it removes nothing the check below would admit
-        // (FL1).
+        // The floor is applied here because `answer::answer` does not floor: this keeps an address
+        // of the plane or of the plan's own block out of a box's DNS table, wherever the plan lies.
+        // For a plan inside the plane it removes nothing the check below would admit.
         let addrs = rebind::floor(&plan, &given.addrs);
         let own = [plan.gateway(), plan.host_alias()];
         let offered = Offered {
@@ -2163,16 +1787,13 @@ impl KernelConfig {
         said
     }
 
-    /// The cohort's answer through `answer::answer`, which takes a box's
-    /// whole tables: the cohort's DNS table is put in the node's tables'
-    /// place for the one call and put back on every path, the guard below
-    /// making it impossible to leave the node holding the cohort's table.
+    /// Puts the cohort's DNS table in the node's tables' place for one `answer::answer` call, and
+    /// puts it back on every path: the guard makes it impossible to leave the node holding the
+    /// cohort's table.
     ///
-    /// Both tables are owned by the address the cohort sends from, which
-    /// under the mark spelling is the node's, so the kernel's table invariant
-    /// holds for the swapped value. Under the cohort's own address the owners
-    /// differ and the swap would be wrong: that spelling, and tables whose
-    /// owners differ, are refused with an error line, and nothing is swapped.
+    /// The swapped table must be owned by the same address as the node's, which holds under the
+    /// mark spelling. Under the cohort's own address the owners differ and the swap would be wrong,
+    /// so that spelling is refused with an error line and nothing is swapped.
     #[expect(
         clippy::too_many_arguments,
         reason = "the two tables, the name, the switch's own addresses, the question's id and \
@@ -2189,8 +1810,6 @@ impl KernelConfig {
         addrs: &[u32],
         now: KernelInstant,
     ) -> Option<Answer> {
-        /// Puts the cohort's DNS table in the node's tables' place, and puts
-        /// both back when dropped.
         struct Swapped<'a> {
             node: &'a mut BoxTables,
             cohort: &'a mut Pins,
@@ -2229,9 +1848,6 @@ impl KernelConfig {
         ))
     }
 
-    /// The policy kept for the row at `addr`, when one is: what the
-    /// registration's warning for subnets the gate does not enforce compares
-    /// a new registration's policy with, and what the tests read.
     pub(crate) fn row_policy(&self, addr: Ipv4Addr) -> Option<Option<EgressPolicy>> {
         self.row_policies.get(&u32::from(addr)).cloned()
     }
@@ -2239,10 +1855,6 @@ impl KernelConfig {
 
 #[cfg(test)]
 impl KernelConfig {
-    /// Panics, naming what differs, unless `self` and `other` hold the same
-    /// rows by address, each with the same rules, flags, names, kept policy
-    /// and record generation, and the same members in session order with the same rules;
-    /// and unless each gives one number to each name.
     pub(crate) fn assert_in_step_with(&self, other: &KernelConfig) {
         assert_eq!(
             self.row_names.keys().collect::<Vec<_>>(),
@@ -2293,11 +1905,6 @@ impl KernelConfig {
         }
     }
 
-    /// Panics unless the tables are held as the rule says: exactly the
-    /// registered rows have tables, each owned by its row's address; the
-    /// node's are owned by the node's address; and the cohort's DNS table by
-    /// the address the cohort sends from under the configuration's spelling.
-    /// Presence and owners only: a rebuilt configuration's tables are new.
     pub(crate) fn assert_tables_held(&self) {
         let rows: Vec<u32> = self.row_names.keys().copied().collect();
         assert_eq!(
@@ -2324,10 +1931,9 @@ impl KernelConfig {
             assert_eq!(tables.pins.owner(), *key, "a row's DNS table is its own");
         }
         let node = self.config.sources.plan().node();
-        // The node's row declares no DNS host. While the baseline is in
-        // force the node's questions are recorded in the node's tables under
-        // the baseline's endpoint names; a DNS host declared on the node's
-        // row would have no number there.
+        // While the baseline is in force the node's questions are recorded in the node's tables
+        // under the baseline's endpoint names, so a DNS host declared on the node's row would have
+        // no number there.
         if let Some(held) = self.row_tables.get(&node) {
             assert!(held.names.is_empty(), "the node's row declares no DNS host");
         }
@@ -2360,14 +1966,10 @@ impl KernelConfig {
         );
     }
 
-    /// Gives out every name number, so the next row naming a name not held
-    /// yet is refused: the one way a test makes the registry's restate of a
-    /// row refused.
     pub(crate) fn exhaust_names_for_tests(&mut self) {
         self.names.exhaust_for_tests();
     }
 
-    /// The DNS table of the row at `addr`, for a test to write to and read.
     pub(crate) fn with_row_pins<T>(
         &self,
         addr: Ipv4Addr,
@@ -2378,8 +1980,6 @@ impl KernelConfig {
         Some(f(&mut tables.pins))
     }
 
-    /// The tables a frame to or from `addr` is recorded in, for a test to
-    /// read: the node's at the node's address, else the row's there.
     #[cfg(test)]
     pub(crate) fn with_tables_at<T>(
         &self,
@@ -2396,10 +1996,6 @@ impl KernelConfig {
         Some(f(&tables))
     }
 
-    /// Replaces the tables of the row at `addr` with ones made by
-    /// [`tables_for`] at the row's own limits but a reply table of `cap`
-    /// records: the one way a kernel table gets a cap. For a test that
-    /// reaches the cap with few records, before anything is recorded in it.
     #[cfg(test)]
     pub(crate) fn shrink_reply_cap(&mut self, addr: [u8; 4], cap: usize) {
         let key = u32::from_be_bytes(addr);
@@ -2413,10 +2009,6 @@ impl KernelConfig {
         self.row_tables.insert(key, Held::new(names, tables));
     }
 
-    /// Replaces the tables of the row at `addr` with ones made by
-    /// [`tables_for`] at the row's own limits but a refusal-note table of
-    /// `cap` notes, `per_client` of them from one client: the reply-cap
-    /// hook's twin, before anything is recorded.
     #[cfg(test)]
     pub(crate) fn shrink_notes_cap(&mut self, addr: [u8; 4], cap: usize, per_client: usize) {
         let key = u32::from_be_bytes(addr);
@@ -2431,10 +2023,6 @@ impl KernelConfig {
         self.row_tables.insert(key, Held::new(names, tables));
     }
 
-    /// Replaces the tables of the row at `addr` with ones made by
-    /// [`tables_for`] at the row's own limits but a DNS flow table of `cap`
-    /// flows, `cap` to one destination: the reply-cap hook's twin, before
-    /// anything is recorded.
     #[cfg(test)]
     pub(crate) fn shrink_dns_flow_cap(&mut self, addr: [u8; 4], cap: usize) {
         let key = u32::from_be_bytes(addr);
@@ -2451,10 +2039,6 @@ impl KernelConfig {
         self.row_tables.insert(key, held);
     }
 
-    /// Retires the DNS entry alone: the DNS table of the row at
-    /// `addr` replaced by an empty one of the same limits, its reply records
-    /// and notes kept, as the holder replaces the node's DNS table alone at
-    /// a baseline change. A relay's end empties all three.
     #[cfg(test)]
     pub(crate) fn retire_row_pins(&mut self, addr: Ipv4Addr) {
         let key = u32::from(addr);
@@ -2469,7 +2053,6 @@ impl KernelConfig {
             .pins = pins;
     }
 
-    /// The cohort's DNS table, for a test to read.
     #[cfg(test)]
     pub(crate) fn with_cohort_pins<T>(&self, f: impl FnOnce(&Pins) -> T) -> T {
         let pins = self
@@ -2480,11 +2063,6 @@ impl KernelConfig {
         f(&pins)
     }
 
-    /// Panics unless the alias's state is the one built from the node row's
-    /// `hostname_proxy` ports, which the registry holds, and from this
-    /// holder's own baseline ports and exposures, which no registry holds:
-    /// so this checks the hostname-proxy part, and the exposures rest on the
-    /// test that writes an exposure file and reads the kernel's arm.
     pub(crate) fn assert_alias_built_from(&self, hostname_proxy: &[u16]) {
         let want = alias_state(
             hostname_proxy,
@@ -2497,7 +2075,6 @@ impl KernelConfig {
         assert_eq!(alias.exposures, want.exposures, "the alias's exposures");
     }
 
-    /// The declaration of the registered row at `key`.
     fn decl_at(&self, key: u32) -> &RowDecl {
         let index = self
             .config
@@ -2507,9 +2084,6 @@ impl KernelConfig {
         &self.config.decls[index]
     }
 
-    /// Panics unless only a task row is without a name, two rows have one
-    /// number exactly when they have one name, and a listed name has the
-    /// number of the box of that name.
     fn assert_one_number_per_name(&self) {
         let rows: Vec<(&RowNames, &RowDecl)> = self
             .row_names
@@ -2536,7 +2110,6 @@ impl KernelConfig {
     }
 }
 
-/// Whether two rule sets are the same, field by field.
 #[cfg(test)]
 fn same_rules(a: &netcore::row::RowRules, b: &netcore::row::RowRules) -> bool {
     a.allow_protocols == b.allow_protocols
@@ -2545,20 +2118,16 @@ fn same_rules(a: &netcore::row::RowRules, b: &netcore::row::RowRules) -> bool {
         && a.laned == b.laned
 }
 
-/// The kernel's plan of the switch's block: the same reserved addresses the
-/// switch keeps (gateway, host alias, node, proxy peer), by the same layout.
+/// Reserves the same addresses as the switch (gateway, host alias, node, proxy peer), by the same
+/// layout.
 pub(crate) fn plan_of(subnet: SwitchSubnet) -> Result<Plan, PlanError> {
     Plan::new(u32::from(subnet.network()), subnet.prefix())
 }
 
-/// The kernel's reading of a policy after `boxes::effective_egress`. A list
-/// that is present stays a list, an empty one included, and an absent one
-/// keeps its meaning in the product's compiled rules: an absent
-/// `deny_subnets` denies nothing and an absent `allow_protocols` passes every
-/// protocol, as the kernel's absent sections do; an absent `allow_subnets`,
-/// or no policy at all, reaches every subnet, which the kernel spells as the
-/// one block that holds every address. A protocol this crate has no number
-/// for is left out, which narrows what passes, and logged under `subject`.
+/// An absent `deny_subnets` denies nothing and an absent `allow_protocols` passes every protocol,
+/// as the kernel's absent sections do. An absent `allow_subnets`, or no policy at all, reaches
+/// every subnet, which the kernel spells as the one block that holds every address. A protocol this
+/// crate has no number for is left out, which narrows what passes, and logged under `subject`.
 pub(crate) fn declared(
     policy: Option<&EgressPolicy>,
     laned: bool,
@@ -2601,11 +2170,8 @@ pub(crate) fn declared(
     }
 }
 
-/// The enforced policy of `declared`. A declaration of which part is not
-/// enforced (an IPv6 block, a block that cannot be read, a prefix past 32)
-/// is accepted as the product's compiled rules accept it, enforcing the
-/// rest, and the skipped entries are logged by their place, under
-/// `subject`.
+/// Entries that are not enforced (an IPv6 block, a block that cannot be read, a prefix past 32) are
+/// skipped as the product's compiled rules skip them, and logged under `subject`.
 pub(crate) fn effective_of(declared: &Declared, subject: &str) -> Effective {
     match policy::effective(declared, &HOST).enforced() {
         Enforced::Whole(effective) => effective,
@@ -2623,10 +2189,6 @@ pub(crate) fn effective_of(declared: &Declared, subject: &str) -> Effective {
     }
 }
 
-/// The alias's state: the node's baseline ports there, every port one of
-/// Minimal's own listeners holds there (the hostname proxy's ports, the
-/// box-name answerer, the Box Egress Proxy, the baseline endpoints), one
-/// holder for each port of a range, and the exposures the table opens.
 pub(crate) fn alias_state(
     hostname_proxy: &[u16],
     baseline_alias_ports: &[host_exposures::PortRange],
@@ -2662,8 +2224,7 @@ pub(crate) fn alias_state(
     }
 }
 
-/// One resident `host_ip` box's enforced policy. The box runs at the host's
-/// address.
+/// The box runs at the host's address.
 fn member_rules(session: SessionId, facts: &MemberFacts<'_>) -> MemberRules {
     let resolves_names = facts
         .policy
@@ -2687,11 +2248,9 @@ fn member_rules(session: SessionId, facts: &MemberFacts<'_>) -> MemberRules {
     }
 }
 
-/// The entries of `policy`'s allowed and denied subnets the gate does not
-/// enforce: every entry that is not an IPv4 block of prefix at most 32 (an
-/// IPv6 block, a prefix past 32, an entry that cannot be read), which the
-/// kernel's configuration leaves out as the product's compiled rules do.
-/// For the warning a registration writes; it decides nothing.
+/// The entries that are not an IPv4 block of prefix at most 32 (an IPv6 block, a prefix past 32, an
+/// entry that cannot be read), which the kernel's configuration leaves out as the compiled rules
+/// do.
 pub(crate) fn unenforced_subnets(policy: Option<&EgressPolicy>) -> (Vec<String>, Vec<String>) {
     let unenforced = |list: Option<&Vec<String>>| -> Vec<String> {
         list.into_iter()
@@ -2706,13 +2265,10 @@ pub(crate) fn unenforced_subnets(policy: Option<&EgressPolicy>) -> (Vec<String>,
     )
 }
 
-/// Whether a box with `policy` names nothing the gate enforces, read as the
-/// kernel reads its row: the rules [`declared`] and [`effective_of`] make
-/// (the ones [`KernelConfig::register_row`] gives the kernel) allow no
-/// subnet, present and empty, and the box names no DNS host, an absent list
-/// and an empty one alike. The condition is the one the kernel decides a
-/// row's DNS refusal by. For the warning a registration writes; it decides
-/// nothing.
+/// Whether a box with `policy` names nothing the gate enforces: the rules [`declared`] and
+/// [`effective_of`] make allow no subnet (present and empty) and the box names no DNS host, an
+/// absent list and an empty one alike. The kernel decides a row's DNS refusal by the same
+/// condition. It decides nothing: the registration warning reads it.
 pub(crate) fn names_nothing(
     policy: Option<&EgressPolicy>,
     laned: bool,
@@ -2804,7 +2360,6 @@ mod tests {
         }
     }
 
-    /// The rules the kernel enforces for `policy` on a box's own row.
     fn row_rules(policy: Option<&EgressPolicy>) -> netcore::row::RowRules {
         let rules = effective_of(&declared(policy, false, false, "test"), "test").rules();
         let read = rules.get();
@@ -2826,18 +2381,12 @@ mod tests {
         assert_eq!(config.sources.spelling(), CohortSpelling::NodeWithMark);
         assert!(config.baseline.is_empty());
         assert!(config.members.is_empty());
-        // The alias as the constructor builds it: no node port and no
-        // exposure, and Minimal's own two listeners' ports held.
         assert!(config.alias.node_ports.is_empty());
         assert_eq!(config.alias.held, alias_state(&[], &[], &[]).held);
         assert_eq!(config.alias.held.len(), 2);
         assert!(config.alias.exposures.is_empty());
     }
 
-    /// Every prefix a switch subnet can hold (8 through 29), at bases across
-    /// the address space, and the default subnet, are blocks the kernel
-    /// plans: the box registry's constructor builds its configuration on
-    /// that.
     #[test]
     fn every_switch_subnet_is_a_block_the_kernel_plans() {
         let bases = [
@@ -2888,17 +2437,14 @@ mod tests {
 
     #[test]
     fn an_absent_list_keeps_its_meaning_and_an_empty_one_reaches_nothing() {
-        // No policy: the allow-all `effective_egress` leaves.
         let all = row_rules(None);
         assert_eq!(all.allow_subnets, None);
         assert_eq!(all.allow_protocols, None);
         assert!(all.deny.is_empty());
-        // A section with every list absent reads the same.
         let absent = row_rules(Some(&EgressPolicy::default()));
         assert_eq!(absent.allow_subnets, None);
         assert_eq!(absent.allow_protocols, None);
         assert!(absent.deny.is_empty());
-        // The deny-all section: present and empty reaches nothing.
         let none = row_rules(Some(&EgressPolicy::deny_all()));
         assert_eq!(none.allow_subnets, Some(Vec::new()));
         assert_eq!(none.allow_protocols, Some(Vec::new()));
@@ -2925,7 +2471,6 @@ mod tests {
 
     #[test]
     fn an_entry_the_compiled_rules_drop_is_not_enforced() {
-        // The written-out allow-all: the IPv6 half grants nothing.
         let all = EgressPolicy {
             allow_subnets: Some(strings(&["0.0.0.0/0", "::/0"])),
             ..EgressPolicy::default()
@@ -2970,7 +2515,6 @@ mod tests {
         assert!(decls[0].resolves_names);
         assert!(decls[0].alias_by_name);
         assert!(!decls[0].task_row);
-        // The box listed before it existed has the number it was listed by.
         assert_eq!(decls[0].names_boxes, vec![decls[1].name_id]);
         assert_ne!(decls[0].name_id, decls[1].name_id);
         assert_ne!(decls[1].name_id, NO_NAME);
@@ -3018,8 +2562,6 @@ mod tests {
         }
         assert_eq!(built.config().decls.len(), 1);
         assert_eq!(built.row_names.len(), 1);
-        // Neither refused row kept a hold: a name taken now and given back
-        // is forgotten, and comes back under a new number.
         for name in ["api.min.internal", "db.min.internal"] {
             let first = built.names.hold(name).unwrap();
             built.names.release(name);
@@ -3120,10 +2662,6 @@ mod tests {
         );
     }
 
-    /// A rebuild keeps a row's reply records, and its DNS table only while
-    /// the row's DNS names are numbered as before: the same list keeps both;
-    /// a list in another order leaves the DNS table empty and the reply
-    /// records in place.
     #[test]
     fn a_rebuild_keeps_a_rows_dns_table_only_while_its_names_are_numbered_as_before() {
         let row = at(9);
@@ -3197,7 +2735,6 @@ mod tests {
         );
     }
 
-    /// Poisons `lock`: a panic while it is held, caught here.
     fn poison<T>(lock: &Mutex<T>) {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3207,9 +2744,6 @@ mod tests {
         assert!(lock.is_poisoned(), "the lock is poisoned");
     }
 
-    /// A row at `addr` declaring `example.org` and `example.net`, made for
-    /// registration `generation`, with a question asked in its DNS table and
-    /// an inbound flow in its reply table at instant 1.
     fn row_with_records(config: &mut KernelConfig, addr: Ipv4Addr, generation: u64) {
         let policy = EgressPolicy {
             allow_subnets: Some(Vec::new()),
@@ -3247,8 +2781,6 @@ mod tests {
         );
     }
 
-    /// The question and the inbound flow [`row_with_records`] put at `addr`,
-    /// read at instant 2: whether the question is live, and how many flows.
     fn records_at(config: &KernelConfig, addr: Ipv4Addr) -> (bool, usize) {
         let held = &config.row_tables[&u32::from(addr)];
         assert!(
@@ -3263,8 +2795,6 @@ mod tests {
         )
     }
 
-    /// The shape of the row at `addr` the registry holds, made for
-    /// registration `generation`.
     fn probe_shape(addr: Ipv4Addr, generation: u64) -> (Ipv4Addr, RowShape<'static>) {
         (
             addr,
@@ -3277,13 +2807,6 @@ mod tests {
         )
     }
 
-    /// A rebuild keeps a row's records only for the registration they were
-    /// made for. Here the registry holds a newer registration at one address
-    /// than the one the configuration made its tables for, as when the
-    /// registration's restate was refused; no registry path refuses a
-    /// restate in a test, so the rebuild is driven directly. That row's
-    /// tables start empty, with the newer generation; the row registered
-    /// once keeps its question and its flow.
     #[test]
     fn a_rebuild_keeps_a_rows_records_only_for_the_registration_they_were_made_for() {
         let (kept, again) = (at(9), at(10));
@@ -3292,6 +2815,8 @@ mod tests {
         row_with_records(&mut config, again, 0);
         assert_eq!(records_at(&config, kept), (true, 1));
         assert_eq!(records_at(&config, again), (true, 1));
+        // A refused restate leaves the registry with a newer registration than the tables were made
+        // for. No registry path refuses a restate in a test, so the rebuild is driven directly.
         config.rebuild(
             [probe_shape(kept, 0), probe_shape(again, 1)],
             Diverged::missing("test", again),
@@ -3309,9 +2834,6 @@ mod tests {
         assert_eq!(config.generation_at(again.octets()), Some(1));
     }
 
-    /// A rebuild never carries tables whose lock was poisoned: the row's,
-    /// the node's and the host_ip boxes' are made empty, with locks that are
-    /// not poisoned, while a row whose lock holds keeps its records.
     #[test]
     fn a_rebuild_never_carries_tables_whose_lock_was_poisoned() {
         let (kept, poisoned) = (at(9), at(10));
@@ -3331,11 +2853,6 @@ mod tests {
         assert!(!config.cohort_pins.tables.is_poisoned());
     }
 
-    /// A rebuild keeps the host_ip boxes' DNS table while their names are
-    /// numbered as the table numbers them: a question asked before is still
-    /// asked after. A table numbered for other names, a state made here by
-    /// hand, is not carried: the rebuilt one numbers the members' names and
-    /// holds no question.
     #[test]
     fn a_rebuild_keeps_the_host_ip_boxes_dns_table_only_under_the_same_names() {
         let mut config = KernelConfig::new(subnet()).unwrap();
@@ -3397,8 +2914,6 @@ mod tests {
         );
     }
 
-    /// An endpoint spelled as a block with a prefix past 32 is left out of
-    /// the kernel's baseline, and the blocks beside it are kept.
     #[test]
     fn a_baseline_block_with_a_prefix_past_32_is_left_out() {
         let mut config = KernelConfig::new(subnet()).unwrap();
@@ -3412,11 +2927,6 @@ mod tests {
         assert_eq!(blocks, [(u32::from(Ipv4Addr::new(203, 0, 113, 0)), 24)]);
     }
 
-    /// A rebuild that meets the node's tables poisoned gives the node empty
-    /// tables with its names and their wire forms: the question asked before
-    /// is gone, a question for the name is asked again, its answer is taken
-    /// by the name's wire form, and the answer's address admits the node's
-    /// TLS opening frame through the deciding entry point.
     #[test]
     fn a_rebuild_that_meets_the_nodes_tables_poisoned_keeps_the_nodes_wire_forms() {
         use boxes::core::egress::TCP_SYN;
@@ -3488,9 +2998,6 @@ mod tests {
         );
     }
 
-    /// A question meeting a row's tables whose lock was poisoned is recorded
-    /// nowhere and touches nothing: it is not asked, and the lock stays as
-    /// it was, poisoned.
     #[test]
     fn a_question_meeting_a_poisoned_table_is_not_recorded() {
         let row = at(9);
@@ -3515,10 +3022,6 @@ mod tests {
         assert!(config.row_tables[&u32::from(row)].tables.is_poisoned());
     }
 
-    /// After a rebuild, the node's baseline adopted again unchanged keeps
-    /// the node's DNS table, since the rebuild carries the baseline's
-    /// endpoints with its names. Node tables whose lock was poisoned are
-    /// never adopted: the same baseline then gives the node empty tables.
     #[test]
     fn an_unchanged_baseline_adopted_after_a_rebuild_keeps_the_nodes_dns_table() {
         let mut config = KernelConfig::new(subnet()).unwrap();
@@ -3558,11 +3061,6 @@ mod tests {
         assert!(!live(&config), "the node's tables are empty");
     }
 
-    /// The kernel's DNS writes take only the resolver's exchanges: a
-    /// question addressed to the plan's resolver, and an answer from the
-    /// resolver's address at DNS's port. A question to another host's port 53
-    /// is not asked; a datagram from another address's port 53 is not
-    /// offered.
     #[test]
     fn the_kernels_dns_writes_take_only_the_resolvers_exchanges() {
         let row = at(9);
@@ -3648,11 +3146,6 @@ mod tests {
         );
     }
 
-    /// A DNS answer to the cohort goes through the kernel's answer step with
-    /// the cohort's DNS table standing in the node's tables for the one
-    /// call: afterwards the node's own DNS table is exactly as it was (its
-    /// question still live, no admission taken) and the cohort's holds the
-    /// admission.
     #[test]
     fn a_cohorts_answer_leaves_the_nodes_dns_table_as_it_was() {
         let mut config = KernelConfig::new(subnet()).unwrap();
@@ -3716,13 +3209,6 @@ mod tests {
         );
     }
 
-    /// The cohort's DNS answer is checked against the cohort's rules, the
-    /// allowed subnets of its members that name a DNS host: a private
-    /// address a member allows is held for the cohort, and the same answer is
-    /// refused as infrastructure when no member allows it, though the node's
-    /// baseline does. A cohort's frame to a private address is decided by the
-    /// members' rules alone (a member that covers it admits it; otherwise it
-    /// is infrastructure), so the cohort's DNS table is read directly.
     #[test]
     fn the_cohorts_answer_is_checked_against_the_cohorts_rules() {
         let private = Ipv4Addr::new(10, 1, 2, 3);
@@ -3763,6 +3249,8 @@ mod tests {
                 &datagram,
                 netcore::time::Instant { ms: 2 },
             );
+            // A cohort's frame is decided by its members' rules alone, so the table is read
+            // directly.
             let pinned = config
                 .cohort_pins
                 .tables
@@ -3797,13 +3285,6 @@ mod tests {
         assert!(!pinned, "the cohort's DNS table does not admit it");
     }
 
-    /// A question from the node's address is recorded only in the DNS table
-    /// its mark names, while the baseline is in force: a name the baseline
-    /// and a cohort member both declare, asked under the mark, is recorded
-    /// in the cohort's table and not the node's; the same name asked
-    /// unmarked is recorded in the node's and not the cohort's; and a
-    /// baseline name no member declares, asked under the mark, is recorded
-    /// in neither.
     #[test]
     fn a_question_from_the_node_is_recorded_only_in_the_table_its_mark_names() {
         let mut config = KernelConfig::new(subnet()).unwrap();
@@ -3901,9 +3382,6 @@ mod tests {
         );
     }
 
-    /// After a rebuild, the node's answer is said with the pin line: the
-    /// rebuild carries the labels the node's names are said with, so the
-    /// answer the node's DNS table takes names its baseline entry.
     #[test]
     fn after_a_rebuild_the_nodes_answer_is_said_with_the_pin_line() {
         let mut config = KernelConfig::new(subnet()).unwrap();
@@ -3948,9 +3426,6 @@ mod tests {
         );
     }
 
-    /// Adopting the same baseline again keeps a pin the node took; a
-    /// baseline whose names, blocks or in-force flag differ empties the
-    /// node's DNS table.
     #[test]
     fn an_unchanged_baseline_keeps_the_nodes_dns_table() {
         const BLOCKS: &[&str] = &["203.0.113.0/24", "198.51.100.0/24"];
@@ -4062,11 +3537,6 @@ mod tests {
         assert!(closed.exposures.is_empty());
     }
 
-    /// A configuration just made, with nothing registered and no baseline
-    /// adopted, holds Minimal's own listeners' ports at the alias (the
-    /// answerer's and the Box Egress Proxy's), as the gate's listeners always
-    /// have: an exposure pushed at one of them is not open for the kernel's
-    /// arm, while one at another port is.
     #[test]
     fn a_new_configuration_holds_minimals_own_listener_ports_at_the_alias() {
         let fresh = KernelConfig::new(subnet()).expect("the subnet makes a plan");
@@ -4159,14 +3629,10 @@ mod tests {
     const ZONE_NAME: &[u8] = b"\x03web\x03min\x08internal\x00";
     /// `example.org`, a name outside the zone.
     const OUTSIDE_NAME: &[u8] = b"\x07example\x03org\x00";
-    /// Type A, class IN.
     const A_IN: [u8; 4] = [0, 1, 0, 1];
-    /// Type AAAA, class IN.
     const AAAA_IN: [u8; 4] = [0, 28, 0, 1];
-    /// Type HTTPS, class IN.
     const HTTPS_IN: [u8; 4] = [0, 65, 0, 1];
 
-    /// A standard query for `name` with `kind` and class.
     fn query(name: &[u8], kind: [u8; 4]) -> Vec<u8> {
         [QUERY_HEADER, name, kind.as_slice()].concat()
     }
@@ -4183,8 +3649,6 @@ mod tests {
         payload
     }
 
-    /// One frame a box sends: where it goes, over what, with what, and
-    /// whether its IPv4 total length is written as 0.
     struct Probe {
         what: &'static str,
         dst: [u8; 4],
@@ -4205,7 +3669,6 @@ mod tests {
         }
     }
 
-    /// A UDP datagram to the resolver at 53 carrying `payload`.
     fn to_resolver(what: &'static str, payload: Vec<u8>) -> Probe {
         Probe {
             payload,
@@ -4213,15 +3676,11 @@ mod tests {
         }
     }
 
-    /// NC7's table, the kernel's expected behaviour for a row's frame: for
-    /// each frame, what both the relay's decision and the kernel's say
-    /// under the policies none, default (every list absent), deny-all,
-    /// mixed (10/8 and 198.51.100/24 allowed, 10.1/16 denied inside it, TCP
-    /// and UDP only) and the written-out allow-all with its IPv6 half, in
-    /// that order. The row is at 100.64.7.9 on 100.64.7.0/24: gateway .1,
-    /// proxy .252, node .253, alias .254; the host exposes TCP 8080 at the
-    /// alias. Filled by reading the gate, the relay and the kernel, not by
-    /// running them.
+    /// Per frame, what the gate and the kernel say under the policies none, default (every list
+    /// absent), deny-all, mixed (10/8 and 198.51.100/24 allowed, 10.1/16 denied inside it, TCP and
+    /// UDP only) and the written-out allow-all with its IPv6 half, in that order. The row is at
+    /// 100.64.7.9 on 100.64.7.0/24: gateway .1, proxy .252, node .253, alias .254. The host exposes
+    /// TCP 8080 at the alias.
     fn nc7_table() -> Vec<(Probe, [Said; 5])> {
         let gateway = [100, 64, 7, 1];
         let proxy = [100, 64, 7, 252];
@@ -4264,11 +3723,9 @@ mod tests {
                 ),
                 [ALIAS; 5],
             ),
-            // Open only to a row that names the host. An allow list that is
-            // absent or covers every address names it; the deny-all and the
-            // mixed rows do not (the alias is in none of their lists and
-            // they declare no DNS host), so the alias stays closed to them
-            // at the exposure too: their drops are not an exposure failing.
+            // Open only to a row that names the host. An allow list that is absent or covers every
+            // address names it. The deny-all and mixed rows do not, so the alias stays closed to
+            // them.
             (
                 probe(
                     "the alias, TCP 8080, an exposure",
@@ -4367,9 +3824,7 @@ mod tests {
         ]
     }
 
-    /// The deny-all section, with its DNS-host list absent rather than
-    /// empty: what `effective_egress` leaves outside the default phase for
-    /// a section that names no subnet.
+    /// The deny-all section with its DNS-host list absent rather than empty.
     fn subnets_empty_names_absent() -> EgressPolicy {
         EgressPolicy {
             allow_dns_hosts: None,
@@ -4377,13 +3832,9 @@ mod tests {
         }
     }
 
-    /// The frames on which the relay, as it decided before the kernel did,
-    /// and the kernel decide differently. Each entry: what kind of
-    /// difference it is, the row's policy, the frame, what that relay said
-    /// and what the kernel says. The relay's column is literal: what the
-    /// relay decided before the kernel did (the gate called whole, then its
-    /// deny-all DNS check). The test checks that the kernel and the gate
-    /// both say the kernel's side and that it is not the relay's.
+    /// Frames on which the kernel and the relay's answer differ, as (kind, policy, frame, relay's
+    /// answer, kernel's answer). The relay's answer is a fixed record of the gate called whole,
+    /// then its deny-all DNS check.
     fn nc7_differences() -> Vec<(&'static str, Option<EgressPolicy>, Probe, Said, Said)> {
         vec![
             (
@@ -4400,16 +3851,9 @@ mod tests {
                 DENY_ALL_DNS,
                 ADMIT,
             ),
-            // The test asserts that the kernel and the gate drop this frame
-            // as no frame, where the relay admitted it. The relay's summary does not read
-            // the total length, so the gate admits the query by the
-            // resolver's carve-out, and the deny-all check is skipped because
-            // the datagram's payload cannot be taken; the kernel's reader
-            // says the bytes are no frame. Were the gate itself to refuse a
-            // total length of 0, this would be a drop on both sides under
-            // different rule names, and the entry would say that instead.
-            // The difference is real in the code and is not reached in
-            // ordinary traffic (netcore's NX6).
+            // The relay's summary does not read the total length, so it admits the query by the
+            // resolver's carve-out and skips the deny-all check. The kernel's reader says the bytes
+            // are no frame. Ordinary traffic does not reach this.
             (
                 "an IPv4 total length of 0",
                 Some(EgressPolicy::deny_all()),
@@ -4442,10 +3886,8 @@ mod tests {
                 ADMIT,
                 DENY_ALL_DNS,
             ),
-            // Two questions: the first is the zone name written plainly at
-            // offset 12, then type A, class IN; the second's name is the
-            // pointer 0xC0 0x0C back to offset 12, then type A, class IN.
-            // The relay follows the pointer; the kernel refuses any pointer.
+            // The second question's name is a pointer (0xC0 0x0C) to the first. The relay follows
+            // the pointer. The kernel refuses any pointer.
             (
                 "a question in a form the kernel reads strictly",
                 Some(EgressPolicy::deny_all()),
@@ -4479,8 +3921,6 @@ mod tests {
                 DENY_ALL_DNS,
                 ADMIT,
             ),
-            // The question, then an OPT record cut short after its root name
-            // (0x00) and its type (0x00 0x29).
             (
                 "a question in a form the kernel reads strictly",
                 Some(EgressPolicy::deny_all()),
@@ -4498,24 +3938,16 @@ mod tests {
         ]
     }
 
-    /// An OPT record as written: the root name, type 41, a UDP size of 1232
-    /// as the class, a TTL of 0, eight bytes of data holding one option of
-    /// code 65001 (a local code), length 4, and four arbitrary bytes.
+    /// An OPT record: root name, type 41, a UDP size of 1232 as the class, TTL 0, and one option of
+    /// code 65001 with four bytes of data.
     const OPT_RECORD: &[u8] = &[
         0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0xfd, 0xe9, 0x00, 0x04,
         0xde, 0xad, 0xbe, 0xef,
     ];
 
-    /// Frames of a strictly read question on which the relay, as it decided before
-    /// the kernel did, and the kernel agree, written for the deny-all row
-    /// only. Each entry: what kind of question it is, the row's policy, the
-    /// frame, and what both said; the test checks that the kernel and the
-    /// gate both say it.
     fn nc7_row12_agreeing() -> Vec<(&'static str, Option<EgressPolicy>, Probe, Said)> {
         vec![
-            // A label of 64 bytes: its length byte 0x40, then 64 bytes of
-            // `a`, then the apex, type A, class IN. Neither side reads a
-            // length byte above 63 as a label.
+            // A length byte of 0x40 is above 63, which neither side reads as a label.
             (
                 "a question in a form the kernel reads strictly",
                 Some(EgressPolicy::deny_all()),
@@ -4535,7 +3967,6 @@ mod tests {
                 ),
                 DENY_ALL_DNS,
             ),
-            // The header counts two questions and one follows.
             (
                 "a question in a form the kernel reads strictly",
                 Some(EgressPolicy::deny_all()),
@@ -4545,8 +3976,6 @@ mod tests {
                 ),
                 DENY_ALL_DNS,
             ),
-            // A well-formed record after the question: the relay and the
-            // kernel both admit the query.
             (
                 "a question in a form the kernel reads strictly",
                 Some(EgressPolicy::deny_all()),
@@ -4559,7 +3988,6 @@ mod tests {
         ]
     }
 
-    /// The five policies of NC7's table, in its order.
     fn nc7_policies() -> [(&'static str, Option<EgressPolicy>); 5] {
         [
             ("none", None),
@@ -4584,9 +4012,6 @@ mod tests {
         ]
     }
 
-    /// The Ethernet frame a box at `src` sends: an IPv4 header with its
-    /// total length (or 0 when the probe asks for it), and a whole TCP
-    /// header (a SYN) or UDP header with its length, then the payload.
     fn frame_of(src: Ipv4Addr, probe: &Probe) -> Vec<u8> {
         let l4 = if probe.proto == TCP { 20 } else { 8 };
         let total = if probe.total_length_zero {
@@ -4613,9 +4038,7 @@ mod tests {
         frame
     }
 
-    /// The rule the kernel reports for what it says of a frame's bytes, by
-    /// its own report table: the one correspondence between the kernel's
-    /// outcomes and the gate's rule names. `None` is an admit.
+    /// Maps the kernel's report on a frame's bytes to the gate's rule name. `None` is an admit.
     fn kernel_rule(first: First) -> Said {
         let rule = match first {
             First::NotAFrame(why) => netcore::report::not_a_frame(why),
@@ -4628,10 +4051,8 @@ mod tests {
         (rule != netcore::report::NONE).then_some(netcore::report::NAMES[usize::from(rule)])
     }
 
-    /// What the gate and the kernel each say of `probe` from a row
-    /// registered with `policy`, the kernel deciding by the configuration
-    /// the registry keeps, and the kernel's outcome as it named it (its arm,
-    /// or why the bytes are no frame).
+    /// The gate's and the kernel's rule for `probe` from a row registered with `policy`, and the
+    /// kernel's outcome as text.
     fn both_say(policy: Option<EgressPolicy>, probe: &Probe) -> (Said, Said, String) {
         let row = at(9);
         let registry = BoxRegistry::new(subnet());
@@ -4659,7 +4080,6 @@ mod tests {
         (gate, kernel_rule(first), outcome)
     }
 
-    /// A side's answer in the gate's drop-line shape.
     fn action(said: Said) -> String {
         match said {
             None => "action=admit".to_string(),
@@ -4667,14 +4087,6 @@ mod tests {
         }
     }
 
-    /// NC7's test: for every policy of the table and every frame, the
-    /// kernel, deciding by the configuration the registry keeps for a row
-    /// registered with the policy, says what the table says, admit or drop
-    /// and the rule a drop is reported under, and so does the gate called
-    /// whole, with no reply, refusal or pin; and for each frame of
-    /// `nc7_differences` the kernel and the gate say the kernel's side,
-    /// which is not the relay's, with one line printed for each saying what
-    /// both returned.
     #[test]
     fn nc7_a_rows_frame_is_decided_by_the_kernel_as_by_the_relay() {
         for (probe, wants) in nc7_table() {
@@ -4700,8 +4112,6 @@ mod tests {
             assert_eq!(gate, kernel_want, "{case}: the gate");
             assert_ne!(relay_was, kernel_want, "{case}: a named difference");
         }
-        // The frames of a strictly read question that both sides decided alike,
-        // printed as the differences are.
         for (row, policy, probe, both_said) in nc7_row12_agreeing() {
             let case = format!("{row}, {}", probe.what);
             let (gate, kernel, outcome) = both_say(policy, &probe);
@@ -4716,12 +4126,9 @@ mod tests {
         }
     }
 
-    /// The floor in `record_answer`: under a plan outside the plane (a test
-    /// configuration; no shipped plan lies there), an answer naming an
-    /// address of the plan's own block admits nothing, while the same
-    /// answer's address outside the block is admitted.
     #[test]
     fn an_answer_naming_the_plans_own_block_admits_nothing() {
+        // A plan outside the plane, which no shipped plan is.
         let outside = SwitchSubnet::new(Ipv4Addr::new(203, 0, 113, 0), 24).unwrap();
         let mut config = KernelConfig::new(outside).unwrap();
         config.adopt_baseline(true, std::iter::empty(), strings(&["cache.example"]), &[]);
@@ -4760,8 +4167,6 @@ mod tests {
         );
     }
 
-    /// Time at the holder's explicit instant: an admission past its window
-    /// admits nothing, and a question past its expiry takes no answer.
     #[test]
     fn an_admission_past_its_window_and_a_question_past_its_expiry_admit_nothing() {
         let window = ms(DNS_ADMISSION_WINDOW);
@@ -4838,10 +4243,6 @@ mod tests {
         );
     }
 
-    /// A DNS admission's flow is looked up and recorded in
-    /// one step. The decision that admits a box's frame on the window of an
-    /// address its answer named records the frame's flow in the same call,
-    /// so the flow's next frame is carried by that record.
     #[test]
     fn the_decision_that_admits_on_a_window_records_the_flow_in_the_same_call() {
         use boxes::core::egress::{TCP_ACK, TCP_SYN};
@@ -4925,8 +4326,6 @@ mod tests {
         );
     }
 
-    /// A configuration with one row at `.9` declaring `names`, allowing no
-    /// subnet, for the holder-level row checks.
     fn one_naming_row(names: &[&str]) -> (KernelConfig, Ipv4Addr) {
         let row = at(9);
         let naming = EgressPolicy {
@@ -4952,10 +4351,6 @@ mod tests {
         (config, row)
     }
 
-    /// A reply with a response code other than "no error" consumes the
-    /// question it answers and admits nothing: the answer that follows it
-    /// meets no question. A failed reply to a question nobody asked changes
-    /// nothing.
     #[test]
     fn a_failed_reply_frees_its_question_and_admits_nothing() {
         let (config, row) = one_naming_row(&["example.org"]);
@@ -5016,9 +4411,6 @@ mod tests {
         );
     }
 
-    /// A frame toward a row the configuration holds and has no tables for is
-    /// not delivered. No call leaves a row so: the test takes the tables
-    /// away by hand.
     #[test]
     fn a_frame_toward_a_row_without_tables_is_not_recorded_and_not_delivered() {
         use boxes::core::egress::TCP_SYN;
@@ -5038,6 +4430,7 @@ mod tests {
                 recorded: Some(_)
             })
         ));
+        // No call leaves a row without tables, so the test removes them by hand.
         config.row_tables.remove(&u32::from(row));
         assert_eq!(
             config
@@ -5048,10 +4441,6 @@ mod tests {
         assert_eq!(config.misrouted(), 1);
     }
 
-    /// The part of a note's expiry that needs time, at the holder's explicit
-    /// instants, with a note table of one: a note past its window gives up
-    /// its place to another client's connect, and a repeated connect from
-    /// the same client keeps the later deadline.
     #[test]
     fn a_refusal_note_past_its_window_gives_its_place_and_a_repeat_keeps_the_later_deadline() {
         use boxes::core::egress::TCP_SYN;
@@ -5103,9 +4492,6 @@ mod tests {
         );
     }
 
-    /// The DNS flow table's room, at the holder's explicit instants, with a
-    /// DNS flow table of one: at an insert, an expired flow gives up its place,
-    /// so a new flow to a freshly admitted address is recorded.
     #[test]
     fn an_expired_dns_flow_gives_its_place_at_an_insert() {
         use boxes::core::egress::TCP_SYN;
@@ -5168,19 +4554,6 @@ mod tests {
         );
     }
 
-    /// The kernel's DNS table of a box, as the daemon builds it for a row
-    /// that names two hosts, holds what the documented limits say, by what
-    /// it does. Questions: 16 outstanding in all, so the 17th, for a name
-    /// still under its own quota, is refused as `Asked::Full`. Addresses: 32
-    /// a name and names times 32 in all, 64 here; the 64th is held, and the
-    /// next, the name's 33rd, is `Fate::NoRoom` (for one name the quota and
-    /// the table's room are the same bound, so the fate names room).
-    /// Flows: the 4,096th is recorded, and the next frame to the admitted
-    /// address at that full table of live flows passes on the window with no
-    /// flow (`Egress::Window`). The windows are read from the documented
-    /// values (DNS_QUERY_EXPIRY, DNS_ADMISSION_WINDOW, DNS_FLOW_IDLE_CAP);
-    /// their use is G5's, through the contracts of `Pins::ask`,
-    /// `Pins::resolve` and `Pins::egress`.
     #[test]
     fn a_boxs_dns_table_holds_the_documented_limits() {
         use boxes::core::egress::TCP_SYN;
@@ -5282,11 +4655,6 @@ mod tests {
         assert_eq!(flows(), 4096, "and no flow is recorded for it");
     }
 
-    /// netcore's NC19: a baseline naming more names than a DNS table holds
-    /// room for gives the node the largest table the kernel makes, said in an
-    /// error line, and names past its room are refused for room. Here every
-    /// name the largest table has room for takes its quota of addresses, and
-    /// the one name past it is refused.
     #[test]
     fn more_names_than_a_dns_table_holds_get_the_largest_table_and_are_refused_for_room() {
         use netcore::answer::Fate;
@@ -5347,13 +4715,6 @@ mod tests {
         );
     }
 
-    /// The at-capacity line reads the window admissions the table's full flows caused,
-    /// and no other: with a DNS flow table of one, a first flow is recorded
-    /// and reads nothing; at the full table a second flow rides the window
-    /// and reads as at the capacity, the line due once; a closing segment and
-    /// a frame with no ports ride the window by their own shape and read
-    /// nothing; a further flow at the capacity is counted with the line not
-    /// due again inside the minute, and due after it.
     #[test]
     fn the_at_capacity_reading_is_the_full_tables_window_alone() {
         use boxes::core::egress::{TCP_ACK, TCP_FIN, TCP_SYN};

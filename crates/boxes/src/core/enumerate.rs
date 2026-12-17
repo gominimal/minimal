@@ -1,26 +1,26 @@
-//! Walk patch sources and enumerate matched files.
+//! Walk attachment sources and enumerate matched files.
 
 use camino::{Utf8Path, Utf8PathBuf};
 
 use paths::{HostAbsPath, SandboxRelPath};
 
 use crate::core::compose::ComposeError;
-use crate::core::primitives::{FileSet, PatchDest, PatchError};
+use crate::core::primitives::{AttachmentDest, AttachmentError, FileSet};
 use crate::core::source::{Provenanced, Source};
 
-/// VCS and dependency directories skipped when walking a plain-directory patch source.
+/// VCS and dependency directories skipped when walking a plain-directory attachment source.
 ///
 /// A fixed list rather than a `.gitignore` walk, so the copy set does not depend on which ignore
 /// files exist on the host.
 const DEFAULT_EXCLUDED_DIRS: &[&str] = &[".git", ".hg", ".svn", "CVS", ".jj", "node_modules"];
 
-/// Maximum total size in bytes for files enumerated from one plain-directory patch source
+/// Maximum total size in bytes for files enumerated from one plain-directory attachment source
 /// (100 MiB). Exceeding it is a hard error.
 const MAX_PLAIN_DIR_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 
-/// Per-file entry from walking a patch's source. Policy matching runs against both paths when
+/// Per-file entry from walking an attachment's source. Policy matching runs against both paths when
 /// `link_path` is present, and deny on either wins.
-pub(crate) struct PatchFile {
+pub(crate) struct AttachmentFile {
     /// `Some` only when the file was reached through a symlink that resolved to a distinct target.
     pub(crate) link_path: Option<HostAbsPath>,
     /// Canonical path, always the one used for host I/O.
@@ -30,7 +30,7 @@ pub(crate) struct PatchFile {
     pub(crate) provenance: Source,
 }
 
-impl PatchFile {
+impl AttachmentFile {
     /// The link path when distinct from the target, otherwise the target. Used for display and
     /// dest computation.
     pub(crate) fn user_facing(&self) -> &HostAbsPath {
@@ -38,19 +38,19 @@ impl PatchFile {
     }
 }
 
-impl Provenanced for PatchFile {
+impl Provenanced for AttachmentFile {
     fn source(&self) -> &Source {
         &self.provenance
     }
 }
 
-/// A patch whose source has been expanded into a concrete [`FileSet`]. Handoff type between
-/// `expand_patch_sources` and [`enumerate_patch_files`].
-pub(crate) struct ExpandedProvenancedPatch {
+/// An attachment whose source has been expanded into a concrete [`FileSet`]. Handoff type between
+/// `expand_attachment_sources` and [`enumerate_attachment_files`].
+pub(crate) struct ExpandedProvenancedAttachment {
     pub(crate) source: FileSet,
-    pub(crate) dest: PatchDest,
+    pub(crate) dest: AttachmentDest,
     pub(crate) provenance: Source,
-    /// Resolved from the compose default and any per-patch override.
+    /// Resolved from the compose default and any per-attachment override.
     pub(crate) follow_symlinks: bool,
     /// Whether the source was a plain directory that expansion rewrote to `dir/**/*`. The default
     /// excludes and the size cap apply only to these. Explicit globs and literal files are copied
@@ -58,24 +58,24 @@ pub(crate) struct ExpandedProvenancedPatch {
     pub(crate) plain_directory: bool,
 }
 
-/// Walk each pre-expanded patch's `FileSet` and produce one [`PatchFile`] per matched host file.
+/// Walk each pre-expanded attachment's `FileSet` and produce one [`AttachmentFile`] per matched host file.
 ///
 /// Each item's own `follow_symlinks` applies. When it is true every yielded file is canonicalized
 /// so policy can check the target too. The walk starts from the un-canonical `walk_root` so link
 /// paths match the original glob pattern and drive dest computation.
 ///
-/// A missing walk root is not an error. A warning names the path and the patch is dropped, so a
-/// loadout patching an optional path does not fail activation. Other walk failures accumulate and
-/// surface as [`ComposeError::PatchWalk`].
-pub(crate) fn enumerate_patch_files(
-    items: Vec<ExpandedProvenancedPatch>,
-) -> Result<Vec<PatchFile>, ComposeError> {
+/// A missing walk root is not an error. A warning names the path and the attachment is dropped, so a
+/// loadout attaching an optional path does not fail activation. Other walk failures accumulate and
+/// surface as [`ComposeError::AttachmentWalk`].
+pub(crate) fn enumerate_attachment_files(
+    items: Vec<ExpandedProvenancedAttachment>,
+) -> Result<Vec<AttachmentFile>, ComposeError> {
     let mut out = Vec::new();
     let mut accumulated_errors = Vec::new();
     for pp in items {
         let follow_symlinks = pp.follow_symlinks;
         let Some(walk_root) = pp.source.walk_root() else {
-            accumulated_errors.push(PatchError::NoWalkRoot {
+            accumulated_errors.push(AttachmentError::NoWalkRoot {
                 pattern: pp.source.pattern().to_owned(),
             });
             continue;
@@ -97,11 +97,11 @@ pub(crate) fn enumerate_patch_files(
                             source_pattern = %pp.source.pattern(),
                             walk_root = %walk_root_path,
                             missing_path = ?source.path(),
-                            "patch source not found on host filesystem; dropping"
+                            "attachment source not found on host filesystem; dropping"
                         );
                         continue;
                     }
-                    accumulated_errors.push(PatchError::WalkFailure {
+                    accumulated_errors.push(AttachmentError::WalkFailure {
                         root: walk_root_path.clone(),
                         source,
                     });
@@ -114,7 +114,7 @@ pub(crate) fn enumerate_patch_files(
                     tracing::warn!(
                         source_pattern = %pp.source.pattern(),
                         walk_root = %walk_root_path,
-                        "patch source is a symlink and follow_symlinks is off; dropping (set follow_symlinks = true to include it)"
+                        "attachment source is a symlink and follow_symlinks is off; dropping (set follow_symlinks = true to include it)"
                     );
                     continue;
                 }
@@ -123,7 +123,7 @@ pub(crate) fn enumerate_patch_files(
             let link_path = match Utf8PathBuf::from_path_buf(entry.into_path()) {
                 Ok(p) => p,
                 Err(p) => {
-                    accumulated_errors.push(PatchError::NonUtf8Path {
+                    accumulated_errors.push(AttachmentError::NonUtf8Path {
                         path_lossy: p.to_string_lossy().into_owned(),
                     });
                     continue;
@@ -152,7 +152,7 @@ pub(crate) fn enumerate_patch_files(
             };
             let user_facing = link_path.as_ref().unwrap_or(&target_path);
             let dest = compute_dest(user_facing.as_utf8_path(), &walk_root_path, dest_root);
-            out.push(PatchFile {
+            out.push(AttachmentFile {
                 link_path,
                 target_path,
                 dest,
@@ -163,7 +163,7 @@ pub(crate) fn enumerate_patch_files(
     if accumulated_errors.is_empty() {
         return Ok(out);
     }
-    Err(ComposeError::PatchWalk {
+    Err(ComposeError::AttachmentWalk {
         sources: accumulated_errors,
     })
 }
@@ -219,24 +219,24 @@ fn is_default_excluded_dir(entry: &walkdir::DirEntry) -> bool {
             .is_some_and(|n| DEFAULT_EXCLUDED_DIRS.contains(&n))
 }
 
-/// Add `path`'s file size to `total` and return [`PatchError::SizeCapExceeded`] if the cap is
+/// Add `path`'s file size to `total` and return [`AttachmentError::SizeCapExceeded`] if the cap is
 /// breached. A metadata read failure is a hard error because the size is unknown and the cap
 /// cannot be enforced.
 fn accumulate_size(
     total: &mut u64,
     path: &Utf8PathBuf,
     root: &Utf8PathBuf,
-) -> Result<(), PatchError> {
-    let meta = path
-        .as_std_path()
-        .metadata()
-        .map_err(|source| PatchError::SizeMetadataFailure {
-            path: path.clone(),
-            source,
-        })?;
+) -> Result<(), AttachmentError> {
+    let meta =
+        path.as_std_path()
+            .metadata()
+            .map_err(|source| AttachmentError::SizeMetadataFailure {
+                path: path.clone(),
+                source,
+            })?;
     *total = total.saturating_add(meta.len());
     if *total > MAX_PLAIN_DIR_TOTAL_BYTES {
-        Err(PatchError::SizeCapExceeded {
+        Err(AttachmentError::SizeCapExceeded {
             root: root.clone(),
             limit_bytes: MAX_PLAIN_DIR_TOTAL_BYTES,
         })
@@ -250,7 +250,7 @@ fn resolve_symlink_target(
     follow_symlinks: bool,
     link_path: &Utf8PathBuf,
     walker_path: &HostAbsPath,
-    errors: &mut Vec<PatchError>,
+    errors: &mut Vec<AttachmentError>,
 ) -> Option<(Option<HostAbsPath>, HostAbsPath)> {
     if !follow_symlinks {
         return Some((None, walker_path.clone()));
@@ -273,21 +273,21 @@ fn resolve_symlink_target(
 
 /// [`std::fs::canonicalize`] with UTF-8 enforcement.
 ///
-/// Returns [`PatchError::CanonicalizeFailure`] for any IO error, including a symlink loop, and
-/// [`PatchError::NonUtf8CanonicalPath`] if the canonical form is not UTF-8.
-pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf, PatchError> {
+/// Returns [`AttachmentError::CanonicalizeFailure`] for any IO error, including a symlink loop, and
+/// [`AttachmentError::NonUtf8CanonicalPath`] if the canonical form is not UTF-8.
+pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf, AttachmentError> {
     match std::fs::canonicalize(path.as_std_path()) {
-        Ok(p) => Utf8PathBuf::from_path_buf(p).map_err(|p| PatchError::NonUtf8CanonicalPath {
+        Ok(p) => Utf8PathBuf::from_path_buf(p).map_err(|p| AttachmentError::NonUtf8CanonicalPath {
             path_lossy: p.to_string_lossy().into_owned(),
         }),
-        Err(source) => Err(PatchError::CanonicalizeFailure {
+        Err(source) => Err(AttachmentError::CanonicalizeFailure {
             path: path.to_path_buf(),
             source,
         }),
     }
 }
 
-/// Destination for a source file under a patch's `dest`, relative to the sandbox user's home.
+/// Destination for a source file under an attachment's `dest`, relative to the sandbox user's home.
 ///
 /// A source equal to `walk_root` gets `dest` verbatim. Otherwise the components beneath
 /// `walk_root` are appended. The strip is component aware, so `/etc/xdg` does not match
@@ -295,7 +295,7 @@ pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf, PatchErr
 ///
 /// # Panics
 ///
-/// If `source_path` is outside `walk_root`, which `enumerate_patch_files` never yields.
+/// If `source_path` is outside `walk_root`, which `enumerate_attachment_files` never yields.
 pub(crate) fn compute_dest(
     source_path: &Utf8Path,
     walk_root: &Utf8Path,
@@ -355,7 +355,7 @@ mod tests {
         assert!(
             matches!(
                 &errors[0],
-                crate::core::primitives::PatchError::NoWalkRoot { .. }
+                crate::core::primitives::AttachmentError::NoWalkRoot { .. }
             ),
             "got: {:?}",
             errors[0],
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn literal_symlink_source_drops_off_and_lands_on() {
-        use crate::core::primitives::{FileSet, PatchDest};
+        use crate::core::primitives::{AttachmentDest, FileSet};
         use crate::core::source::Source;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -376,9 +376,9 @@ mod tests {
         )
         .unwrap();
 
-        let make_item = |follow_symlinks| ExpandedProvenancedPatch {
+        let make_item = |follow_symlinks| ExpandedProvenancedAttachment {
             source: FileSet::try_new(root.join("link.txt").as_str()).unwrap(),
-            dest: PatchDest::try_new("FROMLINK.txt").unwrap(),
+            dest: AttachmentDest::try_new("FROMLINK.txt").unwrap(),
             provenance: Source::UserLoadout {
                 name: "symsrc".to_string(),
             },
@@ -386,13 +386,13 @@ mod tests {
             plain_directory: false,
         };
 
-        let dropped = enumerate_patch_files(vec![make_item(false)]).unwrap();
+        let dropped = enumerate_attachment_files(vec![make_item(false)]).unwrap();
         assert!(
             dropped.is_empty(),
             "literal symlink source must drop when follow_symlinks is off",
         );
 
-        let landed = enumerate_patch_files(vec![make_item(true)]).unwrap();
+        let landed = enumerate_attachment_files(vec![make_item(true)]).unwrap();
         assert_eq!(
             landed.len(),
             1,
@@ -401,8 +401,8 @@ mod tests {
     }
 
     #[test]
-    fn per_patch_follow_symlinks_drives_each_walker_independently() {
-        use crate::core::primitives::{FileSet, PatchDest};
+    fn per_attachment_follow_symlinks_drives_each_walker_independently() {
+        use crate::core::primitives::{AttachmentDest, FileSet};
         use crate::core::source::Source;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -432,18 +432,18 @@ mod tests {
         .unwrap();
 
         let items = vec![
-            ExpandedProvenancedPatch {
+            ExpandedProvenancedAttachment {
                 source: FileSet::try_new(format!("{}/*.conf", follow_dir.as_str())).unwrap(),
-                dest: PatchDest::try_new("dest_follow").unwrap(),
+                dest: AttachmentDest::try_new("dest_follow").unwrap(),
                 provenance: Source::UserLoadout {
                     name: "follow".to_string(),
                 },
                 follow_symlinks: true,
                 plain_directory: false,
             },
-            ExpandedProvenancedPatch {
+            ExpandedProvenancedAttachment {
                 source: FileSet::try_new(format!("{}/*.conf", nofollow_dir.as_str())).unwrap(),
-                dest: PatchDest::try_new("dest_nofollow").unwrap(),
+                dest: AttachmentDest::try_new("dest_nofollow").unwrap(),
                 provenance: Source::UserLoadout {
                     name: "nofollow".to_string(),
                 },
@@ -452,7 +452,7 @@ mod tests {
             },
         ];
 
-        let files = enumerate_patch_files(items).unwrap();
+        let files = enumerate_attachment_files(items).unwrap();
 
         let follow_files: Vec<_> = files
             .iter()
@@ -466,7 +466,7 @@ mod tests {
         assert_eq!(
             follow_files.len(),
             2,
-            "follow patch should yield real + link entries",
+            "follow attachment should yield real + link entries",
         );
         assert!(follow_files.iter().any(|f| f.link_path.is_some()));
         assert!(follow_files.iter().any(|f| f.link_path.is_none()));
@@ -474,14 +474,14 @@ mod tests {
         assert_eq!(
             nofollow_files.len(),
             1,
-            "no-follow patch should yield the real file only",
+            "no-follow attachment should yield the real file only",
         );
         assert!(nofollow_files[0].link_path.is_none());
     }
 
     #[test]
     fn plain_directory_source_skips_default_excluded_dirs() {
-        use crate::core::primitives::{FileSet, PatchDest};
+        use crate::core::primitives::{AttachmentDest, FileSet};
         use crate::core::source::Source;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -492,9 +492,9 @@ mod tests {
         std::fs::create_dir(root.join("node_modules").as_std_path()).unwrap();
         std::fs::write(root.join("node_modules").join("dep.js").as_std_path(), "n").unwrap();
 
-        let item = ExpandedProvenancedPatch {
+        let item = ExpandedProvenancedAttachment {
             source: FileSet::try_new(format!("{}/**/*", root.as_str())).unwrap(),
-            dest: PatchDest::try_new("dest").unwrap(),
+            dest: AttachmentDest::try_new("dest").unwrap(),
             provenance: Source::UserLoadout {
                 name: "excludes".to_string(),
             },
@@ -502,14 +502,14 @@ mod tests {
             plain_directory: true,
         };
 
-        let files = enumerate_patch_files(vec![item]).unwrap();
+        let files = enumerate_attachment_files(vec![item]).unwrap();
         let dests: Vec<_> = files.iter().map(|f| f.dest.as_str()).collect();
         assert_eq!(dests, vec!["dest/keep.txt"]);
     }
 
     #[test]
     fn symlinked_directory_source_copies_files_without_dropping() {
-        use crate::core::primitives::{FileSet, PatchDest};
+        use crate::core::primitives::{AttachmentDest, FileSet};
         use crate::core::source::Source;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -520,9 +520,9 @@ mod tests {
         let link_dir = root.join("link");
         std::os::unix::fs::symlink(real_dir.as_std_path(), link_dir.as_std_path()).unwrap();
 
-        let item = ExpandedProvenancedPatch {
+        let item = ExpandedProvenancedAttachment {
             source: FileSet::try_new(format!("{}/**/*", link_dir.as_str())).unwrap(),
-            dest: PatchDest::try_new("dest").unwrap(),
+            dest: AttachmentDest::try_new("dest").unwrap(),
             provenance: Source::UserLoadout {
                 name: "symdir".to_string(),
             },
@@ -530,7 +530,7 @@ mod tests {
             plain_directory: false,
         };
 
-        let files = enumerate_patch_files(vec![item]).unwrap();
+        let files = enumerate_attachment_files(vec![item]).unwrap();
         assert_eq!(
             files.len(),
             1,
@@ -547,6 +547,6 @@ mod tests {
         let small = Utf8PathBuf::from_path_buf(tmp.path().join("small.bin")).unwrap();
         std::fs::write(small.as_std_path(), vec![0u8; 2]).unwrap();
         let err = accumulate_size(&mut total, &small, &root).unwrap_err();
-        assert!(matches!(err, PatchError::SizeCapExceeded { .. }));
+        assert!(matches!(err, AttachmentError::SizeCapExceeded { .. }));
     }
 }

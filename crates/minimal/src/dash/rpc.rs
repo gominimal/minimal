@@ -573,7 +573,7 @@ pub async fn rename(host: &mut Host, id: SessionId, new_name: &str) -> Result<()
 
 /// The full activate flow behind the create form: create the record, upload the project tree and
 /// the loadouts' staged hook scripts, send the contribution the caller composed, upload the
-/// composition's patch files, and finalize, so the new session comes up `Active`.
+/// composition's attachment files, and finalize, so the new session comes up `Active`.
 ///
 /// Connects its own client so it can run as a background task. A `ConfigureLoadout` that comes
 /// back `Pending` aborts the session and tells the user to run `min session start` instead,
@@ -690,11 +690,11 @@ pub async fn activate(
             .upload_hook_scripts(id, &inputs.hook_scripts)
             .await
             .context("Failed to upload lifecycle hook scripts")?;
-        // Collect the patch uploads before the contribution moves into the `ConfigureLoadout`
+        // Collect the attachment uploads before the contribution moves into the `ConfigureLoadout`
         // RPC. They land in the final composition of a `Materialized` response, the only one the
         // dashboard accepts, so the client is authoritative for them.
-        let mut patches = minimal_client::contribution_patch_uploads(&inputs.contribution);
-        minimal_client::dedup_patch_uploads(&mut patches);
+        let mut attachments = minimal_client::contribution_attachment_uploads(&inputs.contribution);
+        minimal_client::dedup_attachment_uploads(&mut attachments);
         let configured = client
             .oneshot_rpc::<minimald_rpc::ConfigureLoadout>(minimald_rpc::ConfigureLoadoutRequest {
                 session_id: id,
@@ -712,13 +712,13 @@ pub async fn activate(
             }
             Errorable::Err { error } => anyhow::bail!("{error}"),
         }
-        // The composition's patches must arrive between `ConfigureLoadout` and `FinalizeSession`:
-        // the daemon's finalize gate refuses a composition whose patch upload never completed.
+        // The composition's attachments must arrive between `ConfigureLoadout` and `FinalizeSession`:
+        // the daemon's finalize gate refuses a composition whose attachment upload never completed.
         // Quiet, because a progress bar would corrupt the dashboard's screen.
         client
-            .upload_patches_quiet(id, &patches)
+            .upload_attachments_quiet(id, &attachments)
             .await
-            .context("uploading composition patches")?;
+            .context("uploading composition attachments")?;
         match client
             .oneshot_rpc_with_hook_budget::<minimald_rpc::FinalizeSession>(
                 minimald_rpc::FinalizeSessionRequest {
@@ -1086,7 +1086,11 @@ fn put_picked_entry_with(
         mfile::spec::CreateVerb::Start,
         "The dashboard",
     )?;
-    let entry_declared = !picked_entry.implicit;
+    let entry_io = bytes
+        .as_deref()
+        .filter(|_| !picked_entry.implicit)
+        .map(|bytes| crate::picked_spec_io(bytes, &picked_entry))
+        .transpose()?;
     let entry = picked_entry.name;
     // The form's mode acts as `--network`, so it would replace the entry's `network.mode`. An
     // entry whose declared mode differs is refused, and the request gets no spec and no
@@ -1154,7 +1158,7 @@ fn put_picked_entry_with(
             dir: &dir,
             project_root: upload_root,
             entry: Some(&entry),
-            entry_declared,
+            entry_io,
             box_name: box_name.as_deref(),
             selected: &selected,
             global: picked.global.as_ref(),
@@ -2065,7 +2069,7 @@ mod tests {
                     dir: &root,
                     project_root: &root,
                     entry: options.entry.as_deref(),
-                    entry_declared: options.entry_declared,
+                    entry_io: options.entry_io,
                     box_name: options.box_name.as_deref(),
                     selected: &crate::SelectedLoadouts::default(),
                     global: None,
@@ -2329,7 +2333,7 @@ mod tests {
                 dir: &root,
                 project_root: &root,
                 entry: options.entry.as_deref(),
-                entry_declared: options.entry_declared,
+                entry_io: options.entry_io,
                 box_name: options.box_name.as_deref(),
                 selected: &crate::SelectedLoadouts::default(),
                 global: Some(&global),

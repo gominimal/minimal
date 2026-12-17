@@ -272,6 +272,9 @@ fn every_daemon_connection_is_classified() {
             // skewed host still lists the boxes an operator needs to see.
             "cmd/boxes/list.rs::list_other_host = ungated",
             "cmd/boxes/list.rs::list_selected_host = gated",
+            // Not a product path: the failed-finalize test's own connection to
+            // the harness daemon.
+            "cmd/boxes/vm_host.rs::a_failed_finalize_destroys_a_box_only_its_creator_starts = ungated",
             // A read-only lookup around an attach the gated `cmd_attach` already made: it reads the box's
             // pair before, and asks whether the session is gone after, to withdraw its row or release a
             // `host_ip` name hold, and which live session holds a name a re-hold took over. It builds
@@ -403,6 +406,7 @@ fn every_create_session_asserts_the_daemon_build() {
             // The sites that assert nothing are unit-test requests that are never sent, except where a
             // comment says otherwise.
             "cmd/boxes/create.rs::activation_puts_the_spec_on_the_create_request = asserts nothing",
+            "cmd/boxes/create.rs::an_entry_that_changed_after_its_check_is_refused = asserts nothing",
             "cmd/boxes/create.rs::create_from_a_subdirectory_sends_the_project_root = asserts nothing",
             "cmd/boxes/create.rs::create_notices = asserts nothing",
             "cmd/boxes/create.rs::create_notices_are_best_effort = asserts nothing",
@@ -430,7 +434,7 @@ fn every_create_session_asserts_the_daemon_build() {
             "task.rs::task_type_entry_run_takes_its_type_network = asserts nothing",
             "tests.rs::a_run_takes_the_variables_and_hooks_of_its_layers = asserts nothing",
             "tests.rs::a_start_refuses_an_entry_whose_run_command_does_not_resolve = asserts nothing",
-            "tests.rs::a_task_run_sends_no_patches_on_its_create_request = asserts nothing",
+            "tests.rs::a_task_run_sends_no_attachments_on_its_create_request = asserts nothing",
             "tests.rs::box_start_detach_then_wait_copies_declared_file_exports = asserts nothing",
             // Not a client path: the two-VM fixture's own create. It asserts
             // like the real ones, so the inventory stays "every site asserts".
@@ -4033,7 +4037,7 @@ fn task_create(
             dir: root,
             project_root: root,
             entry: options.entry.as_deref(),
-            entry_declared: options.entry_declared,
+            entry_io: options.entry_io,
             box_name: options.box_name.as_deref(),
             selected: &crate::SelectedLoadouts::default(),
             global: None,
@@ -5844,7 +5848,7 @@ fn daemon_refusals_print_without_rpc_names() {
                 "SubmitVerdict",
                 "FinalizeSession",
                 "RenameSession",
-                "WorkspacePatchesTarZst",
+                "WorkspaceAttachmentsTarZst",
             ] {
                 assert!(
                     !line.contains(rpc),
@@ -19690,7 +19694,7 @@ async fn start_from_entry(
         .call::<SubmitVerdict>(&ContributionVerdict {
             session_id: id,
             vars: var_verdicts,
-            patches: Vec::new(),
+            attachments: Vec::new(),
             lifecycle_hooks: hook_verdicts,
         })
         .await
@@ -29726,6 +29730,12 @@ fn a_start_refuses_an_entry_whose_run_command_does_not_resolve() {
                  U+E001): echo {reserved}."
             ),
         ),
+        (
+            "[sessions.dev]\nexec = \"echo %{who}\"\nargs.who = \"string\"\n".to_string(),
+            "Entry dev cannot start: it declares `args` with no `default`, and a start passes \
+             no arguments. Set a `default` for each of them in minimal.toml."
+                .to_string(),
+        ),
     ];
     for (file, expected) in cases {
         let project = tempfile::tempdir().expect("a temp project dir");
@@ -33662,7 +33672,7 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
     assert_eq!(stored["box"]["lifetime"], "until_complete", "{stored}");
     let wire = contribution.entry.expect("the run sends its entry");
     assert_eq!(wire.env_vars, None, "the run sends no env_vars");
-    assert_eq!(wire.patches, None, "the run sends no patches");
+    assert_eq!(wire.attachments, None, "the run sends no attachments");
     assert_eq!(
         projected_type(&request),
         ("box".to_owned(), "box".to_owned())
@@ -33967,19 +33977,19 @@ fn held_name_step_keeps_default_for_a_run() {
     }
 }
 
-// The box host mounts the task's own `patch` table for the box's first process, so a task's `~/`
-// file patch is not on the create request. The `patches` spelling is the task table's map, not the
-// box patch list.
+// The box host mounts the task's own `attachment` table for the box's first process, so a task's `~/`
+// file attachment is not on the create request. The `attachments` spelling is the task table's map, not the
+// box attachment list.
 #[test]
-fn a_task_run_sends_no_patches_on_its_create_request() {
-    for key in ["patch", "patches"] {
+fn a_task_run_sends_no_attachments_on_its_create_request() {
+    for key in ["attachments", "attachment", "patches", "patch"] {
         let toml = format!(
-            "[tasks.e2e-p-patch]\n{key}.file.\"~/.e2e-p-patch\" = \"read-only\"\n\
-             bash = \"cat ~/.e2e-p-patch\"\n"
+            "[tasks.e2e-p-attachment]\n{key}.file.\"~/.e2e-p-attachment\" = \"read-only\"\n\
+             bash = \"cat ~/.e2e-p-attachment\"\n"
         );
         let project = task_project(&toml);
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
-        let run = parsed_run(&["min", "task", "run", "e2e-p-patch"]);
+        let run = parsed_run(&["min", "task", "run", "e2e-p-attachment"]);
         let BoxCreate { options, .. } = run.activation(
             boxes::core::policy::UserPolicy::default(),
             ProxyHost::at(None, None),
@@ -33998,7 +34008,7 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
                 dir: root,
                 project_root: root,
                 entry: options.entry.as_deref(),
-                entry_declared: options.entry_declared,
+                entry_io: options.entry_io,
                 box_name: options.box_name.as_deref(),
                 selected: &crate::SelectedLoadouts::default(),
                 global: None,
@@ -34007,7 +34017,10 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
         )
         .unwrap_or_else(|error| panic!("{key}: the spec encodes: {error:#}"));
         let entry = contribution.entry.expect("the run sends its entry");
-        assert_eq!(entry.patches, None, "{key}: no box patch for a task run");
+        assert_eq!(
+            entry.attachments, None,
+            "{key}: no box attachment for a task run"
+        );
     }
 }
 
@@ -34040,7 +34053,7 @@ fn a_run_takes_the_variables_and_hooks_of_its_layers() {
             dir: root,
             project_root: root,
             entry: options.entry.as_deref(),
-            entry_declared: options.entry_declared,
+            entry_io: options.entry_io,
             box_name: options.box_name.as_deref(),
             selected: &crate::SelectedLoadouts::default(),
             global: None,
@@ -34078,7 +34091,7 @@ fn a_run_takes_the_variables_and_hooks_of_its_layers() {
             dir: root,
             project_root: root,
             entry: Some("dev"),
-            entry_declared: true,
+            entry_io: Some(crate::entry_spec_io(root, Some("dev")).unwrap()),
             box_name: None,
             selected: &crate::SelectedLoadouts::default(),
             global: None,

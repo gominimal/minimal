@@ -5,17 +5,17 @@ use core::fmt;
 
 use paths::HostPath;
 
-use crate::core::primitives::{Patch, ResolvedVar};
+use crate::core::primitives::{Attachment, ResolvedVar};
 
 /// Where a contribution came from.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
-    /// The user's own [`Loadout`](crate::core::loadout::Loadout). Its vars and patches skip the
+    /// The user's own [`Loadout`](crate::core::loadout::Loadout). Its vars and attachments skip the
     /// `allow` step, and `deny` and `ignore` still apply.
     UserLoadout { name: String },
     /// A project's `minimal.toml`, identified by the project root directory on the client host,
-    /// not the config file's path. Repo-relative patch sources resolve against this directory.
+    /// not the config file's path. Repo-relative attachment sources resolve against this directory.
     Project { path: HostPath },
     /// A package's declaration, identified by package name.
     Package { name: String },
@@ -92,55 +92,55 @@ impl Provenanced for ProvenancedVar {
     }
 }
 
-/// A [`Patch`] tagged with its [`Source`] for the composer.
+/// A [`Attachment`] tagged with its [`Source`] for the composer.
 ///
-/// `follow_symlinks` overrides the compose-level default for this patch's walk. `None` uses the
+/// `follow_symlinks` overrides the compose-level default for this attachment's walk. `None` uses the
 /// default.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ProvenancedPatch {
-    patch: Patch,
+pub struct ProvenancedAttachment {
+    attachment: Attachment,
     source: Source,
     follow_symlinks: Option<bool>,
 }
 
-impl ProvenancedPatch {
-    /// Pairs a patch with its origin and no follow-symlinks override.
+impl ProvenancedAttachment {
+    /// Pairs an attachment with its origin and no follow-symlinks override.
     #[must_use]
-    pub fn new(patch: Patch, source: Source) -> Self {
+    pub fn new(attachment: Attachment, source: Source) -> Self {
         Self {
-            patch,
+            attachment,
             source,
             follow_symlinks: None,
         }
     }
 
-    /// Sets the per-patch follow-symlinks override.
+    /// Sets the per-attachment follow-symlinks override.
     #[must_use]
     pub fn with_follow_symlinks(mut self, follow_symlinks: Option<bool>) -> Self {
         self.follow_symlinks = follow_symlinks;
         self
     }
 
-    /// The wrapped [`Patch`].
+    /// The wrapped [`Attachment`].
     #[must_use]
-    pub fn patch(&self) -> &Patch {
-        &self.patch
+    pub fn attachment(&self) -> &Attachment {
+        &self.attachment
     }
 
-    /// The per-patch follow-symlinks override, or `None` for the compose default.
+    /// The per-attachment follow-symlinks override, or `None` for the compose default.
     #[must_use]
     pub fn follow_symlinks(&self) -> Option<bool> {
         self.follow_symlinks
     }
 
-    /// Returns the patch, its source and the follow-symlinks override.
+    /// Returns the attachment, its source and the follow-symlinks override.
     #[must_use]
-    pub fn into_parts(self) -> (Patch, Source, Option<bool>) {
-        (self.patch, self.source, self.follow_symlinks)
+    pub fn into_parts(self) -> (Attachment, Source, Option<bool>) {
+        (self.attachment, self.source, self.follow_symlinks)
     }
 }
 
-impl Provenanced for ProvenancedPatch {
+impl Provenanced for ProvenancedAttachment {
     fn source(&self) -> &Source {
         &self.source
     }

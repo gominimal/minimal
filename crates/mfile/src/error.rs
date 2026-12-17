@@ -253,6 +253,9 @@ pub enum SpecKeyProblem {
     },
     /// A project lifecycle hook sets `declared_by`, which only the expansion writes.
     DeclarerSet { hook: String },
+    /// The layer sets two names of one key, such as `attachments` and its alias `patches`.
+    /// `other` is the name already set.
+    SameKeyTwice { other: &'static str },
 }
 
 /// The naming rule that an entry name breaks.
@@ -532,6 +535,11 @@ impl fmt::Display for Error {
                     f,
                     "{layer} sets `{key}` in {hook}. A project cannot set \
                      the declarer of its own hook. Remove `{key}` from that hook."
+                ),
+                SpecKeyProblem::SameKeyTwice { other } => write!(
+                    f,
+                    "{layer} sets both `{other}` and `{key}`. They are two names of one \
+                     setting. Keep `{other}` and remove `{key}`."
                 ),
             },
             Error::LegacyTable { path, legacy } => {

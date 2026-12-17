@@ -156,11 +156,11 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     verify: cargo nextest run -p sandbox a_program_that_cannot_be_executed_exits_126
     verify: ./scripts/session-e2e.sh task_run
   - IF the box's first process does not start for another reason THEN THE SYSTEM SHALL fail with exit 125 and name the task and the box. It SHALL keep the box with its record `stopped`, with neither exit code nor signal. It SHALL name the kept box and `min box rm <box>`.
-    <!-- unwanted; the architecture's box record paragraph: a start that fails for another reason while the daemon is up leaves the record `stopped` with neither code nor signal, and a `run` returns 125. A patch entry outside `~/` stays exit 3, a refusal for the project's configuration -->
+    <!-- unwanted; the architecture's box record paragraph: a start that fails for another reason while the daemon is up leaves the record `stopped` with neither code nor signal, and a `run` returns 125. An attachment entry outside `~/` stays exit 3, a refusal for the project's configuration -->
     tier:   T0
     verify: cargo nextest run -p minimald a_task_run_whose_entrypoint_cannot_launch_says_it_did_not_start
     verify: cargo nextest run -p minimald a_task_launch_refusal_names_the_package_that_did_not_build
-    verify: cargo nextest run -p minimald a_task_launch_refused_for_a_patch_entry_exits_3
+    verify: cargo nextest run -p minimald a_task_launch_refused_for_an_attachment_entry_exits_3
   - WHEN the user interrupts an attached run THE SYSTEM SHALL stop the box, keep its record, and exit with 130.
     tier:   T0
     verify: cargo nextest run -p minimal an_interrupted_entrypoint_run_says_it_stops_the_box
@@ -613,7 +613,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal an_unnamed_run_refuses_own_ip_on_a_vm_host
     <!-- unwanted; the rule reads the spec and the request, not the command that creates the box. On such a host an own-address box registers its host row before its create, under the name the client derives (BOX-163). The host gives a box with a derived name `<name>-<n>` when a retained record has `<name>` (BOX-211). Each run of an entry with no terminal creates a box, and the box stays, so the box of a repeat run would not carry the name of its row. A written name is refused when another box has it, so the row and the box carry one name. The refusal goes when such a box registers under the name the host gives it -->
-  - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose expansion sets `env_vars`, rows of `patches` or `lifecycle_hooks` THE SYSTEM SHALL send them with the box's entry, as a start sends them. WHERE the box's spec has `pty_enabled = false`, the `env_vars` of the entry's own table SHALL reach only the box's run command. The request that starts the command SHALL carry them. They SHALL win by name over the value of another layer.
+  - WHEN `min task run <entry>` or `min box run <entry>` runs an entry whose expansion sets `env_vars`, rows of `attachments` or `lifecycle_hooks` THE SYSTEM SHALL send them with the box's entry, as a start sends them. WHERE the box's spec has `pty_enabled = false`, the `env_vars` of the entry's own table SHALL reach only the box's run command. The request that starts the command SHALL carry them. They SHALL win by name over the value of another layer.
     tier:   T0
     verify: cargo nextest run -p minimal a_run_takes_the_variables_and_hooks_of_its_layers
     <!-- event-driven; the same expansion as the sub-requirement above. The rule reads the spec and not the command that creates the box. A box with no terminal starts its run command when a client asks, and that request carries the command's own variables, which the user policy gates by name before a value is read. So the entry sent leaves out the names that the entry's own table sets, and no variable is gated twice. A variable sent with the entry reaches every process of the box, and the box host keeps its value with the box. A box with a terminal keeps the entry's own variables for every process -->
@@ -626,14 +626,22 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal the_create_reads_the_terminal_and_lifetime_of_the_spec
     <!-- ubiquitous; architecture.md Box Types: a Box Type is a named bundle of defaults and constraints. A box with no terminal prints the notes of its creation, since no box shell paints over them, keeps a yes at the credential question as a rule (BEP-108), and holds no name on the VM host. A box with no terminal whose lifetime is `until_complete` is removed when its creation fails after the box exists, since no entrypoint starts in it -->
+  - IF, after a command checked a declared entry and before the box is created, `minimal.toml` stops declaring that entry or gives it another `pty_enabled` or `lifetime`, THEN THE SYSTEM SHALL fail and create nothing. The refusal SHALL name the entry and say that it changed.
+    tier:   T0
+    verify: cargo nextest run -p minimal an_entry_that_changed_after_its_check_is_refused
+    <!-- unwanted; the checks of a run and of a start hold only for the settings they read. A run of an entry that becomes `until_stopped` would leave a box that nothing ends, and a removed entry would give the box the settings of another one. The rule compares settings, so it holds for every command -->
+  - IF an entry with a terminal declares `args` with no `default` THEN THE SYSTEM SHALL refuse its start with exit 3, say that a start passes no arguments, and name the `default` to set.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_start_refuses_an_entry_whose_run_command_does_not_resolve
+    <!-- unwanted; no command passes arguments to an entry with a terminal, so a usage line would name a command that does not work -->
   - WHEN `min task run <entry>` or `min box run <entry>` creates a box whose expansion takes `env_vars` from a layer other than the entry's own table THE SYSTEM SHALL resolve and gate those variables as a start does. IF one of them inherits its value and the invoking shell does not set it, THEN THE SYSTEM SHALL fail the run and name the variable. IF the user policy decides nothing for one of them and the run cannot ask, THEN THE SYSTEM SHALL fail the run and print the rule that allows it.
     tier:   T0
     verify: cargo nextest run -p minimal a_run_resolves_and_gates_the_variables_of_its_defaults
     <!-- event-driven; the variables of `[defaults]`, `[defaults.<type>]` and a type's defaults reach a run's box through the composition that a start uses, so the same resolution and the same user policy apply. A project that sets a variable for sessions only writes it in `[defaults.session]` -->
-  - IF `min task run` or `min box run` names an entry that sets an action key, and a table of its project Box Type sets a `patch` table, or `patches` written as a table, THEN THE SYSTEM SHALL fail with exit 3 and create nothing. It SHALL name the key, the table and the entry to move it to. The tables of the type are `[defaults.<type>]` and the defaults of each project Box Type in the entry's type chain.
+  - IF `min task run` or `min box run` names an entry that sets an action key, and a table of its project Box Type sets a `attachments` table, or `attachments` written as a table, THEN THE SYSTEM SHALL fail with exit 3 and create nothing. It SHALL name the key, the table and the entry to move it to. The tables of the type are `[defaults.<type>]` and the defaults of each project Box Type in the entry's type chain.
     tier:   T0
     verify: cargo nextest run -p minimal a_run_refuses_the_mount_table_of_its_type
-    <!-- unwanted; the box host mounts the `patch` table that the entry's own table declares (BOX-245), so a type's table would mount nothing. `[defaults]` and `[defaults.task]` stay the open gap of gominimal/minimal#3266 -->
+    <!-- unwanted; the box host mounts the `attachments` table that the entry's own table declares (BOX-245), so a type's table would mount nothing. `[defaults]` and `[defaults.task]` stay the open gap of gominimal/minimal#3266 -->
   - IF `min task run` or `min box run` names an entry of a `[box_types]` type, and a `[box_types]` type does not resolve, THEN THE SYSTEM SHALL fail with exit 3 and the first such error, as BCLI-089 states for a start, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type

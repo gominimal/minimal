@@ -524,9 +524,9 @@ that stance. `network.ingress` needs an `own_ip` box, so the
 command refuses it on any other mode. The box takes the `env_vars` of each
 of those tables, by name, and the entry's own value wins. This holds for a
 `[tasks.<name>]` entry too. Put a `network` key or a variable meant only
-for session boxes in `[defaults.session]`. The box mounts the `patch` table
+for session boxes in `[defaults.session]`. The box mounts the `attachments` table
 of the entry's own table only. A `[box_types]` type that the entry extends
-can set a `patch` table in its `defaults` or in `[defaults.<type>]`. The
+can set a `attachments` table in its `defaults` or in `[defaults.<type>]`. The
 command then refuses the run with exit code 3. The refusal names the table
 and the entry to move it to. A `[box_types]` type
 that does not resolve refuses the run of an entry of any other `[box_types]`
@@ -1284,7 +1284,7 @@ host stores it. It takes `-o` and no override flag. An override flag with a
 box gives exit code 2.
 
 The spec of a box holds the packages that its loadouts add, and the
-`env_vars` and `patches` of every layer, the loadouts included. So
+`env_vars` and `attachments` of every layer, the loadouts included. So
 `min box spec <BOX>` shows what `min box spec <ENTRY>` shows when you pass it
 the same `--loadout` or `--no-loadouts` flags that you gave `min box start`.
 A box that an older `min` created has a spec without them. The host

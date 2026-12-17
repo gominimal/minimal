@@ -26,12 +26,12 @@ pub trait BoxObject: Sized + Send + Clone + 'static + std::fmt::Debug {
     fn workspace_path(&self) -> DaemonAbsPath;
     fn home_path(&self) -> DaemonAbsPath;
     fn cache_path(&self) -> DaemonAbsPath;
-    /// Directory the daemon stages the client-uploaded composition patches into.
-    fn patches_path(&self) -> DaemonAbsPath;
+    /// Directory the daemon stages the client-uploaded composition attachments into.
+    fn attachments_path(&self) -> DaemonAbsPath;
     /// Directory the daemon stages the client-uploaded lifecycle-hook scripts into, under the
     /// path [`staged_script_path`] derives from each hook's source.
     ///
-    /// Not under [`patches_path`](Self::patches_path): the whole patch tree is copied into the
+    /// Not under [`attachments_path`](Self::attachments_path): the whole attachment tree is copied into the
     /// sandbox home when the session finalizes, and hook scripts are not dotfiles.
     ///
     /// [`staged_script_path`]: crate::core::lifecyclehook::staged_script_path
@@ -373,7 +373,7 @@ const TREE_DIR: &str = "tree";
 ///
 /// The files this names, `record.json`, [`EVENTS_FILE`](crate::events::EVENTS_FILE)
 /// and [`LOG_FILE`], sit in this directory itself. The box sees only the
-/// `tree`, `home`, `cache`, `patches` and `hooks` directories under it, so
+/// `tree`, `home`, `cache`, `attachments` and `hooks` directories under it, so
 /// no process inside the box can open them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxDir {
@@ -1026,7 +1026,7 @@ impl BoxObject for DiskBox {
     fn cache_path(&self) -> DaemonAbsPath {
         sub_path!(self.root_path(), "cache")
     }
-    fn patches_path(&self) -> DaemonAbsPath {
+    fn attachments_path(&self) -> DaemonAbsPath {
         sub_path!(self.root_path(), "patches")
     }
     fn hooks_path(&self) -> DaemonAbsPath {
@@ -3080,7 +3080,7 @@ mod tests {
             object.workspace_path(),
             object.home_path(),
             object.cache_path(),
-            object.patches_path(),
+            object.attachments_path(),
             object.hooks_path(),
         ] {
             assert!(

@@ -350,6 +350,8 @@ enum NoRunCommand {
     Empty,
     /// The task's strings do not evaluate.
     Evaluation(String),
+    /// The entry's `args` need a value that nothing passes.
+    Args,
     /// The task's `env_vars` sets a name its arguments set too.
     ArgVar(String),
 }
@@ -400,6 +402,11 @@ impl std::fmt::Display for TaskCommandRefused {
                     error.trim_end_matches('.')
                 )
             }
+            NoRunCommand::Args => write!(
+                f,
+                "Task {task} declares `args` with no `default`, and {verb} passes them no \
+                 value. Set a `default` for each of them in minimal.toml."
+            ),
             NoRunCommand::ArgVar(name) => write!(
                 f,
                 "Task {task} sets `{name}` in `env_vars`, and {verb} sets `{name}` from the \
@@ -435,6 +442,11 @@ fn fmt_entry_command_refused(
             f,
             "Entry {entry} cannot start: {}.",
             error.trim_end_matches('.')
+        ),
+        NoRunCommand::Args => write!(
+            f,
+            "Entry {entry} cannot start: it declares `args` with no `default`, and a start \
+             passes no arguments. Set a `default` for each of them in minimal.toml."
         ),
         NoRunCommand::ArgVar(name) => write!(
             f,
@@ -573,7 +585,7 @@ pub(crate) fn run_command(
 /// # Errors
 ///
 /// [`TaskCommandRefused`] worded for the entry, when the command does not
-/// resolve, and [`TaskArgsRefused`] for arguments its `args` do not take.
+/// resolve.
 pub(crate) fn entry_run_command(
     entry: &str,
     declared: &mfile::Task,
@@ -596,6 +608,9 @@ fn resolve_run_command(
         entry,
     };
     mctx::task_run_command(declared, verb, task, args).map_err(|error| match error {
+        // The usage text names a command that takes the arguments, and no
+        // command passes arguments to an entry with a terminal.
+        mctx::RunCommandError::Usage { .. } if entry => refused(NoRunCommand::Args).into(),
         mctx::RunCommandError::Usage { plain, ansi } => TaskArgsRefused { plain, ansi }.into(),
         mctx::RunCommandError::Steps => refused(NoRunCommand::Steps).into(),
         mctx::RunCommandError::NoCommand => refused(NoRunCommand::Empty).into(),
@@ -702,7 +717,11 @@ impl RunEntry {
             options: crate::ActivationOptions {
                 offer_scaffold: false,
                 entry: Some(self.entry.clone()),
-                entry_declared: true,
+                // The settings `refuse_run_entry_verb` lets a run have.
+                entry_io: Some(crate::SpecIo {
+                    pty_enabled: false,
+                    lifetime: mfile::spec::Lifetime::UntilComplete,
+                }),
                 box_name: self.box_name.clone(),
                 quic443: other.quic443,
                 vpn_network_names: other.vpn_network_names.clone(),
@@ -1143,12 +1162,12 @@ impl boxes::core::hooks::PolicyHooks for RefuseAndRecord {
         boxes::core::hooks::HookResult::Abort
     }
 
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _policy: boxes::core::policy::PatchesPolicy,
+        _policy: boxes::core::policy::AttachmentsPolicy,
         _items: &[boxes::core::hooks::Unapproved<'_, camino::Utf8Path>],
-    ) -> boxes::core::hooks::HookResult<boxes::core::policy::PatchesPolicy> {
-        unreachable!("task env resolution never gates patches")
+    ) -> boxes::core::hooks::HookResult<boxes::core::policy::AttachmentsPolicy> {
+        unreachable!("task env resolution never gates attachments")
     }
 }
 
@@ -2340,12 +2359,12 @@ mod tests {
             boxes::core::hooks::HookResult::decided(vec![self.decision; items.len()])
         }
 
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _policy: boxes::core::policy::PatchesPolicy,
+            _policy: boxes::core::policy::AttachmentsPolicy,
             _items: &[boxes::core::hooks::Unapproved<'_, camino::Utf8Path>],
-        ) -> boxes::core::hooks::HookResult<boxes::core::policy::PatchesPolicy> {
-            unreachable!("task env resolution never gates patches")
+        ) -> boxes::core::hooks::HookResult<boxes::core::policy::AttachmentsPolicy> {
+            unreachable!("task env resolution never gates attachments")
         }
     }
 
@@ -2362,12 +2381,12 @@ mod tests {
             panic!("the policy should have decided alone, was asked about {items:?}");
         }
 
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _policy: boxes::core::policy::PatchesPolicy,
+            _policy: boxes::core::policy::AttachmentsPolicy,
             _items: &[boxes::core::hooks::Unapproved<'_, camino::Utf8Path>],
-        ) -> boxes::core::hooks::HookResult<boxes::core::policy::PatchesPolicy> {
-            unreachable!("task env resolution never gates patches")
+        ) -> boxes::core::hooks::HookResult<boxes::core::policy::AttachmentsPolicy> {
+            unreachable!("task env resolution never gates attachments")
         }
     }
 
@@ -3359,13 +3378,13 @@ mod tests {
         for (layer, key, toml) in [
             (
                 "[box_types.ci.defaults]",
-                "patch",
-                format!("{ci}\n[box_types.ci.defaults.patch.file]\n\"~/fixture\" = \"ro\"\n"),
+                "attachment",
+                format!("{ci}\n[box_types.ci.defaults.attachment.file]\n\"~/fixture\" = \"ro\"\n"),
             ),
             (
                 "[defaults.ci]",
-                "patches",
-                format!("{ci}\n[defaults.ci.patches.file]\n\"~/fixture\" = \"ro\"\n"),
+                "attachments",
+                format!("{ci}\n[defaults.ci.attachments.file]\n\"~/fixture\" = \"ro\"\n"),
             ),
         ] {
             let (_dir, project) = project_with(&toml);
@@ -3399,10 +3418,10 @@ mod tests {
             format!("{ci}\n[defaults.ci]\nenv_vars = {{ FOO = \"1\" }}\n"),
             format!(
                 "{ci}\n[box_types.ci.defaults]\n\
-                 patches = [{{ source = \"a\", dest = \"b\" }}]\n"
+                 attachments = [{{ source = \"a\", dest = \"b\" }}]\n"
             ),
             format!(
-                "{ci}env_vars = {{ FOO = \"1\" }}\n\n[boxes.check.patch.file]\n\
+                "{ci}env_vars = {{ FOO = \"1\" }}\n\n[boxes.check.attachment.file]\n\
                  \"~/fixture\" = \"ro\"\n"
             ),
         ] {

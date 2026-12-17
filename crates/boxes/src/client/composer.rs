@@ -1,7 +1,7 @@
 //! Client-side composer: runs a user's loadouts through their policy and emits a wire contribution.
 
 use crate::core::compose::{
-    Composable, ComposeError, ComposeOptions, Composition, Contribution, Error, PatchAnchors,
+    AttachmentAnchors, Composable, ComposeError, ComposeOptions, Composition, Contribution, Error,
     StoredEnv, compose_contribution, default_env,
 };
 use crate::core::loadout::Loadout;
@@ -16,10 +16,10 @@ use crate::wire::request::WireContribution;
 /// [`PolicyHooks`]: crate::core::hooks::PolicyHooks
 pub struct UserComposer {
     contribution: Contribution,
-    /// Names of every loadout already accepted via [`Self::add`]. Patches are attributed to a
+    /// Names of every loadout already accepted via [`Self::add`]. Attachments are attributed to a
     /// loadout by name, so a duplicate name is rejected.
     seen_names: std::collections::HashSet<crate::core::loadout::LoadoutName>,
-    /// Anchors `$LOADOUT_ROOT` in patch sources: loadout `dev` resolves it to `<dir>/dev`. When
+    /// Anchors `$LOADOUT_ROOT` in attachment sources: loadout `dev` resolves it to `<dir>/dev`. When
     /// unset, no loadout here can use the reference.
     loadouts_dir: Option<paths::HostAbsPath>,
     /// Emitted on the composed [`WireContribution`] as its own field, never as a var, so it
@@ -71,7 +71,7 @@ impl UserComposer {
         self
     }
 
-    /// Set the directory the added loadouts were read from, which `$LOADOUT_ROOT` in their patch
+    /// Set the directory the added loadouts were read from, which `$LOADOUT_ROOT` in their attachment
     /// sources resolves against. Only the caller knows which config directory the CLI resolved.
     #[must_use]
     pub fn with_loadouts_dir(mut self, dir: paths::HostAbsPath) -> Self {
@@ -93,7 +93,7 @@ impl UserComposer {
     /// Returns any error the loadout surfaces while resolving inherit
     /// or `InheritWithDefault` variables against `env`.
     pub fn add(&mut self, loadout: Loadout) -> Result<(), Error> {
-        // Two loadouts sharing a name would produce patches under the same
+        // Two loadouts sharing a name would produce attachments under the same
         // `Source::UserLoadout { name }`, and their `follow_symlinks` overrides could not be
         // attributed.
         if self.seen_names.contains(loadout.name()) {
@@ -122,7 +122,7 @@ impl UserComposer {
     }
 
     /// The loadouts' layer of a box's spec: `packages`, in the order added, each once, with no key
-    /// when no loadout asks for a package. Vars, patches and hooks stay on the
+    /// when no loadout asks for a package. Vars, attachments and hooks stay on the
     /// [`WireContribution`], because the daemon gates them and their values must not reach the
     /// spec bytes.
     #[must_use]
@@ -159,7 +159,7 @@ impl UserComposer {
     ) -> Result<(WireContribution, UserPolicy), ComposeError> {
         // Tilde fallback when the loadout declares no HOME.
         let home_fallback = (*self.env)("HOME").ok();
-        let anchors = PatchAnchors::home(home_fallback.as_deref())
+        let anchors = AttachmentAnchors::home(home_fallback.as_deref())
             .with_loadouts_dir(self.loadouts_dir.as_ref());
         let (composition, final_policy) =
             compose_contribution(self.contribution, &[], policy, None, options, anchors)?;
@@ -174,10 +174,10 @@ fn composition_to_wire(
     composition: Composition,
     orientation: crate::core::compose::Orientation,
 ) -> WireContribution {
-    let (vars, patches, packages, lifecycle_hooks) = composition.into_parts();
+    let (vars, attachments, packages, lifecycle_hooks) = composition.into_parts();
     WireContribution {
         vars: vars.into_iter().map(Into::into).collect(),
-        patches: patches.into_iter().map(Into::into).collect(),
+        attachments: attachments.into_iter().map(Into::into).collect(),
         lifecycle_hooks: lifecycle_hooks.into_iter().map(Into::into).collect(),
         requested_packages: packages.into_iter().map(Into::into).collect(),
         orientation: orientation.into(),
@@ -192,7 +192,7 @@ mod tests {
     use crate::core::lifecyclehook::{HookScript, LifecycleHook};
     use crate::core::loadout::LoadoutName;
     use crate::core::policy::VarsPolicy;
-    use crate::core::primitives::{Patch, PatchDest, StrictVarName, VarValue};
+    use crate::core::primitives::{Attachment, AttachmentDest, StrictVarName, VarValue};
 
     fn loadout_named(name: &str) -> Loadout {
         Loadout::new(LoadoutName::try_new(name).unwrap())
@@ -351,26 +351,29 @@ mod tests {
     }
 
     #[test]
-    fn per_loadout_follow_symlinks_stamps_onto_contributed_patches() {
-        use crate::core::primitives::{Patch, PatchDest};
+    fn per_loadout_follow_symlinks_stamps_onto_contributed_attachments() {
+        use crate::core::primitives::{Attachment, AttachmentDest};
 
-        let patch = Patch::new("/tmp/whatever", PatchDest::try_new("etc/whatever").unwrap());
+        let attachment = Attachment::new(
+            "/tmp/whatever",
+            AttachmentDest::try_new("etc/whatever").unwrap(),
+        );
         let opted_in = loadout_named("follow")
-            .with_patch(patch.clone())
+            .with_attachment(attachment.clone())
             .with_follow_symlinks(true);
-        let inherit = loadout_named("inherit").with_patch(patch);
+        let inherit = loadout_named("inherit").with_attachment(attachment);
 
         let contrib_in = opted_in
             .contribute(&|_| Err(std::env::VarError::NotPresent))
             .unwrap();
-        assert_eq!(contrib_in.patches.len(), 1);
-        assert_eq!(contrib_in.patches[0].follow_symlinks(), Some(true));
+        assert_eq!(contrib_in.attachments.len(), 1);
+        assert_eq!(contrib_in.attachments[0].follow_symlinks(), Some(true));
 
         let contrib_none = inherit
             .contribute(&|_| Err(std::env::VarError::NotPresent))
             .unwrap();
-        assert_eq!(contrib_none.patches.len(), 1);
-        assert_eq!(contrib_none.patches[0].follow_symlinks(), None);
+        assert_eq!(contrib_none.attachments.len(), 1);
+        assert_eq!(contrib_none.attachments[0].follow_symlinks(), None);
     }
 
     #[test]
@@ -417,7 +420,10 @@ mod tests {
         let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
         let file = root.join("conf.toml");
         std::fs::write(file.as_std_path(), "x").unwrap();
-        let patch = Patch::new(file.as_str(), PatchDest::try_new("etc/conf.toml").unwrap());
+        let attachment = Attachment::new(
+            file.as_str(),
+            AttachmentDest::try_new("etc/conf.toml").unwrap(),
+        );
 
         let hook = LifecycleHook::builder()
             .with_on_activate(HookScript::inline("echo hi"))
@@ -430,7 +436,7 @@ mod tests {
                 VarValue::specified("hx"),
             )
             .with_package("helix")
-            .with_patch(patch)
+            .with_attachment(attachment)
             .with_lifecycle_hook(hook);
 
         let mut composer = UserComposer::new();
@@ -439,7 +445,7 @@ mod tests {
             .compose(UserPolicy::empty(), ComposeOptions::default())
             .unwrap();
         assert_eq!(wire.vars.len(), 1);
-        assert_eq!(wire.patches.len(), 1);
+        assert_eq!(wire.attachments.len(), 1);
         assert_eq!(wire.requested_packages.len(), 1);
         assert_eq!(wire.lifecycle_hooks.len(), 1);
     }

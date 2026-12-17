@@ -11,7 +11,7 @@
 # harness lints the whole directory and is picked up by CI through a
 # convention-discovered workspace test (crates/common/tests/shell_lint.rs) and
 # the `just lint-shell` recipe — the reviewed-code extension point CI schedules
-# over (docs/ci-strategy.md §10).
+# over.
 #
 # Dialect is taken from each script's own shebang (shellcheck auto-detects it),
 # matching the `apparmor` job's shebang-based `shellcheck` call. install.sh and

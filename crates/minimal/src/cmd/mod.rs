@@ -1062,7 +1062,7 @@ pub(crate) async fn submit_verdict_and_wait(
 }
 
 /// Gate, then submit, then return the finalized id, the policy and the approved
-/// daemon-side patches to upload. Any gating failure aborts the daemon-side
+/// daemon-side attachments to upload. Any gating failure aborts the daemon-side
 /// session before propagating.
 pub(crate) async fn drive_pending_to_active(
     client: &mut client::Client,
@@ -1094,18 +1094,18 @@ pub(crate) async fn drive_pending_to_active(
         }
     };
     // Taken before submit consumes the verdict, to avoid cloning the whole wire type.
-    let approved_patches: Vec<_> = approved_patches_from_verdict(&verdict).collect();
+    let approved_attachments: Vec<_> = approved_attachments_from_verdict(&verdict).collect();
     let id = submit_verdict_and_wait(client, session_id, verdict).await?;
-    Ok((id, final_policy, approved_patches))
+    Ok((id, final_policy, approved_attachments))
 }
 
-/// The sandbox destinations of every `Approved` patch verdict. `Ignored` and
+/// The sandbox destinations of every `Approved` attachment verdict. `Ignored` and
 /// `Denied` verdicts contribute nothing, so they are not uploaded.
-pub(crate) fn approved_patches_from_verdict(
+pub(crate) fn approved_attachments_from_verdict(
     verdict: &boxes::wire::request::ContributionVerdict,
 ) -> impl Iterator<Item = (std::path::PathBuf, paths::SandboxRelPath)> + '_ {
-    verdict.patches.iter().filter_map(|v| match v {
-        boxes::wire::policy::WirePatchVerdict::Approved {
+    verdict.attachments.iter().filter_map(|v| match v {
+        boxes::wire::policy::WireAttachmentVerdict::Approved {
             host_path,
             destination,
             ..
@@ -1113,8 +1113,8 @@ pub(crate) fn approved_patches_from_verdict(
             host_path.as_utf8_path().as_std_path().to_path_buf(),
             destination.clone(),
         )),
-        boxes::wire::policy::WirePatchVerdict::Ignored { .. }
-        | boxes::wire::policy::WirePatchVerdict::Denied { .. } => None,
+        boxes::wire::policy::WireAttachmentVerdict::Ignored { .. }
+        | boxes::wire::policy::WireAttachmentVerdict::Denied { .. } => None,
     })
 }
 
@@ -1307,7 +1307,7 @@ fn shared_port_collision_warning(collision: &minimald_rpc::SharedPortCollision) 
     )
 }
 
-/// Upload the composition's patches and external hook scripts and finalize
+/// Upload the composition's attachments and external hook scripts and finalize
 /// the session. The session is `Materializing` at entry and `Active` on
 /// success. On failure it is left in `Materializing` and the caller destroys it.
 ///
@@ -1320,14 +1320,14 @@ fn shared_port_collision_warning(collision: &minimald_rpc::SharedPortCollision) 
 pub(crate) async fn upload_and_finalize(
     client: &mut client::Client,
     session_id: boxes::SessionId,
-    patches: &[(std::path::PathBuf, paths::SandboxRelPath)],
+    attachments: &[(std::path::PathBuf, paths::SandboxRelPath)],
     hook_scripts: &[boxes::client::hookscripts::StagedScript],
     hook_budget: std::time::Duration,
 ) -> Result<(), anyhow::Error> {
     client
-        .upload_patches(session_id, patches)
+        .upload_attachments(session_id, attachments)
         .await
-        .context("Failed to upload composition patches")?;
+        .context("Failed to upload composition attachments")?;
 
     client
         .upload_hook_scripts(session_id, hook_scripts)
