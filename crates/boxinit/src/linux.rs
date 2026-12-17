@@ -189,8 +189,9 @@ impl Image {
     /// process was made and the signal mask is as it was.
     ///
     /// `report` is where the init writes the signal that ended the program.
-    /// The init is given that descriptor and no other: every other one this
-    /// process holds is closed by the exec.
+    /// The init is given that descriptor and no other where the kernel can
+    /// mark a range of descriptors to close at the exec (Linux 5.11). On an
+    /// older kernel it also keeps what the caller left open without the mark.
     ///
     /// The init runs from a copy of the image this process makes, so the
     /// process needs no descriptor from before it was made.
