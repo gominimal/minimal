@@ -6595,25 +6595,35 @@ exit $rc
         );
     }
 
-    // A command that exited before its timeout keeps its exit code
-    // when the supervisor runs only after the timeout. The one thread is
-    // blocked, so the supervisor finds the exit and the timeout together.
-    #[tokio::test]
+    // A command that exited before its timeout keeps its exit code when
+    // the supervisor finds the exit and the timeout together. The first poll
+    // arms the timer while the command waits on its stdin. The command then
+    // exits, the clock passes the timeout, and the next poll finds both
+    // ready. Without `biased` the timeout wins a third of the rounds.
+    #[tokio::test(start_paused = true)]
     async fn a_command_that_exits_before_its_timeout_keeps_its_exit_code() {
-        for _ in 0..12 {
+        use crate::exec::Process as _;
+        use futures::FutureExt as _;
+        let limit = std::time::Duration::from_secs(60);
+        for _ in 0..32 {
             let mut command = std::process::Command::new("/bin/sh");
-            command.args(["-c", "exit 7"]);
-            let process = crate::exec::spawn_shim(command).expect("the command starts");
+            command.args(["-c", "read line; exit 7"]);
+            let mut process = crate::exec::spawn_shim(command).expect("the command starts");
             let pid = process.id().expect("the command is not reaped yet");
-            let supervisor = crate::traced::spawn(supervise_command(
+            let (stdin, _out, _err) = process.take_stdio().expect("the stdio is piped");
+            let mut supervisor = std::pin::pin!(supervise_command(
                 process,
-                Some(std::time::Duration::from_millis(100)),
+                Some(limit),
                 tokio_util::sync::CancellationToken::new(),
             ));
-            tokio::task::yield_now().await;
+            assert!(
+                supervisor.as_mut().now_or_never().is_none(),
+                "the command waits on its stdin"
+            );
+            drop(stdin);
             crate::box_runtime::tests::await_entrypoint_gone(pid);
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            assert_eq!(supervisor.await.unwrap().unwrap(), CommandEnd::Exited(7));
+            tokio::time::advance(limit * 2).await;
+            assert_eq!(supervisor.await.unwrap(), CommandEnd::Exited(7));
         }
     }
 
