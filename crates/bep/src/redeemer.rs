@@ -2268,7 +2268,7 @@ mod tests {
     fn narrowed_token(narrowing: &Narrowing) -> String {
         format!(
             "{NARROWED}_{}",
-            crate::audit::line_hash(&narrowing.to_string())
+            crate::audit::line_hash(narrowing.to_string())
         )
     }
 
@@ -2732,6 +2732,18 @@ mod tests {
         resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
+    impl PausedRead {
+        fn pause(&self) {
+            self.read.lock().unwrap().send(()).unwrap();
+            drop(
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_millis(200)),
+            );
+        }
+    }
+
     impl Keychain for PausedRead {
         fn metadata(&self) -> Result<Option<Metadata>, signin::SignInError> {
             self.inner.metadata()
@@ -2739,12 +2751,7 @@ mod tests {
         fn material(&self) -> Result<Option<Material>, signin::SignInError> {
             let material = self.inner.material();
             if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                self.read.lock().unwrap().send(()).unwrap();
-                let _ = self
-                    .resume
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(std::time::Duration::from_millis(200));
+                self.pause();
             }
             material
         }
@@ -2792,7 +2799,7 @@ mod tests {
             let identifier = format!("{}:{INSTANCE}", GITHUB.id);
             let (token, renewed) = world.redeemer.credential(&identifier, NOW + 3600).unwrap();
             assert_eq!((token.as_str(), renewed), (RENEWED, true));
-            let _ = resume.send(());
+            drop(resume.send(()));
             let (_, end, _) = narrowing.join().unwrap();
             assert_eq!(refused(&end), None, "{end:?}");
         });
