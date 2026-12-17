@@ -1,6 +1,6 @@
 ---
 title: Linux host setup
-description: "Preparing a Linux host to run minimald: the unprivileged user namespace the box sandbox needs, and the sysctls and AppArmor profile that grant it on Ubuntu 24.04+."
+description: "Preparing a Linux host to run minimald: the unprivileged user namespace the box sandbox needs, and the sysctls and AppArmor profile that grant it on Ubuntu 24.04+, and the network rules for boxes that share the host's address."
 ---
 
 # Linux host setup
