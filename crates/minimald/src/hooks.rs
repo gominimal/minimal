@@ -1157,14 +1157,33 @@ mod tests {
             [("web".to_string(), 3000, Some(7))]
         );
 
-        let hooks = outside_tests(include_str!("hooks.rs"));
-        for named in ["crate::box_runtime", "crate::nsenter::", "crate::box_actor"] {
-            assert!(!hooks.contains(named), "the hook part names `{named}`");
+        let box_host = [
+            "box_runtime",
+            "box_actor",
+            "box_manager",
+            "box_ops",
+            "nsenter",
+        ];
+        let hooks = code_identifiers(outside_tests(include_str!("hooks.rs")));
+        for named in box_host {
+            assert!(!hooks.contains(&named), "the hook part names `{named}`");
         }
-        let audit = outside_tests(include_str!("audit.rs"));
-        for named in ["crate::net::", "crate::box_runtime", "crate::box_actor"] {
+        let audit = code_identifiers(outside_tests(include_str!("audit.rs")));
+        for named in box_host.iter().chain(&["net"]) {
             assert!(!audit.contains(named), "the audit part names `{named}`");
         }
+    }
+
+    /// Every identifier on the lines that are not comments, so a module
+    /// counts as named however the path to it is spelled: `crate::m::x`,
+    /// `super::m`, `use crate::m;` or `use crate::{m, ..}`.
+    fn code_identifiers(source: &str) -> std::collections::HashSet<&str> {
+        source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split(|c: char| !(c.is_alphanumeric() || c == '_')))
+            .filter(|word| !word.is_empty())
+            .collect()
     }
 
     /// A shebang naming something the box doesn't have fails the hook
