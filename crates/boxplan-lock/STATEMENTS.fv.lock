@@ -10621,6 +10621,7 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["Stage::from_tag"]
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
+whole ef9c9c5212ee786b0d7f63557a2de07027502c4189aa0ae1706b0a661b7ff90c ../boxplan-lock/results/run-24.tsv
 whole 85d948097f5a945042e18d35523ff8d2a8ab86acb7c643456a5b7ce4d89056ba ../boxplan-lock/results/run-32.tsv
 whole 229c8784c0308371a7ae36cbc0bdbd8a966509341a35bc81d97cfeb1e2ab0dfc ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
@@ -10744,8 +10745,8 @@ absent ../fv-explore/build.rs
 absent ../fv-cert/build.rs
 absent ../fv-certfile/build.rs
 absent ../fv-recheck/build.rs
-whole b393696becc6e5c88d947aa18dd4fb9525092f077cba22dabc665c1b57dfed43 ../../.github/workflows/ci-kani.yml
-whole 3c1712e95da33177ad8f2fc984e8a3138f1aa05649f0e385ddb02431e8eb36c9 ../../scripts/kani.sh
+whole c1a1fe4c31b00bd6d872d89c246df01f8a5b325ff69d15c4759b7947b92b9936 ../../.github/workflows/ci-kani.yml
+whole 42994eafc2b9aa2d5bed4f7b0389e3c4df527e3ab53e92269070fb8941607ef1 ../../scripts/kani.sh
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_under_an_init_reaches_the_exec
