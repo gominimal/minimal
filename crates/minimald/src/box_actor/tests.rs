@@ -15637,12 +15637,14 @@ async fn stop_signals_only_the_shim_of_an_in_box_task_run() {
     let checked = dir.path().join("checked");
     // The stand-in shim exits 0 at TERM. Its child stands in for another
     // process of the box: it notes a TERM in a file, and runs on until the
-    // test has checked it. The count bounds it when the test fails.
+    // test has checked it. The counts bound both loops when the test fails.
     let child = spawn_stand_in_box(&format!(
-        "(trap ': > {termed}' TERM; echo \"$(exec sh -c 'echo $PPID')\" > {trapped}.new; \
-         mv {trapped}.new {trapped}; i=0; \
-         while [ ! -e {checked} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done) & \
-         trap 'exit 0' TERM; while [ ! -e {trapped} ]; do sleep 0.01; done",
+        "(trap ': > \"{termed}\"' TERM; \
+         echo \"$(exec sh -c 'echo $PPID')\" > \"{trapped}.new\"; \
+         mv \"{trapped}.new\" \"{trapped}\"; i=0; \
+         while [ ! -e \"{checked}\" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done) & \
+         trap 'exit 0' TERM; i=0; \
+         while [ ! -e \"{trapped}\" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done",
         termed = termed.display(),
         trapped = trapped.display(),
         checked = checked.display(),
