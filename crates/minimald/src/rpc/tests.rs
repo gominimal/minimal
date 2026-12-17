@@ -5285,3 +5285,37 @@ fn a_vm_daemon_refuses_a_host_entry_to_be_mounted_with_exit_3() {
     assert!(host_entries_in_a_vm_reply(true, &held(Decision::Ignored)).is_none());
     assert!(host_entries_in_a_vm_reply(false, &held(Decision::ReadWrite)).is_none());
 }
+
+/// The daemon's first reply to a subsystem request on a fresh channel: `true` when it took the
+/// channel, `false` when it refused the request.
+async fn subsystem_accepted(client: &mut TestClient, name: &str) -> bool {
+    let mut channel = client.open_subsystem(name, &[]).await;
+    loop {
+        match channel.wait().await {
+            Some(russh::ChannelMsg::Success) => return true,
+            Some(russh::ChannelMsg::Failure) => return false,
+            Some(_) => {}
+            None => panic!("the channel for {name} closed before the daemon replied"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_request_is_in_the_one_list() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+
+    for request in DaemonRequest::ALL {
+        assert_eq!(
+            subsystem_accepted(&mut client, request.name()).await,
+            request.served(),
+            "{} is served: {}, but the daemon disagrees",
+            request.name(),
+            request.served(),
+        );
+    }
+    assert!(
+        !subsystem_accepted(&mut client, "minimald-v1-NoSuchRequest").await,
+        "a name that is not in the list was served"
+    );
+}

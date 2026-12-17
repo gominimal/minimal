@@ -2,12 +2,12 @@ use boxes::BoxId;
 use futures::StreamExt as _;
 use minimald_rpc::{
     AbortSession, AbortSessionResponse, BoxControlReply, BoxControlRequest, CleanCacheRequest,
-    CleanCacheUpdate, CreateSession, CreateSessionReply, DestroySession, DestroySessionResponse,
-    Errorable, FinalizeSession, GetEffectiveSessionPolicy, GetEffectiveSessionPolicyRequest,
-    GetMeshStatus, GetSessionPolicy, GetSessionPolicyRequest, GetSessionRecord,
-    GetSessionRecordRequest, GetSessionRecordResponse, GetSessionScreen, GetVersion,
-    GetVersionResponse, ListSessions, ListSessionsEntry, ListSessionsResponse, OneshotSshRpc,
-    RPC_SUBSYSTEM_PREFIX, RenameSession, RenameSessionResponse, ResourcePool, SessionDelta,
+    CleanCacheUpdate, CreateSession, CreateSessionReply, DaemonRequest, DestroySession,
+    DestroySessionResponse, Errorable, FinalizeSession, GetEffectiveSessionPolicy,
+    GetEffectiveSessionPolicyRequest, GetMeshStatus, GetSessionPolicy, GetSessionPolicyRequest,
+    GetSessionRecord, GetSessionRecordRequest, GetSessionRecordResponse, GetSessionScreen,
+    GetVersion, GetVersionResponse, ListSessions, ListSessionsEntry, ListSessionsResponse,
+    OneshotSshRpc, RenameSession, RenameSessionResponse, ResourcePool, SessionDelta,
     SessionDeltaRequest, SessionDeltaResponse, Shutdown, ShutdownRequest, ShutdownResponse,
     SubmitVerdict,
 };
@@ -978,79 +978,6 @@ fn session_start_range_walk_line(
     interim
 }
 
-/// How long [`log_live_name_surface`] lets the proxy's driver finish
-/// recording its port before the line names the proxy's state: the two
-/// listeners start together and normally land within milliseconds of one
-/// another, so this is a settle, not a wait. A proxy still unrecorded past
-/// it is one that is genuinely still coming up — a startup retry backing
-/// off over a port some other process holds (NET-021) — and the surface
-/// line must not sit behind it; the proxy's own startup line corrects the
-/// record the moment it lands.
-const PROXY_PORT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// NET-018's observability line, and NET-019's half said with it: the
-/// answerer this daemon holds bound — its half of the native condition —
-/// and that the hostname proxy keeps serving beside it, with the port a
-/// client that captured `HTTP(S)_PROXY` keeps routing through.
-///
-/// Emitted once, from the answerer driver's serving tail (`server.rs`), at
-/// the moment the fact it names comes to be: the answerer's bind is the
-/// daemon's half of the native verdict, so that driver's success is the one
-/// point in this daemon's own log that can record it. And it is the
-/// daemon's moment, not a request's — a daemon no client has ever asked
-/// still logs it, where the first-RPC emission round 1 shipped needed a
-/// client to come and ask before the bundle had a line to tail.
-///
-/// The wording stops at what this daemon can see, and claims no more: the
-/// answerer is bound on a port. Native DNS becomes the live name surface on
-/// the *host* only once the host's own resolver routes the zone to that
-/// answerer — the host's half of the condition (the resolver hook and the
-/// published range), which no line this daemon writes can read — so the
-/// line says exactly that and points at `min ls`, where the host's verdict
-/// is reported from the one three-fact function both verbs print from
-/// (and the session start logs its verdict beside its advisory, on the
-/// host that read it).
-///
-/// The proxy's port may still be recording when the answerer binds — the
-/// two listeners are started together on detached drivers and neither waits
-/// for the other — so the proxy half is read after [`PROXY_PORT_SETTLE`]
-/// rather than at the instant of the bind; a proxy that has not landed by
-/// then is named as not serving, and its own startup line corrects the
-/// record when it does.
-pub(crate) async fn log_live_name_surface(state: &ServerStateHandle, zone_answerer_port: u16) {
-    let hostname_proxy_port = settled_proxy_port(state).await;
-    let proxy_half = match hostname_proxy_port {
-        Some(port) => format!("the hostname proxy keeps serving on 127.0.0.1:{port}"),
-        None => "the hostname proxy is not serving (yet)".to_string(),
-    };
-    tracing::info!(
-        answerer_bound = true,
-        zone_answerer_port,
-        proxy_serves = hostname_proxy_port.is_some(),
-        hostname_proxy_port = ?hostname_proxy_port,
-        "this daemon's box-zone answerer is bound on 127.0.0.1:{zone_answerer_port}; \
-         native DNS is the live name surface on the host once its resolver routes \
-         the zone to it; `min ls` reports the host's surface; {proxy_half}"
-    );
-}
-
-/// [`log_live_name_surface`]'s read of the proxy's port: the recorded port
-/// when it is already there, else polled until it lands or
-/// [`PROXY_PORT_SETTLE`] runs out.
-async fn settled_proxy_port(state: &ServerStateHandle) -> Option<u16> {
-    const POLL: std::time::Duration = std::time::Duration::from_millis(25);
-    let deadline = tokio::time::Instant::now() + PROXY_PORT_SETTLE;
-    loop {
-        if let Some(port) = state.hostname_proxy_port().await {
-            return Some(port);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        tokio::time::sleep(POLL).await;
-    }
-}
-
 /// The answerer control socket's file name, beside the daemon's identity
 /// dir (its host dir) — the native door the answerer's
 /// handover verbs knock on, the counterpart of the VM host daemon's
@@ -1778,7 +1705,7 @@ pub(crate) struct StopExecResponse {
 }
 
 impl OneshotSshRpc for StopExec {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "StopExec");
+    const NAME: &'static str = DaemonRequest::StopExec.name();
     type Request<'a> = StopExecRequest;
     type Response = Errorable<StopExecResponse>;
 }
@@ -3147,11 +3074,12 @@ async fn read_channel_request<T: serde::de::DeserializeOwned>(
     Ok(serde_json_lenient::from_slice(&buf)?)
 }
 
-pub(crate) const STREAM_WORKSPACE_FILES: &str =
-    constcat::concat!(RPC_SUBSYSTEM_PREFIX, "WorkspaceFilesTarZst");
+#[cfg(test)]
+pub(crate) const STREAM_WORKSPACE_FILES: &str = DaemonRequest::WorkspaceFilesTarZst.name();
 
+#[cfg(test)]
 pub(crate) const STREAM_WORKSPACE_ATTACHMENTS: &str =
-    constcat::concat!(RPC_SUBSYSTEM_PREFIX, "WorkspaceAttachmentsTarZst");
+    DaemonRequest::WorkspaceAttachmentsTarZst.name();
 
 /// Marker file the attachments unpacker drops after a successful
 /// atomic swap. `FinalizeSession` checks for its presence before
@@ -3161,8 +3089,9 @@ pub(crate) const STREAM_WORKSPACE_ATTACHMENTS: &str =
 /// marker exists" note in `finalize_session_handler`.
 pub(crate) const ATTACHMENTS_READY_MARKER: &str = ".patches_ready";
 
+#[cfg(test)]
 pub(crate) const STREAM_WORKSPACE_HOOK_SCRIPTS: &str =
-    constcat::concat!(RPC_SUBSYSTEM_PREFIX, "WorkspaceHookScriptsTarZst");
+    DaemonRequest::WorkspaceHookScriptsTarZst.name();
 
 /// Marker file the hook-script unpacker drops after a successful
 /// atomic swap. `FinalizeSession` requires it before promoting a
@@ -3979,72 +3908,22 @@ pub async fn handle_ssh_rpc(
         session.channel_failure(id)?;
         return Ok(());
     }
-    // Take the channel from connection state if its a known RPC.
+    let Some(request) = DaemonRequest::from_name(name).filter(|r| r.served()) else {
+        session.channel_failure(id)?;
+        return Ok(());
+    };
     // `ssh_username` is read out under the same lock so `serve_*`
     // handlers that need the authenticated user (CreateSession) don't
     // have to re-lock.
-    let res = match name {
-        GetVersion::NAME
-        | ListSessions::NAME
-        | GetSessionRecord::NAME
-        | CreateSession::NAME
-        | minimald_rpc::ConfigureLoadout::NAME
-        | minimald_rpc::PrepareBuildBoxes::NAME
-        | SubmitVerdict::NAME
-        | FinalizeSession::NAME
-        | RenameSession::NAME
-        | DestroySession::NAME
-        | minimald_rpc::StopBox::NAME
-        | minimald_rpc::RestartBox::NAME
-        | minimald_rpc::ResumeDetached::NAME
-        | StopExec::NAME
-        | minimald_rpc::ReapBox::NAME
-        | minimald_rpc::PruneBoxes::NAME
-        | minimald_rpc::PreviewPrune::NAME
-        | minimald_rpc::ListBoxes::NAME
-        | minimald_rpc::ShowBox::NAME
-        | minimald_rpc::GetBoxSpec::NAME
-        | minimald_rpc::ClaimExports::NAME
-        | minimald_rpc::ReportExport::NAME
-        | Shutdown::NAME
-        | AbortSession::NAME
-        | GetSessionPolicy::NAME
-        | GetEffectiveSessionPolicy::NAME
-        | minimald_rpc::GetLiveIngress::NAME
-        | minimald_rpc::GetSessionRuntimeFacts::NAME
-        | minimald_rpc::GetSessionHooks::NAME
-        | SessionDelta::NAME
-        | GetSessionScreen::NAME
-        | GetMeshStatus::NAME
-        | STREAM_WORKSPACE_FILES
-        | STREAM_WORKSPACE_ATTACHMENTS
-        | STREAM_WORKSPACE_HOOK_SCRIPTS
-        | minimald_rpc::DIAG_BUNDLE_SUBSYSTEM
-        | minimald_rpc::CLEAN_CACHE_SUBSYSTEM
-        | minimald_rpc::READ_EVENTS_SUBSYSTEM
-        | minimald_rpc::READ_LOG_SUBSYSTEM => {
-            let mut conn_lock = c.lock().await;
-            let c_hnd = match conn_lock.take(id) {
-                None => {
-                    session.channel_failure(id)?;
-                    return Ok(());
-                }
-                Some((channel, config)) => (channel, config),
-            };
-            let ssh_username = conn_lock.ssh_username.clone();
-            drop(conn_lock);
-            session.channel_success(id)?;
-            Some((c_hnd, ssh_username))
-        }
-        _ => {
-            session.channel_failure(id)?;
-            None
-        }
+    let mut conn_lock = c.lock().await;
+    let Some((channel, config)) = conn_lock.take(id) else {
+        drop(conn_lock);
+        session.channel_failure(id)?;
+        return Ok(());
     };
-    let ((channel, config), ssh_username) = match res {
-        Some(v) => v,
-        None => return Ok(()),
-    };
+    let ssh_username = conn_lock.ssh_username.clone();
+    drop(conn_lock);
+    session.channel_success(id)?;
 
     // Adopt the client's propagated trace context into this dispatch's span:
     // same trace id, fresh span id, the client's span as parent. Absent or
@@ -4076,63 +3955,71 @@ pub async fn handle_ssh_rpc(
             drop(spawn(served($fut).instrument(span.clone())))
         };
     }
-    match name {
-        GetVersion::NAME => serve!(serve_get_version(channel)),
-        ListSessions::NAME => serve!(serve_list_sessions(s, channel)),
-        GetSessionRecord::NAME => serve!(serve_get_session_record(s, channel)),
-        CreateSession::NAME => serve!(serve_create_session(s, c.clone(), channel, ssh_username)),
-        minimald_rpc::ConfigureLoadout::NAME => serve!(serve_configure_loadout(s, channel)),
-        minimald_rpc::PrepareBuildBoxes::NAME => serve!(serve_prepare_build_boxes(s, channel)),
-        SubmitVerdict::NAME => serve!(serve_submit_verdict(s, channel)),
-        FinalizeSession::NAME => serve!(serve_finalize_session(s, channel)),
-        RenameSession::NAME => serve!(serve_rename_session(s, channel, ssh_username)),
-        DestroySession::NAME => serve!(serve_destroy_session(s, channel)),
-        minimald_rpc::StopBox::NAME => serve!(serve_stop_box(s, channel)),
-        minimald_rpc::RestartBox::NAME => serve!(serve_restart_box(s, channel)),
-        minimald_rpc::ResumeDetached::NAME => serve!(serve_resume_detached(s, channel)),
-        StopExec::NAME => serve!(serve_stop_exec(s, channel)),
-        minimald_rpc::ReapBox::NAME => serve!(serve_reap_box(s, channel)),
-        minimald_rpc::PruneBoxes::NAME => serve!(serve_prune_boxes(s, channel)),
-        minimald_rpc::PreviewPrune::NAME => serve!(serve_preview_prune(s, channel)),
-        minimald_rpc::ListBoxes::NAME => serve!(serve_list_boxes(s, channel)),
-        minimald_rpc::ShowBox::NAME => serve!(serve_show_box(s, channel)),
-        minimald_rpc::GetBoxSpec::NAME => serve!(serve_get_box_spec(s, channel)),
-        minimald_rpc::ClaimExports::NAME => {
+    match request {
+        DaemonRequest::GetVersion => serve!(serve_get_version(channel)),
+        DaemonRequest::ListSessions => serve!(serve_list_sessions(s, channel)),
+        DaemonRequest::GetSessionRecord => serve!(serve_get_session_record(s, channel)),
+        DaemonRequest::CreateSession => {
+            serve!(serve_create_session(s, c.clone(), channel, ssh_username))
+        }
+        DaemonRequest::ConfigureLoadout => serve!(serve_configure_loadout(s, channel)),
+        DaemonRequest::PrepareBuildBoxes => serve!(serve_prepare_build_boxes(s, channel)),
+        DaemonRequest::SubmitVerdict => serve!(serve_submit_verdict(s, channel)),
+        DaemonRequest::FinalizeSession => serve!(serve_finalize_session(s, channel)),
+        DaemonRequest::RenameSession => serve!(serve_rename_session(s, channel, ssh_username)),
+        DaemonRequest::DestroySession => serve!(serve_destroy_session(s, channel)),
+        DaemonRequest::StopBox => serve!(serve_stop_box(s, channel)),
+        DaemonRequest::RestartBox => serve!(serve_restart_box(s, channel)),
+        DaemonRequest::ResumeDetached => serve!(serve_resume_detached(s, channel)),
+        DaemonRequest::StopExec => serve!(serve_stop_exec(s, channel)),
+        DaemonRequest::ReapBox => serve!(serve_reap_box(s, channel)),
+        DaemonRequest::PruneBoxes => serve!(serve_prune_boxes(s, channel)),
+        DaemonRequest::PreviewPrune => serve!(serve_preview_prune(s, channel)),
+        DaemonRequest::ListBoxes => serve!(serve_list_boxes(s, channel)),
+        DaemonRequest::ShowBox => serve!(serve_show_box(s, channel)),
+        DaemonRequest::GetBoxSpec => serve!(serve_get_box_spec(s, channel)),
+        DaemonRequest::ClaimExports => {
             serve!(serve_claim_exports(s, c.clone(), channel))
         }
-        minimald_rpc::ReportExport::NAME => {
+        DaemonRequest::ReportExport => {
             serve!(serve_report_export(s, c.clone(), channel))
         }
-        Shutdown::NAME => serve!(serve_shutdown(s, channel)),
-        AbortSession::NAME => serve!(serve_abort_session(s, channel)),
-        GetSessionPolicy::NAME => serve!(serve_get_session_policy(s, channel)),
-        GetEffectiveSessionPolicy::NAME => {
+        DaemonRequest::Shutdown => serve!(serve_shutdown(s, channel)),
+        DaemonRequest::AbortSession => serve!(serve_abort_session(s, channel)),
+        DaemonRequest::GetSessionPolicy => serve!(serve_get_session_policy(s, channel)),
+        DaemonRequest::GetEffectiveSessionPolicy => {
             serve!(serve_get_effective_session_policy(s, channel))
         }
-        minimald_rpc::GetLiveIngress::NAME => {
+        DaemonRequest::GetLiveIngress => {
             serve!(serve_get_live_ingress(s, channel))
         }
-        minimald_rpc::GetSessionRuntimeFacts::NAME => {
+        DaemonRequest::GetSessionRuntimeFacts => {
             serve!(serve_get_session_runtime_facts(s, channel))
         }
-        minimald_rpc::GetSessionHooks::NAME => serve!(serve_get_session_hooks(s, channel)),
-        SessionDelta::NAME => serve!(serve_session_delta(s, channel)),
-        GetSessionScreen::NAME => serve!(serve_get_session_screen(s, channel)),
-        GetMeshStatus::NAME => serve!(serve_get_mesh_status(s, channel)),
-        STREAM_WORKSPACE_FILES => serve!(serve_stream_workspace_files(s, config, channel)),
-        STREAM_WORKSPACE_ATTACHMENTS => {
+        DaemonRequest::GetSessionHooks => serve!(serve_get_session_hooks(s, channel)),
+        DaemonRequest::SessionDelta => serve!(serve_session_delta(s, channel)),
+        DaemonRequest::GetSessionScreen => serve!(serve_get_session_screen(s, channel)),
+        DaemonRequest::GetMeshStatus => serve!(serve_get_mesh_status(s, channel)),
+        DaemonRequest::WorkspaceFilesTarZst => {
+            serve!(serve_stream_workspace_files(s, config, channel))
+        }
+        DaemonRequest::WorkspaceAttachmentsTarZst => {
             serve!(serve_stream_workspace_attachments(s, config, channel))
         }
-        STREAM_WORKSPACE_HOOK_SCRIPTS => {
+        DaemonRequest::WorkspaceHookScriptsTarZst => {
             serve!(serve_stream_workspace_hook_scripts(s, config, channel))
         }
-        minimald_rpc::DIAG_BUNDLE_SUBSYSTEM => {
+        DaemonRequest::DiagBundleTarZst => {
             serve!(crate::diag::serve_stream_diag_bundle(s, config, channel))
         }
-        minimald_rpc::CLEAN_CACHE_SUBSYSTEM => serve!(serve_clean_cache(s, channel)),
-        minimald_rpc::READ_EVENTS_SUBSYSTEM => serve!(serve_read_events(s, channel)),
-        minimald_rpc::READ_LOG_SUBSYSTEM => serve!(serve_read_log(s, channel)),
-        _ => unreachable!(),
+        DaemonRequest::CleanCache => serve!(serve_clean_cache(s, channel)),
+        DaemonRequest::ReadEvents => serve!(serve_read_events(s, channel)),
+        DaemonRequest::ReadLog => serve!(serve_read_log(s, channel)),
+        DaemonRequest::DynamicPortMap => {
+            unreachable!(
+                "a request the list marks as not served is refused before its channel opens"
+            )
+        }
     };
 
     Ok(())
