@@ -2096,12 +2096,13 @@ impl BoxChannel {
             .as_utf8_path()
             .parent()
             .map(|dir| dir.join(boxes::store::SPEC_FILE));
-        let spec = match spec_file.map(std::fs::read) {
-            Some(Ok(bytes)) => Some(crate::box_runtime::stored_spec(&bytes).map_err(unreadable)?),
-            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(unreadable(e));
-            }
-            _ => None,
+        let spec = match spec_file {
+            Some(path) => match tokio::fs::read(path).await {
+                Ok(bytes) => Some(crate::box_runtime::stored_spec(&bytes).map_err(unreadable)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(unreadable(e)),
+            },
+            None => None,
         };
         let refusal = crate::in_box_task::refusal(
             &one_line(task_name),
