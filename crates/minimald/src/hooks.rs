@@ -140,47 +140,6 @@ pub(crate) struct InjectedCommands {
     pub(crate) cohort: &'static std::sync::Mutex<crate::net::classifier::CohortQuic443>,
 }
 
-impl BoxCommands for InjectedCommands {
-    async fn command(
-        &self,
-        program: &str,
-        args: &[&str],
-        extra_env: BTreeMap<String, String>,
-    ) -> std::io::Result<std::process::Command> {
-        let mut vars = self.vars.clone();
-        vars.extend(extra_env);
-        let injection = crate::nsenter::Injection::new(self.leader_pid, program, args)
-            .with_cwd(self.cwd.clone())
-            .with_env(vars);
-        let injection = if self.seal_none_box {
-            injection.seal_none_box()
-        } else {
-            injection
-        };
-        crate::box_runtime::placed_injection_command(
-            injection,
-            &self.box_id,
-            self.leaf.as_ref(),
-            self.host_ip_enforced,
-            self.cohort,
-        )
-        .map_err(std::io::Error::other)
-    }
-}
-
-impl BoxCommands for crate::box_runtime::HostHandle {
-    fn command(
-        &self,
-        program: &str,
-        args: &[&str],
-        extra_env: BTreeMap<String, String>,
-    ) -> impl std::future::Future<Output = std::io::Result<std::process::Command>> + Send {
-        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-        let program = program.to_string();
-        async move { self.command_in_box_env(program, args, extra_env).await }
-    }
-}
-
 /// How a hook's output is routed.
 pub(crate) enum HookOutput {
     /// Open this terminal fresh for each hook and write to it, so the
@@ -1119,6 +1078,93 @@ mod tests {
             "{:?}",
             outcomes[0]
         );
+    }
+
+    /// The code each part runs outside its tests, which is what joins a
+    /// module to the daemon's import graph.
+    fn outside_tests(source: &str) -> &str {
+        source
+            .split_once("#[cfg(test)]\nmod tests")
+            .map_or(source, |(code, _)| code)
+    }
+
+    /// A hook runs and a decision is recorded and reported through stand-ins
+    /// for the box and its control channel, and neither part names the code
+    /// that creates, runs or ends boxes.
+    #[tokio::test]
+    async fn audit_and_hooks_run_without_a_box_host() {
+        use crate::audit::{
+            DecidedBy, DecisionOutcome, DecisionRecord, HostReportKey, HostReporter,
+        };
+
+        static REPORTED: std::sync::Mutex<Vec<(String, u16, Option<u8>)>> =
+            std::sync::Mutex::new(Vec::new());
+        struct Channel(u8);
+        impl HostReporter for Channel {
+            fn report(record: &DecisionRecord, host: &HostReportKey<Self>) {
+                REPORTED.lock().unwrap().push((
+                    record.box_name.clone(),
+                    record.port,
+                    host.control.as_ref().map(|c| c.0),
+                ));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let comp = composition_of(vec![inline_hook(
+            HookEvent::Activate,
+            "echo hook ran\n",
+            loadout("dev"),
+        )]);
+        let outcomes = run_hooks(
+            &HostCommands,
+            &ctx(&comp, dir),
+            HookEvent::Activate,
+            HookOutput::Capture,
+            None,
+        )
+        .await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].status, HookStatus::Ok, "{:?}", outcomes[0]);
+        assert!(outcomes[0].output.contains("hook ran"), "{:?}", outcomes[0]);
+
+        let record = DecisionRecord {
+            ts: chrono::Utc::now().to_rfc3339(),
+            box_name: "web".to_string(),
+            port: 3000,
+            decision: boxes::DynamicIngress::Allow,
+            decided_by: DecidedBy::BoxPolicy,
+            outcome: DecisionOutcome::Published,
+            reason: None,
+        };
+        let host = HostReportKey {
+            box_id: Some(BoxId::nil()),
+            control: Some(Channel(7)),
+        };
+        crate::audit::try_append(tmp.path(), &record, &host)
+            .await
+            .unwrap();
+        let logged = std::fs::read_to_string(crate::audit::log_path(tmp.path())).unwrap();
+        let line: serde_json_lenient::Value =
+            serde_json_lenient::from_str(logged.lines().next().unwrap()).unwrap();
+        assert_eq!(line["box"], "web");
+        assert_eq!(line["port"], 3000);
+        assert_eq!(line["decided_by"], "box-policy");
+        assert_eq!(line["outcome"], "published");
+        assert_eq!(
+            REPORTED.lock().unwrap().as_slice(),
+            [("web".to_string(), 3000, Some(7))]
+        );
+
+        let hooks = outside_tests(include_str!("hooks.rs"));
+        for named in ["crate::box_runtime", "crate::nsenter::", "crate::box_actor"] {
+            assert!(!hooks.contains(named), "the hook part names `{named}`");
+        }
+        let audit = outside_tests(include_str!("audit.rs"));
+        for named in ["crate::net::", "crate::box_runtime", "crate::box_actor"] {
+            assert!(!audit.contains(named), "the audit part names `{named}`");
+        }
     }
 
     /// A shebang naming something the box doesn't have fails the hook

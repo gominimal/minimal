@@ -53,6 +53,14 @@ pub enum ControlChannel {
     Vsock { cid: u32, port: u32 },
 }
 
+/// A decision record goes to the VM host daemon over the box's audit route, or
+/// over this channel's VM host door when no route names the box.
+impl crate::audit::HostReporter for ControlChannel {
+    fn report(record: &crate::audit::DecisionRecord, host: &crate::audit::HostReportKey<Self>) {
+        super::listeners::report_expose_decision(record, host.box_id, host.control.as_ref());
+    }
+}
+
 impl ControlChannel {
     /// Whether the host, not this daemon, unbinds a declared port's forward. True on a
     /// VM-backed host (the vsock channel), where the host's egress gate refuses any
