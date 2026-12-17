@@ -1310,14 +1310,43 @@ pub(crate) fn gate_task_attachments(
     ),
     anyhow::Error,
 > {
+    // The create picks its host by the same rule.
+    let in_vm = minimal_client::client_host_kind(global.use_minvmd()) == paths::HostKind::Minvmd;
+    gate_host_entries(
+        in_vm,
+        global,
+        declared,
+        task_name,
+        project,
+        user_policy,
+        policy_path,
+    )
+}
+
+/// [`gate_task_attachments`] for a box that would run in a VM (`in_vm`) or
+/// on this machine. A daemon in a VM mounts no entry outside `~/`, approved
+/// or not, so there the person is asked nothing and offered no rule: the run
+/// goes on only when the policy ignores every such entry, and is refused
+/// otherwise, saying why an approval would not help.
+fn gate_host_entries(
+    in_vm: bool,
+    global: &GlobalArgs,
+    declared: &mfile::Task,
+    task_name: &str,
+    project: &camino::Utf8Path,
+    user_policy: boxes::core::policy::UserPolicy,
+    policy_path: &std::path::Path,
+) -> Result<
+    (
+        Vec<boxes::HostTaskAttachment>,
+        boxes::core::policy::UserPolicy,
+    ),
+    anyhow::Error,
+> {
     use boxes::core::decision::ItemDecision;
     use boxes::core::hooks::{HookResult, PolicyHooks as _, Unapproved};
     use mfile::task_attachment_policy as judge;
 
-    // A daemon in a VM refuses every entry to be mounted, approved or not, so a
-    // refusal here says so where the box would run in one. The create picks
-    // its host by the same rule.
-    let in_vm = minimal_client::client_host_kind(global.use_minvmd()) == paths::HostKind::Minvmd;
     let refused = |error: anyhow::Error| attachments_refused(under_vm(in_vm, error));
 
     let outside =
@@ -1340,6 +1369,32 @@ pub(crate) fn gate_task_attachments(
         }
         Ok::<_, anyhow::Error>(held_attachments(&outside, kept))
     };
+    let judged = |policy: &boxes::core::policy::UserPolicy| {
+        judge::judge_task_attachment_entries(
+            task_name,
+            &outside,
+            policy,
+            policy_path,
+            project.as_std_path(),
+            home.as_deref(),
+            &vars,
+        )
+    };
+    if in_vm {
+        let first = judged(&user_policy).map_err(refused)?;
+        let mounted = outside
+            .dir
+            .keys()
+            .chain(outside.file.keys())
+            .find(|path| !first.ignored.contains(path));
+        if let Some(path) = mounted {
+            return Err(refused(anyhow::anyhow!(
+                "task '{task_name}' declares the attachment `{path}`, which is not under `~/`.",
+                path = path.escape_debug(),
+            )));
+        }
+        return Ok((report(&first.kept, &first.ignored)?, user_policy));
+    }
     if global.no_input || !crate::can_prompt_interactively() {
         let (kept, ignored) = judge::judge_task_attachments(
             task_name,
@@ -1353,17 +1408,6 @@ pub(crate) fn gate_task_attachments(
         .map_err(refused)?;
         return Ok((report(&kept, &ignored)?, user_policy));
     }
-    let judged = |policy: &boxes::core::policy::UserPolicy| {
-        judge::judge_task_attachment_entries(
-            task_name,
-            &outside,
-            policy,
-            policy_path,
-            project.as_std_path(),
-            home.as_deref(),
-            &vars,
-        )
-    };
     let first = judged(&user_policy).map_err(refused)?;
     if first.undecided.is_empty() {
         return Ok((report(&first.kept, &first.ignored)?, user_policy));
@@ -3123,7 +3167,8 @@ mod tests {
             no_input: true,
             ..Default::default()
         };
-        gate_task_attachments(
+        gate_host_entries(
+            false,
             &global,
             &declared,
             "cache",
@@ -3211,7 +3256,8 @@ mod tests {
             no_input: true,
             ..Default::default()
         };
-        gate_task_attachments(
+        gate_host_entries(
+            false,
             &global,
             &declared,
             "cache",
@@ -3335,21 +3381,31 @@ mod tests {
             ..Default::default()
         };
         let policy = boxes::core::policy::UserPolicy::empty();
-        let refused =
-            gate_task_attachments(&global, &declared, "cache", &project, policy, &policy_path)
-                .expect_err("an entry no rule decides is refused where no one can be asked")
-                .to_string();
+        let refused = gate_host_entries(
+            false,
+            &global,
+            &declared,
+            "cache",
+            &project,
+            policy,
+            &policy_path,
+        )
+        .expect_err("an entry no rule decides is refused where no one can be asked")
+        .to_string();
         assert!(
             refused.contains("would require approval") && refused.contains(&dir),
             "{refused}"
         );
     }
 
-    /// Where the box would run in a VM, a refused host entry says that an
-    /// approval would not let it start there; on the native provider the
-    /// refusal does not say so.
+    /// Where the box would run in a VM, a host entry that would be mounted is
+    /// refused before anyone is asked, approved or not: the refusal names the
+    /// entry and says that an approval would not let it start there, and it
+    /// offers no rule. An entry the policy ignores does not refuse the run. On
+    /// this machine the refusal of an undecided entry offers the rule and does
+    /// not speak of a VM.
     #[test]
-    fn a_host_entry_refused_for_a_box_in_a_vm_says_it_would_run_in_one() {
+    fn a_host_entry_for_a_box_in_a_vm_is_refused_without_asking() {
         let host = tempfile::tempdir().unwrap();
         let dir = host.path().canonicalize().unwrap().join("build-cache");
         std::fs::create_dir(&dir).unwrap();
@@ -3360,16 +3416,25 @@ mod tests {
         let declared = declared_task(&project, "cache", true).expect("the task loads");
         let config = tempfile::tempdir().unwrap();
         let policy_path = config.path().join("user_policy.toml");
-        let refusal = |provider: crate::Provider| {
-            let global = GlobalArgs {
-                no_input: true,
-                provider: Some(provider),
-                ..Default::default()
-            };
-            let policy = boxes::core::policy::UserPolicy::empty();
-            let refused =
-                gate_task_attachments(&global, &declared, "cache", &project, policy, &policy_path)
-                    .expect_err("an entry no rule decides is refused where no one can be asked");
+        let policy = |text: &str| {
+            std::fs::write(&policy_path, text).unwrap();
+            boxes::core::policy::read_user_policy_or_default(&policy_path).unwrap()
+        };
+        // Input is allowed, so on this machine a terminal would be asked.
+        let global = GlobalArgs::default();
+        let gate = |in_vm: bool, rules: &str| {
+            gate_host_entries(
+                in_vm,
+                &global,
+                &declared,
+                "cache",
+                &project,
+                policy(rules),
+                &policy_path,
+            )
+        };
+        let refusal = |rules: &str| {
+            let refused = gate(true, rules).expect_err("a VM mounts no such entry");
             assert!(
                 refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
                 "{refused:?}"
@@ -3377,16 +3442,58 @@ mod tests {
             refused.to_string()
         };
 
-        let in_vm = refusal(crate::Provider::LocalMinvmd);
+        for rules in ["", &format!("[patches]\nallow = [{dir:?}]\n")] {
+            let in_vm = refusal(rules);
+            assert!(
+                in_vm.contains(&format!("`{dir}`, which is not under `~/`"))
+                    && in_vm.contains(HOST_ENTRY_IN_A_VM)
+                    && in_vm.ends_with("No box was created."),
+                "{in_vm}"
+            );
+            assert!(
+                !in_vm.contains("would require approval") && !in_vm.contains("[patches]"),
+                "{in_vm}"
+            );
+        }
+        let (held, _) = gate(true, &format!("[patches]\nignore = [{dir:?}]\n"))
+            .expect("an ignored entry is not mounted, so it does not refuse the run");
+        assert_eq!(
+            held,
+            [boxes::HostTaskAttachment {
+                path: dir.clone(),
+                file: false,
+                decision: boxes::HostTaskAttachmentDecision::Ignored,
+            }]
+        );
+
+        // The provider decides which of the two a run is.
+        let by_provider = |provider: crate::Provider| {
+            let global = GlobalArgs {
+                no_input: true,
+                provider: Some(provider),
+                ..Default::default()
+            };
+            gate_task_attachments(
+                &global,
+                &declared,
+                "cache",
+                &project,
+                policy(""),
+                &policy_path,
+            )
+            .expect_err("an entry no rule decides is refused where no one can be asked")
+            .to_string()
+        };
         assert!(
-            in_vm.contains("would require approval")
-                && in_vm.contains(HOST_ENTRY_IN_A_VM)
-                && in_vm.ends_with("No box was created."),
-            "{in_vm}"
+            by_provider(crate::Provider::LocalMinvmd).contains(HOST_ENTRY_IN_A_VM),
+            "the VM provider"
         );
         if !cfg!(target_os = "macos") {
-            let native = refusal(crate::Provider::Local);
-            assert!(!native.contains(HOST_ENTRY_IN_A_VM), "{native}");
+            let native = by_provider(crate::Provider::Local);
+            assert!(
+                native.contains("would require approval") && !native.contains(HOST_ENTRY_IN_A_VM),
+                "{native}"
+            );
         }
     }
 
@@ -3431,7 +3538,8 @@ mod tests {
         let policy_path = project.as_std_path().join("no-policy.toml");
         let policy = boxes::core::policy::UserPolicy::empty();
         let declared = declared_task(&project, "p", true).expect("the task loads");
-        let (held, _) = gate_task_attachments(
+        let (held, _) = gate_host_entries(
+            false,
             &global,
             &declared,
             "p",
@@ -3443,9 +3551,16 @@ mod tests {
         assert!(held.is_empty());
 
         let declared = declared_task(&project, "rel", true).expect("the task loads");
-        let refused =
-            gate_task_attachments(&global, &declared, "rel", &project, policy, &policy_path)
-                .expect_err("a relative entry names no path");
+        let refused = gate_host_entries(
+            false,
+            &global,
+            &declared,
+            "rel",
+            &project,
+            policy,
+            &policy_path,
+        )
+        .expect_err("a relative entry names no path");
         assert!(
             refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
             "{refused:?}"
