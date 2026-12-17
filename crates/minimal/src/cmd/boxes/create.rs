@@ -1977,13 +1977,18 @@ fn kept_project_reading(project: &camino::Utf8Path) -> Result<ProjectReading, mf
     }
 }
 
-/// How many times a read of the project file is tried before it takes a file that keeps
+/// How many times a read of the project file is tried before the start refuses a file that keeps
 /// changing.
 const PROJECT_FILE_READ_TRIES: usize = 3;
 
 /// Reads the project's `minimal.toml` from disk: the file the search from `project` finds, and its
 /// bytes. The load reads the file once and the bytes are read once more, so the read is tried
 /// again when the bytes do not hash to what the load read.
+///
+/// # Errors
+///
+/// The load's refusal, and [`mfile::Error::IO`] when the file cannot be read or when its bytes
+/// differ from what the load read on every try.
 fn read_project_file(project: &camino::Utf8Path) -> Result<ProjectReading, mfile::Refusal> {
     crate::human_errors::note_project_dir(project.as_std_path());
     let none = || ProjectReading {
@@ -2006,12 +2011,28 @@ fn read_project_file(project: &camino::Utf8Path) -> Result<ProjectReading, mfile
         };
         let bytes =
             std::fs::read(&path).map_err(|e| mfile::Error::IO("minimal file", path.clone(), e))?;
-        if file.content_hash() == Some(content_hash(&bytes)) || tries == PROJECT_FILE_READ_TRIES {
+        if file.content_hash() == Some(content_hash(&bytes)) {
             return Ok(ProjectReading {
                 dir: project.to_path_buf(),
                 file: Some(file),
                 bytes: Some(bytes),
             });
+        }
+        tracing::debug!(
+            project_file = %path.display(),
+            tries,
+            "the project file changed between its load and the read of its bytes"
+        );
+        if tries == PROJECT_FILE_READ_TRIES {
+            return Err(mfile::Error::IO(
+                "minimal file",
+                path,
+                std::io::Error::other(format!(
+                    "the file changed while it was read, {PROJECT_FILE_READ_TRIES} times. \
+                     Run the command again when the file is saved"
+                )),
+            )
+            .into());
         }
     }
 }
@@ -9144,6 +9165,20 @@ fn normalize_subnets(entries: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The read of a project file keeps the bytes the load read: the hash of the bytes matches the
+    /// hash the load records, so an unchanged file is taken on the first try.
+    #[test]
+    fn a_project_file_read_hashes_its_bytes_as_the_load_does() {
+        let project = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let text = "[project]\nname = \"web\"\n";
+        std::fs::write(root.join(mfile::MFILE_NAME), text).unwrap();
+        let reading = read_project_file(root).expect("the file loads");
+        let file = reading.file.expect("the project has a file");
+        assert_eq!(reading.bytes.as_deref(), Some(text.as_bytes()));
+        assert_eq!(file.content_hash(), Some(content_hash(text.as_bytes())));
+    }
 
     fn run_entry_request(
         root: &camino::Utf8Path,
