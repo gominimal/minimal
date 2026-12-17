@@ -22,9 +22,7 @@ pub struct SpecBuildResult {
 
 /// Builds a spec, storing the resulting outputs in the cache.
 pub struct SpecBuild<'a, SF: crate::SourceFetcher> {
-    /// The spec to be built.
     pub spec: &'a BuildSpecRef,
-    /// A fetcher which can be used to fetch sources.
     pub remote_fetcher: &'a SF,
 
     /// If set, overrides the set of dependencies injected into the build.
@@ -37,20 +35,17 @@ pub struct SpecBuild<'a, SF: crate::SourceFetcher> {
     /// them first-writer-wins, so iteration order must be deterministic.
     pub override_deps: Option<BTreeSet<PathBuf>>,
 
-    /// Optional async writer that receives a copy of the sandbox's stdout stream.
     pub stdout_writer: Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>>,
-    /// Optional async writer that receives a copy of the sandbox's stderr stream.
     pub stderr_writer: Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>>,
 
-    /// Cancellation token to stop the build.
     pub cancel: tokio_util::sync::CancellationToken,
 
-    /// The build box this build runs in, if it runs for a box (NET-155).
-    /// `None` is a build outside any box: `mip`'s, which keeps the plan below.
+    /// The build box this build runs in, if it runs for a box.
+    /// `None` is a build outside any box: `mip`'s, which gets the host plan when it needs the network.
     pub build_box: Option<crate::BuildBox>,
 
     /// A patched build (`override_deps` that a person chose): it always gets
-    /// the network, and it counts as workspace (NET-169).
+    /// the network, and it counts as workspace.
     pub patched: bool,
 }
 
@@ -105,9 +100,9 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
                         Materialized::Given(_) => unreachable!(),
                         // A copy, not a hardlink: the path is the download cache's own file,
                         // and /build is writable, so a hardlink would let a build rewrite the
-                        // cached source under a concurrent build of the same source
-                        // (build-servers#231). The cache re-hashes on every hit, so only a
-                        // reader already past that check could see the change.
+                        // cached source under a concurrent build of the same source. The cache
+                        // re-hashes on every hit, so only a reader already past that check could
+                        // see the change.
                         Materialized::File(path) => build_deps.push(match &source.from {
                             graph::SourceFetch::Local { filename, .. } => {
                                 package_file_copy(&path, filename)?
@@ -131,9 +126,8 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
         opts: &Options<'a>,
     ) -> Result<(HashSet<SandboxMapped>, bool, bool), Error> {
         if let Some(deps) = &self.override_deps {
-            // Outside a box, a build with overridden dependencies has always
-            // had the network. In a box only a patched build does: any other
-            // build's own `needs` decide (NET-155).
+            // Outside a box, a build with overridden dependencies gets the network. In a box
+            // only a patched build does: any other build's own `needs` decide.
             let (needs_dns, needs_internet) = if self.build_box.is_none() || self.patched {
                 (true, true)
             } else {
@@ -152,12 +146,10 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
         let build_deps: Vec<_> = transitives.transitive_runtime_deps.into_iter().collect();
         for (bsr, dep_info) in build_deps.into_iter() {
             match dep_info.outputs {
-                // Regular build
                 None => {
                     let cache_dir = opts.cache.read_dir(&opts.graph.spec_hash(&bsr)).unwrap();
                     dependencies.insert(SandboxMapped::Dir(cache_dir.path().to_path_buf()));
                 }
-                // Subset
                 Some(outputs) => {
                     let subset = SubsetInput {
                         from: bsr,
@@ -165,7 +157,6 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
                     };
                     let subset_hash = opts.graph.subset_hash(&subset);
 
-                    // If the subset exists use it, otherwise build it
                     dependencies.insert(SandboxMapped::Dir(
                         match opts.cache.read_dir(&subset_hash) {
                             Ok(cache_dir) => cache_dir,
@@ -216,7 +207,6 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
             .collect())
     }
 
-    /// Runs the build invocations in the sandbox.
     #[cfg(target_os = "linux")]
     async fn execute_in_sandbox(
         &mut self,
@@ -319,7 +309,6 @@ pub(crate) fn strip_urls(text: &str) -> String {
             .map_or(rest.len(), |i| at + i);
         out.push_str(&rest[..start]);
         if start == at {
-            // No scheme before the `://`: not a URL.
             out.push_str(&rest[start..end]);
         } else {
             match stripped_url(&rest[start..end]) {
@@ -334,11 +323,9 @@ pub(crate) fn strip_urls(text: &str) -> String {
 }
 
 impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
-    /// Writes a web source this build could not fetch to the build's stderr
-    /// (NET-155), so the output of a build placed for a box names the source
-    /// and its host. A daemon that reads the output can then say which
-    /// destination the box's egress rules refused. The URL is written without
-    /// its credentials and its query.
+    /// Writes the URL of a web source this build could not fetch to the build's stderr, without
+    /// its credentials and query, so a daemon reading the output can say which destination the
+    /// box's egress rules refused.
     async fn report_failed_fetch(&mut self, source: &graph::SourceInput, e: &Error) {
         use tokio::io::AsyncWriteExt;
         let graph::SourceFetch::Web { url, .. } = &source.from else {
@@ -360,7 +347,7 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
     }
 
     /// The sandbox configuration this build runs in. A build for a box runs
-    /// in its build box (NET-155): an empty network namespace when it needs
+    /// in its build box: an empty network namespace when it needs
     /// no network, and the build box's own network when it does, never the
     /// host's. Only a build outside any box gets the host plan.
     ///
@@ -382,10 +369,7 @@ impl<'a, SF: crate::SourceFetcher> SpecBuild<'a, SF> {
             .with_isolated_wd(inputs.into_iter())
             .with_rootfs(rootfs.into_iter())
             .with_dns(needs_dns)
-            // A build that needs neither DNS nor the internet runs in an empty
-            // network namespace. Said as a plan rather than as a mode: a build
-            // is not a PTask and has never had one, and the sandbox layer acts
-            // on plans.
+            // A build that needs neither DNS nor the internet runs in an empty network namespace.
             .with_plan(if needs_network && self.build_box.is_none() {
                 sandbox::NetPlan::host()
             } else {
@@ -419,12 +403,10 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             name: build.name.clone(),
         });
 
-        // Special case: prebuilts
         if build.is_pure_prebuilt() {
             return self.materialize_prebuilt(opts, build).await;
         }
         if build.is_pure_collection() {
-            // A collection is an empty package that only has runtime deps, so lets just commit an empty package
             return Ok(SpecBuildResult {
                 outputs: opts.cache.write_dir(&opts.graph.spec_hash(self.spec))?,
                 build_ms: 0,
@@ -438,8 +420,6 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             )));
         }
 
-        // The phases of a build, each a span under the orchestrator's "build"
-        // span: inputs, box, exec, outputs.
         let hydrate = info_span!("build.inputs.hydrate");
         let inputs = self
             .build_deps_mapped(build, opts, &build_op)
@@ -452,7 +432,7 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
         drop(hydrate);
 
         // A build that declares no network has fetched all it will: its
-        // grant ends here, and its steps run with no address (NET-167). A
+        // grant ends here, and its steps run with no address. A
         // process on the build box's network waits for room on it.
         let _network_slot = match &self.build_box {
             Some(build_box) if needs_dns || needs_internet => match build_box.network().await {
@@ -503,7 +483,6 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             outputs: build.outputs.iter().map(|(n, _)| n.clone()).collect(),
         });
 
-        // Build individual globs for each output so we can verify each one matched
         let output_globs: Vec<(String, globset::Glob)> = build
             .outputs
             .iter()
@@ -518,13 +497,11 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
             .map_err(|e| Error::Other(anyhow!(e)))?;
 
         {
-            // Match the outputs into their final destination
             sandbox.match_outputs_into(
                 GlobSet::new(output_globs.iter().map(|(_, g)| g.clone())).unwrap(),
                 out_dir.path(),
             )?;
 
-            // Verify each glob matched at least one file
             let mut unmatched: Vec<&str> =
                 output_globs.iter().map(|(name, _)| name.as_str()).collect();
             for entry in walkdir::WalkDir::new(out_dir.path()) {
@@ -568,8 +545,8 @@ impl<'a, SF: crate::SourceFetcher> Runnable for SpecBuild<'a, SF> {
 /// `full_path` is the resolved path the decoder checked (or, after the wire, the
 /// receiver's copy of it), so the bytes copied are those that were checked even
 /// if a link in the package is pointed elsewhere afterwards. The copy is named
-/// for the last component of the declared `filename`, as it was before links
-/// were resolved: `link.patch -> files/a.patch` is staged as `link.patch`.
+/// for the last component of the declared `filename`: `link.patch -> files/a.patch` is staged as
+/// `link.patch`.
 fn package_file_copy(full_path: &std::path::Path, filename: &str) -> Result<SandboxMapped, Error> {
     let name = std::path::Path::new(filename)
         .file_name()
@@ -591,8 +568,6 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
-    /// NET-155: the line a failed web-source fetch writes to the build's
-    /// stderr keeps no credential and no query of any URL its error quotes.
     #[test]
     fn failed_fetch_line_strips_urls() {
         assert_eq!(
@@ -613,9 +588,7 @@ mod tests {
         );
     }
 
-    /// A [`SourceFetcher`] that must never be called. The build paths exercised
-    /// here short-circuit before any source is fetched, so reaching either
-    /// method indicates the function (or the test) took an unexpected branch.
+    /// A [`SourceFetcher`] that must never be called.
     #[derive(Debug)]
     struct UnusedFetcher;
 
@@ -687,8 +660,6 @@ mod tests {
         }
     }
 
-    /// A spec with no build deps and an empty command is a "pure collection":
-    /// running it does no build work and commits an empty output directory.
     #[test]
     fn run_pure_collection_commits_empty_outputs_with_zero_build_time() {
         let tmp = TempDir::new().unwrap();
@@ -714,23 +685,18 @@ mod tests {
 
         let result = futures::executor::block_on(sb.run(&opts)).unwrap();
 
-        // No build is executed for a collection, so no time is spent building...
         assert_eq!(result.build_ms, 0);
-        // ...and the caller is handed a real, usable output directory.
         assert!(
             result.outputs.path().is_dir(),
             "a committed collection must yield an existing output directory"
         );
     }
 
-    /// A spec whose declared target is not the host cannot be built, and the
-    /// error must name the offending target so the caller understands why.
     #[test]
     fn run_rejects_spec_targeting_a_non_host_system() {
         let tmp = TempDir::new().unwrap();
         let cache = Cache::at_dir(tmp.path()).unwrap();
-        // amd64/macos is never a supported host (macOS hosts are arm64 only),
-        // so this spec is unbuildable on whatever host runs the test suite.
+        // amd64/macos is never a supported host, because macOS hosts are arm64 only.
         let dg = graph_from(indoc! {r#"
             let {BuildSpec, ..} = import "minimal.ncl" in
             {
@@ -762,10 +728,9 @@ mod tests {
         );
     }
 
-    /// A package file named through a link inside the package is copied from the
-    /// target the decoder checked, under the name the package declared, so a build
-    /// command naming `link.patch` finds it. A `Local` input and a non-extracted
-    /// local `Source` both go this way; a plain input is mapped as it always was.
+    /// A package file named through a link is copied from the target the decoder checked, under
+    /// the name the package declared. A `Local` input and a non-extracted local `Source` both go
+    /// this way.
     #[cfg(unix)]
     #[test]
     fn a_package_file_through_a_link_is_staged_under_its_declared_name() {
@@ -832,20 +797,13 @@ mod tests {
                 },
             ]
         );
-        // Negative control: when only the resolved path was carried, a link was
-        // staged as a copy named for its target (`a.patch`). That is a different
-        // entry, so the assertions above tell the fix from the regression.
         assert_ne!(deps[0], SandboxMapped::file_copy(a).unwrap());
         assert_ne!(deps[1], SandboxMapped::file_copy(b).unwrap());
-        // A plain input's resolved name is its declared name: nothing changed.
         assert_eq!(deps[2], SandboxMapped::file_copy(plain).unwrap());
     }
 
-    /// A non-extracted source reaches the sandbox's writable /build as a private
-    /// copy of the cached file. A hardlink there would be the download cache's own
-    /// inode, so a build appending to its input changed the cached source for any
-    /// concurrent build of it (build-servers#231, reproduced from inside a real
-    /// build sandbox).
+    /// A non-extracted source reaches the sandbox's writable /build as a private copy of the
+    /// cached file. A hardlink there would be the download cache's own inode.
     #[test]
     fn a_non_extracted_source_is_mapped_as_a_private_copy() {
         let tmp = TempDir::new().unwrap();
@@ -918,7 +876,7 @@ mod tests {
         })
     }
 
-    /// NET-155: a build for a box runs on its build box's network and never
+    /// A build for a box runs on its build box's network and never
     /// gets the host plan. Only a build outside any box does.
     #[test]
     fn box_build_never_gets_the_host_plan() {
@@ -943,7 +901,7 @@ mod tests {
         assert_eq!(config.plan, sandbox::NetPlan::host());
     }
 
-    /// NET-155: a build that needs no network stays in an empty namespace,
+    /// A build that needs no network stays in an empty namespace,
     /// whichever network its build box has.
     #[test]
     fn build_that_needs_no_network_stays_in_an_empty_namespace() {
@@ -963,7 +921,7 @@ mod tests {
         }
     }
 
-    /// NET-155: a build that needs the network its build box does not have
+    /// A build that needs the network its build box does not have
     /// is refused before its sandbox exists, so no packet leaves.
     #[test]
     fn build_box_with_no_network_refuses_before_any_packet() {
@@ -983,7 +941,7 @@ mod tests {
         );
     }
 
-    /// NET-155: in a box, a build's own `needs` decide its network even when
+    /// In a box, a build's own `needs` decide its network even when
     /// its dependencies come ready-made. Only a patched build keeps the
     /// network, and outside a box every such build keeps it.
     #[tokio::test]

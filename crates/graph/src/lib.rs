@@ -5,13 +5,7 @@ use common::{SpecHash, SpecOrigin};
 use serde::{Deserialize, Serialize};
 
 /// An error during construction or processing of the dependency graph.
-///
-/// Left hand-rolled rather than converted to `thiserror`: its only
-/// `Display`-like output is the bespoke terminal renderer in [`Error::report_to`],
-/// and it has no `Display`/`std::error::Error` impl to reproduce. `thiserror`'s
-/// required `#[error("...")]` strings would therefore *introduce* new observable
-/// output instead of preserving existing bytes, and the lone `From<decode::Error>`
-/// below is not worth a derive on its own.
+/// It has no `Display` impl. Render it with [`Error::report_to`].
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Error {
@@ -47,6 +41,10 @@ pub enum Error {
         upstream: String,
         at_layer: SpecOrigin,
     },
+    /// A layer loaded on a box's behalf names an upstream or sideload the
+    /// box may not follow (see [`BoxScope::check_link`]): `link` as the
+    /// layer wrote it, and why. Nothing at the place it names is read.
+    LinkRefused { link: String, reason: String },
 }
 
 impl Error {
@@ -91,6 +89,12 @@ impl Error {
             Error::Fetch(e) => {
                 writeln!(writer, "Error: failed to fetch upstream layer: {}", e).unwrap()
             }
+            Error::LinkRefused { link, reason } => writeln!(
+                writer,
+                "Error: the upstream or sideload '{}' is refused: {}",
+                link, reason
+            )
+            .unwrap(),
             Error::UpstreamNotPinned { upstream, at_layer } => writeln!(
                 writer,
                 "Error: the layer {:?} declares an upstream '{}' but does not pin it to a commit",
@@ -98,6 +102,16 @@ impl Error {
             )
             .unwrap(),
         }
+    }
+
+    /// [`Error::report_to`]'s text with no colour and no leading `Error: `,
+    /// for a caller that carries the error on as a message of its own.
+    pub fn message(&self) -> String {
+        let mut buf = codespan_reporting::term::termcolor::Buffer::no_color();
+        self.report_to(&mut buf);
+        let text = String::from_utf8_lossy(buf.as_slice());
+        let text = text.trim_end();
+        text.strip_prefix("Error: ").unwrap_or(text).to_string()
     }
 
     /// Writes a human-friendly representation of the error to standard out.
@@ -199,15 +213,15 @@ pub use env_mapping::{
 mod env_setup;
 pub use env_setup::{SetupForPackages, env_var_refusal, is_valid_env_var_name};
 
-// Re-exported so downstream crates can inspect the `Stack` a
-// `Graph::stack(name)` lookup returns without pulling in `decode`
-// directly.
+// Re-exported for the `Stack` that `Graph::stack(name)` returns.
 pub use decode::Stack;
 
 mod graph;
 pub use graph::Graph;
 
+mod confine;
 mod loader;
+pub use confine::{BoxScope, LocalLinks};
 pub use loader::{ChainLoader, LayerCache, LayerCacheDir, SourceProvider};
 
 pub mod wire;

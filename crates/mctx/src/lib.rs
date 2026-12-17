@@ -22,15 +22,14 @@ mod error;
 pub use error::{Error, remote_cache_setup_error};
 mod config;
 pub use config::{
-    Config, ConfigBuilder, ConfigError, DEFAULT_REMOTE_CACHE_BUCKET, TaskPatchPolicy,
+    Config, ConfigBuilder, ConfigError, DEFAULT_REMOTE_CACHE_BUCKET, TaskAttachmentPolicy,
 };
+mod attachment_hook;
 mod env;
-// The hook a task run by name has its `[patches]` judged through (inbox#1128).
-mod patch_hook;
+pub use attachment_hook::{GatedTask, TaskAttachmentGate, gate_task_attachments};
 use graph::Error as GraphError;
 use graph::{BinProvider, BuildSpecRef, Graph, MaskingBinProvider, Transitives};
-use mfile::{EnvPatches, EnvVarValue, LinkConfig, Task};
-pub use patch_hook::{GatedTask, TaskPatchGate, gate_task_patches};
+use mfile::{EnvAttachments, EnvVarValue, LinkConfig, Task};
 pub use sandbox::config::Invocation;
 
 mod mfile_search_strategy;
@@ -40,8 +39,8 @@ mod project_setup;
 pub use project_setup::ProjectSetup;
 
 pub use env::{
-    Env, PatchHome, RunCommand, RunCommandError, WdLayout, interpolate_task_strings,
-    session_patch_error, session_patch_mappings, task_arg_env, task_run_command,
+    AttachmentHome, Env, RunCommand, RunCommandError, WdLayout, interpolate_task_strings,
+    session_attachment_error, session_attachment_mappings, task_arg_env, task_run_command,
 };
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
@@ -52,14 +51,6 @@ use crate::env::EnvArgs;
 pub type Cache = lcache::Cache<lcache::LocalDir>;
 
 /// Anything which represents a set of packages.
-///
-/// Anywhere you see this as a parameter, you can pass:
-///
-///  - `Vec<String>`
-///  - `Vec<BuildSpecRef>`
-///  - `HashSet<BuildSpecRef>`
-///  - `["literal strings"]`
-///  - `[String]`
 pub trait PackageSelection {
     type NameIter<'a>: Iterator<Item = &'a str>
     where
@@ -88,8 +79,6 @@ pub trait PackageSelection {
     }
 }
 
-/// Builds the `No such package` error message, suggesting close package
-/// names when any exist.
 fn package_not_found_message(g: &Graph, input: &str) -> String {
     let suggestions = package_suggestions(g, input);
     // Show the name the suggestions were computed from, not stray padding.
@@ -108,8 +97,6 @@ fn package_not_found_message(g: &Graph, input: &str) -> String {
     }
 }
 
-/// Collects up to three package names close to `input`, preferring names
-/// that share a prefix with the input before fuzzier matches.
 fn package_suggestions(g: &Graph, input: &str) -> Vec<String> {
     use common::fuzzy_search::fuzzy_match;
 
@@ -241,15 +228,8 @@ pub enum TaskSource {
     Stack(String),
 }
 
-/// Daemon-scoped context state that is independent of any particular
-/// project's `minimal.toml`. Built once at daemon startup and shared
-/// as `Arc<DaemonContext>` across sessions.
-///
-/// Sessions and other per-invocation callers hold this behind an `Arc`
-/// so the daemon-level setup work (dir upsert, VCS init, cache init,
-/// standard-library materialization) is amortized across every context
-/// that uses it. CLI callers that only build one context per
-/// invocation don't share, but pay only the negligible `Arc` overhead.
+/// Daemon-scoped context state that is independent of any project's `minimal.toml`, shared as
+/// `Arc<DaemonContext>` across contexts.
 #[derive(Debug)]
 pub struct DaemonContext {
     pub(crate) config: Config,
@@ -259,39 +239,20 @@ pub struct DaemonContext {
 }
 
 /// A top-level context for operations in a minimal-configured repo.
-///
-/// Internally holds an `Arc<DaemonContext>` — daemon-scoped state that
-/// can be shared across many `Context`s — plus a per-project
-/// `mfile::File`. Existing `Context::new` callers continue to work
-/// unchanged; daemon-side code that wants to build multiple sessions
-/// against the same daemon-scoped state should use
-/// [`DaemonContext::init`] + [`Context::from_daemon`] instead.
-///
-/// `Clone` is cheap: an `Arc` bump on the daemon state plus a
-/// clone of the parsed mfile (a modest allocation). Callers that
-/// need to reuse a fully-built context across repeated operations
-/// clone rather than rebuild.
 #[derive(Debug, Clone)]
 pub struct Context {
     pub(crate) daemon: Arc<DaemonContext>,
     pub(crate) mfile: mfile::File,
-    /// The build boxes of the box this context builds for, if any (NET-155).
-    /// Every package build the context starts runs in one of them. `None`
-    /// for a context that builds outside any box.
+    /// The build boxes every package build of this context runs in. `None` builds outside any box.
     pub(crate) build_boxes: Option<Arc<dyn op::BuildBoxes>>,
-    /// The classifier leaf a task env of this context runs in, on a
-    /// VM-backed host_ip box, so the box's egress verdict decides the task's
-    /// connections. `None` for a context made for no such box. Package
-    /// builds take their box from `build_boxes`, never from this leaf.
+    /// The classifier leaf a task env runs in on a VM-backed host_ip box. `None` for a context
+    /// made for no such box. Package builds take their box from `build_boxes`, never from this leaf.
     pub(crate) classifier_leaf: Option<sandbox::config::ClassifierLeaf>,
-    /// The workspace a box's `minimal.toml` edits and re-reads must stay
-    /// inside, for a context the daemon builds for a box (inbox#1245).
-    /// `None` for a context whose caller chose the project itself, as the
-    /// host CLI does.
+    /// The workspace that edits and re-reads of `minimal.toml` must stay inside. `None` when the
+    /// caller chose the project itself.
     pub(crate) mfile_edit_root: Option<PathBuf>,
-    /// The project directory a task's durable state is keyed on, if not the
-    /// directory the mfile was read from (gominimal/minimal#1373). `None`
-    /// keys it on the mfile's own directory.
+    /// The project directory a task's durable state is keyed on. `None` keys it on the mfile's own
+    /// directory.
     pub(crate) state_root: Option<PathBuf>,
 }
 
@@ -308,11 +269,8 @@ impl fmt::Display for Context {
 }
 
 impl DaemonContext {
-    /// Initializes daemon-scoped state: upserts working directories,
-    /// initializes the VCS manager (respecting `--offline`), initializes
-    /// the local cache, and materializes the standard library. Callers
-    /// typically wrap the returned value in an `Arc` and share it
-    /// across many `Context`s.
+    /// Initializes daemon-scoped state: working directories, the VCS manager, the local cache and
+    /// the standard library.
     ///
     /// # Errors
     ///
@@ -364,26 +322,20 @@ impl DaemonContext {
 
     /// Returns the base directory for the artifact/binary cache.
     ///
-    /// DO NOT USE unless you really know what you are doing — prefer
-    /// [`DaemonContext::local_cache`]. Daemon-scoped twins of the
-    /// [`Context`] accessors of the same name, for callers (housekeeping,
-    /// diagnostics) that have no project mfile to hang a [`Context`] off.
+    /// Prefer [`DaemonContext::local_cache`].
     pub fn cache_base_dir(&self) -> PathBuf {
         self.config.built_cache_dir()
     }
 
-    /// Releases the local cache's read tracker (its held-open append-log fd).
-    /// Called on daemon shutdown before unmounting the filesystem that holds
-    /// the cache; harmless otherwise (read tracking is best-effort).
+    /// Releases the local cache's read tracker, which holds an append-log fd open. Call it before
+    /// unmounting the filesystem that holds the cache.
     pub fn release_cache_read_tracker(&self) {
         self.cache.release_read_tracker();
     }
 
-    /// Initializes a bunch of internals and returns them. Use
-    /// [`DaemonContext::init`] instead unless you are `minimal init`,
-    /// which needs to use these before a full context can be built.
+    /// Returns the VCS manager, local cache and standard library path. Use [`DaemonContext::init`]
+    /// instead unless, as in `minimal init`, they are needed before a full context can be built.
     pub fn sub_setup(config: &Config) -> Result<(VcsManagerHandle, Cache, PathBuf), Error> {
-        // Upsert dirs
         use std::fs::create_dir_all;
         create_dir_all(config.downloads_dir())
             .map_err(|e| Error::setup_dirs(e, config.downloads_dir()))?;
@@ -402,21 +354,16 @@ impl DaemonContext {
         create_dir_all(config.layer_cache_dir())
             .map_err(|e| Error::setup_dirs(e, config.layer_cache_dir()))?;
 
-        // Initialize subsystems that are always present/used
         let vcs = if let Some(vcs_manager) = config.vcs_manager_override() {
             vcs_manager
         } else {
-            // `--offline` flips the VcsManager into offline mode: any clone or fetch
-            // surfaces as Error::OfflineCacheMiss instead of attempting the network
-            // operation. Pre-populate `vcs_dir()` for the workflow that needs this.
+            // With `--offline` any clone or fetch fails with Error::OfflineCacheMiss instead of
+            // using the network, so `vcs_dir()` must already be populated.
             VcsManager::new_in_dir_with_offline(config.vcs_dir(), config.is_offline())?
         };
         let cache = Cache::at_dir(config.built_cache_dir())
             .map_err(|e| Error::Other(anyhow!("initializing local cache: {}", e)))?;
 
-        // Figure out a path to the standard library. Roughly speaking this is loaded from:
-        //  - Any override in the config
-        //  - The version embedded in the binary, stamped to disk
         let stdlib_dir = {
             if let Some(dir) = config.stdlib_dir_override() {
                 dir.to_path_buf()
@@ -443,8 +390,7 @@ impl Context {
         Self::new_with_strategy(config, strategy)
     }
 
-    /// Initializes a new context using the given configuration and `strategy` for finding the mfile
-    /// This is useful when a given command needs to override the behaviour for finding the mfile
+    /// Initializes a new context using the given configuration and `strategy` for finding the mfile.
     pub fn new_with_strategy(config: Config, strategy: MFileSearchStrategy) -> Result<Self, Error> {
         let daemon = Arc::new(DaemonContext::init(config)?);
         let mfile = strategy.find_mfile()?;
@@ -458,9 +404,7 @@ impl Context {
         })
     }
 
-    /// Constructs a new context using the lower-level primitives.
-    ///
-    /// DO NOT USE unless you know what you are doing - use [Context::new] instead.
+    /// Constructs a new context using the lower-level primitives. Prefer [Context::new].
     pub fn new_from_parts(
         config: Config,
         mfile: mfile::File,
@@ -484,11 +428,7 @@ impl Context {
         }
     }
 
-    /// Constructs a `Context` from a shared `DaemonContext` and an
-    /// already-parsed mfile. Used by daemon-side callers to build
-    /// per-session contexts against one shared daemon-scoped setup,
-    /// without repeating the (moderately expensive)
-    /// [`DaemonContext::init`] work per session.
+    /// Constructs a `Context` from a shared `DaemonContext` and an already-parsed mfile.
     pub fn from_daemon(daemon: Arc<DaemonContext>, mfile: mfile::File) -> Self {
         Self {
             daemon,
@@ -501,7 +441,7 @@ impl Context {
     }
 
     /// Runs every package build this context starts in one of `boxes`, the
-    /// build boxes of the box the builds run for (NET-155).
+    /// build boxes of the box the builds run for.
     #[must_use]
     pub fn with_build_boxes(mut self, boxes: Arc<dyn op::BuildBoxes>) -> Self {
         self.build_boxes = Some(boxes);
@@ -534,15 +474,18 @@ impl Context {
     /// [`mfile::File::edit_exclusively_within`] and
     /// [`mfile::File::from_dir_within`]. Build the context itself with
     /// [`MFileSearchStrategy::Within`] so its first read is confined too.
+    ///
+    /// It also makes the context work on that box's behalf beyond its
+    /// `minimal.toml`: the package graph is loaded within the box
+    /// ([`graph::Graph::new_from_chain_within`]), so a link a layer names is
+    /// followed only as [`graph::BoxScope`] allows, and the project setup
+    /// (`init`, `update`) refuses a repository on this machine the same way.
     pub fn confine_mfile_edits_to(&mut self, root: PathBuf) {
         self.mfile_edit_root = Some(root);
     }
 
-    /// Keys every task's durable state on `dir` rather than on the
-    /// directory the mfile was read from (gominimal/minimal#1373). For a
-    /// daemon that parses every box's mfile from a tree laid out afresh
-    /// each session, native or VM, and so has a stable host path to key on
-    /// and no stable mfile directory.
+    /// Keys every task's durable state on `dir` rather than on the directory the mfile was read
+    /// from.
     #[must_use]
     pub fn with_state_root(mut self, dir: PathBuf) -> Self {
         self.state_root = Some(dir);
@@ -554,32 +497,20 @@ impl Context {
         self.state_root.as_deref()
     }
 
-    /// Returns a clone of the shared daemon-scoped context. Cheap —
-    /// just an `Arc` clone. Useful when a caller needs to hand the
-    /// same daemon-scoped state to another `Context` or subsystem
-    /// without going through the mfile-loaded superstructure.
+    /// Returns a clone of the shared daemon-scoped context.
     pub fn daemon_context(&self) -> Arc<DaemonContext> {
         Arc::clone(&self.daemon)
     }
 }
 
-/// Low-level API
 impl Context {
-    /// Re-reads the minimal file and returns a fresh `Context` on the
-    /// same shared `Arc<DaemonContext>`. Intended for callers that
-    /// have mutated the on-disk mfile and want the in-memory copy
-    /// refreshed; daemon-scoped state (`Config`, `stdlib_dir`, `vcs`,
-    /// `cache`) is preserved and shared, not rebuilt.
+    /// Re-reads the minimal file and returns a fresh `Context` on the same shared
+    /// `Arc<DaemonContext>`.
     ///
-    /// The reload path mirrors [`Self::repo_dir`]'s resolution order:
-    /// the currently-loaded mfile's own directory takes precedence
-    /// (correct for daemon-side callers whose shared `Config` has no
-    /// per-session repo override), then any config-provided override,
-    /// then a recursive search from the daemon's cwd as a last-ditch
-    /// fallback for CLI-style callers that constructed via
-    /// [`Self::new`]. A context confined to a box's workspace
-    /// ([`Self::confine_mfile_edits_to`]) re-reads beneath that workspace
-    /// instead.
+    /// The mfile is looked up in the loaded mfile's own directory first, then in the config's repo
+    /// override, then by a recursive search from the cwd. The mfile's own directory comes first
+    /// because a daemon's shared config has no per-session repo override. A context confined by
+    /// [`Self::confine_mfile_edits_to`] re-reads beneath that workspace instead.
     pub fn cloned_reinit(&self) -> Result<Self, Error> {
         let strategy = if let Some(root) = self.mfile_edit_root.as_ref() {
             MFileSearchStrategy::Within(root.clone())
@@ -600,8 +531,7 @@ impl Context {
         })
     }
 
-    /// Builds a [`ProjectSetup`] from this context, for running project-setup
-    /// operations (e.g. [`op::UpdateProject`]) that refresh the `minimal.toml`.
+    /// Builds a [`ProjectSetup`] from this context.
     pub fn project_setup(&self) -> Result<ProjectSetup, Error> {
         Ok(ProjectSetup::from_parts(
             self.daemon.config.clone(),
@@ -609,6 +539,7 @@ impl Context {
             self.daemon.stdlib_dir.clone(),
             self.mfile.clone(),
             self.repo_dir()?.to_path_buf(),
+            self.mfile_edit_root.clone(),
         ))
     }
 
@@ -643,8 +574,7 @@ impl Context {
     }
     /// Returns the base directory for the artifact/binary cache.
     ///
-    /// DO NOT USE unless you really know what you
-    /// are doing - prefer [Context::local_cache] instead.
+    /// Prefer [Context::local_cache].
     pub fn cache_base_dir(&self) -> PathBuf {
         self.daemon.config.built_cache_dir()
     }
@@ -661,12 +591,12 @@ impl Context {
         self.daemon.config.layer_cache_dir()
     }
 
-    /// Returns the path to the root of the repo.
+    /// Returns the path to the root of the repo: the minimal file's own directory, else the
+    /// configured `-C` override.
     ///
-    /// The repo root is the minimal file's own directory when it has an on-disk
-    /// location, else the configured `-C` override. When neither is available —
-    /// the minimal file was decoded without a path and no override is set —
-    /// there is no repo root to name, so this reports it rather than panicking.
+    /// # Errors
+    ///
+    /// The minimal file has no location on disk and no override is set.
     pub fn repo_dir(&self) -> Result<&Path, Error> {
         self.mfile
             .repo_path()
@@ -686,25 +616,16 @@ impl Context {
 
     /// Returns the minimal file configuring this context.
     ///
-    /// This usually maps to a `minimal.toml` read from disk,
-    /// but not always. Methods like [`mfile::File::repo_path`]
-    /// return None if not read from disk.
+    /// It need not be read from disk, so [`mfile::File::repo_path`] can return None.
     pub fn minimal_file(&self) -> &mfile::File {
         &self.mfile
     }
 
-    /// Builds and returns a remote cache reader for the configured cache
-    /// location. [Config] has already resolved where artifacts come from — a GCS
-    /// bucket (the default) or an HTTPS mirror (honouring
-    /// `MINIMAL_REMOTE_CACHE_URL`) — and the minimal file resolves *which index
-    /// object* to read ([`mfile::File::cache_config`], overridable via
-    /// `MINIMAL_INDEX_SOURCE`), so this just wires up the matching backend and
-    /// follows those instructions.
+    /// Builds a remote cache reader for the configured cache location, a GCS bucket or an HTTPS
+    /// mirror.
     ///
-    /// `auth` selects authenticated vs. anonymous GCS access (the buildbot / mip
-    /// upload path reads authed; anonymous CI reads use the public path). It's
-    /// ignored for an HTTPS mirror, whose objects are fetched with unauthenticated
-    /// public GETs.
+    /// `auth` selects authenticated or anonymous GCS access. It is ignored for an HTTPS mirror,
+    /// whose objects are fetched with unauthenticated GETs.
     pub async fn remote_cache(
         &self,
         auth: bool,
@@ -717,11 +638,7 @@ impl Context {
             Some(self.daemon.config.index_dir())
         };
 
-        // A GCS location needs a Storage client (authed or anonymous per `auth`);
-        // an HTTPS mirror (e.g. a Cloudflare R2 custom domain) needs none —
-        // new_any builds a reqwest client internally. Note it's reading from R2
-        // that avoids GCS egress cost: an https:// URL still pointed at GCS would
-        // egress just the same.
+        // Only a GCS location needs a Storage client. An HTTPS mirror builds its own HTTP client.
         let url = self.daemon.config.remote_cache_url();
         let gcs_storage = if matches!(url, AnyUrl::Gcs(_)) {
             let backend = if auth {
@@ -743,9 +660,6 @@ impl Context {
             None
         };
 
-        // Rollout lever: overrides the file setting while per-commit reads
-        // bed in. Retire (env var first, then likely the file setting) once
-        // snapshot reads are the settled default.
         let override_mode = match std::env::var("MINIMAL_INDEX_SOURCE") {
             Ok(v) => Some(
                 v.parse::<mfile::IndexSourceMode>()
@@ -784,14 +698,13 @@ impl Context {
         res
     }
 
-    /// Builds a writer for the shared cache. Always uses authenticated GCS
-    /// access and always fetches the index fresh (no local-cache fast path) —
-    /// the writer's compare-and-swap on commit requires the GCS generation
-    /// it observed, which a stale local index can't provide.
+    /// Builds a writer for the shared cache, using authenticated GCS access and a freshly fetched
+    /// index, because the commit's compare-and-swap needs the GCS generation the writer observed.
     ///
-    /// Errors if the cache is configured as an HTTPS read mirror: a mirror (e.g.
-    /// R2 via a custom domain) has no writable bucket, so there's nowhere to
-    /// upload. Writes require a `gs://` bucket location.
+    /// # Errors
+    ///
+    /// The cache is configured as an HTTPS read mirror, which has no writable bucket. Writes need a
+    /// `gs://` bucket location.
     pub async fn remote_cache_writer(&self) -> anyhow::Result<RemoteCacheWriter> {
         let start = SystemTime::now();
         let bucket = self
@@ -815,9 +728,8 @@ impl Context {
     }
     pub async fn remote_storage(&self) -> Result<common::RemoteStorage, Error> {
         let start = SystemTime::now();
-        // `--offline` flips the underlying FileCache into offline mode so any
-        // source-URL cache miss surfaces as FileCacheError::OfflineCacheMiss
-        // rather than a silent network fetch.
+        // With `--offline` a source-URL cache miss fails with FileCacheError::OfflineCacheMiss
+        // instead of fetching over the network.
         let rs = common::RemoteStorage::new_with_offline(
             self.daemon.config.downloads_dir(),
             false,
@@ -858,23 +770,38 @@ impl Context {
     pub fn graph_from_all_packages_with_target(&mut self, target: Target) -> Result<Graph, Error> {
         let start = SystemTime::now();
         let repo_dir = self.repo_dir()?;
-        let res = Graph::new_from_chain(
-            self.vcs_manager(),
-            &mut graph::LayerCacheDir(self.daemon.config.layer_cache_dir()),
-            LinkConfig::Dir {
-                dir: repo_dir
-                    .to_str()
-                    .ok_or_else(|| {
-                        Error::Other(anyhow!(
-                            "repo path is not valid UTF-8: {}",
-                            repo_dir.display()
-                        ))
-                    })?
-                    .to_string(),
-            },
-            self.daemon.stdlib_dir.clone(),
-            target,
-        )
+        let leaf = LinkConfig::Dir {
+            dir: repo_dir
+                .to_str()
+                .ok_or_else(|| {
+                    Error::Other(anyhow!(
+                        "repo path is not valid UTF-8: {}",
+                        repo_dir.display()
+                    ))
+                })?
+                .to_string(),
+        };
+        let mut layer_cache = graph::LayerCacheDir(self.daemon.config.layer_cache_dir());
+        // A context confined to a box's workspace loads the graph on the
+        // box's behalf (inbox#1258): every link is judged, and every layer
+        // read beneath a directory the daemon trusts.
+        let res = match self.mfile_edit_root.as_ref() {
+            Some(root) => Graph::new_from_chain_within(
+                self.vcs_manager(),
+                &mut layer_cache,
+                leaf,
+                self.daemon.stdlib_dir.clone(),
+                target,
+                graph::BoxScope::new(root.clone(), self.daemon.config.box_local_links()),
+            ),
+            None => Graph::new_from_chain(
+                self.vcs_manager(),
+                &mut layer_cache,
+                leaf,
+                self.daemon.stdlib_dir.clone(),
+                target,
+            ),
+        }
         .map_err(|e| e.into());
         tracing::trace!("graph parse/load took {:?}", start.elapsed());
 
@@ -893,11 +820,8 @@ impl Context {
     }
 }
 
-/// Outcome-oriented API
 impl Context {
     /// Ensures the top-level packages of the given graph are built and available locally.
-    ///
-    /// Use [Context::download_if_available] if you want to only fetch packages.
     pub async fn build_graph(
         &mut self,
         graph: &Graph,
@@ -913,9 +837,7 @@ impl Context {
         .await
     }
 
-    /// The orchestrator this context builds `graph` with. It carries the
-    /// context's build boxes (NET-155), so every spec build it schedules for a
-    /// box runs in its own build box.
+    /// The orchestrator this context builds `graph` with, carrying its build boxes.
     async fn local_orchestrator(
         &self,
         graph: &Graph,
@@ -953,13 +875,10 @@ impl Context {
             None
         };
 
-        // Specs the remote index lists but whose artifact the store no longer
-        // has (a dangling hit, inbox#535). The planner trusts the index, so
-        // such a spec is planned as a cache fill with no build behind it; the
-        // fill reports the miss and the graph is planned again with the spec
-        // masked out of every cache, which makes it a build like any other
-        // miss. Each pass masks one more spec, so the loop is bounded by the
-        // graph.
+        // Specs the remote index lists but whose artifact the store no longer has. The planner
+        // trusts the index, so it plans such a spec as a cache fill with no build behind it. The
+        // fill reports the miss, and the graph is planned again with the spec masked out of every
+        // cache. Each pass masks one more spec, which bounds the loop.
         let mut dangling: Vec<BuildSpecRef> = Vec::new();
         loop {
             use orchestrator::LocalBackend;
@@ -971,22 +890,16 @@ impl Context {
                 self.daemon.config.use_local_cache(),
                 self.daemon.config.use_remote_cache(),
             ) {
-                // No local or remote cache
                 (false, false) => Box::new(()),
-                // Both caches
                 (true, true) => {
                     let local_adapter = CacheBinProvider::new(graph, cache.clone());
                     let remote_adapter = RemoteBinProvider::new(graph, rc.as_ref().unwrap());
                     Box::new((local_adapter, remote_adapter))
                 }
-                // Only remote cache
                 (false, true) => Box::new(RemoteBinProvider::new(graph, rc.as_ref().unwrap())),
-                // Only local cache
                 (true, false) => Box::new(CacheBinProvider::new(graph, cache.clone())),
             };
             if rebuild_top_level {
-                // Forcing a rebuild of named packages was requested. To do this, we wrap the BinProvider
-                // with one that pretends the named packages are never in any cache, resulting in a build for them.
                 bin_provider = Box::new(MaskingBinProvider::new(
                     bin_provider,
                     graph.top_levels.clone(),
@@ -1001,7 +914,6 @@ impl Context {
 
             let (built, result) = LocalBackend::run_local_build(orchestrator, bin_provider).await;
 
-            // commit all built artifacts to the local cache
             for (pending_dir, meta) in built {
                 pending_dir
                     .finalize(meta)
@@ -1061,7 +973,6 @@ impl Context {
         let mut task = match mfile.task(name) {
             Some(t) => t,
             None => {
-                // Task requested but none defined, lets see if the stack provides an implementation.
                 if let Some(h_conf) = &mfile.stack {
                     if let Some(stack) = graph.stack(&h_conf.name) {
                         if let Some(mut task) = stack.task_by_name(name) {
@@ -1078,7 +989,6 @@ impl Context {
                 }
             }
         };
-        // Apply the specifics (pkgs etc) of the stack & profile
         graph.hydrate_task(mfile.stack.as_ref().map(|h| h.name.as_str()), &mut task)?;
 
         // TODO: Probably time to retire this top_levels concept
@@ -1087,30 +997,27 @@ impl Context {
         Ok(Some((task, graph)))
     }
 
-    /// Constructs an environment from which executions can be run, based on the given parameters.
-    // Left positional: public library API with borrowed `'a` args; a params
-    // struct would reshape the interface without improving this forwarder.
     #[allow(clippy::too_many_arguments)]
     /// Builds an [`env::Env`] whose sandbox shares the host network. Use
-    /// [`make_env_with_network`](Self::make_env_with_network) to run it under
-    /// another [`sandbox::Network`] (e.g. an isolated PTask).
+    /// [`make_env_with_network`](Self::make_env_with_network) to run it under another
+    /// [`sandbox::Network`].
     pub async fn make_env<'a, S: PackageSelection>(
         &'a mut self,
         name: &'a str,
         graph: &'a mut Graph,
         wd: Option<PathBuf>,
         state_key: Option<&String>,
-        patches: Option<&'a EnvPatches>,
+        attachments: Option<&'a EnvAttachments>,
         env_vars: Option<&'a BTreeMap<String, EnvVarValue>>,
         packages: S,
-        home: PatchHome,
+        home: AttachmentHome,
     ) -> Result<env::Env<'a>, Error> {
         self.make_env_with_network(
             name,
             graph,
             wd,
             state_key,
-            patches,
+            attachments,
             env_vars,
             packages,
             std::sync::Arc::new(sandbox::HostNet),
@@ -1120,10 +1027,8 @@ impl Context {
         .await
     }
 
-    /// The durable `/state` directory of task `name` for state key `key`,
-    /// keyed on the state root when one is set, else on the project's
-    /// directory. `key` must be non-empty. The refusals name the task and
-    /// where its state key is set.
+    /// The durable `/state` directory of task `name` for state key `key`, which must be non-empty.
+    /// The refusals name the task and where its state key is set.
     pub fn task_state_dir(&self, name: &str, key: &str) -> Result<PathBuf, Error> {
         self.state_key_dir(key).map_err(|refused| match refused {
             // The file's load refuses such a key, so this is a key handed
@@ -1133,12 +1038,9 @@ impl Context {
                  `state_key` on the task or in `[defaults.task]` to one directory \
                  name, such as \"dev\"."
             )),
-            // The key is one directory name, so the state directory's path
-            // failed to resolve: a symlink on it, or a path that cannot be read.
-            // The reason follows a colon, so each of its three forms ("resolves
-            // to ..., which is outside the state base ...", "cannot resolve the
-            // state base ...", "cannot resolve ... under the state base ...")
-            // reads as a statement of its own.
+            // The key is one directory name, so the state directory's path failed to resolve: a
+            // symlink on it, or a path that cannot be read. The reason follows a colon so that
+            // each of its three forms reads as a statement of its own.
             StateKeyDirError::Unusable(reason) => Error::Other(anyhow!(
                 "The state directory for task `{name}` and state key {key:?} cannot be used: \
                  {reason}. Check that path for a symlink or a permission problem, then \
@@ -1177,21 +1079,11 @@ impl Context {
     }
 
     /// Like [`make_env`](Self::make_env) but runs the sandbox under the given
-    /// [`sandbox::Network`], so callers (e.g. the minimald task-exec path) can
-    /// give a task the same network as its session rather than always the
-    /// host's. A provider, not a mode: the caller owns the mode and what it
-    /// means, and the sandbox layer acts on what the provider says to do.
+    /// [`sandbox::Network`] rather than the host's.
     ///
-    /// `home` is the directory `~/`-rooted patch paths expand against; see
-    /// [`PatchHome`] for why every caller states it rather than letting
-    /// the conversion read the ambient one.
+    /// `home` is the directory `~/`-rooted attachment paths expand against; see [`AttachmentHome`].
     ///
-    /// `wd_layout` chooses how the sandbox's working directory is laid out;
-    /// see [`WdLayout`]. Callers that run a task inside a session pass
-    /// [`WdLayout::Session`] so the task sees `/workbench` and `/home` rather
-    /// than the daemon's internal tree.
-    // Left positional: public library API; `make_env` already forwards here, so
-    // a struct would only relocate the same argument list.
+    /// `wd_layout` chooses how the sandbox's working directory is laid out; see [`WdLayout`].
     #[allow(clippy::too_many_arguments)]
     pub async fn make_env_with_network<'a, S: PackageSelection>(
         &'a mut self,
@@ -1199,11 +1091,11 @@ impl Context {
         graph: &'a mut Graph,
         wd: Option<PathBuf>,
         state_key: Option<&String>,
-        patches: Option<&'a EnvPatches>,
+        attachments: Option<&'a EnvAttachments>,
         env_vars: Option<&'a BTreeMap<String, EnvVarValue>>,
         packages: S,
         network: std::sync::Arc<dyn sandbox::Network>,
-        home: PatchHome,
+        home: AttachmentHome,
         wd_layout: WdLayout,
     ) -> Result<env::Env<'a>, Error> {
         let mut temp_dirs = vec![];
@@ -1268,7 +1160,7 @@ impl Context {
             transitives: transitive_deps,
             cwd: wd,
             wd_layout,
-            patches,
+            attachments,
             home,
             env_vars,
             hostname: Some(name.to_string()),
@@ -1283,11 +1175,8 @@ impl Context {
         Ok(env)
     }
 
-    /// `args` placed in this context's classifier leaf, if it has one. A task
-    /// env made for a host-address box then runs in the leaf of its box, so
-    /// the box's egress verdict decides the task's connections (NET-079). The
-    /// package builds the context starts run in build boxes, outside the
-    /// leaf (NET-155).
+    /// `args` placed in this context's classifier leaf, if it has one. Package builds run in build
+    /// boxes, outside the leaf.
     pub(crate) fn task_env_args<'a>(&self, args: EnvArgs<'a>) -> EnvArgs<'a> {
         EnvArgs {
             classifier_leaf: self.classifier_leaf.clone(),
@@ -1300,9 +1189,8 @@ impl Context {
         Ok(self.scaffolding_walk()?.0)
     }
 
-    /// The spec hash of every package this project needs — the packages
-    /// [`scaffolding_packages`](Self::scaffolding_packages) finds, resolved
-    /// against the graph that same walk built.
+    /// The spec hash of every package this project needs, as found by
+    /// [`scaffolding_packages`](Self::scaffolding_packages).
     pub fn needed_packages(&mut self) -> Result<HashSet<common::SpecHash>, Error> {
         let (pkgs, graph) = self.scaffolding_walk()?;
         Ok(pkgs.iter().map(|bsr| graph.spec_hash(bsr)).collect())
@@ -1338,9 +1226,6 @@ impl Context {
 
     /// Downloads the specified packages and their dependencies, if they are missing locally
     /// but present in the remote cache.
-    ///
-    /// Use [Context::build_graph] instead if you want to also build packages that
-    /// aren't available for download.
     pub async fn download_if_available<I: IntoIterator<Item = BuildSpecRef>>(
         &mut self,
         graph: &Graph,
@@ -1362,9 +1247,8 @@ impl Context {
                 let rc_clone = rc.clone(); // TODO: This is trash
                 let cache_clone = self.daemon.cache.clone();
                 let semaphore = semaphore.clone();
-                // A spawned task starts with no current span: without this every
-                // package fetch (`materialize`) began a trace of its own, cut off
-                // from the activation that needed it.
+                // A spawned task starts with no current span, so the fetch is instrumented with the
+                // current one to stay in the trace of the activation that needed it.
                 let fetch = async move {
                     let sema = semaphore.acquire().await;
                     let package = name.clone();
@@ -1379,14 +1263,11 @@ impl Context {
                                 ..Default::default()
                             },
                         ))),
-                        // A dangling index hit: the index lists an artifact the
-                        // store no longer has. That is a miss, not a failure;
-                        // the package is built locally like any other miss,
-                        // and rcache has logged it (`kind = "dangling_hit"`).
+                        // A dangling index hit: the index lists an artifact the store no longer
+                        // has. That is a miss, not a failure, and rcache has logged it
+                        // (`kind = "dangling_hit"`).
                         Err(rcache::Error::NotFound { .. }) => Ok(None),
-                        // The error names the package, not just the object:
-                        // "the remote cache has no artifact for ..." alone
-                        // tells the user nothing about which package.
+                        // The error names the package, which the object-level error does not.
                         Err(e) => Err(anyhow::anyhow!("{package}: {e}")),
                     };
                     drop(sema);
@@ -1399,8 +1280,6 @@ impl Context {
             }
         }
 
-        // Wait for all materialization tasks to complete, committing each pending dir
-        // to the cache as it is finished being staged
         while let Some(result) = task_set.join_next().await {
             let Some((pending_dir, meta)) = result
                 .map_err(|e| Error::Other(anyhow::anyhow!("package fetch task failed: {e}")))?
@@ -1452,10 +1331,9 @@ impl Context {
             }
         };
 
-        // The whole read-edit-write runs under `File::edit_exclusively`'s
-        // lock so a concurrent `min` command cannot interleave between our read
-        // and our write (the write itself is an atomic replace). A context
-        // built for a box keeps the edit inside the box's workspace.
+        // The whole read-edit-write runs under `File::edit_exclusively`'s lock so a concurrent
+        // `min` command cannot interleave between our read and our write. A context confined to a
+        // workspace keeps the edit inside it.
         let mut did_edit = false;
         let mut added = None;
         let resolved_names = std::cell::RefCell::new(Vec::new());
@@ -1525,9 +1403,8 @@ impl Context {
                     }
                 }
                 AddDepMode::SessionPackages => {
-                    // BOX-050: the session packages live under
-                    // [defaults.session]. A legacy [session] table moves
-                    // there first, so the file reads with no rename hint.
+                    // A legacy [session] table moves to [defaults.session] first, so the file
+                    // reads with no rename hint.
                     edited |= move_legacy_session_table(&mut doc)?;
                     let defaults = defaults_item(&mut doc)?;
                     let inline = defaults.is_inline_table();
@@ -1594,7 +1471,6 @@ pub enum AddDepMode {
     SessionPackages,
 }
 
-/// The refusal when `defaults` or `defaults.session` is not a table.
 fn not_a_table() -> Error {
     Error::Other(anyhow!(
         "`defaults` and `defaults.session` in minimal.toml must be tables: fix them, then run the command again"
@@ -1634,7 +1510,7 @@ fn same_value(a: &Value, b: &Value) -> bool {
 }
 
 /// Moves a top-level `[session]` table to `[defaults.session]`, with its
-/// keys and its inline form (BOX-050). Where `[defaults.session]` already
+/// keys and its inline form. Where `[defaults.session]` already
 /// exists, the keys merge as the reader merges them: an array takes the
 /// legacy items first, and any other key keeps the `[defaults.session]`
 /// value. Returns whether the document changed.
@@ -1809,10 +1685,6 @@ mod tests {
     use op::{Runnable, StandaloneTest};
     use tempfile::tempdir;
 
-    /// `DaemonContext::init` works standalone — no mfile required.
-    /// This is the whole point of the daemon/session split: daemon-
-    /// scoped state can be built once at startup, before any project
-    /// is known.
     #[test]
     fn daemon_context_inits_without_mfile() {
         let state = tempdir().unwrap();
@@ -1830,16 +1702,11 @@ mod tests {
             .unwrap();
 
         let daemon = DaemonContext::init(config).expect("daemon-scoped init should succeed");
-        // Setup upserted the expected dirs.
         assert!(daemon.config().state_base_dir().exists());
         assert!(daemon.config().built_cache_dir().exists());
         assert!(daemon.stdlib_dir().exists());
     }
 
-    /// `Context::from_daemon` reuses a shared `Arc<DaemonContext>`
-    /// across multiple `Context`s: two Contexts built against the
-    /// same daemon pointer-compare equal on their daemon slice.
-    /// Asserts the sharing contract, not any performance property.
     #[test]
     fn context_from_daemon_shares_arc() {
         let state = tempdir().unwrap();
@@ -1874,9 +1741,6 @@ mod tests {
         ));
     }
 
-    /// gominimal/minimal#1373: a state root keys a task's durable state on
-    /// the project, not on where this daemon's copy of the mfile sits.
-    /// Without one, the key stays the mfile's own directory.
     #[test]
     fn state_root_keys_durable_state_on_the_project() {
         let repo = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
@@ -1900,8 +1764,6 @@ mod tests {
         );
     }
 
-    /// A context on the `fakerepo` project with its state and cache in the
-    /// given directories, for the state-key tests of `make_env`.
     fn fakerepo_context(state: &Path, cache: &Path) -> Context {
         let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
         let config = ConfigBuilder::new()
@@ -1928,7 +1790,7 @@ mod tests {
                 None,
                 None,
                 Vec::<String>::new(),
-                PatchHome::Ambient,
+                AttachmentHome::Ambient,
             )
             .await
         {
@@ -1937,10 +1799,6 @@ mod tests {
         }
     }
 
-    /// A state key that is not one directory name reaches `make_env` only
-    /// from a caller that did not load it from the project's file, as that
-    /// load refuses it. `make_env` still refuses it, and names the task and
-    /// where to set `state_key`.
     #[tokio::test]
     async fn make_env_names_the_task_for_a_state_key_that_is_not_one_name() {
         let (state, cache) = (tempdir().unwrap(), tempdir().unwrap());
@@ -1959,10 +1817,6 @@ mod tests {
         }
     }
 
-    /// A state key that is one directory name, whose state directory
-    /// resolves outside the state base through a symlink, is refused with
-    /// the task, the key and where the path leads, and a next step that fits
-    /// that cause. It does not tell the person to choose another key.
     #[tokio::test]
     async fn make_env_refuses_a_state_directory_behind_a_symlink() {
         let (state, cache, outside) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
@@ -1993,8 +1847,6 @@ mod tests {
         assert!(!msg.contains("Choose a state key"), "{msg}");
     }
 
-    /// `task_state_dir` resolves the directory `make_env` backs `/state`
-    /// with, and refuses a bad key with `make_env`'s text.
     #[tokio::test]
     async fn task_state_dir_is_the_directory_make_env_uses() {
         let (state, cache) = (tempdir().unwrap(), tempdir().unwrap());
@@ -2013,9 +1865,6 @@ mod tests {
         }
     }
 
-    /// NET-155: a context made for a box carries the box's build boxes,
-    /// across a clone and a reload of its mfile, into the orchestrator it
-    /// builds with. A context made for no box carries none.
     #[tokio::test]
     async fn box_context_carries_its_build_boxes() {
         #[derive(Debug)]
@@ -2072,9 +1921,6 @@ mod tests {
         assert!(orchestrator.backend.build_boxes().is_some());
     }
 
-    /// A task env made from a context with a classifier leaf runs in that
-    /// leaf, so a task of a host-address box gets its box's egress. A context
-    /// made for no box gives a task env with no leaf.
     #[test]
     fn task_env_carries_the_box_classifier_leaf() {
         let state = tempdir().unwrap();
@@ -2106,8 +1952,8 @@ mod tests {
             state_base_dir: state.path().to_path_buf(),
             cwd: state.path().to_path_buf(),
             wd_layout: WdLayout::BoundDir,
-            patches: None,
-            home: PatchHome::Ambient,
+            attachments: None,
+            home: AttachmentHome::Ambient,
             env_vars: None,
             hostname: None,
             network: Arc::new(sandbox::HostNet),
@@ -2238,9 +2084,6 @@ mod tests {
         let graph = ctx.graph_from_all_packages().unwrap();
         let (task, _graph) = ctx.task(graph, "task-inherits-stack").unwrap().unwrap();
 
-        // println!("task = {:#?}", task);
-        // task inherited stack build_packages and runtime_packages, as well as any
-        // extras defined in the minimal file
         assert_eq!(
             task.packages,
             vec![
@@ -2251,7 +2094,6 @@ mod tests {
                 "stack-runtime-pkg".to_string(),
             ]
         );
-        // task inherited stack build env vars
         assert_eq!(
             task.vars.get("STACK_VAR"),
             Some(&EnvVarValue::Value("set".to_string()))
@@ -2287,17 +2129,16 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // Build an environment based on the task
             let mut env = ctx
                 .make_env(
                     "test",
                     &mut graph,
                     None,
                     task_smoketest.state_key.as_ref(),
-                    Some(&task_smoketest.patch),
+                    Some(&task_smoketest.attachment),
                     Some(&task_smoketest.vars),
                     task_smoketest.packages,
-                    PatchHome::Ambient,
+                    AttachmentHome::Ambient,
                 )
                 .await
                 .unwrap();
@@ -2305,7 +2146,6 @@ mod tests {
             let planned = env.plan_launch().await.unwrap();
             let container = env.container(planned.plan()).unwrap();
 
-            // Smoketest: date command should succeed, and regardless of the time the output should contain a colon.
             let output = env
                 .command(&container, "/bbin/date", [""; 0])
                 .unwrap()
@@ -2318,7 +2158,6 @@ mod tests {
                 output
             );
 
-            // cwd should be the repo root
             let output = env
                 .command(&container, "/bbin/pwd", [""; 0])
                 .unwrap()
@@ -2382,8 +2221,6 @@ mod tests {
         let mut ctx = Context::new(config).unwrap();
         let graph = ctx.graph_from_all_packages().unwrap();
 
-        // Add a build package, make sure it is written back and also is now
-        // part of the packages
         ctx.add_deps(&graph, ["uroot"], AddDepMode::BuildPackages)
             .unwrap();
         assert!(
@@ -2393,8 +2230,6 @@ mod tests {
         );
         let (task, graph) = ctx.task(graph, "build").unwrap().unwrap();
         assert!(task.packages.contains(&"uroot".to_string()));
-        // Add a runtime package, make sure it is written back and also is now
-        // part of the packages
         ctx.add_deps(&graph, ["extra-runtime-pkg"], AddDepMode::RuntimePackages)
             .unwrap();
         assert!(
@@ -2404,7 +2239,6 @@ mod tests {
         );
         let (task, graph) = ctx.task(graph, "build").unwrap().unwrap();
         assert!(task.packages.contains(&"extra-runtime-pkg".to_string()));
-        // Add a package to a task.
         ctx.add_deps(
             &graph,
             ["uroot"],
@@ -2419,13 +2253,11 @@ mod tests {
                 .contains("[tasks.something]\nexec = \"./something\"\npackages = [\"uroot\"]")
         );
 
-        // Make sure it errors when theres no such package
         assert!(
             ctx.add_deps(&graph, ["missingggggg"], AddDepMode::BuildPackages)
                 .is_err()
         );
 
-        // Add a package to the session.
         ctx.add_deps(&graph, ["uroot"], AddDepMode::SessionPackages)
             .unwrap();
         assert!(
@@ -2440,9 +2272,6 @@ mod tests {
         );
     }
 
-    /// A context confined to a box's workspace re-reads its `minimal.toml`
-    /// beneath the workspace: a file swapped for a link out of it is
-    /// refused rather than read.
     #[test]
     fn cloned_reinit_refuses_a_confined_mfile_that_links_out() {
         let state = tempdir().unwrap();
@@ -2469,7 +2298,6 @@ mod tests {
         )
         .unwrap();
         ctx.confine_mfile_edits_to(workspace.path().to_path_buf());
-        // The context reloads once the file is a link out of the workspace.
         std::fs::rename(&mfile_path, workspace.path().join("was-minimal.toml")).unwrap();
         std::os::unix::fs::symlink(&outside_path, &mfile_path).unwrap();
 
@@ -2486,6 +2314,148 @@ mod tests {
             ),
             "error: {err:?}"
         );
+    }
+
+    /// A context over `workspace`, whose `minimal.toml` names the fakepkgs
+    /// fixture, outside the workspace, as its upstream directory; confined to
+    /// the workspace as the daemon confines a box's context when `confined`.
+    fn context_naming_fakepkgs(
+        state: &Path,
+        workspace: &Path,
+        confined: bool,
+        local_links: graph::LocalLinks,
+    ) -> Context {
+        let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        std::fs::write(
+            workspace.join("minimal.toml"),
+            format!(
+                "[upstream]\ndir = {:?}\n",
+                manifest.join("testdata").join("fakepkgs").to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let config = ConfigBuilder::new()
+            .with_state_dir(state.to_path_buf())
+            .with_repo_dir(workspace.to_path_buf())
+            .with_stdlib_dir(manifest.join("../stdlib/minimal-ncl"))
+            .with_box_local_links(local_links)
+            .build()
+            .unwrap();
+        let mut ctx = Context::new_with_strategy(
+            config,
+            MFileSearchStrategy::Within(workspace.to_path_buf()),
+        )
+        .unwrap();
+        if confined {
+            ctx.confine_mfile_edits_to(workspace.to_path_buf());
+        }
+        ctx
+    }
+
+    /// inbox#1258: a context confined to a box's workspace refuses an
+    /// upstream directory outside the workspace. The same project loads on
+    /// the host (unconfined), and confined when the daemon follows local
+    /// links.
+    #[test]
+    fn a_confined_graph_refuses_an_upstream_directory_outside_the_workspace() {
+        let state = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+
+        let mut ctx = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            true,
+            graph::LocalLinks::Refuse,
+        );
+        let err = ctx.graph_from_all_packages().unwrap_err();
+
+        let shown = err.to_string();
+        assert!(
+            matches!(&err, Error::Graph(g) if matches!(**g, graph::Error::LinkRefused { .. })),
+            "error: {shown}"
+        );
+        assert!(
+            shown.contains("fakepkgs") && shown.contains("only inside the project"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("uroot"),
+            "the refusal names a package outside: {shown}"
+        );
+
+        let mut host = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            false,
+            graph::LocalLinks::Refuse,
+        );
+        let graph = host.graph_from_all_packages().unwrap();
+        assert!(graph.by_name("uroot").is_some());
+
+        let mut follows = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            true,
+            graph::LocalLinks::Follow,
+        );
+        let graph = follows.graph_from_all_packages().unwrap();
+        assert!(graph.by_name("uroot").is_some());
+    }
+
+    /// inbox#1258: the project setup of a confined context (`min update`,
+    /// `min init` in a box) refuses a repository on this machine before
+    /// anything clones it.
+    #[test]
+    fn a_confined_project_setup_refuses_a_repository_on_this_machine() {
+        use op::ProjectEnv as _;
+
+        let state = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let repo = workspace
+            .path()
+            .join("no-such-repo")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let ctx = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            true,
+            graph::LocalLinks::Refuse,
+        );
+        let err = ctx
+            .project_setup()
+            .unwrap()
+            .checkout_branch(&repo, "main")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("only from an https, http, ssh or git URL"),
+            "{err}"
+        );
+        // Worded as the graph's own report words it (after op::Error's own
+        // `other: ` prefix), not as a Rust struct.
+        assert!(
+            err.contains(&format!("the upstream or sideload '{repo}' is refused: ")),
+            "{err}"
+        );
+        assert!(!err.contains("LinkRefused"), "{err}");
+
+        // Unconfined, the clone is tried, and fails for its own reason.
+        let host = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            false,
+            graph::LocalLinks::Refuse,
+        );
+        let err = host
+            .project_setup()
+            .unwrap()
+            .checkout_branch(&repo, "main")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("only from an https"), "{err}");
     }
 
     /// inbox#1245: a context confined to a box's workspace refuses to edit a
@@ -2527,8 +2497,10 @@ mod tests {
             .build()
             .unwrap();
         let mut ctx = Context::new(config).unwrap();
-        ctx.confine_mfile_edits_to(workspace.path().to_path_buf());
+        // The graph is loaded before the context is confined: confined, its
+        // read of the linked file would be refused too (inbox#1258).
         let graph = ctx.graph_from_all_packages().unwrap();
+        ctx.confine_mfile_edits_to(workspace.path().to_path_buf());
 
         let err = ctx
             .add_deps(&graph, ["uroot"], AddDepMode::BuildPackages)
@@ -2603,8 +2575,6 @@ mod tests {
                 .collect()
         };
 
-        // Adding to an inline [stack] must edit it in place and keep its
-        // sibling keys.
         ctx.add_deps(&graph, ["uroot"], AddDepMode::BuildPackages)
             .unwrap();
         ctx.add_deps(&graph, ["extra-runtime-pkg"], AddDepMode::RuntimePackages)
@@ -2618,8 +2588,6 @@ mod tests {
         );
         assert_eq!(doc["stack"]["use"].as_str(), Some("fake-stack"));
 
-        // Adding to an inline task must edit it in place and keep its
-        // sibling keys.
         ctx.add_deps(
             &graph,
             ["uroot"],
@@ -2636,7 +2604,6 @@ mod tests {
             Some("./something")
         );
 
-        // A task that is not in the inline `tasks` table is still an error.
         assert!(
             ctx.add_deps(
                 &graph,
@@ -2648,8 +2615,6 @@ mod tests {
             .is_err()
         );
 
-        // Adding to an inline [session] moves it to [defaults.session] and
-        // keeps its inline form and its other keys.
         ctx.add_deps(&graph, ["uroot"], AddDepMode::SessionPackages)
             .unwrap();
         let doc = read_doc();
@@ -2659,15 +2624,11 @@ mod tests {
         assert_eq!(str_list(&session["packages"]), ["uroot"]);
         assert_eq!(session["env_vars"]["ANSWER"].as_str(), Some("42"));
 
-        // The surviving settings must still parse into the config.
         let session = ctx.minimal_file().session.clone().unwrap_or_default();
         assert!(session.vars.keys().any(|k| k.as_ref() == "ANSWER"));
         assert!(session.packages.contains(&"uroot".to_string()));
     }
 
-    // BOX-050: adding a session package writes [defaults.session], moves a
-    // legacy [session] table there, and leaves a file that reads with no
-    // legacy hint.
     #[test]
     fn add_session_package_writes_defaults_session() {
         let state = tempdir().unwrap();
@@ -2714,9 +2675,8 @@ mod tests {
             .build()
             .unwrap();
 
-        // From 0.9 the legacy `[session]` table is refused, so the file
-        // does not load and nothing is moved. The move above is the 0.8
-        // grace window's.
+        // A release past the grace window refuses the legacy `[session]` table, so the file does
+        // not load and nothing is moved.
         if mfile::legacy::past_grace(mfile::legacy::this_release()) {
             let Err(err) = Context::new(config) else {
                 panic!("a release past the grace window refuses `[session]`");
@@ -2742,7 +2702,6 @@ mod tests {
         assert_eq!(packages, ["uroot", "extra-runtime-pkg"], "{text}");
         assert_eq!(session["env_vars"]["ANSWER"].as_str(), Some("42"), "{text}");
 
-        // The written file carries no legacy table, so a read prints no hint.
         let mut raw: toml::Table = toml::from_str(&text).unwrap();
         let hints = mfile::legacy::canonicalize(&mut raw, mfile::legacy::this_release()).unwrap();
         assert!(hints.is_empty(), "legacy hints {hints:?} for:\n{text}");
@@ -2915,17 +2874,16 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // Build an environment based on the task
             let mut env = ctx
                 .make_env(
                     "test",
                     &mut graph,
                     None,
                     task.state_key.as_ref(),
-                    Some(&task.patch),
+                    Some(&task.attachment),
                     Some(&task.vars),
                     task.packages.clone(),
-                    PatchHome::Ambient,
+                    AttachmentHome::Ambient,
                 )
                 .await
                 .unwrap();

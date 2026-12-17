@@ -140,12 +140,17 @@
 #                                    and an attached exit copies a
 #                                    session's export
 #                                    (gominimal/minimal#4278, #4282, #4190)
+#   shell_exit_keeps_unpushed_commits
+#                                    the shell-exit prompt of a box with a
+#                                    commit no remote has lists it, and its
+#                                    Delete asks again and keeps the box on
+#                                    Enter (gominimal/minimal#4309)
 #   project_task_box_type            a [boxes] entry of a project Box Type
 #                                    that extends task runs by min task run
 #                                    and min box run, and its box takes
 #                                    the type's defaults.network (BCLI-090,
 #                                    gominimal/minimal#3996)
-#   hooks                            lifecycle hooks, loadouts, patches, shells
+#   hooks                            lifecycle hooks, loadouts, attachments, shells
 #   skip_scaffold                    the daemon-scaffolded blueprint upload lane
 #   sandbox                          interactive attach: in-sandbox `min add`
 #   restart                          daemon stop → autospawn, hooks survive
@@ -550,7 +555,7 @@ PK_SEED_DIR="" # seeded by the project task Box Type proof below; removed on tea
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
 AE_SEED_DIR="" # seeded by the attach-end proof's restart step; removed on teardown
-PATCH_SRC_DIR="" # patch sources for the patch-modes proof; removed on teardown
+ATTACHMENT_SRC_DIR="" # attachment sources for the attachment-modes proof; removed on teardown
 SKIP_SEED_DIR="" # seeded by the skip-lane scaffold proof below; removed on teardown
 OWNIP_SEED_DIR="" # seeded by the own-IP proof below; removed on teardown
 NATIVE_SEED_DIR="" # seeded by the native-resolution proof below; removed on teardown
@@ -1425,7 +1430,7 @@ teardown() {
   fi
   [ -n "$HOOK_SEED_DIR" ] && rm -rf "$HOOK_SEED_DIR"
   [ -n "$AE_SEED_DIR" ] && rm -rf "$AE_SEED_DIR"
-  [ -n "$PATCH_SRC_DIR" ] && rm -rf "$PATCH_SRC_DIR"
+  [ -n "$ATTACHMENT_SRC_DIR" ] && rm -rf "$ATTACHMENT_SRC_DIR"
   [ -n "$SKIP_SEED_DIR" ] && rm -rf "$SKIP_SEED_DIR"
   [ -n "$OWNIP_SEED_DIR" ] && rm -rf "$OWNIP_SEED_DIR"
   [ -n "$NATIVE_SEED_DIR" ] && rm -rf "$NATIVE_SEED_DIR"
@@ -8003,6 +8008,114 @@ GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid && $cm_cmd" \
   echo "::endgroup::"
 }
 
+# gominimal/minimal#4309: the shell-exit prompt makes the same check as
+# `min box rm`. A session whose entry sets lifetime = "until_stopped", so
+# that its shell's exit asks what to do with it, holds one commit that no
+# remote has and no changed file. The prompt lists the commit and never
+# says nothing will be lost, and its Delete asks again with keeping the box
+# first. The issue's steps: `exit`, Down and Enter on the prompt, then Enter
+# on the question. The box is kept, and `min box rm` still refuses it for
+# the commit.
+proof_shell_exit_keeps_unpushed_commits() {
+if [ -z "$SEED_DIR" ] && [ -z "$SEEDED_MFILE" ]; then
+  echo "::notice::shell-exit commit proof skipped: $PROJECT_DIR has its own minimal.toml, and this proof runs only in a project that the script seeds"
+  return 0
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  not_run shell_exit_keeps_unpushed_commits "python3 is not on PATH, and the prompt is answered on a real pty through scripts/e2e-attach-pty.py"
+  return 0
+fi
+echo "::group::shell-exit prompt: Delete of a box with a commit no remote has asks again and keeps it (#4309)"
+local kc_seed kc_out kc_sid="" kc_rc kc_answers listed
+local kc_name="e2e-exit-keeps-commits" kc_subject="e2e precious work"
+kc_seed="$(hook_mktemp /tmp/mnlkc.XXXXXX)"
+kc_cleanup() {
+  if [ -n "$kc_sid" ]; then
+    mnl box rm --force "$kc_sid" </dev/null >/dev/null 2>&1 || true
+  fi
+  rm -rf "$kc_seed"
+}
+{
+  hook_seed_preamble
+  printf '\n[defaults.session]\npackages = ["base", "coreutils", "git"]\n'
+  printf '\n[sessions.e2e-kc.box]\nlifetime = "until_stopped"\n'
+} > "$kc_seed/minimal.toml"
+if ! git -C "$kc_seed" init -q -b main \
+  || ! git -C "$kc_seed" add -A \
+  || ! git -C "$kc_seed" -c user.name=e2e -c user.email=e2e@example.invalid \
+    -c commit.gpgsign=false commit -qm "e2e start"; then
+  echo "::error::could not make the git repository the box starts from"
+  kc_cleanup
+  fail
+fi
+kc_out="$(cd "$kc_seed" && mnl session start e2e-kc --detach --no-input --name "$kc_name" \
+  </dev/null 2>"$WORK/kc-start.err")" || {
+  echo "::error::'min session start e2e-kc --detach --name $kc_name' failed"
+  cat "$WORK/kc-start.err" 2>/dev/null || true
+  kc_cleanup
+  fail
+}
+kc_sid="$(printf '%s\n' "$kc_out" | tail -n1 | tr -d '\r')"
+if ! mnl box exec "$kc_sid" -- sh -c "git config --global --add safe.directory '*' \
+&& export GIT_AUTHOR_NAME=e2e GIT_AUTHOR_EMAIL=e2e@example.invalid \
+GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid \
+&& git commit -q --allow-empty -m '$kc_subject'" \
+  </dev/null >"$WORK/kc-git.out" 2>&1; then
+  echo "::error::the commit could not be made in box $kc_sid"
+  cat "$WORK/kc-git.out" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+# Each answer waits for its dialog to render: the prompt, then the question
+# its Delete asks.
+kc_answers="$(printf '%s\n' \
+  'What would you like to do with this session?|down enter' \
+  'Delete it anyway?|enter')"
+# The attach's exit status is not what #4309 is about, so it is not pinned.
+# The driver still fails when a dialog never showed or the attach hung.
+# shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+E2E_PTY_COMMANDS="exit" E2E_PTY_ANSWERS="$kc_answers" E2E_PTY_EXPECT_EXIT=any \
+  python3 "$ROOT/scripts/e2e-attach-pty.py" - min ${E2E_MINIMAL_ARGS:-} box attach "$kc_name" \
+  >"$WORK/kc-attach.out" 2>"$WORK/kc-attach.err"
+kc_rc=$?
+if [ "$kc_rc" -ne 0 ] \
+  || ! grep -qF "1 commit not pushed to any remote:" "$WORK/kc-attach.out" \
+  || ! grep -qF "  $kc_subject" "$WORK/kc-attach.out" \
+  || ! grep -qF "Delete, losing the work listed above" "$WORK/kc-attach.out" \
+  || ! grep -qF "Delete it anyway? The work listed above cannot be recovered." "$WORK/kc-attach.out" \
+  || grep -qF "nothing will be lost" "$WORK/kc-attach.out" \
+  || grep -qF "No files changed since activation." "$WORK/kc-attach.out" \
+  || grep -qF "Deleting session..." "$WORK/kc-attach.out"; then
+  echo "::error::the shell-exit prompt of $kc_name did not list the commit '$kc_subject' and ask again before its Delete, or an answer found no dialog or the attach hung (driver exit $kc_rc)"
+  echo "--- transcript ---"; cat "$WORK/kc-attach.out" 2>/dev/null || true
+  echo "--- stderr ---"; cat "$WORK/kc-attach.err" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+listed="$(box_ids 2>/dev/null || true)"
+if ! printf '%s\n' "$listed" | grep -Fqx "$kc_sid"; then
+  echo "::error::$kc_name is gone after Delete and Enter on the question: the prompt deleted a box with a commit no remote has"
+  echo "--- transcript ---"; cat "$WORK/kc-attach.out" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+echo "the shell-exit prompt listed the commit and kept the box OK"
+# The commit is still in the kept box: `min box rm` refuses it for that
+# commit, as it refuses any box with one.
+mnl box stop "$kc_sid" </dev/null >/dev/null 2>&1 || true
+mnl box rm "$kc_sid" </dev/null >/dev/null 2>"$WORK/kc-rm.err"
+kc_rc=$?
+if [ "$kc_rc" -ne 2 ] || ! grep -Fq -- "  $kc_subject" "$WORK/kc-rm.err"; then
+  echo "::error::'min box rm $kc_sid' after the prompt kept the box exited $kc_rc (expected 2, a refusal that names the commit '$kc_subject')"
+  cat "$WORK/kc-rm.err" 2>/dev/null || true
+  kc_cleanup
+  fail
+fi
+echo "the kept box still holds the commit, and min box rm refuses it OK"
+kc_cleanup
+echo "::endgroup::"
+}
+
 # gominimal/minimal#4284: an in-box `min task run` that a signal ends stops
 # its task, and the next in-box run starts. Before the fix the task ran on
 # in its own container, and the box's channel, which serves one request at
@@ -8268,7 +8381,7 @@ proof_box_stop_while_creating_is_refused() {
 # with `min task run`, gives the exit code, stdout and stderr written here.
 # The task's command is its box's first process: stdout is the command's
 # bytes with nothing added, and the hostname is the box's. An argument or
-# command refusal comes before any box exists. A patch refusal comes after
+# command refusal comes before any box exists. An attachment refusal comes after
 # the box is created, when its launch is refused. proof_task_run covers
 # Ctrl-C (130) and `min box stop`. Short mktemp templates, as in proof_task_run.
 proof_task_run_parity() {
@@ -8313,12 +8426,12 @@ bash = "echo PWD=$PWD"
 state_key = "e2e-p"
 bash = "cat /state/e2e-p-mark 2>/dev/null || echo NONE; echo SEEN > /state/e2e-p-mark"
 
-[tasks.e2e-p-patch]
-patches.file."~/.e2e-p-patch" = "read-write"
-bash = "test -f ~/.e2e-p-patch && echo PATCHED"
+[tasks.e2e-p-attachment]
+attachments.file."~/.e2e-p-attachment" = "read-write"
+bash = "test -f ~/.e2e-p-attachment && echo ATTACHED"
 
-[tasks.e2e-p-patch-out]
-patch.file."/etc/hostname" = "read-only"
+[tasks.e2e-p-attachment-out]
+attachments.file."/etc/hostname" = "read-only"
 bash = "cat /etc/hostname"
 
 [tasks.e2e-p-export]
@@ -8487,17 +8600,17 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
     || tp_fail "the second run of a task under [defaults.task] state_key did not see the first run's file"
   echo "task run parity: state_key in [tasks.x] and [defaults.task] OK"
 
-  # A task's `~/` patch names the box's own home, not the invoking user's:
-  # a read-write file patch is created there for the task's command.
-  tp_expect 0 "PATCHED" e2e-p-patch
-  # A patch entry that is not under `~/` refuses the run with exit 3.
-  tp_run "$TP_DIR" e2e-p-patch-out
+  # A task's `~/` attachment names the box's own home, not the invoking user's:
+  # a read-write file attachment is created there for the task's command.
+  tp_expect 0 "ATTACHED" e2e-p-attachment
+  # An attachment entry that is not under `~/` refuses the run with exit 3.
+  tp_run "$TP_DIR" e2e-p-attachment-out
   # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
   { [ "$tp_rc" = 3 ] \
-    && grep -qF "refused task 'e2e-p-patch-out'" "$WORK/tp.err" \
-    && grep -qF 'its `patch.file` entry `/etc/hostname` is not under `~/`' "$WORK/tp.err"; } \
-    || tp_fail "a task patch outside ~/ was not refused with exit 3 and the refusal text"
-  echo "task run parity e2e-p-patch-out: a patch outside ~/ refused OK"
+    && grep -qF "refused task 'e2e-p-attachment-out'" "$WORK/tp.err" \
+    && grep -qF 'its `attachments.file` entry `/etc/hostname` is not under `~/`' "$WORK/tp.err"; } \
+    || tp_fail "a task attachment outside ~/ was not refused with exit 3 and the refusal text"
+  echo "task run parity e2e-p-attachment-out: an attachment outside ~/ refused OK"
 
   rm -rf "$TP_DIR/out"
   tp_expect 0 "" e2e-p-export
@@ -9682,24 +9795,24 @@ LOADOUT
   # -- Directory-layout loadout ----------------------------------------------
   # The same loadout, filed as `<name>/loadout.toml` instead of `<name>.toml`
   # so it can be kept under version control. The proof is deliberately an
-  # EXTERNAL hook script plus a patch, because both anchor at
+  # EXTERNAL hook script plus an attachment, because both anchor at
   # `<loadouts>/<name>/` — which under this layout is the directory holding
   # `loadout.toml` itself. If discovery and anchoring ever disagreed about
   # which directory a loadout owns, the script would fail to stage and the
-  # patch would resolve to nothing; neither can pass by accident.
+  # attachment would resolve to nothing; neither can pass by accident.
   echo "::group::loadout layouts: <name>/loadout.toml"
   mkdir -p "$XDG_CONFIG_HOME/minimal/loadouts/vcdev"
   cat > "$XDG_CONFIG_HOME/minimal/loadouts/vcdev/loadout.toml" <<'LOADOUT'
 description = "e2e directory-layout loadout"
 
-patches = [
+attachments = [
   { dest = ".config/vcdev.conf", source = "$LOADOUT_ROOT/vcdev.conf" },
 ]
 
 [[lifecycle_hooks]]
 on_activate = { type = "external", value = "activate.sh" }
 LOADOUT
-  printf 'VCDEV_PATCH_OK\n' > "$XDG_CONFIG_HOME/minimal/loadouts/vcdev/vcdev.conf"
+  printf 'VCDEV_ATTACHMENT_OK\n' > "$XDG_CONFIG_HOME/minimal/loadouts/vcdev/vcdev.conf"
   # `/usr/bin/bash` for the same reason the external-hook fixture above uses
   # it: it is the interpreter the session is known to have.
   printf '#!/usr/bin/bash\necho HOOK_VCDEV_OK > /home/hook-vcdev\n' \
@@ -9720,49 +9833,49 @@ LOADOUT
     echo "--- activate stderr ---"; cat "$WORK/loadout-vcdev.err" 2>/dev/null || true
     fail
   fi
-  vc_patch="$(mnl box exec "$vc_sid" -- bash -c 'cat ~/.config/vcdev.conf' 2>/dev/null)"
-  if [[ "$vc_patch" != *VCDEV_PATCH_OK* ]]; then
-    echo "::error::\$LOADOUT_ROOT patch from a directory-layout loadout did not land (got: '$vc_patch')"
+  vc_attachment="$(mnl box exec "$vc_sid" -- bash -c 'cat ~/.config/vcdev.conf' 2>/dev/null)"
+  if [[ "$vc_attachment" != *VCDEV_ATTACHMENT_OK* ]]; then
+    echo "::error::\$LOADOUT_ROOT attachment from a directory-layout loadout did not land (got: '$vc_attachment')"
     echo "--- activate stderr ---"; cat "$WORK/loadout-vcdev.err" 2>/dev/null || true
     fail
   fi
   mnl box rm --force "$vc_sid" >/dev/null 2>&1 || true
   rm -rf "$HOOK_SEED_DIR"; HOOK_SEED_DIR=""
   rm -rf "$XDG_CONFIG_HOME/minimal/loadouts/vcdev"
-  echo "directory-layout loadout proof OK (discovered, \$LOADOUT_ROOT patch + external hook resolved)"
+  echo "directory-layout loadout proof OK (discovered, \$LOADOUT_ROOT attachment + external hook resolved)"
   echo "::endgroup::"
 
-  # -- Patch file modes ------------------------------------------------------
-  # A patch's permission bits cross three hops, and each has unit coverage of
+  # -- Attachment file modes ------------------------------------------------------
+  # An attachment's permission bits cross three hops, and each has unit coverage of
   # its own end only: the client stamps the source's mode on the tar header,
   # the daemon applies it when unpacking into `<workspace>/patches/`, and the
   # copy into the session home carries it the rest of the way. A bit dropped
-  # anywhere in there makes a patched script silently unrunnable, which is
+  # anywhere in there makes an attached script silently unrunnable, which is
   # only observable from inside a real session — so it is asserted by RUNNING
-  # the patched script, not just by reading its mode back.
-  echo "::group::patch file modes"
-  PATCH_SRC_DIR="$(hook_mktemp /tmp/mnlpm.XXXXXX)"
+  # the attached script, not just by reading its mode back.
+  echo "::group::attachment file modes"
+  ATTACHMENT_SRC_DIR="$(hook_mktemp /tmp/mnlpm.XXXXXX)"
   # `/usr/bin/bash`, like the external-hook fixture above: it is the
   # interpreter every lane's session is known to have.
-  printf '#!/usr/bin/bash\necho PATCHED_TOOL_OK\n' > "$PATCH_SRC_DIR/tool.sh"
-  chmod 755 "$PATCH_SRC_DIR/tool.sh"
-  printf 'token = "hunter2"\n' > "$PATCH_SRC_DIR/secret.toml"
-  chmod 600 "$PATCH_SRC_DIR/secret.toml"
+  printf '#!/usr/bin/bash\necho ATTACHED_TOOL_OK\n' > "$ATTACHMENT_SRC_DIR/tool.sh"
+  chmod 755 "$ATTACHMENT_SRC_DIR/tool.sh"
+  printf 'token = "hunter2"\n' > "$ATTACHMENT_SRC_DIR/secret.toml"
+  chmod 600 "$ATTACHMENT_SRC_DIR/secret.toml"
   mkdir -p "$XDG_CONFIG_HOME/minimal/loadouts"
   {
-    printf 'description = "e2e patch modes"\n\n'
-    printf 'patches = [\n'
-    printf '  { dest = "bin/tool.sh", source = "%s/tool.sh" },\n' "$PATCH_SRC_DIR"
-    printf '  { dest = "secret.toml", source = "%s/secret.toml" },\n' "$PATCH_SRC_DIR"
+    printf 'description = "e2e attachment modes"\n\n'
+    printf 'attachments = [\n'
+    printf '  { dest = "bin/tool.sh", source = "%s/tool.sh" },\n' "$ATTACHMENT_SRC_DIR"
+    printf '  { dest = "secret.toml", source = "%s/secret.toml" },\n' "$ATTACHMENT_SRC_DIR"
     printf ']\n'
-  } > "$XDG_CONFIG_HOME/minimal/loadouts/patchmode.toml"
+  } > "$XDG_CONFIG_HOME/minimal/loadouts/attachmentmode.toml"
   HOOK_SEED_DIR="$(hook_mktemp /tmp/mnlpp.XXXXXX)"
   hook_seed_preamble > "$HOOK_SEED_DIR/minimal.toml"
   mkdir "$HOOK_SEED_DIR/.git"
 
-  pm_sid="$(cd "$HOOK_SEED_DIR" && mnl session start --detach --no-input --loadout patchmode 2>"$WORK/patch-modes.err")" || {
-    echo "::error::activation with a patch-carrying loadout failed"
-    echo "--- stderr ---"; cat "$WORK/patch-modes.err" 2>/dev/null || true
+  pm_sid="$(cd "$HOOK_SEED_DIR" && mnl session start --detach --no-input --loadout attachmentmode 2>"$WORK/attachment-modes.err")" || {
+    echo "::error::activation with an attachment-carrying loadout failed"
+    echo "--- stderr ---"; cat "$WORK/attachment-modes.err" 2>/dev/null || true
     fail
   }
   # `ls -l` rather than `stat -c %a`: portable across whatever the shell stack
@@ -9771,23 +9884,23 @@ LOADOUT
   pm_out="$(mnl box exec "$pm_sid" -- \
     bash -c 'ls -l /home/bin/tool.sh /home/secret.toml; /home/bin/tool.sh' 2>/dev/null)"
   if [[ "$pm_out" != *"-rwxr-xr-x"* ]]; then
-    echo "::error::patched script lost its 0755 mode: '$pm_out'"
-    echo "--- activate stderr ---"; cat "$WORK/patch-modes.err" 2>/dev/null || true
+    echo "::error::attached script lost its 0755 mode: '$pm_out'"
+    echo "--- activate stderr ---"; cat "$WORK/attachment-modes.err" 2>/dev/null || true
     fail
   fi
   if [[ "$pm_out" != *"-rw-------"* ]]; then
-    echo "::error::patched secret did not keep its 0600 mode: '$pm_out'"
+    echo "::error::attached secret did not keep its 0600 mode: '$pm_out'"
     fail
   fi
-  if [[ "$pm_out" != *PATCHED_TOOL_OK* ]]; then
-    echo "::error::patched script was not runnable in the session: '$pm_out'"
+  if [[ "$pm_out" != *ATTACHED_TOOL_OK* ]]; then
+    echo "::error::attached script was not runnable in the session: '$pm_out'"
     fail
   fi
   mnl box rm --force "$pm_sid" >/dev/null 2>&1 || true
   rm -rf "$HOOK_SEED_DIR"; HOOK_SEED_DIR=""
-  rm -rf "$PATCH_SRC_DIR"; PATCH_SRC_DIR=""
-  rm -f "$XDG_CONFIG_HOME/minimal/loadouts/patchmode.toml"
-  echo "patch file modes proof OK (0755 runs, 0600 stays private)"
+  rm -rf "$ATTACHMENT_SRC_DIR"; ATTACHMENT_SRC_DIR=""
+  rm -f "$XDG_CONFIG_HOME/minimal/loadouts/attachmentmode.toml"
+  echo "attachment file modes proof OK (0755 runs, 0600 stays private)"
   echo "::endgroup::"
 
   # -- The session shell -----------------------------------------------------
@@ -9880,29 +9993,29 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   echo "shell fallback proof OK (bash started, notice names the package)"
   echo "::endgroup::"
 
-  # -- A patched-in .bashrc --------------------------------------------------
+  # -- An attached .bashrc --------------------------------------------------
   # The session bash is started `--noprofile --rcfile <daemon rc>`, so it finds
   # no startup file by itself: the daemon's rc is what sources the user's.
   # Only an interactive attach can show that — `min box exec` runs
   # `bash -c` through nsenter and reads no rc at all — and only a real session
   # proves the whole hop, since the unit tests run that rc against a temp dir
-  # rather than against a patched session home.
+  # rather than against an attached session home.
   #
   # The second half of the marker is the ORDER: `__minimal_attach_env` is the
   # daemon's `TERM`-refresh hook, defined earlier in the same rc, so a
   # `.bashrc` that can see it is one that ran after the hook went in.
-  echo "::group::session bash sources a patched .bashrc"
-  PATCH_SRC_DIR="$(hook_mktemp /tmp/mnlrc.XXXXXX)"
-  cat > "$PATCH_SRC_DIR/bashrc" <<'BASHRC'
+  echo "::group::session bash sources an attached .bashrc"
+  ATTACHMENT_SRC_DIR="$(hook_mktemp /tmp/mnlrc.XXXXXX)"
+  cat > "$ATTACHMENT_SRC_DIR/bashrc" <<'BASHRC'
 __e2e_hook_seen=no
 declare -F __minimal_attach_env >/dev/null && __e2e_hook_seen=yes
 export E2E_BASHRC_RAN=yes
 BASHRC
   mkdir -p "$XDG_CONFIG_HOME/minimal/loadouts"
   {
-    printf 'description = "e2e patched bashrc"\n\n'
-    printf 'patches = [\n'
-    printf '  { dest = ".bashrc", source = "%s/bashrc" },\n' "$PATCH_SRC_DIR"
+    printf 'description = "e2e attached bashrc"\n\n'
+    printf 'attachments = [\n'
+    printf '  { dest = ".bashrc", source = "%s/bashrc" },\n' "$ATTACHMENT_SRC_DIR"
     printf ']\n'
   } > "$XDG_CONFIG_HOME/minimal/loadouts/bashrcdev.toml"
   HOOK_SEED_DIR="$(hook_mktemp /tmp/mnlrr.XXXXXX)"
@@ -9910,7 +10023,7 @@ BASHRC
   mkdir "$HOOK_SEED_DIR/.git"
 
   rc_sid="$(cd "$HOOK_SEED_DIR" && mnl session start --detach --no-input --loadout bashrcdev 2>"$WORK/bashrc.err")" || {
-    echo "::error::activation with a .bashrc-patching loadout failed"
+    echo "::error::activation with a .bashrc-attaching loadout failed"
     echo "--- stderr ---"; cat "$WORK/bashrc.err" 2>/dev/null || true
     fail
   }
@@ -9920,24 +10033,24 @@ BASHRC
 exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     min ${E2E_MINIMAL_ARGS:-} session attach "$rc_sid" \
     2>"$WORK/bashrc-attach.err")" || {
-    echo "::error::pty attach for the patched-.bashrc proof failed"
+    echo "::error::pty attach for the attached-.bashrc proof failed"
     echo "--- transcript ---"; printf '%s\n' "$rc_out"
     echo "--- stderr ---"; cat "$WORK/bashrc-attach.err" 2>/dev/null || true
     fail
   }
   if [[ "$rc_out" != *"BASHRC_MARK[yes/yes]"* ]]; then
-    echo "::error::the patched ~/.bashrc did not run after the attach-env hook"
+    echo "::error::the attached ~/.bashrc did not run after the attach-env hook"
     echo "--- transcript ---"; printf '%s\n' "$rc_out"
     fail
   fi
   # The same end with the shell, and the same destroy, as the shell proofs
   # above.
-  assert_box_exited "$rc_sid" 0 "patched .bashrc"
-  destroy_box_and_assert_gone "$rc_sid" "$rc_sid" "patched .bashrc"
+  assert_box_exited "$rc_sid" 0 "attached .bashrc"
+  destroy_box_and_assert_gone "$rc_sid" "$rc_sid" "attached .bashrc"
   rm -rf "$HOOK_SEED_DIR"; HOOK_SEED_DIR=""
-  rm -rf "$PATCH_SRC_DIR"; PATCH_SRC_DIR=""
+  rm -rf "$ATTACHMENT_SRC_DIR"; ATTACHMENT_SRC_DIR=""
   rm -f "$XDG_CONFIG_HOME/minimal/loadouts/bashrcdev.toml"
-  echo "patched .bashrc proof OK (sourced, and after the daemon's hook)"
+  echo "attached .bashrc proof OK (sourced, and after the daemon's hook)"
   echo "::endgroup::"
 fi
 }
@@ -10622,7 +10735,7 @@ proof_local_range_reserved_by_privileged_step() {
   fi
   echo "custody holds: both files root-owned at 0755/0644, the plist runs the root-owned program"
 
-  # The range on this host's loopback — the spike's own check, 254 aliases,
+  # The range on this host's loopback: 254 aliases,
   # one per usable host address of the /24: the addresses the daemon's
   # session-start probe and the CLI's host-side one read. The wait comes
   # first: the command's `bootstrap` returns before launchd runs the job it
@@ -10672,8 +10785,8 @@ proof_local_range_reserved_by_privileged_step() {
   echo "session after the range step: no advisory, no interim, native DNS live — the probe reads present"
 
   # The unit, loaded in the system domain: launchd holds the job (RunAtLoad,
-  # no KeepAlive — a job that exits stays loaded, unlike the spike's
-  # LaunchOnlyOnce shape), it is enabled for boot, and the program it runs
+  # no KeepAlive, so a job that exits stays loaded, unlike a LaunchOnlyOnce
+  # job), it is enabled for boot, and the program it runs
   # is the root-owned copy — the same fact the CLI's custody check reads.
   range_print="$(launchctl print "system/$RANGE_LABEL" 2>/dev/null || true)"
   if [ -z "$range_print" ] || printf '%s' "$range_print" | grep -q 'Could not find service'; then
@@ -33381,7 +33494,7 @@ proof_two_named_vms_on_one_machine() {
   # that VM's state (crates/minvmd/src/net.rs; the default VM's at the
   # provider root, a named VM's in its per-name subdirectory — the path
   # recover's beat C reads), and serves the forwarder and lease tables over
-  # HTTP (docs/spikes/2026-06-21-gvproxy-attachment.md §5). Dumping both at
+  # HTTP on its control socket. Dumping both at
   # each phase shows whether a port forward outlives the VM it pointed into:
   # the KVM lane's default-VM proxy path dials a dead guest after a stop.
   # $1 = the phase label the transcript lines carry.
@@ -35432,6 +35545,7 @@ case "${1:-}" in
     proof_task_run_parity
     proof_in_box_task_run_interrupt
     proof_box_rm_refuses_commits_made_in_the_box
+    proof_shell_exit_keeps_unpushed_commits
     proof_box_stop_while_creating_is_refused
     proof_task_network_inherits_session
     proof_project_box_type_network
@@ -35564,6 +35678,7 @@ case "${1:-}" in
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
     | project_box_type_network | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+    | shell_exit_keeps_unpushed_commits \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -35648,6 +35763,7 @@ case "${1:-}" in
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
     echo "         project_box_type_network box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "         shell_exit_keeps_unpushed_commits"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"
