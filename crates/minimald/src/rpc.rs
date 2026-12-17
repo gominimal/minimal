@@ -790,54 +790,6 @@ fn session_start_range_walk_line(
     interim
 }
 
-/// How long [`log_live_name_surface`] waits for the proxy's driver to record its port. The two
-/// listeners start together and normally land within milliseconds. A proxy still unrecorded after
-/// this is still coming up (a startup retry backing off over a held port), and its own startup
-/// line corrects the record.
-const PROXY_PORT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Logs once, from the answerer driver's serving tail in `server.rs`, that this daemon's answerer
-/// is bound and that the hostname proxy keeps serving beside it on the port a client that
-/// captured `HTTP(S)_PROXY` keeps routing through.
-///
-/// Native DNS becomes the live name surface on the host only once the host's resolver routes the
-/// zone to the answerer, which this daemon cannot read, so the line points at `min ls`. The
-/// proxy's port may still be recording when the answerer binds, so it is read after
-/// [`PROXY_PORT_SETTLE`]. A proxy that has not landed by then is named as not serving.
-pub(crate) async fn log_live_name_surface(state: &ServerStateHandle, zone_answerer_port: u16) {
-    let hostname_proxy_port = settled_proxy_port(state).await;
-    let proxy_half = match hostname_proxy_port {
-        Some(port) => format!("the hostname proxy keeps serving on 127.0.0.1:{port}"),
-        None => "the hostname proxy is not serving (yet)".to_string(),
-    };
-    tracing::info!(
-        answerer_bound = true,
-        zone_answerer_port,
-        proxy_serves = hostname_proxy_port.is_some(),
-        hostname_proxy_port = ?hostname_proxy_port,
-        "this daemon's box-zone answerer is bound on 127.0.0.1:{zone_answerer_port}; \
-         native DNS is the live name surface on the host once its resolver routes \
-         the zone to it; `min ls` reports the host's surface; {proxy_half}"
-    );
-}
-
-/// [`log_live_name_surface`]'s read of the proxy's port: the recorded port
-/// when it is already there, else polled until it lands or
-/// [`PROXY_PORT_SETTLE`] runs out.
-async fn settled_proxy_port(state: &ServerStateHandle) -> Option<u16> {
-    const POLL: std::time::Duration = std::time::Duration::from_millis(25);
-    let deadline = tokio::time::Instant::now() + PROXY_PORT_SETTLE;
-    loop {
-        if let Some(port) = state.hostname_proxy_port().await {
-            return Some(port);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        tokio::time::sleep(POLL).await;
-    }
-}
-
 /// The answerer control socket's file name, beside the daemon's identity dir. It is the
 /// counterpart of the VM host daemon's `control.sock`, in a dir only this operator and root can
 /// reach.

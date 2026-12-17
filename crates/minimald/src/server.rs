@@ -1625,10 +1625,71 @@ async fn start_host_proxies(
     }
     let hook_port = zone_answerer_port.unwrap_or(crate::net::answerer::ANSWERER_PORT);
     crate::traced::spawn(crate::net::answerer::acquire(
-        state.clone(),
+        answerer_inputs(state).await,
         hook_port,
         answerer_status,
+        state.shutdown_token().await,
     ));
+}
+
+/// What the zone answerer's acquisition is given: this daemon's state, its box name registry and
+/// the directory that holds its node id.
+pub(crate) async fn answerer_inputs(
+    state: &ServerStateHandle,
+) -> crate::net::answerer::AnswererInputs<ServerStateHandle> {
+    let identity_dir = match state.daemon_identity_dir().await {
+        Some(dir) => PathBuf::from(dir.as_str()),
+        None => PathBuf::from(state.minimal_state_dir().await.as_str()),
+    };
+    crate::net::answerer::AnswererInputs {
+        daemon: state.clone(),
+        registry: state.box_manager().await.hostnames(),
+        identity_dir,
+    }
+}
+
+impl crate::net::answerer::AnswererDaemon for ServerStateHandle {
+    async fn running_boxes(&self) -> Result<Vec<crate::net::answerer::RunningBox>, String> {
+        let manager = self.box_manager().await;
+        let infos = manager.list().await.map_err(|error| error.to_string())?;
+        let mut running = Vec::with_capacity(infos.len());
+        for info in infos {
+            // A box whose record is gone ended between the two reads.
+            let Some(record) = manager
+                .get_record(box_manager::BoxKeyPredicate::Id(info.id))
+                .await
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            running.push(crate::net::answerer::RunningBox {
+                name: info.name.clone().unwrap_or_else(|| info.id.to_string()),
+                placed_per_box: info.attrs.as_ref().is_some_and(|attrs| {
+                    attrs.host_ip_enforcement == Some(minimald_rpc::HostIpEnforcement::PerBox)
+                }),
+                network: record.network,
+                egress: record.policy.egress,
+            });
+        }
+        Ok(running)
+    }
+
+    fn can_decide_per_box(&self) -> bool {
+        crate::net::host_ip_enforcement_fact().can_decide_per_box()
+    }
+
+    async fn set_answerer_port(&self, port: u16) {
+        self.set_zone_answerer_port(port).await;
+    }
+
+    async fn clear_answerer_port(&self) {
+        self.clear_zone_answerer_port().await;
+    }
+
+    async fn hostname_proxy_port(&self) -> Option<u16> {
+        ServerStateHandle::hostname_proxy_port(self).await
+    }
 }
 
 /// Starts the host-address listen watcher of a daemon inside a microVM, for the daemon's life. A
@@ -2424,7 +2485,7 @@ pub(crate) async fn drive_proxy_until_serving(
 /// and who chose it, is recorded on the state for the RPC replies to carry beside the proxy's.
 ///
 /// The serving moment also logs the daemon's half of the live-name-surface line
-/// ([`crate::rpc::log_live_name_surface`]): the answerer's bind is the daemon's half of the
+/// ([`crate::net::answerer::log_live_name_surface`]): the answerer's bind is the daemon's half of the
 /// native condition, so its success is the earliest moment that fact is true. Unlike a routing
 /// proxy, the answerer records no `min ls` note, because a box's routing does not depend on it.
 ///
@@ -2653,7 +2714,7 @@ pub(crate) async fn drive_answerer_until_serving<T: crate::net::answerer::Zone>(
     // be true. It names the port the host's resolver reaches, the same one the discovery field
     // carries, so a VM whose publication walked to a host port of its own does not point the host
     // at a port it never sees.
-    crate::rpc::log_live_name_surface(&state, reached_port).await;
+    crate::net::answerer::log_live_name_surface(&state, reached_port).await;
 }
 
 /// Upper bound on one host-loopback publish attempt in [`expose_proxy_on_host`]. Far below
@@ -2677,11 +2738,11 @@ const HOST_EXPOSE_PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::fr
 #[derive(Debug, Clone)]
 pub(crate) struct HostPublishFailure {
     /// The reason and the remedy as one text.
-    report: String,
+    pub(crate) report: String,
     /// Whether the forwarder was reached and refused to take the host-side
     /// port — on this endpoint, a host port some other process already
     /// holds — versus a failure that never got an answer from the forwarder.
-    port_taken: bool,
+    pub(crate) port_taken: bool,
 }
 
 /// Publishes a guest-side listener bound on `daemon_ip:port` (a routing proxy, or the box-zone
@@ -2722,55 +2783,40 @@ async fn expose_proxy_on_host(
 /// request shape, the bound, the report, and the taken-versus-transient classification are the
 /// same on every channel.
 #[cfg(target_os = "linux")]
-async fn publish_listener_on_control(
+pub(crate) async fn publish_listener_on_control(
     control: &crate::net::policy::ControlChannel,
     daemon_ip: std::net::Ipv4Addr,
     port: u16,
     host_port: u16,
     protocol: &'static str,
 ) -> Option<HostPublishFailure> {
-    use crate::net::policy::{ExposeRequest, post_json};
+    use crate::net::policy::{ExposeRequest, is_forwarder_refusal, post_json_within};
 
     let request = ExposeRequest {
         local: format!("127.0.0.1:{host_port}"),
         remote: format!("{daemon_ip}:{port}"),
         protocol: protocol.to_string(),
     };
-    match tokio::time::timeout(
+    let error = post_json_within(
+        control,
+        "/services/forwarder/expose",
+        &request,
         HOST_EXPOSE_PUBLISH_TIMEOUT,
-        post_json(control, "/services/forwarder/expose", &request),
     )
     .await
-    {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) => {
-            // The forwarder answered and refused: it could not take the
-            // host-side port (`post_json` folds an HTTP error status into one
-            // io::Error whose text names it), which on this endpoint is a
-            // host port some other process holds. Everything else reaching
-            // this arm — a refused or unreachable shuttle, a socket error —
-            // never got an answer at all, so the port may still be free.
-            let port_taken = error.to_string().contains("returned HTTP");
-            Some(HostPublishFailure {
-                report: format!(
-                    "the daemon could not publish port {host_port} on the host loopback via \
-                     the gvproxy forwarder: {error}. Remedy: check that the host \
-                     gvproxy (minvmd) is running and reachable over the shuttle"
-                ),
-                port_taken,
-            })
-        }
-        Err(_) => Some(HostPublishFailure {
-            report: format!(
-                "publishing port {host_port} on the host loopback did not complete within \
-                 {HOST_EXPOSE_PUBLISH_TIMEOUT:?}. Remedy: check that the host \
-                 gvproxy (minvmd) is running and reachable over the shuttle"
-            ),
-            // A stalled exchange says nothing about the port; it is the
-            // transient case by construction.
-            port_taken: false,
-        }),
-    }
+    .err()?;
+    // Only an answer that refused says the host port is held. A refused or
+    // unreachable shuttle, a socket error or a switch that did not answer in
+    // time got no answer at all, so the port may still be free.
+    let port_taken = is_forwarder_refusal(&error);
+    Some(HostPublishFailure {
+        report: format!(
+            "the daemon could not publish port {host_port} on the host loopback via \
+             the gvproxy forwarder: {error}. Remedy: check that the host \
+             gvproxy (minvmd) is running and reachable over the shuttle"
+        ),
+        port_taken,
+    })
 }
 
 /// The host-loopback publish a startup driver gates its bound listener behind. Production

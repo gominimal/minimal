@@ -25,86 +25,12 @@ pub(super) fn host_ip_enforcement(
     }
 }
 
-/// The daemon's one node fact about per-box egress enforcement: whether this host can decide a
-/// host-address box's egress verdict per box, and the cause while it cannot. It is one fact for
-/// the node because the decision reads the host's own cgroup tree, its mount table, and the loaded
-/// table's effect. The start-up read seeds it and every host-address launch's
-/// [`re_read_classifier_fact`] refreshes it, because the fact rests on the table's effect: a
-/// marker survives whatever emptied the table and the refusal does not.
-///
-/// It is a process-global because the start-up read runs before any server exists. `cause` is
-/// `None` only while the host decides.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HostIpEnforcementFact {
-    pub(crate) enforcement: minimald_rpc::HostIpEnforcement,
-    /// Why the host cannot decide per box. `None` while it can, and before any read has set the
-    /// fact.
-    pub(crate) cause: Option<crate::net::classifier::Cause>,
-}
-
-impl HostIpEnforcementFact {
-    /// The fact as a [`classifier::Decision`], for the gate that refuses a box over a cause. A
-    /// cause-less `none` state (the default before any read) is not a decision, so it is `None` and
-    /// refuses nothing.
-    fn decision(&self) -> Option<crate::net::classifier::Decision> {
-        match (self.enforcement, self.cause) {
-            (minimald_rpc::HostIpEnforcement::PerBox, _) => {
-                Some(crate::net::classifier::Decision::decided())
-            }
-            (_, Some(cause)) => Some(crate::net::classifier::Decision::undecidable(cause)),
-            (_, None) => None,
-        }
-    }
-
-    /// Whether the host can decide a host-address box's egress verdict per box. The create path
-    /// takes the fact as it stands without re-probing, because the launch reads the host again for
-    /// its own gate. Before any read it answers `false`.
-    pub(crate) fn can_decide_per_box(&self) -> bool {
-        self.enforcement == minimald_rpc::HostIpEnforcement::PerBox
-    }
-}
-
-/// The cell every surface that shows a box reads. It starts as `none` with no cause, the
-/// state of a daemon that has not read its host. The lock is held only to swap or copy the
-/// fact.
-pub(super) static HOST_IP_ENFORCEMENT_FACT: std::sync::Mutex<HostIpEnforcementFact> =
-    std::sync::Mutex::new(HostIpEnforcementFact {
-        enforcement: minimald_rpc::HostIpEnforcement::None,
-        cause: None,
-    });
-
-/// Sets the fact from a decision the classifier read. Both writers use it: the start-up read and
-/// each host-address launch's [`re_read_classifier_fact`]. `pub` because the start-up read is the
-/// daemon binary's (`main`).
-pub fn set_host_ip_enforcement_fact(decision: &crate::net::classifier::Decision) {
-    let mut fact = HOST_IP_ENFORCEMENT_FACT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    fact.enforcement = if decision.can_decide_per_box() {
-        minimald_rpc::HostIpEnforcement::PerBox
-    } else {
-        minimald_rpc::HostIpEnforcement::None
-    };
-    fact.cause = decision.cause();
-}
-
-/// The fact as it stands. The lock is held for the copy alone, never across a re-read.
-pub(crate) fn host_ip_enforcement_fact() -> HostIpEnforcementFact {
-    *HOST_IP_ENFORCEMENT_FACT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Puts the fact back to its start-up default, so a test leaves the shared process as it found
-/// it.
+// The node's fact and its writer live with networking, which reads them
+// without importing the part of the daemon that runs boxes.
 #[cfg(test)]
-pub(crate) fn clear_host_ip_enforcement_fact() {
-    let mut fact = HOST_IP_ENFORCEMENT_FACT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    fact.enforcement = minimald_rpc::HostIpEnforcement::None;
-    fact.cause = None;
-}
+pub(crate) use crate::net::clear_host_ip_enforcement_fact;
+pub use crate::net::set_host_ip_enforcement_fact;
+pub(crate) use crate::net::{HostIpEnforcementFact, host_ip_enforcement_fact};
 
 /// The per-box egress enforcement a session's display surfaces show.
 ///
@@ -234,7 +160,7 @@ pub(super) fn live_classifier_reading(
 }
 
 /// Reads the classifier fact for a host-address launch, freshly, on the blocking pool, and writes
-/// it to [`HOST_IP_ENFORCEMENT_FACT`]. The read is fresh because the fact rests on the table's
+/// it to [`host_ip_enforcement_fact`]. The read is fresh because the fact rests on the table's
 /// effect, which a kept start-time reading would miss.
 ///
 /// The mount table ([`launch_mountinfo`]) comes back beside the decision, so the launch places
@@ -1068,6 +994,7 @@ pub(crate) fn record_host_address_box_namespace(id: boxes::BoxId, supervisor: u3
     match (boxed, own) {
         (Some(boxed), Some(own)) if boxed != own => {
             host_address_namespaces().record(id, supervisor, boxed);
+            crate::net::set_box_in_namespace(host_address_box_in_namespace);
             tracing::debug!(
                 session = %id,
                 supervisor,
@@ -1112,7 +1039,7 @@ pub(crate) fn require_host_address_box_namespace(
 /// The running host-address box whose PID namespace is `namespace`, the
 /// `(device, inode)` of a process's `/proc/<pid>/ns/pid`. `None`
 /// when no running host-address box runs in it.
-pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> {
+fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> {
     host_address_namespaces().owner(namespace)
 }
 
@@ -1549,43 +1476,6 @@ pub(crate) fn pin_task_container(supervisor: u32) -> std::io::Result<TaskContain
 #[cfg(test)]
 pub(crate) fn pid_namespace_of(pid: u32) -> Option<(u64, u64)> {
     namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/pid")))
-}
-
-/// The deepest PID namespace nesting the kernel allows, plus the daemon's own.
-const MAX_PID_NAMESPACE_DEPTH: usize = 33;
-
-/// The `(device, inode)` of process `pid`'s PID namespace and of each of its
-/// parents, innermost first, up to the daemon's own. A process in a
-/// box that makes a nested PID namespace (`unshare -p`, a container in the
-/// box) runs in a namespace no box recorded. Its box's namespace is one of
-/// the parents, so the owner lookup checks each of them. `None` when `/proc`
-/// does not show the namespace or the kernel refuses to name a parent.
-pub(crate) fn pid_namespaces_of(pid: u32) -> Option<Vec<(u64, u64)>> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    use std::os::unix::fs::MetadataExt as _;
-    // `_IO(0xb7, 0x2)` from `<linux/nsfs.h>`.
-    const NS_GET_PARENT: u32 = 0xb702;
-    let mut current = std::fs::File::open(format!("/proc/{pid}/ns/pid")).ok()?;
-    let mut lineage = Vec::new();
-    loop {
-        let meta = current.metadata().ok()?;
-        lineage.push((meta.dev(), meta.ino()));
-        if lineage.len() > MAX_PID_NAMESPACE_DEPTH {
-            return None;
-        }
-        // SAFETY: `current` is an open namespace file for the whole call,
-        // and `NS_GET_PARENT` takes no argument.
-        // The request is `c_ulong` on glibc and `c_int` on musl.
-        let parent = unsafe { libc::ioctl(current.as_raw_fd(), NS_GET_PARENT as _) };
-        if parent < 0 {
-            // EPERM: the parent lies outside the daemon's own namespace, or
-            // there is none. The walk is complete.
-            return (std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
-                .then_some(lineage);
-        }
-        // SAFETY: the ioctl returned a new descriptor that nothing else owns.
-        current = unsafe { std::fs::File::from_raw_fd(parent) };
-    }
 }
 
 #[cfg(test)]
