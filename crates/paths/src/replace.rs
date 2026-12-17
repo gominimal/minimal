@@ -377,7 +377,11 @@ mod tests {
         replace_file(&path, b"new", 0o600).unwrap();
         assert_eq!(
             names(dir.path()),
-            [".record.json.2.0.tmp", ".record.json.x.1.0.tmp", "record.json"]
+            [
+                ".record.json.2.0.tmp",
+                ".record.json.x.1.0.tmp",
+                "record.json"
+            ]
         );
     }
 

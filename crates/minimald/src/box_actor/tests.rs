@@ -16144,6 +16144,42 @@ fn a_task_run_begun_during_a_stop_records_no_container_after_it() {
     drop(begun);
 }
 
+/// Makes each box directory of `server` read-only, and gives their paths.
+/// A record write then cannot create its staging file, and record reads
+/// still work. Root ignores the mode, so the tests that use this run as
+/// another user.
+async fn make_box_dirs_read_only(server: &TestServer) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sessions = server
+        .state
+        .minimal_state_dir()
+        .await
+        .as_utf8_path()
+        .join("sessions");
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(&sessions).unwrap() {
+        let dir = entry.unwrap().path();
+        if dir.is_dir() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            assert!(
+                std::fs::write(dir.join("probe"), b"").is_err(),
+                "the test runs as a user that the directory mode binds"
+            );
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Gives each directory that [`make_box_dirs_read_only`] changed its owner's
+/// write permission back.
+fn restore_box_dirs(dirs: &[std::path::PathBuf]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in dirs {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 /// BOX-013: a stop that ends the processes and cannot write the `stopped`
 /// record keeps the box hosted. No launch starts new processes in it until a
 /// retried stop writes the record with the ending of the first stop.
@@ -16165,24 +16201,9 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
         .await
         .expect("an Active session should be able to launch a headless host");
 
-    // A directory where the record's staging file belongs: every record
-    // write fails, and record reads still work.
-    let sessions = server
-        .state
-        .minimal_state_dir()
-        .await
-        .as_utf8_path()
-        .join("sessions");
-    let mut staged = Vec::new();
-    for entry in std::fs::read_dir(&sessions).unwrap() {
-        let dir = entry.unwrap().path();
-        if dir.is_dir() {
-            let tmp = dir.join("record.json.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::create_dir(&tmp).unwrap();
-            staged.push(tmp);
-        }
-    }
+    // A box directory that takes no new file: every record write fails,
+    // and record reads still work.
+    let staged = make_box_dirs_read_only(&server).await;
     assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
@@ -16202,9 +16223,7 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
         "the refusal says why: {refused}"
     );
 
-    for tmp in &staged {
-        std::fs::remove_dir(tmp).unwrap();
-    }
+    restore_box_dirs(&staged);
     let ending = handle
         .stop_box(false, Duration::from_secs(5))
         .await
@@ -16252,25 +16271,10 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         .unwrap()
         .expect("the box resolves while it runs");
 
-    // A directory where the record's staging file belongs: every record
-    // write fails, and record reads still work.
-    let sessions = server
-        .state
-        .minimal_state_dir()
-        .await
-        .as_utf8_path()
-        .join("sessions");
-    let mut staged = 0;
-    for entry in std::fs::read_dir(&sessions).unwrap() {
-        let dir = entry.unwrap().path();
-        if dir.is_dir() {
-            let tmp = dir.join("record.json.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::create_dir(&tmp).unwrap();
-            staged += 1;
-        }
-    }
-    assert_eq!(staged, 1, "the server holds one box");
+    // A box directory that takes no new file: every record write fails,
+    // and record reads still work.
+    let staged = make_box_dirs_read_only(&server).await;
+    assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
         .stop_box(false, Duration::from_secs(5))
@@ -16297,6 +16301,7 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         None,
         "the proxy does not forward a box whose stop could not write its record"
     );
+    restore_box_dirs(&staged);
 }
 
 /// BOX-013: the `stopped` record is the step a stop cannot skip. When the
