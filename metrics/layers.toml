@@ -32,7 +32,7 @@ leaf = [
     "version",
 ]
 # Shared by both planes; may reach only leaves and each other.
-shared = ["common", "mlog"]
+shared = ["boxtypes", "common", "mlog"]
 # The build plane: config evaluation, the graph, caches, build execution.
 build = [
     "check",
