@@ -6105,22 +6105,16 @@ fn legacy_network_spellings_parse_with_hint() {
         ("host-net", "host_ip", CliNetworkMode::HostNet),
         ("own-ip", "own_ip", CliNetworkMode::OwnIp),
     ] {
-        if mfile::legacy::past_grace(mfile::legacy::this_release()) {
-            let err = parse_activate_args(&["min", "session", "activate", "--network", legacy])
-                .expect_err("a legacy spelling is refused");
-            assert!(
-                err.to_string()
-                    .contains(&format!("{legacy} is now called {current}")),
-                "{err}"
-            );
-            continue;
-        }
+        let err = parse_network_mode_at(legacy, "0.9.0").expect_err("refused from 0.9.0");
+        assert!(
+            err.contains(&format!("{legacy} is now called {current}")),
+            "{err}"
+        );
         let hint = legacy_network_hint(legacy).expect("a legacy spelling carries a hint");
-        let (stderr, args) =
-            capture_stderr(|| activate_args(&["min", "session", "activate", "--network", legacy]));
+        let (stderr, parsed) = capture_stderr(|| parse_network_mode_at(legacy, "0.8.0"));
         assert_eq!(
-            args.network,
-            Some(mode),
+            parsed,
+            Ok(mode),
             "--network {legacy} must parse to {current}'s mode"
         );
         assert_eq!(
@@ -9916,19 +9910,26 @@ fn local_minimald_is_refused_from_0_9() {
     use cmd::hosts::{ProviderSource, refuse_old_provider};
     // The flag is parsed before any command runs, so a command that reads no provider is
     // refused too.
-    let parsed = Cli::try_parse_from(["min", "--provider", "local-minimald", "doctor"]);
-    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
-        let err = parsed.err().expect("the old name is refused");
-        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
-        assert_eq!(err.exit_code(), 2);
-        assert!(
-            err.to_string()
-                .contains("local-minimald is now called local. Use --provider local."),
-            "{err}"
-        );
-    } else {
-        assert!(parsed.is_ok());
-    }
+    let parse_at = |release| {
+        clap::Command::new("min")
+            .arg(
+                clap::Arg::new("provider")
+                    .long("provider")
+                    .value_parser(crate::cli::provider_value_parser_at(release)),
+            )
+            .subcommand(clap::Command::new("doctor"))
+            .try_get_matches_from(["min", "--provider", "local-minimald", "doctor"])
+    };
+    let err = parse_at("0.9.0").expect_err("the old name is refused");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.to_string()
+            .contains("local-minimald is now called local. Use --provider local."),
+        "{err}"
+    );
+    assert!(parse_at("0.8.0").is_ok());
+    assert!(Cli::try_parse_from(["min", "--provider", "local", "doctor"]).is_ok());
     let provider = Provider::LocalMinimald;
     let path = std::path::Path::new("/c/config.toml");
     for (source, refusal) in [

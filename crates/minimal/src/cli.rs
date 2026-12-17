@@ -2752,14 +2752,17 @@ pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
 /// release on it refuses `local-minimald` as a usage error that names `local`, whatever command
 /// follows the flag.
 pub(crate) fn provider_value_parser() -> impl clap::builder::TypedValueParser<Value = Provider> {
+    provider_value_parser_at(mfile::legacy::this_release())
+}
+
+/// [`provider_value_parser`] at `release`.
+pub(crate) fn provider_value_parser_at(
+    release: &'static str,
+) -> impl clap::builder::TypedValueParser<Value = Provider> {
     use clap::builder::TypedValueParser as _;
-    clap::builder::EnumValueParser::<Provider>::new().try_map(|provider| {
-        crate::hosts::refuse_old_provider(
-            provider,
-            crate::hosts::ProviderSource::Flag,
-            mfile::legacy::this_release(),
-        )
-        .map_err(|error| error.to_string())
+    clap::builder::EnumValueParser::<Provider>::new().try_map(move |provider| {
+        crate::hosts::refuse_old_provider(provider, crate::hosts::ProviderSource::Flag, release)
+            .map_err(|error| error.to_string())
     })
 }
 
