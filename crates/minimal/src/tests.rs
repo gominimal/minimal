@@ -34699,6 +34699,87 @@ async fn an_edit_of_a_hook_during_a_start_changes_no_hook_of_the_box() {
     assert_eq!(after.1, std::time::Duration::from_secs(90));
 }
 
+/// A `min box start` whose `minimal.toml` is edited right after the start first reads it creates
+/// its box with the hooks of the file as it first read it: the stored spec holds the first hook and
+/// its timeout, and none of the edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_of_a_hook_during_a_box_start_changes_no_hook_of_the_box() {
+    let project = tempfile::tempdir().unwrap();
+    let root =
+        camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(project.path()).unwrap()).unwrap();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[[sessions.default.lifecycle_hooks]]\n\
+         on_activate = { type = \"inline\", value = \"echo first\", timeout = 30 }\n",
+    )
+    .unwrap();
+    let edit = "[[sessions.default.lifecycle_hooks]]\n\
+                on_activate = { type = \"inline\", value = \"echo second\", timeout = 90 }\n";
+    let config = tempfile::tempdir().unwrap();
+    let (_state, mut global, server) = show_network_daemon().await;
+    // This host cannot run the hook, so the start fails after the daemon files the box. A daemon
+    // that refuses the destroy keeps the box for the test to read.
+    {
+        use minimald_rpc::OneshotSshRpc as _;
+        server
+            .set_unserved_rpcs(vec![minimald_rpc::DestroySession::NAME])
+            .await;
+    }
+    global.repo_dir = Some(root.clone().into_std_path_buf());
+    global.config_dir = Some(config.path().to_path_buf());
+    let policy_dir = config.path().join("minimal");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::write(
+        policy_dir.join("user_policy.toml"),
+        format!("[hooks]\nallow = [\"{root}\"]\n"),
+    )
+    .unwrap();
+
+    let edited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::after_first_reading::set(&root, {
+        let file = file.clone();
+        let edited = edited.clone();
+        move || {
+            std::fs::write(&file, edit).unwrap();
+            edited.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let start = parsed_start(&[
+        "min",
+        "box",
+        "start",
+        "--detach",
+        "--no-loadouts",
+        "--network",
+        "host_ip",
+    ]);
+    let started = crate::start_entry(&global, start).await;
+    assert!(
+        edited.load(std::sync::atomic::Ordering::SeqCst),
+        "the start read the file"
+    );
+
+    let listed = server
+        .connect()
+        .await
+        .call::<minimald_rpc::ListSessions>(&())
+        .await;
+    let [created] = listed.sessions.as_slice() else {
+        panic!("the start creates one box: {started:?} {listed:?}");
+    };
+    let id = created.id.to_string();
+    let stored = box_spec_text(&global, &["min", "box", "spec", &id, "-o", "json"])
+        .await
+        .expect("the stored spec renders");
+    assert!(stored.contains("echo first"), "{stored}");
+    assert!(!stored.contains("echo second"), "{stored}");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&stored).unwrap();
+    let hooks = doc["spec"]["lifecycle_hooks"].to_string();
+    assert!(hooks.contains("30"), "{stored}");
+    assert!(!hooks.contains("90"), "{stored}");
+}
+
 /// A task start reads `minimal.toml` once: the task it runs and the entry checks come from the
 /// file as the start first read it, though the file changes in the middle of the start.
 #[tokio::test]

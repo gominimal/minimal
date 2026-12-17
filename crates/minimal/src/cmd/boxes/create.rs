@@ -2013,9 +2013,42 @@ fn kept_project_reading(project: &camino::Utf8Path) -> Result<ProjectReading, mf
                 "read the project file for the start"
             );
             START_READING.with(|kept| *kept.borrow_mut() = Some(reading.clone()));
+            #[cfg(test)]
+            after_first_reading::run(project);
             Ok(reading)
         }
         None => read_project_file(project),
+    }
+}
+
+/// Work a test runs right after a start keeps its first reading of a project file, such as an
+/// edit of the file in the middle of the start.
+#[cfg(test)]
+pub(crate) mod after_first_reading {
+    type Work = Box<dyn FnOnce() + Send>;
+
+    static PENDING: std::sync::Mutex<Vec<(camino::Utf8PathBuf, Work)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Runs `work` once, after the first reading that a start keeps for a project inside `dir`.
+    pub(crate) fn set(dir: &camino::Utf8Path, work: impl FnOnce() + Send + 'static) {
+        PENDING
+            .lock()
+            .unwrap()
+            .push((dir.to_path_buf(), Box::new(work)));
+    }
+
+    pub(super) fn run(project: &camino::Utf8Path) {
+        let work = {
+            let mut pending = PENDING.lock().unwrap();
+            pending
+                .iter()
+                .position(|(dir, _)| project.starts_with(dir))
+                .map(|at| pending.remove(at).1)
+        };
+        if let Some(work) = work {
+            work();
+        }
     }
 }
 
