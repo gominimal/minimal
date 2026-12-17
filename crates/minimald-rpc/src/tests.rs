@@ -2460,3 +2460,75 @@ fn errorable_reads_a_string_error_as_a_refusal() {
     let vec_ok: Errorable<Vec<u32>> = serde_json_lenient::from_str("[1,2]").expect("decodes");
     assert_eq!(vec_ok, Errorable::Ok(vec![1, 2]));
 }
+
+/// The subsystem names are the wire contract with every released client, so the list pins each one.
+#[test]
+fn request_names_are_unique_and_unchanged() {
+    let names: Vec<&str> = DaemonRequest::ALL.iter().map(|r| r.name()).collect();
+    assert_eq!(
+        names,
+        [
+            "minimald-v1-GetVersion",
+            "minimald-v1-ListSessions",
+            "minimald-v1-GetSessionRecord",
+            "minimald-v1-CreateSession",
+            "minimald-v1-ConfigureLoadout",
+            "minimald-v1-PrepareBuildBoxes",
+            "minimald-v1-SubmitVerdict",
+            "minimald-v1-FinalizeSession",
+            "minimald-v1-RenameSession",
+            "minimald-v1-DestroySession",
+            "minimald-v1-StopBox",
+            "minimald-v1-RestartBox",
+            "minimald-v1-ResumeDetached",
+            "minimald-v1-StopExec",
+            "minimald-v1-ReapBox",
+            "minimald-v1-PruneBoxes",
+            "minimald-v1-PreviewPrune",
+            "minimald-v1-ListBoxes",
+            "minimald-v1-ShowBox",
+            "minimald-v1-GetBoxSpec",
+            "minimald-v1-ClaimExports",
+            "minimald-v1-ReportExport",
+            "minimald-v1-Shutdown",
+            "minimald-v1-AbortSession",
+            "minimald-v1-GetSessionPolicy",
+            "minimald-v1-GetEffectiveSessionPolicy",
+            "minimald-v1-GetLiveIngress",
+            "minimald-v1-GetSessionRuntimeFacts",
+            "minimald-v1-GetSessionHooks",
+            "minimald-v1-SessionDelta",
+            "minimald-v1-GetSessionScreen",
+            "minimald-v1-GetMeshStatus",
+            "minimald-v1-WorkspaceFilesTarZst",
+            "minimald-v1-WorkspaceAttachmentsTarZst",
+            "minimald-v1-WorkspaceHookScriptsTarZst",
+            "minimald-v1-DiagBundleTarZst",
+            "minimald-v1-CleanCache",
+            "minimald-v1-ReadEvents",
+            "minimald-v1-ReadLog",
+            "minimald-v1-DynamicPortMap",
+        ]
+    );
+
+    let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(unique.len(), names.len(), "two requests share a name");
+
+    for request in DaemonRequest::ALL {
+        assert_eq!(DaemonRequest::from_name(request.name()), Some(*request));
+    }
+    assert_eq!(DaemonRequest::from_name("minimald-v1-NoSuchRequest"), None);
+
+    let unserved: Vec<DaemonRequest> = DaemonRequest::ALL
+        .iter()
+        .copied()
+        .filter(|r| !r.served())
+        .collect();
+    assert_eq!(unserved, [DaemonRequest::DynamicPortMap]);
+
+    assert_eq!(GetVersion::NAME, DaemonRequest::GetVersion.name());
+    assert_eq!(
+        DIAG_BUNDLE_SUBSYSTEM,
+        DaemonRequest::DiagBundleTarZst.name()
+    );
+}
