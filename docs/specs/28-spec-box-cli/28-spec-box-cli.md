@@ -627,7 +627,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     verify: cargo nextest run -p minimal the_create_reads_the_terminal_and_lifetime_of_the_spec
     verify: cargo nextest run -p minimal a_created_box_holds_its_name_unless_it_ends_with_its_run
     <!-- ubiquitous; architecture.md Box Types: a Box Type is a named bundle of defaults and constraints. A box with no terminal prints the notes of its creation, since no box shell paints over them, and keeps a yes at the credential question as a rule (BEP-108). A box with no terminal whose lifetime is `until_complete` ends with the run that creates it: it holds no name on the VM host, and it is removed when its creation fails after the box exists, since no entrypoint starts in it. A box with no terminal whose lifetime is `until_stopped` holds its name as a box with a terminal does -->
-  - IF, after a command checked a declared entry and before the box is created, `minimal.toml` stops declaring that entry or gives it another `pty_enabled` or `lifetime`, THEN THE SYSTEM SHALL fail and create nothing. The refusal SHALL name the entry and say that it changed.
+  - IF, after a command checked a declared entry and before the spec of its box is built, `minimal.toml` stops declaring that entry or gives it another `pty_enabled` or `lifetime`, THEN THE SYSTEM SHALL fail and create nothing. The refusal SHALL name the entry and say that it changed.
     tier:   T0
     verify: cargo nextest run -p minimal an_entry_that_changed_after_its_check_is_refused
     verify: cargo nextest run -p minimal an_entry_that_changed_only_for_the_variable_filter_is_refused
