@@ -848,7 +848,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- one provider per local deployment style, and hosts carry the instance names (gominimal/arch#45) -->
   tier:     T0
   verify:   cargo nextest run -p minimal local_provider_and_host_names
-  - WHERE a command's provider is `local-minimald`, from `--provider` or, on Linux, from `MIN_PROVIDER` or the `provider` key of `config.toml`, THE SYSTEM SHALL read it as `local`, print `local-minimald is now called local.` on stderr after the command ends, put that line in the `hint` of the error object instead when the command fails in a machine output mode, and leave `local-minimald` out of the values `--provider` lists, in every release before 0.9. Release 0.9 removes the alias.
+  - WHERE a command's provider is `local-minimald`, from `--provider` or, on Linux, from `MIN_PROVIDER` or the `provider` key of `config.toml`, THE SYSTEM SHALL read it as `local`, print `local-minimald is now called local.` on stderr after the command ends, put that line in the `hint` of the error object instead when the command fails in a machine output mode with an error object, print it on stderr in every output mode when `min task run` relays a nonzero task status, print it for neither shell completion nor the git remote helper, and leave `local-minimald` out of the values `--provider` lists, in every release before 0.9. Release 0.9 removes the alias.
     <!-- optional-feature; the owner ruled on 2026-11-09 that shipped compatibility windows stay and are removed on schedule in 0.9 -->
     tier:   T0
     verify: cargo nextest run -p minimal local_minimald_alias_reads_as_local

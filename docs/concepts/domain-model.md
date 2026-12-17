@@ -259,5 +259,7 @@ command ends, `min` prints this line on stderr:
     local-minimald is now called local.
 
 In a machine output mode, a command that fails puts that line in the `hint`
-field of its error object instead. Release 0.9 removes `local-minimald`, so
-use `--provider local`.
+field of its error object instead. A task whose nonzero status `min task run`
+relays emits no error object, so it prints the line on stderr in every output
+mode. Shell completion and the git remote helper print no line. Release 0.9
+removes `local-minimald`, so use `--provider local`.
