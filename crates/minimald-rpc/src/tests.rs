@@ -2460,3 +2460,163 @@ fn errorable_reads_a_string_error_as_a_refusal() {
     let vec_ok: Errorable<Vec<u32>> = serde_json_lenient::from_str("[1,2]").expect("decodes");
     assert_eq!(vec_ok, Errorable::Ok(vec![1, 2]));
 }
+
+/// Decodes `kept` as a `T` and encodes the value again.
+fn reencode<T: Serialize + DeserializeOwned>(kept: &str) -> Result<String, String> {
+    let value: T = serde_json_lenient::from_str(kept).map_err(|e| format!("decode: {e}"))?;
+    serde_json_lenient::to_string(&value).map_err(|e| format!("encode: {e}"))
+}
+
+type Reencode = fn(&str) -> Result<String, String>;
+
+/// Each message the command line and the daemon exchange, by subsystem and
+/// by its part in the exchange: `request`, `response` or `update`.
+fn wire_messages() -> Vec<(&'static str, &'static str, Reencode)> {
+    macro_rules! oneshot {
+        ($($rpc:ty),* $(,)?) => {
+            vec![$(
+                (<$rpc as OneshotSshRpc>::NAME, "request",
+                    reencode::<<$rpc as OneshotSshRpc>::Request<'static>> as Reencode),
+                (<$rpc as OneshotSshRpc>::NAME, "response",
+                    reencode::<<$rpc as OneshotSshRpc>::Response> as Reencode),
+            )*]
+        };
+    }
+    let mut messages = oneshot![
+        GetVersion,
+        ListSessions,
+        GetSessionRecord,
+        GetSessionScreen,
+        CreateSession,
+        PrepareBuildBoxes,
+        ConfigureLoadout,
+        FinalizeSession,
+        RenameSession,
+        StopBox,
+        RestartBox,
+        ResumeDetached,
+        ListBoxes,
+        ShowBox,
+        GetBoxSpec,
+        ClaimExports,
+        ReportExport,
+        ReapBox,
+        PruneBoxes,
+        PreviewPrune,
+        DestroySession,
+        SessionDelta,
+        Shutdown,
+        SubmitVerdict,
+        AbortSession,
+        GetSessionPolicy,
+        GetEffectiveSessionPolicy,
+        GetLiveIngress,
+        GetSessionRuntimeFacts,
+        GetSessionHooks,
+        DynamicPortMap,
+        GetMeshStatus,
+    ];
+    messages.extend([
+        (
+            DIAG_BUNDLE_SUBSYSTEM,
+            "request",
+            reencode::<DiagBundleRequest> as Reencode,
+        ),
+        (
+            CLEAN_CACHE_SUBSYSTEM,
+            "request",
+            reencode::<CleanCacheRequest> as Reencode,
+        ),
+        (
+            CLEAN_CACHE_SUBSYSTEM,
+            "update",
+            reencode::<CleanCacheUpdate> as Reencode,
+        ),
+        (
+            READ_EVENTS_SUBSYSTEM,
+            "request",
+            reencode::<ReadEventsRequest> as Reencode,
+        ),
+        (
+            READ_EVENTS_SUBSYSTEM,
+            "update",
+            reencode::<ReadEventsUpdate> as Reencode,
+        ),
+        (
+            READ_LOG_SUBSYSTEM,
+            "request",
+            reencode::<ReadLogRequest> as Reencode,
+        ),
+        (
+            READ_LOG_SUBSYSTEM,
+            "update",
+            reencode::<ReadLogUpdate> as Reencode,
+        ),
+    ]);
+    messages
+}
+
+/// One kept encoding from `testdata/messages.json`.
+#[derive(Deserialize)]
+struct KeptMessage {
+    subsystem: String,
+    message: String,
+    encoding: String,
+    #[serde(default)]
+    changed_since_0_8: Option<ChangedSince08>,
+}
+
+/// The merged spec that changed a message's encoding after release 0.8.0,
+/// and the encoding 0.8.0 gave the same message.
+#[derive(Deserialize)]
+struct ChangedSince08 {
+    spec: String,
+    encoding_0_8: String,
+}
+
+#[derive(Deserialize)]
+struct KeptMessages {
+    messages: Vec<KeptMessage>,
+}
+
+/// Each message decodes from its kept encoding and encodes to the same
+/// bytes, and each message the table lists has a kept encoding. An
+/// encoding that differs from release 0.8.0 names the spec that changed it.
+#[test]
+fn message_encodings_are_unchanged() {
+    let kept: KeptMessages =
+        serde_json_lenient::from_str(include_str!("testdata/messages.json")).unwrap();
+    let table = wire_messages();
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for kept in &kept.messages {
+        let what = format!("{} {}", kept.subsystem, kept.message);
+        let reencode = table
+            .iter()
+            .find(|(subsystem, message, _)| {
+                *subsystem == kept.subsystem && *message == kept.message
+            })
+            .map(|(_, _, reencode)| *reencode)
+            .unwrap_or_else(|| panic!("{what}: no message of that name"));
+        let encoded = reencode(&kept.encoding).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(encoded, kept.encoding, "{what}: the encoding moved");
+        if let Some(changed) = &kept.changed_since_0_8 {
+            assert!(
+                repo_root.join(&changed.spec).is_file(),
+                "{what}: the spec {} is not in this repository",
+                changed.spec
+            );
+            assert_ne!(
+                changed.encoding_0_8, kept.encoding,
+                "{what}: the 0.8.0 encoding is the same, so the message did not change"
+            );
+        }
+    }
+    for (subsystem, message, _) in &table {
+        assert!(
+            kept.messages
+                .iter()
+                .any(|kept| kept.subsystem == *subsystem && kept.message == *message),
+            "{subsystem} {message}: no kept encoding"
+        );
+    }
+}
