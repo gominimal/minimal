@@ -18,12 +18,15 @@ use std::time::Duration;
 use hickory_proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use boxes::core::zone_answer;
+use boxes::core::zone_answer::{
+    self, DAEMON_HOLDER, Hello, PublishRequest, RefusedRow, RegisteredRow, RegistrationReply,
+    SERVICE_HOLDER,
+};
 
 use super::SwitchSubnet;
 use super::dns::{HOSTNAME_SUFFIX, HostnameRegistry, ZoneEntry};
@@ -454,12 +457,6 @@ const REBIND_BACKOFF: Duration = Duration::from_millis(250);
 /// How long a hello's reply or a publish's ack may take before it counts as a refusal.
 const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The hello reply's `holder` for the installed service.
-const SERVICE_HOLDER: &str = "service";
-
-/// The `holder` for a daemon hosting the interim.
-const DAEMON_HOLDER: &str = "daemon";
-
 /// A path override from `var`, honoured only in test and debug builds.
 fn debug_path_override(var: &str) -> Option<PathBuf> {
     #[cfg(any(test, debug_assertions))]
@@ -600,48 +597,6 @@ fn classify_carve_out_target(target: SocketAddrV4, facts: &HolderFacts) -> Carve
         }
         Ok(_) | Err(_) => CarveOutHolder::Free,
     }
-}
-
-/// One zone row on the wire. The holder re-applies the address gate as it folds the row in, so no
-/// registration can put an address in the zone that the host may not be told.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RegisteredRow {
-    name: String,
-    address: Option<Ipv4Addr>,
-    /// A live row with no address is a held name with nothing to tell (NODATA), not a dead one.
-    live: bool,
-}
-
-/// The first line a node sends on the channel. A version mismatch is the one reason a healthy
-/// channel refuses a node outright.
-#[derive(Debug, Serialize, Deserialize)]
-struct Hello {
-    node: String,
-    version: u32,
-}
-
-/// One publish message: a whole table's zone rows, on one line.
-#[derive(Debug, Serialize, Deserialize)]
-struct PublishRequest {
-    rows: Vec<RegisteredRow>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RefusedRow {
-    name: String,
-    reason: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct RegistrationReply {
-    ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    refused: Vec<RefusedRow>,
-    /// `service` or `daemon`. Absent on a publish's reply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    holder: Option<String>,
 }
 
 /// Every message on the channel is a single line.
@@ -890,6 +845,8 @@ fn observed_rows_of(
             name: row.name,
             address: row.address,
             live: true,
+            address_only: false,
+            node_address: false,
         })
         .collect();
     (generation, rows)
@@ -3481,6 +3438,7 @@ mod tests {
                         error: Some("refused: this test's channel answers no".to_string()),
                         refused: Vec::new(),
                         holder: None,
+                        address: None,
                     },
                 )
                 .await;
@@ -3938,43 +3896,16 @@ mod tests {
         assert!(runtime.block_on(waiter.wait(Duration::ZERO)));
     }
 
-    /// The VM host daemon's snapshot of every type the channel carries. This daemon's copies of the
-    /// node-side types must fit it.
+    /// The VM host daemon keeps every channel message's bytes in this file for the protocol
+    /// version. The lines this daemon writes, and the replies it reads, must be those bytes.
     const WIRE_SNAPSHOT: &str = include_str!("../../../minvmd/tests/golden/answerer_channel.json");
 
-    /// Asserts that `sent` carries every field the answerer requires and no field it does not know,
-    /// each as the JSON type the answerer reads.
-    fn assert_fits_the_wire<T: Serialize>(types: &serde_json_lenient::Value, ty: &str, sent: &T) {
-        let full = types[ty]["full"]
-            .as_object()
-            .unwrap_or_else(|| panic!("the wire snapshot has no {ty}"));
-        let required = types[ty]["minimal"].as_object().unwrap_or(full);
-        let sent = serde_json_lenient::to_value(sent).expect("the line serializes");
-        let sent = sent.as_object().expect("a channel line is a JSON object");
-        for field in required.keys() {
-            assert!(
-                sent.contains_key(field),
-                "this daemon's {ty} leaves out `{field}`, which the answerer requires"
-            );
-        }
-        for (field, value) in sent {
-            let pinned = full.get(field).unwrap_or_else(|| {
-                panic!(
-                    "this daemon's {ty} sends `{field}`, which the wire snapshot does not \
-                     have. Add the field to the VM host daemon's {ty} in \
-                     crates/minvmd/src/net/answerer.rs; its snapshot test says what to do next."
-                )
-            });
-            assert_eq!(
-                std::mem::discriminant(value),
-                std::mem::discriminant(pinned),
-                "this daemon's {ty} sends `{field}` as another JSON type than the wire's"
-            );
-        }
+    fn json<T: Serialize>(line: &T) -> serde_json_lenient::Value {
+        serde_json_lenient::to_value(line).expect("the line serializes")
     }
 
     #[test]
-    fn channel_lines_fit_the_wire_snapshot() {
+    fn box_name_messages_match_the_kept_bytes() {
         let snapshot: serde_json_lenient::Value =
             serde_json_lenient::from_str(WIRE_SNAPSHOT).expect("the snapshot is JSON");
         assert_eq!(
@@ -3983,46 +3914,48 @@ mod tests {
         );
         let types = &snapshot["types"];
 
-        let row = RegisteredRow {
-            name: "web.min.internal".to_string(),
-            address: Some(Ipv4Addr::new(127, 0, 64, 9)),
-            live: true,
+        let hello = Hello {
+            node: "/var/lib/minimal#default".to_string(),
+            version: CHANNEL_PROTOCOL_VERSION,
         };
-        assert_fits_the_wire(
-            types,
-            "Hello",
-            &Hello {
-                node: "/var/lib/minimal#native".to_string(),
-                version: CHANNEL_PROTOCOL_VERSION,
-            },
+        assert_eq!(json(&hello), types["Hello"]["full"]);
+
+        // The rows this daemon publishes never set the VM-only flags, so a row it sends is the
+        // kept full row without them, and a bare row is the kept minimal row.
+        let row = |name: &str, address: Option<Ipv4Addr>, live: bool| RegisteredRow {
+            name: name.to_string(),
+            address,
+            live,
+            address_only: false,
+            node_address: false,
+        };
+        let mut full_row = types["RegisteredRow"]["full"].clone();
+        let full_fields = full_row.as_object_mut().expect("a row is a JSON object");
+        full_fields.remove("address_only");
+        full_fields.remove("node_address");
+        assert_eq!(
+            json(&row(
+                "web.min.internal",
+                Some(Ipv4Addr::new(127, 0, 64, 9)),
+                true
+            )),
+            full_row
         );
-        assert_fits_the_wire(types, "RegisteredRow", &row);
-        assert_fits_the_wire(types, "PublishRequest", &PublishRequest { rows: vec![row] });
+        assert_eq!(
+            json(&row("web.min.internal", None, false)),
+            types["RegisteredRow"]["minimal"]
+        );
 
         for form in ["full", "minimal"] {
             let pinned = &types["RegistrationReply"][form];
             let reply: RegistrationReply = serde_json_lenient::from_value(pinned.clone())
                 .unwrap_or_else(|error| panic!("the {form} reply does not parse: {error}"));
-            assert_eq!(pinned["ok"], reply.ok);
-            assert_eq!(pinned["error"].as_str(), reply.error.as_deref());
-            assert_eq!(pinned["holder"].as_str(), reply.holder.as_deref());
-            let refused: Vec<RefusedRow> = match pinned.get("refused") {
-                Some(rows) => {
-                    serde_json_lenient::from_value(rows.clone()).expect("the refused rows parse")
-                }
-                None => Vec::new(),
-            };
-            assert_eq!(refused, reply.refused);
-            assert_fits_the_wire(types, "RegistrationReply", &reply);
+            assert_eq!(&json(&reply), pinned, "the {form} reply changes when read");
         }
-        assert_fits_the_wire(
-            types,
-            "RefusedRow",
-            &RefusedRow {
-                name: "web.min.internal".to_string(),
-                reason: "another node holds the name".to_string(),
-            },
-        );
+        let refused: RefusedRow =
+            serde_json_lenient::from_value(types["RefusedRow"]["full"].clone())
+                .expect("the refused row parses");
+        assert_eq!(json(&refused), types["RefusedRow"]["full"]);
     }
 }
 
@@ -4124,12 +4057,7 @@ pub(crate) mod stand_in {
                                     );
                                     let _ = write_line(
                                         &mut stream,
-                                        &RegistrationReply {
-                                            ok: true,
-                                            error: None,
-                                            refused: Vec::new(),
-                                            holder: Some(SERVICE_HOLDER.to_string()),
-                                        },
+                                        &RegistrationReply::hello(SERVICE_HOLDER),
                                     )
                                     .await;
                                     continue;
@@ -4148,12 +4076,7 @@ pub(crate) mod stand_in {
                                 }
                                 let _ = write_line(
                                     &mut stream,
-                                    &RegistrationReply {
-                                        ok: true,
-                                        error: None,
-                                        refused: Vec::new(),
-                                        holder: None,
-                                    },
+                                    &RegistrationReply::published(Vec::new()),
                                 )
                                 .await;
                             }
