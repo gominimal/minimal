@@ -2566,11 +2566,13 @@ struct KeptMessage {
     changed_since_0_8: Option<ChangedSince08>,
 }
 
-/// The merged spec that changed a message's encoding after release 0.8.0,
-/// the field it moved, and the encoding 0.8.0 gave the same message.
+/// The spec and the requirement in it that accept a change to a message's
+/// encoding after release 0.8.0, the field that moved, and the encoding
+/// 0.8.0 gave the same message.
 #[derive(Deserialize)]
 struct ChangedSince08 {
     spec: String,
+    requirement: String,
     field: String,
     encoding_0_8: String,
 }
@@ -2582,8 +2584,8 @@ struct KeptMessages {
 
 /// Each message decodes from its kept encoding and encodes to the same
 /// bytes, and each message the table lists has a kept encoding. An
-/// encoding that differs from release 0.8.0 names the spec that changed it
-/// and the field that moved, and today's types refuse the 0.8.0 encoding.
+/// encoding that differs from release 0.8.0 names a requirement whose text
+/// names the field that moved, and today's types refuse the 0.8.0 encoding.
 #[test]
 fn message_encodings_are_unchanged() {
     let kept: KeptMessages =
@@ -2602,10 +2604,23 @@ fn message_encodings_are_unchanged() {
         let encoded = reencode(&kept.encoding).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!(encoded, kept.encoding, "{what}: the encoding moved");
         if let Some(changed) = &kept.changed_since_0_8 {
+            let spec = std::fs::read_to_string(repo_root.join(&changed.spec))
+                .unwrap_or_else(|e| panic!("{what}: cannot read the spec {}: {e}", changed.spec));
+            let bullet = format!("- **{}** ", changed.requirement);
+            let requirement = spec
+                .lines()
+                .find(|line| line.starts_with(&bullet))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{what}: the requirement {} is not in {}",
+                        changed.requirement, changed.spec
+                    )
+                });
             assert!(
-                repo_root.join(&changed.spec).is_file(),
-                "{what}: the spec {} is not in this repository",
-                changed.spec
+                requirement.contains(&format!("`{}`", changed.field)),
+                "{what}: the requirement {} does not name the field {}",
+                changed.requirement,
+                changed.field
             );
             assert_ne!(
                 changed.encoding_0_8, kept.encoding,

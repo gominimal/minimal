@@ -1,5 +1,5 @@
 {
-  "about": "Each message min and minimald exchange, as this build encodes it. An entry whose encoding differs from the encoding of release 0.8.0 names the merged spec that changed it and keeps the 0.8.0 encoding.",
+  "about": "Each message min and minimald exchange, as this build encodes it. An entry whose encoding differs from the encoding of release 0.8.0 names the spec and the requirement in it that accept the change, and keeps the 0.8.0 encoding.",
   "messages": [
     {
       "subsystem": "minimald-v1-GetVersion",
@@ -81,7 +81,8 @@
       "message": "request",
       "encoding": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"contribution\":{\"env_vars\":[],\"attachments\":[],\"lifecycle_hooks\":[{\"hook\":{\"description\":\"install deps\",\"on_activate\":{\"kind\":\"inline\",\"body\":\"npm ci\",\"timeout_secs\":300}},\"source\":{\"kind\":\"project\",\"path\":\"/home/alice/proj\"}}],\"requested_packages\":[],\"orientation\":{\"loadouts_display\":\"base\"}}}",
       "changed_since_0_8": {
-        "spec": "docs/specs/32-spec-cedar-user-policy/32-spec-cedar-user-policy.md",
+        "spec": "docs/specs/34-spec-one-rule-one-place/34-spec-one-rule-one-place.md",
+        "requirement": "ORP-037",
         "field": "attachments",
         "encoding_0_8": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"contribution\":{\"env_vars\":[],\"patches\":[],\"lifecycle_hooks\":[{\"hook\":{\"description\":\"install deps\",\"on_activate\":{\"kind\":\"inline\",\"body\":\"npm ci\",\"timeout_secs\":300}},\"source\":{\"kind\":\"project\",\"path\":\"/home/alice/proj\"}}],\"requested_packages\":[],\"orientation\":{\"loadouts_display\":\"base\"}}}"
       }
@@ -96,7 +97,8 @@
       "message": "response",
       "encoding": "{\"kind\":\"pending\",\"response\":{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"attachments\":[],\"lifecycle_hooks\":[]}}",
       "changed_since_0_8": {
-        "spec": "docs/specs/32-spec-cedar-user-policy/32-spec-cedar-user-policy.md",
+        "spec": "docs/specs/34-spec-one-rule-one-place/34-spec-one-rule-one-place.md",
+        "requirement": "ORP-037",
         "field": "attachments",
         "encoding_0_8": "{\"kind\":\"pending\",\"response\":{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"patches\":[],\"lifecycle_hooks\":[]}}"
       }
@@ -311,7 +313,8 @@
       "message": "request",
       "encoding": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"attachments\":[],\"lifecycle_hooks\":[]}",
       "changed_since_0_8": {
-        "spec": "docs/specs/32-spec-cedar-user-policy/32-spec-cedar-user-policy.md",
+        "spec": "docs/specs/34-spec-one-rule-one-place/34-spec-one-rule-one-place.md",
+        "requirement": "ORP-037",
         "field": "attachments",
         "encoding_0_8": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"patches\":[],\"lifecycle_hooks\":[]}"
       }
