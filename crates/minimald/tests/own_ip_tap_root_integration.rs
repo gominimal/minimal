@@ -1,10 +1,7 @@
-//! Proof that the sandbox layer builds an own-IP tap where a plan asks for one:
-//! a [`sandbox::NetPlan`] with tap parameters, `new_container` from it, a real
-//! spawn, and [`sandbox::Spawned::from_child`] handing the descriptor out — how
-//! a native (DM2) own-IP PTask gets its tap, rootless. No switch is attached.
+//! The sandbox layer builds an own-IP tap where a [`sandbox::NetPlan`] asks for one, and
+//! [`sandbox::Spawned::from_child`] hands the descriptor out. No switch is attached.
 //!
-//! `#[ignore]`, and early-returns unless `MINIMALD_NETNS_TEST` is set; the
-//! native lane's `minimald-root-integration` job discovers it by suffix. Locally:
+//! `#[ignore]`, and early-returns unless `MINIMALD_NETNS_TEST` is set. Locally:
 //! `MINIMALD_NETNS_TEST=1 cargo test -p minimald --test own_ip_tap_root_integration -- --include-ignored`
 #![cfg(target_os = "linux")]
 
@@ -15,8 +12,8 @@ use minimald::net::{DEFAULT_MTU, SwitchSubnet};
 use sandbox::config::{Config, SandboxMapped};
 use sandbox::{NetPlan, Spawned, TapSpec};
 
-/// `/bin/true` and the libraries `ldd` says it loads, at their own paths, plus
-/// the `usr/lib` the sandbox layer's `lib64` symlink expects.
+/// `/bin/true` and the libraries `ldd` says it loads, plus the `usr/lib` the sandbox layer's
+/// `lib64` symlink expects.
 fn minimal_rootfs(dir: &Path) {
     std::fs::create_dir_all(dir.join("usr").join("lib")).unwrap();
     let ldd = std::process::Command::new("ldd")
@@ -35,8 +32,6 @@ fn minimal_rootfs(dir: &Path) {
     }
 }
 
-/// The plan a native own-IP PTask is built from: the switch subnet's first
-/// PTask address, its netmask and gateway, and the relay's MTU.
 fn own_ip_plan() -> NetPlan {
     let subnet = SwitchSubnet::default();
     NetPlan::isolated_with_tap(TapSpec {

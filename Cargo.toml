@@ -1,5 +1,13 @@
 [workspace]
 members = [
+    "crates/boxplan-model",
+    "crates/boxplan-probe",
+    "crates/fv-model",
+    "crates/fv-explore",
+    "crates/fv-cert",
+    "crates/fv-certfile",
+    "crates/fv-recheck",
+    "crates/fv-boxplan",
     "crates/args",
     "crates/bep",
     "crates/async-dialog",
@@ -31,6 +39,7 @@ members = [
     "crates/remote-proto",
     "crates/sandbox",
     "crates/boxes",
+    "crates/boxplan",
     "crates/stdlib",
     "crates/switch",
     "crates/version",
@@ -291,6 +300,7 @@ orchestrator = { path = "crates/orchestrator" }
 paths = { path = "crates/paths" }
 remote-proto = { path = "crates/remote-proto" }
 remote-client = { path = "crates/remote-client" }
+boxplan = { path = "crates/boxplan" }
 sandbox = { path = "crates/sandbox" }
 boxes = { path = "crates/boxes" }
 switch = { path = "crates/switch" }
