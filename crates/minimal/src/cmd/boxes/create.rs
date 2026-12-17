@@ -13757,16 +13757,25 @@ mod tests {
             b"[defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n\n\
               [sessions.default.network]\negress_allow_dns = [\"b.example\"]\n",
             None,
-        )
-        .expect("the file loads");
-        assert_eq!(
-            layered.hints.len(),
-            1,
-            "the flat legacy key gives one hint: {:?}",
-            layered.hints
         );
-        let layered = layered.policy.expect("egress is declared");
-        assert_eq!(layered.allow_dns_hosts, Some(vec!["b.example".to_owned()]));
+        if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+            let err = layered.expect_err("the flat legacy key is refused");
+            assert!(
+                err.to_string()
+                    .contains("this release no longer reads `egress_allow_dns` under [network]"),
+                "{err}"
+            );
+        } else {
+            let layered = layered.expect("the file loads");
+            assert_eq!(
+                layered.hints.len(),
+                1,
+                "the flat legacy key gives one hint: {:?}",
+                layered.hints
+            );
+            let layered = layered.policy.expect("egress is declared");
+            assert_eq!(layered.allow_dns_hosts, Some(vec!["b.example".to_owned()]));
+        }
 
         let only_dev = project_egress_from(
             b"[sessions.dev.network.egress]\nallow_dns_hosts = [\"dev.example\"]\n",

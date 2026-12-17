@@ -3106,7 +3106,8 @@ mod tests {
 
     /// A more specific `mode` spelled `no-net` clears the `ingress` of an
     /// earlier layer as `none` does, so that ingress does not refuse the
-    /// run. An `ingress` with no such mode still does.
+    /// run, until the release that refuses `no-net`. An `ingress` with no
+    /// such mode still refuses.
     #[test]
     fn task_legacy_no_net_mode_clears_inherited_ingress() {
         let (_dir, project) = project_with(
@@ -3114,10 +3115,15 @@ mod tests {
              [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"no-net\"\n\n\
              [tasks.online]\nexec = 'true'\n",
         );
-        let offline = box_network(&project, "offline", None, &crate::EgressArgs::default())
-            .expect("no-net clears the inherited ingress");
-        assert_eq!(offline.mode, boxes::NetworkMode::NoNet);
-        assert_eq!(offline.policy.ingress, None);
+        let offline = box_network(&project, "offline", None, &crate::EgressArgs::default());
+        if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+            let err = offline.expect_err("the legacy spelling is refused");
+            assert!(err.to_string().contains("`mode = \"no-net\"`"), "{err}");
+        } else {
+            let offline = offline.expect("no-net clears the inherited ingress");
+            assert_eq!(offline.mode, boxes::NetworkMode::NoNet);
+            assert_eq!(offline.policy.ingress, None);
+        }
         let online = box_network(&project, "online", None, &crate::EgressArgs::default())
             .expect("the run takes the inherited ingress");
         assert_eq!(
@@ -3160,14 +3166,20 @@ mod tests {
         assert_eq!(net.mode_layer, None);
 
         // A legacy spelling in `[defaults.task]` reads as the current mode,
-        // with its hint.
+        // with its hint, until the release that refuses it.
         let (_dir, defaults) = project_with(
             "[defaults.task.network]\nmode = \"own-ip\"\n\n[tasks.lint]\nexec = 'true'\n",
         );
-        let net = box_network(&defaults, "lint", None, &crate::EgressArgs::default()).unwrap();
-        assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
-        assert_eq!(net.mode_layer.as_deref(), Some("[defaults.task]"));
-        assert_eq!(net.hints.len(), 1, "{:?}", net.hints);
+        let net = box_network(&defaults, "lint", None, &crate::EgressArgs::default());
+        if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+            let err = net.expect_err("the legacy spelling is refused");
+            assert!(err.to_string().contains("`mode = \"own-ip\"`"), "{err}");
+        } else {
+            let net = net.unwrap();
+            assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
+            assert_eq!(net.mode_layer.as_deref(), Some("[defaults.task]"));
+            assert_eq!(net.hints.len(), 1, "{:?}", net.hints);
+        }
 
         // On a host that runs boxes in a VM, a run with no written name
         // refuses the file's own_ip, and names its own command.
@@ -3713,7 +3725,7 @@ mod tests {
             "[defaults.session.network]\nquic443 = \"block\"\n\n\
              [tasks.build]\nexec = 'true'\n\n\
              [tasks.build.network]\nmode = \"own_ip\"\n\
-             egress_allow_dns = [\"build.example\"]\n\n\
+             egress = { allow_dns_hosts = [\"build.example\"] }\n\n\
              [tasks.lint]\nexec = 'true'\n",
         );
         let net = box_network(&applied, "build", None, &crate::EgressArgs::default())

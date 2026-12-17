@@ -2638,7 +2638,7 @@ mod tests {
         }
 
         let mut lint = expand_in(file, "lint").expect("a flat egress key is accepted");
-        crate::network::canonicalize(&mut lint.spec).expect("canonicalises");
+        crate::network::canonicalize_at(&mut lint.spec, "0.8.0").expect("canonicalises");
         let net = lint.spec["network"].as_table().expect("a table");
         assert!(!net.contains_key("egress_allow_dns"), "{net:?}");
         assert_eq!(
