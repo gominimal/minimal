@@ -1134,6 +1134,10 @@ pub(crate) mod linux {
         /// beside it, the reading minimald's `table_marker_present` makes. A marker without its
         /// record is a step that did not finish.
         pub(crate) table_present: bool,
+        /// The table records [`RULES_VERSION`] beside its marker. A table with no record, or
+        /// another one, was loaded by an older step and lacks the box network rules this one
+        /// renders.
+        pub(crate) rules_current: bool,
         /// The mask in that record, when the table is present. The step's block passes it on when
         /// `--ct-mark-mask` does not name one, so a refresh and the boot unit keep the operator's
         /// earlier choice.
@@ -1202,6 +1206,7 @@ pub(crate) mod linux {
             .requested_mask
             .is_none_or(|mask| Some(mask) == facts.recorded_mask);
         if facts.table_present
+            && facts.rules_current
             && mask_matches
             && facts.copy_current
             && facts.units_enabled != Some(false)
@@ -1304,6 +1309,13 @@ pub(crate) mod linux {
                              machine's address: the step that enforces it is not \
                              installed, or did not finish"
                                 .to_string()
+                        } else if !facts.rules_current {
+                            format!(
+                                "the box network rules on this machine are missing their \
+                                 {RULES_VERSION} version, so a box that shares this machine's \
+                                 address can still reach link-local and 100.64.0.0/10 \
+                                 addresses. Run min finalize-install to update them."
+                            )
                         } else if !mask_matches {
                             format!(
                                 "egress enforcement uses the connection-mark bits {}, and \
@@ -1542,6 +1554,16 @@ pub(crate) mod linux {
             mask = Some(bits);
         }
         mask
+    }
+
+    /// The version of the rules the step's script renders. Must match `RULES_VERSION` in
+    /// scripts/install-host-classifier.sh.
+    pub(crate) const RULES_VERSION: &str = "0.9";
+
+    /// Whether the table under `root` records [`RULES_VERSION`] beside its marker, as the step
+    /// writes it after its load succeeds.
+    pub(crate) fn rules_current(root: &std::path::Path) -> bool {
+        root.join(format!("rules-version-{RULES_VERSION}")).is_dir()
     }
 
     fn mask_hex(mask: Option<u32>) -> String {
@@ -1861,6 +1883,7 @@ pub(crate) mod linux {
         (
             ClassifierFacts {
                 table_present: recorded.is_some(),
+                rules_current: rules_current(root),
                 recorded_mask: recorded,
                 requested_mask: ct_mark_mask,
                 copy_current,
@@ -3370,6 +3393,7 @@ mod tests {
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
         let classifier = ClassifierFacts {
             table_present: true,
+            rules_current: true,
             recorded_mask: Some(0x3000_0000),
             requested_mask: None,
             copy_current: true,
@@ -3514,6 +3538,7 @@ mod tests {
         };
         let facts = ClassifierFacts {
             table_present: false,
+            rules_current: true,
             recorded_mask: None,
             requested_mask: None,
             copy_current: false,
@@ -3994,6 +4019,7 @@ mod tests {
         };
         let facts = ClassifierFacts {
             table_present: false,
+            rules_current: true,
             recorded_mask: None,
             requested_mask: None,
             copy_current: false,
@@ -4029,6 +4055,74 @@ mod tests {
     }
 
     #[test]
+    fn finalize_install_names_out_of_date_box_rules() {
+        use linux::{
+            Cgroup2Mount, ClassifierFacts, RULES_VERSION, classifier_item_over, rules_current,
+        };
+        let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
+        assert!(
+            !rules_current(tree.path()),
+            "a table with no version record is out of date"
+        );
+        std::fs::create_dir(tree.path().join("rules-version-0.8")).unwrap();
+        assert!(
+            !rules_current(tree.path()),
+            "a table with another version is out of date"
+        );
+        std::fs::create_dir(tree.path().join(format!("rules-version-{RULES_VERSION}"))).unwrap();
+        assert!(rules_current(tree.path()));
+
+        let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
+        let current = ClassifierFacts {
+            table_present: true,
+            rules_current: true,
+            recorded_mask: Some(0x3000_0000),
+            requested_mask: None,
+            copy_current: true,
+            units_enabled: Some(true),
+            other_owner: None,
+            root: false,
+            mount: Cgroup2Mount::Delegated,
+            unplaced_daemon: None,
+            placer_listening: Some(true),
+        };
+        assert_eq!(
+            classifier_item_over(&current, "alice", sock).state,
+            ItemState::Done
+        );
+        let older = classifier_item_over(
+            &ClassifierFacts {
+                rules_current: false,
+                ..current
+            },
+            "alice",
+            sock,
+        );
+        assert_eq!(older.state, ItemState::Missing, "{older:?}");
+        let fresh = classifier_item_over(
+            &ClassifierFacts {
+                table_present: false,
+                ..current
+            },
+            "alice",
+            sock,
+        );
+        assert_eq!(
+            older.script, fresh.script,
+            "a new run of the step replaces the older table"
+        );
+        let show = Plan { items: vec![older] }.summary();
+        assert!(
+            show.contains("the box network rules on this machine are missing their 0.9 version"),
+            "{show}"
+        );
+        assert!(
+            show.contains("Run min finalize-install to update them."),
+            "{show}"
+        );
+    }
+
+    #[test]
     fn classifier_item_table() {
         use linux::{Cgroup2Mount, ClassifierFacts, cgroup2_mount_from, classifier_item_over};
         assert_eq!(
@@ -4052,6 +4146,7 @@ mod tests {
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
         let installed = ClassifierFacts {
             table_present: true,
+            rules_current: true,
             recorded_mask: Some(0x3000_0000),
             requested_mask: None,
             copy_current: true,
@@ -4294,6 +4389,7 @@ mod tests {
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
         let installed = ClassifierFacts {
             table_present: true,
+            rules_current: true,
             recorded_mask: Some(0x0c00_0000),
             requested_mask: None,
             copy_current: true,
@@ -4369,6 +4465,7 @@ mod tests {
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
         let installed = ClassifierFacts {
             table_present: true,
+            rules_current: true,
             recorded_mask: Some(0x3000_0000),
             requested_mask: None,
             copy_current: true,
@@ -4608,6 +4705,7 @@ mod tests {
         );
         let facts = ClassifierFacts {
             table_present: false,
+            rules_current: true,
             recorded_mask: None,
             requested_mask: None,
             copy_current: false,
@@ -4643,6 +4741,7 @@ mod tests {
         let item = classifier_item_over(
             &ClassifierFacts {
                 table_present: false,
+                rules_current: true,
                 recorded_mask: None,
                 requested_mask: None,
                 copy_current: false,
@@ -4853,6 +4952,7 @@ mod tests {
             let item = classifier_item_over(
                 &ClassifierFacts {
                     table_present: false,
+                    rules_current: true,
                     recorded_mask: None,
                     requested_mask: None,
                     copy_current: false,
