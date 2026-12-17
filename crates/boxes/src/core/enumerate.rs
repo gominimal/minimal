@@ -554,12 +554,12 @@ mod tests {
     // Symlink loops, dangling links and unreadable directories
     // =================================================================
 
-    fn walked_glob(root: &Utf8PathBuf, follow_symlinks: bool) -> ExpandedProvenancedPatch {
-        use crate::core::primitives::{FileSet, PatchDest};
+    fn walked_glob(root: &Utf8PathBuf, follow_symlinks: bool) -> ExpandedProvenancedAttachment {
+        use crate::core::primitives::{AttachmentDest, FileSet};
         use crate::core::source::Source;
-        ExpandedProvenancedPatch {
+        ExpandedProvenancedAttachment {
             source: FileSet::try_new(format!("{}/**/*", root.as_str())).unwrap(),
-            dest: PatchDest::try_new("dest").unwrap(),
+            dest: AttachmentDest::try_new("dest").unwrap(),
             provenance: Source::UserLoadout {
                 name: "walked".to_string(),
             },
@@ -578,11 +578,11 @@ mod tests {
         std::fs::write(root.join("a/f.txt").as_std_path(), "x").unwrap();
         std::os::unix::fs::symlink("..", root.join("a/back").as_std_path()).unwrap();
 
-        let files = enumerate_patch_files(vec![walked_glob(&root, false)]).unwrap();
+        let files = enumerate_attachment_files(vec![walked_glob(&root, false)]).unwrap();
         assert_eq!(files.len(), 1, "unfollowed, the loop is one link");
 
-        let Err(ComposeError::PatchWalk { sources }) =
-            enumerate_patch_files(vec![walked_glob(&root, true)])
+        let Err(ComposeError::AttachmentWalk { sources }) =
+            enumerate_attachment_files(vec![walked_glob(&root, true)])
         else {
             panic!("a followed loop must fail the patch");
         };
@@ -606,7 +606,7 @@ mod tests {
         std::os::unix::fs::symlink("missing", root.join("gone.txt").as_std_path()).unwrap();
 
         for follow in [false, true] {
-            let files = enumerate_patch_files(vec![walked_glob(&root, follow)]).unwrap();
+            let files = enumerate_attachment_files(vec![walked_glob(&root, follow)]).unwrap();
             let dests: Vec<_> = files.iter().map(|f| f.dest.as_str().to_owned()).collect();
             assert_eq!(dests, ["dest/real.txt"], "follow_symlinks = {follow}");
         }
@@ -626,13 +626,13 @@ mod tests {
         std::fs::set_permissions(locked.as_std_path(), std::fs::Permissions::from_mode(0o000))
             .unwrap();
         let privileged = std::fs::read_dir(locked.as_std_path()).is_ok();
-        let result = enumerate_patch_files(vec![walked_glob(&root, false)]);
+        let result = enumerate_attachment_files(vec![walked_glob(&root, false)]);
         std::fs::set_permissions(locked.as_std_path(), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         if privileged {
             return;
         }
-        let Err(ComposeError::PatchWalk { sources }) = result else {
+        let Err(ComposeError::AttachmentWalk { sources }) = result else {
             panic!("an unreadable directory must fail the patch");
         };
         assert_eq!(sources.len(), 1, "{sources:?}");

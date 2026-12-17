@@ -1125,7 +1125,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         let privileged = std::fs::read_dir(&locked).is_ok();
         let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/**/*.pem\"]\n");
-        let judged = gate(&t, &dir_patch(&home), &policy(&rules));
+        let judged = gate(&t, &dir_attachment(&home), &policy(&rules));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         if privileged {
             return;
