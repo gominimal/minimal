@@ -2710,6 +2710,11 @@ enum ManagerMessage {
         BoxId,
         Responder<Option<(boxes::Record, boxes::store::DiskBox)>>,
     ),
+    /// The directory of the box `id`, read through the store, for a
+    /// reader of its log or events. `None` for an id no record names, and
+    /// for a box being torn down, as to [`GetRecord`](Self::GetRecord).
+    /// It never starts an actor.
+    BoxDir(BoxId, Responder<Option<boxes::store::BoxDir>>),
     GetBox(BoxKeyPredicate, Responder<Option<BoxHandle>>),
     /// The handle of the box's live actor, if it has one. Read-only
     /// against the `running` map: unlike [`GetBox`](Self::GetBox)
@@ -2795,6 +2800,7 @@ impl ManagerMessage {
             Self::GetRecord(..) => "GetRecord",
             Self::EventsSource(..) => "EventsSource",
             Self::EndedSource(..) => "EndedSource",
+            Self::BoxDir(..) => "BoxDir",
             Self::GetBox(..) => "GetSession",
             #[cfg(target_os = "linux")]
             Self::GetRunning(..) => "GetRunning",
@@ -6133,6 +6139,20 @@ impl BoxManager {
                 })
                 .await;
             }
+            ManagerMessage::BoxDir(id, r) => {
+                let tearing_down = self
+                    .tearing_down
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&id);
+                r.handle(async {
+                    if tearing_down {
+                        return Ok::<_, BoxManagerError>(None);
+                    }
+                    self.store.box_dir(id).await
+                })
+                .await;
+            }
             #[cfg(target_os = "linux")]
             ManagerMessage::ResumeActive(r) => {
                 r.handle(self.resume_active_boxes()).await;
@@ -7677,6 +7697,23 @@ impl BoxEventsReader {
 }
 
 impl BoxManagerHandle {
+    /// The directory of the box `id`, read through the box store, for a
+    /// reader of the box's log or events. `None` when no record names `id`
+    /// and when the box is being torn down. It never starts an actor.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error if the store cannot read the box's record.
+    pub(crate) async fn box_dir(
+        &self,
+        id: BoxId,
+    ) -> Result<Option<boxes::store::BoxDir>, BoxManagerError> {
+        let (send, recv) = Responder::channel();
+        // Ignore send errors - the recv will also fail.
+        let _ = self.sender.send(ManagerMessage::BoxDir(id, send)).await;
+        recv.await.expect("corresponding sessions manager is dead")
+    }
+
     /// Opens a read of the events of the box `id` (BOX-162).
     ///
     /// # Errors

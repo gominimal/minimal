@@ -397,6 +397,14 @@ pub(crate) async fn handle_exec(
                 trace_env.clone(),
             );
             let drop_env = minimald_rpc::taskenv::drops_from_channel_env(&config.env_vars);
+            let record = match box_handle.record_handle().instrument(span.clone()).await {
+                Ok(record) => record,
+                Err(e) => {
+                    tracing::warn!(session_id = %box_id, error = %e, "execution request rejected: the box is gone");
+                    answer_box_removed(session, id, channel)?;
+                    return Ok(());
+                }
+            };
             let span = span.clone();
             session.channel_success(id)?;
             spawn(tracing::Instrument::instrument(
@@ -411,6 +419,7 @@ pub(crate) async fn handle_exec(
                             env: task_env,
                             drop_env,
                             cwd,
+                            record,
                         },
                     };
                     exec_task.run(channel).await;
