@@ -2061,8 +2061,11 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         if let Some(gate) = self.program_gate.take() {
                             gate.release();
                         }
-                        // A run takes the entrypoint's streams after the
-                        // launch returns: its hold counts from here.
+                        // A task run takes the entrypoint's streams after
+                        // the launch returns. Its launch said so before this
+                        // release, so its hold counts from that word, and the
+                        // release does not shorten it. For a launch that said
+                        // nothing, the hold counts from here.
                         self.answer_release(s);
                     }
                     Message::GetScreen(s) => {

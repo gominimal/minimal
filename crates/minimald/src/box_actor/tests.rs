@@ -16151,7 +16151,7 @@ async fn a_task_run_of_an_entrypoint_that_ends_at_once_returns_its_output() {
     assert_eq!(String::from_utf8_lossy(&outcome.stderr), "fast-err\n");
 }
 
-// T43: the launch of a task run writes the box's records after it releases
+// The launch of a task run writes the box's records after it releases
 // the program and before the run takes the streams. On a loaded machine
 // those writes can take longer than the hold that counts from the release.
 // The launch's word that its run comes holds the output until the run
@@ -16183,7 +16183,7 @@ async fn a_task_run_whose_launch_writes_slowly_still_returns_the_output() {
     assert_eq!(String::from_utf8_lossy(&outcome.stderr), "slow-err\n");
 }
 
-// T43: the actor of a task run's launch, or the host's loop, can run late
+// The actor of a task run's launch, or the host's loop, can run late
 // right after the program's release on a loaded machine, longer than the
 // hold that a release starts. The launch says that its run comes before
 // the release, so a fast entrypoint still hands the run its output and its

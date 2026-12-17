@@ -9183,7 +9183,7 @@ async fn a_host_whose_run_never_comes_lets_go_at_the_run_bound() {
     );
 }
 
-/// T43: the launch of a task run says its run comes before it releases the
+/// The launch of a task run says its run comes before it releases the
 /// program. The release then does not shorten the hold to
 /// [`pipes::FIRST_RELAY_WAIT`]: the run that takes the streams after that
 /// wait still gets every byte and the exit code.
@@ -9238,7 +9238,7 @@ async fn a_release_after_the_run_s_ask_keeps_the_hold_for_the_run() {
     assert_eq!(exit.code, 5, "the entrypoint's own exit code");
 }
 
-/// T43: a kill that ends the hold of an ended entrypoint's output is a
+/// A kill that ends the hold of an ended entrypoint's output is a
 /// requested end. The line that says the host ends before any run took the
 /// streams says so, and does not read as an output a run lost on its own.
 #[tokio::test(start_paused = true)]
