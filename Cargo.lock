@@ -671,6 +671,7 @@ dependencies = [
 name = "boxlaunch"
 version = "0.0.1"
 dependencies = [
+ "boxinit",
  "boxlaunch",
  "boxplan",
  "libc",

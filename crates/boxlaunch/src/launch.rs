@@ -21,7 +21,7 @@ use boxplan::status::{Event, Launch, RECORD_LEN, Stage};
 
 use crate::EventSink;
 use crate::binds::{Source, send_binds};
-use crate::child::{ChildPlan, Faults};
+use crate::child::{ChildPlan, Faults, Init};
 use crate::inherit::{Limit, Shed};
 use crate::join::{RawJoin, namespaces_of_the_box, ptrace_is_scoped};
 use crate::net::{Network, receive_tap};
@@ -683,11 +683,17 @@ fn start(
         // say: the box user for a self-mapped box, the namespace's root for
         // a box with a range, whose supervisor becomes that root first.
         drop_steps: drop_plan(begins),
-        init: (spec.under_init && join.is_none()).then(|| {
-            spec.init_report
-                .as_ref()
-                .map_or(std::ptr::null(), |report| report.as_ptr())
-        }),
+        init: if spec.under_init && join.is_none() {
+            Some(Init {
+                report: spec
+                    .init_report
+                    .as_ref()
+                    .map_or(std::ptr::null(), |report| report.as_ptr()),
+                image: boxinit::image().map_err(io::Error::other)?,
+            })
+        } else {
+            None
+        },
         becomes_root: matches!(begins, StartsAs::NamespaceRoot),
         forbidden: spec.confinement.forbidden.as_ptr(),
         forbidden_len: spec.confinement.forbidden.len(),

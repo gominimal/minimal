@@ -68,6 +68,16 @@ pub(crate) struct Faults {
     pub(crate) keep_terminal: bool,
 }
 
+/// What a launch that becomes its program's init is given.
+#[derive(Clone, Copy)]
+pub(crate) struct Init {
+    /// Where the init reports the signal that ended its program, a path
+    /// inside the box's root, or null for an init with no report.
+    pub(crate) report: *const libc::c_char,
+    /// The init's program, which this machine was seen to run.
+    pub(crate) image: &'static boxinit::Image,
+}
+
 /// Everything the two processes need, built by the daemon before the clone.
 pub(crate) struct ChildPlan {
     /// The status pipe's write end.
@@ -107,11 +117,9 @@ pub(crate) struct ChildPlan {
     /// The steps of the credential drop, in the kernel's order
     /// ([`boxplan::creds::drop_plan`]). The last is the exec.
     pub(crate) drop_steps: &'static [DropStep],
-    /// For a launch that stays in the box as its program's init: where the
-    /// init reports the signal that ended its program, a path inside the
-    /// box's root, or null for an init with no report. Each step of such a
+    /// For a launch that becomes its program's init. Each step of such a
     /// launch is what [`boxplan::creds::under_init`] gives for it.
-    pub(crate) init: Option<*const libc::c_char>,
+    pub(crate) init: Option<Init>,
     /// The capabilities no box may hold, dropped from the bounding set.
     pub(crate) forbidden: *const u32,
     /// How many of them there are.
