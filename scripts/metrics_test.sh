@@ -31,6 +31,7 @@ layers="$here/metrics/layers.py"
 schema="$here/metrics/schema.py"
 prune="$here/metrics/prune.py"
 dashboard="$here/metrics/dashboard.py"
+parts="$here/metrics/parts.py"
 command -v python3 >/dev/null 2>&1 || { echo "python3 required" >&2; exit 1; }
 
 tmp="$(mktemp -d 2>/dev/null || mktemp -d -t minimal-metrics)"
@@ -1363,6 +1364,73 @@ PY
     grep -q 'changed crates not covered here: graph' "$tmp/strict-pinned.err" && ok "a pinned scope says which changed crate it leaves out" || bad "pinned: $(cat "$tmp/strict-pinned.err")"
 }
 
+named_parts_stay_outside_the_largest_cycle() {   # parts.py over a crate root with inline parts
+    local status=0 out
+    out="$(cd "$root" && python3 "$parts" --root scripts/metrics/testdata/parts/cycle.rs)" || status=$?
+    [ "$status" -eq 2 ] && ok "a named part in the largest cycle exits 2" || bad "cycle exit $status: $out"
+    grep -q '^parts: `net` (networking) is in the daemon'"'"'s largest import cycle, with 3 parts: `audit`, `net`, `server`$' <<<"$out" \
+        && ok "the networking part is named with the cycle" || bad "net not named: $out"
+    grep -q '^parts: `audit` (audit) is in the daemon' <<<"$out" && ok "the audit part is named" || bad "audit not named: $out"
+    grep -q '^  scripts/metrics/testdata/parts/cycle.rs:7: `net` imports `server`$' <<<"$out" \
+        && ok "an import in the cycle is shown with its file and line" || bad "no site: $out"
+    grep -q '`hooks` (hooks)' <<<"$out" && bad "an import from tests put hooks in the cycle" || ok "imports in tests make no cycle"
+    grep -q 'creates, runs or ends boxes' <<<"$out" && bad "a test-only or string import was counted: $out" || ok "imports in tests and strings are not counted"
+    # Without the imports from `net` and `audit` into the cycle, `server` imports them and nothing closes.
+    sed -e 's/use crate::server::Listener;/use crate::audit::Log as Listener;/' \
+        -e 's/super::net::route(&crate::server::Listener);//' "$data/parts/cycle.rs" > "$tmp/no-cycle.rs"
+    status=0
+    out="$(python3 "$parts" --rules "$root/metrics/parts.toml" --root "$tmp/no-cycle.rs")" || status=$?
+    [ "$status" -eq 0 ] && ok "a sample whose named parts are in no cycle exits 0" || bad "no-cycle exit $status: $out"
+}
+
+networking_imports_no_box_running_part() {   # parts.py over a crate whose parts are files
+    local crate="$tmp/parts-crate"
+    mkdir -p "$crate/net" "$crate/box_runtime"
+    cat > "$crate/lib.rs" <<'EOF'
+pub mod audit;
+pub mod box_actor;
+pub mod box_manager;
+pub mod box_runtime;
+pub mod build_boxes;
+pub mod env;
+pub mod hooks;
+pub mod net;
+EOF
+    for m in audit box_actor box_manager build_boxes env hooks; do : > "$crate/$m.rs"; done
+    printf 'pub mod pty;\n' > "$crate/box_runtime.rs"
+    printf 'pub struct Pty;\n' > "$crate/box_runtime/pty.rs"
+    cat > "$crate/net.rs" <<'EOF'
+mod proxy;
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+fn seed() {
+    crate::box_actor::start();
+}
+EOF
+    cat > "$crate/net/proxy.rs" <<'EOF'
+//! Forwards a box's connections.
+
+use crate::box_runtime::pty::Pty;
+
+pub fn forward(_: &Pty) {}
+EOF
+    printf 'use crate::box_manager::track;\n' > "$crate/net/tests.rs"
+    local status=0 out
+    out="$(cd "$tmp" && python3 "$parts" --rules "$root/metrics/parts.toml" --root parts-crate/lib.rs)" || status=$?
+    [ "$status" -eq 2 ] && ok "networking that imports a box part exits 2" || bad "forbidden exit $status: $out"
+    grep -q '^parts: `net` (networking) imports `box_runtime`, a part that creates, runs or ends boxes$' <<<"$out" \
+        && ok "the report names both parts" || bad "parts not named: $out"
+    grep -q '^  parts-crate/net/proxy.rs:3: `net` imports `box_runtime`$' <<<"$out" \
+        && ok "the import is shown with its file and line" || bad "no site: $out"
+    grep -q 'box_manager\|box_actor' <<<"$out" && bad "an import in tests was counted: $out" || ok "imports in tests are not counted"
+    printf 'pub fn forward() {}\n' > "$crate/net/proxy.rs"
+    status=0
+    out="$(cd "$tmp" && python3 "$parts" --rules "$root/metrics/parts.toml" --root parts-crate/lib.rs)" || status=$?
+    [ "$status" -eq 0 ] && ok "networking that imports no box part exits 0" || bad "clean exit $status: $out"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1412,6 +1480,8 @@ all_cases=(
     darwin_scope_lists_uncovered_crates_in_report
     gate_fits_probe_budget
     clippy_strict_unchanged
+    named_parts_stay_outside_the_largest_cycle
+    networking_imports_no_box_running_part
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")
