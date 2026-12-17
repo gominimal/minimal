@@ -40,6 +40,7 @@ members = [
     "crates/sandbox",
     "crates/boxes",
     "crates/boxplan",
+    "crates/boxtypes",
     "crates/stdlib",
     "crates/switch",
     "crates/user-policy",
@@ -307,6 +308,7 @@ remote-client = { path = "crates/remote-client" }
 boxplan = { path = "crates/boxplan" }
 sandbox = { path = "crates/sandbox" }
 boxes = { path = "crates/boxes" }
+boxtypes = { path = "crates/boxtypes" }
 switch = { path = "crates/switch" }
 user-policy = { path = "crates/user-policy" }
 version = { path = "crates/version" }
