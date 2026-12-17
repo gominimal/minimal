@@ -450,6 +450,7 @@ fn every_create_session_asserts_the_daemon_build() {
             "tests.rs::start_and_run_take_every_network_key_flag = asserts nothing",
             "tests.rs::start_attach_resume_end_to_end = asserts",
             "tests.rs::start_no_hooks_stores_no_hooks = asserts nothing",
+            "tests.rs::start_settings = asserts nothing",
             "tests.rs::task_create = asserts nothing",
             "tests.rs::vpn_network_names_without_a_spec_is_refused = asserts nothing",
         ]
