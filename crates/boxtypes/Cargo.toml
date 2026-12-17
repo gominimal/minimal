@@ -9,7 +9,9 @@ license.workspace = true
 
 [dependencies]
 client-config.workspace = true
+paths.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
