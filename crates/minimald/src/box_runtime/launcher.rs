@@ -364,8 +364,8 @@ impl LaunchSpec {
 }
 
 /// The refusal of a task box's launch whose task declares an attachment entry
-/// that is not under `~/` and that the box's record does not hold as approved
-/// (inbox#602). It prints as [`crate::task_attachments::launch_attachments`]
+/// that is not under `~/` and that the box's record does not hold as approved.
+/// It prints as [`crate::task_attachments::launch_attachments`]
 /// words it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskAttachmentRefused(pub(crate) String);
@@ -398,7 +398,7 @@ impl LaunchSpec {
     /// `approved` holds it: the entries the creating client judged against
     /// the user's policy
     /// ([`crate::task_attachments::launch_attachments`]). Any other such
-    /// entry is refused (inbox#602).
+    /// entry is refused.
     ///
     /// # Errors
     ///
