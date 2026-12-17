@@ -42,6 +42,7 @@ members = [
     "crates/boxplan",
     "crates/stdlib",
     "crates/switch",
+    "crates/user-policy",
     "crates/version",
     "crates/vmhost",
 ]
@@ -149,6 +150,7 @@ boringtun = { version = "0.7", default-features = false }
 bytes = "1.12" # keep in sync with reqwest
 bzip2 = "0.6"
 camino = { version = "1", features = ["serde1"] }
+cedar-policy = "4.16"
 clap = { version = "4.6", features = ["derive", "env", "string"] }
 clap_complete = { version = "4.6" }
 codespan-reporting = { version = "0.13", features = ["serialization"] } # Keep in sync with nickel-lang-core
@@ -184,6 +186,7 @@ jaq-all = "0.4.0"
 json-subscriber = "0.3"
 libc = "0.2"
 lzma-rs = "0.3"
+miette = "7"
 
 # From crates.io, not a git rev: the published nickel-lang-parser ships its
 # LALRPOP grammar pre-generated, while a git checkout regenerates it in the
@@ -305,6 +308,7 @@ boxplan = { path = "crates/boxplan" }
 sandbox = { path = "crates/sandbox" }
 boxes = { path = "crates/boxes" }
 switch = { path = "crates/switch" }
+user-policy = { path = "crates/user-policy" }
 version = { path = "crates/version" }
 vmhost = { path = "crates/vmhost" }
 

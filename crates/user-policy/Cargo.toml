@@ -1,0 +1,20 @@
+[package]
+name = "user-policy"
+description = "Reads the Cedar user policy file and checks it against the embedded schema."
+rust-version.workspace = true
+version = "0.0.1"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+cedar-policy.workspace = true
+miette.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
