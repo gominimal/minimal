@@ -666,6 +666,9 @@ enum BoxMessage {
     HoldUntil(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
 
+/// How a stop of the box ended, as its caller is answered.
+type StopResult = Result<boxes::core::record::StopEnding, std::io::Error>;
+
 /// Manages one box, from the moment its record is allocated: the create
 /// flow (compose → `Draft` → verdict → `Active`) runs as the
 /// [`BoxInner`] state machine, and the actor owns its record's writes
@@ -867,6 +870,9 @@ pub struct BoxActor {
     /// nothing: a launch could run an `until_complete` entrypoint a second
     /// time (BOX-038).
     exit_unsettled: bool,
+    /// The answer to the stop that ends this actor, sent once the manager
+    /// has been told to evict it.
+    stop_reply: Option<(oneshot::Sender<StopResult>, StopResult)>,
     /// Set by [`Self::end_on_failed_start`] once it set the record to
     /// `stopped`, for the `EnsureHost` arm to end the actor.
     start_failed_recorded: bool,
@@ -1004,6 +1010,7 @@ impl BoxActor {
             // No launch yet, so no loop to watch.
             entrypoint_watch: None,
             exit_unsettled: false,
+            stop_reply: None,
             start_failed_recorded: false,
             resume_in_flight: false,
             resume_attach_minted: false,
@@ -2535,10 +2542,16 @@ impl BoxActor {
         if matches!(teardown, Teardown::SelfInitiated) {
             let box_id = *self.record.id();
             let manager = self.manager.clone();
+            let stop_reply = self.stop_reply.take();
             // Close the mailbox first (see above), then notify the manager.
             drop(self);
             if let Some(manager) = manager.upgrade() {
                 manager.evict(box_id).await;
+            }
+            // After the eviction: the request a stop's caller sends next is
+            // not given the handle of this actor.
+            if let Some((reply, stopped)) = stop_reply {
+                let _ = reply.send(stopped);
             }
         }
     }
@@ -2987,7 +3000,7 @@ impl BoxActor {
                     // The stop wrote the kept timeout ending (BOX-037). The
                     // box is `exited`, and the manager answers from its
                     // record. No actor hosts an ended box (#2393).
-                    let _ = reply.send(stopped);
+                    self.stop_reply = Some((reply, stopped));
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
                 if stopped.is_err() {
@@ -2996,7 +3009,7 @@ impl BoxActor {
                     let _ = reply.send(stopped);
                     return ControlFlow::Continue(());
                 }
-                let _ = reply.send(stopped);
+                self.stop_reply = Some((reply, stopped));
                 // The actor ends with the box, and evicts itself: no actor
                 // hosts a stopped box (#2393).
                 return ControlFlow::Break(Teardown::SelfInitiated);
