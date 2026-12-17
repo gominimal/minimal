@@ -1,0 +1,11 @@
+[package]
+name = "fv-model"
+description = "What a protocol model is: a type with an initial state and one transition function, which every checker reads."
+version = "0.0.1"
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
