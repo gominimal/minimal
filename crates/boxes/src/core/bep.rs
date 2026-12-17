@@ -311,7 +311,7 @@ impl SecretGrant {
             && self.scopes.iter().any(|scope| scope.starts_with("github:"))
     }
 
-    /// The token this grant asks the proxy for (BEP-057): `None` for the
+    /// The token this grant asks the proxy for: `None` for the
     /// whole sign-in, or for a grant that is not a GitHub grant.
     ///
     /// # Errors
@@ -326,9 +326,7 @@ impl SecretGrant {
     }
 }
 
-/// A client configuration key that no longer has an effect. It accepted a
-/// whole-sign-in token for a grant that asked for some repositories, before
-/// the proxy narrowed tokens. A project file that sets it gets a warning.
+/// A client configuration key that has no effect. A project file that sets it gets a warning.
 pub const FULL_BREADTH_ACKNOWLEDGEMENT: &str = "acknowledge_full_breadth_unenrolled";
 
 /// A project's `[session.secrets]` table as a project file declares it.
@@ -623,7 +621,7 @@ pub enum BepRefusal {
         /// The minimal.toml table that holds the setting, as the text names it.
         table: String,
     },
-    /// BEP-057: a GitHub grant whose scopes are refused.
+    /// A GitHub grant whose scopes are refused.
     GitHubScopes {
         /// The grant's name.
         grant: String,
@@ -1120,7 +1118,7 @@ pub fn refusals(
         }
     }
 
-    // BEP-057: the proxy narrows a grant's token to what its scopes name,
+    // The proxy narrows a grant's token to what its scopes name,
     // so scopes it cannot narrow to are refused on every host.
     for (name, grant) in spec.secrets {
         if let Err(error) = grant.narrowing() {
@@ -2149,7 +2147,7 @@ mod tests {
     }
 
     proptest! {
-        /// BEP-057: on every host the refusal fires iff a GitHub grant's
+        /// On every host the refusal fires iff a GitHub grant's
         /// scopes are refused, once per such grant. It names the grant and
         /// the reason.
         #[test]

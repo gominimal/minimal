@@ -98,7 +98,7 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
                 .map(String::as_str)
                 .filter(|scope| scope.starts_with("github:"))
                 .collect();
-            // BEP-057: a grant whose scopes name repositories is minted
+            // A grant whose scopes name repositories is minted
             // `narrow`, and the row says what its token reaches. The check
             // above refused every grant whose scopes do not parse.
             let narrowing = grant.narrowing().ok().flatten();
@@ -2600,7 +2600,7 @@ mod tests {
         }
     }
 
-    /// BEP-057: a grant whose scopes name repositories renders `narrow`,
+    /// A grant whose scopes name repositories renders `narrow`,
     /// with the owner, repositories and permissions its token reaches. A
     /// scope outside the grammar is refused with exit 3, naming the grant.
     #[test]

@@ -1418,7 +1418,7 @@ pub fn mint_and_register(
             expiry,
             handle_id()?,
         );
-        // BEP-057: the narrowing is in the signed handle, so the proxy
+        // The narrowing is in the signed handle, so the proxy
         // reads it only from a handle that verifies.
         claims.github = narrowing;
         identifiers.push(claims.identifier());

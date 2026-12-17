@@ -1153,7 +1153,7 @@ fn put_picked_entry_with(
         },
         None,
     )?;
-    // BEP-113: the mint reads the GitHub reach of the spec the request
+    // The mint reads the GitHub reach of the spec the request
     // carries.
     let (github, github_narrowings) =
         crate::stamped_github_reach(request, (&checks.github_grants, &checks.github_narrowings))?;

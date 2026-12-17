@@ -2179,7 +2179,7 @@ pub enum GrantNotDelivered {
     },
     /// The spec the create sends gives the GitHub grant another reach than
     /// the one the checks read, so a token minted for either would not be
-    /// the one that was both approved and stored (BEP-113).
+    /// the one that was both approved and stored.
     GitHubReachChanged {
         /// The grant's name.
         grant: String,
@@ -4526,7 +4526,7 @@ fn github_grant_names(secrets: &boxes::core::bep::SecretGrants) -> Vec<String> {
 }
 
 /// The narrowing of each of the project's GitHub grants whose scopes name
-/// repositories, by the grant's name (BEP-057). `secrets_table` is the
+/// repositories, by the grant's name. `secrets_table` is the
 /// table a refusal names.
 ///
 /// # Errors
@@ -4567,7 +4567,7 @@ pub(crate) type GitHubReach = (
 );
 
 /// The GitHub grants and narrowings that the spec on `request` records,
-/// for the mint to read (BEP-113). The spec is the one the daemon stores,
+/// for the mint to read. The spec is the one the daemon stores,
 /// so the token minted from the result reaches what `min box spec` shows.
 /// `checked` is what the checks and the credential approval read.
 ///
@@ -8090,7 +8090,7 @@ pub(crate) async fn activate_box(
                 entry_span.record("box_type", box_type);
             }
             add_vpn_network_names(&mut request, &options.vpn_network_names)?;
-            // BEP-113: the mint below reads the GitHub reach of the spec
+            // The mint below reads the GitHub reach of the spec
             // this request carries.
             (github_grants, github_narrowings) =
                 stamped_github_reach(&request, (&github_grants, &github_narrowings))?;
@@ -10400,7 +10400,7 @@ mod tests {
         );
     }
 
-    /// BEP-057: the start path refuses a GitHub scope outside the grammar,
+    /// The start path refuses a GitHub scope outside the grammar,
     /// the same as `min box spec` does, and accepts one that names
     /// repositories.
     #[test]
@@ -10540,7 +10540,7 @@ mod tests {
         assert!(credentialed_upstream_for(false, &bep, &broker).is_some());
     }
 
-    /// BEP-113: the mint reads the GitHub grants and narrowings of the spec
+    /// The mint reads the GitHub grants and narrowings of the spec
     /// the request carries. A `minimal.toml` that changes a grant's reach
     /// between the checks and that spec refuses the create.
     #[test]
@@ -10625,7 +10625,7 @@ mod tests {
         assert!(stamped(&full).is_err());
     }
 
-    /// BEP-057: a GitHub grant whose scopes are refused is an error, and is
+    /// A GitHub grant whose scopes are refused is an error, and is
     /// never left out, which would mint it for the whole sign-in.
     #[test]
     fn github_narrowings_refuse_scopes_that_do_not_parse() {

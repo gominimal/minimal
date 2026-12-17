@@ -160,7 +160,7 @@ impl std::fmt::Display for CredentialRefusal {
 impl std::error::Error for CredentialRefusal {}
 
 /// The credentials a box with `secrets` would hold, by variable: each grant
-/// at the breadth the box would hold (BEP-107).
+/// at the breadth the box would hold.
 #[must_use]
 pub fn credentials(secrets: &SecretGrants) -> Vec<(String, Credential)> {
     secrets
@@ -1442,7 +1442,7 @@ mod tests {
         assert!(!text.contains("Its token carries"), "{text}");
     }
 
-    // BEP-108: scopes that name two repositories give one token with every
+    // Scopes that name two repositories give one token with every
     // named permission on both, and the question lists each permission and
     // each repository.
     #[test]

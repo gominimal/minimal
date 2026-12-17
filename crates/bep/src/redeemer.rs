@@ -2538,7 +2538,7 @@ mod tests {
         assert_eq!(endpoint.got.lock().unwrap().len(), 1);
     }
 
-    // BEP-110: a narrowed token for which GitHub gave no expiry is used for
+    // A narrowed token for which GitHub gave no expiry is used for
     // `NARROWED_TTL_SECS`, with nothing taken off.
     #[test]
     fn a_narrowed_token_with_no_expiry_is_used_for_its_whole_time() {
@@ -2557,7 +2557,7 @@ mod tests {
         assert_eq!(endpoint.got.lock().unwrap().len(), 1);
     }
 
-    // BEP-110: a narrowed token is dropped when its sign-in has renewed,
+    // A narrowed token is dropped when its sign-in has renewed,
     // also when the request that renewed it narrowed nothing. The next
     // request narrows the renewed token.
     #[test]
@@ -2608,7 +2608,7 @@ mod tests {
             .unwrap();
     }
 
-    // BEP-110: a token that GitHub narrows while the sign-in renews is
+    // A token that GitHub narrows while the sign-in renews is
     // not held, so no later request gets a token narrowed from the old
     // sign-in token.
     #[test]
@@ -2637,7 +2637,7 @@ mod tests {
         );
     }
 
-    // BEP-110: a renewal drops the narrowed tokens of its sign-in, also
+    // A renewal drops the narrowed tokens of its sign-in, also
     // when the request that renewed it is a `full` member's.
     #[test]
     fn a_renewal_drops_the_narrowed_tokens_of_its_sign_in() {
@@ -2702,7 +2702,7 @@ mod tests {
         }
     }
 
-    // BEP-110: a sign-in that renews after a narrowing read it as current,
+    // A sign-in that renews after a narrowing read it as current,
     // and before the narrowed token is held, leaves nothing held.
     #[test]
     fn a_renewal_after_the_sign_in_was_read_drops_the_token_then_held() {
@@ -2770,7 +2770,7 @@ mod tests {
         );
     }
 
-    // BEP-069: a renewal is audited as its own record when the narrowing
+    // A renewal is audited as its own record when the narrowing
     // that follows it fails and the request is refused.
     #[test]
     fn a_renewal_is_audited_when_its_narrowing_fails() {

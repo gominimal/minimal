@@ -152,9 +152,7 @@ impl HostExposuresTable {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SecretsConfig {
-    /// Has no effect. It accepted a whole-sign-in token for a GitHub
-    /// grant that named repositories, before the Box Egress Proxy narrowed
-    /// tokens. It is still read, so a `config.toml` that sets it loads.
+    /// Has no effect. It is read so that a `config.toml` that sets it loads.
     #[serde(default)]
     pub acknowledge_full_breadth_unenrolled: bool,
 }

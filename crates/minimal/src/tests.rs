@@ -7664,7 +7664,7 @@ mod mint_tests {
         assert!(bep::handle::verify(&opened.member.jws, &other).is_err());
     }
 
-    // BEP-057: a grant whose scopes name repositories is sealed `narrow`,
+    // A grant whose scopes name repositories is sealed `narrow`,
     // and its signed handle names the owner, repositories and permissions.
     #[test]
     fn a_narrowed_grant_seals_a_narrow_member() {

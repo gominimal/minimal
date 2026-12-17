@@ -1123,7 +1123,7 @@ impl Flow {
                         Err(marker)
                     }
                     Verdict::RefuseRenewed { marker, identifier } => {
-                        // BEP-069: the renewal is its own audit record,
+                        // The renewal is its own audit record,
                         // also when the request it served is refused.
                         self.record_for(
                             &subject,
