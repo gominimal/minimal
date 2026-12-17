@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
@@ -882,32 +882,21 @@ impl<K: KeySource> FileItems<K> {
         // The key next, so a write that has no key makes no directory.
         let (key, _) = self.key_for_write()?;
         make_dir(&self.dir)?;
-        let path = self.dir.join(file_name(attributes));
         let mut plaintext = Zeroizing::new(Vec::with_capacity(header.len() + 1 + secret.len()));
         plaintext.extend_from_slice(&header);
         plaintext.push(b'\n');
         plaintext.extend_from_slice(secret);
         let file = encrypt(&key, &plaintext)?;
-        let temporary = write_temporary(&self.dir, ".", &file)?;
+        let path = self.dir.join(file_name(attributes));
+        let staged = paths::replace::StagedFile::write(&path, &file, 0o600).map_err(files_cause)?;
         // Under the lock, so a removal by `forget_written` sees this file
         // whole or not at all.
-        let locked = match Locked::take(&beside(&self.dir, LOCK_FILE)).and_then(|locked| {
+        let locked = Locked::take(&beside(&self.dir, LOCK_FILE)).and_then(|locked| {
             before()?;
             Ok(locked)
-        }) {
-            Ok(locked) => locked,
-            Err(cause) => {
-                discard(&temporary);
-                return Err(cause);
-            }
-        };
-        if let Err(err) = fs::rename(&temporary, &path) {
-            discard(&temporary);
-            return Err(io_cause("write", &path, &err));
-        }
+        })?;
+        staged.commit().map_err(files_cause)?;
         drop(locked);
-        // The rename is in the directory, so the directory is synced too.
-        // Without it a power loss can bring the old item back.
         Ok(Published {
             bytes: file,
             settled: self.settle("the item is written"),
@@ -1319,43 +1308,16 @@ fn discard(temporary: &Path) {
 /// takes the lock removes it.
 const KEY_TEMPORARY: &str = ".secrets-key.";
 
-/// Writes `bytes` to a new file of mode 0600 in `dir`, and gives its path.
-/// The name starts with `prefix`, a dot, and ends in `.tmp`, so no listing
-/// of items reads it.
-fn write_temporary(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, Cause> {
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random)
-        .map_err(|err| Cause::Files(format!("the random source failed: {err}")))?;
-    let path = dir.join(format!("{prefix}{:016x}.tmp", u64::from_le_bytes(random)));
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        });
-    if let Err(err) = written {
-        discard(&path);
-        return Err(io_cause("write", &path, &err));
-    }
-    Ok(path)
-}
-
 /// Puts `bytes` at `path` unless a file is there. `false` when one is, and
 /// that file is left as it was.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<bool, Cause> {
-    let parent = path.parent().unwrap_or(Path::new("/"));
-    let temporary = write_temporary(parent, KEY_TEMPORARY, bytes)?;
-    // A hard link fails when the name is taken, where a rename replaces.
-    let linked = fs::hard_link(&temporary, path);
-    discard(&temporary);
-    match linked {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(io_cause("write", path, &err)),
-    }
+    paths::replace::StagedFile::write(path, bytes, 0o600)
+        .and_then(paths::replace::StagedFile::commit_new)
+        .map_err(files_cause)
+}
+
+fn files_cause(err: paths::replace::ReplaceError) -> Cause {
+    Cause::Files(format!("the encrypted file store {err}"))
 }
 
 /// Removes the key's temporary files that a killed program left in `dir`.
@@ -1591,6 +1553,19 @@ mod tests {
         assert_eq!(files, vec![items.dir().join(file_name(ONE))]);
         assert_eq!(mode(&files[0]), 0o600);
         assert_eq!(items.place(ONE).unwrap(), Some(Place::FileStoreTpm));
+    }
+
+    #[test]
+    fn secret_files_keep_their_mode_when_replaced() {
+        let (_root, items) = store();
+        items.store("one", ONE, b"first").unwrap();
+        let item = items.dir().join(file_name(ONE));
+        for value in [b"second".as_slice(), b"third"] {
+            items.store("one", ONE, value).unwrap();
+            assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), value);
+            assert_eq!(files(items.dir()), vec![item.clone()]);
+            assert_eq!(mode(&item), 0o600);
+        }
     }
 
     #[test]

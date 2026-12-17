@@ -396,21 +396,7 @@ impl Identity {
             check_dir(dir)?;
         }
         let json = serde_json::to_vec_pretty(self).map_err(|err| io(err.into()))?;
-        let staged = path.with_extension("json.new");
-        // A staged file left by a stopped write, or a link put in its place.
-        match std::fs::remove_file(&staged) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(io(err)),
-            _ => {}
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&staged).map_err(io)?;
-        io::Write::write_all(&mut file, &json).map_err(io)?;
-        file.sync_all().map_err(io)?;
-        drop(file);
-        std::fs::rename(&staged, path).map_err(io)
+        paths::replace::replace_file(path, &json, 0o600).map_err(|err| io(err.into_io_error()))
     }
 
     /// Reads a published identity from `path`.
