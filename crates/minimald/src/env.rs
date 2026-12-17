@@ -3336,6 +3336,9 @@ async fn supervise_command(
         }
     };
     let stopped = tokio::select! {
+        // A command that has exited keeps its exit code when the limit has
+        // also run out.
+        biased;
         // A shim that a signal ended reports nothing of its command.
         status = process.wait() => {
             return status.map(|code| CommandEnd::Exited(code.unwrap_or(128 + libc::SIGKILL)));
@@ -3536,6 +3539,7 @@ impl InvocationRunner for BoxProcessRunner {
                         "Task {} ran past its timeout and was stopped.\n",
                         one_line(&self.task)
                     );
+                    stderr.finish_line();
                     stderr
                         .write_all(notice.as_bytes())
                         .await
@@ -6741,6 +6745,7 @@ exit $rc
                  [tasks.sealed]\nbash = \"true\"\nnetwork = {{ mode = \"none\" }}\n\n\
                  [tasks.slow]\nbash = \"exec sleep 30\"\ntimeout = 1\n\n\
                  [tasks.slow-nested]\nbash = \"exec sleep 30\"\nexecution = {{ timeout = 1 }}\n\n\
+                 [tasks.prompts]\nbash = \"printf waiting... >&2; exec sleep 30\"\ntimeout = 1\n\n\
                  [tasks.long]\nbash = \"exec sleep 30\"\n\n\
                  [tasks.reads-stdin]\nbash = \"cat; echo done\"\n\n\
                  [tasks.leaves-a-job]\nbash = \"sleep 20 & echo started\"\n\n\
@@ -6953,6 +6958,36 @@ exit $rc
             in_box_run_reply("slow-nested").await,
             "err:Task slow-nested ran past its timeout and was stopped.\nexit:124\n"
         );
+    }
+
+    // The timeout notice is a line of its own, also after a line
+    // that the command did not end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_tasks_timeout_notice_is_a_line_of_its_own() {
+        assert_eq!(
+            in_box_run_reply("prompts").await,
+            "err:waiting...\nerr:Task prompts ran past its timeout and was stopped.\nexit:124\n"
+        );
+    }
+
+    // A command that exited before its timeout keeps its exit code
+    // when the supervisor runs only after the timeout. The one thread is
+    // blocked, so the supervisor finds the exit and the timeout together.
+    #[tokio::test]
+    async fn a_command_that_exits_before_its_timeout_keeps_its_exit_code() {
+        for _ in 0..12 {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "exit 7"]);
+            let process = crate::exec::spawn_shim(command).expect("the command starts");
+            let supervisor = crate::traced::spawn(supervise_command(
+                process,
+                Some(std::time::Duration::from_millis(100)),
+                tokio_util::sync::CancellationToken::new(),
+            ));
+            tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(supervisor.await.unwrap().unwrap(), CommandEnd::Exited(7));
+        }
     }
 
     // BOX-245: a helper that forwards no stdin gives the command an empty

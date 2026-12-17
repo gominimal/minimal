@@ -813,6 +813,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p minimald an_in_box_task_ends_at_its_timeout
     verify: cargo nextest run -p minimald an_in_box_task_ends_at_its_nested_timeout
+    verify: cargo nextest run -p minimald a_command_that_exits_before_its_timeout_keeps_its_exit_code
     verify: cargo nextest run -p minimald an_in_box_task_ends_at_its_timeout_while_its_helper_reads_nothing
     verify: cargo nextest run -p minimald an_in_box_task_ends_when_its_helper_goes_away
     verify: cargo nextest run -p minimald stop_signals_only_the_shim_of_an_in_box_task_run
