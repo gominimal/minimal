@@ -8635,7 +8635,10 @@ mod tests {
         let ruleset = rendered_ruleset_with_resolv_conf(
             "# written by the host's DHCP client\n\
              nameserver 169.254.169.253\n\
+             nameserver 127.0.0.53\n\
              nameserver 100.100.100.100\n\
+             nameserver 100.64.0.1\n\
+             nameserver 10.0.0.2\n\
              nameserver fd00:ec2::253\n\
              nameserver 169.254.169.253\n\
              search example.internal\n",
@@ -8644,7 +8647,24 @@ mod tests {
             chain_rules(&ruleset, "shared_refuse").contains(
                 &"ip daddr { 169.254.169.253, 100.100.100.100 } meta l4proto { tcp, udp } th dport 53 accept"
             ),
-            "each IPv4 server is named once, in file order: {ruleset}"
+            "each IPv4 server in a refused range and outside the box network is named once, in file \
+             order: {ruleset}"
+        );
+
+        // A server the chain would not refuse adds no rule, so a VM guest whose resolver is on the box
+        // network renders the same table as a host whose resolver is on loopback.
+        let outside =
+            rendered_ruleset_with_resolv_conf("nameserver 100.64.0.1\nnameserver 10.0.0.2\n");
+        assert_eq!(
+            outside,
+            rendered_ruleset_with_resolv_conf("nameserver 127.0.0.53\n"),
+            "servers outside the refused ranges leave the table unchanged"
+        );
+        assert!(
+            !chain_rules(&outside, "shared_refuse")
+                .iter()
+                .any(|rule| rule.contains("th dport 53")),
+            "{outside}"
         );
         for server in ["169.254.169.253", "100.100.100.100"] {
             let server: Ipv4Addr = server.parse().expect("a test address");

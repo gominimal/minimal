@@ -931,9 +931,14 @@ install_quic443_helper() {
         die "cannot install the sudoers rule for the QUIC block helper at $QUIC443_SUDOERS: $why"
 }
 
-# host_dns_servers — the IPv4 nameservers $RESOLV_CONF names, comma
-# separated, each once, in file order. A missing file, an IPv6 server and
-# a malformed line print nothing.
+# host_dns_servers — the IPv4 nameservers $RESOLV_CONF names that the
+# shared_refuse chain would otherwise refuse, comma separated, each once,
+# in file order. A server outside $REFUSED_IPV4_RANGES, or inside
+# $BOX_NETWORK, needs no exception and is left out, so a table names only
+# the servers it must and two hosts whose resolvers sit outside the
+# refused ranges render the same bytes. The awk test spells out those two
+# constants. A missing file, an IPv6 server and a malformed line print
+# nothing.
 host_dns_servers() {
     [ -r "$RESOLV_CONF" ] || return 0
     awk '
@@ -941,7 +946,11 @@ host_dns_servers() {
             n = split($2, octet, ".")
             ok = 1
             for (i = 1; i <= n; i++) if (octet[i] + 0 > 255) ok = 0
-            if (ok && !seen[$2]++) printf "%s%s", (count++ ? ", " : ""), $2
+            a = octet[1] + 0
+            b = octet[2] + 0
+            refused = (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127)
+            in_box_network = (a == 100 && b == 64)
+            if (ok && refused && !in_box_network && !seen[$2]++) printf "%s%s", (count++ ? ", " : ""), $2
         }
     ' "$RESOLV_CONF"
 }
@@ -1071,7 +1080,8 @@ host_dns_servers() {
 # its own, so its accepts end only its own evaluation: the deny chain still
 # refuses a deny-all box everything but the answerer. Its exceptions are
 # replies, the box network $BOX_NETWORK, the answerer, and the DNS port of
-# each IPv4 server $RESOLV_CONF names when the table is rendered. Loopback
+# each IPv4 server $RESOLV_CONF names inside the refused ranges when the
+# table is rendered. Loopback
 # is outside both ranges and is never refused here.
 render_ruleset() {
     dns_rule=
@@ -2220,7 +2230,7 @@ fi
 note "delegated to $owner_uid:$owner_gid per the v2 contract: each directory plus its cgroup.procs, cgroup.threads and cgroup.subtree_control"
 note "loaded the classifier table inet $TABLE_NAME: $deny_path is refused everything but the answerer at $answerer_address:$answerer_port (its DNS-port lookups retargeted there), and the refusal is active, never a silent drop"
 kept_dns_servers="$(host_dns_servers)"
-note "every box is refused $REFUSED_IPV4_RANGES outside $BOX_NETWORK, and IPv6 except loopback. DNS stays open to this host's DNS servers in $RESOLV_CONF: ${kept_dns_servers:-none}. Run this step again after those servers change."
+note "every box is refused $REFUSED_IPV4_RANGES outside $BOX_NETWORK, and IPv6 except loopback. DNS stays open to the DNS servers in $RESOLV_CONF that fall in those ranges: ${kept_dns_servers:-none}. Run this step again after those servers change."
 note "recorded the rules version $RULES_VERSION at $version_record"
 if [ -n "$cohort_address" ]; then
     note "the boxes cohort leaves as $cohort_address; everything else in the slice as $node_plane_address"
