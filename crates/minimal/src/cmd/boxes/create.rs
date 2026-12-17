@@ -5819,6 +5819,14 @@ impl SpecIo {
     pub(crate) fn entrypoint_needs_its_creator(self) -> bool {
         !self.pty_enabled && self.lifetime == mfile::spec::Lifetime::UntilComplete
     }
+
+    /// Whether the box is reached by its name, so the client holds and
+    /// reports that name. Only a box that ends with its creator's run is
+    /// not. A box with no terminal that runs until it is stopped is: it
+    /// can serve ports, and nothing attaches to it to hold its name later.
+    pub(crate) fn reached_by_name(self) -> bool {
+        !self.entrypoint_needs_its_creator()
+    }
 }
 
 /// The [`SpecIo`] that the spec of a box of `entry`, in the project at
@@ -8458,10 +8466,10 @@ pub(crate) async fn activate_box(
                     mode_layer.as_deref(),
                 );
             };
-            // The client holds and reports the name of a box with a
-            // terminal only (see the name hold below), so the create of a
-            // box with none prints no registration, answerer or name line.
-            if !io.pty_enabled {
+            // A box that is not reached by its name takes no name hold (see
+            // below), and its create prints no registration, answerer or
+            // name line.
+            if !io.reached_by_name() {
                 print_notices();
                 return Ok(None);
             }
@@ -9055,14 +9063,15 @@ pub(crate) async fn activate_box(
     // behind it and answers NODATA instead of NXDOMAIN (best-effort, warned within the helper). It
     // is held only now the session is active, so an activation that dies or fails earlier leaves no
     // hold behind, and the destroy releases it ([`release_held_box_name`]).
-    // Only this activate/destroy pair holds on the client's own account. A box with no
-    // terminal, such as the box of `min task run`, takes no hold here, as its name is not meant to be
-    // reached. The re-hold before an attach or exec ([`rehold_held_name_before_attach`]) does not
-    // tell such a box apart: it holds the name of any named host_ip session without a box row that
-    // a client attaches to or execs into. A task run releases such a hold by its session's id once
-    // it removes or destroys its box (`release_task_name_hold`). A box the run keeps holds it until
-    // its reap releases it. A run whose client is killed outright releases nothing, and that hold
-    // is dropped after the VM host daemon's next restart, when nothing re-makes it.
+    // Only this activate/destroy pair holds on the client's own account. A box that ends with its
+    // creator's run, such as the box of `min task run`, takes no hold here, as its name is not
+    // meant to be reached. The re-hold before an attach or exec
+    // ([`rehold_held_name_before_attach`]) does not tell such a box apart: it holds the name of any
+    // named host_ip session without a box row that a client attaches to or execs into. A task run
+    // releases such a hold by its session's id once it removes or destroys its box
+    // (`release_task_name_hold`). A box the run keeps holds it until its reap releases it. A run
+    // whose client is killed outright releases nothing, and that hold is dropped after the VM host
+    // daemon's next restart, when nothing re-makes it.
     // Every hold is made by a client over the host's control socket, as this one and that re-hold
     // are, and the in-VM daemon makes none. After a VM host daemon restart, the hold of a session
     // nobody attaches to or execs into is dropped once the daemon's reconfirm bound passes, and the
@@ -9119,8 +9128,8 @@ pub(crate) async fn destroy_after_failed_finalize(
     best_effort_destroy(client, id, !io.entrypoint_needs_its_creator()).await
 }
 
-/// Holds the name of the created box `id` with the VM host, where the host takes one. A box with
-/// no terminal takes no hold: nobody attaches to it, so it is not reached by its name.
+/// Holds the name of the created box `id` with the VM host, where the host takes one. A box that
+/// is not reached by its name ([`SpecIo::reached_by_name`]) takes no hold.
 pub(crate) async fn hold_created_box_name(
     io: SpecIo,
     kind: paths::HostKind,
@@ -9129,7 +9138,7 @@ pub(crate) async fn hold_created_box_name(
     name: Option<&str>,
     id: boxes::SessionId,
 ) {
-    if io.pty_enabled
+    if io.reached_by_name()
         && holds_name_with_vm_host(kind, network)
         && let Some(name) = name
     {
