@@ -8489,6 +8489,15 @@ bash = "echo SESSION_NAME=${MINIMAL_SESSION_NAME:-unset}"
 [tasks.e2e-p-nested]
 bash = "min run e2e-p-echo"
 
+[tasks.e2e-p-nested-missing]
+bash = "min run e2e-p-missing"
+
+[tasks.e2e-p-exit127]
+bash = "exit 127"
+
+[tasks.e2e-p-nested-exit127]
+bash = "min run e2e-p-exit127"
+
 [tasks.e2e-p-pkgs]
 packages = ["base", "coreutils"]
 bash = "echo PKGS=%{std.string.join \" \" task_packages}"
@@ -8677,6 +8686,16 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   tp_run "$TP_DIR" e2e-p-missing
   [ "$tp_rc" = 127 ] || tp_fail "a task whose program is missing did not exit 127"
   echo "task run parity e2e-p-missing: exit 127 OK"
+
+  # Inside a box, a task's missing program is named on stderr. A program that
+  # starts and exits 127 gives the same code and no such line.
+  tp_expect 127 "" e2e-p-nested-missing
+  grep -q "command not found" "$WORK/tp.err" \
+    || tp_fail "an in-box task whose program is missing did not say 'command not found'"
+  tp_expect 127 "" e2e-p-nested-exit127
+  if grep -q "command not found" "$WORK/tp.err"; then
+    tp_fail "an in-box task whose program exits 127 was reported as 'command not found'"
+  fi
 
   # A bad argument exits 2 before any box exists, and the usage line names
   # the verb typed.
