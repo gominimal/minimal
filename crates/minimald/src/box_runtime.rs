@@ -2959,7 +2959,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 // BEP-012: which boxes get the proxy variables, and what each one holds.
 #[cfg(test)]

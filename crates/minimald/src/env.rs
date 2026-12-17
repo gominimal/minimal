@@ -6980,13 +6980,15 @@ exit $rc
             let mut command = std::process::Command::new("/bin/sh");
             command.args(["-c", "exit 7"]);
             let process = crate::exec::spawn_shim(command).expect("the command starts");
+            let pid = process.id().expect("the command is not reaped yet");
             let supervisor = crate::traced::spawn(supervise_command(
                 process,
                 Some(std::time::Duration::from_millis(100)),
                 tokio_util::sync::CancellationToken::new(),
             ));
             tokio::task::yield_now().await;
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            crate::box_runtime::tests::await_entrypoint_gone(pid);
+            std::thread::sleep(std::time::Duration::from_millis(150));
             assert_eq!(supervisor.await.unwrap().unwrap(), CommandEnd::Exited(7));
         }
     }

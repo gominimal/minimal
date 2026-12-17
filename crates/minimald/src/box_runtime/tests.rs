@@ -10213,7 +10213,7 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for LogCapture {
 /// the clock jumps ahead while the loop waits, and must not jump past a
 /// process still running. The wait reads the exit without reaping it
 /// (`WNOWAIT`), so the host's own reap still gets the exit code.
-fn await_entrypoint_gone(pid: u32) {
+pub(crate) fn await_entrypoint_gone(pid: u32) {
     let pid = libc::id_t::try_from(pid).expect("pid fits in id_t");
     let (exited, gone) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
