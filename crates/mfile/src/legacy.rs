@@ -38,6 +38,16 @@ pub enum LegacyTable {
         table: Option<String>,
         file: String,
     },
+    /// A legacy `mode` spelling under `[network]`, and its current spelling.
+    NetworkMode {
+        legacy: &'static str,
+        current: &'static str,
+    },
+    /// A flat egress key under `[network]`, and its key under `[network.egress]`.
+    FlatEgressKey {
+        flat: &'static str,
+        nested: &'static str,
+    },
 }
 
 impl LegacyTable {
@@ -55,6 +65,10 @@ impl LegacyTable {
             LegacyTable::VarKey {
                 key, table: None, ..
             } => format!("`{}`", key.key()),
+            LegacyTable::NetworkMode { legacy, .. } => {
+                format!("`mode = \"{legacy}\"` under [network]")
+            }
+            LegacyTable::FlatEgressKey { flat, .. } => format!("`{flat}` under [network]"),
         }
     }
 
@@ -85,6 +99,12 @@ impl LegacyTable {
                 "Rename `[session]` to `[defaults.session]` in minimal.toml.".to_owned()
             }
             LegacyTable::Params => "Rename `[params]` to `[args]` in minimal.toml.".to_owned(),
+            LegacyTable::NetworkMode { current, .. } => {
+                format!("Set `mode = \"{current}\"` under [network] in minimal.toml.")
+            }
+            LegacyTable::FlatEgressKey { flat, nested } => format!(
+                "Move the list of `{flat}` to `{nested}` under [network.egress] in minimal.toml."
+            ),
             LegacyTable::VarKey { key, table, file } => {
                 let place = match table {
                     Some(table) => format!("{table} in {file}"),
@@ -110,6 +130,8 @@ impl LegacyTable {
             LegacyTable::Session => "[session]",
             LegacyTable::Params => "[params]",
             LegacyTable::VarKey { key, .. } => key.key(),
+            LegacyTable::NetworkMode { legacy, .. } => legacy,
+            LegacyTable::FlatEgressKey { flat, .. } => flat,
         };
         format!(
             "{} Release {major}.{minor}.{patch} and later refuse `{old}`.",
@@ -995,6 +1017,19 @@ mod tests {
             err.to_string(),
             "minimal.toml: this release no longer reads the `[session]` table.\n\
              hint: Rename `[session]` to `[defaults.session]` in minimal.toml."
+        );
+        let err = Error::LegacyTable {
+            path: None,
+            legacy: LegacyTable::NetworkMode {
+                legacy: "own-ip",
+                current: "own_ip",
+            },
+        };
+        assert_eq!(err.exit_code(), Some(3));
+        assert_eq!(
+            err.to_string(),
+            "minimal.toml: this release no longer reads `mode = \"own-ip\"` under [network].\n\
+             hint: Set `mode = \"own_ip\"` under [network] in minimal.toml."
         );
         let new = "[defaults]\nstate_key = \"dev\"\n\
                    [defaults.session]\npackages = [\"git\"]\n\

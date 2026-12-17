@@ -3907,6 +3907,11 @@ fn network_key_invalid(
             _ => "another kind of value",
         }
     };
+    if let NetworkError::Legacy(legacy) = error {
+        return ProjectFileInvalid {
+            error: mfile::Error::LegacyTable { path: None, legacy },
+        };
+    }
     if let NetworkError::UnknownService(name) = error {
         return ProjectFileInvalid {
             error: mfile::Error::InvalidSpecKey {
@@ -3935,7 +3940,9 @@ fn network_key_invalid(
         NetworkError::ModeNoneWithEgress { key } => {
             (key, "no value while `network.mode` is \"none\"", "a value")
         }
-        NetworkError::UnknownService(_) => unreachable!("returned above"),
+        NetworkError::UnknownService(_) | NetworkError::Legacy(_) => {
+            unreachable!("returned above")
+        }
     };
     ProjectFileInvalid {
         error: mfile::Error::InvalidSpecKey {

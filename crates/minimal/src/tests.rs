@@ -5928,9 +5928,7 @@ fn task_run_help_describes_the_task_box_network() {
                  takes the network.mode that minimal.toml declares for the entry, else \
                  host_ip.\n\n\
                  On a host that runs boxes in a VM, min task run and min box run take own_ip \
-                 only with --name or the entry's [box] name.\n\n\
-                 min still accepts the old spellings no-net, host-net and own-ip. Each one \
-                 prints a one-line hint with the new spelling."
+                 only with --name or the entry's [box] name."
             )),
         );
 
@@ -6105,6 +6103,16 @@ fn legacy_network_spellings_parse_with_hint() {
         ("host-net", "host_ip", CliNetworkMode::HostNet),
         ("own-ip", "own_ip", CliNetworkMode::OwnIp),
     ] {
+        if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+            let err = parse_activate_args(&["min", "session", "activate", "--network", legacy])
+                .expect_err("a legacy spelling is refused");
+            assert!(
+                err.to_string()
+                    .contains(&format!("{legacy} is now called {current}")),
+                "{err}"
+            );
+            continue;
+        }
         let hint = legacy_network_hint(legacy).expect("a legacy spelling carries a hint");
         let (stderr, args) =
             capture_stderr(|| activate_args(&["min", "session", "activate", "--network", legacy]));
@@ -9898,6 +9906,46 @@ fn local_provider_and_host_names() {
     let cli = Cli::try_parse_from(["min", "--provider", "local", "ls"]).unwrap();
     assert_eq!(cli.global_args.provider, Some(Provider::Local));
     assert!(!cli.global_args.use_minvmd());
+}
+
+#[test]
+fn local_minimald_is_refused_from_0_9() {
+    use clap::Parser as _;
+    use cmd::hosts::{ProviderSource, refuse_old_provider};
+    let cli = Cli::try_parse_from(["min", "--provider", "local-minimald", "ls"]).unwrap();
+    let provider = cli.global_args.provider.expect("the flag names a provider");
+    let path = std::path::Path::new("/c/config.toml");
+    for (source, refusal) in [
+        (
+            ProviderSource::Flag,
+            "local-minimald is now called local. Use --provider local.",
+        ),
+        (
+            ProviderSource::Env,
+            "local-minimald is now called local. Set MIN_PROVIDER=local.",
+        ),
+        (
+            ProviderSource::Config(path),
+            "local-minimald is now called local. Set provider = \"local\" in /c/config.toml.",
+        ),
+    ] {
+        for release in ["0.9.0", "0.9.0-dev.1.gabc", "1.0.0"] {
+            let err = refuse_old_provider(provider, source, release).expect_err("refused");
+            assert_eq!(err.to_string(), refusal);
+        }
+        for release in ["0.8.0", "0.8.4"] {
+            assert_eq!(
+                refuse_old_provider(provider, source, release).unwrap(),
+                Provider::LocalMinimald
+            );
+        }
+        for current in [Provider::Local, Provider::LocalMinvmd] {
+            assert_eq!(
+                refuse_old_provider(current, source, "0.9.0").unwrap(),
+                current
+            );
+        }
+    }
 }
 
 #[test]

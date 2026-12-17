@@ -15,6 +15,8 @@
 
 use std::fmt;
 
+use crate::legacy::LegacyTable;
+
 /// The `[network] mode` values, in their current spelling.
 pub const MODES: [&str; 3] = ["none", "host_ip", "own_ip"];
 
@@ -94,18 +96,9 @@ pub enum NetworkError {
     /// `uses` names a service the Service Library does not hold.
     /// Carries the name as written.
     UnknownService(String),
-    /// `mode` has a legacy spelling, and the release refuses it. Carries
-    /// the spelling as written and the current one.
-    LegacyMode {
-        legacy: String,
-        current: &'static str,
-    },
-    /// A flat egress key, and the release refuses it. Carries the flat key
-    /// and the nested key under `[network.egress]`.
-    FlatEgressKey {
-        flat: &'static str,
-        nested: &'static str,
-    },
+    /// A legacy mode spelling or a flat egress key, which the release
+    /// refuses.
+    Legacy(LegacyTable),
 }
 
 impl NetworkError {
@@ -144,15 +137,11 @@ impl fmt::Display for NetworkError {
                  Its services are {}. Fix the name, or remove it from uses.",
                 boxes::core::services::service_names().join(", ")
             ),
-            NetworkError::LegacyMode { legacy, current } => write!(
+            NetworkError::Legacy(legacy) => write!(
                 f,
-                "[network] sets mode = \"{legacy}\", which this release no longer reads. \
-                 Set mode = \"{current}\" in minimal.toml."
-            ),
-            NetworkError::FlatEgressKey { flat, nested } => write!(
-                f,
-                "[network] sets {flat}, which this release no longer reads. \
-                 Move its list to {nested} under [network.egress] in minimal.toml."
+                "this release no longer reads {}. {}",
+                legacy.what(),
+                legacy.change()
             ),
         }
     }
@@ -194,14 +183,14 @@ pub fn canonicalize_at(spec: &mut toml::Table, release: &str) -> Result<Vec<Stri
         let raw = value.as_str().ok_or(NetworkError::ModeNotString)?;
         let current =
             canonical_mode(raw).ok_or_else(|| NetworkError::UnknownMode(raw.to_owned()))?;
-        if let Some(hint) = legacy_mode_hint(raw) {
+        if let Some((legacy, _)) = LEGACY_MODES.iter().find(|(legacy, _)| *legacy == raw) {
             if refuse {
-                return Err(NetworkError::LegacyMode {
-                    legacy: raw.to_owned(),
+                return Err(NetworkError::Legacy(LegacyTable::NetworkMode {
+                    legacy,
                     current,
-                });
+                }));
             }
-            hints.push(hint);
+            hints.extend(legacy_mode_hint(raw));
             *value = toml::Value::String(current.to_owned());
         }
         mode = Some(current);
@@ -209,7 +198,10 @@ pub fn canonicalize_at(spec: &mut toml::Table, release: &str) -> Result<Vec<Stri
 
     for (flat, nested) in FLAT_EGRESS_KEYS {
         if refuse && network.contains_key(flat) {
-            return Err(NetworkError::FlatEgressKey { flat, nested });
+            return Err(NetworkError::Legacy(LegacyTable::FlatEgressKey {
+                flat,
+                nested,
+            }));
         }
         let Some(value) = network.remove(flat) else {
             continue;
@@ -315,17 +307,14 @@ mod tests {
                 let err = err.expect_err("a legacy mode is refused");
                 assert_eq!(
                     err,
-                    NetworkError::LegacyMode {
-                        legacy: legacy.to_owned(),
-                        current
-                    }
+                    NetworkError::Legacy(LegacyTable::NetworkMode { legacy, current })
                 );
                 assert_eq!(err.exit_code(), 3);
                 assert_eq!(
                     err.to_string(),
                     format!(
-                        "[network] sets mode = \"{legacy}\", which this release no longer \
-                         reads. Set mode = \"{current}\" in minimal.toml."
+                        "this release no longer reads `mode = \"{legacy}\"` under [network]. \
+                         Set `mode = \"{current}\"` under [network] in minimal.toml."
                     )
                 );
                 assert_eq!(
@@ -339,7 +328,10 @@ mod tests {
                 );
                 let (_, err) = expand_network_at(&file, "dev", release);
                 let err = err.expect_err("a flat egress key is refused");
-                assert_eq!(err, NetworkError::FlatEgressKey { flat, nested });
+                assert_eq!(
+                    err,
+                    NetworkError::Legacy(LegacyTable::FlatEgressKey { flat, nested })
+                );
                 assert_eq!(err.exit_code(), 3);
                 let text = err.to_string();
                 assert!(

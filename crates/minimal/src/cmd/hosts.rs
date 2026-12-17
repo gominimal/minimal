@@ -14,6 +14,49 @@ use crate::{GlobalArgs, HostListArgs, HostShowArgs, HostStopArgs, Provider, Prov
 
 pub const PROVIDER_ALIAS_HINT: &str = "local-minimald is now called local.";
 
+/// Where a person named a provider.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ProviderSource<'a> {
+    /// The `--provider` flag.
+    Flag,
+    /// The [`PROVIDER_ENV`] variable.
+    Env,
+    /// The `provider` key of the `config.toml` at this path.
+    Config(&'a Path),
+}
+
+/// Refuses the old provider name `local-minimald` from the refusing release on, with the change
+/// to make where `source` named it. Any other provider, and the old name inside the grace window,
+/// passes.
+///
+/// # Errors
+///
+/// An error that names `local` when `provider` is the old name and `release` is past the grace
+/// window.
+pub(crate) fn refuse_old_provider(
+    provider: Provider,
+    source: ProviderSource<'_>,
+    release: &str,
+) -> anyhow::Result<Provider> {
+    if provider != Provider::LocalMinimald || !mfile::legacy::past_grace(release) {
+        return Ok(provider);
+    }
+    let (named_in, change) = match source {
+        ProviderSource::Flag => ("--provider", "Use --provider local.".to_owned()),
+        ProviderSource::Env => (PROVIDER_ENV, format!("Set {PROVIDER_ENV}=local.")),
+        ProviderSource::Config(path) => (
+            "config.toml",
+            format!("Set provider = \"local\" in {}.", path.display()),
+        ),
+    };
+    tracing::info!(
+        spelling = "local-minimald",
+        named_in,
+        "refused the old provider name"
+    );
+    Err(anyhow::anyhow!("{PROVIDER_ALIAS_HINT} {change}"))
+}
+
 /// The environment variable a box sets for the processes in it. Its presence
 /// is what makes the `local-box` provider present.
 const IN_BOX_ENV: &str = "MINIMAL_SESSION_NAME";
@@ -228,6 +271,13 @@ pub fn vm_chosen_by_kvm() -> bool {
 }
 
 pub fn resolve_default_provider(global: &mut GlobalArgs) -> anyhow::Result<()> {
+    if let Some(provider) = global.provider {
+        refuse_old_provider(
+            provider,
+            ProviderSource::Flag,
+            mfile::legacy::this_release(),
+        )?;
+    }
     if global.provider.is_some() || !cfg!(target_os = "linux") {
         return Ok(());
     }
@@ -253,26 +303,27 @@ pub(crate) fn default_provider_over(
     path: &Path,
     kvm: impl FnOnce() -> std::io::Result<()>,
 ) -> anyhow::Result<DefaultProvider> {
+    let release = mfile::legacy::this_release();
     if let Some(value) = env.filter(|v| !v.is_empty()) {
-        return parse_provider(&value)
-            .map(DefaultProvider::Named)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{PROVIDER_ENV}={value} names no provider. Set {PROVIDER_ENV} to local or \
-                     local-minvmd, or unset it."
-                )
-            });
+        let provider = parse_provider(&value).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{PROVIDER_ENV}={value} names no provider. Set {PROVIDER_ENV} to local or \
+                 local-minvmd, or unset it."
+            )
+        })?;
+        return refuse_old_provider(provider, ProviderSource::Env, release)
+            .map(DefaultProvider::Named);
     }
     if let Some(value) = config()? {
-        return parse_provider(&value)
-            .map(DefaultProvider::Named)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "provider = \"{value}\" in {} names no provider. Set it to local or \
-                     local-minvmd, or remove it.",
-                    path.display()
-                )
-            });
+        let provider = parse_provider(&value).ok_or_else(|| {
+            anyhow::anyhow!(
+                "provider = \"{value}\" in {} names no provider. Set it to local or \
+                 local-minvmd, or remove it.",
+                path.display()
+            )
+        })?;
+        return refuse_old_provider(provider, ProviderSource::Config(path), release)
+            .map(DefaultProvider::Named);
     }
     match kvm() {
         Ok(()) => Ok(DefaultProvider::VmByKvm),
@@ -1399,13 +1450,16 @@ mod default_provider_tests {
             DefaultProvider::Named(Provider::LocalMinvmd),
             "an empty variable names nothing"
         );
-        let old =
-            default_provider_over(Some("local-minimald".into()), no_config, path, denied).unwrap();
-        assert_eq!(
-            old,
-            DefaultProvider::Named(Provider::LocalMinimald),
-            "the old name reads, and the alias hint follows"
-        );
+        let old = default_provider_over(Some("local-minimald".into()), no_config, path, denied);
+        if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+            old.expect_err("the old name is refused");
+        } else {
+            assert_eq!(
+                old.unwrap(),
+                DefaultProvider::Named(Provider::LocalMinimald),
+                "the old name reads, and the alias hint follows"
+            );
+        }
     }
 
     #[test]
