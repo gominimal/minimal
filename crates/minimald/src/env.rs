@@ -4654,25 +4654,25 @@ exit $rc
                 "add --help",
                 0,
                 "stdout",
-                "Usage: min add [--box|--build|--runtime] <pkg>...",
+                "Usage: min add [--box|--build|--runtime|--task] <pkg>...",
             ),
             (
                 "add -h",
                 0,
                 "stdout",
-                "Usage: min add [--box|--build|--runtime] <pkg>...",
+                "Usage: min add [--box|--build|--runtime|--task] <pkg>...",
             ),
             (
                 "add --build --help",
                 0,
                 "stdout",
-                "Usage: min add [--box|--build|--runtime] <pkg>...",
+                "Usage: min add [--box|--build|--runtime|--task] <pkg>...",
             ),
             (
                 "add jq --help",
                 0,
                 "stdout",
-                "Usage: min add [--box|--build|--runtime] <pkg>...",
+                "Usage: min add [--box|--build|--runtime|--task] <pkg>...",
             ),
             (
                 "run --help",
@@ -4937,10 +4937,10 @@ exit $rc
         );
     }
 
-    /// An unknown `min add` flag names the three flags and makes no
+    /// An unknown `min add` flag names the four flags and makes no
     /// request.
     #[test]
-    fn min_add_unknown_flag_names_box_build_runtime() {
+    fn min_add_unknown_flag_names_its_flags() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
         install_min_helpers(rootfs).unwrap();
@@ -4953,9 +4953,113 @@ exit $rc
         assert_eq!(code, 1, "{stdout} {stderr}");
         assert_eq!(
             stderr,
-            "error: unknown flag '--bogus'. Expected --box, --build or --runtime.\n"
+            "error: unknown flag '--bogus'. Expected --box, --build, --runtime or --task.\n"
         );
         assert!(request.is_empty(), "sent: {request}");
+    }
+
+    /// `min add --task` in a session box is refused before any request,
+    /// because a session box runs no task.
+    #[test]
+    fn min_add_task_is_refused_in_a_session_box() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let Some((stdout, stderr, code, request)) =
+            run_min_against(rootfs, rootfs, &["add", "--task", "jq"], &[], "done:\n")
+        else {
+            return;
+        };
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        assert!(stderr.starts_with("error: min add --task "), "{stderr}");
+        assert!(request.is_empty(), "sent: {request}");
+    }
+
+    /// The entry for `line` in a top-level usage text: the line itself, and
+    /// the description under it when the line holds only the command.
+    fn usage_entry(usage: &str, line: &str) -> Option<String> {
+        let lines: Vec<&str> = usage.lines().collect();
+        let at = lines.iter().position(|l| l.starts_with(line))?;
+        Some(if lines[at] == line {
+            format!("{}\n{}", lines[at], lines.get(at + 1).unwrap_or(&""))
+        } else {
+            lines[at].to_string()
+        })
+    }
+
+    /// Each `min` command that every kind of box offers prints the same
+    /// help and the same usage error, with the same exit code, from the
+    /// session box's helper and the task box's helper. `min` alone lists
+    /// each of them the same way in both.
+    #[test]
+    fn in_box_commands_answer_alike_in_every_box() {
+        let session = tempfile::tempdir().unwrap();
+        install_min_helpers(session.path()).unwrap();
+        let task = tempfile::tempdir().unwrap();
+        let task_bin = task.path().join("usr/bin");
+        std::fs::create_dir_all(&task_bin).unwrap();
+        std::fs::write(task_bin.join("min"), commands::TASK_BOX_HELPER).unwrap();
+
+        let mut asked = vec!["add --bogus jq".to_string()];
+        for typed in commands::shared() {
+            let words: Vec<&str> = typed.split_whitespace().skip(1).collect();
+            let fixed = words
+                .iter()
+                .take_while(|word| !word.starts_with(['<', '[']))
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
+            asked.push(format!("{fixed} --help"));
+            asked.push(format!("{fixed} -h"));
+            if words.iter().any(|word| word.starts_with('<')) {
+                asked.push(fixed);
+            }
+        }
+        for args in &asked {
+            let (Some(in_session), Some(in_task)) = (
+                run_min_command(session.path(), args),
+                run_min_command(task.path(), args),
+            ) else {
+                return;
+            };
+            assert_eq!(
+                in_session, in_task,
+                "`min {args}` answers differently in a session box and a task box"
+            );
+            assert!(
+                !in_session.1.contains("RPC-CALLED"),
+                "`min {args}` must not reach the host: {in_session:?}"
+            );
+        }
+
+        for args in ["", "--help"] {
+            let (Some(in_session), Some(in_task)) = (
+                run_min_command(session.path(), args),
+                run_min_command(task.path(), args),
+            ) else {
+                return;
+            };
+            assert_eq!(in_session.2, in_task.2, "`min {args}`");
+            let (session_usage, task_usage) = if args.is_empty() {
+                (in_session.1, in_task.1)
+            } else {
+                (in_session.0, in_task.0)
+            };
+            for typed in commands::shared() {
+                let line = format!("  {}", typed.strip_prefix("min ").unwrap());
+                let entry = usage_entry(&session_usage, &line);
+                assert!(
+                    entry.is_some(),
+                    "`min {args}` does not list `{typed}` in a session box: {session_usage}"
+                );
+                assert_eq!(
+                    entry,
+                    usage_entry(&task_usage, &line),
+                    "`min {args}` lists `{typed}` differently in a task box: {task_usage}"
+                );
+            }
+        }
     }
 
     /// Runs the installed `min` helper as a script in `cwd`, with a `socat`
