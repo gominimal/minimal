@@ -1248,6 +1248,176 @@
    "name": "netcore"
   },
   {
+   "dependencies": [
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "The pure planning kernel of a box launch: who a box is in kernel terms, the order its mounts are made in, the order its credentials are dropped in, and how the daemon reads a launch's progress. No I/O; every function is total and its intended theorem is stated beside it.",
+   "id": "path+file:///workbench/minimal/crates/boxplan#0.0.1",
+   "manifest_path": "<root>/crates/boxplan/Cargo.toml",
+   "name": "boxplan"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxplan",
+     "path": "<root>/crates/boxplan",
+     "source": null
+    }
+   ],
+   "description": "The launch protocol between the daemon, the launcher and the box, built on boxplan's own transitions: explored and certified by crates/fv-boxplan, and checked by Kani in the proofs.",
+   "id": "path+file:///workbench/minimal/crates/boxplan-model#0.0.1",
+   "manifest_path": "<root>/crates/boxplan-model/Cargo.toml",
+   "name": "boxplan-model"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Checks, on the running kernel, the facts about Linux that crates/boxplan assumes, one line for each axiom of crates/boxplan/axioms/AXIOMS.md, and runs its design experiments.",
+   "id": "path+file:///workbench/minimal/crates/boxplan-probe#0.0.1",
+   "manifest_path": "<root>/crates/boxplan-probe/Cargo.toml",
+   "name": "boxplan-probe"
+  },
+  {
+   "dependencies": [],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-model#0.9.0",
+   "manifest_path": "<root>/crates/fv-model/Cargo.toml",
+   "name": "fv-model"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    }
+   ],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-explore#0.9.0",
+   "manifest_path": "<root>/crates/fv-explore/Cargo.toml",
+   "name": "fv-explore"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-explore",
+     "path": "<root>/crates/fv-explore",
+     "source": null
+    }
+   ],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-cert#0.9.0",
+   "manifest_path": "<root>/crates/fv-cert/Cargo.toml",
+   "name": "fv-cert"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fv-cert",
+     "path": "<root>/crates/fv-cert",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-explore",
+     "path": "<root>/crates/fv-explore",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-recheck",
+     "path": "<root>/crates/fv-recheck",
+     "source": null
+    }
+   ],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-certfile#0.9.0",
+   "manifest_path": "<root>/crates/fv-certfile/Cargo.toml",
+   "name": "fv-certfile"
+  },
+  {
+   "dependencies": [],
+   "description": null,
+   "id": "path+file:///workbench/minimal/crates/fv-recheck#0.9.0",
+   "manifest_path": "<root>/crates/fv-recheck/Cargo.toml",
+   "name": "fv-recheck"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "boxplan-model",
+     "path": "<root>/crates/boxplan-model",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "fv-model",
+     "path": "<root>/crates/fv-model",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "boxplan",
+     "path": "<root>/crates/boxplan",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-cert",
+     "path": "<root>/crates/fv-cert",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-certfile",
+     "path": "<root>/crates/fv-certfile",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-explore",
+     "path": "<root>/crates/fv-explore",
+     "source": null
+    },
+    {
+     "kind": "dev",
+     "name": "fv-recheck",
+     "path": "<root>/crates/fv-recheck",
+     "source": null
+    }
+   ],
+   "description": "The launch model (crates/boxplan-model) held to the launch kernel's tables and recorded runs: every row of model/expected.tsv, a certificate of every instance, the recorded runs of model/replay.tsv and of model/traces.tsv.",
+   "id": "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
+   "manifest_path": "<root>/crates/fv-boxplan/Cargo.toml",
+   "name": "fv-boxplan"
+  },
+  {
    "dependencies": [],
    "description": "Shared build-time version identity for min, mip, minimald, and minvmd.",
    "id": "path+file:///workbench/minimal/crates/version#0.8.0",
@@ -3332,6 +3502,15 @@
   "path+file:///workbench/minimal/crates/check#0.0.1",
   "path+file:///workbench/minimal/crates/mlog#0.0.1",
   "path+file:///workbench/minimal/crates/netcore#0.0.1",
+  "path+file:///workbench/minimal/crates/boxplan#0.0.1",
+  "path+file:///workbench/minimal/crates/boxplan-model#0.0.1",
+  "path+file:///workbench/minimal/crates/boxplan-probe#0.0.1",
+  "path+file:///workbench/minimal/crates/fv-model#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-explore#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-cert#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-certfile#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-recheck#0.9.0",
+  "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
   "path+file:///workbench/minimal/crates/version#0.8.0",
   "path+file:///workbench/minimal/crates/op#0.0.1",
   "path+file:///workbench/minimal/crates/sandbox#0.0.1",

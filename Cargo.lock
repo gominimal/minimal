@@ -660,6 +660,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxplan"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "boxplan-model"
+version = "0.0.1"
+dependencies = [
+ "boxplan",
+]
+
+[[package]]
+name = "boxplan-probe"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2273,6 +2294,52 @@ checksum = "54614a3312934d066701a80f20f15fa3b56d67ac7722b39eea5b4c9dd1d66c94"
 dependencies = [
  "thread_local",
 ]
+
+[[package]]
+name = "fv-boxplan"
+version = "0.0.1"
+dependencies = [
+ "boxplan",
+ "boxplan-model",
+ "fv-cert",
+ "fv-certfile",
+ "fv-explore",
+ "fv-model",
+ "fv-recheck",
+]
+
+[[package]]
+name = "fv-cert"
+version = "0.0.1"
+dependencies = [
+ "fv-explore",
+ "fv-model",
+]
+
+[[package]]
+name = "fv-certfile"
+version = "0.0.1"
+dependencies = [
+ "fv-cert",
+ "fv-explore",
+ "fv-model",
+ "fv-recheck",
+]
+
+[[package]]
+name = "fv-explore"
+version = "0.0.1"
+dependencies = [
+ "fv-model",
+]
+
+[[package]]
+name = "fv-model"
+version = "0.0.1"
+
+[[package]]
+name = "fv-recheck"
+version = "0.0.1"
 
 [[package]]
 name = "generational-arena"
