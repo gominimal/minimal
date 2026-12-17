@@ -1,0 +1,17 @@
+[package]
+name = "boxplan-probe"
+description = "Checks, on the running kernel, the facts about Linux that crates/boxplan assumes, one line for each axiom of crates/boxplan/axioms/AXIOMS.md, and runs its design experiments."
+rust-version.workspace = true
+version = "0.0.1"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "boxplan-probe"
+path = "src/main.rs"
+
+# The system's own calls and nothing else: a probe asks the kernel, and a
+# library between the two would be one more thing to trust about the answer.
+[dependencies]
+libc.workspace = true

@@ -95,6 +95,9 @@ paths.workspace = true
 # facts.
 uuid.workspace = true
 version.workspace = true
+# The VM's saved state, its locks and its lifecycle states, shared with the
+# `min` CLI so that it reads them without compiling this program.
+vmhost.workspace = true
 # The proxy-binary rule (`bep::store::proxy_binary_path`) that the
 # supervisor starts the Box Egress Proxy from. `min secret` names the same
 # program in a keychain item's access control, so the rule has one owner.

@@ -1,0 +1,7 @@
+# launch_proto outside fail 3 on Linux 7.3.0-4-cachyos, as an ordinary user
+read 1 0
+maps
+read 2 0
+read 3 5
+closed
+# supervisor exit: status 1
