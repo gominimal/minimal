@@ -8608,16 +8608,23 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   # An attachment entry that is not under `~/` names a path on this machine,
   # so the user's `[patches]` policy decides it. No rule decides this one and
   # the run has no terminal to ask on, so it is refused with no box created.
+  # A box of a native daemon could mount it once approved, so that refusal
+  # offers the rule. A box in a VM could not, so that one says so instead.
+  tp_native=""
+  if [ -z "$E2E_VM" ] && [ "$(uname -s)" = Linux ]; then tp_native=1; fi
+  tp_why="would require approval"
+  [ -n "$tp_native" ] || tp_why="would run in a VM"
   tp_run "$TP_DIR" e2e-p-attachment-out
   { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
-    && grep -qF "would require approval" "$WORK/tp.err" \
+    && grep -qF "$tp_why" "$WORK/tp.err" \
     && grep -qF "/etc/hostname" "$WORK/tp.err" \
     && grep -qF "No box was created." "$WORK/tp.err"; } \
-    || tp_fail "an undecided task attachment outside ~/ was not refused with exit 3 before the create"
+    || tp_fail "an undecided task attachment outside ~/ was not refused with exit 3 before the create ($tp_why)"
   echo "task run parity e2e-p-attachment-out: an undecided attachment outside ~/ refused OK"
   # An entry the policy allows is mounted in a box of a native daemon, at
-  # the path it names: the host reads what the task wrote. A daemon in a VM
-  # does not see this machine's paths, and refuses the create.
+  # the path it names: the host reads what the task wrote. A box in a VM
+  # does not see this machine's paths, so the run is refused before the
+  # create.
   # The directory is this run's own, so the teardown removes only what the
   # test made; hook_mktemp prints it with no symbolic link on the way. The
   # user makes the parent, and the entry names a directory in it that does
@@ -8628,17 +8635,18 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
     "$tp_host_entry" "$tp_host_entry" >> "$TP_DIR/minimal.toml"
   e2e_policy "[patches]
 allow = [\"$tp_host_entry\"]"
-  if [ -z "$E2E_VM" ] && [ "$(uname -s)" = Linux ]; then
+  if [ -n "$tp_native" ]; then
     tp_expect 0 "WROTE" e2e-p-attachment-host
     [ "$(cat "$tp_host_entry/mark" 2>/dev/null)" = FROM_THE_BOX ] \
       || tp_fail "the host did not see the file the task wrote in its approved attachment, which the mapping created"
     echo "task run parity e2e-p-attachment-host: an approved attachment outside ~/ mounted OK"
   else
     tp_run "$TP_DIR" e2e-p-attachment-host
-    { [ "$tp_rc" = 3 ] && grep -qF "this box runs in a VM" "$WORK/tp.err" \
+    { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
+      && grep -qF "would run in a VM" "$WORK/tp.err" \
       && grep -qF "No box was created." "$WORK/tp.err"; } \
-      || tp_fail "a daemon in a VM did not refuse an approved task attachment outside ~/"
-    echo "task run parity e2e-p-attachment-host: refused by a daemon in a VM OK"
+      || tp_fail "an approved task attachment outside ~/ was not refused before the create for a box in a VM"
+    echo "task run parity e2e-p-attachment-host: refused for a box in a VM OK"
   fi
   # A `deny` rule wins over the `allow` that names the same path: the run is
   # refused with exit 3 before the create, on every lane, and writes nothing.
@@ -8655,7 +8663,8 @@ deny = [\"$tp_host_entry\"]"
     || tp_fail "a task attachment the policy denies was not refused with exit 3 before the create"
   echo "task run parity e2e-p-attachment-host: a denied attachment outside ~/ refused OK"
   # An allowed entry inside another allowed entry that is read-write is
-  # refused with exit 3 before the create, on every lane, naming both.
+  # refused with exit 3 before the create, naming both. For a box in a VM
+  # the run is refused before that, as any entry to be mounted is.
   printf '\n[tasks.e2e-p-attachment-nested]\n%s\n%s\nbash = "echo NESTED > %s/mark"\n' \
     "attachments.dir.\"$TP_HOST_DIR\" = \"read-write\"" \
     "attachments.dir.\"$tp_host_entry\" = \"read-only\"" \
@@ -8663,8 +8672,10 @@ deny = [\"$tp_host_entry\"]"
   e2e_policy "[patches]
 allow = [\"$TP_HOST_DIR\", \"$tp_host_entry\"]"
   tp_run "$TP_DIR" e2e-p-attachment-nested
+  tp_why="\"$tp_host_entry\" inside the read-write"
+  [ -n "$tp_native" ] || tp_why="would run in a VM"
   { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
-    && grep -qF "\"$tp_host_entry\" inside the read-write" "$WORK/tp.err" \
+    && grep -qF "$tp_why" "$WORK/tp.err" \
     && grep -qF "No box was created." "$WORK/tp.err" \
     && [ ! -e "$TP_HOST_DIR/mark" ]; } \
     || tp_fail "an attachment inside a read-write attachment was not refused with exit 3 before the create"
