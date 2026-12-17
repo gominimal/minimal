@@ -1766,7 +1766,7 @@ fn screen_snapshot_drops_wide_continuation_cells() {
 fn hvp_positions_like_cup() {
     // btop positions exclusively with HVP (`f`); it must behave like CUP
     // (gominimal/minimal#1197). Guards the gominimal/vt100-rust fork's
-    // patch against being dropped.
+    // attachment against being dropped.
     let mut parser = vt100::Parser::new(5, 10, 0);
     parser.process("\u{1b}[3;7fX\u{1b}[fY".as_bytes());
     assert_eq!(parser.screen().cell(2, 6).unwrap().contents(), "X");
@@ -1847,7 +1847,7 @@ async fn get_attrs_tracks_title_and_io_times() {
                 working: DaemonAbsPath::root(),
                 cache: DaemonAbsPath::root(),
                 home: DaemonAbsPath::root(),
-                patches: DaemonAbsPath::root(),
+                attachments: DaemonAbsPath::root(),
                 hooks: DaemonAbsPath::root(),
             },
             sz: DEFAULT_SIZE,
@@ -1926,7 +1926,7 @@ async fn kill_tears_down_host_and_reaps_process() {
                 working: DaemonAbsPath::root(),
                 cache: DaemonAbsPath::root(),
                 home: DaemonAbsPath::root(),
-                patches: DaemonAbsPath::root(),
+                attachments: DaemonAbsPath::root(),
                 hooks: DaemonAbsPath::root(),
             },
             sz: DEFAULT_SIZE,
@@ -2017,7 +2017,7 @@ fn test_paths() -> BoxPaths {
         working: DaemonAbsPath::root(),
         cache: DaemonAbsPath::root(),
         home: DaemonAbsPath::root(),
-        patches: DaemonAbsPath::root(),
+        attachments: DaemonAbsPath::root(),
         hooks: DaemonAbsPath::root(),
     }
 }
@@ -2254,7 +2254,7 @@ fn bare_composition() -> Arc<boxes::core::compose::Composition> {
         boxes::core::compose::Composition::try_from(WireComposition {
             version: COMPOSITION_SNAPSHOT_VERSION,
             vars: Vec::new(),
-            patches: Vec::new(),
+            attachments: Vec::new(),
             packages: Vec::new(),
             lifecycle_hooks: Vec::new(),
             orientation: Default::default(),
@@ -8514,7 +8514,7 @@ fn a_runs_failed_setup_step_exits_125() {
 /// that opens once the box is on the switch, as any argv's is. A hook launch
 /// of the same box holds the shell, so the command does not start before
 /// the activate hooks end. Its failed setup keeps the sandbox's status, and
-/// no task patch is read for it.
+/// no task attachment is read for it.
 #[test]
 fn a_launch_runs_a_command_on_the_terminal_when_the_spec_has_one() {
     use mfile::spec::{BoxSpec, SpecFlags};
@@ -9552,7 +9552,7 @@ impl StoredBox {
             working: object.workspace_path(),
             cache: object.cache_path(),
             home: object.home_path(),
-            patches: object.patches_path(),
+            attachments: object.attachments_path(),
             hooks: object.hooks_path(),
         };
         for dir in [&paths.working, &paths.cache, &paths.home] {
@@ -9575,7 +9575,7 @@ impl StoredBox {
                 working: self.paths.working.clone(),
                 cache: self.paths.cache.clone(),
                 home: self.paths.home.clone(),
-                patches: self.paths.patches.clone(),
+                attachments: self.paths.attachments.clone(),
                 hooks: self.paths.hooks.clone(),
             },
             sz: DEFAULT_SIZE,
@@ -11257,13 +11257,13 @@ fn an_abandoned_launch_kills_the_program_the_supervisor_forked() {
     assert!(ended, "the program the supervisor forked is killed with it");
 }
 
-/// A run's launch of its task mounts the task's own `patch` table, in
+/// A run's launch of its task mounts the task's own `attachment` table, in
 /// either spelling, read from the box's `minimal.toml`. A launch of the
-/// shell, a box whose entrypoint is not a run and a task with no patch
+/// shell, a box whose entrypoint is not a run and a task with no attachment
 /// mount none. An entry that is not under `~/` refuses the launch, as the
 /// daemon's own task run refused it.
 #[test]
-fn a_task_launch_mounts_its_tasks_own_patch_table() {
+fn a_task_launch_mounts_its_tasks_own_attachment_table() {
     use mfile::spec::{BoxSpec, SpecFlags};
     use std::sync::Arc;
 
@@ -11289,76 +11289,76 @@ fn a_task_launch_mounts_its_tasks_own_patch_table() {
     let launch = |entry: &str, box_type: &str| launch_as(entry, box_type, true);
     let argv = LaunchEntrypoint::Argv {
         program: "/usr/bin/bash".to_string(),
-        args: vec!["-c".to_string(), "cat ~/.e2e-p-patch".to_string()],
+        args: vec!["-c".to_string(), "cat ~/.e2e-p-attachment".to_string()],
     };
-    for key in ["patch", "patches"] {
-        let (_repo, _state, ctx) = crate::task_patches::fixture_ctx(&format!(
-            "[tasks.p]\n{key}.file.\"~/.e2e-p-patch\" = \"read-write\"\n\
-             bash = \"cat ~/.e2e-p-patch\"\n\n[tasks.plain]\nbash = \"true\"\n"
+    for key in ["attachments", "attachment", "patches", "patch"] {
+        let (_repo, _state, ctx) = crate::task_attachments::fixture_ctx(&format!(
+            "[tasks.p]\n{key}.file.\"~/.e2e-p-attachment\" = \"read-write\"\n\
+             bash = \"cat ~/.e2e-p-attachment\"\n\n[tasks.plain]\nbash = \"true\"\n"
         ));
-        let (task, patch) = launch("p", boxes::TASK_BOX_TYPE)
-            .task_patch(&ctx, &argv)
+        let (task, attachment) = launch("p", boxes::TASK_BOX_TYPE)
+            .task_attachment(&ctx, &argv)
             .expect("a `~/` entry is not refused")
-            .unwrap_or_else(|| panic!("{key}: the task's patch is mounted"));
+            .unwrap_or_else(|| panic!("{key}: the task's attachment is mounted"));
         assert_eq!(task, "p");
         assert_eq!(
-            patch.file.get("~/.e2e-p-patch"),
-            Some(&mfile::PatchSetting::ReadWrite),
+            attachment.file.get("~/.e2e-p-attachment"),
+            Some(&mfile::AttachmentSetting::ReadWrite),
             "{key}"
         );
         assert!(
             launch("p", boxes::TASK_BOX_TYPE)
-                .task_patch(&ctx, &LaunchEntrypoint::Shell)
+                .task_attachment(&ctx, &LaunchEntrypoint::Shell)
                 .unwrap()
                 .is_none(),
-            "{key}: a shell launch mounts no task patch"
+            "{key}: a shell launch mounts no task attachment"
         );
         assert!(
             launch_as("p", boxes::TASK_BOX_TYPE, false)
-                .task_patch(&ctx, &argv)
+                .task_attachment(&ctx, &argv)
                 .unwrap()
                 .is_none(),
-            "{key}: a box whose entrypoint is not a run mounts no task patch"
+            "{key}: a box whose entrypoint is not a run mounts no task attachment"
         );
         let mut on_terminal = launch("p", boxes::TASK_BOX_TYPE);
         if let Some(spec) = on_terminal.spec.as_mut() {
             Arc::make_mut(spec).pty_enabled = true;
         }
         assert!(
-            on_terminal.task_patch(&ctx, &argv).unwrap().is_none(),
-            "{key}: a box whose argv runs on its terminal is no run and mounts no task patch"
+            on_terminal.task_attachment(&ctx, &argv).unwrap().is_none(),
+            "{key}: a box whose argv runs on its terminal is no run and mounts no task attachment"
         );
         assert!(
             launch("plain", boxes::TASK_BOX_TYPE)
-                .task_patch(&ctx, &argv)
+                .task_attachment(&ctx, &argv)
                 .unwrap()
                 .is_none(),
-            "{key}: a task with no patch mounts none"
+            "{key}: a task with no attachment mounts none"
         );
     }
 
-    let (_repo, _state, ctx) = crate::task_patches::fixture_ctx(
-        "[tasks.peek]\npatch.file.\"/etc/hosts\" = \"read-only\"\nbash = \"true\"\n",
+    let (_repo, _state, ctx) = crate::task_attachments::fixture_ctx(
+        "[tasks.peek]\nattachment.file.\"/etc/hosts\" = \"read-only\"\nbash = \"true\"\n",
     );
     let refused = launch("peek", boxes::TASK_BOX_TYPE)
-        .task_patch(&ctx, &argv)
+        .task_attachment(&ctx, &argv)
         .unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
-    assert!(TaskPatchRefused::of(&refused).is_some());
+    assert!(TaskAttachmentRefused::of(&refused).is_some());
     assert_eq!(
         refused.to_string(),
-        "refused task 'peek': its `patch.file` entry `/etc/hosts` is not under `~/`, the \
-         session's home, and a task may patch in only paths there; a loadout copies host files \
+        "refused task 'peek': its `attachments.file` entry `/etc/hosts` is not under `~/`, the \
+         session's home, and a task may attach in only paths there; a loadout copies host files \
          in at activation, not as a live mount"
     );
 }
 
 /// The launch decides from the run entrypoint, never from the Box Type's
 /// name or root (BOX-245): a run entry of another type mounts the task's
-/// patch table as a task-typed run does, and refuses an entry outside `~/`
+/// attachment table as a task-typed run does, and refuses an entry outside `~/`
 /// the same way.
 #[test]
-fn a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does() {
+fn a_run_entry_of_another_type_mounts_its_attachment_table_as_a_task_does() {
     use mfile::spec::{BoxSpec, SpecFlags};
     use std::sync::Arc;
 
@@ -11381,25 +11381,25 @@ fn a_run_entry_of_another_type_mounts_its_patch_table_as_a_task_does() {
         program: "/usr/bin/bash".to_string(),
         args: Vec::new(),
     };
-    let (_repo, _state, ctx) = crate::task_patches::fixture_ctx(
-        "[tasks.p]\npatch.file.\"~/.e2e-p-patch\" = \"read-write\"\nbash = \"true\"\n\n\
-         [tasks.peek]\npatch.file.\"/etc/hosts\" = \"read-only\"\nbash = \"true\"\n",
+    let (_repo, _state, ctx) = crate::task_attachments::fixture_ctx(
+        "[tasks.p]\nattachment.file.\"~/.e2e-p-attachment\" = \"read-write\"\nbash = \"true\"\n\n\
+         [tasks.peek]\nattachment.file.\"/etc/hosts\" = \"read-only\"\nbash = \"true\"\n",
     );
     for box_type in [boxes::TASK_BOX_TYPE, boxes::SESSION_BOX_TYPE, "ci"] {
-        let (task, patch) = launch("p", box_type)
-            .task_patch(&ctx, &argv)
+        let (task, attachment) = launch("p", box_type)
+            .task_attachment(&ctx, &argv)
             .expect("a `~/` entry is not refused")
-            .unwrap_or_else(|| panic!("{box_type}: the run's patch is mounted"));
+            .unwrap_or_else(|| panic!("{box_type}: the run's attachment is mounted"));
         assert_eq!(task, "p");
         assert_eq!(
-            patch.file.get("~/.e2e-p-patch"),
-            Some(&mfile::PatchSetting::ReadWrite),
+            attachment.file.get("~/.e2e-p-attachment"),
+            Some(&mfile::AttachmentSetting::ReadWrite),
             "{box_type}"
         );
         let refused = launch("peek", box_type)
-            .task_patch(&ctx, &argv)
+            .task_attachment(&ctx, &argv)
             .unwrap_err();
-        assert!(TaskPatchRefused::of(&refused).is_some(), "{box_type}");
+        assert!(TaskAttachmentRefused::of(&refused).is_some(), "{box_type}");
     }
 }
 
@@ -11412,7 +11412,7 @@ fn a_specs_state_key_picks_the_boxs_state_base() {
     use mfile::spec::{BoxSpec, SpecFlags};
     use std::sync::Arc;
 
-    let (_repo, _state, ctx) = crate::task_patches::fixture_ctx("");
+    let (_repo, _state, ctx) = crate::task_attachments::fixture_ctx("");
     let cache = test_paths().cache;
     let launch = |key: Option<&str>| {
         let mut spec =

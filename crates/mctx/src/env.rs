@@ -9,7 +9,7 @@ use std::{
 use crate::{AddDepMode, Context, Error};
 use futures::stream::StreamExt;
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives, TransitivesDep};
-use mfile::{EnvPatches, EnvVarValue};
+use mfile::{EnvAttachments, EnvVarValue};
 use op::Runnable;
 use ot::OpTracker;
 #[cfg(target_os = "linux")]
@@ -71,7 +71,7 @@ impl EnvChannel<'_> {
         ) {
             Ok(setup) => {
                 if !setup.fs_mappings.dir.is_empty() || !setup.fs_mappings.file.is_empty() {
-                    writeln!(stream, "msg:Error: A package needed for this install requires files from your host to be patched in,").ok();
+                    writeln!(stream, "msg:Error: A package needed for this install requires files from your host to be attached,").ok();
                     writeln!(
                         stream,
                         "msg:which cannot be performed within an existing session."
@@ -350,10 +350,10 @@ impl EnvChannel<'_> {
             }
             Some((t, g)) => (t, g),
         };
-        // The same `[patches]` gate `mip run <task>` applies, before the task's patches reach
+        // The same `[patches]` gate `mip run <task>` applies, before the task's attachments reach
         // `make_env`. A nested `run` is another way to run a project task by name, so without
         // the gate it would get past the policy.
-        let task = match crate::gate_task_patches(&build_ctx, task_name, task) {
+        let task = match crate::gate_task_attachments(&build_ctx, task_name, task) {
             Err(e) => return EnvChannel::write_error(e, stream),
             Ok(gated) => {
                 if let Some(notice) = gated.ignored_notice(task_name) {
@@ -392,13 +392,13 @@ impl EnvChannel<'_> {
                         None
                     },
                     task.state_key.as_ref(),
-                    Some(&task.patch),
+                    Some(&task.attachment),
                     Some(&task.vars),
                     task.packages.clone(),
                     // A nested `min task` inside a bound-dir sandbox: paths are mirrored
                     // one-for-one and `sandbox` gave this process the outer environment's
                     // `HOME`, so the ambient home is the outer home.
-                    PatchHome::Ambient,
+                    AttachmentHome::Ambient,
                 )
                 .await?;
 
@@ -610,10 +610,10 @@ pub struct EnvArgs<'a> {
     /// How the working directory is laid out; see [`WdLayout`].
     pub wd_layout: WdLayout,
     /// Any additional pinhole bind mounts / file mappings.
-    pub patches: Option<&'a EnvPatches>,
-    /// The home directory `~/`-rooted patch paths expand against, and that
+    pub attachments: Option<&'a EnvAttachments>,
+    /// The home directory `~/`-rooted attachment paths expand against, and that
     /// the sandbox reports as `$HOME`.
-    pub home: PatchHome,
+    pub home: AttachmentHome,
 
     /// Environment variables to set.
     pub env_vars: Option<&'a BTreeMap<String, EnvVarValue>>,
@@ -1027,8 +1027,8 @@ fn eval_task_string(var_ctx: &common::ncl_eval::VarCtx, s: &str) -> Result<Strin
     })
 }
 
-/// Names the package that declared a patch path, or the task when the path came from the task's
-/// own `patch` table.
+/// Names the package that declared an attachment path, or the task when the path came from the task's
+/// own `attachment` table.
 fn declared_by(packages: &BTreeMap<String, String>, declared: &str, task: &str) -> String {
     match packages.get(declared) {
         Some(p) => format!("package `{p}`"),
@@ -1036,55 +1036,58 @@ fn declared_by(packages: &BTreeMap<String, String>, declared: &str, task: &str) 
     }
 }
 
-/// A patch path in the session home that passes through a symbolic link.
+/// An attachment path in the session home that passes through a symbolic link.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SymlinkedPatch {
-    /// The link, relative to the home: the patch path itself or a parent.
+pub(crate) struct SymlinkedAttachment {
+    /// The link, relative to the home: the attachment path itself or a parent.
     pub(crate) link: PathBuf,
     /// Where the link points, when it could be read.
     pub(crate) target: Option<PathBuf>,
 }
 
-/// Why a patch path in the session home is refused.
+/// Why an attachment path in the session home is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UnsafePatch {
+pub(crate) enum UnsafeAttachment {
     ParentDir,
-    Symlink(SymlinkedPatch),
+    Symlink(SymlinkedAttachment),
 }
 
-/// Finds why the patch at `path` cannot be mounted from the session `home`,
+/// Finds why the attachment at `path` cannot be mounted from the session `home`,
 /// or `None` when nothing on it is unsafe.
 ///
 /// A path with a `..` component is refused wherever it points. The link walk
-/// in [`find_symlinked_patch`] checks the path as written and stops at the
+/// in [`find_symlinked_attachment`] checks the path as written and stops at the
 /// first missing component, while the sandbox creates that component and the
 /// kernel then resolves the `..` after it, and any link beyond, itself.
-pub(crate) fn find_unsafe_patch(home: &Path, path: &Path) -> std::io::Result<Option<UnsafePatch>> {
+pub(crate) fn find_unsafe_attachment(
+    home: &Path,
+    path: &Path,
+) -> std::io::Result<Option<UnsafeAttachment>> {
     if path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Ok(Some(UnsafePatch::ParentDir));
+        return Ok(Some(UnsafeAttachment::ParentDir));
     }
-    Ok(find_symlinked_patch(home, path)?.map(UnsafePatch::Symlink))
+    Ok(find_symlinked_attachment(home, path)?.map(UnsafeAttachment::Symlink))
 }
 
 /// Finds the first symbolic link on `path` below `home`, walking one component at a time
-/// without following any link. `path` has no `..` component, because [`find_unsafe_patch`]
+/// without following any link. `path` has no `..` component, because [`find_unsafe_attachment`]
 /// refuses one first.
 ///
 /// A link that stays inside the home is refused too, because the sandbox resolves the mount
 /// point through it against a different root than the bind source. A path outside `home` is not
 /// the box's to change and is not checked. The walk stops at the first component that does not
-/// exist, since a read-write patch creates the rest. It stops too at a component below a regular
-/// file, and the sandbox then fails that patch with an error that names who declared it.
+/// exist, since a read-write attachment creates the rest. It stops too at a component below a regular
+/// file, and the sandbox then fails that attachment with an error that names who declared it.
 ///
 /// The check runs before the sandbox mounts, so it does not catch a link the box makes between
 /// this walk and the mount.
-pub(crate) fn find_symlinked_patch(
+pub(crate) fn find_symlinked_attachment(
     home: &Path,
     path: &Path,
-) -> std::io::Result<Option<SymlinkedPatch>> {
+) -> std::io::Result<Option<SymlinkedAttachment>> {
     let Ok(rel) = path.strip_prefix(home) else {
         return Ok(None);
     };
@@ -1095,7 +1098,7 @@ pub(crate) fn find_symlinked_patch(
         link.push(component);
         match std::fs::symlink_metadata(&at) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Ok(Some(SymlinkedPatch {
+                return Ok(Some(SymlinkedAttachment {
                     link,
                     target: std::fs::read_link(&at).ok(),
                 }));
@@ -1115,9 +1118,13 @@ pub(crate) fn find_symlinked_patch(
     Ok(None)
 }
 
-/// The refusal for a patch through a symbolic link. The box chose the link target, so its
+/// The refusal for an attachment through a symbolic link. The box chose the link target, so its
 /// control characters are escaped.
-pub(crate) fn symlinked_patch_refusal(found: &SymlinkedPatch, declared: &str, by: &str) -> String {
+pub(crate) fn symlinked_attachment_refusal(
+    found: &SymlinkedAttachment,
+    declared: &str,
+    by: &str,
+) -> String {
     let link = found.link.display();
     let target = found
         .target
@@ -1125,16 +1132,16 @@ pub(crate) fn symlinked_patch_refusal(found: &SymlinkedPatch, declared: &str, by
         .map(|t| format!(" to `{}`", printable(&t.to_string_lossy())))
         .unwrap_or_default();
     format!(
-        "refused the patch `{declared}` from {by}: `~/{link}` in the session's home is a \
-         symbolic link{target}. A patch is never mounted through a symbolic link. Replace \
+        "refused the attachment `{declared}` from {by}: `~/{link}` in the session's home is a \
+         symbolic link{target}. An attachment is never mounted through a symbolic link. Replace \
          `~/{link}` in the session with a real directory or file."
     )
 }
 
-pub(crate) fn parent_dir_patch_refusal(declared: &str, by: &str) -> String {
+pub(crate) fn parent_dir_attachment_refusal(declared: &str, by: &str) -> String {
     format!(
-        "refused the patch `{declared}` from {by}: the path contains `..`. A patch path \
-         cannot contain `..`. Declare the patch without `..`."
+        "refused the attachment `{declared}` from {by}: the path contains `..`. An attachment path \
+         cannot contain `..`. Declare the attachment without `..`."
     )
 }
 
@@ -1155,10 +1162,10 @@ fn printable(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Refuses the first patch whose path in the session home has a `..`
-/// component or passes through a symbolic link, naming the patch as it was
+/// Refuses the first attachment whose path in the session home has a `..`
+/// component or passes through a symbolic link, naming the attachment as it was
 /// declared.
-fn refuse_unsafe_patches(
+fn refuse_unsafe_attachments(
     home: &Path,
     fs_mappings: &[common::FsMapping],
     declarations: &BTreeMap<String, Vec<DeclaredMapping<'_>>>,
@@ -1167,9 +1174,9 @@ fn refuse_unsafe_patches(
 ) -> Result<(), Error> {
     for mapping in fs_mappings {
         let path = Path::new(&mapping.host_path);
-        let found = find_unsafe_patch(home, path).map_err(|e| {
+        let found = find_unsafe_attachment(home, path).map_err(|e| {
             Error::IO(
-                "checking a patch path for symbolic links",
+                "checking an attachment path for symbolic links",
                 path.to_path_buf(),
                 e,
             )
@@ -1181,18 +1188,22 @@ fn refuse_unsafe_patches(
             .map_or(mapping.host_path.as_str(), |d| d.declared.as_str());
         let by = declared_by(packages, declared, task);
         let refusal = match &found {
-            UnsafePatch::ParentDir => {
-                tracing::warn!(task, patch = declared, "refusing a patch path with `..`");
-                parent_dir_patch_refusal(declared, &by)
-            }
-            UnsafePatch::Symlink(link) => {
+            UnsafeAttachment::ParentDir => {
                 tracing::warn!(
                     task,
-                    patch = declared,
-                    link = %link.link.display(),
-                    "refusing a patch through a symbolic link in the session home"
+                    attachment = declared,
+                    "refusing an attachment path with `..`"
                 );
-                symlinked_patch_refusal(link, declared, &by)
+                parent_dir_attachment_refusal(declared, &by)
+            }
+            UnsafeAttachment::Symlink(link) => {
+                tracing::warn!(
+                    task,
+                    attachment = declared,
+                    link = %link.link.display(),
+                    "refusing an attachment through a symbolic link in the session home"
+                );
+                symlinked_attachment_refusal(link, declared, &by)
             }
         };
         return Err(Error::Other(anyhow::anyhow!("{refusal}")));
@@ -1200,7 +1211,7 @@ fn refuse_unsafe_patches(
     Ok(())
 }
 
-/// One declared patch entry, among possibly several that expand to the same host path.
+/// One declared attachment entry, among possibly several that expand to the same host path.
 ///
 /// A directory mapping and a file mapping can expand to the same path. `Config::validate`
 /// processes directories first, so a missing read-write directory is created there and a later
@@ -1212,29 +1223,29 @@ struct DeclaredMapping<'a> {
     read_only: bool,
 }
 
-/// Expanded path → the declaration(s) of `patch` behind it, with `~/`
+/// Expanded path → the declaration(s) of `attachment` behind it, with `~/`
 /// expanded against `home`. A declaration that does not expand is left out.
-fn patch_declarations<'a>(
-    patch: &'a EnvPatches,
+fn attachment_declarations<'a>(
+    attachment: &'a EnvAttachments,
     home: Option<&Path>,
 ) -> BTreeMap<String, Vec<DeclaredMapping<'a>>> {
-    patch
+    attachment
         .dir
         .iter()
         .map(|(declared, setting)| (declared, false, setting))
         .chain(
-            patch
+            attachment
                 .file
                 .iter()
                 .map(|(declared, setting)| (declared, true, setting)),
         )
         .filter_map(|(declared, is_file, setting)| {
             Some((
-                EnvPatches::expand_home(declared, home).ok()?,
+                EnvAttachments::expand_home(declared, home).ok()?,
                 DeclaredMapping {
                     declared,
                     is_file,
-                    read_only: matches!(setting, mfile::PatchSetting::ReadOnly),
+                    read_only: matches!(setting, mfile::AttachmentSetting::ReadOnly),
                 },
             ))
         })
@@ -1244,31 +1255,31 @@ fn patch_declarations<'a>(
         })
 }
 
-/// The mappings of task `task`'s own `patch` table for a box in the session
+/// The mappings of task `task`'s own `attachment` table for a box in the session
 /// layout, as [`Env::build`] mounts them for a task it runs there: `~/`
 /// expands against the box's `home`, and a mapping inside `home` or
 /// `working` lands at the matching path under `/home` or `/workbench`. A
-/// patch path with a `..` component or through a symbolic link in the home
+/// attachment path with a `..` component or through a symbolic link in the home
 /// is refused, as there.
 ///
 /// # Errors
 ///
 /// A path that does not expand, or one that is refused, named as declared.
-pub fn session_patch_mappings(
+pub fn session_attachment_mappings(
     task: &str,
-    patch: &EnvPatches,
+    attachment: &EnvAttachments,
     home: &Path,
     working: &Path,
 ) -> Result<Vec<common::FsMapping>, Error> {
     let none = BTreeMap::new();
-    let fs_mappings = patch.to_fs_mappings(Some(home)).map_err(|e| {
+    let fs_mappings = attachment.to_fs_mappings(Some(home)).map_err(|e| {
         Error::Other(anyhow::anyhow!(
             "{e} (declared by {})",
             declared_by(&none, &e.declared, task)
         ))
     })?;
-    let declarations = patch_declarations(patch, Some(home));
-    refuse_unsafe_patches(home, &fs_mappings, &declarations, &none, task)?;
+    let declarations = attachment_declarations(attachment, Some(home));
+    refuse_unsafe_attachments(home, &fs_mappings, &declarations, &none, task)?;
     Ok(fs_mappings
         .into_iter()
         .map(|m| session_mapping(m, home, working))
@@ -1276,15 +1287,15 @@ pub fn session_patch_mappings(
 }
 
 /// Attributes a sandbox build failure `e` to the entry of task `task`'s own
-/// `patch` table behind it, as [`Env::build`] does: a missing read-only
+/// `attachment` table behind it, as [`Env::build`] does: a missing read-only
 /// source names the entry as declared. `None` when no entry is behind it.
-pub fn session_patch_error(
+pub fn session_attachment_error(
     e: &sandbox::Error,
     task: &str,
-    patch: &EnvPatches,
+    attachment: &EnvAttachments,
     home: &Path,
 ) -> Option<Error> {
-    let declarations = patch_declarations(patch, Some(home));
+    let declarations = attachment_declarations(attachment, Some(home));
     attribute_fs_mapping_error(e, &declarations, &BTreeMap::new(), task)
 }
 
@@ -1322,21 +1333,23 @@ fn attribute_fs_mapping_error(
     let by = declared_by(fs_mapping_packages, declared, task);
     let msg = match *op {
         "fs mapping" => {
-            format!("{e}; read-only patch source `{declared}` does not exist (declared by {by})")
+            format!(
+                "{e}; read-only attachment source `{declared}` does not exist (declared by {by})"
+            )
         }
         _ => format!("{e}; mapped in by {by}, which declares it as `{declared}`"),
     };
     Some(Error::Other(anyhow::anyhow!(msg)))
 }
 
-/// The home directory this environment's `~/`-rooted patch paths expand against, and that its
+/// The home directory this environment's `~/`-rooted attachment paths expand against, and that its
 /// sandbox reports as `$HOME`.
 ///
 /// The ambient home is wrong inside the guest, where `minimald` is pid 1 with `HOME=/`.
 /// Expanding against it puts package-declared files at the root of a read-only rootfs, failing
 /// with `EROFS`. So the caller names the home.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum PatchHome {
+pub enum AttachmentHome {
     /// The home of the process building the environment (`$HOME`).
     ///
     /// The sandbox mirrors host paths one-for-one (`WdSetup::BoundDir`), so the home a package
@@ -1350,7 +1363,7 @@ pub enum PatchHome {
     Session(paths::DaemonAbsPath),
 }
 
-impl PatchHome {
+impl AttachmentHome {
     /// The directory to expand `~/` against, or `None` when there is no home
     /// to be had (an [`Ambient`](Self::Ambient) home with `HOME` unset).
     #[must_use]
@@ -1378,7 +1391,7 @@ impl<'a> Env<'a> {
         let base_dir = ctx.daemon.config.task_base_dir();
 
         let SetupForPackages {
-            fs_mappings: mut patch,
+            fs_mappings: mut attachment,
             fs_mapping_packages,
             state_dirs,
             env_vars: mut pkg_env_vars,
@@ -1386,8 +1399,8 @@ impl<'a> Env<'a> {
         } = SetupForPackages::build(graph, args.transitives.keys())
             .map_err(|e| Error::IO("package setup", "".into(), e))?;
 
-        if let Some(p) = args.patches {
-            patch.union(p);
+        if let Some(p) = args.attachments {
+            attachment.union(p);
         }
         if let Some(vars) = args.env_vars {
             pkg_env_vars.extend(
@@ -1409,34 +1422,34 @@ impl<'a> Env<'a> {
             );
         }
 
-        // `~/`-rooted patch paths expand against the home the caller named (see [`PatchHome`]),
+        // `~/`-rooted attachment paths expand against the home the caller named (see [`AttachmentHome`]),
         // and the same home goes on to the sandbox as `$HOME` so a mapped-in `~/.claude.json`
         // lands where the process will look for it. A home that cannot hold the file, notably
         // `/` for `minimald` as pid 1 in the guest, is refused with the package named instead of
         // landing the file at the root of a read-only rootfs.
         let home = args.home.resolve();
-        let fs_mappings = patch.to_fs_mappings(home.as_deref()).map_err(|e| {
+        let fs_mappings = attachment.to_fs_mappings(home.as_deref()).map_err(|e| {
             Error::Other(anyhow::anyhow!(
                 "{e} (declared by {})",
                 declared_by(&fs_mapping_packages, &e.declared, args.name)
             ))
         })?;
         // `sandbox` sees only the expanded path, so its fs-mapping failures name a path nobody
-        // wrote down. Every declaration at a path is kept, from the merged patch set including
-        // the task's own `patch` table, for [`attribute_fs_mapping_error`] to name the declared
+        // wrote down. Every declaration at a path is kept, from the merged attachment set including
+        // the task's own `attachment` table, for [`attribute_fs_mapping_error`] to name the declared
         // form.
-        let declarations = patch_declarations(&patch, home.as_deref());
+        let declarations = attachment_declarations(&attachment, home.as_deref());
 
         // A box owns its home, so code it runs can turn any path there into a symbolic link. The
         // sandbox follows such a link for the bind source and resolves the mount point through it
-        // as well, so a patch through a link is mounted somewhere other than where it was
-        // declared, or the task fails to start with nothing said. A `..` in a patch path is
+        // as well, so an attachment through a link is mounted somewhere other than where it was
+        // declared, or the task fails to start with nothing said. A `..` in an attachment path is
         // refused too, since the walk cannot see past it. Only a session home is the box's. An
         // ambient home is the invoking user's own.
-        if matches!(args.home, PatchHome::Session(_))
+        if matches!(args.home, AttachmentHome::Session(_))
             && let Some(home) = home.as_deref()
         {
-            refuse_unsafe_patches(
+            refuse_unsafe_attachments(
                 home,
                 &fs_mappings,
                 &declarations,
@@ -1723,7 +1736,7 @@ impl tokio::io::AsyncWrite for StreamWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ConfigBuilder, TaskPatchPolicy};
+    use crate::{ConfigBuilder, TaskAttachmentPolicy};
     use sandbox::Channel;
     use std::io::{BufRead, BufReader};
     use tempfile::tempdir;
@@ -1732,22 +1745,26 @@ mod tests {
     /// read-only rootfs. A session home expands, and `/` is still refused.
     #[test]
     fn a_session_home_expands_where_the_ambient_one_is_refused() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [(
+                "~/.claude.json".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
+            )]
+            .into(),
             ..Default::default()
         };
 
-        let session = PatchHome::Session(
+        let session = AttachmentHome::Session(
             paths::DaemonAbsPath::try_new("/var/lib/minimal/sessions/s1/home").unwrap(),
         );
         let home = session.resolve().expect("a session always has a home");
         assert_eq!(
-            patches.to_fs_mappings(Some(&home)).unwrap()[0].host_path,
+            attachments.to_fs_mappings(Some(&home)).unwrap()[0].host_path,
             "/var/lib/minimal/sessions/s1/home/.claude.json",
         );
 
         assert!(
-            patches.to_fs_mappings(Some(Path::new("/"))).is_err(),
+            attachments.to_fs_mappings(Some(Path::new("/"))).is_err(),
             "a pid-1 daemon with no session home to offer must still refuse `/`"
         );
     }
@@ -1766,21 +1783,24 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_directory_patch_is_not_refused() {
+    fn a_plain_directory_attachment_is_not_refused() {
         let home = linked_home();
         let h = home.path();
-        assert_eq!(find_symlinked_patch(h, &h.join("plain")).unwrap(), None);
         assert_eq!(
-            find_symlinked_patch(h, &h.join("plain/inner")).unwrap(),
+            find_symlinked_attachment(h, &h.join("plain")).unwrap(),
             None
         );
         assert_eq!(
-            find_symlinked_patch(h, &h.join("plain/missing/deeper")).unwrap(),
+            find_symlinked_attachment(h, &h.join("plain/inner")).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_symlinked_attachment(h, &h.join("plain/missing/deeper")).unwrap(),
             None,
             "a path that does not exist yet has no link on it"
         );
         assert_eq!(
-            find_symlinked_patch(h, Path::new("/etc/hostname")).unwrap(),
+            find_symlinked_attachment(h, Path::new("/etc/hostname")).unwrap(),
             None,
             "a path outside the home is not the box's and is not checked"
         );
@@ -1791,8 +1811,8 @@ mod tests {
         let home = linked_home();
         let h = home.path();
         assert_eq!(
-            find_symlinked_patch(h, &h.join("e810")).unwrap(),
-            Some(SymlinkedPatch {
+            find_symlinked_attachment(h, &h.join("e810")).unwrap(),
+            Some(SymlinkedAttachment {
                 link: "e810".into(),
                 target: Some("/etc".into())
             })
@@ -1803,14 +1823,14 @@ mod tests {
     fn a_symlinked_parent_is_refused() {
         let home = linked_home();
         let h = home.path();
-        let found = find_symlinked_patch(h, &h.join("l810/out810p-1")).unwrap();
+        let found = find_symlinked_attachment(h, &h.join("l810/out810p-1")).unwrap();
         assert_eq!(
             found,
-            Some(SymlinkedPatch {
+            Some(SymlinkedAttachment {
                 link: "l810".into(),
                 target: Some("/tmp".into())
             }),
-            "the link named is the parent, not the patch path"
+            "the link named is the parent, not the attachment path"
         );
     }
 
@@ -1818,7 +1838,7 @@ mod tests {
     fn a_symlink_inside_the_home_is_still_refused() {
         let home = linked_home();
         let h = home.path();
-        let found = find_symlinked_patch(h, &h.join("h810")).unwrap();
+        let found = find_symlinked_attachment(h, &h.join("h810")).unwrap();
         assert_eq!(
             found.map(|f| f.link),
             Some(PathBuf::from("h810")),
@@ -1831,56 +1851,56 @@ mod tests {
         let home = linked_home();
         let h = home.path();
         assert_eq!(
-            find_unsafe_patch(h, &h.join("new810/../l810/out810p-2")).unwrap(),
-            Some(UnsafePatch::ParentDir),
+            find_unsafe_attachment(h, &h.join("new810/../l810/out810p-2")).unwrap(),
+            Some(UnsafeAttachment::ParentDir),
             "`new810` is missing, so the walk alone would stop before `l810`"
         );
         assert!(!h.join("new810").exists(), "the check creates nothing");
         assert_eq!(
-            find_unsafe_patch(h, &h.join("plain/../plain")).unwrap(),
-            Some(UnsafePatch::ParentDir),
+            find_unsafe_attachment(h, &h.join("plain/../plain")).unwrap(),
+            Some(UnsafeAttachment::ParentDir),
             "`..` is refused even where it resolves to a plain directory"
         );
         assert_eq!(
-            find_unsafe_patch(h, &h.join("l810/out")).unwrap(),
-            Some(UnsafePatch::Symlink(SymlinkedPatch {
+            find_unsafe_attachment(h, &h.join("l810/out")).unwrap(),
+            Some(UnsafeAttachment::Symlink(SymlinkedAttachment {
                 link: "l810".into(),
                 target: Some("/tmp".into())
             }))
         );
-        assert_eq!(find_unsafe_patch(h, &h.join("plain")).unwrap(), None);
+        assert_eq!(find_unsafe_attachment(h, &h.join("plain")).unwrap(), None);
     }
 
     #[test]
-    fn the_refusal_names_the_patch_and_the_link() {
-        let found = SymlinkedPatch {
+    fn the_refusal_names_the_attachment_and_the_link() {
+        let found = SymlinkedAttachment {
             link: "l810".into(),
             target: Some("/tmp".into()),
         };
         assert_eq!(
-            symlinked_patch_refusal(&found, "~/l810/out810p-1", "task `parent`"),
-            "refused the patch `~/l810/out810p-1` from task `parent`: `~/l810` in the session's \
-             home is a symbolic link to `/tmp`. A patch is never mounted through a symbolic \
+            symlinked_attachment_refusal(&found, "~/l810/out810p-1", "task `parent`"),
+            "refused the attachment `~/l810/out810p-1` from task `parent`: `~/l810` in the session's \
+             home is a symbolic link to `/tmp`. An attachment is never mounted through a symbolic \
              link. Replace `~/l810` in the session with a real directory or file."
         );
     }
 
     #[test]
-    fn refuse_unsafe_patches_names_the_declaration() {
+    fn refuse_unsafe_attachments_names_the_declaration() {
         let home = linked_home();
         let h = home.path();
-        let patches = EnvPatches {
+        let attachments = EnvAttachments {
             dir: [
-                ("~/plain".to_string(), mfile::PatchSetting::ReadOnly),
+                ("~/plain".to_string(), mfile::AttachmentSetting::ReadOnly),
                 (
                     "~/l810/out810p-1".to_string(),
-                    mfile::PatchSetting::ReadWrite,
+                    mfile::AttachmentSetting::ReadWrite,
                 ),
             ]
             .into(),
             ..Default::default()
         };
-        let mappings = patches.to_fs_mappings(Some(h)).unwrap();
+        let mappings = attachments.to_fs_mappings(Some(h)).unwrap();
         let declared = "~/l810/out810p-1".to_string();
         let declarations = BTreeMap::from([(
             format!("{}/l810/out810p-1", h.display()),
@@ -1890,11 +1910,12 @@ mod tests {
                 read_only: false,
             }],
         )]);
-        let err = refuse_unsafe_patches(h, &mappings, &declarations, &BTreeMap::new(), "parent")
-            .unwrap_err()
-            .to_string();
+        let err =
+            refuse_unsafe_attachments(h, &mappings, &declarations, &BTreeMap::new(), "parent")
+                .unwrap_err()
+                .to_string();
         assert!(
-            err.contains("refused the patch `~/l810/out810p-1` from task `parent`")
+            err.contains("refused the attachment `~/l810/out810p-1` from task `parent`")
                 && err.contains("`~/l810`")
                 && err.contains("symbolic link"),
             "got: {err}"
@@ -1902,45 +1923,50 @@ mod tests {
     }
 
     #[test]
-    fn session_patch_mappings_land_under_the_box_home() {
+    fn session_attachment_mappings_land_under_the_box_home() {
         let home = linked_home();
         let h = home.path();
         let working = tempdir().unwrap();
-        let patches = EnvPatches {
-            file: [("~/.e2e-p-patch".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [(
+                "~/.e2e-p-attachment".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
+            )]
+            .into(),
             ..Default::default()
         };
         assert_eq!(
-            session_patch_mappings("e2e-p-patch", &patches, h, working.path()).unwrap(),
+            session_attachment_mappings("e2e-p-attachment", &attachments, h, working.path())
+                .unwrap(),
             vec![common::FsMapping {
-                host_path: format!("{}/.e2e-p-patch", h.display()),
-                sandbox_path: Some("/home/.e2e-p-patch".to_string()),
+                host_path: format!("{}/.e2e-p-attachment", h.display()),
+                sandbox_path: Some("/home/.e2e-p-attachment".to_string()),
                 read_only: false,
                 is_file: true,
                 create_if_missing: true,
             }]
         );
 
-        let linked = EnvPatches {
-            dir: [("~/l810/x".to_string(), mfile::PatchSetting::ReadWrite)].into(),
+        let linked = EnvAttachments {
+            dir: [("~/l810/x".to_string(), mfile::AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
-        let err = session_patch_mappings("peek", &linked, h, working.path())
+        let err = session_attachment_mappings("peek", &linked, h, working.path())
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("refused the patch `~/l810/x` from task `peek`"),
+            err.contains("refused the attachment `~/l810/x` from task `peek`"),
             "got: {err}"
         );
     }
 
     #[test]
     fn the_refusal_escapes_control_characters_in_the_link_target() {
-        let found = SymlinkedPatch {
+        let found = SymlinkedAttachment {
             link: "l810".into(),
             target: Some("/tmp/\u{1b}[2J\nfake".into()),
         };
-        let refusal = symlinked_patch_refusal(&found, "~/l810/out", "task `parent`");
+        let refusal = symlinked_attachment_refusal(&found, "~/l810/out", "task `parent`");
         assert!(
             refusal.contains("to `/tmp/\\u{1b}[2J\\nfake`"),
             "got: {refusal}"
@@ -1948,41 +1974,47 @@ mod tests {
         assert!(!refusal.chars().any(char::is_control), "got: {refusal:?}");
     }
 
-    /// A patch below a regular file is left to the sandbox, whose error
+    /// An attachment below a regular file is left to the sandbox, whose error
     /// names who declared it, rather than failing the walk unattributed.
     #[test]
-    fn a_patch_below_a_regular_file_is_not_a_walk_error() {
+    fn an_attachment_below_a_regular_file_is_not_a_walk_error() {
         let home = linked_home();
         let h = home.path();
         std::fs::write(h.join("file810"), "").unwrap();
         assert_eq!(
-            find_symlinked_patch(h, &h.join("file810/sub")).unwrap(),
+            find_symlinked_attachment(h, &h.join("file810/sub")).unwrap(),
             None
         );
-        let patches = EnvPatches {
-            dir: [("~/file810/sub".to_string(), mfile::PatchSetting::ReadWrite)].into(),
-            ..Default::default()
-        };
-        let mappings = patches.to_fs_mappings(Some(h)).unwrap();
-        refuse_unsafe_patches(h, &mappings, &BTreeMap::new(), &BTreeMap::new(), "parent").unwrap();
-    }
-
-    #[test]
-    fn refuse_unsafe_patches_refuses_a_parent_dir() {
-        let home = linked_home();
-        let h = home.path();
-        let patches = EnvPatches {
+        let attachments = EnvAttachments {
             dir: [(
-                "~/new810/../l810/out810p-2".to_string(),
-                mfile::PatchSetting::ReadWrite,
+                "~/file810/sub".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
             )]
             .into(),
             ..Default::default()
         };
-        let mappings = patches.to_fs_mappings(Some(h)).unwrap();
-        let err = refuse_unsafe_patches(h, &mappings, &BTreeMap::new(), &BTreeMap::new(), "parent")
-            .unwrap_err()
-            .to_string();
+        let mappings = attachments.to_fs_mappings(Some(h)).unwrap();
+        refuse_unsafe_attachments(h, &mappings, &BTreeMap::new(), &BTreeMap::new(), "parent")
+            .unwrap();
+    }
+
+    #[test]
+    fn refuse_unsafe_attachments_refuses_a_parent_dir() {
+        let home = linked_home();
+        let h = home.path();
+        let attachments = EnvAttachments {
+            dir: [(
+                "~/new810/../l810/out810p-2".to_string(),
+                mfile::AttachmentSetting::ReadWrite,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mappings = attachments.to_fs_mappings(Some(h)).unwrap();
+        let err =
+            refuse_unsafe_attachments(h, &mappings, &BTreeMap::new(), &BTreeMap::new(), "parent")
+                .unwrap_err()
+                .to_string();
         assert!(
             err.contains("from task `parent`: the path contains `..`"),
             "got: {err}"
@@ -2001,7 +2033,7 @@ mod tests {
         assert_eq!(
             declared_by(&packages, "~/.npmrc", "test"),
             "task `test`",
-            "a path no package declared came from the task's own patch table"
+            "a path no package declared came from the task's own attachment table"
         );
     }
 
@@ -2103,12 +2135,12 @@ mod tests {
                 .expect("a missing read-only source must be attributed")
         );
         assert!(
-            msg.contains("read-only patch source `~/.aws` does not exist"),
+            msg.contains("read-only attachment source `~/.aws` does not exist"),
             "missing read-only source must be named, got: {msg}"
         );
         assert!(
             msg.contains("declared by task `deploy`"),
-            "task-own patch entry must be attributed to the task, got: {msg}"
+            "task-own attachment entry must be attributed to the task, got: {msg}"
         );
 
         let create = sandbox::Error::IO(
@@ -2747,7 +2779,7 @@ mod tests {
         ignore: &'static str,
     }
 
-    impl crate::TaskPatchGate for TestGate {
+    impl crate::TaskAttachmentGate for TestGate {
         fn gate(
             &self,
             _ctx: &Context,
@@ -2755,17 +2787,17 @@ mod tests {
             mut task: mfile::Task,
         ) -> Result<crate::GatedTask, Error> {
             let declares =
-                |p: &EnvPatches, e: &str| p.dir.contains_key(e) || p.file.contains_key(e);
-            if declares(&task.patch, self.deny) {
+                |p: &EnvAttachments, e: &str| p.dir.contains_key(e) || p.file.contains_key(e);
+            if declares(&task.attachment, self.deny) {
                 return Err(Error::Other(anyhow::anyhow!(
                     "task `{task_name}` declares `{}`: policy denied it (test gate)",
                     self.deny
                 )));
             }
             let mut ignored = Vec::new();
-            if declares(&task.patch, self.ignore) {
-                task.patch.dir.remove(self.ignore);
-                task.patch.file.remove(self.ignore);
+            if declares(&task.attachment, self.ignore) {
+                task.attachment.dir.remove(self.ignore);
+                task.attachment.file.remove(self.ignore);
                 ignored.push(self.ignore.to_owned());
             }
             Ok(crate::GatedTask { task, ignored })
@@ -2775,13 +2807,13 @@ mod tests {
     /// The fixture's denied entry, which task `peek-denied` declares.
     const DENIED: &str = "/min-test-1128-denied";
 
-    fn test_gate(deny: &'static str, ignore: &'static str) -> TaskPatchPolicy {
-        TaskPatchPolicy::Gated(std::sync::Arc::new(TestGate { deny, ignore }))
+    fn test_gate(deny: &'static str, ignore: &'static str) -> TaskAttachmentPolicy {
+        TaskAttachmentPolicy::Gated(std::sync::Arc::new(TestGate { deny, ignore }))
     }
 
     /// A Context over the `patchrepo` fixture built with `policy`. Returns the state dir, which
     /// must outlive the context.
-    fn setup_patchrepo_ctx(policy: TaskPatchPolicy) -> (TempDir, Context) {
+    fn setup_patchrepo_ctx(policy: TaskAttachmentPolicy) -> (TempDir, Context) {
         let state = tempdir().unwrap();
         let manifest_dir =
             std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).to_path_buf();
@@ -2790,14 +2822,14 @@ mod tests {
             .with_repo_dir(manifest_dir.join("testdata").join("patchrepo"))
             .with_stdlib_dir(manifest_dir.join("../stdlib/minimal-ncl"))
             .with_no_fetch(true)
-            .with_task_patch_policy(policy)
+            .with_task_attachment_policy(policy)
             .build()
             .unwrap();
         (state, Context::new(config).unwrap())
     }
 
     #[test]
-    fn env_channel_nested_run_refuses_a_denied_patch() {
+    fn env_channel_nested_run_refuses_a_denied_attachment() {
         let (state_dir, mut ctx) = setup_patchrepo_ctx(test_gate(DENIED, ""));
         let mut graph = ctx.graph_from_all_packages().unwrap();
         graph.top_levels = vec![];
@@ -2830,19 +2862,19 @@ mod tests {
     }
 
     #[test]
-    fn the_task_patch_gate_follows_the_context_policy() {
+    fn the_task_attachment_gate_follows_the_context_policy() {
         for (policy, refused) in [
-            (TaskPatchPolicy::Ungated, false),
+            (TaskAttachmentPolicy::Ungated, false),
             (test_gate(DENIED, ""), true),
         ] {
             let (_state, mut ctx) = setup_patchrepo_ctx(policy.clone());
             let graph = ctx.graph_from_all_packages().unwrap();
             let (task, graph) = ctx.task(graph, "peek-denied").unwrap().unwrap();
-            let declared = task.patch.clone();
-            match crate::gate_task_patches(&ctx, "peek-denied", task) {
+            let declared = task.attachment.clone();
+            match crate::gate_task_attachments(&ctx, "peek-denied", task) {
                 Ok(gated) => {
-                    assert!(!refused, "{policy:?} let a denied patch through");
-                    assert_eq!(gated.task.patch, declared);
+                    assert!(!refused, "{policy:?} let a denied attachment through");
+                    assert_eq!(gated.task.attachment, declared);
                     assert!(gated.ignored.is_empty());
                 }
                 Err(e) => {
@@ -2850,16 +2882,16 @@ mod tests {
                     assert!(format!("{e}").contains("policy denied"), "{e}");
                 }
             }
-            let (task, _) = ctx.task(graph, "no-patches").unwrap().unwrap();
-            let gated = crate::gate_task_patches(&ctx, "no-patches", task).unwrap();
-            assert!(gated.task.patch.dir.is_empty() && gated.task.patch.file.is_empty());
+            let (task, _) = ctx.task(graph, "no-attachments").unwrap().unwrap();
+            let gated = crate::gate_task_attachments(&ctx, "no-attachments", task).unwrap();
+            assert!(gated.task.attachment.dir.is_empty() && gated.task.attachment.file.is_empty());
         }
 
         let (_state, mut ctx) = setup_patchrepo_ctx(test_gate("", DENIED));
         let graph = ctx.graph_from_all_packages().unwrap();
         let (task, _) = ctx.task(graph, "peek-denied").unwrap().unwrap();
-        let gated = crate::gate_task_patches(&ctx, "peek-denied", task).unwrap();
-        assert!(!gated.task.patch.dir.contains_key(DENIED));
+        let gated = crate::gate_task_attachments(&ctx, "peek-denied", task).unwrap();
+        assert!(!gated.task.attachment.dir.contains_key(DENIED));
         assert_eq!(gated.ignored, vec![DENIED.to_owned()]);
         let notice = gated.ignored_notice("peek-denied").unwrap();
         assert!(notice.contains(DENIED), "{notice}");

@@ -1,8 +1,4 @@
-//! The kernel's reading of a frame, in the shapes the gate's own tables
-//! take.
-//!
-//! The gate reads no frame itself: `netcore` reads it once and these
-//! functions hand the reading on. They decide nothing.
+//! Converts `netcore`'s parsed frame facts into the shapes the gate's tables take. Decides nothing.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -16,7 +12,6 @@ const IPPROTO_UDP: u8 = 17;
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
 
-/// The IPv4 facts of a frame, when it carries a datagram.
 fn v4(facts: &Facts) -> Option<&Ipv4Facts> {
     match facts {
         Facts::V4(v) => Some(v),
@@ -24,9 +19,8 @@ fn v4(facts: &Facts) -> Option<&Ipv4Facts> {
     }
 }
 
-/// The L4 addressing of a TCP or UDP datagram with a whole transport
-/// header on a first fragment, as the flow and DNS tables read it. `None`
-/// for anything else.
+/// The L4 addressing of a TCP or UDP datagram whose first fragment holds the whole transport
+/// header. `None` for anything else.
 pub(crate) fn l4_packet(facts: &Facts) -> Option<L4Packet> {
     let v = v4(facts)?;
     let src = Ipv4Addr::from(v.src);
@@ -53,11 +47,8 @@ pub(crate) fn l4_packet(facts: &Facts) -> Option<L4Packet> {
     }
 }
 
-/// The UDP payload of a whole datagram `frame` carries, with its L4
-/// addressing: what the DNS tables read a question or an answer from, on both
-/// legs. `None` for a first fragment with more to follow, whose payload is not
-/// the whole datagram, and for anything else: the gate reads DNS only from
-/// whole datagrams, and a fragment is decided and delivered as any frame is.
+/// The UDP payload of a whole datagram, with its L4 addressing. `None` for a first fragment with
+/// more to follow, whose payload is not the whole datagram, and for anything else.
 pub(crate) fn udp_datagram<'a>(frame: &'a [u8], facts: &Facts) -> Option<(L4Packet, &'a [u8])> {
     let v = v4(facts)?;
     if v.more_fragments {
@@ -76,8 +67,8 @@ pub(crate) fn udp_datagram<'a>(frame: &'a [u8], facts: &Facts) -> Option<(L4Pack
     Some((l4_packet(facts)?, payload))
 }
 
-/// The TCP header fields a reset is built from. `None` for anything but a
-/// whole TCP segment in an unfragmented datagram.
+/// The TCP header fields a reset is built from. `None` unless the datagram is an unfragmented TCP
+/// segment.
 pub(crate) fn tcp_segment(facts: &Facts) -> Option<TcpSegment> {
     let v = v4(facts)?;
     if v.more_fragments {
@@ -115,8 +106,6 @@ mod tests {
     use super::*;
     use netcore::frame::parse_frame;
 
-    /// An Ethernet II frame carrying one IPv4 datagram with this protocol,
-    /// fragment field and transport bytes.
     fn frame(proto: u8, fragment: u16, transport: &[u8]) -> Vec<u8> {
         let mut f = vec![2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x08, 0x00];
         let total = u16::try_from(20 + transport.len()).unwrap();
@@ -185,7 +174,6 @@ mod tests {
         let (l4, payload) = udp_datagram(&bytes, &facts).unwrap();
         assert_eq!(payload, b"query");
         assert_eq!((l4.proto, l4.dst.port()), (17, 53));
-        // More fragments to follow: the payload is not the whole datagram.
         let first = frame(IPPROTO_UDP, 0x2000, &udp(b"query"));
         let facts = parse_frame(&first);
         assert!(udp_datagram(&first, &facts).is_none());
@@ -193,17 +181,13 @@ mod tests {
 
     #[test]
     fn what_has_no_whole_transport_header_gives_nothing() {
-        // A fragment that is not the first.
         let later = frame(IPPROTO_TCP, 0x0001, &tcp(0x10, b""));
         assert!(l4_packet(&parse_frame(&later)).is_none());
-        // A protocol without ports.
         let icmp = frame(1, 0, &[8, 0, 0, 0, 0, 0, 0, 0]);
         assert!(l4_packet(&parse_frame(&icmp)).is_none());
-        // A first fragment of TCP with more to follow builds no segment.
         let first = frame(IPPROTO_TCP, 0x2000, &tcp(0x10, b"abc"));
         let facts = parse_frame(&first);
         assert!(tcp_segment(&facts).is_none());
-        // Bytes that are no frame.
         assert!(l4_packet(&parse_frame(&[0u8; 5])).is_none());
         assert!(tcp_segment(&parse_frame(&[0u8; 5])).is_none());
     }

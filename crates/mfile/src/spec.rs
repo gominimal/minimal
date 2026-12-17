@@ -135,19 +135,22 @@ pub enum Entrypoint {
     /// A program and its arguments. The first word is the program, and a
     /// word with no `/` names a program under `/usr/bin` in the box.
     Exec(Vec<String>),
-    /// No program a launch can start: a task box whose stored spec has no `execution.exec`.
-    /// Serialized without an `execution` table.
+    /// No program this release can start: a box with no terminal whose spec
+    /// was stored before 0.7.0, when `execution.exec` did not exist. Such a
+    /// box ran an in-box helper this release no longer has. Serialized
+    /// without an `execution` table, as it was stored.
     Unstartable,
 }
 
 impl Entrypoint {
-    /// The entrypoint a stored spec with no `execution` table reads as. A session box, whose type's
-    /// built-in root is `root`, runs its shell. A task box is [`Self::Unstartable`].
-    fn implied(root: &str) -> Self {
-        if root == boxes::TASK_BOX_TYPE {
-            Self::Unstartable
-        } else {
+    /// The entrypoint a stored spec with no `execution` table reads as: a
+    /// spec stored before 0.7.0. A box with a terminal ran its shell. A box
+    /// with none is [`Self::Unstartable`].
+    fn implied(pty_enabled: bool) -> Self {
+        if pty_enabled {
             Self::Shell
+        } else {
+            Self::Unstartable
         }
     }
 }
@@ -699,9 +702,9 @@ struct SpecDoc {
     /// included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     env_vars: Option<StoredExport>,
-    /// The `patches` list of the expanded spec, kept whole.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    patches: Option<StoredExport>,
+    /// The `attachments` list of the expanded spec, kept whole.
+    #[serde(default, alias = "patches", skip_serializing_if = "Option::is_none")]
+    attachments: Option<StoredExport>,
 }
 
 /// Declares the fields of a `Doc*` table that keep a schema key as it was
@@ -1029,7 +1032,7 @@ impl From<BoxSpec> for SpecDoc {
             nesting: kept.remove("nesting"),
             secrets: kept.remove("secrets"),
             env_vars: kept.remove("env_vars"),
-            patches: kept.remove("patches"),
+            attachments: kept.remove("attachments"),
         }
     }
 }
@@ -1050,7 +1053,7 @@ impl From<SpecDoc> for BoxSpec {
         for (key, section) in [
             ("secrets", doc.secrets),
             ("env_vars", doc.env_vars),
-            ("patches", doc.patches),
+            ("attachments", doc.attachments),
         ] {
             if let Some(section) = section {
                 kept.insert(key.to_owned(), section);
@@ -1065,11 +1068,7 @@ impl From<SpecDoc> for BoxSpec {
             .filter(|key| !key.is_empty());
         let entrypoint = match doc.execution {
             Some(execution) => execution.exec.map_or(Entrypoint::Shell, Entrypoint::Exec),
-            None => Entrypoint::implied(
-                doc.type_table
-                    .as_ref()
-                    .map_or(doc.box_table.box_type.as_str(), |t| t.root.as_str()),
-            ),
+            None => Entrypoint::implied(doc.io.pty_enabled),
         };
         let lifetime = doc.box_table.lifetime;
         Self {
@@ -1679,20 +1678,38 @@ mod tests {
         assert!(bad.try_into::<BoxSpec>().is_err());
     }
 
+    /// A spec written before the rename keeps its mounts under `patches`. It reads as
+    /// `attachments`, and the next write uses the new name.
     #[test]
-    fn stored_spec_with_env_vars_and_patches_round_trips() {
+    fn store_reads_old_patches_field() {
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
+        let mut stored = toml::Table::try_from(&spec).unwrap();
+        let rows: toml::Table =
+            toml::from_str(r#"patches = [{ dest = "a", source = "/s" }]"#).unwrap();
+        stored.extend(rows.clone());
+        let read: BoxSpec = stored.try_into().unwrap();
+        assert_eq!(
+            read.kept_keys.get("attachments"),
+            Some(&StoredExport(rows["patches"].clone()))
+        );
+        let written = toml::Table::try_from(&read).unwrap();
+        assert!(written.contains_key("attachments") && !written.contains_key("patches"));
+    }
+
+    #[test]
+    fn stored_spec_with_env_vars_and_attachments_round_trips() {
         let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let old = toml::Table::try_from(&spec).unwrap();
-        assert!(!old.contains_key("env_vars") && !old.contains_key("patches"));
+        assert!(!old.contains_key("env_vars") && !old.contains_key("attachments"));
         let read: BoxSpec = old.clone().try_into().unwrap();
         assert!(!read.kept_keys.contains_key("env_vars"));
-        assert!(!read.kept_keys.contains_key("patches"));
+        assert!(!read.kept_keys.contains_key("attachments"));
 
         let mut stored = old;
         let extra: toml::Table = toml::from_str(
             r#"
             env_vars = { EDITOR = "hx", HOME_DIR = { inherit = "HOME", default = "/root" } }
-            patches = [{ package = "git", file = "fix.patch" }]
+            attachments = [{ package = "git", file = "fix.patch" }]
             "#,
         )
         .unwrap();
@@ -1703,8 +1720,8 @@ mod tests {
             Some(&StoredExport(extra["env_vars"].clone()))
         );
         assert_eq!(
-            read.kept_keys.get("patches"),
-            Some(&StoredExport(extra["patches"].clone()))
+            read.kept_keys.get("attachments"),
+            Some(&StoredExport(extra["attachments"].clone()))
         );
         let written = toml::Table::try_from(&read).unwrap();
         assert_eq!(written, stored, "a read and a write keep the stored spec");

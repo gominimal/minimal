@@ -1,6 +1,6 @@
 ---
 title: Tasks
-description: "Full task schema reference: packages, exec, bash and echo actions, state_key, env_vars, patches, args, and the network a task gets."
+description: "Full task schema reference: packages, exec, bash and echo actions, state_key, env_vars, attachments, args, and the network a task gets."
 ---
 
 # Tasks
@@ -348,25 +348,25 @@ TUI app as a [`[sessions.<name>]` entry](./minimal-dot-toml.md#entries)
 instead, and start it with `min box start <name>`.
 
 
-### `patches` - Map in files/directories from the system
+### `attachments` - Map in files/directories from the system
 
-_Optional. `patches` is an alias of the canonical `patch` key; both parse_
+_Optional. `attachments` is the key. `attachment`, `patches` and `patch` are older names of it, and each still parses. A table that sets two of these names is refused._
 
-`patches` maps files and directories into the task's box.
+`attachments` maps files and directories into the task's box.
 
 ```toml
 [tasks.my-task]
-patches.dir."~/.claude" = "read-write"
-patches.file."~/.claude.json" = "read-write"
+attachments.dir."~/.claude" = "read-write"
+attachments.file."~/.claude.json" = "read-write"
 ```
 
-`patches` has two optional tables, `dir` and `file`. Each one maps a path to its mode. The mode is
+`attachments` has two optional tables, `dir` and `file`. Each one maps a path to its mode. The mode is
 `"read-only"` or `"ro"` for a read-only mapping, or `"read-write"` or `"rw"` for a writable
 mapping.
 
 If a mapped file or directory does not exist on the host, a read-write mapping creates an empty
 file or directory. A read-only mapping never creates its source: the path must already exist, and a
-missing read-only source is an error naming the task and the patch declaration.
+missing read-only source is an error naming the task and the attachment declaration.
 
 A mapped path is absolute or starts with `~/`. `min` expands the `~` to the user's home
 directory. A task the daemon runs takes only `~/` paths (see below).
@@ -378,12 +378,12 @@ with `policy denied`. An ignored entry is left out, with a warning. An entry tha
 refuses the run and prints the `[patches] allow` snippet that would approve it, since `mip` does not
 prompt.
 
-A task that `min task run <task>` runs on the host can patch in only paths under `~/`, which
+A task that `min task run <task>` runs on the host can attach only paths under `~/`, which
 expands to the box's home. The daemon reads the task from
 the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
 policy, so it does not mount host paths for a task. The daemon refuses a task that declares any
 other entry, such as an absolute path, with exit 3. Its message names the task and the entry. The
-daemon mounts none of that task's patches. For `min task run <task>` on the host, the box exists
+daemon mounts none of that task's attachments. For `min task run <task>` on the host, the box exists
 first. The daemon refuses when the box starts the task's command, and the box stays, stopped:
 `min box rm <box>` removes it.
 A [loadout](./loadouts.md) copies host files in when the box starts, and your `[patches]` policy
@@ -391,7 +391,7 @@ judges them then. The box gets a copy, not a live mount, so a loadout does not s
 socket, a read-write host directory or a file that changes later.
 
 Inside a box, `min task run <task>` runs the task's command as a process of that box, and the
-box mounts nothing for it. The helper refuses a task that declares any `patch` entry. See
+box mounts nothing for it. The helper refuses a task that declares any `attachments` entry. See
 [`task run`](./sandbox-operations.md#run) for what a box can run.
 
 The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path

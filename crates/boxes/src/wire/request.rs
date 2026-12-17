@@ -1,14 +1,14 @@
 //! Wire-form request and response envelopes for client/daemon RPC.
 
 use super::errors::WireError;
-use super::policy::{WireHookVerdict, WirePatchVerdict, WireVarVerdict};
+use super::policy::{WireAttachmentVerdict, WireHookVerdict, WireVarVerdict};
 use super::primitives::{
-    WireOrientation, WirePackageRef, WirePendingHook, WirePendingPatch, WirePendingVar,
-    WireProvenancedHook, WireSessionPatch, WireSessionVar,
+    WireOrientation, WirePackageRef, WirePendingAttachment, WirePendingHook, WirePendingVar,
+    WireProvenancedHook, WireSessionAttachment, WireSessionVar,
 };
 use crate::SessionId;
 use crate::core::lifecyclehook::LifecycleHook;
-use crate::core::primitives::{Patches, StrictVarName, VarValue};
+use crate::core::primitives::{Attachments, StrictVarName, VarValue};
 use std::collections::BTreeMap;
 
 /// Snapshot format version for [`WireComposition`]. Bumped when the on-disk shape changes in a way
@@ -18,14 +18,14 @@ pub const COMPOSITION_SNAPSHOT_VERSION: u32 = 2;
 /// Version of a sidecar with no `version` field. Must not track [`COMPOSITION_SNAPSHOT_VERSION`].
 const LEGACY_COMPOSITION_SNAPSHOT_VERSION: u32 = 1;
 
-/// The client's composed contribution: var values resolved, patch sources expanded to files,
+/// The client's composed contribution: var values resolved, attachment sources expanded to files,
 /// every item already gated by the user policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WireContribution {
     /// Variables that passed the user policy gate, carried on the wire as `env_vars`.
     #[serde(rename = "env_vars")]
     pub vars: Vec<WireSessionVar>,
-    pub patches: Vec<WireSessionPatch>,
+    pub attachments: Vec<WireSessionAttachment>,
     pub lifecycle_hooks: Vec<WireProvenancedHook>,
     pub requested_packages: Vec<WirePackageRef>,
     #[serde(default)]
@@ -56,8 +56,8 @@ pub struct WireBoxEntry {
     pub packages: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_vars: Option<BTreeMap<StrictVarName, VarValue>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub patches: Option<Patches>,
+    #[serde(default, alias = "patches", skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Attachments>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_hooks: Option<Vec<LifecycleHook>>,
 }
@@ -76,7 +76,7 @@ impl WireBoxEntry {
             project,
             packages: None,
             env_vars: None,
-            patches: None,
+            attachments: None,
             lifecycle_hooks: None,
         }
     }
@@ -90,7 +90,8 @@ pub struct WireComposition {
     #[serde(default = "default_composition_version")]
     pub version: u32,
     pub vars: Vec<WireSessionVar>,
-    pub patches: Vec<WireSessionPatch>,
+    #[serde(alias = "patches")]
+    pub attachments: Vec<WireSessionAttachment>,
     pub packages: Vec<WirePackageRef>,
     pub lifecycle_hooks: Vec<WireProvenancedHook>,
     /// Defaulted so that a sidecar written before the field existed still loads.
@@ -107,7 +108,7 @@ impl From<&crate::core::compose::Composition> for WireComposition {
         Self {
             version: COMPOSITION_SNAPSHOT_VERSION,
             vars: c.vars().iter().cloned().map(Into::into).collect(),
-            patches: c.patches().iter().cloned().map(Into::into).collect(),
+            attachments: c.attachments().iter().cloned().map(Into::into).collect(),
             packages: c.packages().iter().cloned().map(Into::into).collect(),
             lifecycle_hooks: c
                 .lifecycle_hooks()
@@ -125,7 +126,7 @@ impl From<&crate::core::compose::Composition> for WireComposition {
 pub struct ContributionResponse {
     pub session_id: SessionId,
     pub vars: Vec<WirePendingVar>,
-    pub patches: Vec<WirePendingPatch>,
+    pub attachments: Vec<WirePendingAttachment>,
     /// Project-declared hooks only. A loadout's hooks never reach the daemon-side pending set.
     pub lifecycle_hooks: Vec<WirePendingHook>,
 }
@@ -135,7 +136,7 @@ pub struct ContributionResponse {
 pub struct ContributionVerdict {
     pub session_id: SessionId,
     pub vars: Vec<WireVarVerdict>,
-    pub patches: Vec<WirePatchVerdict>,
+    pub attachments: Vec<WireAttachmentVerdict>,
     /// The daemon treats a hook with no verdict as refused, so omitting the field never approves.
     #[serde(default)]
     pub lifecycle_hooks: Vec<WireHookVerdict>,
@@ -143,7 +144,7 @@ pub struct ContributionVerdict {
 
 /// Daemon's reply to a `SubmitVerdict`: composition finalized, or a protocol-level fault.
 ///
-/// The session is attachable only after the client uploads its patches and calls
+/// The session is attachable only after the client uploads its attachments and calls
 /// `FinalizeSession`, which promotes the record to [`Active`](crate::BoxState::Active).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -194,7 +195,7 @@ mod tests {
                 },
                 carries_user_data: true,
             }],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         };
         assert_eq!(round_trip(&r), r);
@@ -212,7 +213,7 @@ mod tests {
                     carries_user_data: true,
                 },
             }],
-            patches: vec![WirePatchVerdict::Denied {
+            attachments: vec![WireAttachmentVerdict::Denied {
                 id: PendingId::new(2),
                 host_path: paths::HostAbsPath::try_new("/etc/secret").unwrap(),
             }],
@@ -224,9 +225,22 @@ mod tests {
     }
 
     #[test]
+    fn wire_attachment_serialised_names() {
+        let v = ContributionVerdict {
+            session_id: session_id(),
+            vars: Vec::new(),
+            attachments: Vec::new(),
+            lifecycle_hooks: Vec::new(),
+        };
+        let json = serde_json_lenient::to_string(&v).unwrap();
+        assert!(json.contains("\"attachments\""), "{json}");
+        assert!(!json.contains("patches"), "{json}");
+    }
+
+    #[test]
     fn contribution_verdict_without_hook_field_deserializes_empty() {
         let json = format!(
-            r#"{{"session_id":"{}","vars":[],"patches":[]}}"#,
+            r#"{{"session_id":"{}","vars":[],"attachments":[]}}"#,
             session_id()
         );
         let v: ContributionVerdict =
@@ -272,7 +286,7 @@ mod tests {
                 },
                 source: WireSource::UserLoadout { name: "dev".into() },
             }],
-            patches: vec![],
+            attachments: vec![],
             packages: vec![super::WirePackageRef {
                 name: "helix".into(),
                 source: WireSource::UserLoadout { name: "dev".into() },
@@ -283,6 +297,21 @@ mod tests {
             },
         };
         assert_eq!(round_trip(&c), c);
+    }
+
+    /// A snapshot written before the rename holds its attachments under `patches`, each as
+    /// `patch`. A box that restarts reads it, and the attachments stay.
+    #[test]
+    fn composition_snapshot_reads_the_pre_rename_keys() {
+        let json = r#"{"version":2,"vars":[],"patches":[{"patch":{"host_path":"/h/src","destination":"dst"},"source":{"kind":"user_loadout","name":"dev"}}],"packages":[],"lifecycle_hooks":[]}"#;
+        let c: WireComposition = serde_json_lenient::from_str(json).unwrap();
+        assert_eq!(c.attachments.len(), 1);
+        let written = serde_json_lenient::to_string(&c).unwrap();
+        assert!(written.contains("\"attachments\""), "{written}");
+        assert!(!written.contains("patch"), "{written}");
+        let empty = r#"{"version":2,"vars":[],"patches":[],"packages":[],"lifecycle_hooks":[]}"#;
+        let c: WireComposition = serde_json_lenient::from_str(empty).unwrap();
+        assert!(c.attachments.is_empty());
     }
 
     #[test]
@@ -325,7 +354,8 @@ mod tests {
 
     #[test]
     fn orientation_field_defaults_when_absent() {
-        let json = r#"{"env_vars":[],"patches":[],"lifecycle_hooks":[],"requested_packages":[]}"#;
+        let json =
+            r#"{"env_vars":[],"attachments":[],"lifecycle_hooks":[],"requested_packages":[]}"#;
         let c: WireContribution = serde_json_lenient::from_str(json).unwrap();
         assert_eq!(c.orientation, WireOrientation::default());
         assert!(
@@ -343,7 +373,7 @@ mod tests {
     fn contribution_orientation_round_trips() {
         let c = WireContribution {
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
             requested_packages: vec![],
             orientation: WireOrientation {
@@ -373,7 +403,8 @@ mod tests {
         assert_eq!(back.env_vars, None);
         assert_eq!(back.lifecycle_hooks, Some(Vec::new()));
 
-        let json = r#"{"env_vars":[],"patches":[],"lifecycle_hooks":[],"requested_packages":[]}"#;
+        let json =
+            r#"{"env_vars":[],"attachments":[],"lifecycle_hooks":[],"requested_packages":[]}"#;
         let c: WireContribution = serde_json_lenient::from_str(json).unwrap();
         assert_eq!(c.entry, None);
     }

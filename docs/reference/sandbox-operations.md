@@ -121,7 +121,7 @@ The box's `min` answers other requests while a task runs. A task can run
 The helper refuses a task that sets something the box does not provide. It
 exits 2 and prints the reason and the command that runs the task in a box of
 its own: `min task run <task>` on the host. On a VM-backed host that command
-refuses a task whose `network.mode` is `own_ip`. See
+refuses `own_ip` for a task whose box has no written name. See
 [Networking](./tasks.md#networking). The helper refuses a task that:
 
 - lists a package that the box can install and has not installed. The
@@ -143,7 +143,7 @@ refuses a task whose `network.mode` is `own_ip`. See
   A task that names a service runs only in a box that has both.
 - sets `network.ingress`.
 - declares a secret that the box does not hold with the same settings.
-- declares a `patch.dir` or `patch.file` entry.
+- declares an `attachments.dir` or `attachments.file` entry.
 - sets a `state_key` other than the box's. An empty `state_key` asks for a
   temporary `/state`, so the helper refuses it in a box that keeps its
   `/state` under a key.

@@ -483,7 +483,7 @@ async fn start_session(
     };
     cmd_session_start(
         &global,
-        SessionStartArgs {
+        BoxStartArgs {
             entry: None,
             name: Some(name.to_string()),
             detach: true,
@@ -571,11 +571,11 @@ async fn activate_uploads_project_files() {
     assert!(mfile.starts_with(b"# test"));
 }
 
-/// A dashboard create (`min dash`) whose loadout carries a patch comes up `Active`. The TUI's
-/// activate must upload the patches between `ConfigureLoadout` and `FinalizeSession`, or the
-/// daemon's finalize gate refuses the session ("patches upload never completed").
+/// A dashboard create (`min dash`) whose loadout carries an attachment comes up `Active`. The TUI's
+/// activate must upload the attachments between `ConfigureLoadout` and `FinalizeSession`, or the
+/// daemon's finalize gate refuses the session ("attachments upload never completed").
 #[tokio::test]
-async fn dashboard_activate_uploads_loadout_patches() {
+async fn dashboard_activate_uploads_loadout_attachments() {
     let (daemon, args) = setup().await;
 
     let project = tempfile::TempDir::new().unwrap();
@@ -586,13 +586,14 @@ async fn dashboard_activate_uploads_loadout_patches() {
     )
     .unwrap();
     let loadout_dir = tempfile::TempDir::new().unwrap();
-    let patch_source = loadout_dir.path().join("gitconfig");
-    std::fs::write(&patch_source, "[user]\n\tname = dash\n").unwrap();
+    let attachment_source = loadout_dir.path().join("gitconfig");
+    std::fs::write(&attachment_source, "[user]\n\tname = dash\n").unwrap();
 
     let contribution = boxes::wire::request::WireContribution {
-        patches: vec![boxes::wire::primitives::WireSessionPatch {
-            patch: boxes::wire::primitives::WireResolvedPatch {
-                host_path: paths::HostAbsPath::try_new(patch_source.to_str().unwrap()).unwrap(),
+        attachments: vec![boxes::wire::primitives::WireSessionAttachment {
+            attachment: boxes::wire::primitives::WireResolvedAttachment {
+                host_path: paths::HostAbsPath::try_new(attachment_source.to_str().unwrap())
+                    .unwrap(),
                 destination: paths::SandboxRelPath::try_new(".gitconfig").unwrap(),
             },
             source: boxes::wire::primitives::WireSource::UserLoadout {
@@ -629,7 +630,7 @@ async fn dashboard_activate_uploads_loadout_patches() {
         minimal::dash::rpc::PickedEntry::default(),
     )
     .await
-    .expect("a patch-carrying dashboard create finalizes");
+    .expect("an attachment-carrying dashboard create finalizes");
 
     let mut client = daemon.server.connect().await;
     use minimald_rpc::ListSessions;
@@ -680,7 +681,7 @@ async fn activate_uses_repo_dir_when_no_positional_path() {
 
     cmd_session_start(
         &global,
-        SessionStartArgs {
+        BoxStartArgs {
             entry: None,
             name: Some("repo-dir-test".to_string()),
             detach: true,
@@ -3638,7 +3639,7 @@ async fn create_session_with(
             panic!("CreateSession failed: {error}")
         }
     };
-    // The workspace is empty, so the composition has no patches and finalize skips the marker
+    // The workspace is empty, so the composition has no attachments and finalize skips the marker
     // check.
     match client
         .call::<ConfigureLoadout>(&ConfigureLoadoutRequest {

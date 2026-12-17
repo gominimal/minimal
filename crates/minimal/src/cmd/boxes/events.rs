@@ -60,7 +60,7 @@ impl Rendered for EventRow {
 
 pub(crate) struct EventText {
     pub(crate) name: String,
-    /// By id, so a rename keeps them.
+    /// The boxes with a terminal, by id, so a rename keeps them.
     pub(crate) shells: std::collections::HashSet<boxes::BoxId>,
     pub(crate) style: crate::human_output::Style,
     pub(crate) waiting: bool,
@@ -429,15 +429,7 @@ pub(crate) async fn box_events_on_hosts_in(
             .find(|entry| entry.box_id == resolved.box_id)
             .and_then(|entry| entry.name.clone())
             .unwrap_or_else(|| address.to_owned());
-        let shells = ids
-            .iter()
-            .filter(|(id, _)| {
-                listing
-                    .iter()
-                    .any(|entry| entry.box_id == *id && entry.is_of_type_noun("session"))
-            })
-            .map(|(id, _)| *id)
-            .collect();
+        let shells = boxes_with_terminal(&listing, ids.iter().map(|(id, _)| *id));
         let mut text = EventText::new(name, shells, style);
         text.waiting = waiting;
         text
@@ -458,6 +450,21 @@ pub(crate) async fn box_events_on_hosts_in(
     let outcome = if written.is_ok() { "ok" } else { "error" };
     tracing::info!(verb = "box events", box_id = %resolved.box_id, boxes = ids.len(), outcome);
     written
+}
+
+/// The boxes among `ids` whose spec `listing` gives a terminal, whatever
+/// their type.
+pub(crate) fn boxes_with_terminal(
+    listing: &[minimald_rpc::BoxListingEntry],
+    ids: impl IntoIterator<Item = boxes::BoxId>,
+) -> std::collections::HashSet<boxes::BoxId> {
+    ids.into_iter()
+        .filter(|id| {
+            listing
+                .iter()
+                .any(|entry| entry.box_id == *id && entry.pty_enabled)
+        })
+        .collect()
 }
 
 pub(crate) fn child_boxes(

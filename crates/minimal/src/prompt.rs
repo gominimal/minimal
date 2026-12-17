@@ -11,7 +11,7 @@ use std::path::Path;
 
 use boxes::core::decision::ItemDecision;
 use boxes::core::hooks::{HookResult, PolicyHooks, Unapproved};
-use boxes::core::policy::{HooksPolicy, PatchesPolicy, VarNameGlobs, VarsPolicy};
+use boxes::core::policy::{AttachmentsPolicy, HooksPolicy, VarNameGlobs, VarsPolicy};
 use boxes::core::source::Source;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,19 +106,19 @@ pub struct InteractivePrompt {
     /// False when `user_policy.toml` cannot be replaced, so the permanent choices are not offered.
     can_persist: bool,
     vars_policy: RefCell<VarsPolicy>,
-    patches_policy: RefCell<PatchesPolicy>,
+    attachments_policy: RefCell<AttachmentsPolicy>,
     hooks_policy: RefCell<HooksPolicy>,
 }
 
 impl InteractivePrompt {
     #[must_use]
     pub fn new(policy_path: &Path, initial: boxes::core::policy::UserPolicy) -> Self {
-        let (vars, patches, hooks) = initial.into_parts();
+        let (vars, attachments, hooks) = initial.into_parts();
         Self {
             prompter: Box::new(InquirePrompter),
             can_persist: crate::client_file::can_replace(policy_path).is_ok(),
             vars_policy: RefCell::new(vars),
-            patches_policy: RefCell::new(patches),
+            attachments_policy: RefCell::new(attachments),
             hooks_policy: RefCell::new(hooks),
         }
     }
@@ -127,7 +127,7 @@ impl InteractivePrompt {
     pub fn into_final_policy(self) -> boxes::core::policy::UserPolicy {
         boxes::core::policy::UserPolicy::empty()
             .with_vars(self.vars_policy.into_inner())
-            .with_patches(self.patches_policy.into_inner())
+            .with_attachments(self.attachments_policy.into_inner())
             .with_hooks(self.hooks_policy.into_inner())
     }
 
@@ -137,7 +137,7 @@ impl InteractivePrompt {
             prompter,
             can_persist,
             vars_policy: RefCell::new(VarsPolicy::empty()),
-            patches_policy: RefCell::new(PatchesPolicy::empty()),
+            attachments_policy: RefCell::new(AttachmentsPolicy::empty()),
             hooks_policy: RefCell::new(HooksPolicy::empty()),
         }
     }
@@ -192,19 +192,19 @@ impl PolicyHooks for InteractivePrompt {
         }
     }
 
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _policy: PatchesPolicy,
+        _policy: AttachmentsPolicy,
         items: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
+    ) -> HookResult<AttachmentsPolicy> {
         let choices = self.choices();
         let mut decisions = Vec::with_capacity(items.len());
         let mut policy_touched = false;
-        let mut policy = self.patches_policy.borrow_mut();
+        let mut policy = self.attachments_policy.borrow_mut();
         for item in items {
             let path = item.item();
             let msg = format!(
-                "{} wants to patch `{}`",
+                "{} wants to attach `{}`",
                 source_label(item.source()),
                 path.as_str()
             );
@@ -212,9 +212,9 @@ impl PolicyHooks for InteractivePrompt {
                 Ok(c) => c,
                 Err(_) => return HookResult::Abort,
             };
-            match apply_patch_choice(&mut policy, path.as_str(), choice, &mut policy_touched) {
-                PatchStep::Decision(d) => decisions.push(d),
-                PatchStep::Abort => return HookResult::Abort,
+            match apply_attachment_choice(&mut policy, path.as_str(), choice, &mut policy_touched) {
+                AttachmentStep::Decision(d) => decisions.push(d),
+                AttachmentStep::Abort => return HookResult::Abort,
             }
         }
         if policy_touched {
@@ -263,7 +263,7 @@ enum VarStep {
     Abort,
 }
 
-enum PatchStep {
+enum AttachmentStep {
     Decision(ItemDecision),
     Abort,
 }
@@ -325,30 +325,30 @@ fn apply_var_choice(
     }
 }
 
-fn apply_patch_choice(
-    policy: &mut PatchesPolicy,
+fn apply_attachment_choice(
+    policy: &mut AttachmentsPolicy,
     path: &str,
     choice: UserChoice,
     touched: &mut bool,
-) -> PatchStep {
+) -> AttachmentStep {
     match choice {
-        UserChoice::AllowOnce => PatchStep::Decision(ItemDecision::AllowOnce),
-        UserChoice::IgnoreOnce => PatchStep::Decision(ItemDecision::IgnoreOnce),
+        UserChoice::AllowOnce => AttachmentStep::Decision(ItemDecision::AllowOnce),
+        UserChoice::IgnoreOnce => AttachmentStep::Decision(ItemDecision::IgnoreOnce),
         UserChoice::AllowPermanent => {
-            *policy = append_patch_pattern(policy.clone(), PatchBucket::Allow, path);
+            *policy = append_attachment_pattern(policy.clone(), AttachmentBucket::Allow, path);
             *touched = true;
-            PatchStep::Decision(ItemDecision::UseRule)
+            AttachmentStep::Decision(ItemDecision::UseRule)
         }
         UserChoice::IgnorePermanent => {
-            *policy = append_patch_pattern(policy.clone(), PatchBucket::Ignore, path);
+            *policy = append_attachment_pattern(policy.clone(), AttachmentBucket::Ignore, path);
             *touched = true;
-            PatchStep::Decision(ItemDecision::UseRule)
+            AttachmentStep::Decision(ItemDecision::UseRule)
         }
-        UserChoice::Abort => PatchStep::Abort,
+        UserChoice::Abort => AttachmentStep::Abort,
         UserChoice::DenyPermanent => {
-            *policy = append_patch_pattern(policy.clone(), PatchBucket::Deny, path);
+            *policy = append_attachment_pattern(policy.clone(), AttachmentBucket::Deny, path);
             *touched = true;
-            PatchStep::Abort
+            AttachmentStep::Abort
         }
     }
 }
@@ -427,7 +427,7 @@ enum VarBucket {
     Ignore,
 }
 
-enum PatchBucket {
+enum AttachmentBucket {
     Allow,
     Deny,
     Ignore,
@@ -458,11 +458,15 @@ fn append_var_pattern(policy: &mut VarsPolicy, bucket: VarBucket, name: &str) ->
     }
 }
 
-fn append_patch_pattern(policy: PatchesPolicy, bucket: PatchBucket, path: &str) -> PatchesPolicy {
+fn append_attachment_pattern(
+    policy: AttachmentsPolicy,
+    bucket: AttachmentBucket,
+    path: &str,
+) -> AttachmentsPolicy {
     // Literal pattern, as in `append_hook_pattern`.
     let path = &boxes::core::expansion::literal_policy_pattern(path);
     match bucket {
-        PatchBucket::Allow => {
+        AttachmentBucket::Allow => {
             let patterns: Vec<String> = policy
                 .allow()
                 .iter()
@@ -471,7 +475,7 @@ fn append_patch_pattern(policy: PatchesPolicy, bucket: PatchBucket, path: &str) 
                 .collect();
             policy.with_allow(patterns)
         }
-        PatchBucket::Deny => {
+        AttachmentBucket::Deny => {
             let patterns: Vec<String> = policy
                 .deny()
                 .iter()
@@ -480,7 +484,7 @@ fn append_patch_pattern(policy: PatchesPolicy, bucket: PatchBucket, path: &str) 
                 .collect();
             policy.with_deny(patterns)
         }
-        PatchBucket::Ignore => {
+        AttachmentBucket::Ignore => {
             let patterns: Vec<String> = policy
                 .ignore()
                 .iter()
@@ -500,12 +504,12 @@ pub struct NoPromptHook {
 #[derive(Default)]
 pub struct UnapprovedSummary {
     vars: Vec<String>,
-    patches: Vec<String>,
+    attachments: Vec<String>,
     hooks: Vec<String>,
 }
 
 impl UnapprovedSummary {
-    /// Values go through `toml_edit` so characters that need TOML escaping stay valid. Patch paths
+    /// Values go through `toml_edit` so characters that need TOML escaping stay valid. Attachment paths
     /// can hold any of them on Unix.
     #[must_use]
     pub fn as_toml_snippet(&self) -> String {
@@ -519,14 +523,14 @@ impl UnapprovedSummary {
             vars.insert("allow", toml_edit::value(allow));
             doc.insert("vars", toml_edit::Item::Table(vars));
         }
-        if !self.patches.is_empty() {
-            let mut patches = toml_edit::Table::new();
+        if !self.attachments.is_empty() {
+            let mut attachments = toml_edit::Table::new();
             let mut allow = toml_edit::Array::new();
-            for path in &self.patches {
+            for path in &self.attachments {
                 allow.push(path.as_str());
             }
-            patches.insert("allow", toml_edit::value(allow));
-            doc.insert("patches", toml_edit::Item::Table(patches));
+            attachments.insert("allow", toml_edit::value(allow));
+            doc.insert("patches", toml_edit::Item::Table(attachments));
         }
         if !self.hooks.is_empty() {
             let mut hooks = toml_edit::Table::new();
@@ -542,7 +546,7 @@ impl UnapprovedSummary {
 
     #[must_use]
     pub fn count(&self) -> usize {
-        self.vars.len() + self.patches.len() + self.hooks.len()
+        self.vars.len() + self.attachments.len() + self.hooks.len()
     }
 }
 
@@ -589,14 +593,14 @@ impl PolicyHooks for NoPromptHook {
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
 
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _policy: PatchesPolicy,
+        _policy: AttachmentsPolicy,
         items: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
+    ) -> HookResult<AttachmentsPolicy> {
         let mut seen = self.seen.borrow_mut();
         for item in items {
-            insert_unique(&mut seen.patches, item.item().as_str().to_owned());
+            insert_unique(&mut seen.attachments, item.item().as_str().to_owned());
         }
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
@@ -690,10 +694,10 @@ fn merge_policy_into_document(
     upsert_string_array(doc, "vars", "deny", vars.deny().raw_patterns());
     upsert_string_array(doc, "vars", "ignore", vars.ignore().raw_patterns());
 
-    let patches = policy.patches();
-    upsert_string_array(doc, "patches", "allow", patches.allow());
-    upsert_string_array(doc, "patches", "deny", patches.deny());
-    upsert_string_array(doc, "patches", "ignore", patches.ignore());
+    let attachments = policy.attachments();
+    upsert_string_array(doc, "patches", "allow", attachments.allow());
+    upsert_string_array(doc, "patches", "deny", attachments.deny());
+    upsert_string_array(doc, "patches", "ignore", attachments.ignore());
 
     let hooks = policy.hooks();
     upsert_string_array(doc, "hooks", "allow", hooks.allow());
@@ -907,12 +911,12 @@ mod tests {
     }
 
     #[test]
-    fn patch_allow_permanent_appends_absolute_path() {
+    fn attachment_allow_permanent_appends_absolute_path() {
         let hook = scripted(vec![UserChoice::AllowPermanent], true);
         let source = package_source("go");
         let path = camino::Utf8Path::new("/home/u/.config/go/env");
         let items = [Unapproved::new(path, &source)];
-        let out = hook.on_patch_unapproved(PatchesPolicy::empty(), &items);
+        let out = hook.on_attachment_unapproved(AttachmentsPolicy::empty(), &items);
         match out {
             HookResult::Decided {
                 decisions,
@@ -948,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn no_prompt_hook_collects_across_var_and_patch_hooks_and_dedupes() {
+    fn no_prompt_hook_collects_across_var_and_attachment_hooks_and_dedupes() {
         let hook = NoPromptHook::new();
         let source = project_source();
 
@@ -965,12 +969,15 @@ mod tests {
         let _ = hook.on_var_unapproved(VarsPolicy::empty(), &vars_b);
 
         let path = camino::Utf8Path::new("/etc/foo");
-        let patch_items = [Unapproved::new(path, &source)];
-        let _ = hook.on_patch_unapproved(boxes::core::policy::PatchesPolicy::empty(), &patch_items);
+        let attachment_items = [Unapproved::new(path, &source)];
+        let _ = hook.on_attachment_unapproved(
+            boxes::core::policy::AttachmentsPolicy::empty(),
+            &attachment_items,
+        );
 
         let summary = hook.into_summary();
         assert_eq!(summary.vars, vec!["DIAGRAM", "GOCACHE", "LOG_LEVEL"]);
-        assert_eq!(summary.patches, vec!["/etc/foo"]);
+        assert_eq!(summary.attachments, vec!["/etc/foo"]);
     }
 
     #[test]
@@ -1031,7 +1038,7 @@ mod tests {
         let mut summary = UnapprovedSummary::default();
         summary.vars.push("DIAGRAM".into());
         summary.vars.push("GOCACHE".into());
-        summary.patches.push("/etc/foo".into());
+        summary.attachments.push("/etc/foo".into());
         let s = summary.as_toml_snippet();
         let expected = "\
 [vars]

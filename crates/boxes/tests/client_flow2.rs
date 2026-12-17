@@ -10,10 +10,10 @@ use boxes::client::handler::handle_response;
 use boxes::core::compose::{ComposeError, ComposeOptions, SessionVar};
 use boxes::core::decision::ItemDecision;
 use boxes::core::hooks::{HookResult, PolicyHooks, Unapproved};
-use boxes::core::policy::{PatchesPolicy, UserPolicy, VarsPolicy};
-use boxes::wire::policy::{WirePatchVerdict, WireVarVerdict};
+use boxes::core::policy::{AttachmentsPolicy, UserPolicy, VarsPolicy};
+use boxes::wire::policy::{WireAttachmentVerdict, WireVarVerdict};
 use boxes::wire::primitives::{
-    PendingId, WirePendingPatch, WirePendingVar, WireResolvedVar, WireSessionVar, WireSource,
+    PendingId, WirePendingAttachment, WirePendingVar, WireResolvedVar, WireSessionVar, WireSource,
     WireVarSpec,
 };
 use boxes::wire::request::ContributionResponse;
@@ -81,11 +81,11 @@ impl PolicyHooks for PassThroughHooks {
     ) -> HookResult<VarsPolicy> {
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _: PatchesPolicy,
+        _: AttachmentsPolicy,
         items: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
+    ) -> HookResult<AttachmentsPolicy> {
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
 }
@@ -99,11 +99,11 @@ impl PolicyHooks for AbortHooks {
     ) -> HookResult<VarsPolicy> {
         HookResult::abort()
     }
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _: PatchesPolicy,
+        _: AttachmentsPolicy,
         _: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
+    ) -> HookResult<AttachmentsPolicy> {
         HookResult::abort()
     }
 }
@@ -117,12 +117,12 @@ impl PolicyHooks for PanicHooks {
     ) -> HookResult<VarsPolicy> {
         panic!("var hook should not have been invoked")
     }
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _: PatchesPolicy,
+        _: AttachmentsPolicy,
         _: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
-        panic!("patch hook should not have been invoked")
+    ) -> HookResult<AttachmentsPolicy> {
+        panic!("attachment hook should not have been invoked")
     }
     // The trait's fail-closed default aborts, which a test asserting "no prompt happened" could
     // not tell apart from a policy that decided on its own.
@@ -139,7 +139,7 @@ fn empty_response() -> ContributionResponse {
     ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     }
 }
@@ -162,9 +162,9 @@ fn empty_response_produces_empty_verdict() {
         verdict.vars
     );
     assert!(
-        verdict.patches.is_empty(),
+        verdict.attachments.is_empty(),
         "expected empty, got {:?}",
-        verdict.patches
+        verdict.attachments
     );
 }
 
@@ -179,7 +179,7 @@ fn specified_var_allow_listed_is_approved() {
             source: package_source("helix"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let vars_policy = VarsPolicy::empty().try_with_allow(["EDITOR"]).unwrap();
@@ -216,7 +216,7 @@ fn inherit_var_resolves_against_env() {
             source: package_source("locales"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let policy =
@@ -251,7 +251,7 @@ fn inherit_with_default_falls_back() {
             source: package_source("locales"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let policy =
@@ -283,7 +283,7 @@ fn inherit_var_missing_env_errors() {
             source: package_source("strict"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let err = handle_response(
@@ -323,7 +323,7 @@ fn policy_deny_per_item() {
                 carries_user_data: false,
             },
         ],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let vars_policy = VarsPolicy::empty()
@@ -366,7 +366,7 @@ fn policy_ignore_per_item() {
             source: package_source("noisy"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let vars_policy = VarsPolicy::empty().try_with_ignore(["_*"]).unwrap();
@@ -396,7 +396,7 @@ fn hook_approves_unapproved() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let (verdict, _) = handle_response(
@@ -422,7 +422,7 @@ fn hook_abort_propagates() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let err = handle_response(
@@ -438,7 +438,7 @@ fn hook_abort_propagates() {
 }
 
 #[test]
-fn patch_source_uses_gated_vars() {
+fn attachment_source_uses_gated_vars() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(root, [("helix/themes/nord.toml", "# nord\n")]);
@@ -446,7 +446,7 @@ fn patch_source_uses_gated_vars() {
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(1),
             source_pattern: "$HELIX_CONFIG/themes/*.toml".into(),
             destination: paths::SandboxRelPath::try_new(".config/helix/themes").unwrap(),
@@ -461,7 +461,7 @@ fn patch_source_uses_gated_vars() {
         "dev",
     )];
     let policy =
-        UserPolicy::empty().with_patches(PatchesPolicy::empty().with_allow(["/**/*.toml"]));
+        UserPolicy::empty().with_attachments(AttachmentsPolicy::empty().with_allow(["/**/*.toml"]));
 
     let (verdict, _) = handle_response(
         response,
@@ -472,9 +472,9 @@ fn patch_source_uses_gated_vars() {
         &pinned_env(&[]),
     )
     .unwrap();
-    assert_eq!(verdict.patches.len(), 1);
-    match &verdict.patches[0] {
-        WirePatchVerdict::Approved { id, host_path, .. } => {
+    assert_eq!(verdict.attachments.len(), 1);
+    match &verdict.attachments[0] {
+        WireAttachmentVerdict::Approved { id, host_path, .. } => {
             assert_eq!(*id, PendingId::new(1));
             assert!(host_path.as_str().ends_with("helix/themes/nord.toml"));
         }
@@ -483,7 +483,7 @@ fn patch_source_uses_gated_vars() {
 }
 
 #[test]
-fn patch_source_uses_batch_approved_vars() {
+fn attachment_source_uses_batch_approved_vars() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(root, [("helix/themes/nord.toml", "# nord\n")]);
@@ -499,7 +499,7 @@ fn patch_source_uses_batch_approved_vars() {
             source: package_source("helix"),
             carries_user_data: false,
         }],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(2),
             source_pattern: "$HELIX_CONFIG/themes/*.toml".into(),
             destination: paths::SandboxRelPath::try_new(".config/helix/themes").unwrap(),
@@ -514,7 +514,7 @@ fn patch_source_uses_batch_approved_vars() {
                 .try_with_allow(["HELIX_CONFIG"])
                 .unwrap(),
         )
-        .with_patches(PatchesPolicy::empty().with_allow(["/**/*.toml"]));
+        .with_attachments(AttachmentsPolicy::empty().with_allow(["/**/*.toml"]));
 
     let (verdict, _) = handle_response(
         response,
@@ -527,12 +527,12 @@ fn patch_source_uses_batch_approved_vars() {
     .unwrap();
     assert!(matches!(verdict.vars[0], WireVarVerdict::Approved { .. }));
     assert!(matches!(
-        verdict.patches[0],
-        WirePatchVerdict::Approved { .. }
+        verdict.attachments[0],
+        WireAttachmentVerdict::Approved { .. }
     ));
 }
 
-/// A `Specified` var skips the allow list, so `patch_source_uses_batch_approved_vars` would stay
+/// A `Specified` var skips the allow list, so `attachment_source_uses_batch_approved_vars` would stay
 /// green if the allow check broke. An `Inherit` var forces the classifier to consult the policy.
 #[test]
 fn allow_rule_gates_env_derived_var() {
@@ -545,7 +545,7 @@ fn allow_rule_gates_env_derived_var() {
             source: package_source("helix"),
             carries_user_data: true,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let policy = UserPolicy::empty().with_vars(
@@ -577,7 +577,7 @@ fn allow_rule_gates_env_derived_var() {
 }
 
 #[test]
-fn multi_file_patch_yields_per_file_verdicts() {
+fn multi_file_attachment_yields_per_file_verdicts() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(
@@ -592,7 +592,7 @@ fn multi_file_patch_yields_per_file_verdicts() {
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(1),
             source_pattern: format!("{root}/themes/*"),
             destination: paths::SandboxRelPath::try_new(".config/helix/themes").unwrap(),
@@ -601,8 +601,8 @@ fn multi_file_patch_yields_per_file_verdicts() {
         }],
         lifecycle_hooks: vec![],
     };
-    let policy = UserPolicy::empty().with_patches(
-        PatchesPolicy::empty()
+    let policy = UserPolicy::empty().with_attachments(
+        AttachmentsPolicy::empty()
             .with_allow(["/**/*.toml"])
             .with_deny(["/**/*.bak"]),
     );
@@ -617,24 +617,24 @@ fn multi_file_patch_yields_per_file_verdicts() {
     )
     .unwrap();
 
-    assert_eq!(verdict.patches.len(), 3);
+    assert_eq!(verdict.attachments.len(), 3);
     let id = PendingId::new(1);
-    for v in &verdict.patches {
-        assert_eq!(verdict_patch_id(v), id);
+    for v in &verdict.attachments {
+        assert_eq!(verdict_attachment_id(v), id);
     }
     let approved: Vec<&str> = verdict
-        .patches
+        .attachments
         .iter()
         .filter_map(|v| match v {
-            WirePatchVerdict::Approved { host_path, .. } => Some(host_path.as_str()),
+            WireAttachmentVerdict::Approved { host_path, .. } => Some(host_path.as_str()),
             _ => None,
         })
         .collect();
     let denied: Vec<&str> = verdict
-        .patches
+        .attachments
         .iter()
         .filter_map(|v| match v {
-            WirePatchVerdict::Denied { host_path, .. } => Some(host_path.as_str()),
+            WireAttachmentVerdict::Denied { host_path, .. } => Some(host_path.as_str()),
             _ => None,
         })
         .collect();
@@ -651,7 +651,7 @@ fn hook_response(source: WireSource) -> ContributionResponse {
     ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![WirePendingHook {
             id: PendingId::new(0),
             hook: WireLifecycleHook {
@@ -686,9 +686,9 @@ fn package_declared_hook_is_denied_without_prompting() {
         verdict.vars
     );
     assert!(
-        verdict.patches.is_empty(),
+        verdict.attachments.is_empty(),
         "expected empty, got {:?}",
-        verdict.patches
+        verdict.attachments
     );
     assert!(
         matches!(
@@ -794,7 +794,7 @@ fn project_hook_ignored_by_policy_is_dropped_quietly() {
 }
 
 #[test]
-fn patch_policy_ignore_produces_ignored_verdict() {
+fn attachment_policy_ignore_produces_ignored_verdict() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(root, [("themes/draft.toml", "stale\n")]);
@@ -802,7 +802,7 @@ fn patch_policy_ignore_produces_ignored_verdict() {
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(1),
             source_pattern: format!("{root}/themes/*.toml"),
             destination: paths::SandboxRelPath::try_new(".config/helix/themes").unwrap(),
@@ -811,8 +811,8 @@ fn patch_policy_ignore_produces_ignored_verdict() {
         }],
         lifecycle_hooks: vec![],
     };
-    let policy = UserPolicy::empty().with_patches(
-        PatchesPolicy::empty()
+    let policy = UserPolicy::empty().with_attachments(
+        AttachmentsPolicy::empty()
             .with_ignore(["/**/draft.toml"])
             .with_allow(["/**/*.toml"]),
     );
@@ -826,10 +826,10 @@ fn patch_policy_ignore_produces_ignored_verdict() {
         &pinned_env(&[]),
     )
     .unwrap();
-    assert_eq!(verdict.patches.len(), 1);
+    assert_eq!(verdict.attachments.len(), 1);
     assert!(matches!(
-        verdict.patches[0],
-        WirePatchVerdict::Ignored { .. }
+        verdict.attachments[0],
+        WireAttachmentVerdict::Ignored { .. }
     ));
 }
 
@@ -851,12 +851,12 @@ fn unapproved_vars_batched_into_one_hook_call() {
             self.batch_sizes.borrow_mut().push(items.len());
             HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             _: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
-            panic!("patch hook not expected")
+        ) -> HookResult<AttachmentsPolicy> {
+            panic!("attachment hook not expected")
         }
     }
 
@@ -879,7 +879,7 @@ fn unapproved_vars_batched_into_one_hook_call() {
                 carries_user_data: false,
             },
         ],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
 
@@ -918,11 +918,11 @@ fn hook_use_rule_with_updated_policy_approves() {
             let updated = policy.try_with_allow(["MY_*"]).unwrap();
             HookResult::decided_with_policy(vec![ItemDecision::UseRule; items.len()], updated)
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             _: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
+        ) -> HookResult<AttachmentsPolicy> {
             panic!("not expected")
         }
     }
@@ -937,7 +937,7 @@ fn hook_use_rule_with_updated_policy_approves() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let (verdict, _) = handle_response(
@@ -963,11 +963,11 @@ fn hook_use_rule_without_decision_errors_as_hook_contract() {
         ) -> HookResult<VarsPolicy> {
             HookResult::decided(vec![ItemDecision::UseRule; items.len()])
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             _: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
+        ) -> HookResult<AttachmentsPolicy> {
             panic!("not expected")
         }
     }
@@ -982,7 +982,7 @@ fn hook_use_rule_without_decision_errors_as_hook_contract() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let err = handle_response(
@@ -1011,11 +1011,11 @@ fn hook_wrong_decision_count_errors_as_hook_contract() {
         ) -> HookResult<VarsPolicy> {
             HookResult::decided(vec![ItemDecision::AllowOnce, ItemDecision::AllowOnce])
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             _: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
+        ) -> HookResult<AttachmentsPolicy> {
             panic!("not expected")
         }
     }
@@ -1030,7 +1030,7 @@ fn hook_wrong_decision_count_errors_as_hook_contract() {
             source: package_source("p"),
             carries_user_data: false,
         }],
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let err = handle_response(
@@ -1049,17 +1049,17 @@ fn hook_wrong_decision_count_errors_as_hook_contract() {
 }
 
 #[test]
-fn invalid_pending_patch_dest_errors() {
-    use boxes::core::primitives::PatchError;
+fn invalid_pending_attachment_dest_errors() {
+    use boxes::core::primitives::AttachmentError;
 
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![WirePendingPatch {
+        attachments: vec![WirePendingAttachment {
             id: PendingId::new(1),
             source_pattern: "/tmp/nonexistent/*".into(),
             // Empty path passes `SandboxRelPath` validation but
-            // `PatchDest::try_new` rejects it.
+            // `AttachmentDest::try_new` rejects it.
             destination: paths::SandboxRelPath::try_new("").unwrap(),
             description: None,
             source: package_source("p"),
@@ -1078,8 +1078,8 @@ fn invalid_pending_patch_dest_errors() {
     assert!(
         matches!(
             err,
-            ComposeError::InvalidPendingPatchDest {
-                source: PatchError::EmptyDest
+            ComposeError::InvalidPendingAttachmentDest {
+                source: AttachmentError::EmptyDest
             }
         ),
         "got: {err:?}",
@@ -1102,11 +1102,11 @@ fn unapproved_files_batched_into_one_hook_call() {
         ) -> HookResult<VarsPolicy> {
             panic!("var hook not expected")
         }
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _: PatchesPolicy,
+            _: AttachmentsPolicy,
             items: &[Unapproved<'_, camino::Utf8Path>],
-        ) -> HookResult<PatchesPolicy> {
+        ) -> HookResult<AttachmentsPolicy> {
             *self.calls.borrow_mut() += 1;
             self.batch_sizes.borrow_mut().push(items.len());
             HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
@@ -1120,15 +1120,15 @@ fn unapproved_files_batched_into_one_hook_call() {
     let response = ContributionResponse {
         session_id: session_id(),
         vars: vec![],
-        patches: vec![
-            WirePendingPatch {
+        attachments: vec![
+            WirePendingAttachment {
                 id: PendingId::new(1),
                 source_pattern: format!("{root}/a/*.toml"),
                 destination: paths::SandboxRelPath::try_new(".config/a").unwrap(),
                 description: None,
                 source: package_source("a"),
             },
-            WirePendingPatch {
+            WirePendingAttachment {
                 id: PendingId::new(2),
                 source_pattern: format!("{root}/b/*.toml"),
                 destination: paths::SandboxRelPath::try_new(".config/b").unwrap(),
@@ -1159,8 +1159,12 @@ fn unapproved_files_batched_into_one_hook_call() {
         vec![2],
         "expected both files in the same batch",
     );
-    assert_eq!(verdict.patches.len(), 2);
-    let ids: Vec<_> = verdict.patches.iter().map(verdict_patch_id).collect();
+    assert_eq!(verdict.attachments.len(), 2);
+    let ids: Vec<_> = verdict
+        .attachments
+        .iter()
+        .map(verdict_attachment_id)
+        .collect();
     assert!(ids.contains(&PendingId::new(1)));
     assert!(ids.contains(&PendingId::new(2)));
 }
@@ -1174,10 +1178,10 @@ fn verdict_var_id(v: &WireVarVerdict) -> u32 {
     id.get()
 }
 
-fn verdict_patch_id(v: &WirePatchVerdict) -> PendingId {
+fn verdict_attachment_id(v: &WireAttachmentVerdict) -> PendingId {
     match v {
-        WirePatchVerdict::Approved { id, .. }
-        | WirePatchVerdict::Denied { id, .. }
-        | WirePatchVerdict::Ignored { id, .. } => *id,
+        WireAttachmentVerdict::Approved { id, .. }
+        | WireAttachmentVerdict::Denied { id, .. }
+        | WireAttachmentVerdict::Ignored { id, .. } => *id,
     }
 }

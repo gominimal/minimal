@@ -2703,11 +2703,11 @@ pub(crate) fn attach_ending(
         (_, BoxAfterAttach::Listed(entry))
             if entry.state == "exited"
                 && entry.reason.as_deref() == Some("exit")
-                && entry.type_root.as_deref().or(entry.box_type.as_deref()) == Some("session") =>
+                && entry.pty_enabled =>
         {
-            // The attach ended with the session's shell, which ended the box. The shell is the
-            // session's entrypoint, and an entrypoint's own exit ends the attach with 0, whatever
-            // the shell's code. The box keeps its files, and an attach starts it again.
+            // The attach ended with the entrypoint of a box with a terminal, which ended the box. An
+            // entrypoint's own exit ends the attach with 0, whatever its code. The box keeps its
+            // files, and an attach starts it again.
             Ok(AttachEnding {
                 code: 0,
                 notice: Some(box_exited_lines(

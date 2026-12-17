@@ -107,7 +107,7 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<Declared>, Stri
 /// Why the calling box cannot run task `task` as one of its own processes, or
 /// `None` when it can.
 ///
-/// `declared` is the task's settings ([`Declared::settings`]), `patch` and
+/// `declared` is the task's settings ([`Declared::settings`]), `attachment` and
 /// `state_key` are the task's own, and `packages` names each package the task
 /// lists that the box does not hold. The rules, in the order checked:
 ///
@@ -121,15 +121,15 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<Declared>, Stri
 ///   equal the same key of the box's stored spec.
 /// - Secrets: the box's stored spec holds each secret the task declares, with
 ///   the same value.
-/// - Patches: the task declares no `patch.dir` or `patch.file` entry. The box
-///   mounts no host path for a task.
+/// - Attachments: the task declares no `attachments.dir` or
+///   `attachments.file` entry. The box mounts no host path for a task.
 /// - State: the task names no `state_key`, or the one the box's spec names.
 ///   An empty `state_key` asks for a temporary `/state`, which a box that
 ///   keeps its `/state` under a key does not give.
 pub(crate) fn refusal(
     task: &str,
     declared: Option<&toml::Table>,
-    patch: &mfile::EnvPatches,
+    attachment: &mfile::EnvAttachments,
     state_key: Option<&str>,
     packages: &Packages,
     provided: Provided<'_>,
@@ -188,8 +188,14 @@ pub(crate) fn refusal(
             ));
         }
     }
-    let dirs = patch.dir.keys().map(|entry| ("patch.dir", entry));
-    let files = patch.file.keys().map(|entry| ("patch.file", entry));
+    let dirs = attachment
+        .dir
+        .keys()
+        .map(|entry| ("attachments.dir", entry));
+    let files = attachment
+        .file
+        .keys()
+        .map(|entry| ("attachments.file", entry));
     if let Some((kind, entry)) = dirs.chain(files).next() {
         return Some(refused(
             task,
@@ -426,7 +432,7 @@ mod tests {
         refusal(
             "check",
             declared.as_ref(),
-            &task.patch,
+            &task.attachment,
             task.state_key.as_deref(),
             &Packages::default(),
             Provided {
@@ -555,12 +561,12 @@ mod tests {
             policy: &network.policy,
             spec: None,
         };
-        let patch = mfile::EnvPatches::default();
+        let attachment = mfile::EnvAttachments::default();
         assert_eq!(
             refusal(
                 "check",
                 None,
-                &patch,
+                &attachment,
                 None,
                 &missing(&["ripgrep", "jq"]),
                 provided
@@ -572,7 +578,14 @@ mod tests {
             ))
         );
         assert_eq!(
-            refusal("check", None, &patch, None, &missing(&["jq"]), provided),
+            refusal(
+                "check",
+                None,
+                &attachment,
+                None,
+                &missing(&["jq"]),
+                provided
+            ),
             Some(format!(
                 "Cannot run check in this box: it lists a package that this box does not have: \
                  jq. Run `min add jq` in this box, then run the task again. {HOST}"
@@ -597,13 +610,20 @@ mod tests {
             policy: &network.policy,
             spec: None,
         };
-        let patch = mfile::EnvPatches::default();
+        let attachment = mfile::EnvAttachments::default();
         let changed = |names: &[&str]| Packages {
             missing: vec!["curl".to_owned()],
             changed: names.iter().map(ToString::to_string).collect(),
         };
         assert_eq!(
-            refusal("check", None, &patch, None, &changed(&["jq"]), provided),
+            refusal(
+                "check",
+                None,
+                &attachment,
+                None,
+                &changed(&["jq"]),
+                provided
+            ),
             Some(format!(
                 "Cannot run check in this box: it lists a package that this box cannot install \
                  as the project now defines it: jq. {HOST}"
@@ -613,7 +633,7 @@ mod tests {
             refusal(
                 "check",
                 None,
-                &patch,
+                &attachment,
                 None,
                 &changed(&["jq", "rg"]),
                 provided
@@ -676,17 +696,17 @@ mod tests {
     }
 
     #[test]
-    fn a_task_with_a_patch_or_a_secret_is_refused() {
+    fn a_task_with_an_attachment_or_a_secret_is_refused() {
         let network = own_ip(None);
-        let patched = r#"
+        let attached = r#"
             [tasks.check]
             exec = "true"
-            patch.file."~/.netrc" = "read-only"
+            attachments.file."~/.netrc" = "read-only"
         "#;
         assert_eq!(
-            check(patched, &network, ""),
+            check(attached, &network, ""),
             Some(format!(
-                "Cannot run check in this box: it declares the `patch.file` entry `~/.netrc`, \
+                "Cannot run check in this box: it declares the `attachments.file` entry `~/.netrc`, \
                  and this box mounts no host path for a task. {HOST}"
             ))
         );
@@ -735,7 +755,7 @@ mod tests {
             refusal(
                 "check",
                 None,
-                &task.patch,
+                &task.attachment,
                 task.state_key.as_deref(),
                 &Packages::default(),
                 Provided {

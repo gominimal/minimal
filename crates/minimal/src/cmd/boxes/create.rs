@@ -363,22 +363,11 @@ pub struct StartEntry {
     pub overrides: crate::StartOverrideArgs,
 }
 
-impl From<BoxStartArgs> for StartEntry {
-    fn from(args: BoxStartArgs) -> Self {
+impl StartEntry {
+    /// The start that `verb` asks for with `args`.
+    pub(crate) fn new(verb: StartVerb, args: BoxStartArgs) -> Self {
         Self {
-            verb: StartVerb::Box,
-            entry: args.entry,
-            name: args.name,
-            detach: args.detach,
-            overrides: args.overrides,
-        }
-    }
-}
-
-impl From<SessionStartArgs> for StartEntry {
-    fn from(args: SessionStartArgs) -> Self {
-        Self {
-            verb: StartVerb::Session,
+            verb,
             entry: args.entry,
             name: args.name,
             detach: args.detach,
@@ -438,6 +427,21 @@ pub(crate) fn refuse_unresolved_run_entry(
         Some(found) if type_unresolved(found) => Err(type_unresolved_refusal(found)),
         _ => Ok(()),
     }
+}
+
+/// The names of the entries of the project at `project` whose type's
+/// built-in root is `box`: the entries `min task run` does not search.
+/// Empty when the project's `minimal.toml` does not read.
+pub(crate) fn box_rooted_entries(project: &camino::Utf8Path) -> std::collections::BTreeSet<String> {
+    let Ok(Some(bytes)) = project_file_bytes(project) else {
+        return std::collections::BTreeSet::new();
+    };
+    mfile::entry::read_entries(&bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.root == Some(boxes::UNTYPED_BOX_TYPE))
+        .map(|entry| entry.name)
+        .collect()
 }
 
 /// The entries a refusal lists: the [`start_candidates`], else the
@@ -1001,7 +1005,8 @@ pub(crate) fn refuse_bare_start(project: &camino::Utf8Path) -> anyhow::Result<()
 /// attributes do not fit a run, before anything is
 /// created. `file` is the project's `minimal.toml`, when there is one.
 /// `command` is the run's command as typed, and `as_task` says it is `min
-/// task run`, which runs no entry of the type `box`. With no entry named
+/// task run`, which searches no entry whose type's built-in root is `box`.
+/// With no entry named
 /// `default`, `default` is the implicit session entry. Any other name the
 /// file does not declare is left to the task lookup, as is an entry the
 /// file refuses as a task.
@@ -1037,17 +1042,14 @@ pub(crate) fn refuse_run_entry_verb(
         }
         None => return Ok(()),
     };
-    // An entry of the type `box` is refused as a task whatever it sets, so
-    // no remedy below leads to this refusal.
-    if as_task
-        && (file.is_some_and(|file| file.runs_as_box(name))
-            || entry.box_type.as_deref() == Some(boxes::UNTYPED_BOX_TYPE))
-    {
+    // `min task run` searches the task entries only. Checked before the
+    // attributes, so no remedy below leads to this refusal.
+    if as_task && entry.root == Some(boxes::UNTYPED_BOX_TYPE) {
         let mut message = format!(
             "Cannot run {entry} as a task. Its entry in {file} has the type \"{box_type}\".",
             entry = printable(name),
             file = mfile::MFILE_NAME,
-            box_type = boxes::UNTYPED_BOX_TYPE,
+            box_type = printable(entry.box_type.as_deref().unwrap_or(boxes::UNTYPED_BOX_TYPE)),
         );
         if matches!(
             fitting_verb(&bytes, &entry),
@@ -1883,7 +1885,7 @@ fn project_entries_and_diagnostics(
 /// `min box start [<entry>]`: create a box from an entry and attach this
 /// terminal to it, or print its id and return.
 pub async fn cmd_box_start(global: &GlobalArgs, args: BoxStartArgs) -> Result<(), anyhow::Error> {
-    start_entry(global, args.into()).await
+    start_entry(global, StartEntry::new(StartVerb::Box, args)).await
 }
 
 /// The one start path of `min box start` and `min session start`:
@@ -2938,7 +2940,7 @@ fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<Proj
     entry_egress(&file, entry)
 }
 
-/// A mount table of a run command, `patch` or its alias `patches`, in a
+/// A mount table of a run command, `attachment` or its alias `attachments`, in a
 /// table of the project Box Type of the entry that runs the command. The
 /// box host reads these mounts from the entry's own table only. The
 /// command ends with exit 3 (`main.rs`), the code the architecture gives
@@ -2991,7 +2993,7 @@ fn refuse_type_run_mounts(
             .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
     );
     let found = layers.iter().find_map(|(layer, table)| {
-        ["patch", "patches"]
+        ["attachments", "attachment", "patches", "patch"]
             .into_iter()
             .find(|key| matches!(table.get(*key), Some(toml::Value::Table(_))))
             .map(|key| (layer, key))
@@ -3516,7 +3518,7 @@ pub(crate) fn loadout_layer(
     // and sets aside `network`.
     const APPLIED: [&str; 7] = [
         "packages",
-        "patches",
+        "attachments",
         mfile::expand::ENV_VARS_KEY,
         "lifecycle_hooks",
         mfile::expand::TRUSTED_CAS_KEY,
@@ -3802,12 +3804,12 @@ pub(crate) fn box_entry(
             .map_err(format_error)?;
     }
     wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
-    // `patches` written as a table is the alias of `patch`, the mounts of
+    // `attachments` written as a table is the alias of `attachment`, the mounts of
     // the entry's run command, which the box host reads from the entry.
     let run_command_mounts =
-        entry.sets_run_command() && matches!(spec.get("patches"), Some(toml::Value::Table(_)));
+        entry.sets_run_command() && matches!(spec.get("attachments"), Some(toml::Value::Table(_)));
     if !run_command_mounts {
-        wire.patches = list(spec, "patches").map_err(format_error)?;
+        wire.attachments = list(spec, "attachments").map_err(format_error)?;
     }
     tracing::info!(
         entry = %wire.name,
@@ -5288,7 +5290,7 @@ pub(crate) fn put_expanded_spec(
     put_spec(request, &spec)
 }
 
-const KEPT_EXPANDED_SECTIONS: [&str; 3] = ["secrets", "env_vars", "patches"];
+const KEPT_EXPANDED_SECTIONS: [&str; 3] = ["secrets", "env_vars", "attachments"];
 
 /// The expanded `trusted_cas`, one canonical certificate to an item, goes on the spec's own list.
 /// The client never sends `infrastructure_cas`: only the box's provider adds those.
@@ -5321,8 +5323,8 @@ pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: 
         entry = %spec.entry,
         secrets = count("secrets"),
         env_vars = count("env_vars"),
-        patches = count("patches"),
-        "put the expanded spec's secrets, env_vars and patches on the box spec"
+        attachments = count("attachments"),
+        "put the expanded spec's secrets, env_vars and attachments on the box spec"
     );
 }
 
@@ -5803,7 +5805,7 @@ fn terminal_run_command(dir: &camino::Utf8Path, name: &str) -> anyhow::Result<Op
         return Ok(None);
     }
     // Only the action keys are read as a task's: a session entry's other
-    // keys, such as its `patches` list, are not a task's settings.
+    // keys, such as its `attachments` list, are not a task's settings.
     let action: toml::Table = entry
         .body
         .iter()
@@ -8576,13 +8578,14 @@ pub(crate) async fn activate_box(
         })
         .await?;
 
-    // Collect the client-side patches before the wire contribution moves into the
+    // Collect the client-side attachments before the wire contribution moves into the
     // `ConfigureLoadout` RPC. These land in the final Composition whether the response is
-    // `Materialized` or `Pending`, so the client is authoritative for them. Any daemon-side patches
+    // `Materialized` or `Pending`, so the client is authoritative for them. Any daemon-side attachments
     // that come back through a `Pending` response's `SubmitVerdict` get appended below.
-    let mut collected_patches = ActivationStep::ComposeLoadout
+    let mut collected_attachments = ActivationStep::ComposeLoadout
         .run(async {
-            let mut collected_patches = minimal_client::contribution_patch_uploads(&contribution);
+            let mut collected_attachments =
+                minimal_client::contribution_attachment_uploads(&contribution);
 
             // Composing is a second round trip after the create, because the daemon's composer
             // reads the project config out of the session's workspace, not from a path on this
@@ -8640,7 +8643,7 @@ pub(crate) async fn activate_box(
                     args.no_prompt || global.no_input || !can_prompt_interactively();
                 if non_interactive {
                     // NoPromptHook fake-approves every unapproved item so handle_response finishes
-                    // both the var and patch gates and records everything in `summary`. If anything
+                    // both the var and attachment gates and records everything in `summary`. If anything
                     // was recorded, the abort comes before the verdict ships, as the daemon must
                     // not see those fake approvals. Only when `summary` is empty (every daemon-sent
                     // item was already handled by the user's policy) does the verdict submit and
@@ -8687,7 +8690,7 @@ pub(crate) async fn activate_box(
                             &summary.as_toml_snippet(),
                         ));
                     }
-                    collected_patches.extend(approved_patches_from_verdict(&verdict));
+                    collected_attachments.extend(approved_attachments_from_verdict(&verdict));
                     let submitted = submit_verdict_and_wait(&mut client, session_id, verdict).await;
                     if let Err(error) = submitted {
                         // The verdict never landed: the activation is abandoned with
@@ -8722,7 +8725,7 @@ pub(crate) async fn activate_box(
                     )
                     .await;
                     if let Ok((_, _, ref approved)) = result {
-                        collected_patches.extend(approved.iter().cloned());
+                        collected_attachments.extend(approved.iter().cloned());
                     }
                     let final_policy = hooks.into_final_policy();
                     if final_policy != initial_policy {
@@ -8760,7 +8763,7 @@ pub(crate) async fn activate_box(
             // On the Ready path `initial_policy` is only used inside the Pending branch, so the `_`
             // binding keeps the compiler from flagging it.
             let _ = initial_policy;
-            Ok::<_, anyhow::Error>(collected_patches)
+            Ok::<_, anyhow::Error>(collected_attachments)
         })
         .await?;
 
@@ -8794,7 +8797,7 @@ pub(crate) async fn activate_box(
         .await?;
 
     // Finalize has to happen before attach is allowed, as a Materializing session is not attachable
-    // and the launcher reads patches from `<workspace>/patches/`. Patches dedup by sandbox
+    // and the launcher reads attachments from `<workspace>/patches/`. Attachments dedup by sandbox
     // destination: the composer's post-gate check guarantees any duplicates are exact matches, so
     // collapsing is safe. The cleanup after a failed finalize settles the session and its row
     // itself and handles a Ctrl-C of its own (`cleanup_after_failed_finalize`), so the activation's
@@ -8803,7 +8806,7 @@ pub(crate) async fn activate_box(
     let mut interrupt_guard = Some(interrupt_guard);
     ActivationStep::Finalize
         .run(async {
-            minimal_client::dedup_patch_uploads(&mut collected_patches);
+            minimal_client::dedup_attachment_uploads(&mut collected_attachments);
             // The registration's lease is held across the finalize and, when
             // that fails, across the cleanup destroy too: only the destroy's
             // answer says whether a box is live behind the row.
@@ -8815,7 +8818,7 @@ pub(crate) async fn activate_box(
             if let Err(e) = upload_and_finalize(
                 &mut client,
                 id,
-                &collected_patches,
+                &collected_attachments,
                 &hook_scripts,
                 finalize_hook_budget,
             )
@@ -9056,7 +9059,7 @@ mod tests {
                     }
                 })
                 .collect(),
-            patches: Vec::new(),
+            attachments: Vec::new(),
             lifecycle_hooks: Vec::new(),
         };
         let gate = |hooks: &crate::prompt::NoPromptHook, set: bool| {

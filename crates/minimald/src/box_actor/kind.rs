@@ -30,7 +30,7 @@ impl BoxMessage {
             #[cfg(test)]
             Self::GetNetSwitch { .. } => "GetNetSwitch",
             Self::GetComposition { .. } => "GetComposition",
-            Self::GetPatchesUploadLock { .. } => "GetPatchesUploadLock",
+            Self::GetAttachmentsUploadLock { .. } => "GetAttachmentsUploadLock",
             Self::GetHookScriptsUploadLock { .. } => "GetHookScriptsUploadLock",
             Self::TrackForward { .. } => "TrackForward",
             Self::StartBuild { .. } => "StartBuild",

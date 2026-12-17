@@ -31,8 +31,8 @@ mod sandbox_progress;
 pub mod server;
 mod sftp;
 mod store;
-// The rule a task's patch entries meet on the daemon (inbox#602).
-mod task_patches;
+// The rule a task's attachment entries meet on the daemon (inbox#602).
+mod task_attachments;
 #[cfg(target_os = "linux")]
 pub mod telemetry_forward;
 #[cfg(any(test, feature = "test-support"))]

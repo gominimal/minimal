@@ -453,7 +453,7 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             SessionCommand::SetupZed(args) => cmd_session_setup_zed(&cli.global_args, args).await,
             SessionCommand::Logs(args) => {
                 let session = Some(boxes::SESSION_BOX_TYPE);
-                cmd_box_logs(&cli.global_args, args, session, "session logs").await
+                cmd_box_logs_or_exec(&cli.global_args, args, session, "session logs").await
             }
             SessionCommand::Stop(args) => {
                 let session = boxes::SESSION_BOX_TYPE;
@@ -472,7 +472,7 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             TaskCommand::List(args) => task::cmd_task_list(&cli.global_args, args).await,
             TaskCommand::Logs(args) => {
                 let task = Some(boxes::TASK_BOX_TYPE);
-                cmd_box_logs(&cli.global_args, args, task, "task logs").await
+                cmd_box_logs_or_exec(&cli.global_args, args, task, "task logs").await
             }
             TaskCommand::Stop(args) => task::cmd_task_stop(&cli.global_args, args).await,
             TaskCommand::Rm(args) => task::cmd_task_rm(&cli.global_args, args).await,
@@ -498,10 +498,9 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             BoxCommand::Cp(args) => cmd_box_cp(&cli.global_args, args).await,
             BoxCommand::Rename(args) => cmd_box_rename(&cli.global_args, args).await,
             BoxCommand::Prune(args) => cmd_box_prune(&cli.global_args, args).await,
-            BoxCommand::Logs(args) => match args.exec.as_deref() {
-                Some(exec) => cmd_box_logs_exec(&cli.global_args, &args.logs.target, exec).await,
-                None => cmd_box_logs(&cli.global_args, args.logs, None, "box logs").await,
-            },
+            BoxCommand::Logs(args) => {
+                cmd_box_logs_or_exec(&cli.global_args, args, None, "box logs").await
+            }
         },
         Some(Command::Host(HostArgs { command })) => match command {
             HostCommand::List(args) => {
@@ -1040,7 +1039,7 @@ pub(crate) async fn submit_verdict_and_wait(
 }
 
 /// Gate, then submit, then return the finalized id, the policy and the approved
-/// daemon-side patches to upload. Any gating failure aborts the daemon-side
+/// daemon-side attachments to upload. Any gating failure aborts the daemon-side
 /// session before propagating.
 pub(crate) async fn drive_pending_to_active(
     client: &mut client::Client,
@@ -1072,18 +1071,18 @@ pub(crate) async fn drive_pending_to_active(
         }
     };
     // Taken before submit consumes the verdict, to avoid cloning the whole wire type.
-    let approved_patches: Vec<_> = approved_patches_from_verdict(&verdict).collect();
+    let approved_attachments: Vec<_> = approved_attachments_from_verdict(&verdict).collect();
     let id = submit_verdict_and_wait(client, session_id, verdict).await?;
-    Ok((id, final_policy, approved_patches))
+    Ok((id, final_policy, approved_attachments))
 }
 
-/// The sandbox destinations of every `Approved` patch verdict. `Ignored` and
+/// The sandbox destinations of every `Approved` attachment verdict. `Ignored` and
 /// `Denied` verdicts contribute nothing, so they are not uploaded.
-pub(crate) fn approved_patches_from_verdict(
+pub(crate) fn approved_attachments_from_verdict(
     verdict: &boxes::wire::request::ContributionVerdict,
 ) -> impl Iterator<Item = (std::path::PathBuf, paths::SandboxRelPath)> + '_ {
-    verdict.patches.iter().filter_map(|v| match v {
-        boxes::wire::policy::WirePatchVerdict::Approved {
+    verdict.attachments.iter().filter_map(|v| match v {
+        boxes::wire::policy::WireAttachmentVerdict::Approved {
             host_path,
             destination,
             ..
@@ -1091,8 +1090,8 @@ pub(crate) fn approved_patches_from_verdict(
             host_path.as_utf8_path().as_std_path().to_path_buf(),
             destination.clone(),
         )),
-        boxes::wire::policy::WirePatchVerdict::Ignored { .. }
-        | boxes::wire::policy::WirePatchVerdict::Denied { .. } => None,
+        boxes::wire::policy::WireAttachmentVerdict::Ignored { .. }
+        | boxes::wire::policy::WireAttachmentVerdict::Denied { .. } => None,
     })
 }
 
@@ -1285,7 +1284,7 @@ fn shared_port_collision_warning(collision: &minimald_rpc::SharedPortCollision) 
     )
 }
 
-/// Upload the composition's patches and external hook scripts and finalize
+/// Upload the composition's attachments and external hook scripts and finalize
 /// the session. The session is `Materializing` at entry and `Active` on
 /// success. On failure it is left in `Materializing` and the caller destroys it.
 ///
@@ -1298,14 +1297,14 @@ fn shared_port_collision_warning(collision: &minimald_rpc::SharedPortCollision) 
 pub(crate) async fn upload_and_finalize(
     client: &mut client::Client,
     session_id: boxes::SessionId,
-    patches: &[(std::path::PathBuf, paths::SandboxRelPath)],
+    attachments: &[(std::path::PathBuf, paths::SandboxRelPath)],
     hook_scripts: &[boxes::client::hookscripts::StagedScript],
     hook_budget: std::time::Duration,
 ) -> Result<(), anyhow::Error> {
     client
-        .upload_patches(session_id, patches)
+        .upload_attachments(session_id, attachments)
         .await
-        .context("Failed to upload composition patches")?;
+        .context("Failed to upload composition attachments")?;
 
     client
         .upload_hook_scripts(session_id, hook_scripts)
