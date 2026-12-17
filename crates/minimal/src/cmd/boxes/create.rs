@@ -6120,7 +6120,17 @@ pub(crate) fn put_box_entry(
         create.global,
         create.selected,
         create.entry_args,
-    )?;
+    )
+    .map_err(|error| {
+        // A run resolves its command before the create, so one that does
+        // not resolve here changed. A start resolves it here first.
+        let resolved_before = create.entry_io.is_some_and(|io| !io.pty_enabled);
+        if resolved_before && error.is::<crate::task::TaskCommandRefused>() {
+            entry_changed(create.entry)
+        } else {
+            error
+        }
+    })?;
     if let Some(checked) = create.entry_io {
         refuse_changed_entry(request, create.dir, create.entry, checked, io)?;
     }
@@ -6168,7 +6178,13 @@ fn refuse_changed_entry(
     if declared && filtered == checked && request_spec_io(request)? == checked {
         return Ok(());
     }
-    anyhow::bail!(
+    Err(entry_changed(entry))
+}
+
+/// The refusal of a create whose `entry` changed in `minimal.toml` after
+/// the command checked it.
+fn entry_changed(entry: Option<&str>) -> anyhow::Error {
+    anyhow::anyhow!(
         "Cannot create the box: the entry {entry} in {file} changed while the box was being \
          created. No box was created. Run the command again.",
         entry = printable(entry.unwrap_or(mfile::entry::DEFAULT_ENTRY_NAME)),
@@ -9274,7 +9290,8 @@ mod tests {
 
     /// A create sends the settings its command checked. An entry that the
     /// file no longer declares, or declares with another terminal or
-    /// lifetime, is refused, and no other entry takes its place.
+    /// lifetime, is refused, and no other entry takes its place. So is a
+    /// run's entry whose command no longer resolves.
     #[test]
     fn an_entry_that_changed_after_its_check_is_refused() {
         const FILE: &str = "[sessions.dev]\n\n[tasks.build]\nexec = [\"make\"]\n";
@@ -9321,6 +9338,12 @@ mod tests {
                 build,
                 "[boxes.build]\nexec = [\"make\"]\npty_enabled = true\n",
             ),
+            (
+                "build",
+                build,
+                "[tasks.build]\nexec = \"echo %{who}\"\nargs.who = \"string\"\n",
+            ),
+            ("build", build, "[tasks.build]\nexec = \"\"\n"),
             ("dev", dev, "[boxes.dev]\nexec = [\"make\"]\n"),
         ] {
             write(text);
@@ -9334,6 +9357,17 @@ mod tests {
                 "{text}"
             );
         }
+
+        // A start has not resolved the command before, so it says what is
+        // wrong with it.
+        write(
+            "[sessions.dev]\nexec = \"echo %{who}\"\npty_enabled = true\nargs.who = \"string\"\n",
+        );
+        assert_eq!(
+            create("dev", dev).expect_err("no default").to_string(),
+            "Entry dev cannot start: it declares `args` with no `default`, and a start passes \
+             no arguments. Set a `default` for each of them in minimal.toml."
+        );
     }
 
     /// The entry sent leaves variables out by the settings read before the
