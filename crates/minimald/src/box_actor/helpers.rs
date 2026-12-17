@@ -1,35 +1,35 @@
-//! Free-function helper cluster for [`super`]'s session implementation:
-//! patch materialization, lifecycle-hook running and logging, composition
+//! Free-function helper cluster for [`super`]'s box implementation:
+//! attachment materialization, lifecycle-hook running and logging, composition
 //! loading, name registration, and the inherited-environment builder.
 
 use super::*;
 
-/// Copy every `composition.patches()` entry from the staged
+/// Copy every `composition.attachments()` entry from the staged
 /// `<workspace>/patches/<dest>` into the session's home dir at
 /// the same relative path. Called once by [`BoxActor::finalize`]
 /// when the session goes `Active`; subsequent attaches see the
 /// populated home without re-copying.
 ///
-/// Parent dirs are created as needed. A missing staged patch
+/// Parent dirs are created as needed. A missing staged attachment
 /// surfaces as an `io::Error` — the FinalizeSession precondition
-/// checked the patches-ready marker, so a missing file at this
+/// checked the attachments-ready marker, so a missing file at this
 /// point is a bug (the marker was written but the file it should
 /// have gated on didn't land).
 ///
 /// The copy is `fs::copy` specifically because it carries the source's
 /// permission bits across, which is the last link in the chain that
-/// keeps a patched script executable in the session (the unpacker set
+/// keeps an attached script executable in the box (the unpacker set
 /// those bits on the staged file from the tar header). A hand-rolled
-/// read-then-write here would silently flatten every patch to the
+/// read-then-write here would silently flatten every attachment to the
 /// daemon's umask default.
-pub(crate) async fn materialize_patches_into_home(
-    patches_dir: &DaemonAbsPath,
+pub(crate) async fn materialize_attachments_into_home(
+    attachments_dir: &DaemonAbsPath,
     home_dir: &DaemonAbsPath,
     composition: &Composition,
 ) -> Result<(), std::io::Error> {
-    for sp in composition.patches() {
-        let dest = sp.patch().destination().as_utf8_path();
-        let src = patches_dir.as_utf8_path().join(dest);
+    for sp in composition.attachments() {
+        let dest = sp.attachment().destination().as_utf8_path();
+        let src = attachments_dir.as_utf8_path().join(dest);
         let target = home_dir.as_utf8_path().join(dest);
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent.as_std_path()).await?;
@@ -40,7 +40,7 @@ pub(crate) async fn materialize_patches_into_home(
                 std::io::Error::new(
                     e.kind(),
                     format!(
-                        "materializing patch {} → {}: {e}",
+                        "materializing attachment {} → {}: {e}",
                         src.as_str(),
                         target.as_str()
                     ),
@@ -50,15 +50,15 @@ pub(crate) async fn materialize_patches_into_home(
     Ok(())
 }
 
-/// Run the session's hooks for `event` and log what each one did.
+/// Run the box's hooks for `event` and log what each one did.
 ///
 /// Returns an empty list when there is nothing to run *or nothing to
-/// run it in*: a session with no composition, or with no live host,
+/// run it in*: a box with no composition, or with no live host,
 /// has no namespaces to join. That is not an error — a session that
 /// was never attached, whose shell has exited, or that came up from
 /// disk after a daemon restart genuinely has no sandbox for a hook to
 /// enter, and teardown must proceed regardless.
-pub(super) async fn run_session_hooks(
+pub(super) async fn run_box_hooks(
     inner: &BoxInner,
     record: &BoxRecordHandle,
     event: crate::hooks::HookEvent,
@@ -86,8 +86,8 @@ pub(super) async fn run_session_hooks(
     };
     let name = registry_name(object.record());
     let ctx = crate::hooks::HookContext {
-        session_id: *record.id(),
-        session_name: &name,
+        box_id: *record.id(),
+        box_name: &name,
         composition,
         hooks_dir: object.hooks_path(),
         workspace: object.workspace_path(),
@@ -95,7 +95,7 @@ pub(super) async fn run_session_hooks(
     // Teardown runs under one budget across all of its hooks; setup runs
     // unbounded (see [`crate::hooks::run_hooks`]). Every event reaching
     // this function is headless, and the two teardown ones are the pair
-    // that must not be able to hold a session open.
+    // that must not be able to hold a box open.
     let budget = event.is_teardown().then_some(TEARDOWN_HOOK_BUDGET);
     let outcomes = crate::hooks::run_hooks(
         handle,
@@ -113,11 +113,11 @@ pub(super) async fn run_session_hooks(
 /// sees them without turning on debug logging; the captured tail rides
 /// along because a hook's own output is usually the only explanation
 /// of why it failed.
-pub(crate) fn log_hook_outcomes(session: &str, outcomes: &[crate::hooks::HookOutcome]) {
+pub(crate) fn log_hook_outcomes(box_name: &str, outcomes: &[crate::hooks::HookOutcome]) {
     for o in outcomes {
         if o.failed() {
             tracing::warn!(
-                session,
+                session = box_name,
                 event = o.event,
                 declared_by = %o.declared_by,
                 status = ?o.status,
@@ -126,7 +126,7 @@ pub(crate) fn log_hook_outcomes(session: &str, outcomes: &[crate::hooks::HookOut
             );
         } else {
             tracing::info!(
-                session,
+                session = box_name,
                 event = o.event,
                 declared_by = %o.declared_by,
                 "lifecycle hook ran",
@@ -139,10 +139,10 @@ pub(crate) fn log_hook_outcomes(session: &str, outcomes: &[crate::hooks::HookOut
 /// reach the daemon through the hook-script upload — and which therefore
 /// must not be finalized until that upload lands.
 ///
-/// Two exclusions, and both are the difference between a session that
+/// Two exclusions, and both are the difference between a box that
 /// activates and one that cannot:
 ///
-/// - **Inline** hooks carry their body in the composition, so a session
+/// - **Inline** hooks carry their body in the composition, so a box
 ///   whose hooks are all inline uploads nothing and must not wait on a
 ///   marker that will never appear.
 /// - **Project** hooks name a path inside the project, and the project
@@ -224,7 +224,7 @@ pub(crate) fn registry_name(record: &Record) -> String {
 /// `FORWARD_KEY_ENV`, `BELL_ENV`) — is control plumbing read by the daemon's
 /// `shell_request` (and re-validated as a backstop) and must not leak into the
 /// shell environment, so it is filtered out here.
-pub(crate) fn inherited_session_env(
+pub(crate) fn inherited_box_env(
     channel_env: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     channel_env

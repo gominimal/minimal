@@ -337,6 +337,6 @@ job is non-blocking until a week of snapshots says it is quiet.
 
 ## Writing about it
 
-Prose here is Vale-linted. Name the items or point at the
+Name the items or point at the
 command that lists them (`just crates`, the lint array in
 `scripts/clippy-strict.sh`) rather than stating a count.

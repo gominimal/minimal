@@ -74,18 +74,14 @@ pub enum StrOrList {
     Multiple(Vec<String>),
 }
 
-/// Defines a link to an upper layer (repo which contains a minimal file).
-///
-/// This is typically the `[upstream]` or `[stdlib]` section of [File], describing the upstream or stdlib to use.
+/// A link to an upper layer, the `[upstream]` or `[stdlib]` section of [File].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash)]
 #[serde(untagged)]
 pub enum LinkConfig {
     Git {
-        /// The URL passed to git to fetch the repository.
         repo: String,
-        /// If set, the branch of the repo to track. `rev` is bumped to the HEAD of this branch on `minimal update`.
+        /// If set, the branch of the repo to track.
         branch: Option<String>,
-        /// The pinned git commit hash to use for this link.
         locked_commit: Option<String>,
     },
     Dir {
@@ -104,9 +100,7 @@ impl Default for LinkConfig {
 }
 
 impl LinkConfig {
-    /// Represents this [LinkConfig] as a [common::SpecOrigin], if possible.
-    ///
-    /// This method returns `None` for git links with no `locked_commit` set.
+    /// This link as a [common::SpecOrigin], or `None` for a git link with no `locked_commit`.
     pub fn as_spec_origin(&self) -> Option<common::SpecOrigin> {
         match self {
             LinkConfig::Git {
@@ -152,9 +146,7 @@ impl LinkConfig {
     }
 }
 
-/// Describes the upstream, the previous link in the software supply chain.
-///
-/// The top-most link will not have an upstream, so this may not be set in all layers.
+/// The upstream, the previous link in the software supply chain.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Upstream {
     #[serde(flatten)]
@@ -264,9 +256,9 @@ impl serde::Serialize for EnvVarValue {
     }
 }
 
-/// Describes options for how a directory or file is patched into some task environment.
+/// Describes options for how a directory or file is attached into some task environment.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub enum PatchSetting {
+pub enum AttachmentSetting {
     #[default]
     #[serde(alias = "ro", alias = "read-only")]
     ReadOnly,
@@ -274,44 +266,39 @@ pub enum PatchSetting {
     ReadWrite,
 }
 
-/// Describes the set of directories/files patched into a task environment, from the host environment.
+/// Describes the set of directories/files attached into a task environment, from the host environment.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct EnvPatches {
-    /// The list of directories to be patched into the environment. Keys are expected to be path strings,
-    /// either absolute paths are starting with the prefix `~/` to be rooted in the users home directory.
+pub struct EnvAttachments {
+    /// Directories to attach in. Keys are absolute paths, or paths starting with `~/` that are
+    /// rooted in the user's home directory.
     #[serde(default, alias = "dirs")]
-    pub dir: BTreeMap<String, PatchSetting>,
-    /// The list of files to be patched into the environment. Keys are expected to be path strings,
-    /// either absolute paths are starting with the prefix `~/` to be rooted in the users home directory.
+    pub dir: BTreeMap<String, AttachmentSetting>,
+    /// Files to attach in. Keys are absolute paths, or paths starting with `~/` that are rooted
+    /// in the user's home directory.
     #[serde(default, alias = "files")]
-    pub file: BTreeMap<String, PatchSetting>,
+    pub file: BTreeMap<String, AttachmentSetting>,
 }
 
-/// Why a `~/`-rooted patch path had no home directory to expand against.
+/// Why a `~/`-rooted attachment path had no home directory to expand against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeUnusable {
-    /// No home directory is known at all — `HOME` is unset.
+    /// `HOME` is unset.
     Unset,
-    /// A home is known but is no place to put a patched-in file: a relative
-    /// path, one that isn't valid UTF-8, or `/`, which is what a daemon
-    /// running as pid 1 inside the guest reports.
+    /// A home that cannot hold an attached file: a relative path, one that isn't valid
+    /// UTF-8, or `/`, which a daemon running as pid 1 inside the guest reports.
     NotAHome(PathBuf),
 }
 
-/// A patch path rooted at `~/` whose home could not be resolved.
-///
-/// Carries the declaration verbatim — still `~/`-rooted — so the caller can
-/// name the offending entry, and the package that contributed it, back to
-/// the user.
+/// An attachment path rooted at `~/` whose home could not be resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PatchHomeError {
+pub struct AttachmentHomeError {
     /// The path exactly as it was declared.
     pub declared: String,
     /// What was wrong with the home it would have expanded against.
     pub home: HomeUnusable,
 }
 
-impl std::fmt::Display for PatchHomeError {
+impl std::fmt::Display for AttachmentHomeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "cannot map `{}` into the environment: ", self.declared)?;
         match &self.home {
@@ -321,7 +308,7 @@ impl std::fmt::Display for PatchHomeError {
             ),
             HomeUnusable::NotAHome(home) => write!(
                 f,
-                "the home directory is `{}`, which is not somewhere a file can be patched in \
+                "the home directory is `{}`, which is not somewhere a file can be attached in \
                  (a daemon running as pid 1 sees `HOME=/`)",
                 home.display()
             ),
@@ -329,10 +316,10 @@ impl std::fmt::Display for PatchHomeError {
     }
 }
 
-impl std::error::Error for PatchHomeError {}
+impl std::error::Error for AttachmentHomeError {}
 
-impl EnvPatches {
-    /// Combines the given [EnvPatches] into `self`. If keys conflict, `other` takes precedence.
+impl EnvAttachments {
+    /// Combines the given [EnvAttachments] into `self`. If keys conflict, `other` takes precedence.
     pub fn union(&mut self, other: &Self) {
         self.dir
             .extend(other.dir.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -340,77 +327,60 @@ impl EnvPatches {
             .extend(other.file.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 
-    /// Lowers these patches into sandbox filesystem mappings, expanding
+    /// Lowers these attachments into sandbox filesystem mappings, expanding
     /// `~/`-rooted paths against `home`.
     ///
-    /// `home` is the home directory of the environment being built, which is
-    /// not necessarily the running process's: `minimald` is pid 1 inside the
-    /// guest with `HOME=/`, and expanding against that put package-declared
-    /// files such as `~/.claude.json` at the root of a read-only rootfs,
-    /// where creating them fails with `EROFS` (#1204). A `~/` path with no
-    /// usable home is an error here rather than a write into `/`.
+    /// `home` is the home of the environment being built, not the running process's: `minimald`
+    /// is pid 1 inside the guest with `HOME=/`, and expanding against that would put files such
+    /// as `~/.claude.json` at the root of a read-only rootfs, where creating them fails with
+    /// `EROFS`. A `~/` path with no usable home is an error.
     ///
-    /// Mappings come back in a deterministic order — directories then files,
-    /// each sorted by declared path — so the sandbox applies them the same
-    /// way every run and a caller reporting the first failure names the same
-    /// entry every run.
+    /// Mappings are ordered directories then files, each sorted by declared path, so the first
+    /// failure names the same entry every run.
     pub fn to_fs_mappings(
         &self,
         home: Option<&Path>,
-    ) -> Result<Vec<common::FsMapping>, PatchHomeError> {
+    ) -> Result<Vec<common::FsMapping>, AttachmentHomeError> {
         let mut mappings = Vec::with_capacity(self.dir.len() + self.file.len());
         for (is_file, entries) in [(false, &self.dir), (true, &self.file)] {
             for (path, settings) in entries {
                 mappings.push(common::FsMapping {
                     host_path: Self::expand_home(path, home)?,
-                    sandbox_path: None, // use host
-                    create_if_missing: matches!(settings, PatchSetting::ReadWrite),
+                    sandbox_path: None,
+                    create_if_missing: matches!(settings, AttachmentSetting::ReadWrite),
                     is_file,
-                    read_only: matches!(settings, PatchSetting::ReadOnly),
+                    read_only: matches!(settings, AttachmentSetting::ReadOnly),
                 });
             }
         }
         Ok(mappings)
     }
 
-    /// Resolves one declared patch path against `home`: `~/`-rooted paths are
+    /// Resolves one declared attachment path against `home`: `~/`-rooted paths are
     /// expanded, anything else is returned as-is.
-    ///
-    /// Exposed alongside [`to_fs_mappings`](Self::to_fs_mappings) so a caller
-    /// holding the declarations can map an expanded path back to the entry it
-    /// came from — the sandbox only ever sees the expanded form, and an error
-    /// about `/home/dev/.claude.json` is only actionable once it can be tied
-    /// to the `~/.claude.json` some package declared.
-    pub fn expand_home(path: &str, home: Option<&Path>) -> Result<String, PatchHomeError> {
+    pub fn expand_home(path: &str, home: Option<&Path>) -> Result<String, AttachmentHomeError> {
         let Some(stripped) = path.strip_prefix("~/") else {
             return Ok(path.to_string());
         };
         let home = match home {
             None => HomeUnusable::Unset,
             Some(h) => match Self::usable_home(h) {
-                // UTF-8 by construction — `usable_home` only returns a path
-                // it has already round-tripped through `to_str`.
+                // `usable_home` only returns a path it has already round-tripped through `to_str`.
                 Some(h) => return Ok(format!("{}/{stripped}", h.to_str().unwrap())),
                 None => HomeUnusable::NotAHome(h.to_path_buf()),
             },
         };
-        Err(PatchHomeError {
+        Err(AttachmentHomeError {
             declared: path.to_string(),
             home,
         })
     }
 
-    /// Normalizes `home` and hands it back only if it is somewhere a
-    /// patched-in file could actually live: absolute, valid UTF-8, and naming
-    /// at least one directory below `/`.
+    /// Normalizes `home` and returns it only if an attached file could live there: absolute,
+    /// valid UTF-8, and naming at least one directory below `/`.
     ///
-    /// The test is on normalized [`Component`]s rather than the literal
-    /// string. `/`, `//` and `/.` all denote the filesystem root, so a
-    /// string-exact `home != "/"` check passes the latter two straight
-    /// through and reconstitutes the very `/.claude.json` this guard exists
-    /// to prevent (#1204). Normalizing also collapses duplicate separators
-    /// and trailing `/` and `/.` segments, so `/home/dev/`, `/home//dev` and
-    /// `/home/dev/.` all expand identically.
+    /// The test is on normalized [`Component`]s, not the string, because `/`, `//` and `/.` all
+    /// denote the root and a `home != "/"` check would let the latter two through.
     fn usable_home(home: &Path) -> Option<PathBuf> {
         if !home.is_absolute() {
             return None;
@@ -426,11 +396,11 @@ impl EnvPatches {
 /// Default settings applied to minimal's use in the repo and to objects in the mfile.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Defaults {
-    /// Removed feature, emits warning if set.
+    /// Setting it emits a warning.
     #[serde(default)]
     pub profile: Option<String>,
     /// The project-wide `state_key` of `[defaults]`: every box that sets
-    /// no key of its own, in no more specific layer, takes it (BOX-051).
+    /// no key of its own, in no more specific layer, takes it.
     #[serde(default)]
     pub state_key: Option<String>,
     /// The `state_key` of `[defaults.task]`, which a task takes over
@@ -465,84 +435,36 @@ pub struct Stack {
 
 impl Eq for Stack {}
 
-/// Per-project session block. Contributes to sessions activated on
-/// this project — same primitives as
-/// [`boxes::core::loadout::Loadout`] (packages, vars, patches,
-/// lifecycle hooks), scoped to the project rather than the user.
+/// The per-project `[session]` block: packages, variables, attachments and lifecycle hooks for
+/// every session on this project. There is at most one per mfile.
 ///
-/// Where a loadout says "what this developer wants everywhere"
-/// (their editor, their shell rc, their preferred `EDITOR`), a
-/// project session block says "what every session working on this
-/// codebase needs" (the toolchain everyone builds with, shared
-/// project config, env vars derived from the checkout). Patch
-/// sources typically resolve inside the repo, not the user's
-/// dotfiles.
-///
-/// Unlike a loadout, a session block has no name or description:
-/// there's at most one per mfile and it's identified by the project
-/// path. Contribution semantics (source tagging as
-/// [`boxes::core::source::Source::Project`], policy gating) land
-/// with the `ProjectComposable` that will consume this in a later
-/// step.
-///
-/// # Example
-///
-/// ```toml
-/// [session]
-/// # Toolchain every contributor builds with.
-/// packages = ["rustc", "cargo", "postgresql-client"]
-///
-/// # Config that lives in the repo, patched into the sandbox.
-/// patches = [
-///     { dest = "~/.cargo/config.toml", source = "config/cargo.toml" },
-///     { dest = "~/.psqlrc",            source = "config/psqlrc" },
-/// ]
-///
-/// [session.env_vars]
-/// # Applies uniformly to every developer's session.
-/// RUST_LOG          = "info"
-/// CARGO_TERM_COLOR  = "always"
-/// # Inherit if set, fall back to the local-dev default otherwise.
-/// DATABASE_URL      = { inherit = true, default = "postgres://localhost/dev" }
-///
-/// # Warm the incremental compile cache the first time a session
-/// # comes up. Best-effort; failures don't tank activation.
-/// [[session.lifecycle_hooks]]
-/// on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&1 || true" }
-/// ```
-///
-/// The variables are one `env_vars` table (BOX-205). A name in it that is
-/// strict POSIX (`[A-Z_][A-Z0-9_]*`) reads into [`Session::vars`], and any
-/// other name the kernel accepts into [`Session::vars_lenient`]. The
-/// expansion refuses a name that is not POSIX-shaped (BOX-207), so reading
-/// one here does not fail the file. A `vars` or `vars_lenient` key stays
-/// in [`Session::extra`], where the expansion refuses it (BOX-206).
+/// The variables are one `env_vars` table. A name in it that is strict POSIX
+/// (`[A-Z_][A-Z0-9_]*`) reads into [`Session::vars`], and any other name the kernel accepts
+/// into [`Session::vars_lenient`]. The expansion refuses a name that is not POSIX-shaped, so
+/// reading one here does not fail the file. A `vars` or `vars_lenient` key stays in
+/// [`Session::extra`], where the expansion refuses it.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(from = "SessionTable", into = "SessionTable")]
 pub struct Session {
-    /// Packages to bring into the session, alongside the client's
-    /// loadout packages.
     pub packages: Vec<String>,
     /// The variables of `env_vars` with strict POSIX names.
     pub vars: BTreeMap<boxes::core::primitives::StrictVarName, boxes::core::primitives::VarValue>,
     /// The variables of `env_vars` with any other name the kernel accepts.
     pub vars_lenient: Vec<boxes::core::primitives::LenientVarEntry>,
-    /// Patches contributed by this project.
-    pub patches: boxes::core::primitives::Patches,
-    /// Scripts run at session-level transition points, in
-    /// declaration order (concatenated with any hooks from the
-    /// client's loadout).
+    pub attachments: boxes::core::primitives::Attachments,
+    /// Run in declaration order, after any hooks from the client's loadout.
     pub lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
-    /// `[session.network]`: the box's network settings this file owns.
-    pub network: Option<SessionNetwork>,
     /// `[session.secrets.<VAR>]`: the credential grants, by the environment
     /// variable each one lands in. A project cannot set
     /// `acknowledge_full_breadth_unenrolled` here: the reader ignores it with
     /// a warning, because only the client configuration accepts full
-    /// breadth (BEP-057).
+    /// breadth.
     pub secrets: boxes::core::bep::SecretGrants,
 
-    /// Any fields which are not understood by this version of minimal.
+    /// Any fields which are not understood by this version of minimal, and
+    /// the box settings that only the expansion reads, such as `network`.
+    /// The load checks a `network` table here as the expansion checks an
+    /// entry's, and leaves it raw for the expansion to merge.
     pub extra: HashMap<String, toml::Value>,
 }
 
@@ -555,13 +477,13 @@ struct SessionTable {
     env_vars: BTreeMap<String, boxes::core::primitives::VarValue>,
     #[serde(
         default,
-        skip_serializing_if = "boxes::core::primitives::Patches::is_empty"
+        alias = "patches",
+        alias = "patch",
+        skip_serializing_if = "boxes::core::primitives::Attachments::is_empty"
     )]
-    patches: boxes::core::primitives::Patches,
+    attachments: boxes::core::primitives::Attachments,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    network: Option<SessionNetwork>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -584,7 +506,7 @@ impl From<SessionTable> for Session {
                 }
                 Err(_) => match LenientVarEntry::try_new(name.as_str(), value) {
                     Ok(entry) => vars_lenient.push(entry),
-                    // The expansion refuses the name (BOX-207). The session
+                    // The expansion refuses the name. The session
                     // has no place to keep it.
                     Err(_) => tracing::debug!(
                         rule = "BOX-207",
@@ -598,9 +520,8 @@ impl From<SessionTable> for Session {
             packages: table.packages,
             vars,
             vars_lenient,
-            patches: table.patches,
+            attachments: table.attachments,
             lifecycle_hooks: table.lifecycle_hooks,
-            network: table.network,
             secrets: table.secrets,
             extra: table.extra,
         }
@@ -621,78 +542,46 @@ impl From<Session> for SessionTable {
         Self {
             packages: session.packages,
             env_vars,
-            patches: session.patches,
+            attachments: session.attachments,
             lifecycle_hooks: session.lifecycle_hooks,
-            network: session.network,
             secrets: session.secrets,
             extra: session.extra,
         }
     }
 }
 
-/// The `[session.network]` table: the UDP 443 stance and the Box Egress
-/// Proxy settings.
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct SessionNetwork {
-    /// `[session.network] quic443`: the box's stance on UDP to port 443.
-    /// `None` reads as `auto`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quic443: Option<boxes::core::bep::Quic443>,
-    /// `[session.network.bep]`: steering, `proxy_env`, `no_proxy`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bep: Option<boxes::core::bep::BepSettings>,
-}
-
-// No `impl Eq for Session`: the `extra: HashMap<String, toml::Value>`
-// field means we can't honestly promise reflexivity, because
-// `toml::Value::Float(NaN)` participates in `PartialEq` but breaks
-// `x == x`. `Session` stays `PartialEq` only; no downstream API
-// requires `Eq`.
+// No `impl Eq for Session`: `extra` holds `toml::Value`, and `Float(NaN)` breaks `x == x`.
 
 impl Session {
-    /// Returns true iff no primitive-carrying field on the session
-    /// is populated. Used by downstream callers (e.g. daemon-side
-    /// composable construction) to decide whether a synthesized
-    /// [`Session`] has anything worth materializing.
+    /// Whether no primitive-carrying field is populated. `extra`, `network` and `secrets` do
+    /// not count.
     ///
-    /// `extra` is ignored — unknown fields don't count as
-    /// contributions.
-    ///
-    /// The exhaustive `let Self { ... } = self` destructure in the
-    /// body is what makes this drift-proof: if a sixth primitive
-    /// lands on [`Session`], the pattern fails to compile until it's
-    /// added here. Naming the method is orthogonal — kept as
-    /// `is_empty` because that's the idiomatic Rust name for the
-    /// contract.
+    /// The exhaustive destructure in the body fails to compile when a field is added to
+    /// [`Session`], until it is handled here.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         let Self {
             packages,
             vars,
             vars_lenient,
-            patches,
+            attachments,
             lifecycle_hooks,
-            // Proxy settings and grants are box policy, not composition
-            // primitives: the client carries them on the box's policy.
-            network: _,
+            // Grants are box policy, not composition primitives: the
+            // client carries them on the box's policy.
             secrets: _,
             extra: _,
         } = self;
         packages.is_empty()
             && vars.is_empty()
             && vars_lenient.is_empty()
-            && patches.is_empty()
+            && attachments.is_empty()
             && lifecycle_hooks.is_empty()
     }
 }
 
-/// Describes the specific type of output being generated, along with any
-/// fields which are only meaningful for that output type.
+/// The type of an output and the fields only that type takes.
 ///
-/// Serialized with an internal `type` tag (e.g. `type = "oci-image"`), so
-/// fields like `entrypoint`/`cmd`/`vars` can only be set on the `OciImage`
-/// variant — setting them with any other `type` is a deserialization error.
+/// A field set on the wrong `type` is a deserialization error.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum OutputKind {
@@ -720,11 +609,9 @@ impl Default for OutputKind {
     }
 }
 
-/// Flat intermediate used to deserialize [Output]. Combining
-/// `#[serde(flatten)]` on a tagged enum with a `#[serde(flatten)]` catch-all
-/// `extra` map causes serde to duplicate variant fields into both
-/// destinations, so we deserialize into a flat struct and then validate &
-/// route fields into the proper [OutputKind] variant in [TryFrom].
+/// Flat intermediate used to deserialize [Output]. `#[serde(flatten)]` on a tagged enum beside
+/// a flattened catch-all `extra` map makes serde duplicate variant fields into both, so
+/// [TryFrom] routes the fields into the [OutputKind] variant.
 #[derive(serde::Deserialize)]
 struct OutputRaw {
     #[serde(rename = "type")]
@@ -869,25 +756,19 @@ pub struct CacheSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IndexSourceMode {
-    /// Per pinned chain link (upstream + each pinned sideload), the first
-    /// available of: the sealed per-commit *closure* (the curated, bounded
-    /// catalog), then the per-commit byte-copy snapshot, then — for the
-    /// upstream only — the global root index. Falls back to the root index
-    /// outright when there is no git upstream or no locked commit.
+    /// Per pinned chain link (upstream and each pinned sideload), the first available of the
+    /// per-commit closure, the per-commit snapshot, and for the upstream only the root index.
+    /// With no git upstream or no locked commit, the root index.
     Auto,
     /// The per-commit snapshot only; a missing snapshot is an error.
     Pinned,
     /// The global root index only.
     Root,
-    /// The union of the per-commit *closure* snapshots of the pinned chain.
-    /// Asymmetric by design: the upstream's closure is required (it is the
-    /// signed catalog — missing is an error), while each sideload's closure
-    /// is unioned best-effort — a sideload not covered by build
-    /// infrastructure publishes no closure, is skipped with a log line, and
-    /// its specs resolve locally. Distinct from [`Self::Pinned`] in both the
-    /// object read (`<commit>.closure.shisha`, the bounded signed catalog,
-    /// vs `<commit>.shisha`, a byte copy of the whole root index) and in
-    /// covering sideload closures at their own pins.
+    /// The union of the per-commit closure snapshots of the pinned chain. The upstream's
+    /// closure is required, and a sideload with no closure is skipped with a log line and its
+    /// specs resolve locally. Differs from [`Self::Pinned`] in the object read
+    /// (`<commit>.closure.shisha`, the bounded signed catalog, against `<commit>.shisha`, a byte
+    /// copy of the root index) and in covering sideload closures at their own pins.
     Closure,
 }
 
@@ -906,9 +787,7 @@ impl std::str::FromStr for IndexSourceMode {
     }
 }
 
-/// How the remote-cache reader should locate its index. Resolved centrally
-/// from the project file and its upstream pin ([`File::cache_config`]) so the
-/// fetch layer follows instructions without policy of its own.
+/// How the remote-cache reader locates its index, resolved by [`File::cache_config`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheConfig {
     /// Read the global mutable root index.
@@ -919,20 +798,16 @@ pub enum CacheConfig {
     /// Read the immutable per-commit snapshot `object`; if it doesn't exist,
     /// fail rather than fall back.
     CommitIndexOnly { object: String },
-    /// Read and union the immutable per-commit closure snapshots. The
-    /// upstream's closure is required (it is the signed catalog); sideload
-    /// closures are best-effort — a sideload repo not covered by build
-    /// infrastructure publishes no index, and its specs resolve locally.
+    /// Read and union the immutable per-commit closure snapshots. The upstream's closure is
+    /// required, and a sideload with no closure resolves its specs locally.
     CommitClosures {
         upstream: String,
         sideloads: Vec<String>,
     },
-    /// The `auto` chain: per pinned link, try the sealed closure first,
-    /// then the byte-copy snapshot; the upstream additionally falls back
-    /// to the root index (each hop logged — the byte-copy is the
-    /// UNCURATED copy of the root at publish time, so reading it should
-    /// leave a trace; see the 2026-08-17 dangling-index incident).
-    /// Sideload links that resolve nothing are skipped best-effort.
+    /// The `auto` chain: per pinned link, the sealed closure, then the byte-copy snapshot. The
+    /// upstream additionally falls back to the root index. Each hop is logged, because the byte
+    /// copy is the uncurated root at publish time. Sideload links that resolve nothing are
+    /// skipped.
     AutoChain {
         upstream: ChainLink,
         sideloads: Vec<ChainLink>,
@@ -948,15 +823,12 @@ pub struct ChainLink {
     pub snapshot: String,
 }
 
-/// Whether a package's `env_state_wiring` prefix names one directory under
-/// /state. The prefix is joined onto the state directory, so it must first
-/// pass [`File::validate_state_component`], the rule for every state key and
-/// state dir name (not empty, `.` or `..`, and no `/` or NUL). It is also sent
-/// to the shell helpers on a `set_env:` line, and they print it unquoted in an
-/// `export` command for the person to run. So it may hold only ASCII letters,
-/// digits, `.`, `_` and `-`: no character a shell reads as syntax, no space,
-/// no `:` or `\`, and no control character. The Nickel contract on the
-/// attribute (`attr_classes.ncl`) applies the same set.
+/// Whether a package's `env_state_wiring` prefix names one directory under /state.
+///
+/// It must pass [`File::validate_state_component`]. It is also sent to the shell helpers on a
+/// `set_env:` line, and they print it unquoted in an `export` command for the person to run, so
+/// it may hold only ASCII letters, digits, `.`, `_` and `-`. The Nickel contract on the
+/// attribute applies the same set.
 #[must_use]
 pub fn is_state_prefix(prefix: &str) -> bool {
     File::validate_state_component(prefix).is_ok()
@@ -965,10 +837,9 @@ pub fn is_state_prefix(prefix: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The refusal for a package's `env_state_wiring` prefix that fails
-/// [`is_state_prefix`]. The package graph and the session composition both
-/// refuse such a prefix with this text. The values are escaped, so a newline
-/// or an escape sequence in one prints as text and the refusal stays one line.
+/// The refusal text for an `env_state_wiring` prefix that fails [`is_state_prefix`].
+///
+/// The values are escaped, so a newline or an escape sequence in one prints as text.
 #[must_use]
 pub fn state_prefix_refusal(package: &str, prefix: &str) -> String {
     format!(
@@ -1050,35 +921,23 @@ pub struct File {
     #[serde(default, alias = "default")]
     pub defaults: Defaults,
     /// The stack configured on this repository, if any.
-    ///
-    /// `[harness]`, the pre-v0.5.0 name of this table, no longer parses: it
-    /// errors at load, so an old config has to rename the table.
     #[serde(default)]
     pub stack: Option<Stack>,
 
     /// Task definitions, invoked with `minimal run <task name>`.
-    // CodeRabbit flagged this `HashMap` -> `BTreeMap` swap as a breaking API
-    // change requiring a compatibility/versioning step. That step would apply
-    // only if external consumers construct or depend on the concrete field
-    // type. They don't: the workspace sets `package.publish = false` (root
-    // `Cargo.toml`), so `mfile` is never published to crates.io — every
-    // consumer is an in-workspace path dependency, and all of them compile
-    // green on this branch. Declined; nothing to version.
     #[serde(default)]
     pub tasks: BTreeMap<String, Task>,
-    /// The task entries the file declares as `[boxes.<name>]`: each entry
-    /// whose type's built-in root is `task` (BOX-059, BOX-063), read as a
-    /// task. A project Box Type that extends `task` is one such type.
-    /// [`File::task`] and [`File::iter_tasks`] read them beside
+    /// The `[boxes.<name>]` entries that a run serves, each read as a task:
+    /// an entry that sets a run command and has no terminal (BOX-063,
+    /// BOX-160). [`File::task`] and [`File::iter_tasks`] read them beside
     /// [`File::tasks`]. They stay out of that map, so a serialized file
     /// writes no `[tasks.<name>]` table that the file did not write.
     #[serde(skip)]
     box_tasks: BTreeMap<String, Task>,
-    /// The `[boxes.<name>]` entries whose type's built-in root is `task`
-    /// and that do not read as a task, each with why. The load keeps them out of
-    /// the tasks and does not fail on them, so the rest of the file still
-    /// serves, as `min init <entry> --type task` writes such an entry. A
-    /// run of the entry refuses it ([`File::task_entry_refusal`]).
+    /// The `[boxes.<name>]` entries with no terminal that do not read as a
+    /// task, each with why. The load keeps them out of the tasks and does
+    /// not fail on them, so the rest of the file still serves. A run of the
+    /// entry refuses it ([`File::task_entry_refusal`]).
     #[serde(skip)]
     box_task_refusals: BTreeMap<String, BoxTaskRefusal>,
     /// Output definitions.
@@ -1090,10 +949,7 @@ pub struct File {
     /// How this project reads the shared remote cache.
     #[serde(default)]
     pub cache: CacheSettings,
-    /// Project-level session contribution: packages, vars, patches,
-    /// and lifecycle hooks that apply to every session activated on
-    /// this project. Consumed by the `ProjectComposable` at
-    /// `CreateSession` time.
+    /// The project's `[session]` block.
     pub session: Option<Session>,
     /// The `[project]` table: the name the project gives its boxes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1131,7 +987,7 @@ pub struct File {
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Project {
     /// `[project] name`: the project name a box with no name of its own is
-    /// named from (BOX-214). It must be a DNS label (BOX-216).
+    /// named from. It must be a DNS label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Keys of `[project]` that this version does not know, such as a
@@ -1143,25 +999,17 @@ pub struct Project {
 
 /// An entry's unknown fields, in key order, less the ones a box spec reads.
 ///
-/// `[session]`, `[defaults.session]` and a task keep every spec key they
-/// do not model among their unknown fields, and the expansion reads them
-/// (BOX-049, BOX-076), so none is reported as unknown. A key that is not
-/// a spec key is.
+/// `[session]`, `[defaults.session]` and a task keep every spec key they do not model among
+/// their unknown fields, and the expansion reads them, so none is reported as unknown.
 ///
-/// An entry's `network` table is read by the minimal crate's task reader.
-/// That reader applies the table's `mode`, `egress` and
-/// `vpn_network_names` to a task box and refuses the other sub-keys
-/// (`quic443`, `bep`, `ingress`, …), which a task box does not apply. The
-/// sub-keys are not checked here: which ones a box reads differs per box
-/// type, and the minimal crate owns that knowledge. That refusal is
-/// interim (#3671): it goes when a task box applies those sub-keys.
+/// The sub-keys of an entry's `network` table are not checked here: which ones a box reads
+/// differs per box type, and the minimal crate's task reader owns that.
 fn unknown_entry_keys(extra: &HashMap<String, toml::Value>) -> Vec<&str> {
     let mut keys: Vec<&str> = extra
         .keys()
         .map(String::as_str)
         .filter(|key| !expand::is_spec_key(key))
-        // BOX-206: the expansion refuses a retired variable key, so it is
-        // not reported as unknown.
+        // The expansion refuses a retired variable key, so it is not reported as unknown.
         .filter(|key| !expand::RETIRED_VAR_KEYS.contains(key))
         // The expansion refuses `infrastructure_cas` with its own message
         // too, so it is not reported as unknown either.
@@ -1191,11 +1039,8 @@ fn check_entry_timeout(layer: &str, extra: &HashMap<String, toml::Value>) -> Res
     }
 }
 
-/// Maps a key that is unknown at the top level of an mfile to the nesting
-/// path where it is actually valid, when there is one. `lifecycle_hooks` is
-/// top-level in a loadout but nests under `[session]` in a project mfile, so a
-/// user who lifts the documented loadout snippet lands it here; the correct
-/// path is more useful than the blanket upgrade advice.
+/// Maps a key unknown at the top level of an mfile to the nesting path where it is valid.
+/// `lifecycle_hooks` is top-level in a loadout but nests under `[session]` in a project mfile.
 fn misplaced_top_level_key(key: &str) -> Option<&'static str> {
     match key {
         "lifecycle_hooks" => Some("[[session.lifecycle_hooks]]"),
@@ -1235,11 +1080,10 @@ fn diagnostics_due(path: Option<&Path>, content_hash: Option<u64>) -> bool {
         .insert((path.to_path_buf(), content_hash))
 }
 
-/// Logs each of `lines`, the diagnostics of the `minimal.toml` at `path`, as
-/// a warn-level record, once for each (path, content) in this process. The
-/// loaders that only the daemon calls ([`File::from_dir_within`] and the
-/// wire path's [`File::validate`]) log the lines. They print nothing, so the
-/// record in the daemon's log is where the lines stay.
+/// Logs each of `lines`, the diagnostics of the `minimal.toml` at `path`, as a warn-level
+/// record, once for each (path, content) in this process. The loaders that only the daemon
+/// calls ([`File::from_dir_within`] and the wire path's [`File::validate`]) print nothing, so
+/// this record is where the lines stay.
 fn log_diagnostics(path: Option<&Path>, content_hash: Option<u64>, lines: &[String]) {
     if lines.is_empty() || !diagnostics_due(path, content_hash) {
         return;
@@ -1344,18 +1188,75 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// Prints each of `lines`, the diagnostics of the `minimal.toml` at `file`,
-/// on stderr. `content_hash` is the hash of the bytes the lines came from
-/// ([`File::content_hash`]). A line prints on its first print in this
-/// process for that file and content only. A command loads its project's
-/// file many times, and each load returns the same lines, so this prints
-/// each of them once. The key holds the file's path, so two files that give
-/// the same line both print it. It holds the content too, so the long-lived
-/// `minimald` prints a line again after the file is fixed and then broken
-/// the same way. Only a caller that owns stderr calls this: `min dash` puts
-/// the lines on its status line instead.
+/// The line after an unknown key: a newer release may have written it.
+pub const NEWER_RELEASE_HELP: &str = "If a newer Minimal wrote this file, check min --version.";
+
+/// The warning for `keys` this release does not read, in `table` of the
+/// file `shown`, or at its top level.
+fn unknown_keys_line<S: AsRef<str>>(shown: &str, table: Option<&str>, keys: &[S]) -> String {
+    let keys: Vec<&str> = keys.iter().map(AsRef::as_ref).collect();
+    let word = if keys.len() == 1 { "key" } else { "keys" };
+    let place = table.map(|t| format!(" in {t}")).unwrap_or_default();
+    format!(
+        "{shown}: unknown {word} {}{place} (ignored).",
+        keys.join(", ")
+    )
+}
+
+/// How a command shows each diagnostic line it prints, such as with a
+/// status mark and colour. Without one, a line prints as it is.
+pub type LineStyle = fn(&str) -> String;
+
+/// The installed [`LineStyle`], if any.
+static LINE_STYLE: std::sync::OnceLock<LineStyle> = std::sync::OnceLock::new();
+
+/// Installs `style` over every diagnostic line [`print_diagnostics`]
+/// prints, for the rest of the process. The first one installed stays.
+pub fn set_line_style(style: LineStyle) {
+    if LINE_STYLE.set(style).is_err() {
+        tracing::debug!("a line style was already installed");
+    }
+}
+
+/// Prints each of `lines`, the diagnostics of the `minimal.toml` at `file`, on stderr, once per
+/// process for that file and content. `content_hash` is the hash of the bytes the lines came
+/// from ([`File::content_hash`]). The key holds the path, so two files that give the same line
+/// both print it, and the content, so the long-lived `minimald` prints a line again after the
+/// file is fixed and then broken the same way. Only a caller that owns stderr calls this.
 pub fn print_diagnostics(file: Option<&Path>, content_hash: Option<u64>, lines: &[String]) {
-    write_new_diagnostics(file, content_hash, lines, &mut std::io::stderr());
+    let lines = gated_hints(file, lines);
+    write_new_diagnostics(file, content_hash, &lines, &mut std::io::stderr());
+}
+
+/// Decides whether one hint line of a file's diagnostics prints, from the file's path when
+/// known and the line. Installed with [`set_hint_gate`].
+pub type HintGate = fn(file: Option<&Path>, line: &str) -> bool;
+
+/// The installed [`HintGate`], if any. Without one, every hint prints.
+static HINT_GATE: std::sync::OnceLock<HintGate> = std::sync::OnceLock::new();
+
+/// The text each hint line of a file's diagnostics starts with.
+pub const HINT_PREFIX: &str = "hint: ";
+
+/// Installs `gate` over the hint lines [`print_diagnostics`] prints, for
+/// the rest of the process. The first gate installed stays. A line that is
+/// not a hint, such as an unknown-field warning, never reaches it.
+pub fn set_hint_gate(gate: HintGate) {
+    if HINT_GATE.set(gate).is_err() {
+        tracing::debug!("a hint gate was already installed");
+    }
+}
+
+/// `lines` without the hint lines the installed gate holds back.
+fn gated_hints(file: Option<&Path>, lines: &[String]) -> Vec<String> {
+    match HINT_GATE.get() {
+        Some(gate) => lines
+            .iter()
+            .filter(|line| !line.starts_with(HINT_PREFIX) || gate(file, line))
+            .cloned()
+            .collect(),
+        None => lines.to_vec(),
+    }
 }
 
 /// Writes to `out` each of `lines` that this process did not write yet for
@@ -1382,7 +1283,12 @@ fn write_new_diagnostics(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for line in lines {
         if printed.insert((file.clone(), content_hash, line.clone())) {
-            let _ = writeln!(out, "{line}");
+            let shown = LINE_STYLE
+                .get()
+                .map_or_else(|| line.clone(), |style| style(line));
+            if writeln!(out, "{shown}").is_err() {
+                tracing::debug!("stderr closed; a diagnostic of minimal.toml was not written");
+            }
         }
     }
 }
@@ -1402,7 +1308,7 @@ fn refuse_state_key(entry: String, key: &str) -> Result<(), Error> {
     })
 }
 
-/// Whether a load refuses a task that sets `interactive = true` (BOX-054),
+/// Whether a load refuses a task that sets `interactive = true`,
 /// a `state_key` that is not one directory name, and a task that sets
 /// `cmdcmd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1467,26 +1373,17 @@ impl Reader<'_> {
     }
 }
 
-/// The task entries of a `minimal.toml` declared as `[boxes.<name>]`: each
-/// entry whose type's built-in root is `task` (BOX-059), a project Box Type
-/// that extends `task` included, read as a task (BOX-063). A
-/// `[tasks.<name>]` entry is sugar for `type = "task"` (BOX-046), and the
-/// file's own [`File::tasks`] holds it.
-///
-/// Why a `[boxes.<name>]` entry whose type's built-in root is `task` is no
-/// task.
+/// Why a `[boxes.<name>]` entry with no terminal is no task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BoxTaskRefusal {
-    /// The entry sets no action key.
-    NoAction,
-    /// The entry sets `cmdcmd`, which the task schema no longer has.
+    /// The entry sets `cmdcmd`, which the task schema does not have.
     RemovedCmdCmd,
     /// The entry does not read as a task: the reader's error.
     Unreadable(String),
 }
 
-/// The refusal of the entry `name` of the table `table` that sets `cmdcmd`,
-/// a task action key that the task schema no longer has. Exits 3.
+/// The refusal of the entry `name` of the table `table` that sets `cmdcmd`, which the task
+/// schema does not have. Exits 3.
 fn removed_cmdcmd(table: &'static str, name: &str) -> Error {
     Error::InvalidSpecKey {
         key: "cmdcmd".to_owned(),
@@ -1498,9 +1395,8 @@ fn removed_cmdcmd(table: &'static str, name: &str) -> Error {
     }
 }
 
-/// Refuses a `[tasks.<name>]` table that sets `cmdcmd`, which the task
-/// schema no longer has, with the hint that names its replacement. Bytes
-/// that are not TOML pass here, so the deserialization reports them.
+/// Refuses a `[tasks.<name>]` table that sets `cmdcmd`, with the hint that names its
+/// replacement. Bytes that are not TOML pass here, so the deserialization reports them.
 fn refuse_removed_task_keys(bytes: &[u8]) -> Result<(), Error> {
     let Ok(doc) = toml::from_slice::<toml::Table>(bytes) else {
         return Ok(());
@@ -1535,44 +1431,81 @@ fn without_removed_tasks(bytes: &[u8]) -> Option<String> {
     toml::to_string(&doc).ok()
 }
 
-/// An entry table that does not read, an entry whose type does not
-/// resolve, and a broken `[box_types]` add no task here. The start of such
-/// an entry refuses it with the entry reader's error. An entry that does not
-/// read as a task comes back in the second map, with why.
-fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, BoxTaskRefusal>) {
-    let mut tasks = BTreeMap::new();
-    let mut refusals = BTreeMap::new();
+/// Refuses a project file that declares `[box_types.box]`. `box`
+/// is the reserved name of the type of every `[boxes.<name>]` entry that
+/// sets no `type`, so the table would change what `type = "box"` means. A
+/// file that is not TOML passes here, for the parse to refuse it.
+fn refuse_reserved_box_type(bytes: &[u8]) -> Result<(), Error> {
+    let Ok(doc) = toml::from_slice::<toml::Table>(bytes) else {
+        return Ok(());
+    };
+    let declared = doc
+        .get(box_types::BOX_TYPES_TABLE)
+        .and_then(toml::Value::as_table)
+        .is_some_and(|types| types.contains_key(boxes::UNTYPED_BOX_TYPE));
+    if declared {
+        return Err(Error::BoxType(Box::new(
+            box_types::BoxTypeError::Redefinition(boxes::UNTYPED_BOX_TYPE.to_owned()),
+        )));
+    }
+    Ok(())
+}
+
+/// The `[boxes.<name>]` entries a run serves, each read as a task: an entry
+/// that sets a run command and whose expansion gives it no terminal
+/// (BOX-160). The type is not read, only what it sets.
+///
+/// An entry table that does not read, an entry this release does not
+/// expand, and an entry whose expansion fails add no task here. The start
+/// or the run of such an entry refuses it with the entry reader's error. An
+/// entry that sets `cmdcmd`, or sets a run command and does not read as a
+/// task, comes back in the refusals, with why.
+fn read_box_tasks(bytes: &[u8]) -> BoxTasks {
+    let mut read = BoxTasks::default();
     let Ok(entries) = entry::read_entries(bytes) else {
-        return (tasks, refusals);
+        return read;
     };
     for entry in entries {
-        if entry.table != entry::EntryTable::Boxes || entry.root != Some(boxes::TASK_BOX_TYPE) {
+        if entry.table != entry::EntryTable::Boxes || expand::unsupported_entry(&entry).is_some() {
+            continue;
+        }
+        let terminal = expand::entry_layers(Some(bytes), &entry, &[])
+            .and_then(|layers| expand::verb_facts(&entry, &layers))
+            .map(|facts| facts.attributes.pty_enabled == Some(true));
+        let Ok(false) = terminal else {
+            continue;
+        };
+        if entry.body.contains_key("cmdcmd") {
+            read.refusals
+                .insert(entry.name, BoxTaskRefusal::RemovedCmdCmd);
+            continue;
+        }
+        if !entry.sets_run_command() {
             continue;
         }
         let mut body = entry.body;
         // The type is the entry's, not a task setting.
         body.remove("type");
-        if body.contains_key("cmdcmd") {
-            refusals.insert(entry.name, BoxTaskRefusal::RemovedCmdCmd);
-            continue;
-        }
-        if !TaskAction::KEYS.iter().any(|key| body.contains_key(*key)) {
-            refusals.insert(entry.name, BoxTaskRefusal::NoAction);
-            continue;
-        }
         match toml::Value::Table(body).try_into::<Task>() {
             Ok(task) => {
-                tasks.insert(entry.name, task);
+                read.tasks.insert(entry.name, task);
             }
             Err(error) => {
-                refusals.insert(
+                read.refusals.insert(
                     entry.name,
                     BoxTaskRefusal::Unreadable(error.message().to_owned()),
                 );
             }
         }
     }
-    (tasks, refusals)
+    read
+}
+
+/// What [`read_box_tasks`] reads.
+#[derive(Default)]
+struct BoxTasks {
+    tasks: BTreeMap<String, Task>,
+    refusals: BTreeMap<String, BoxTaskRefusal>,
 }
 
 /// What [`File::resolve_beneath`] found for a name under a workspace.
@@ -1592,8 +1525,7 @@ enum Beneath {
 }
 
 impl File {
-    /// Parses a `minimal.toml` from raw bytes — the pure, filesystem-free core
-    /// of [`File::from_dir`], exposed for fuzzing (crates/mfile/fuzz) and tests.
+    /// Parses a `minimal.toml` from raw bytes, the filesystem-free core of [`File::from_dir`].
     pub fn from_toml_bytes(bytes: &[u8]) -> Result<Self, Error> {
         Self::parse(bytes, None, TaskCheck::Refuse)
     }
@@ -1603,7 +1535,7 @@ impl File {
     /// link table must set and where the bad table is, instead of quoting
     /// serde's internal enum name.
     ///
-    /// It then reads the legacy tables (BOX-050, BOX-052) and
+    /// It then reads the legacy tables and
     /// keeps one hint for each on the file's diagnostics. It prints nothing.
     /// With [`TaskCheck::Refuse`] it refuses a `[tasks.<name>]` table that
     /// sets `cmdcmd`. The package graph never runs a layer's tasks, so a
@@ -1613,6 +1545,7 @@ impl File {
         let bytes = match tasks {
             TaskCheck::Refuse => {
                 refuse_removed_task_keys(bytes)?;
+                refuse_reserved_box_type(bytes)?;
                 bytes
             }
             TaskCheck::Skip => match without_removed_tasks(bytes) {
@@ -1625,15 +1558,16 @@ impl File {
         };
         let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
         hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
-        (file.box_tasks, file.box_task_refusals) = read_box_tasks(bytes);
+        let read = read_box_tasks(bytes);
+        (file.box_tasks, file.box_task_refusals) = (read.tasks, read.refusals);
         file.diagnostics
             .extend(hints.into_iter().map(|legacy| legacy.to_string()));
         Ok(file)
     }
 
-    /// Deserializes `minimal.toml` bytes with each layer's 0.7 `vars` and
-    /// `vars_lenient` read as its `env_vars`, and returns one hint for each
-    /// (BOX-206). A file that sets neither deserializes as it is, so its
+    /// Deserializes `minimal.toml` bytes with each layer's `vars` and
+    /// `vars_lenient` read as its `env_vars`, and returns one hint for each.
+    /// A file that sets neither deserializes as it is, so its
     /// errors keep their place in the file. A file that sets one and does
     /// not deserialize gets the error of its own bytes, so a bad link table
     /// keeps its line and table ([`Error::LinkConfig`]).
@@ -1641,11 +1575,25 @@ impl File {
         bytes: &[u8],
         path: Option<&Path>,
     ) -> Result<(Self, Vec<legacy::LegacyTable>), Error> {
+        Self::deserialize_var_keys_at(bytes, path, legacy::this_release())
+    }
+
+    /// [`Self::deserialize_var_keys`] as the release `release` reads the
+    /// keys, so a test can read them inside the grace window.
+    fn deserialize_var_keys_at(
+        bytes: &[u8],
+        path: Option<&Path>,
+        release: &str,
+    ) -> Result<(Self, Vec<legacy::LegacyTable>), Error> {
         let Ok(mut doc) = toml::from_slice::<toml::Table>(bytes) else {
             return Ok((Self::deserialize_bytes(bytes, path)?, Vec::new()));
         };
-        let hints = legacy::fold_var_keys(&mut doc, legacy::this_release(), path)?;
-        if hints.is_empty() {
+        // The folded document is read whenever a key was folded, with or
+        // without a hint to print: a key that also sets a name no release
+        // takes prints no hint, and its valid names still move.
+        let legacy::FoldedVarKeys { hints, folded } =
+            legacy::fold_var_keys(&mut doc, release, path)?;
+        if !folded {
             return Ok((Self::deserialize_bytes(bytes, path)?, hints));
         }
         let file = toml::Value::Table(doc).try_into().map_err(|folded| {
@@ -1705,7 +1653,6 @@ impl File {
         match Self::from_dir_quiet(&dir) {
             Ok(f) => Ok(f),
             Err(r) if matches!(r.error(), Error::NotFound) => {
-                // Not found at this directory, try the parent
                 if let Some(parent) = dir.as_ref().parent() {
                     // We don't traverse outside of a users HOME if its set.
                     if let Some(home) = env::home_dir()
@@ -1723,11 +1670,9 @@ impl File {
         }
     }
 
-    /// Helper to finish initialization of the structure after being deserialized.
-    ///
-    /// It prints nothing. When the checks refuse the file, the legacy-table
-    /// hints the parse kept go back on the [`Refusal`], because they often
-    /// explain the refusal.
+    /// Finishes initialization after deserialization. It prints nothing. When the checks refuse
+    /// the file, the legacy-table hints the parse kept go back on the [`Refusal`], because they
+    /// often explain the refusal.
     fn init_toml(
         mut self,
         path: &PathBuf,
@@ -1782,25 +1727,25 @@ impl File {
         );
     }
 
-    /// Post-deserialize invariants: every declared param has a `default`,
-    /// unknown top-level fields are logged. Runs inside [`Self::init_toml`]
-    /// for the disk-load path, and is exposed publicly for the wire-load
-    /// path — an mfile arriving over the wire has already been through
-    /// serde but skipped this pass, and a peer that trusts the mfile
-    /// without running these checks would let a `[params.X]` without a
-    /// default fall through to graph construction, where the missing
-    /// default surfaces as a much later, much less actionable error.
+    /// Checks the invariants the deserialization does not: every declared param has a `default`,
+    /// and the task and `[session]` rules. Runs inside [`Self::init_toml`] for the disk-load
+    /// path and is public for the wire-load path: an mfile arriving over the wire skipped this
+    /// pass, and a `[params.X]` without a default would reach graph construction, where it
+    /// surfaces as a much later error.
     ///
     /// # Errors
     ///
     /// Returns [`Error::MissingParamDefault`] if any `[params.X]` entry has
-    /// no `default` field, [`Error::HarnessTable`] if the file names the
-    /// pre-v0.5.0 `harness` key, [`Error::MultipleTaskActions`] if a task
+    /// no `default` field, [`Error::HarnessTable`] if the file names a
+    /// `harness` key, [`Error::MultipleTaskActions`] if a task
     /// sets more than one action key, [`Error::InteractiveTask`] if a
     /// task sets `interactive = true`, [`Error::InvalidStateKey`] if a task
     /// or `[defaults.task]` sets a non-empty `state_key` that is not one
     /// directory name, or [`Error::InvalidSpecKey`] if `[session]` or a task
-    /// sets a `timeout` that is not a duration.
+    /// sets a `timeout` that is not a duration. The session's `network` is
+    /// checked as the load checks it: [`Error::InvalidSpecKey`] for a key that
+    /// is not a `[network]` key or a `network` that is not a table, and
+    /// [`Error::Format`] for a `quic443` or `bep` value the box cannot read.
     pub fn validate(&self) -> Result<(), Error> {
         self.check(TaskCheck::Refuse)?;
         // The wire path prints nothing: the daemon's log keeps the warnings.
@@ -1822,11 +1767,9 @@ impl File {
                 }
             }
         }
-        // `[harness]` stopped parsing in v0.5.0 and now lands in `extra`,
-        // setting no stack: the toolchain its name promised is silently
-        // absent, and the gap only surfaces much later, as a bare
-        // `linker 'cc' not found` from a build inside the session. Refuse
-        // the load here, at the config, where the fix is still visible.
+        // A `[harness]` table lands in `extra` and sets no stack, so the toolchain its name
+        // promised is silently absent and surfaces much later as `linker 'cc' not found` inside
+        // the session. Refuse the load here, where the fix is visible.
         if self.extra.contains_key("harness") {
             return Err(Error::HarnessTable(self.mfile_path.clone()));
         }
@@ -1868,10 +1811,19 @@ impl File {
                 }
             }
         }
-        // BOX-049: an entry's `timeout` takes the duration grammar. A bad
-        // value is refused here, before a spec is built from the entry.
+        // A bad `timeout` is refused here, before a spec is built from the entry.
         if let Some(session) = &self.session {
             check_entry_timeout("`[defaults.session]` in minimal.toml", &session.extra)?;
+            // The load checked the session's `network` in `legacy::settle`. A
+            // file that arrives through serde skips `settle`, so the check runs
+            // here as well, with the same words. Read directly, this is the
+            // legacy `[session]` table, and `session_tables` names it so.
+            legacy::check_session_network(session.extra.get("network"), self.session_tables())?;
+        }
+        // Read directly through serde, `[defaults.session]` stays in
+        // `defaults.extra`: `settle` is what moves it into `self.session`.
+        if let Some(toml::Value::Table(session)) = self.defaults.extra.get("session") {
+            legacy::check_session_network(session.get("network"), "[defaults.session]")?;
         }
         for (task_name, task) in self.iter_tasks() {
             let layer = format!(
@@ -1900,14 +1852,11 @@ impl File {
         Self::load_dir(dir.as_ref(), TaskCheck::Refuse)
     }
 
-    /// Loads the minimal file from `dir` as the package graph reads a
-    /// layer: [`Self::from_dir`] without the interactive-task refusal
-    /// (BOX-054), the refusal of a `state_key` that is not one directory
-    /// name, and the refusal of a task that sets `cmdcmd`. The graph reads
-    /// only a layer's `[upstream]`, `[params]` and `[stdlib]`, and never runs
-    /// its tasks. An upstream package repository can still declare such
-    /// tasks or keys, and the user cannot fix that file. The project's own
-    /// file gets every refusal when it loads through [`Self::from_dir`].
+    /// Loads the minimal file from `dir` as the package graph reads a layer: [`Self::from_dir`]
+    /// without the refusals of an interactive task, a `state_key` that is not one directory
+    /// name, and a task that sets `cmdcmd`. The graph never runs a layer's tasks, and an upstream
+    /// package repository can declare such tasks or keys, which the user cannot fix. The
+    /// project's own file gets every refusal through [`Self::from_dir`].
     ///
     /// Only `mip`'s package graph loads through here, and it owns stderr, so
     /// this prints the file's diagnostics there, each once, and a refused
@@ -1919,14 +1868,12 @@ impl File {
         Ok(file)
     }
 
-    /// [`File::from_dir`] for a directory that someone other than the caller
-    /// controls: the workspace of a box, read by the daemon on the box's
-    /// behalf. Every name the read resolves stays inside `root`, as
-    /// [`File::edit_exclusively_within`] keeps an edit there: a link that
-    /// stays inside is followed, and a `minimal.toml` (or `.minimal`) that
-    /// leads out of `root`, or that dangles, is refused before anything is
-    /// read. The refusal names the file in the workspace and carries nothing
-    /// of the file the link points at. `root` itself is trusted.
+    /// [`File::from_dir`] for a directory that someone other than the caller controls: the
+    /// workspace of a box, read by the daemon. Every name the read resolves stays inside `root`,
+    /// as [`File::edit_exclusively_within`] keeps an edit there: a link that stays inside is
+    /// followed, and a `minimal.toml` (or `.minimal`) that leads out of `root`, or that dangles,
+    /// is refused before anything is read. The refusal carries nothing of the file the link
+    /// points at. `root` itself is trusted.
     pub fn from_dir_within<P: AsRef<Path>>(root: P) -> Result<Self, Error> {
         let root = root.as_ref();
         // Only the daemon reads a box's workspace. Its log keeps the lines,
@@ -1949,12 +1896,42 @@ impl File {
         Ok(file)
     }
 
+    /// [`File::from_dir_for_graph`] for a layer the daemon loads on a box's
+    /// behalf (inbox#1258): `dir` is `root` or a directory beneath it, and
+    /// every name the read resolves stays inside `root`, as
+    /// [`File::from_dir_within`] keeps it there. A `minimal.toml` (or
+    /// `.minimal`) that leads out of `root`, or that dangles, is refused
+    /// before anything is read, naming the file and nothing of what the link
+    /// points at. `root` itself is trusted. As the graph reads a layer, the
+    /// file's tasks are not judged; its diagnostics go to the log.
+    pub fn from_dir_within_for_graph<P: AsRef<Path>, Q: AsRef<Path>>(
+        root: P,
+        dir: Q,
+    ) -> Result<Self, Error> {
+        let root = root.as_ref();
+        let file = Self::load_dir_by(dir.as_ref(), TaskCheck::Skip, Reader::Within(root)).map_err(
+            |refusal| {
+                log_diagnostics(
+                    refusal.file_path(),
+                    refusal.content_hash(),
+                    refusal.diagnostics(),
+                );
+                refusal.into_error()
+            },
+        )?;
+        log_diagnostics(
+            file.mfile_path.as_deref(),
+            file.content_hash,
+            &file.diagnostics,
+        );
+        Ok(file)
+    }
+
     fn load_dir(dir: &Path, tasks: TaskCheck) -> Result<Self, Refusal> {
         Self::load_dir_by(dir, tasks, Reader::Host)
     }
 
     fn load_dir_by(dir: &Path, tasks: TaskCheck, reader: Reader<'_>) -> Result<Self, Refusal> {
-        // Check for the minimal file at the directory root.
         let path = dir.join(MFILE_NAME);
         if let Some(file_data) = reader.read(&path)? {
             let conflicting_path = dir.join(".minimal").join(MFILE_NAME);
@@ -1971,7 +1948,6 @@ impl File {
             );
         }
 
-        // Check for the minimal file at `./.minimal`.
         let path = dir.join(".minimal").join(MFILE_NAME);
         match reader.read(&path)? {
             Some(file_data) => Self::init_toml(
@@ -2144,36 +2120,25 @@ impl File {
         }
     }
 
-    /// Read-modify-write `minimal.toml` under an exclusive lock, so
-    /// concurrent `min` commands cannot lose each other's edits.
+    /// Read-modify-write `minimal.toml` under an exclusive lock, so concurrent `min` commands
+    /// cannot lose each other's edits.
     ///
-    /// The lock is an advisory `flock` on the directory that holds the
-    /// file's canonical path. Every process that edits the file shares it,
-    /// whatever its `HOME`, and every spelling of the path (relative,
-    /// absolute, through a symlink) resolves to one directory. Nothing is
-    /// written into the project tree. It is held for the whole
-    /// read-edit-write sequence; the content is re-read **inside** the
-    /// lock, so every serialized writer sees the previous writer's result.
-    /// The write itself is atomic (temp file + rename), so a concurrent
-    /// reader never sees a torn file and cannot write a partial view back.
+    /// The lock is an advisory `flock` on the directory that holds the file's canonical path.
+    /// Every process that edits the file shares it, whatever its `HOME`, and every spelling of
+    /// the path resolves to one directory. Nothing is written into the project tree. The content
+    /// is re-read inside the lock, so every serialized writer sees the previous writer's result.
+    /// The write is atomic (temp file and rename), so a reader never sees a torn file.
     ///
-    /// Where the filesystem refuses a `flock` on a directory (NFS), the
-    /// lock is a file in the per-user Minimal state directory
-    /// (`<state>/minimal/mfile-locks/`), named by a hash of the canonical
-    /// path. That lock only excludes processes that share the state
-    /// directory. The lock is best-effort. The edit runs unlocked after one
-    /// warning, still with the atomic write, when neither lock can be had.
-    /// Errors reading or writing `path` itself still fail the edit, and so
-    /// does an existing file the caller may not write, as with
-    /// `std::fs::write`, although the rename alone would replace it. A wait
-    /// for the lock that outlasts 60 s (or `MINIMAL_MFILE_LOCK_TIMEOUT_SECS`)
-    /// fails the edit, so a stuck holder cannot block it forever. An edit
-    /// made inside a session VM does not exclude one made on the host. The
-    /// rename keeps the file's mode, but not its owner, ACLs or extended
-    /// attributes: restoring the owner needs a `chown` the caller is usually
-    /// not privileged for, and ACLs and xattrs have no portable Rust API, so
-    /// the replacement is documented as dropping them rather than half-keeping
-    /// them per platform.
+    /// Where the filesystem refuses a `flock` on a directory (NFS), the lock is a file in
+    /// `<state>/minimal/mfile-locks/` named by a hash of the canonical path, which only excludes
+    /// processes that share the state directory. When neither lock can be had, the edit runs
+    /// unlocked after one warning, still with the atomic write. Errors reading or writing `path`
+    /// itself fail the edit, and so does an existing file the caller may not write, as with
+    /// `std::fs::write`, although the rename alone would replace it. A wait for the lock that
+    /// outlasts 60 s (or `MINIMAL_MFILE_LOCK_TIMEOUT_SECS`) fails the edit. An edit made inside a
+    /// session VM does not exclude one made on the host. The rename keeps the file's mode but not
+    /// its owner, ACLs or extended attributes: restoring the owner needs a `chown` the caller is
+    /// usually not privileged for, and ACLs and xattrs have no portable Rust API.
     ///
     /// The `edit` closure receives the current content (`None` if the
     /// file does not exist yet) and returns `Ok(Some(new))` to write,
@@ -2307,19 +2272,16 @@ impl File {
         }
     }
 
-    /// [`File::edit_exclusively`] for a `minimal.toml` that someone other
-    /// than the caller controls: the workspace of a box, edited by the
-    /// daemon on the box's behalf. Every name the edit resolves stays inside
-    /// `root`, so a link at `minimal.toml` (or at `.minimal`) cannot carry
-    /// the write to a file outside the workspace. A link that stays inside
-    /// `root` is followed, as the host editor follows one; a link that leads
-    /// out of it, or that dangles, is refused and left as it was. A link
-    /// inside `root` must be relative: an absolute target names a path in
-    /// the box's view, not the daemon's, and is refused.
+    /// [`File::edit_exclusively`] for a `minimal.toml` that someone other than the caller
+    /// controls: the workspace of a box, edited by the daemon. Every name the edit resolves stays
+    /// inside `root`, so a link at `minimal.toml` (or at `.minimal`) cannot carry the write to a
+    /// file outside the workspace. A link that stays inside `root` is followed, as the host
+    /// editor follows one, and must be relative, because an absolute target names a path in the
+    /// box's view, not the daemon's. A link that leads out of `root`, or that dangles, is refused
+    /// and left as it was.
     ///
-    /// `path` is the file's path as [`File::from_dir`] made it from `root`
-    /// (`root/minimal.toml` or `root/.minimal/minimal.toml`). A `path` that
-    /// is not under `root` is refused. `root` itself is trusted.
+    /// `path` is the file's path as [`File::from_dir`] made it from `root`. A `path` that is not
+    /// under `root` is refused. `root` itself is trusted.
     ///
     /// On Linux the kernel enforces the confinement: every name is resolved
     /// with `openat2(2)` and `RESOLVE_BENEATH` from a descriptor of `root`,
@@ -2388,11 +2350,9 @@ impl File {
         })
     }
 
-    // The refusals below name the file by `rel`, its path under the
-    // workspace (`minimal.toml` or `.minimal/minimal.toml`). They reach the
-    // person in the box (at activation, or on `min add`), who knows the
-    // file by that name and not by the daemon's path to the workspace, and
-    // each ends with what that person can do about it.
+    // The refusals below name the file by `rel`, its path under the workspace, because the
+    // person in the box knows it by that name and not by the daemon's path. Each ends with what
+    // that person can do about it.
 
     /// The error for a `minimal.toml` whose name resolves, through a link,
     /// to a file outside the workspace.
@@ -2686,8 +2646,8 @@ impl File {
     /// `flock` on `dir`, the read refuses a link at `name`
     /// (`O_NOFOLLOW`), the temp file is made in `dir`, and the replace is a
     /// `renameat` within `dir`. A rename never follows a link at its target
-    /// name. It duplicates that body rather than sharing it, because the
-    /// path-based one must keep following links for the host CLI.
+    /// name. The path-based body is not shared because it must keep following links for the
+    /// host CLI.
     ///
     /// `shown` is the file's real path, for the lock key and the I/O
     /// errors; `rel` is the name under the workspace the caller asked for,
@@ -2806,16 +2766,13 @@ impl File {
         }
     }
 
-    /// Takes the exclusive lock for the canonical `path`, saying so on
-    /// stderr before it waits for another process to release it.
+    /// Takes the exclusive lock for the canonical `path`, saying so on stderr before it waits
+    /// for another process to release it.
     ///
-    /// The lock is a `flock` on the directory that holds `path`, so every
-    /// process that edits the file shares it, whatever its `HOME`. Where
-    /// the filesystem refuses a `flock` on a directory (NFS answers
-    /// `EBADF`), the lock falls back to a file in `lock_dir`, named by a
-    /// hash of `path`. `None` means neither lock can be had: it warns once
-    /// and the caller edits unlocked. A wait longer than `timeout` fails,
-    /// so a stuck holder cannot block an edit forever.
+    /// The lock is a `flock` on the directory that holds `path`. Where the filesystem refuses
+    /// one (NFS answers `EBADF`), the lock falls back to a file in `lock_dir`, named by a hash of
+    /// `path`. `None` means neither lock can be had: it warns once and the caller edits
+    /// unlocked. A wait longer than `timeout` fails.
     fn lock_for(
         lock_dir: Option<&Path>,
         path: &Path,
@@ -2966,9 +2923,6 @@ impl File {
         }
     }
 
-    // Creates a synthetic minimal file not backed on the filesystem.
-    //
-    // DO NOT USE unless you know what you are doing.
     pub fn synthetic(upstream: LinkConfig) -> Self {
         Self {
             upstream: Some(Upstream {
@@ -2984,7 +2938,7 @@ impl File {
     /// when the file writes both.
     fn session_tables(&self) -> &'static str {
         if self.session_tables.is_empty() {
-            "[session] section"
+            "[session]"
         } else {
             self.session_tables
         }
@@ -2994,33 +2948,38 @@ impl File {
     /// line the person sees: `warning: …`, and a last `help:` line when a
     /// field is unknown. It prints nothing, and logs each line at debug.
     fn unknown_field_warnings(&self) -> Vec<String> {
-        // A warning names the file it is about. A command can load a file
-        // the user did not write (`min init` reads a fetched checkout), so a
-        // bare `minimal.toml` would point at the wrong file.
-        let shown = self
-            .mfile_path
-            .as_ref()
-            .map_or_else(|| MFILE_NAME.to_owned(), |p| p.display().to_string());
+        // A warning names the file it is about, because a command can load a file the user did
+        // not write (`min init` reads a fetched checkout). The path is absolute, so every command
+        // shows one form.
+        let shown = self.mfile_path.as_ref().map_or_else(
+            || MFILE_NAME.to_owned(),
+            |p| {
+                std::path::absolute(p)
+                    .unwrap_or_else(|_| p.clone())
+                    .display()
+                    .to_string()
+            },
+        );
 
         let mut lines: Vec<String> = Vec::new();
         let mut warn = |line: String| lines.push(format!("warning: {line}"));
         let mut was_unknown_fields = false;
         if !self.extra.is_empty() {
-            // BEP-037: a project cannot set secret-store rules. The table is
-            // ignored with its own warning, not the generic unknown-field one.
+            // A project cannot set secret-store rules. The table is ignored with its own
+            // warning, not the generic unknown-field one.
             if self.extra.contains_key(boxes::core::bep::STORE_RULES_TABLE) {
                 warn(boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned());
             }
-            // BEP-106: a project cannot approve its own credential. The
-            // table is ignored with its own warning.
+            // A project cannot approve its own credential. The table is ignored with its own
+            // warning.
             if self
                 .extra
                 .contains_key(boxes::credential_rules::CREDENTIAL_RULES_TABLE)
             {
                 warn(boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned());
             }
-            // NET-159: a project cannot open host ports to its boxes. The
-            // table is ignored with its own warning, as the store rules are.
+            // A project cannot open host ports to its boxes. The table is ignored with its own
+            // warning, as the store rules are.
             if self
                 .extra
                 .contains_key(boxes::core::egress::HOST_EXPOSURES_TABLE)
@@ -3049,18 +3008,15 @@ impl File {
                     None => unknown.push(key.clone()),
                 }
             }
+            // A key this release does not know at the top level is a typo
+            // or a table out of place far more often than a key from a
+            // newer release, so it gets no upgrade hint.
             if !unknown.is_empty() {
-                warn(format!(
-                    "unknown fields in {}: {}",
-                    shown,
-                    unknown.join(",")
-                ));
-                was_unknown_fields = true;
+                warn(unknown_keys_line(&shown, None, &unknown));
             }
         }
-        // BOX-048: `[defaults]` also holds box settings for every entry, and
-        // a `[defaults.<type>]` table for a built-in or project Box Type.
-        // Expansion reads both and refuses a bad one (BOX-066).
+        // `[defaults]` also holds box settings for every entry, and a `[defaults.<type>]` table
+        // for a built-in or project Box Type. Expansion reads both and refuses a bad one.
         let project_types: HashSet<&str> = self
             .extra
             .get(BOX_TYPES_TABLE)
@@ -3084,10 +3040,10 @@ impl File {
             .collect();
         unknown_defaults.sort_unstable();
         if !unknown_defaults.is_empty() {
-            warn(format!(
-                "unknown fields in [defaults] section of {}: {}",
-                shown,
-                unknown_defaults.join(",")
+            warn(unknown_keys_line(
+                &shown,
+                Some("[defaults]"),
+                &unknown_defaults,
             ));
             was_unknown_fields = true;
         }
@@ -3099,10 +3055,10 @@ impl File {
         if let Some(stack) = &self.stack
             && !stack.extra.is_empty()
         {
-            warn(format!(
-                "unknown fields in [stack] section of {}: {}",
-                shown,
-                stack.extra.keys().cloned().collect::<Vec<_>>().join(",")
+            warn(unknown_keys_line(
+                &shown,
+                Some("[stack]"),
+                &stack.extra.keys().map(String::as_str).collect::<Vec<_>>(),
             ));
             was_unknown_fields = true;
         }
@@ -3111,11 +3067,7 @@ impl File {
         {
             let mut keys: Vec<&str> = project.extra.keys().map(String::as_str).collect();
             keys.sort_unstable();
-            warn(format!(
-                "unknown fields in [project] section of {}: {}",
-                shown,
-                keys.join(",")
-            ));
+            warn(unknown_keys_line(&shown, Some("[project]"), &keys));
             was_unknown_fields = true;
         }
         if let Some(session) = &self.session
@@ -3132,11 +3084,10 @@ impl File {
                 .filter(|key| *key != boxes::core::bep::STORE_RULES_TABLE)
                 .collect();
             if !unknown.is_empty() {
-                warn(format!(
-                    "unknown fields in {} of {}: {}",
-                    self.session_tables(),
-                    shown,
-                    unknown.join(",")
+                warn(unknown_keys_line(
+                    &shown,
+                    Some(self.session_tables()),
+                    &unknown,
                 ));
                 was_unknown_fields = true;
             }
@@ -3145,10 +3096,10 @@ impl File {
         for (task_name, task) in self.iter_tasks() {
             let unknown = unknown_entry_keys(&task.extra);
             if !unknown.is_empty() {
-                warn(format!(
-                    "unknown fields in task {}: {}",
-                    task_name,
-                    unknown.join(",")
+                warn(unknown_keys_line(
+                    &shown,
+                    Some(&format!("[{}.{task_name}]", self.task_table(task_name))),
+                    &unknown,
                 ));
                 was_unknown_fields = true;
             }
@@ -3161,17 +3112,17 @@ impl File {
         }
         for (output_name, output) in &self.outputs {
             if !output.extra.is_empty() {
-                warn(format!(
-                    "unknown fields in output {}: {}",
-                    output_name,
-                    output.extra.keys().cloned().collect::<Vec<_>>().join(",")
+                warn(unknown_keys_line(
+                    &shown,
+                    Some(&format!("[outputs.{output_name}]")),
+                    &output.extra.keys().map(String::as_str).collect::<Vec<_>>(),
                 ));
                 was_unknown_fields = true;
             }
         }
 
         if was_unknown_fields {
-            lines.push("help: do you need to update to a newer version of minimal?".to_owned());
+            lines.push(format!("help: {NEWER_RELEASE_HELP}"));
         }
         for line in &lines {
             tracing::debug!(file = %shown, "{line}");
@@ -3179,14 +3130,14 @@ impl File {
         lines
     }
 
-    /// The project name (BOX-214): `[project] name` where the file declares
-    /// it, else the name of the project root directory converted as
-    /// BOX-215 states, else `box` for a file not loaded from disk.
+    /// The project name: `[project] name` where the file declares it, else the name of the
+    /// project root directory converted by `boxes::box_name::project_name_from_dir_bytes`, else
+    /// `box` for a file not loaded from disk.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidProjectName`] when `[project] name` is not a
-    /// DNS label (BOX-216). The declared name is never converted.
+    /// DNS label. The declared name is never converted.
     pub fn project_name(&self) -> Result<String, Error> {
         if let Some(name) = self.declared_project_name()? {
             return Ok(name.to_string());
@@ -3203,7 +3154,7 @@ impl File {
     }
 
     /// `[project] name` when the file declares it, refused when it is not a
-    /// DNS label (BOX-216).
+    /// DNS label.
     fn declared_project_name(&self) -> Result<Option<&str>, Error> {
         let Some(name) = self.project.as_ref().and_then(|p| p.name.as_deref()) else {
             return Ok(None);
@@ -3256,8 +3207,8 @@ impl File {
     }
 
     /// Iterates the tasks defined in the minimal file, in name order: the
-    /// `[tasks.<name>]` entries and the `[boxes.<name>]` entries whose
-    /// type's built-in root is `task`.
+    /// `[tasks.<name>]` entries and the `[boxes.<name>]` entries that set a
+    /// run command and have no terminal.
     pub fn iter_tasks(&self) -> impl Iterator<Item = (&String, &Task)> {
         let mut tasks: Vec<(&String, &Task)> =
             self.tasks.iter().chain(self.box_tasks.iter()).collect();
@@ -3265,21 +3216,17 @@ impl File {
         tasks.into_iter()
     }
 
-    /// Why the `[boxes.<name>]` entry `name`, whose type's built-in root is
-    /// `task`, is no task: it sets no action key, sets the removed
-    /// `cmdcmd`, or does not read as a task. `None` for any other name.
+    /// Why the `[boxes.<name>]` entry `name`, which has no terminal, is no
+    /// task: it sets the removed `cmdcmd`, or its run command does not read
+    /// as a task. `None` for any other name.
     #[must_use]
     pub fn task_entry_refusal(&self, name: &str) -> Option<Error> {
-        let source = match self.box_task_refusals.get(name)? {
-            BoxTaskRefusal::NoAction => None,
-            BoxTaskRefusal::RemovedCmdCmd => {
-                return Some(removed_cmdcmd(entry::EntryTable::Boxes.key(), name));
-            }
-            BoxTaskRefusal::Unreadable(error) => Some(error.clone()),
-        };
-        Some(Error::BoxTaskEntry {
-            name: name.to_owned(),
-            source,
+        Some(match self.box_task_refusals.get(name)? {
+            BoxTaskRefusal::RemovedCmdCmd => removed_cmdcmd(entry::EntryTable::Boxes.key(), name),
+            BoxTaskRefusal::Unreadable(error) => Error::BoxTaskEntry {
+                name: name.to_owned(),
+                source: error.clone(),
+            },
         })
     }
 
@@ -3391,7 +3338,6 @@ impl File {
         OsString::from_vec(out)
     }
 
-    /// Helper method for state_dir to simplify unit testing
     fn state_dir_from_path<P: AsRef<Path>>(
         state_key: &str,
         env_base_dir: P,
@@ -3529,11 +3475,7 @@ impl File {
     /// stay under `env_base_dir` even when earlier state directories were
     /// replaced with symlinks.
     ///
-    /// Returns `Ok(None)` if the location of the minimal file on disk is not
-    /// known. Returns the path to the durable state directory for the given
-    /// key.
-    ///
-    /// None is returned if the location of the minimal file on disk is not known.
+    /// Returns `Ok(None)` if the location of the minimal file on disk is not known.
     pub fn state_dir<P: AsRef<Path>>(
         &self,
         state_key: &str,
@@ -3582,8 +3524,7 @@ impl File {
     }
 
     /// Resolves how the remote-cache reader should locate its index:
-    /// `[cache] index_source` (or `override_mode`, which wins when set —
-    /// typically an environment variable) applied to the upstream pin.
+    /// `[cache] index_source`, or `override_mode` when set, applied to the upstream pin.
     ///
     /// `auto`, the default, selects the upstream pin's per-commit snapshot
     /// with root fallback, degrading to the root index when there is no git
@@ -3608,9 +3549,8 @@ impl File {
         match (mode, snapshot) {
             (IndexSourceMode::Root, _) => Ok(CacheConfig::GlobalIndex),
             (IndexSourceMode::Auto, Some(_)) => {
-                // Pinned auto: the full per-link chain. `snapshot` above
-                // proves the upstream pin exists; rebuild both objects per
-                // link here (closure first — the curated catalog).
+                // `snapshot` proves the upstream pin exists. Each link's two objects are built
+                // here, closure first.
                 let u = self.upstream.as_ref().expect("pinned auto has an upstream");
                 let LinkConfig::Git {
                     repo,
@@ -3851,7 +3791,6 @@ mod beneath {
         Ok(())
     }
 
-    /// The path the kernel resolved `fd` to.
     pub(super) fn fd_path(fd: BorrowedFd<'_>) -> std::io::Result<PathBuf> {
         std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
     }
@@ -3862,14 +3801,73 @@ mod tests {
     use crate::tasks::TaskAction;
 
     use super::*;
+
+    #[test]
+    fn a_var_key_without_a_hint_still_folds_its_valid_names() {
+        let (file, hints) = File::deserialize_var_keys_at(
+            b"[tasks.t]\necho = 'x'\nvars_lenient = [{ name = \"A-B\", value = \"1\" }, \
+              { name = \"OK\", value = \"2\" }]\n",
+            None,
+            "0.8.0",
+        )
+        .expect("the file loads inside the grace window");
+        assert!(hints.is_empty(), "{hints:?}");
+        let task = file.tasks.get("t").expect("the task");
+        assert!(task.vars.contains_key("OK"), "{:?}", task.vars);
+    }
     use indoc::indoc;
     use std::sync::Arc;
     use tempfile::tempdir;
 
-    // BOX-063, BCLI-090: a `[boxes.<name>]` entry whose type's built-in
-    // root is `task` is a task, a project Box Type that extends `task`
-    // included. A session-rooted entry, an unresolved type and a broken
-    // `[box_types]` add none. The file writes no `[tasks]` table for them.
+    #[test]
+    fn boxes_entries_read_as_tasks_by_their_settings() {
+        let file = File::from_toml_bytes(
+            b"[box_types.term]\nextends = \"box\"\ndefaults = { pty_enabled = true }\n\
+              [boxes.job]\nbash = \"echo hi\"\n\
+              [boxes.quiet]\nbash = \"echo hi\"\npty_enabled = false\n\
+              [boxes.shell]\npty_enabled = true\n\
+              [boxes.onterm]\npty_enabled = true\nexec = \"htop\"\n\
+              [boxes.typedterm]\ntype = \"term\"\nexec = \"htop\"\n\
+              [boxes.sess]\ntype = \"session\"\nexec = \"htop\"\n\
+              [boxes.idle]\ntype = \"task\"\n\
+              [boxes.check]\ntype = \"task\"\nexec = \"true\"\n\
+              [boxes.svc]\ntype = \"service\"\nexec = \"true\"\n\
+              [boxes.bld]\ntype = \"build\"\nexec = \"true\"\n",
+        )
+        .expect("the file reads");
+        let names: Vec<&str> = file.iter_tasks().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["check", "job", "quiet"]);
+        // An entry of a type that no command creates boxes of is no task,
+        // though its root gives it no terminal.
+        for name in ["svc", "bld"] {
+            assert!(file.task(name).is_none(), "{name}");
+        }
+        assert_eq!(
+            file.task("job").expect("a box run entry").action,
+            TaskAction::Bash("echo hi".to_owned())
+        );
+        for name in ["shell", "onterm", "typedterm", "sess", "idle"] {
+            assert!(file.task(name).is_none(), "{name}");
+            assert!(file.task_entry_refusal(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn reserved_box_type_name_refused_at_load() {
+        let err = File::from_toml_bytes(
+            b"[box_types.box]\nextends = \"session\"\n[boxes.web]\ntype = \"box\"\n",
+        )
+        .expect_err("the reserved name is refused");
+        assert_eq!(err.exit_code(), Some(3), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "`[box_types.box]` uses the reserved name `box`. `box` is the type of every \
+             `[boxes.<name>]` entry that sets no `type`. Rename `[box_types.box]`. Set `type` \
+             to the new name in each entry that has `type = \"box\"`, and `extends` to the new \
+             name in each type that has `extends = \"box\"`."
+        );
+    }
+
     #[test]
     fn boxes_task_entries_read_as_tasks() {
         let file = File::from_toml_bytes(
@@ -3895,7 +3893,6 @@ mod tests {
         assert!(!written.contains("[tasks.check]"), "{written}");
         assert!(!written.contains("[tasks.build]"), "{written}");
 
-        // A broken `[box_types]` gives a project type's entry no task.
         let file = File::from_toml_bytes(
             b"[box_types.ci]\nextends = \"ci\"\n\
               [boxes.check]\ntype = \"ci\"\nexec = \"true\"\n\
@@ -3908,15 +3905,9 @@ mod tests {
             "a built-in type still resolves"
         );
 
-        // A task entry that does not read as a task is no task, and the
-        // file still loads: `min init <entry> --type task` writes one with
-        // no action. Its run refuses it, exit 3.
+        // An entry with no terminal that does not read as a task is no
+        // task, and the file still loads. Its run refuses it, exit 3.
         for (body, text) in [
-            (
-                "[box_types.ci]\nextends = \"task\"\n[boxes.check]\ntype = \"ci\"\n",
-                "`[boxes.check]` in minimal.toml declares a task, and it sets no action. \
-                 Set one of `exec`, `bash` or `echo` in `[boxes.check]`.",
-            ),
             (
                 "[boxes.check]\ntype = \"task\"\ncmdcmd = [\"./list-steps\"]\n",
                 "`[boxes.check]` in minimal.toml sets `cmdcmd`, which is not a box setting. \
@@ -3925,8 +3916,8 @@ mod tests {
             ),
             (
                 "[boxes.check]\ntype = \"task\"\nexec = \"true\"\ninteractive = \"yes\"\n",
-                "`[boxes.check]` in minimal.toml declares a task, and it does not read as \
-                 one: invalid type: string \"yes\", expected a boolean. Fix the entry.",
+                "`[boxes.check]` in minimal.toml sets a run command, and the entry does not \
+                 read as a task: invalid type: string \"yes\", expected a boolean. Fix the entry.",
             ),
         ] {
             let file = File::from_toml_bytes(body.as_bytes()).expect("the file loads");
@@ -3939,7 +3930,6 @@ mod tests {
             assert!(file.task_entry_refusal("other").is_none());
         }
 
-        // The removed-`profile` warning names the entry's own table.
         let file = File::from_toml_bytes(
             b"[boxes.check]\ntype = \"task\"\nexec = \"true\"\nprofile = \"old\"\n",
         )
@@ -3953,7 +3943,6 @@ mod tests {
             "{warnings:?}"
         );
 
-        // A task check names the entry's own table.
         let file = File::from_toml_bytes(
             b"[boxes.check]\ntype = \"task\"\nexec = \"true\"\ninteractive = true\n",
         )
@@ -3965,6 +3954,74 @@ mod tests {
             "`[boxes.check]` in minimal.toml sets `interactive = true`, and a task cannot be \
              interactive. Declare the entry as `[sessions.check]` instead."
         );
+    }
+
+    // A file that arrives through serde skips `legacy::settle`, where the load
+    // checks the session's `network`. `validate` checks it again, so the wire
+    // path refuses what the load refuses, with the same error and the same
+    // table name. Both tables a session's defaults arrive in are read:
+    // `[session]` lands in `File::session`, and `[defaults.session]` stays in
+    // `defaults.extra`.
+    #[test]
+    fn validate_checks_session_network_on_the_wire_path() {
+        // A value the box cannot read is a TOML error; a key or a shape the
+        // schema refuses is a box setting error, exit 3.
+        for (network, refusal, exit) in [
+            (
+                r#"{ quic443 = "sometimes" }"#,
+                "sets `network.quic443`: ",
+                None,
+            ),
+            ("5", "sets `network` to ", Some(3)),
+            (
+                "{ bogus = 1 }",
+                "sets `network.bogus`, which is not a box setting",
+                Some(3),
+            ),
+        ] {
+            let src = |table: &str| format!("{table}\nnetwork = {network}\n");
+            let load = File::from_toml_bytes(src("[defaults.session]").as_bytes())
+                .expect_err(&format!("{network}: the load refuses it"));
+            for table in ["[session]", "[defaults.session]"] {
+                let wire: File = toml::from_str(&src(table))
+                    .unwrap_or_else(|e| panic!("{table} {network}: serde reads it: {e}"));
+                let err = wire
+                    .validate()
+                    .expect_err(&format!("{table} {network}: validate refuses it"));
+                assert_eq!(err.exit_code(), exit, "{table} {network}: {err}");
+                let text = err.to_string();
+                assert!(
+                    text.contains(&format!("`{table}` in minimal.toml")) && text.contains(refusal),
+                    "{table} {network}: {text}"
+                );
+                // This release refuses the legacy `[session]` outright, so the
+                // load's words for it are those of a release that still reads it.
+                let mut settled: File = toml::from_str(&src(table)).expect("serde reads it");
+                let settle = crate::legacy::settle(&mut settled, "0.8.0", None)
+                    .expect_err(&format!("{table} {network}: settle refuses it"));
+                assert_eq!(
+                    settle.to_string(),
+                    text,
+                    "{table} {network}: validate and settle give the same error"
+                );
+                if table == "[defaults.session]" {
+                    assert_eq!(load.to_string(), text, "{network}: the load's error");
+                }
+            }
+        }
+
+        let good = r#"{ mode = "none", quic443 = "block", bep = { steering = "dns" } }"#;
+        for table in ["[session]", "[defaults.session]"] {
+            let wire: File = toml::from_str(&format!("{table}\nnetwork = {good}\n"))
+                .unwrap_or_else(|e| panic!("{table}: serde reads a good network: {e}"));
+            wire.validate()
+                .unwrap_or_else(|e| panic!("{table}: validate takes a good network: {e}"));
+        }
+        // Read directly, `[defaults.session]` is where `settle` would find it.
+        let wire: File =
+            toml::from_str("[defaults.session]\nnetwork = 5\n").expect("serde reads it");
+        assert!(wire.session.is_none(), "{:?}", wire.session);
+        assert!(wire.defaults.extra["session"].get("network").is_some());
     }
 
     #[test]
@@ -3981,7 +4038,7 @@ mod tests {
 
             [tasks.test]
             state_key = "test"
-            patch.dir."~/.claude" = "read-write"
+            attachment.dir."~/.claude" = "read-write"
             packages = ["base", "go"]
             exec = "go test ./..."
 
@@ -4031,8 +4088,8 @@ mod tests {
                         profile: None,
                         description: None,
                         vars: BTreeMap::new(),
-                        patch: EnvPatches {
-                            dir: [("~/.claude".to_string(), PatchSetting::ReadWrite)].into(),
+                        attachment: EnvAttachments {
+                            dir: [("~/.claude".to_string(), AttachmentSetting::ReadWrite)].into(),
                             file: BTreeMap::new()
                         },
                         packages: vec!["base".to_string(), "go".to_string()],
@@ -4078,7 +4135,6 @@ mod tests {
     fn from_dir_abridged() {
         let dir = tempdir().unwrap();
 
-        // write `minimal.toml`.
         std::fs::write(
             dir.path().join(MFILE_NAME),
             indoc! {
@@ -4091,7 +4147,6 @@ mod tests {
         )
         .unwrap();
 
-        // test from `./`, also check if `from` is set
         let mfile = File::from_dir_recursive(dir.path());
         assert!(
             matches!(
@@ -4116,7 +4171,6 @@ mod tests {
         let dir = tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".minimal")).unwrap();
 
-        // write `minimal.toml`.
         std::fs::write(
             dir.path().join(".minimal").join(MFILE_NAME),
             indoc! {
@@ -4129,7 +4183,6 @@ mod tests {
         )
         .unwrap();
 
-        // test from `./`, also check if `from` is set
         let mfile = File::from_dir_recursive(dir.path());
         assert!(
             matches!(
@@ -4153,18 +4206,18 @@ mod tests {
     }
 
     #[test]
-    fn env_patches_union() {
-        let mut slf: EnvPatches = toml::from_str(indoc! {
+    fn env_attachments_union() {
+        let mut slf: EnvAttachments = toml::from_str(indoc! {
             r#"
             dir."slf" = "read-write"
             dir."~/.claude" = "read-write"
             "#
         })
         .unwrap();
-        let other = EnvPatches {
+        let other = EnvAttachments {
             dir: BTreeMap::from_iter([
-                ("~/.claude".to_string(), PatchSetting::ReadOnly),
-                ("other".to_string(), PatchSetting::ReadOnly),
+                ("~/.claude".to_string(), AttachmentSetting::ReadOnly),
+                ("other".to_string(), AttachmentSetting::ReadOnly),
             ]),
             ..Default::default()
         };
@@ -4173,11 +4226,11 @@ mod tests {
 
         assert_eq!(
             slf,
-            EnvPatches {
+            EnvAttachments {
                 dir: [
-                    ("~/.claude".to_string(), PatchSetting::ReadOnly),
-                    ("slf".to_string(), PatchSetting::ReadWrite),
-                    ("other".to_string(), PatchSetting::ReadOnly),
+                    ("~/.claude".to_string(), AttachmentSetting::ReadOnly),
+                    ("slf".to_string(), AttachmentSetting::ReadWrite),
+                    ("other".to_string(), AttachmentSetting::ReadOnly),
                 ]
                 .into(),
                 file: BTreeMap::new()
@@ -4185,21 +4238,18 @@ mod tests {
         );
     }
 
-    /// `~/` expands against the home the caller passes, not the ambient
-    /// process's, and absolute paths are left alone. Directories come before
-    /// files, each sorted by declared path.
     #[test]
     fn to_fs_mappings_expands_against_the_given_home() {
-        let patches = EnvPatches {
-            dir: [("~/.claude".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            dir: [("~/.claude".to_string(), AttachmentSetting::ReadWrite)].into(),
             file: [
-                ("~/.claude.json".to_string(), PatchSetting::ReadOnly),
-                ("/etc/hosts".to_string(), PatchSetting::ReadOnly),
+                ("~/.claude.json".to_string(), AttachmentSetting::ReadOnly),
+                ("/etc/hosts".to_string(), AttachmentSetting::ReadOnly),
             ]
             .into(),
         };
 
-        let mappings = patches
+        let mappings = attachments
             .to_fs_mappings(Some(Path::new("/home/dev")))
             .expect("a real home expands");
 
@@ -4216,25 +4266,23 @@ mod tests {
         );
     }
 
-    /// Regression guard for #1204: `minimald` runs as pid 1 inside the guest
-    /// with `HOME=/`, and expanding a package-declared `~/.claude.json`
-    /// against that used to produce `/.claude.json` — a create against the
-    /// guest's read-only rootfs, failing with `EROFS`. Refuse it instead, and
-    /// name the path as declared so the caller can point at the package.
+    /// `minimald` runs as pid 1 in the guest with `HOME=/`, where `~/.claude.json` would expand to
+    /// `/.claude.json`, a create on the read-only rootfs (`EROFS`). The refusal names the path as
+    /// declared so the caller can point at the package.
     #[test]
     fn to_fs_mappings_refuses_a_root_home() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [("~/.claude.json".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
 
-        let err = patches
+        let err = attachments
             .to_fs_mappings(Some(Path::new("/")))
             .expect_err("`/` is not a home directory");
 
         assert_eq!(
             err,
-            PatchHomeError {
+            AttachmentHomeError {
                 declared: "~/.claude.json".to_string(),
                 home: HomeUnusable::NotAHome(PathBuf::from("/")),
             }
@@ -4245,21 +4293,18 @@ mod tests {
         );
     }
 
-    /// Every spelling of the filesystem root is refused, not just the literal
-    /// `"/"`. A string-exact guard let `//` and `/.` through — both are
-    /// absolute, both compare unequal to `"/"`, and both then expanded
-    /// `~/.claude.json` right back to `/.claude.json`, reproducing #1204 with
-    /// a `HOME` a shell or a `WORKDIR /` image could plausibly set.
+    /// `//` and `/.` are absolute and compare unequal to `"/"`, but `~/.claude.json` still expands
+    /// to `/.claude.json` against them.
     #[test]
     fn to_fs_mappings_refuses_every_spelling_of_root() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [("~/.claude.json".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
 
         for home in ["//", "/.", "///", "/./."] {
             assert_eq!(
-                patches
+                attachments
                     .to_fs_mappings(Some(Path::new(home)))
                     .unwrap_err()
                     .home,
@@ -4269,18 +4314,15 @@ mod tests {
         }
     }
 
-    /// A home that does name a directory expands the same however it is
-    /// spelled: trailing separators, doubled separators and `.` segments are
-    /// normalized away rather than passed into the mapping.
     #[test]
     fn to_fs_mappings_normalizes_the_home_it_expands_against() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [("~/.claude.json".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
 
         for home in ["/home/dev", "/home/dev/", "/home//dev", "/home/./dev/."] {
-            let mappings = patches.to_fs_mappings(Some(Path::new(home))).unwrap();
+            let mappings = attachments.to_fs_mappings(Some(Path::new(home))).unwrap();
             assert_eq!(
                 mappings[0].host_path, "/home/dev/.claude.json",
                 "`HOME={home}` should expand like `/home/dev`"
@@ -4288,17 +4330,16 @@ mod tests {
         }
     }
 
-    /// A relative `HOME` is no home either — expanding against it would make
-    /// the mapping depend on whatever directory the daemon happens to be in.
+    /// A relative `HOME` would make the mapping depend on the daemon's working directory.
     #[test]
     fn to_fs_mappings_refuses_a_relative_home() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [("~/.claude.json".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
 
         assert_eq!(
-            patches
+            attachments
                 .to_fs_mappings(Some(Path::new("home/dev")))
                 .unwrap_err()
                 .home,
@@ -4306,25 +4347,22 @@ mod tests {
         );
     }
 
-    /// An unset `HOME` is an error too, where it used to panic on
-    /// `home_dir().unwrap()`. Paths that never mention `~/` still resolve —
-    /// no home is needed for those.
     #[test]
     fn to_fs_mappings_without_a_home() {
-        let tilde = EnvPatches {
-            dir: [("~/.cache".to_string(), PatchSetting::ReadWrite)].into(),
+        let tilde = EnvAttachments {
+            dir: [("~/.cache".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
         assert_eq!(
             tilde.to_fs_mappings(None).unwrap_err(),
-            PatchHomeError {
+            AttachmentHomeError {
                 declared: "~/.cache".to_string(),
                 home: HomeUnusable::Unset,
             }
         );
 
-        let absolute = EnvPatches {
-            dir: [("/var/cache".to_string(), PatchSetting::ReadWrite)].into(),
+        let absolute = EnvAttachments {
+            dir: [("/var/cache".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
         assert_eq!(
@@ -4336,29 +4374,33 @@ mod tests {
         );
     }
 
-    /// Two [`EnvPatches`] holding the same entries inserted in opposite
-    /// orders lower to the same mapping sequence and serialize identically:
-    /// the order comes off the sorted map, not off insertion, so the sandbox
-    /// setup and any serialized patch table are stable from run to run.
     #[test]
     fn to_fs_mappings_and_serialization_are_insertion_order_independent() {
-        let mut forward = EnvPatches::default();
+        let mut forward = EnvAttachments::default();
         for k in ["~/a", "~/b", "~/c"] {
-            forward.dir.insert(k.to_string(), PatchSetting::ReadOnly);
+            forward
+                .dir
+                .insert(k.to_string(), AttachmentSetting::ReadOnly);
         }
         for k in ["/x", "/y", "/z"] {
-            forward.file.insert(k.to_string(), PatchSetting::ReadWrite);
+            forward
+                .file
+                .insert(k.to_string(), AttachmentSetting::ReadWrite);
         }
 
-        let mut reverse = EnvPatches::default();
+        let mut reverse = EnvAttachments::default();
         for k in ["~/c", "~/b", "~/a"] {
-            reverse.dir.insert(k.to_string(), PatchSetting::ReadOnly);
+            reverse
+                .dir
+                .insert(k.to_string(), AttachmentSetting::ReadOnly);
         }
         for k in ["/z", "/y", "/x"] {
-            reverse.file.insert(k.to_string(), PatchSetting::ReadWrite);
+            reverse
+                .file
+                .insert(k.to_string(), AttachmentSetting::ReadWrite);
         }
 
-        let seq = |p: &EnvPatches| {
+        let seq = |p: &EnvAttachments| {
             p.to_fs_mappings(Some(Path::new("/home/dev")))
                 .unwrap()
                 .into_iter()
@@ -4372,24 +4414,24 @@ mod tests {
         );
     }
 
-    /// A read-only mapping consumes a source that must already exist, so it is
-    /// never fabricated; only read-write mappings may create a missing path.
+    /// A read-only mapping's source must already exist, so only read-write mappings create a
+    /// missing path.
     #[test]
     fn to_fs_mappings_derives_create_if_missing_from_the_mode() {
-        let patches = EnvPatches {
+        let attachments = EnvAttachments {
             dir: [
-                ("/ro-dir".to_string(), PatchSetting::ReadOnly),
-                ("/rw-dir".to_string(), PatchSetting::ReadWrite),
+                ("/ro-dir".to_string(), AttachmentSetting::ReadOnly),
+                ("/rw-dir".to_string(), AttachmentSetting::ReadWrite),
             ]
             .into(),
             file: [
-                ("/ro-file".to_string(), PatchSetting::ReadOnly),
-                ("/rw-file".to_string(), PatchSetting::ReadWrite),
+                ("/ro-file".to_string(), AttachmentSetting::ReadOnly),
+                ("/rw-file".to_string(), AttachmentSetting::ReadWrite),
             ]
             .into(),
         };
 
-        let mappings = patches.to_fs_mappings(None).unwrap();
+        let mappings = attachments.to_fs_mappings(None).unwrap();
         let flags = mappings
             .iter()
             .map(|m| (m.host_path.as_str(), m.create_if_missing))
@@ -4559,9 +4601,6 @@ mod tests {
         assert_eq!(vars["PORT"], "8080");
     }
 
-    /// `OutputKind::OciImage` serializes its `vars` in key order regardless of
-    /// insertion order, so the same declaration emits the same bytes run to
-    /// run rather than following a `HashMap`'s per-process iteration order.
     #[test]
     fn oci_image_vars_serialize_in_key_order() {
         let serialize = |keys: [&str; 3]| {
@@ -4783,9 +4822,8 @@ mod tests {
             .unwrap();
         assert_ne!(up, flat);
         assert_eq!(up, Path::new("/tmp/state/-work-a-%2E%2E-b/env"));
-        // The native names drop it, as they always have: `/work/a/../b` and
-        // `/work/a/b` share one directory there, the aliasing this encoder
-        // is for.
+        // The native names drop it: `/work/a/../b` and `/work/a/b` share one directory there, the
+        // aliasing this encoder avoids.
         assert_eq!(
             File::state_dir_from_path("env", "/tmp/state", None, Path::new("/work/a/../b")),
             File::state_dir_from_path("env", "/tmp/state", None, Path::new("/work/a/b"))
@@ -4842,8 +4880,6 @@ mod tests {
         assert_eq!(err, "it names the parent directory");
     }
 
-    /// A state directory replaced by a symlink pointing outside the state
-    /// base must be rejected, not mounted into the sandbox.
     #[test]
     fn state_dir_symlinked_parent_is_rejected() {
         let state_base = tempfile::tempdir().unwrap();
@@ -4852,9 +4888,6 @@ mod tests {
         let target = tempfile::tempdir().unwrap();
         std::fs::create_dir(target.path().join("env")).unwrap();
 
-        // `~<mfile-dir-name>` inside the state base is a symlink to a
-        // directory holding an `env` entry, so the joined path exists but
-        // resolves outside the state base.
         let mfile_name = mfile_dir
             .path()
             .file_name()
@@ -4876,16 +4909,12 @@ mod tests {
         );
     }
 
-    /// A symlinked parent must also be caught when the state key names a
-    /// directory that does not exist yet, the usual case for a new state
-    /// key, so the escape is refused before anything is created through it.
     #[test]
     fn state_dir_symlinked_parent_with_missing_key_is_rejected() {
         let state_base = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let mfile_dir = tempfile::tempdir_in(home.path()).unwrap();
         let target = tempfile::tempdir().unwrap();
-        // The `env` state key does not exist under the symlink target.
 
         let mfile_name = mfile_dir
             .path()
@@ -4908,8 +4937,6 @@ mod tests {
         );
     }
 
-    /// A symlink on the path that points nowhere cannot be validated, so
-    /// the state key is refused rather than created through it.
     #[test]
     fn state_dir_dangling_symlink_on_path_is_rejected() {
         let state_base = tempfile::tempdir().unwrap();
@@ -4941,9 +4968,6 @@ mod tests {
         );
     }
 
-    /// A minimal.toml without a `[session]` block deserializes with
-    /// `session: None`; the field is opt-in so existing mfiles keep
-    /// working unchanged.
     #[test]
     fn session_absent_parses_as_none() {
         let mf: File = toml::from_str(indoc! {
@@ -4956,10 +4980,6 @@ mod tests {
         assert!(mf.session.is_none());
     }
 
-    /// An empty `[session]` block parses as `Some(Session::default())`
-    /// — no primitives contributed, but the block is present. Guards
-    /// against a regression where an empty header errors instead of
-    /// producing the identity contribution.
     #[test]
     fn session_empty_block_parses_as_default() {
         let mf: File = toml::from_str(indoc! {
@@ -4972,11 +4992,6 @@ mod tests {
         assert_eq!(session, Session::default());
     }
 
-    /// `Session::is_empty` returns true for
-    /// `Session::default()` and false once any primitive-carrying
-    /// field is populated. Guards downstream callers (e.g.
-    /// daemon-side composables) that use it to decide whether to
-    /// materialize an empty composable.
     #[test]
     fn session_is_empty_returns_true_for_default_and_false_when_populated() {
         let empty = Session::default();
@@ -4989,21 +5004,13 @@ mod tests {
         assert!(!with_pkg.is_empty());
     }
 
-    /// A populated `[session]` block round-trips every primitive
-    /// domain a loadout carries — packages, strict vars, patches,
-    /// lifecycle hooks — through the mfile's schema. The example
-    /// content is deliberately project-flavored (build toolchain,
-    /// in-repo config paths, uniform build env) to reflect the
-    /// intended use, but the assertions only check shape. Vars-
-    /// lenient coverage lives in the `boxes` crate's loadout tests
-    /// since the wire form is identical.
     #[test]
     fn session_populated_block_parses_every_primitive() {
         let mf: File = toml::from_str(indoc! {
             r#"
             [session]
             packages = ["rustc", "cargo", "postgresql-client"]
-            patches = [
+            attachments = [
                 { dest = "~/.cargo/config.toml", source = "config/cargo.toml" },
                 { dest = "~/.psqlrc",            source = "config/psqlrc" },
             ]
@@ -5024,13 +5031,10 @@ mod tests {
             vec!["rustc", "cargo", "postgresql-client"]
         );
         assert_eq!(session.vars.len(), 3);
-        assert_eq!(session.patches.len(), 2);
+        assert_eq!(session.attachments.len(), 2);
         assert_eq!(session.lifecycle_hooks.len(), 1);
     }
 
-    /// Unknown fields inside `[session]` land in `extra` for the
-    /// `unknown_field_warnings` pass to report at load-time, matching
-    /// how `[stack]` and `[defaults]` handle forward-compat.
     #[test]
     fn session_unknown_field_lands_in_extra() {
         let mf: File = toml::from_str(indoc! {
@@ -5045,36 +5049,6 @@ mod tests {
         assert!(session.extra.contains_key("weird_new_thing"));
     }
 
-    /// `quic443` is a `[session.network]` setting: it loads there, and the
-    /// `[session.network.bep]` table refuses it as an unknown field.
-    #[test]
-    fn session_network_quic443_loads() {
-        let mf: File = toml::from_str(indoc! {
-            r#"
-            [session.network]
-            quic443 = "auto"
-            "#
-        })
-        .unwrap();
-        let network = mf
-            .session
-            .and_then(|session| session.network)
-            .expect("network table parses");
-        assert_eq!(network.quic443, Some(boxes::core::bep::Quic443::Auto));
-        assert!(network.bep.is_none());
-
-        let err = toml::from_str::<File>(indoc! {
-            r#"
-            [session.network.bep]
-            quic443 = "auto"
-            "#
-        })
-        .expect_err("quic443 is not a [network.bep] field");
-        assert!(err.to_string().contains("quic443"), "{err}");
-    }
-
-    /// BEP-057: a project's `[session.secrets]` acknowledgement loads, is
-    /// dropped, and leaves the grants beside it intact.
     #[test]
     fn session_secrets_drop_project_acknowledgement() {
         let mf: File = toml::from_str(indoc! {
@@ -5125,8 +5099,6 @@ mod tests {
         .unwrap();
         let object = format!("github.com/gominimal/pkgs/{SHA}.shisha");
 
-        // Default is auto: the per-link chain — sealed closure first, then
-        // the byte-copy snapshot, then (upstream only) the root.
         assert_eq!(
             pinned.cache_config(None).unwrap(),
             CacheConfig::AutoChain {
@@ -5137,7 +5109,6 @@ mod tests {
                 sideloads: vec![],
             }
         );
-        // Override wins over the (unset) file setting.
         assert_eq!(
             pinned.cache_config(Some(IndexSourceMode::Root)).unwrap(),
             CacheConfig::GlobalIndex
@@ -5147,7 +5118,6 @@ mod tests {
             CacheConfig::CommitIndexOnly { object }
         );
 
-        // No locked commit: auto degrades to the root index, pinned errors.
         let unpinned: File =
             toml::from_str("[upstream]\nrepo = \"https://github.com/gominimal/pkgs\"\n").unwrap();
         assert_eq!(
@@ -5209,8 +5179,6 @@ mod tests {
             "#
         ))
         .unwrap();
-        // Required upstream, then pinned sideloads in declaration order; the
-        // dir and unpinned links have no remote presence.
         assert_eq!(
             mf.cache_config(Some(IndexSourceMode::Closure)).unwrap(),
             CacheConfig::CommitClosures {
@@ -5238,21 +5206,14 @@ mod tests {
                 .is_err()
         );
 
-        // The env-override spelling parses.
         assert_eq!(
             "closure".parse::<IndexSourceMode>().unwrap(),
             IndexSourceMode::Closure
         );
     }
 
-    /// The demo project under `crates/boxes/example_project` must
-    /// stay parseable as a real `File`, hooks and all.
-    ///
-    /// It is documentation people copy from, and nothing else reads it,
-    /// so without this it can rot silently. Lifecycle hooks make that
-    /// sharper: `LifecycleHookBuilder` and `HookScriptRepr` both deny
-    /// unknown fields, so a misspelled key there is a hard parse error
-    /// rather than a quietly-ignored line.
+    /// The demo project is documentation people copy from and nothing else reads it. Lifecycle
+    /// hooks deny unknown fields, so a misspelled key is a hard parse error.
     #[test]
     fn example_project_parses_with_its_lifecycle_hooks() {
         let path = concat!(
@@ -5268,7 +5229,6 @@ mod tests {
             .expect("the example declares a [defaults.session] block");
         assert_eq!(session.lifecycle_hooks.len(), 1);
         let hook = &session.lifecycle_hooks[0];
-        // All four transitions, so each can be exercised from the demo.
         assert!(hook.on_activate().is_some());
         assert!(hook.on_attach().is_some());
         assert!(hook.on_detach().is_some());
@@ -5276,10 +5236,6 @@ mod tests {
         assert!(hook.description().is_some());
     }
 
-    /// The once-per-path dedup of the warn-level log must key on (path,
-    /// content), not path alone: a long-lived process validates the same
-    /// file repeatedly, and an edited file must warn again. This test drives
-    /// the public `validate` path and counts the warnings it logs.
     #[test]
     fn validate_rewarns_when_file_content_changes() {
         let dir = tempdir().unwrap();
@@ -5298,17 +5254,14 @@ mod tests {
             capture
                 .contents()
                 .lines()
-                .filter(|line| line.contains("WARN") && line.contains("unknown fields in"))
+                .filter(|line| line.contains("WARN") && line.contains(": unknown key"))
                 .count()
         };
 
-        // The first validation of a file with an unknown field warns once.
         assert_eq!(warned("[unknown_top_level]\nkey = \"v\"\n"), 1);
 
-        // A second validation of the unchanged file does not warn again.
         assert_eq!(warned("[unknown_top_level]\nkey = \"v\"\n"), 1);
 
-        // Editing the file (new content) warns again.
         assert_eq!(
             warned("[unknown_top_level]\nkey = \"v\"\nother = \"w\"\n"),
             2
@@ -5316,8 +5269,6 @@ mod tests {
         drop(guard);
     }
 
-    /// The daemon's confined read of a box's workspace prints nothing and
-    /// keeps a warn-level log record of the file's diagnostics.
     #[test]
     fn from_dir_within_logs_the_diagnostics_at_warn() {
         let dir = tempdir().unwrap();
@@ -5336,16 +5287,12 @@ mod tests {
         drop(guard);
         let log = capture.contents();
         assert!(
-            log.lines()
-                .any(|l| l.contains("WARN") && l.contains("unknown fields in task lint: colour")),
+            log.lines().any(|l| l.contains("WARN")
+                && l.contains("unknown key colour in [tasks.lint] (ignored).")),
             "{log}"
         );
     }
 
-    /// The `mip` graph load prints the file's diagnostics, and a load that a
-    /// check refuses prints the legacy-table hints before the error. Each
-    /// print goes through the shared once-per-line set, so a later write of
-    /// the same lines for the same file and content writes nothing.
     #[test]
     fn graph_load_and_refused_load_print_the_hints() {
         // These hints are the grace window's. Past it the legacy table is
@@ -5371,7 +5318,6 @@ mod tests {
         );
         assert!(printed.is_empty(), "the graph load printed them");
 
-        // `[harness]` fails the check after the parse found the hint.
         let refused = b"[session]\npackages = [\"git\"]\n\n[harness]\nuse = \"rust\"\n";
         std::fs::write(&path, refused).unwrap();
         let err = File::from_dir(dir.path()).unwrap_err();
@@ -5386,11 +5332,6 @@ mod tests {
         assert!(printed.is_empty(), "the refused load printed the hint");
     }
 
-    /// `[harness]` is the pre-v0.5.0 name of `[stack]` and no longer parses:
-    /// a file that still uses it is refused at load — before any build runs
-    /// and misses its toolchain — and pointed at the rename. The refusal
-    /// names the offending file, so a layer pulled from upstream can be
-    /// located without re-reading every candidate.
     #[test]
     fn harness_table_no_longer_parses() {
         let dir = tempdir().unwrap();
@@ -5407,8 +5348,6 @@ mod tests {
         assert!(msg.starts_with(&path.display().to_string()), "{msg}");
     }
 
-    /// The pre-v0.5.0 `harness` key can also arrive as a bare string, not a
-    /// table; it lands in `extra` all the same and is refused identically.
     #[test]
     fn harness_scalar_key_is_refused_like_the_table() {
         let dir = tempdir().unwrap();
@@ -5426,8 +5365,6 @@ mod tests {
         assert!(msg.starts_with(&path.display().to_string()), "{msg}");
     }
 
-    /// BOX-214: the project name is `[project] name` where the file declares
-    /// it, else the root directory's name converted as BOX-215 states.
     #[test]
     fn project_name_declared_else_root_directory() {
         let dir = tempdir().unwrap();
@@ -5444,7 +5381,6 @@ mod tests {
         let file = File::from_dir(&root).unwrap();
         assert_eq!(file.project_name().unwrap(), "my-web-app");
 
-        // `.minimal/minimal.toml` takes the name of the folder above it.
         let dot = root.join(".minimal");
         std::fs::remove_file(&mfile).unwrap();
         std::fs::create_dir(&dot).unwrap();
@@ -5452,13 +5388,10 @@ mod tests {
         let file = File::from_dir(&root).unwrap();
         assert_eq!(file.project_name().unwrap(), "my-web-app");
 
-        // A file not loaded from disk has no root directory.
         let file = File::from_toml_bytes(b"").unwrap();
         assert_eq!(file.project_name().unwrap(), "box");
     }
 
-    /// An unknown key in `[project]`, such as a misspelt `nmae`, is warned
-    /// about, and the project takes the directory's name.
     #[test]
     fn project_unknown_key_warns_and_name_comes_from_directory() {
         let dir = tempdir().unwrap();
@@ -5470,15 +5403,13 @@ mod tests {
         assert!(
             file.diagnostics()
                 .iter()
-                .any(|line| line.contains("unknown fields in [project] section")
+                .any(|line| line.contains("unknown key nmae in [project]")
                     && line.contains("nmae")),
             "{:?}",
             file.diagnostics()
         );
     }
 
-    /// BOX-214: a project root reached through `..` takes the name of the
-    /// directory it resolves to, not `box`.
     #[test]
     fn project_name_resolves_a_relative_root() {
         let dir = tempdir().unwrap();
@@ -5490,8 +5421,6 @@ mod tests {
         assert_eq!(file.project_name().unwrap(), "web");
     }
 
-    /// BOX-215: a directory name's bytes convert to one DNS label, and a
-    /// name with nothing left gives `box`.
     #[cfg(unix)]
     #[test]
     fn project_name_from_directory_bytes_is_dns_label() {
@@ -5516,9 +5445,6 @@ mod tests {
         }
     }
 
-    /// BOX-216: a `[project] name` that is not a DNS label refuses the load
-    /// with exit 3, names the key, quotes the value and states the rule. It
-    /// is never converted into a label.
     #[test]
     fn invalid_project_name_exit3_not_converted() {
         let dir = tempdir().unwrap();
@@ -5539,7 +5465,6 @@ mod tests {
                 "{msg}"
             );
 
-            // A file that skipped the load's checks is refused the same way.
             let file = File::from_toml_bytes(text.as_bytes()).unwrap();
             assert!(matches!(
                 file.project_name(),
@@ -5549,10 +5474,6 @@ mod tests {
         }
     }
 
-    /// The project's file is refused at load, with exit 3, when a task sets a
-    /// `state_key` that is not one directory name. The refusal names the task's
-    /// table and the key. A plain name loads, and so does an empty key, which
-    /// opts the task out of a default key.
     #[test]
     fn a_task_state_key_that_is_not_one_name_is_refused_at_load() {
         let dir = tempdir().unwrap();
@@ -5577,8 +5498,6 @@ mod tests {
         load("").expect("an empty key means no key and loads");
     }
 
-    /// A `[defaults]` or `[defaults.task]` `state_key` is checked as a
-    /// task's is, and the refusal names the table that sets it.
     #[test]
     fn a_default_state_key_that_is_not_one_name_is_refused_at_load() {
         let dir = tempdir().unwrap();
@@ -5609,8 +5528,6 @@ mod tests {
         }
     }
 
-    /// For `.` and `..` the refusal says what the key names, so the value is
-    /// not printed a second time as its own reason.
     #[test]
     fn a_dot_state_key_is_refused_with_what_it_names() {
         let dir = tempdir().unwrap();
@@ -5650,9 +5567,6 @@ mod tests {
         assert_eq!(layer.tasks["build"].state_key.as_deref(), Some("a/b"));
     }
 
-    /// The package graph reads an upstream layer whose task still sets
-    /// `cmdcmd`: the graph never runs the task, and the user cannot fix that
-    /// file. The project's own file is refused with exit 3.
     #[test]
     fn an_upstream_layer_with_a_cmdcmd_task_still_loads_for_the_graph() {
         let dir = tempdir().unwrap();
@@ -5668,8 +5582,6 @@ mod tests {
         assert!(layer.task("build").is_some());
     }
 
-    /// A file parsed without a path (the wire/fuzz entry point) is still
-    /// refused, with wording that stands on its own without one.
     #[test]
     fn harness_key_without_a_path_names_no_file() {
         let file = File::from_toml_bytes(b"harness = \"rust\"\n").unwrap();
@@ -5680,8 +5592,6 @@ mod tests {
         assert!(msg.starts_with("the `harness` key"), "{msg}");
     }
 
-    /// A task with two action keys is refused with an error naming the task
-    /// and both keys, instead of running one and calling the other unknown.
     #[test]
     fn task_with_two_actions_is_refused() {
         let dir = tempdir().unwrap();
@@ -5703,8 +5613,6 @@ mod tests {
         assert!(msg.ends_with("); set exactly one"), "{msg}");
     }
 
-    /// BOX-049: a `timeout` that is not a duration, in `[session]` or a
-    /// task, refuses the load with exit 3, naming the key and the entry.
     #[test]
     fn invalid_timeout_exit3_names_key_and_entry() {
         let takes = "but `timeout` takes a whole number of seconds, or a string of a \
@@ -5747,7 +5655,6 @@ mod tests {
             assert_eq!(err.to_string(), format!("{start}, {takes}"));
         }
 
-        // Every value in the grammar loads, zero included.
         for timeout in ["\"30s\"", "\"5m\"", "\"1h\"", "45", "0", "\"0s\""] {
             let file = format!("[session]\ntimeout = {timeout}\n");
             let parsed: File = toml::from_str(&file).unwrap();
@@ -5755,8 +5662,6 @@ mod tests {
         }
     }
 
-    /// BOX-203: `[[file_exports]]` on a task is a box setting, so the load
-    /// does not report it as an unknown field.
     #[test]
     fn file_exports_entry_key_is_not_reported_unknown() {
         let dir = tempdir().unwrap();
@@ -5772,9 +5677,6 @@ mod tests {
         assert!(!out.contains("unknown fields"), "{out}");
     }
 
-    /// #3650: a task's `[tasks.<name>.secrets]` table reaches the box's
-    /// spec through the entry expansion, so the load does not report it as
-    /// an unknown field.
     #[test]
     fn secrets_entry_key_is_not_reported_unknown() {
         let dir = tempdir().unwrap();
@@ -5789,7 +5691,6 @@ mod tests {
         let out = capture.contents();
         assert!(!out.contains("unknown fields"), "{out}");
 
-        // Another unknown key in the same task is still reported, alone.
         let task: Task = toml::from_str(
             "exec = [\"true\"]\ncolour = 1\n[secrets.GH_TOKEN]\nsource = \"broker\"\n",
         )
@@ -5797,8 +5698,6 @@ mod tests {
         assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
     }
 
-    /// BOX-049: `timeout` in `[session]` or a task is a box setting, so the
-    /// load does not report it as an unknown field.
     #[test]
     fn timeout_entry_key_is_not_reported_unknown() {
         let dir = tempdir().unwrap();
@@ -5815,14 +5714,10 @@ mod tests {
         assert!(!out.contains("unknown fields"), "{out}");
         assert!(!out.contains("update to a newer version"), "{out}");
 
-        // Another unknown key in the same entry is still reported, alone.
         let task: Task = toml::from_str("exec = [\"true\"]\ntimeout = 90\ncolour = 1\n").unwrap();
         assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
     }
 
-    /// `infrastructure_cas` is refused by the expansion with its own
-    /// message, so the load does not also report it as an unknown field,
-    /// in `[defaults]`, `[defaults.session]`, `[session]` or a task.
     #[test]
     fn infrastructure_cas_is_not_reported_unknown() {
         let dir = tempdir().unwrap();
@@ -5844,8 +5739,6 @@ mod tests {
         assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
     }
 
-    /// A task's `network` table is a box setting the spec reads, so the
-    /// load does not report it as an unknown field.
     #[test]
     fn task_network_table_is_not_reported_unknown() {
         let dir = tempdir().unwrap();
@@ -5861,16 +5754,12 @@ mod tests {
         assert!(!out.contains("unknown fields"), "{out}");
         assert!(!out.contains("update to a newer version"), "{out}");
 
-        // Another unknown key in the same task is still reported, alone.
         let task: Task =
             toml::from_str("bash = \"curl\"\ncolour = 1\n\n[network]\nmode = \"own_ip\"\n")
                 .unwrap();
         assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
     }
 
-    /// `cmdcmd` was removed from the task schema. A `[tasks.<name>]` table
-    /// that sets it, alone or beside another action, does not load: exit 3,
-    /// with the hint that names its replacement.
     #[test]
     fn task_with_cmdcmd_is_refused_at_load() {
         for body in [
@@ -5902,8 +5791,6 @@ mod tests {
         }
     }
 
-    /// BEP-106: a project's `[credential-rules]` table is ignored with its
-    /// own warning, not the generic unknown-field one.
     #[test]
     fn project_credential_rules_ignored_with_warning() {
         let dir = tempdir().unwrap();
@@ -5921,9 +5808,6 @@ mod tests {
         assert_eq!(count_unknown_warnings(&capture), 0, "{out}");
     }
 
-    /// BEP-037: a project's `[secret-store-rules]` table, at the top level
-    /// or under `[session]`, is ignored with its own warning, not the
-    /// generic unknown-field one.
     #[test]
     fn project_store_rules_are_ignored_with_warning() {
         for body in [
@@ -5950,8 +5834,6 @@ mod tests {
         }
     }
 
-    /// NET-159: a project's top-level `[host-exposures]` table is ignored
-    /// with its own warning, once, not the generic unknown-field one.
     #[test]
     fn project_host_exposures_are_ignored_with_warning() {
         let dir = tempdir().unwrap();
@@ -5971,8 +5853,6 @@ mod tests {
         assert_eq!(count_unknown_warnings(&capture), 0, "{out}");
     }
 
-    /// BOX-028: `hooks_on_resume` under `[defaults.session]` or a `[tasks.*]`
-    /// entry is read into the spec, and no unknown-field warning names it.
     #[test]
     fn hooks_on_resume_entry_key_is_not_reported_unknown() {
         for body in [
@@ -5985,7 +5865,6 @@ mod tests {
             let out = capture.contents();
             assert_eq!(count_unknown_warnings(&capture), 0, "{body}: {out}");
         }
-        // A key that is not known still warns beside it.
         let dir = tempdir().unwrap();
         std::fs::write(
             dir.path().join(MFILE_NAME),
@@ -5995,16 +5874,12 @@ mod tests {
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         let out = capture.contents();
         assert!(
-            out.contains("unknown fields in [defaults.session] section"),
+            out.contains("unknown key bogus in [defaults.session] (ignored)."),
             "{out}"
         );
-        assert!(out.contains("bogus"), "{out}");
         assert!(!out.contains("hooks_on_resume"), "{out}");
     }
 
-    /// #3427: the spec keys `[defaults.session]` and a task set, which
-    /// expansion reads, print no unknown-fields warning, and a key that is
-    /// not a spec key is named under the table the file wrote.
     #[test]
     fn spec_keys_in_defaults_session_and_tasks_are_not_reported_unknown() {
         for body in [
@@ -6019,7 +5894,7 @@ mod tests {
             let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
             let out = capture.contents();
             assert_eq!(count_unknown_warnings(&capture), 0, "{body}: {out}");
-            assert!(!out.contains("update to a newer version"), "{body}: {out}");
+            assert!(!out.contains(NEWER_RELEASE_HELP), "{body}: {out}");
         }
         let dir = tempdir().unwrap();
         std::fs::write(
@@ -6030,17 +5905,13 @@ mod tests {
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         let out = capture.contents();
         assert!(
-            out.contains("unknown fields in [defaults.session] section of"),
+            out.contains("unknown key bogus in [defaults.session] (ignored)."),
             "{out}"
         );
-        assert!(out.contains("bogus"), "{out}");
         assert!(!out.contains("loadout_mode"), "{out}");
-        assert!(!out.contains("[session] section"), "{out}");
+        assert!(!out.contains("in [session]"), "{out}");
     }
 
-    /// #3190: a file's diagnostics are handed out on the first ask for a
-    /// given (path, content) in this process, not on every ask. An edit
-    /// hands them out again, and a file with no path always does.
     #[test]
     fn diagnostics_are_due_once_per_path_and_content() {
         let dir = tempdir().unwrap();
@@ -6058,11 +5929,6 @@ mod tests {
         assert!(diagnostics_due(None, old), "every time");
     }
 
-    /// #3529: a parse keeps the legacy-table hints and the unknown-field
-    /// warnings on the `File` and prints nothing, so a caller that owns the
-    /// screen (the `min dash` TUI) can put them on its own surface. Every
-    /// load returns them. The CLI's print dedups on the file path, its
-    /// content and the line.
     #[test]
     fn legacy_hints_are_returned_not_printed() {
         // These hints are the grace window's. Past it the legacy table is
@@ -6091,7 +5957,6 @@ mod tests {
         let second = File::from_dir(dir.path()).expect("the file reads again");
         drop(guard);
 
-        // Nothing reached the log at warn or above.
         assert!(capture.contents().is_empty(), "{}", capture.contents());
 
         let lines = first.diagnostics();
@@ -6101,18 +5966,17 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines.contains(&"warning: unknown fields in task lint: colour".to_owned()),
+            lines.iter().any(|l| l.starts_with("warning: ")
+                && l.ends_with(": unknown key colour in [tasks.lint] (ignored).")),
             "{lines:?}"
         );
         assert_eq!(
             lines.last().map(String::as_str),
-            Some("help: do you need to update to a newer version of minimal?"),
+            Some(format!("help: {NEWER_RELEASE_HELP}").as_str()),
             "{lines:?}"
         );
         assert_eq!(second.diagnostics(), lines, "every load returns them");
 
-        // The CLI's print writes each line once for each file and content.
-        // A second file that gives the same lines prints them too.
         let mut printed = Vec::new();
         write_new_diagnostics(
             first.file_path().map(PathBuf::as_path),
@@ -6163,12 +6027,9 @@ mod tests {
             format!("{}\n", lines[0])
         );
 
-        // A parse with no path keeps the hint too.
         let bare = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n").unwrap();
         assert_eq!(bare.diagnostics().len(), 1, "{:?}", bare.diagnostics());
 
-        // A file that the checks refuse returns its hint with the error, and
-        // the quiet load prints nothing: `min dash` shows both.
         let refused = tempdir().unwrap();
         std::fs::write(
             refused.path().join(MFILE_NAME),
@@ -6196,7 +6057,6 @@ mod tests {
         std::fs::create_dir(&nested).unwrap();
         let walked = File::from_dir_recursive_quiet(&nested).expect_err("the walk is refused");
         assert_eq!(walked.diagnostics(), refusal.diagnostics());
-        // A failure that is not a refusal of the checks has no lines.
         let empty = tempdir().unwrap();
         let missing = File::from_dir_quiet(empty.path()).expect_err("no file");
         assert!(matches!(missing.error(), Error::NotFound));
@@ -6213,9 +6073,17 @@ mod tests {
         (capture.contents(), path, dir)
     }
 
-    /// #3188: the entry tables, `[box_types]`, the box settings in
-    /// `[defaults]` and a `[defaults.<type>]` table are read by `entry` and
-    /// `expand`, so no unknown-field warning names them.
+    #[test]
+    fn top_level_unknown_key_has_no_upgrade_hint_and_an_absolute_path() {
+        let (out, path, _dir) = load_warnings("bogus = 1\n");
+        assert!(
+            out.contains(&format!("{}: unknown key bogus (ignored).", path.display())),
+            "{out}"
+        );
+        assert!(!out.contains(NEWER_RELEASE_HELP), "{out}");
+        assert!(path.is_absolute());
+    }
+
     #[test]
     fn entry_shape_tables_are_not_reported_unknown() {
         let body = "\
@@ -6240,12 +6108,10 @@ type = \"devbox\"
 bash = \"true\"
 ";
         let (out, _path, _dir) = load_warnings(body);
-        assert!(!out.contains("unknown fields in"), "{out}");
-        assert!(!out.contains("newer version of minimal"), "{out}");
+        assert!(!out.contains(": unknown key"), "{out}");
+        assert!(!out.contains(NEWER_RELEASE_HELP), "{out}");
     }
 
-    /// #3188: a key nothing reads still warns, and the warning names the
-    /// file's path rather than a bare `minimal.toml`.
     #[test]
     fn unknown_keys_still_warn_and_name_the_files_path() {
         let (out, path, _dir) = load_warnings(
@@ -6253,17 +6119,17 @@ bash = \"true\"
         );
         let shown = path.display();
         assert!(
-            out.contains(&format!("unknown fields in {shown}: bogus")),
+            out.contains(&format!("{shown}: unknown key bogus (ignored).")),
             "{out}"
         );
         assert!(
             out.contains(&format!(
-                "unknown fields in [defaults] section of {shown}: nosuchtype,not_a_setting"
+                "{shown}: unknown keys nosuchtype, not_a_setting in [defaults] (ignored)."
             )),
             "{out}"
         );
         assert!(
-            out.contains("help: do you need to update to a newer version of minimal?"),
+            out.contains(&format!("help: {NEWER_RELEASE_HELP}")),
             "{out}"
         );
     }
@@ -6286,7 +6152,7 @@ bash = \"true\"
         capture
             .contents()
             .lines()
-            .filter(|line| line.contains("unknown fields in"))
+            .filter(|line| line.contains(": unknown key"))
             .count()
     }
 
@@ -6406,11 +6272,8 @@ bash = \"true\"
             });
             s.spawn(|| {
                 for _ in 0..512 {
-                    // The atomic-replace write means every read observes
-                    // either the old or the new file — never a truncated
-                    // prefix of one, which `std::fs::write` in place can
-                    // produce. A torn write leaves a partial table that
-                    // fails to parse as a whole document.
+                    // Every read sees the old or the new file, never a truncated prefix, which an
+                    // in-place `std::fs::write` can produce.
                     let content = std::fs::read_to_string(&path).unwrap();
                     toml::from_str::<toml::Value>(&content).unwrap_or_else(|e| {
                         panic!("torn read: {e}; content: {content:?}");
@@ -6433,9 +6296,6 @@ bash = \"true\"
         assert!(msg.contains("[upstream]"), "message: {msg}");
     }
 
-    /// A sideload missing `repo`/`dir` is mapped too, and the message
-    /// points at the sideload's table rather than at `[upstream]`. Also
-    /// pins the serde wording the mapping matches on.
     #[test]
     fn sideload_missing_repo_and_dir_names_the_table_and_line() {
         let err = File::from_toml_bytes(indoc! {b"
@@ -6460,9 +6320,6 @@ bash = \"true\"
         assert!(!msg.contains("untagged"), "message: {msg}");
     }
 
-    /// #3971: a file that sets a 0.7 `vars` key and a link table with no
-    /// `repo` or `dir` gets the same mapped error, with its line and table,
-    /// as the same file without the `vars` key.
     #[test]
     fn link_config_error_keeps_its_place_with_a_legacy_vars_key() {
         let control = indoc! {b"
@@ -6515,8 +6372,6 @@ bash = \"true\"
         assert!(msg.contains("line 7"), "{msg}");
     }
 
-    /// A second editor waits while the lock is held, including one that
-    /// names the file through a symlink: both spellings share one lock.
     #[test]
     #[cfg(unix)]
     fn edit_exclusively_waits_for_the_holder_across_spellings() {
@@ -6695,8 +6550,6 @@ bash = \"true\"
         );
     }
 
-    /// The edit was refused as leading out of the workspace, `outside` is
-    /// unchanged, and `link` is still the link it was.
     fn assert_refused_outside(err: &Error, outside: &Path, link: &Path, target: &Path) {
         assert_link_refusal(err, link.parent().unwrap());
         assert_eq!(std::fs::read_to_string(outside).unwrap(), BASE);
@@ -6900,9 +6753,6 @@ bash = \"true\"
     /// Not TOML, so a parse of it would quote it back: a refusal must not.
     const OUTSIDE_SECRET: &str = "outside-secret = = 1\n";
 
-    /// The read was refused as leading out of the workspace (or, where
-    /// every link is refused, as a link), nothing of the file outside is in
-    /// the error, and `link` is still the link it was.
     fn assert_read_refused(err: &Error, link: &Path, target: &Path) {
         assert_link_refusal(err, link.parent().unwrap());
         let shown = format!("{err} {err:?}");
@@ -6939,6 +6789,37 @@ bash = \"true\"
 
         assert_eq!(file.file_path(), Some(&path));
         assert!(matches!(file.layout(), Some(Layout::DotMinimal)));
+    }
+
+    /// inbox#1258: a layer beneath the workspace reads as the graph reads
+    /// it, through the confined read.
+    #[test]
+    fn from_dir_within_for_graph_reads_a_layer_beneath_the_root() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::create_dir_all(root.join("vendor").join("pkgs")).unwrap();
+        let path = root.join("vendor").join("pkgs").join(MFILE_NAME);
+        std::fs::write(&path, READABLE).unwrap();
+
+        let file =
+            File::from_dir_within_for_graph(&root, root.join("vendor").join("pkgs")).unwrap();
+
+        assert_eq!(file.file_path(), Some(&path));
+    }
+
+    /// inbox#1258: a layer directory beneath the workspace that is a link
+    /// out of it is refused, with nothing of the file it leads to.
+    #[test]
+    fn from_dir_within_for_graph_refuses_a_layer_directory_that_links_out() {
+        let (dir, root, _) = workspace_and_outside();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(MFILE_NAME), OUTSIDE_SECRET).unwrap();
+        let link = root.join("pkgs");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+        let err = File::from_dir_within_for_graph(&root, &link).unwrap_err();
+
+        assert_read_refused(&err, &link, &elsewhere);
     }
 
     #[test]
@@ -7074,7 +6955,6 @@ bash = \"true\"
         assert!(matches!(file.layout(), Some(Layout::Root)));
     }
 
-    /// Makes a FIFO at `path`.
     fn mkfifo(path: &Path) {
         let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: `c` is a NUL-terminated string that outlives the call.
@@ -7094,8 +6974,6 @@ bash = \"true\"
         }
     }
 
-    /// The read was refused as not a regular file, naming the file by its
-    /// path under the workspace.
     fn assert_not_regular(text: &str) {
         assert!(
             text.contains("minimal.toml")
@@ -7145,7 +7023,6 @@ bash = \"true\"
         (dir, root, other)
     }
 
-    /// The load reported both layouts, naming the two files.
     fn assert_conflicting_layouts(err: &Error, root: &Path, other: &Path) {
         let Error::ConflictingLayouts(paths) = err else {
             panic!("not a conflict of layouts: {err:?}");
@@ -7441,8 +7318,6 @@ bash = \"true\"
         let state = tempdir().unwrap();
         let lock_dir = state.path().join("mfile-locks");
 
-        // The fallback lock is taken: the edit lands and leaves its lock
-        // file, named by the path's hash, in the state directory.
         with_directory_flock_refused(|| {
             File::edit_exclusively_in::<Error>(Some(&lock_dir), TEST_TIMEOUT, &path, |c| {
                 assert_eq!(c, Some("k = 1\n"));
@@ -7458,8 +7333,6 @@ bash = \"true\"
         assert_eq!(locks.len(), 1, "lock files: {locks:?}");
         assert_eq!(locks[0].extension(), Some(OsStr::new("lock")));
 
-        // And it excludes: while another holder has that lock file, the
-        // edit waits for it and times out without writing.
         let held = std::fs::OpenOptions::new()
             .write(true)
             .open(&locks[0])
@@ -7631,8 +7504,8 @@ bash = \"true\"
         filled
     }
 
-    // BOX-205, BOX-206: the reference pages set variables in `env_vars`
-    // only. Every example parses, or is a schema sketch with placeholders.
+    // The reference pages set variables in `env_vars` only. Every example parses, or is a schema
+    // sketch with placeholders.
     #[test]
     fn reference_doc_examples_use_env_vars() {
         let mut checked = 0;

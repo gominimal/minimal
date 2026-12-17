@@ -1,0 +1,1 @@
+{"schema":"min/v1/error","code":"unspecified","message":"`min box show --network` does not write YAML. Run it with `-o json`, or with no `-o` for text.","hint":"min box show --network writes text, or JSON with -o json"}

@@ -1,27 +1,17 @@
-//! A box address: the id, the name or the `provider/host/name` that a `min
-//! box` verb takes, resolved over every local host (BCLI-002). An address
-//! that names no box fails with exit 4 (BCLI-064). A name that boxes on
-//! more than one host hold fails with exit 2 and lists them, and a host
-//! that does not answer an unqualified lookup fails with exit 7.
+//! Resolves the address a `min box` verb takes over every local host.
 
 use super::*;
 
-/// A box address as the caller wrote it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoxAddress<'a> {
-    /// `provider/host/name`: the box named `name` on that one host. The
-    /// last part can also be an id or the start of one.
     Qualified {
         provider: &'a str,
         host: &'a str,
         name: &'a str,
     },
-    /// An id, the start of an id, or a name, looked up on every host.
     Unqualified(&'a str),
 }
 
-/// Reads `address` as `provider/host/name` when it has three non-empty
-/// parts split by `/`, else as an id or a name.
 pub(crate) fn parse_box_address(address: &str) -> BoxAddress<'_> {
     let mut parts = address.split('/');
     if let (Some(provider), Some(host), Some(name), None) =
@@ -39,112 +29,87 @@ pub(crate) fn parse_box_address(address: &str) -> BoxAddress<'_> {
     BoxAddress::Unqualified(address)
 }
 
-/// What one local host answered when the resolver asked for its boxes.
 #[derive(Debug, Clone)]
 pub(crate) struct HostListing {
-    /// The host that was asked.
     pub host: crate::cmd::list::LocalHost,
-    /// Every box record the host keeps, or why the host did not answer.
     pub boxes: Result<Vec<minimald_rpc::BoxListingEntry>, String>,
 }
 
-/// The box an address resolved to, and the host that keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedBox {
-    /// The host that keeps the box.
     pub host: crate::cmd::list::LocalHost,
-    /// The box's id.
     pub box_id: boxes::SessionId,
+    /// The box's name, as its host lists it, when it has one.
+    pub name: Option<String>,
 }
 
-/// One box that an ambiguous name matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressCandidate {
-    /// The provider that serves the box's host.
     pub provider: String,
-    /// The host that keeps the box.
     pub host: String,
-    /// The box's name as its host keeps it.
     pub name: String,
-    /// The box's state, with how a stopped or exited box ended.
     pub state: String,
-    /// The box's id.
     pub box_id: boxes::SessionId,
 }
 
-/// Why a box address resolved to no single box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxAddressRefusal {
-    /// The name matches boxes on more than one host (BCLI-002). Exit 2.
     Ambiguous {
-        /// The name as the caller wrote it.
         name: String,
-        /// Each box the name matched.
         candidates: Vec<AddressCandidate>,
     },
-    /// The start of an id matches more than one box. Exit 2.
     AmbiguousIdStart {
-        /// The start as the caller wrote it.
         start: String,
-        /// Each box whose id starts with it.
         candidates: Vec<AddressCandidate>,
     },
-    /// A host did not answer while an unqualified address resolved, so no
-    /// box was chosen (BCLI-002). Exit 7.
     Unreachable {
-        /// The address as the caller wrote it.
         address: String,
-        /// Each host that did not answer.
         hosts: Vec<String>,
     },
-    /// No box on any host matches the address (BCLI-064). Exit 4.
     NotFound {
-        /// The address as the caller wrote it.
         address: String,
     },
-    /// The address resolved to a box on a VM that is stopped, so no daemon
-    /// can act on it (NET-058). Exit 4.
+    /// Displays and serializes as [`Self::NotFound`]. Only [`Self::problem`] names the other type.
+    OfOtherType {
+        address: String,
+        wanted: String,
+        found: String,
+        verb: &'static str,
+    },
     OnStoppedVm {
-        /// The box's name, or its id when it has no name.
         name: String,
-        /// The stopped VM that holds the box.
         vm: String,
     },
 }
 
 impl BoxAddressRefusal {
-    /// The exit code the command ends with, from the architecture's
-    /// reserved codes: 2 for a usage error, 4 for not found, 7 for an
-    /// unreachable host.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Ambiguous { .. } | Self::AmbiguousIdStart { .. } => 2,
-            Self::NotFound { .. } | Self::OnStoppedVm { .. } => 4,
+            Self::NotFound { .. } | Self::OfOtherType { .. } | Self::OnStoppedVm { .. } => 4,
             Self::Unreachable { .. } => 7,
         }
     }
 
-    /// The error kind a machine-output run answers with, the `code` of its
-    /// `min/v1/error` object, beside [`Self::exit_code`]: `ambiguous` for exit
-    /// 2, `not_found` for exit 4 and `host_unreachable` for exit 7.
     pub fn code(&self) -> &'static str {
         match self {
             Self::Ambiguous { .. } | Self::AmbiguousIdStart { .. } => "ambiguous",
-            Self::NotFound { .. } | Self::OnStoppedVm { .. } => "not_found",
+            Self::NotFound { .. } | Self::OfOtherType { .. } | Self::OnStoppedVm { .. } => {
+                "not_found"
+            }
             Self::Unreachable { .. } => "host_unreachable",
         }
     }
 
-    /// The next step the error object's `hint` names.
-    /// The hint of [`Self::OnStoppedVm`] is the command that starts the VM,
-    /// with the VM's and the box's names in it, as its message gives it.
+    /// The hint of [`Self::OnStoppedVm`] repeats the command that
+    /// [`crate::cmd::box_on_stopped_vm`] prints.
     pub fn hint(&self) -> std::borrow::Cow<'static, str> {
         use std::borrow::Cow;
         match self {
             Self::Ambiguous { .. } => Cow::Borrowed("Name one box as provider/host/name."),
             Self::AmbiguousIdStart { .. } => Cow::Borrowed("Give more of the id."),
-            Self::NotFound { .. } => {
-                Cow::Borrowed("Run `min box list --all` to see the boxes of every project.")
+            Self::NotFound { .. } | Self::OfOtherType { .. } => {
+                Cow::Borrowed("Run `min ls` to see the boxes of every project.")
             }
             Self::OnStoppedVm { name, vm } => Cow::Owned(format!(
                 "Start it with: min --vm {vm} session attach {name}"
@@ -155,11 +120,44 @@ impl BoxAddressRefusal {
         }
     }
 
-    /// The outcome the command's tracing event records.
+    pub(crate) fn problem(&self) -> Option<crate::human_output::Problem> {
+        if let Self::NotFound { address } = self {
+            return Some(
+                crate::human_output::Problem::new(format!(
+                    "No box named {}.",
+                    crate::human_errors::printable(address)
+                ))
+                .then("min ls", "list the boxes of every project"),
+            );
+        }
+        let Self::OfOtherType {
+            address,
+            wanted,
+            found,
+            verb,
+        } = self
+        else {
+            return None;
+        };
+        let address = crate::human_errors::printable(address);
+        let found = crate::human_errors::printable(found);
+        let action = verb.split_once(' ').map_or(*verb, |(_, action)| action);
+        Some(
+            crate::human_output::Problem::new(format!(
+                "{address} is a {found} box, and min {verb} works only on {wanted} boxes."
+            ))
+            .then(
+                format!("min box {action} {address}"),
+                "works on a box of every type",
+            ),
+        )
+    }
+
     fn outcome(&self) -> &'static str {
         match self {
             Self::Ambiguous { .. } | Self::AmbiguousIdStart { .. } => "ambiguous",
             Self::NotFound { .. } => "not found",
+            Self::OfOtherType { .. } => "of another type",
             Self::OnStoppedVm { .. } => "on a stopped VM",
             Self::Unreachable { .. } => "host unreachable",
         }
@@ -183,7 +181,6 @@ impl std::fmt::Display for BoxAddressRefusal {
             Self::AmbiguousIdStart { start, candidates } => {
                 writeln!(f, "More than one box has an id that starts with `{start}`:")?;
                 for c in candidates {
-                    // A box with no name lists `-` in the name column.
                     let name = if c.name.is_empty() { "-" } else { &c.name };
                     writeln!(
                         f,
@@ -194,8 +191,6 @@ impl std::fmt::Display for BoxAddressRefusal {
                 write!(f, "Give more of the id.")
             }
             Self::Unreachable { address, hosts } => {
-                // A qualified address names its host, so the only next step
-                // is to ask that host again.
                 if let (BoxAddress::Qualified { .. }, [host]) =
                     (parse_box_address(address), hosts.as_slice())
                 {
@@ -222,10 +217,10 @@ impl std::fmt::Display for BoxAddressRefusal {
                     )
                 }
             }
-            Self::NotFound { address } => write!(
+            Self::NotFound { address } | Self::OfOtherType { address, .. } => write!(
                 f,
                 "No box named {address}. \
-                 Run `min box list --all` to see the boxes of every project."
+                 Run `min ls` to see the boxes of every project."
             ),
             Self::OnStoppedVm { name, vm } => f.write_str(&crate::cmd::box_on_stopped_vm(name, vm)),
         }
@@ -234,14 +229,6 @@ impl std::fmt::Display for BoxAddressRefusal {
 
 impl std::error::Error for BoxAddressRefusal {}
 
-/// Resolves `address` over what each local host answered.
-///
-/// A full id resolves to the host that lists it. A name resolves only when
-/// the boxes that have it, in any state, are all on one host: to the
-/// running one there, else the most recent one. Else the
-/// start of an id resolves to the one box whose id starts with it. An
-/// unqualified address that is not a listed full id resolves nothing while
-/// any host does not answer, because the box can be on that host.
 pub(crate) fn resolve_box_address(
     address: &str,
     listings: &[HostListing],
@@ -256,6 +243,13 @@ pub(crate) fn resolve_box_address(
     let resolved = |listing: &HostListing, box_id| ResolvedBox {
         host: listing.host.clone(),
         box_id,
+        name: listing
+            .boxes
+            .as_ref()
+            .ok()
+            .and_then(|boxes| boxes.iter().find(|entry| entry.box_id == box_id))
+            .and_then(|entry| entry.name.clone())
+            .filter(|name| !name.is_empty()),
     };
 
     if let BoxAddress::Qualified {
@@ -289,8 +283,7 @@ pub(crate) fn resolve_box_address(
         };
     }
 
-    // A full id names one box wherever it is, so a host that answered and
-    // lists it is enough.
+    // A full id names one box wherever it is, so a host that lists it is enough.
     let full_id = boxes::SessionId::parse_str(address).ok();
     if let Some(id) = full_id
         && let Some(listing) = listings.iter().find(|l| {
@@ -301,6 +294,7 @@ pub(crate) fn resolve_box_address(
     {
         return Ok(resolved(listing, id));
     }
+    // Any other address resolves nothing while a host is silent, because the box can be there.
     let silent: Vec<String> = listings
         .iter()
         .filter(|l| l.boxes.is_err())
@@ -318,7 +312,6 @@ pub(crate) fn resolve_box_address(
             .filter_map(|l| l.boxes.as_ref().ok().map(|boxes| (l, boxes)))
     };
 
-    // Each host's boxes that hold the name, in any state.
     let named: Vec<(&HostListing, Vec<&minimald_rpc::BoxListingEntry>)> = answered()
         .map(|(l, boxes)| {
             let matches: Vec<_> = boxes.iter().filter(|e| holds_name(e, address)).collect();
@@ -326,8 +319,8 @@ pub(crate) fn resolve_box_address(
         })
         .filter(|(_, matches)| !matches.is_empty())
         .collect();
-    // BCLI-002, BOX-005: a name that boxes on more than one host have, in
-    // any state, chooses none of them, even when one host runs its box.
+    // A name held on more than one host, in any state, chooses none of them, even when one host
+    // runs its box.
     let chosen = match named.as_slice() {
         [one] => Some(one),
         [] => None,
@@ -371,7 +364,6 @@ pub(crate) fn resolve_box_address(
     Err(not_found())
 }
 
-/// The box `entry` on the host of `listing`, as a refusal lists it.
 fn candidate(listing: &HostListing, entry: &minimald_rpc::BoxListingEntry) -> AddressCandidate {
     AddressCandidate {
         provider: listing.host.provider.to_owned(),
@@ -382,19 +374,13 @@ fn candidate(listing: &HostListing, entry: &minimald_rpc::BoxListingEntry) -> Ad
     }
 }
 
-/// What one host's listing holds for an id, a name or the start of an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostMatch {
-    /// One box matches.
     One(boxes::SessionId),
-    /// The start of an id matches more than one box.
     SeveralIdStarts,
-    /// No box matches.
     None,
 }
 
-/// The box `target` names in one host's `listing`: a listed full id, else
-/// the box that holds the name, else the one box whose id starts with it.
 pub(crate) fn match_on_host(listing: &[minimald_rpc::BoxListingEntry], target: &str) -> HostMatch {
     if let Ok(id) = boxes::SessionId::parse_str(target) {
         return if listing.iter().any(|e| e.box_id == id) {
@@ -434,7 +420,6 @@ fn id_start(target: &str) -> String {
     target.replace('-', "").to_ascii_lowercase()
 }
 
-/// Whether the box's id, without dashes, starts with `start`.
 fn id_starts_with(entry: &minimald_rpc::BoxListingEntry, start: &str) -> bool {
     entry
         .box_id
@@ -444,9 +429,7 @@ fn id_starts_with(entry: &minimald_rpc::BoxListingEntry, start: &str) -> bool {
         .starts_with(start)
 }
 
-/// Of the boxes that hold one name, the running one, else the one with the
-/// greatest id. Box ids are UUIDv7, so the greatest id is the latest
-/// creation.
+/// Box ids are UUIDv7, so the greatest id is the latest creation.
 pub(crate) fn newest_named<'a>(
     named: impl Iterator<Item = &'a minimald_rpc::BoxListingEntry>,
 ) -> Option<boxes::SessionId> {
@@ -455,15 +438,6 @@ pub(crate) fn newest_named<'a>(
         .map(|entry| entry.box_id)
 }
 
-/// Resolves `address` over the local hosts for `verb`, and records the
-/// verb, the box id and the outcome. A qualified address asks only its own
-/// host. A version skew on the selected host ends the command, as it does
-/// for `min box list`. A host that does not answer is named in the refusal.
-///
-/// A VM that is not running answers from the box records it keeps on disk,
-/// each box listed as stopped. An address that resolves to one of those
-/// boxes is refused with the VM's name and the command that starts it
-/// (NET-058).
 pub(crate) async fn resolve_box_on_local_hosts(
     global: &GlobalArgs,
     address: &str,
@@ -473,9 +447,6 @@ pub(crate) async fn resolve_box_on_local_hosts(
     resolve_box_on_hosts(hosts, address, verb).await
 }
 
-/// [`resolve_box_on_local_hosts`] over the local `hosts` it read. A VM host
-/// that is not running lists the boxes its VM keeps on disk, and a box
-/// resolved there is refused as on a stopped VM (BCLI-002, NET-058).
 pub(crate) async fn resolve_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     address: &str,
@@ -484,13 +455,7 @@ pub(crate) async fn resolve_box_on_hosts(
     resolve_box_over(hosts, address, None, verb).await
 }
 
-/// Resolves `address` over `hosts`. With `box_type`, a type noun, a running
-/// host's records that the noun does not cover are dropped first, so a type
-/// noun never reaches a box of another type. A noun covers its own type and
-/// the types built on it (BCLI-030). A host that is not running, and that a
-/// VM serves, lists the boxes its VM keeps on disk (NET-152). Those records
-/// carry no type, so every type noun sees them. A box resolved there is
-/// refused as on a stopped VM (NET-058).
+/// Records of a stopped VM carry no type, so every type noun sees them.
 pub(crate) async fn resolve_box_over(
     mut hosts: Vec<crate::cmd::list::LocalHost>,
     address: &str,
@@ -500,49 +465,40 @@ pub(crate) async fn resolve_box_over(
     if let BoxAddress::Qualified { provider, host, .. } = parse_box_address(address) {
         hosts.retain(|h| h.provider == provider && h.host == host);
     }
-    let mut listings = Vec::with_capacity(hosts.len());
-    // The stopped VMs' hosts, each with the VM's name.
-    let mut stopped: Vec<(String, String)> = Vec::new();
-    for host in hosts {
-        let read = read_host(&host).await.inspect_err(|err| {
-            tracing::info!(verb, outcome = "error", host = %host.host, "{err:#}");
-        })?;
-        let boxes = match read {
-            HostRead::Answered(boxes) => boxes.map(|records| match box_type {
-                Some(box_type) => records
-                    .into_iter()
-                    .filter(|entry| entry.is_of_type_noun(box_type))
-                    .collect(),
-                None => records,
-            }),
-            HostRead::NotRunning => match stopped_vm_of(&host) {
-                Some(vm) => {
-                    stopped.push((host.host.clone(), vm.vm.clone()));
-                    Ok(stopped_vm_entries(&vm))
+    let (listings, every_type, stopped) = host_listings(hosts, box_type, verb).await?;
+    let resolution = resolve_box_address(address, &listings)
+        .map_err(|refusal| match (refusal, box_type) {
+            (BoxAddressRefusal::NotFound { address }, Some(wanted)) => {
+                match other_type_at(&address, &every_type) {
+                    Some(found) => BoxAddressRefusal::OfOtherType {
+                        address,
+                        wanted: wanted.to_owned(),
+                        found,
+                        verb,
+                    },
+                    None => BoxAddressRefusal::NotFound { address },
                 }
-                None => Ok(Vec::new()),
-            },
-        };
-        listings.push(HostListing { host, boxes });
-    }
-    let resolution = resolve_box_address(address, &listings).and_then(|resolved| {
-        let Some((_, vm)) = stopped.iter().find(|(host, _)| *host == resolved.host.host) else {
-            return Ok(resolved);
-        };
-        let name = listings
-            .iter()
-            .filter(|l| l.host.host == resolved.host.host)
-            .filter_map(|l| l.boxes.as_ref().ok())
-            .flatten()
-            .find(|e| e.box_id == resolved.box_id)
-            .and_then(|e| e.name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| resolved.box_id.to_string());
-        Err(BoxAddressRefusal::OnStoppedVm {
-            name,
-            vm: vm.clone(),
+            }
+            (refusal, _) => refusal,
         })
-    });
+        .and_then(|resolved| {
+            let Some((_, vm)) = stopped.iter().find(|(host, _)| *host == resolved.host.host) else {
+                return Ok(resolved);
+            };
+            let name = listings
+                .iter()
+                .filter(|l| l.host.host == resolved.host.host)
+                .filter_map(|l| l.boxes.as_ref().ok())
+                .flatten()
+                .find(|e| e.box_id == resolved.box_id)
+                .and_then(|e| e.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| resolved.box_id.to_string());
+            Err(BoxAddressRefusal::OnStoppedVm {
+                name,
+                vm: vm.clone(),
+            })
+        });
     match resolution {
         Ok(resolved) => {
             tracing::info!(
@@ -565,9 +521,91 @@ pub(crate) async fn resolve_box_over(
     }
 }
 
-/// The VM that serves `host`, when a VM does: its name and its socket. The
-/// default VM's socket sits in the host dir under `providers`. A named VM's
-/// socket sits one level deeper, in a dir that carries the VM's name.
+pub(crate) fn other_type_at(address: &str, listings: &[HostListing]) -> Option<String> {
+    let resolved = resolve_box_address(address, listings).ok()?;
+    listings
+        .iter()
+        .filter(|l| l.host.host == resolved.host.host)
+        .filter_map(|l| l.boxes.as_ref().ok())
+        .flatten()
+        .find(|e| e.box_id == resolved.box_id)
+        .and_then(|e| e.box_type.clone().or_else(|| e.type_root.clone()))
+}
+
+async fn host_listings(
+    hosts: Vec<crate::cmd::list::LocalHost>,
+    box_type: Option<&str>,
+    verb: &'static str,
+) -> Result<(Vec<HostListing>, Vec<HostListing>, Vec<(String, String)>), anyhow::Error> {
+    let mut listings = Vec::with_capacity(hosts.len());
+    let mut every_type = Vec::new();
+    let mut stopped: Vec<(String, String)> = Vec::new();
+    for host in hosts {
+        let read = read_host(&host).await.inspect_err(|err| {
+            tracing::info!(verb, outcome = "error", host = %host.host, "{err:#}");
+        })?;
+        if let (Some(_), HostRead::Answered(Ok(records))) = (box_type, &read) {
+            every_type.push(HostListing {
+                host: host.clone(),
+                boxes: Ok(records.clone()),
+            });
+        }
+        let boxes = match read {
+            HostRead::Answered(boxes) => boxes.map(|records| match box_type {
+                Some(box_type) => records
+                    .into_iter()
+                    .filter(|entry| entry.is_of_type_noun(box_type))
+                    .collect(),
+                None => records,
+            }),
+            HostRead::NotRunning => match stopped_vm_of(&host) {
+                Some(vm) => {
+                    stopped.push((host.host.clone(), vm.vm.clone()));
+                    Ok(stopped_vm_entries(&vm))
+                }
+                None => Ok(Vec::new()),
+            },
+        };
+        listings.push(HostListing { host, boxes });
+    }
+    Ok((listings, every_type, stopped))
+}
+
+/// Whether a bare `name` can reach a box other than `id` over every local host. A host that did not
+/// answer, or a read that fails, counts as yes, because its boxes are unknown.
+pub(crate) async fn name_reaches_another_box_on_local_hosts(
+    global: &GlobalArgs,
+    id: boxes::SessionId,
+    name: &str,
+) -> bool {
+    let listings = match crate::cmd::list::local_hosts(global) {
+        Ok(hosts) => host_listings(hosts, None, "box show").await,
+        Err(error) => Err(error),
+    };
+    match listings {
+        Ok((listings, _, _)) => name_reaches_another_box(&listings, id, name),
+        Err(error) => {
+            tracing::debug!(box_id = %id, "the hosts were not listed: {error:#}");
+            true
+        }
+    }
+}
+
+pub(crate) fn name_reaches_another_box(
+    listings: &[HostListing],
+    id: boxes::SessionId,
+    name: &str,
+) -> bool {
+    listings.iter().any(|listing| match &listing.boxes {
+        Ok(boxes) => boxes
+            .iter()
+            .any(|entry| entry.box_id != id && holds_name(entry, name)),
+        Err(_) => true,
+    })
+}
+
+/// The default VM's socket sits in the host dir under `providers`. A named VM's socket sits one
+/// level deeper, in a dir that carries the VM's name.
 fn stopped_vm_of(host: &crate::cmd::list::LocalHost) -> Option<client::VmSocket> {
     if host.provider != crate::cmd::list::LOCAL_MINVMD_PROVIDER {
         return None;
@@ -585,11 +623,8 @@ fn stopped_vm_of(host: &crate::cmd::list::LocalHost) -> Option<client::VmSocket>
     })
 }
 
-/// Every box record one host keeps. The selected host is reached with the
-/// retry window and its build checked. A version skew there is the outer
-/// error. A connect or listing failure on any host is the inner error, so
-/// the resolver names that host. Another host is probed, and gives no
-/// records when it is not running.
+/// A version skew on the selected host is the outer error. A connect or listing failure on any host
+/// is the inner error, so the resolver names that host.
 pub(crate) async fn read_host_boxes(
     host: &crate::cmd::list::LocalHost,
 ) -> Result<Result<Vec<minimald_rpc::BoxListingEntry>, String>, anyhow::Error> {
@@ -599,16 +634,25 @@ pub(crate) async fn read_host_boxes(
     })
 }
 
-/// What [`read_host`] read from one host.
+/// Reads only from a daemon that is already running: no daemon is started and no box resumed, and
+/// the read waits no longer than a probe.
+pub(crate) async fn probe_host_boxes(
+    host: &crate::cmd::list::LocalHost,
+) -> Option<Vec<minimald_rpc::BoxListingEntry>> {
+    tokio::time::timeout(client::PROBE_TIMEOUT, async {
+        let mut client = client::Client::probe(&host.sock).await.ok()?;
+        list_box_records(&mut client, None).await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 enum HostRead {
-    /// The host's box records, or why the host did not answer.
     Answered(Result<Vec<minimald_rpc::BoxListingEntry>, String>),
-    /// No daemon serves a host this process did not select.
     NotRunning,
 }
 
-/// [`read_host_boxes`], with a host that is not running kept apart from a
-/// host that answered with no records.
 async fn read_host(host: &crate::cmd::list::LocalHost) -> Result<HostRead, anyhow::Error> {
     if host.selected {
         let mut client = match connect_box_host(host).await {
@@ -648,8 +692,6 @@ async fn read_host(host: &crate::cmd::list::LocalHost) -> Result<HostRead, anyho
     }))
 }
 
-/// The boxes a stopped VM keeps in its persisted records (NET-152), each as
-/// a `stopped` entry with its name and id and nothing a daemon would add.
 fn stopped_vm_entries(vm: &client::VmSocket) -> Vec<minimald_rpc::BoxListingEntry> {
     crate::attach::stopped_vm_boxes(vm)
         .into_iter()
@@ -678,16 +720,11 @@ fn stopped_vm_entries(vm: &client::VmSocket) -> Vec<minimald_rpc::BoxListingEntr
         .collect()
 }
 
-/// Why the selected host gave no client.
 pub(crate) enum BoxHostConnect {
-    /// The daemon did not connect.
     Unreachable(anyhow::Error),
-    /// The daemon connected, and its build is outside the supported window.
     Skew(anyhow::Error),
 }
 
-/// A client on the daemon of `host`: the selected host with the retry
-/// window and its build checked, another host probed.
 pub(crate) async fn box_host_client(
     host: &crate::cmd::list::LocalHost,
 ) -> Result<client::Client, anyhow::Error> {
@@ -700,7 +737,6 @@ pub(crate) async fn box_host_client(
     }
     match probe_other_host(host).await? {
         Some(client) => Ok(client),
-        // BCLI-034: a stopped host exits 7, provider or host unreachable.
         None => Err(client::box_registration::HostUnreachable::error(format!(
             "Host {} is not running.",
             host.host
@@ -708,10 +744,8 @@ pub(crate) async fn box_host_client(
     }
 }
 
-/// A client on the daemon of `host` for a verb that changes a box, such as
-/// `min box stop` and `min box rm`. Every host has its build checked, not
-/// only the selected host, so a daemon outside the supported window gets no
-/// change.
+/// Every host has its build checked, not only the selected host, so a daemon outside the supported
+/// window gets no change.
 pub(crate) async fn gated_box_host_client(
     host: &crate::cmd::list::LocalHost,
 ) -> Result<client::Client, anyhow::Error> {
@@ -722,9 +756,6 @@ pub(crate) async fn gated_box_host_client(
     Ok(client)
 }
 
-/// A client on the selected host's daemon, gated as `min box list` gates
-/// the selected host: connect with the retry window, then assert the
-/// daemon's build.
 async fn connect_box_host(
     host: &crate::cmd::list::LocalHost,
 ) -> Result<client::Client, BoxHostConnect> {
@@ -738,9 +769,6 @@ async fn connect_box_host(
     Ok(client)
 }
 
-/// A client on a host this process did not select, probed ungated as
-/// `min box list` probes its other hosts. A host that is not running gives
-/// no client.
 async fn probe_other_host(
     host: &crate::cmd::list::LocalHost,
 ) -> Result<Option<client::Client>, anyhow::Error> {

@@ -1,12 +1,10 @@
-//! Progress events for materializing a declared output, shared by the
-//! operation itself and the image writer it drives.
+//! Progress events for materializing a declared output.
 
 use std::borrow::Cow;
 
 use futures::channel::mpsc::UnboundedSender;
 
-/// Progress emitted while an artifact is assembled. [`crate::Materialize`]
-/// never prints; every consumer renders these itself.
+/// Progress emitted while an artifact is assembled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaterializeEvent {
     /// Assembly of the named output began, from these top-level packages.
@@ -34,8 +32,7 @@ pub enum MaterializeEvent {
 }
 
 impl MaterializeEvent {
-    /// This event as one human-readable log line. Shared so every transport
-    /// reports a materialize identically.
+    /// This event as one human-readable log line.
     pub fn render(&self) -> String {
         fn layer(package: &str, subset: bool) -> Cow<'_, str> {
             match subset {
@@ -73,8 +70,7 @@ impl MaterializeEvent {
     }
 }
 
-/// Best-effort progress reporting; a hung-up receiver must never fail the
-/// artifact.
+/// A hung-up receiver must never fail the artifact.
 #[derive(Clone)]
 pub(crate) struct Emitter(Option<UnboundedSender<MaterializeEvent>>);
 

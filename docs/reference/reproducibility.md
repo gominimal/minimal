@@ -6,11 +6,11 @@ description: "How to make Minimal package builds byte-reproducible: the environm
 # Build reproducibility
 
 Two builds of the same [build spec](./build-specs.md) from the same source must produce
-**byte-identical** output. Minimal's artifact cache is content-addressed: a package is
-identified by the hash of its inputs, and the artifacts stored under that key are reused
-everywhere the same key is resolved. A build that embeds a timestamp, a build path, or a
+byte-identical output. Minimal's artifact cache is content-addressed: the hash of a
+package's inputs identifies it, and every machine that resolves that hash reuses the
+artifact stored under it. A build that embeds a timestamp, a build path, or a
 random ID produces a different artifact each time it runs, which makes the cached result
-unverifiable — you can no longer confirm that what you fetched is what the spec describes.
+unverifiable. You cannot confirm that what you fetched is what the spec describes.
 
 Minimal makes the *environment* reproducible for you. Making the *compiler output*
 reproducible is the build script's responsibility, and it is toolchain-specific.
@@ -20,7 +20,7 @@ For background and the full taxonomy of non-determinism in software builds, see
 
 ## What the sandbox already provides
 
-Package builds run in a hermetic, isolated [sandbox](../concepts/sandboxing.md) so the
+Package builds run in a hermetic, isolated [sandbox](../concepts/supply-chain-and-sandboxing.md#how-a-box-is-isolated) so the
 machine running the build cannot leak into its result. The sandbox gives a build network
 access only when the package or one of its dependencies declares `needs.dns` or
 `needs.internet`, as [build boxes](./build-specs.md#build-boxes) describes. What such a
@@ -67,14 +67,14 @@ export ARFLAGS=Drc
 Note the `${CFLAGS:-}` form: these determinism flags must be *added* to whatever
 optimisation flags the package already sets, not substituted for them.
 
-If you are building a package that ships its own `ar`/`ranlib` — binutils, or a
-cross-binutils — also pass `--enable-deterministic-archives` to `./configure`, which makes
+If you build a package that ships its own `ar` and `ranlib`, such as binutils or a
+cross-binutils, also pass `--enable-deterministic-archives` to `./configure`, which makes
 the tools it installs default to deterministic archives. It is a binutils configure
 option, not general autotools determinism advice: other packages ignore it with an
 `unrecognized options` warning, so `ARFLAGS=Drc` above is what actually does the work for
 them.
 
-With autotools, delete libtool archives after install — they embed absolute paths:
+With autotools, delete the libtool archives after install, because they embed absolute paths:
 
 ```bash
 find "$OUTPUT_DIR" -name '*.la' -delete
@@ -91,7 +91,7 @@ go build -trimpath -buildvcs=false -ldflags "-buildid=" -o "$OUTPUT_DIR/usr/bin/
 
 Set all three unconditionally. Go's default is `-buildvcs=auto`, which stamps commit
 metadata whenever the main package, its module, and the working directory sit in the same
-repository — and Go searches parent directories for that repository root, so it is not
+repository. Go searches parent directories for that repository root, so it is not
 enough to observe that the extracted source tree has no `.git` of its own. Passing
 `-buildvcs=false` removes the question. Setting it once for the whole script works too:
 
@@ -107,7 +107,7 @@ Remap both the build directory and the cargo registry path:
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$(pwd)=/builddir --remap-path-prefix=$HOME/.cargo=/cargo"
 ```
 
-As with the C flags above, append rather than overwrite — a package that needs
+As with the C flags above, append rather than overwrite. A package that needs
 `-C linker=gcc` still needs it after this line.
 
 If two builds still differ in `.text` or `.rodata`, the remaining variation is usually
@@ -126,7 +126,7 @@ as well:
 export CONST_RANDOM_SEED=0
 ```
 
-This is that crate's own variable, not a `rustc` or Cargo setting — setting it does
+This is that crate's own variable, not a `rustc` or Cargo setting. Setting it does
 nothing for a dependency tree that does not use `const-random`.
 
 ### Linux kernel
@@ -141,18 +141,18 @@ export KBUILD_BUILD_HOST=minimal
 
 Those three cover the timestamp, user and host only. Two further inputs bite in practice:
 
-- **Build paths.** An out-of-tree build can put absolute filenames in the debug info.
+- An out-of-tree build can put absolute file names in the debug info.
   Remap them in the assembler flags as well as the compiler flags, so `.S` files are
   covered alongside `.c`:
   `export KCFLAGS="-fdebug-prefix-map=$(pwd)=/builddir"` and the same value in `KAFLAGS`.
-- **Module signing.** With `CONFIG_MODULE_SIG_ALL` enabled, Kbuild generates a fresh
+- With `CONFIG_MODULE_SIG_ALL` enabled, Kbuild generates a fresh
   temporary key per build, so every module signature differs. The simplest fix is to
   disable it; signing reproducibly means treating a persistent key as a source input and
   attaching detached signatures in a second pass.
 
-The kernel documents its own remaining cases — `CONFIG_RANDSTRUCT`'s seed, `CONFIG_IKHEADERS`
-timestamps, and the module-signing workflow above — in
-[Reproducible builds](https://docs.kernel.org/kbuild/reproducible-builds.html).
+The kernel documents its own remaining cases in
+[Reproducible builds](https://docs.kernel.org/kbuild/reproducible-builds.html): the seed of
+`CONFIG_RANDSTRUCT`, the timestamps of `CONFIG_IKHEADERS` and the module-signing workflow above.
 
 ### Builds that stamp their own wall-clock time
 
@@ -198,12 +198,12 @@ When they differ, the diff names the cause. Common signatures and their fixes:
 
 `mip check`'s build-script audit flags plain `tar -xf` and directs you to `tar -xof`. Note
 what that fixes and what it does not: `-o` is `--no-same-owner`, so it only settles
-ownership. Extraction still restores each member's recorded mtime — which is itself fine,
+ownership. Extraction still restores each member's recorded mtime. That is fine,
 because those timestamps are fixed by the archive's content. Wall-clock mtimes come from
 build steps that write files, which is why the two rows above have different fixes.
 
 ## See also
 
-- [Build specs](./build-specs.md) — the schema a package is declared with.
-- [Packages](../concepts/packages.md) — how built artifacts are cached and reused.
-- [`mip check`](./cli-mip.md#check) — runs the build-script audit described here.
+- [Build specs](./build-specs.md) gives the schema of a package.
+- [Packages](../concepts/supply-chain-and-sandboxing.md#packages) explains how Minimal caches and reuses built artifacts.
+- [`mip check`](./cli-mip.md#check) runs the build-script audit that this page describes.

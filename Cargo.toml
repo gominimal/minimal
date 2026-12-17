@@ -59,7 +59,8 @@ package.rust-version = "1.95"
 # project is 0.x a breaking change is a minor, never a major
 # (scripts/next-version.sh). `scripts/next-version.sh --check` (the
 # workspace `package_version` test, `just check-version`) fails the PR that
-# leaves it stale or not strictly greater than the newest v* tag.
+# leaves it stale or not strictly greater than the newest v* tag on its own X.Y
+# line.
 package.version = "0.9.0"
 
 # Workspace lint policy. A crate opts in with `[lints] workspace = true`.

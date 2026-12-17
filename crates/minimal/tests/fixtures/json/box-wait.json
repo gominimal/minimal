@@ -1,0 +1,1 @@
+{"schema":"min/v1/wait","boxes":[{"box_id":"0199f000-0000-7000-8000-000000000001","name":"web","state":"exited","reason":"exit","exit_code":3,"signal":null,"code":3},{"box_id":"0199f000-0000-7000-8000-000000000001","name":"web","state":"stopped","reason":"stopped","exit_code":null,"signal":15,"code":143}]}

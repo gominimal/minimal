@@ -1,39 +1,11 @@
-//! The Box Spec projection and its digest (BOX-071).
+//! The Box Spec projection record of an expanded spec, and its digest.
 //!
-//! The projection is the Gatehouse §6.3.2 record of an expanded spec: the
-//! fields a verifier checks a box against, under §6.3.2's field names. The
-//! client and the daemon both build it from the spec, and both digest it.
-//! The daemon stores its own digest beside the client's in the box's
-//! record.
-//!
-//! The record holds exactly these fields:
-//!
-//! | field | from the spec |
-//! |---|---|
-//! | `v` | [`PROJECTION_VERSION`] |
-//! | `type.name`, `type.source`, `type.root` | the box's type ([`TypeFacts`]) |
-//! | `type.registry` | only when `type.source` is `org` |
-//! | `network.mode` | `network.mode` |
-//! | `network.egress_dns` | `network.egress.allow_dns_hosts` |
-//! | `network.egress_subnets` | `network.egress.allow_subnets` |
-//! | `network.egress_deny_subnets` | `network.egress.deny_subnets` |
-//! | `network.ingress_ports` | `network.ingress` |
-//! | `network.quic443` | `network.quic443`, `auto` when omitted |
-//! | `bep.steering` | `network.bep.steering`, `dns` when omitted |
-//! | `registry_pinned`, `registry_commit` | `upstream.commit` |
-//! | `loadout_mode` | `loadout_mode` or `box.loadout_mode` |
-//! | `pty_enabled` | `pty_enabled` or `io.pty_enabled` |
-//! | `lifetime` | `lifetime` or `box.lifetime` |
-//! | `nesting` | the `[nesting]` bounds |
-//! | `secret_grants` | `[secrets]`, each `github:*` grant with its `mode` |
-//! | `trusted_cas` | `trusted_cas`, each `pem` once, by the SHA-256 of its DER |
-//!
-//! `network.egress.allow_protocols` is in no field: the node enforces it
-//! unprojected. Every other key of the spec is outside the record, so a
-//! change to it leaves the digest as it was.
-//!
-//! The digest is SHA-256 over the record's RFC 8785 (JCS) bytes, encoded
-//! as base64url with no padding.
+//! The record holds the fields a Gatehouse verifier checks a box against, under the verifier's
+//! field names, so a renamed field makes its digest differ and the check fail.
+//! The client and the daemon both build the record from the spec and digest it. The digest is
+//! SHA-256 over the record's RFC 8785 (JCS) bytes, encoded as base64url with no padding.
+//! `network.egress.allow_protocols` is in no field, because the node enforces it unprojected. Any
+//! key outside the record leaves the digest as it was.
 
 use std::collections::BTreeMap;
 
@@ -98,22 +70,21 @@ impl TypeFacts {
         }
     }
 
-    /// The facts that `spec` itself states: the type is `box.type`, else
-    /// `default_type`. This is the rule that the daemon's admission check
-    /// reads, so the digest names the type that admission checked. A built-in
-    /// type is its own root. A project type takes its root from
-    /// `type.root`.
+    /// The facts that `spec` itself states: the type is `box.type`, else the built-in type `box`,
+    /// which an entry that sets no type has. The daemon's admission check reads the same rule, so the
+    /// digest names the type it checked. A built-in type is its own root. A project type takes its
+    /// root from `type.root`.
     ///
     /// `None` when the type is not a built-in and the spec names no
     /// built-in `type.root`, or when a built-in type names another root.
     #[must_use]
-    pub fn of_spec(spec: &toml::Table, default_type: &str) -> Option<Self> {
+    pub fn of_spec(spec: &toml::Table) -> Option<Self> {
         let name = spec
             .get("box")
             .and_then(toml::Value::as_table)
             .and_then(|b| b.get("type"))
             .and_then(toml::Value::as_str)
-            .unwrap_or(default_type)
+            .unwrap_or(boxes::UNTYPED_BOX_TYPE)
             .to_owned();
         let stated_root = spec
             .get("type")
@@ -138,8 +109,8 @@ impl TypeFacts {
 
 /// The `github_token_mode` of the built-in type `root`: `user` for
 /// `session`, `agent` and `task`, and `installation` for `service`,
-/// `build` and `container-build`. `None` for a name that is not a
-/// built-in type.
+/// `build` and `container-build`. `None` for `box`, which supplies no
+/// defaults, and for a name that is not a built-in type.
 #[must_use]
 pub fn builtin_token_mode(root: &str) -> Option<&'static str> {
     match root {
@@ -156,7 +127,7 @@ pub const DEFAULT_QUIC443: &str = "auto";
 pub const DEFAULT_STEERING: &str = "dns";
 
 /// Whether a `[secrets]` entry asks for a `github:` scope.
-fn is_github_grant(grant: &toml::Table) -> bool {
+pub(crate) fn is_github_grant(grant: &toml::Table) -> bool {
     grant
         .get("scopes")
         .and_then(toml::Value::as_array)
@@ -177,7 +148,7 @@ fn token_mode<'a>(spec: &'a toml::Table, root: &str) -> Option<&'a str> {
 }
 
 /// Fills the values that an omitted key means, so the digest binds the
-/// effective values (BOX-071): each `github:*` grant of `[secrets]` with
+/// effective values: each `github:*` grant of `[secrets]` with
 /// no `mode` takes the token mode of the type, whose built-in root is
 /// `root`, and an omitted `network.quic443` and `network.bep.steering`
 /// take [`DEFAULT_QUIC443`] and [`DEFAULT_STEERING`]. A value the spec
@@ -322,10 +293,10 @@ fn write_jcs_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// The §6.3.2 projection of one expanded spec.
+/// The projection of one expanded spec.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Projection {
-    /// The record, a JSON object of exactly the §6.3.2 fields.
+    /// The record, a JSON object of exactly the projected fields.
     pub record: Json,
 }
 
@@ -371,10 +342,9 @@ fn list_at(spec: &toml::Table, path: &[&str]) -> Json {
     }
 }
 
-/// The ports `network.ingress` admits, each its port number in the box,
-/// in the spec's order (§6.3.2 `"ingress_ports": [8080]`). It reads the
-/// `box.toml` list of `{ proto, port }` and the `port_mappings` of a v0
-/// spec, whose port in the box is `internal_port`.
+/// The ports `network.ingress` admits, each its port number in the box, in the spec's order. It
+/// reads the `box.toml` list of `{ proto, port }` and the `port_mappings` of a v0 spec, whose port
+/// in the box is `internal_port`.
 fn ingress_ports(spec: &toml::Table) -> Json {
     let port = |item: &toml::Table, key: &str| item.get(key).map_or(Json::Null, Json::of_toml);
     let ports = match at(spec, &["network", "ingress"]) {
@@ -396,8 +366,7 @@ fn ingress_ports(spec: &toml::Table) -> Json {
     Json::List(ports)
 }
 
-/// The `[nesting]` bounds that §6.3.2 projects. Any other key of the
-/// table is not in the record.
+/// The `[nesting]` bounds the record holds. Any other key of the table is not in it.
 const NESTING_BOUNDS: [&str; 5] = [
     "allowed",
     "max_depth",
@@ -423,7 +392,7 @@ fn nesting(spec: &toml::Table) -> Json {
 }
 
 /// The grants of `[secrets]`, one object for each entry in name order,
-/// each built from the §6.3.2 key set of its kind, never from the entry's
+/// each built from the key set of its kind, never from the entry's
 /// own keys. The entry's name is `env`. A `source = "store"` reference
 /// carries `env`, `source`, `store`, `id`, `authorities` (a list of
 /// `host` or `host:port`) and `inject`, as expansion wrote them. Every other grant
@@ -510,25 +479,22 @@ impl std::fmt::Display for SpecDigestError {
 impl std::error::Error for SpecDigestError {}
 
 /// The projection digest of a spec as it arrived, read from any serde
-/// form, such as the JSON of a create request (BOX-071). A `null` reads
+/// form, such as the JSON of a create request. A `null` reads
 /// as an absent key, as an absent value is what a JSON writer leaves as
 /// `null`. The type is the spec's own, as [`TypeFacts::of_spec`] reads
-/// it, with `default_type` for a spec that names none.
+/// it.
 ///
 /// # Errors
 ///
 /// [`SpecDigestError`] when the spec is not a table of TOML values, or
 /// does not name its type's built-in root.
-pub fn spec_digest<'de, D: serde::Deserializer<'de>>(
-    spec: D,
-    default_type: &str,
-) -> Result<String, SpecDigestError> {
+pub fn spec_digest<'de, D: serde::Deserializer<'de>>(spec: D) -> Result<String, SpecDigestError> {
     let loose = <Loose as serde::Deserialize>::deserialize(spec)
         .map_err(|e| SpecDigestError::NotATable(e.to_string()))?;
     let Some(toml::Value::Table(table)) = loose.into_toml() else {
         return Err(SpecDigestError::NotATable("it is not an object".to_owned()));
     };
-    let facts = TypeFacts::of_spec(&table, default_type).ok_or(SpecDigestError::NoRoot)?;
+    let facts = TypeFacts::of_spec(&table).ok_or(SpecDigestError::NoRoot)?;
     Ok(project(&table, &facts).digest())
 }
 
@@ -628,8 +594,7 @@ impl<'de> serde::Deserialize<'de> for Loose {
     }
 }
 
-/// Builds the §6.3.2 projection of `spec`, a box of the type `facts`
-/// names (BOX-071).
+/// Builds the projection of `spec`, a box of the type `facts` names.
 ///
 /// The values that an omitted key means are filled first, as
 /// [`fill_effective`] does, so a spec that expansion filled and one that
@@ -716,7 +681,7 @@ mod tests {
     }
 
     fn session() -> TypeFacts {
-        TypeFacts::of_spec(&toml::Table::new(), "session").expect("session is built in")
+        TypeFacts::of_spec(&table("[box]\ntype = \"session\"\n")).expect("session is built in")
     }
 
     /// A spec that sets every source of the record, and keys outside it.
@@ -769,9 +734,6 @@ mod tests {
         }
     }
 
-    // `trusted_cas` projects each certificate once, ordered by the SHA-256
-    // of its DER, whatever the spec's order; an empty list when the spec
-    // has none. `infrastructure_cas` is outside the record.
     #[test]
     fn trusted_cas_project_sorted_by_der_digest_and_deduped() {
         use crate::trusted_ca::{canonical_pem, test_certs::root};
@@ -815,10 +777,6 @@ mod tests {
         assert_ne!(none.digest(), one.digest());
     }
 
-    // BOX-071: the record is exactly the §6.3.2 field set, under its
-    // names, with the nested egress keys mapped onto them, and
-    // `allow_protocols` in no field. The digest is base64url SHA-256 over
-    // the JCS bytes.
     #[test]
     fn projection_is_the_6_3_2_field_set() {
         let p = project(&table(FULL), &session());
@@ -893,13 +851,11 @@ mod tests {
         );
         assert_eq!(p.digest().len(), 43);
 
-        // Each admitted port is its number.
         assert_eq!(
             n.get("ingress_ports"),
             Some(&Json::List(vec![Json::Int(8080)]))
         );
 
-        // Each grant is the §6.3.2 key set of its kind, its name as `env`.
         let Some(Json::List(grants)) = r.get("secret_grants") else {
             panic!("secret_grants is a list: {r:?}");
         };
@@ -918,7 +874,6 @@ mod tests {
             grants[1].get("authorities"),
             Some(&Json::List(vec![s("registry.npmjs.org")]))
         );
-        // A key the entry sets outside its kind's set is not projected.
         let mut extra = table(FULL);
         extra["secrets"]["GH"]
             .as_table_mut()
@@ -926,8 +881,6 @@ mod tests {
             .insert("note".to_owned(), toml::Value::String("x".to_owned()));
         assert_eq!(project(&extra, &session()).digest(), p.digest());
 
-        // `nesting` is exactly the five bounds. Another key of `[nesting]`
-        // leaves the digest unchanged.
         let mut bounds = names(r.get("nesting").unwrap());
         bounds.sort_unstable();
         assert_eq!(
@@ -952,7 +905,6 @@ mod tests {
             .insert("comment".to_owned(), toml::Value::String("x".to_owned()));
         assert_eq!(project(&extra, &session()).digest(), p.digest());
 
-        // A v0 spec states its ingress as the policy's port mappings.
         let v0 = table(
             "[network.ingress]\nport_mappings = [{ external_port = 9000, \
              internal_port = 8080, proto = \"tcp\" }]\n",
@@ -963,7 +915,6 @@ mod tests {
             n.get("ingress_ports")
         );
 
-        // An org type carries its registry.
         let org = TypeFacts {
             name: "ci".to_owned(),
             source: TypeSource::Org,
@@ -991,25 +942,22 @@ mod tests {
 
     #[test]
     fn type_facts_of_spec_reads_box_type_and_root() {
-        let t = TypeFacts::of_spec(&table("[box]\ntype = \"task\"\n"), "session").unwrap();
+        let t = TypeFacts::of_spec(&table("[box]\ntype = \"task\"\n")).unwrap();
         assert_eq!((t.name.as_str(), t.root.as_str()), ("task", "task"));
         assert_eq!(t.source, TypeSource::Builtin);
-        let p = TypeFacts::of_spec(
-            &table("[box]\ntype = \"ci\"\n[type]\nroot = \"task\"\n"),
-            "session",
-        )
-        .unwrap();
+        let p =
+            TypeFacts::of_spec(&table("[box]\ntype = \"ci\"\n[type]\nroot = \"task\"\n")).unwrap();
         assert_eq!((p.source, p.root.as_str()), (TypeSource::Project, "task"));
-        assert!(TypeFacts::of_spec(&table("[box]\ntype = \"ci\"\n"), "session").is_none());
+        assert!(TypeFacts::of_spec(&table("[box]\ntype = \"ci\"\n")).is_none());
         // A flat `type` string is not the box's type: admission reads
         // only `box.type`, so the digest does too.
-        let flat = TypeFacts::of_spec(&table("type = \"task\"\n"), "session").unwrap();
-        assert_eq!(flat.name, "session");
+        // A spec that names no type has the built-in type `box`.
+        let flat = TypeFacts::of_spec(&table("type = \"task\"\n")).unwrap();
+        assert_eq!((flat.name.as_str(), flat.root.as_str()), ("box", "box"));
         assert!(
-            TypeFacts::of_spec(
-                &table("[box]\ntype = \"task\"\n[type]\nroot = \"session\"\n"),
-                "s"
-            )
+            TypeFacts::of_spec(&table(
+                "[box]\ntype = \"task\"\n[type]\nroot = \"session\"\n"
+            ))
             .is_none()
         );
     }
@@ -1047,7 +995,6 @@ mod tests {
                 .unwrap();
         }
         let value = toml::Value::String(word.to_owned());
-        // A CA list's item is a table with its `pem`.
         let value = if matches!(*last, "trusted_cas" | "infrastructure_cas") {
             toml::Value::Table(toml::Table::from_iter([("pem".to_owned(), value)]))
         } else {
@@ -1077,9 +1024,6 @@ mod tests {
     }
 
     proptest! {
-        // BOX-071 (property): a change outside the §6.3.2 set, the
-        // `allow_protocols` included, leaves the digest unchanged, and a
-        // change inside it changes the digest.
         #[test]
         fn digest_binds_exactly_the_projected_fields(
             outside in 0..OUTSIDE.len(),
@@ -1102,5 +1046,11 @@ mod tests {
             set(&mut inn, path, word, is_list(path));
             prop_assert_ne!(project(&inn, &session()).digest(), before);
         }
+    }
+
+    #[test]
+    fn box_root_fills_no_token_mode() {
+        assert_eq!(builtin_token_mode(boxes::UNTYPED_BOX_TYPE), None);
+        assert_eq!(builtin_token_mode(boxes::SESSION_BOX_TYPE), Some("user"));
     }
 }

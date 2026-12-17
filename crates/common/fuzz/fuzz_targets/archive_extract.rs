@@ -1,26 +1,15 @@
 #![no_main]
 
-//! Fuzz `archive::extract_compressed_tar` — the tar/decompressor entry point
-//! that build sources, OCI image layers, and remote-cache artifacts all flow
-//! through (NET + SUPPLY trust). A malformed archive must return an
-//! `ArchiveError`, never panic, and must never write outside `dest_dir`.
+//! Fuzz `archive::extract_compressed_tar`. A malformed archive must return an `ArchiveError`, never
+//! panic, and never write outside `dest_dir`.
 //!
-//! This is the surface that carried the #651 `strip_prefix` path-traversal
-//! bug; `normalize_within_root` is the fix under test here. The harness
-//! asserts containment after every extraction rather than trusting the
-//! return value: a successful extract that escaped the root is the exact
-//! shape of bug this target exists to catch, and on its own it trips neither
-//! a panic nor a sanitizer.
+//! The harness asserts containment after every extraction, because a successful extract that
+//! escaped the root trips neither a panic nor a sanitizer.
 //!
 //! # Input layout
 //!
-//! Deliberately hand-rolled rather than `#[derive(Arbitrary)]`. Seeding is
-//! what makes this target work at all — an unseeded byte fuzzer burns ~10^7
-//! executions before it stumbles onto a valid ustar header — and seeds are
-//! only cheap to produce if the corpus encoding is something `cat` can
-//! build. Here a seed is two control bytes prepended to a real tarball
-//! (`scripts/gen-seeds.sh`). An `Arbitrary`-derived struct would bury the
-//! body behind an opaque, arbitrary-version-dependent prefix encoding.
+//! A seed is two control bytes prepended to a real tarball, so `cat` can build it. An unseeded byte
+//! fuzzer burns about 10^7 executions before it finds a valid ustar header.
 //!
 //! ```text
 //! byte 0   compression selector (mod 5)
@@ -34,13 +23,10 @@ use libfuzzer_sys::fuzz_target;
 
 use common::archive::{extract_compressed_tar, Compression};
 
-/// Cap the archive body. Decompressors legitimately amplify their input, and
-/// an unbounded body turns a disk-fill into an ambient failure that tells us
-/// nothing about the decoder. The RSS cap covers memory; this covers bytes.
+/// Cap on the archive body: decompressors amplify their input, and an unbounded body turns into a
+/// disk-fill. The RSS cap covers memory.
 const MAX_BODY: usize = 64 * 1024;
 
-/// Prefixes worth stripping. `".."` is the adversarial one: the #651 class of
-/// bug lived in how a stripped prefix interacts with entry paths.
 const PREFIXES: [Option<&str>; 4] = [None, Some("."), Some("pkg"), Some("..")];
 
 fuzz_target!(|data: &[u8]| {
@@ -60,31 +46,23 @@ fuzz_target!(|data: &[u8]| {
         3 => Compression::Xz,
         _ => Compression::Bz2,
     };
-    // xz is skipped here, and only here. `lzma_rs` panics on some malformed
-    // streams (`backward_size + 1` overflows in its footer check) instead of
-    // erroring. `extract_compressed_tar` contains that with `catch_unwind`, so
-    // production returns an `ArchiveError` as the contract requires — but
-    // `libfuzzer-sys` installs a panic hook that aborts before unwinding, so
-    // the guard cannot take effect inside this harness and every mutation of
-    // an xz seed halts the run on a dependency bug.
-    //
-    // The guard itself is covered by `extract_xz_panic_is_contained` in the
-    // crate's own tests, against the exact stream the fuzzer produced.
+    // xz is skipped because `lzma_rs` panics on some malformed streams (`backward_size + 1`
+    // overflows in its footer check). `extract_compressed_tar` contains that with `catch_unwind`,
+    // but `libfuzzer-sys` installs a panic hook that aborts before unwinding, so every mutation of
+    // an xz seed would halt the run. `extract_xz_panic_is_contained` covers the guard.
     if matches!(compression, Compression::Xz) {
         return;
     }
 
     let strip = PREFIXES[usize::from(control[1] % 4)].map(str::to_owned);
 
-    // Sandbox under the fuzz target dir (gitignored) rather than `/tmp`, and
-    // deliberately so: hard links cannot cross devices. A tar hardlink target
-    // is resolved against the *process CWD* by `tar::Entry::unpack`, and the
-    // CWD here is the crate root — so a `/tmp` destination on another mount
-    // turns every inode escape into a silent EXDEV instead of a finding.
+    // Sandbox under the fuzz target dir rather than `/tmp`: hard links cannot cross devices. A tar
+    // hardlink target is resolved against the process CWD by `tar::Entry::unpack`, which is the
+    // crate root here, so a `/tmp` destination on another mount turns every inode escape into a
+    // silent EXDEV instead of a finding.
     let sandbox = match tempfile::tempdir_in("fuzz/target") {
         Ok(d) => d,
-        // Before the first build there is no fuzz/target; the run is still
-        // useful for path escapes even if inode escapes go unseen.
+        // Before the first build there is no fuzz/target.
         Err(_) => match tempfile::tempdir() {
             Ok(d) => d,
             Err(_) => return,
@@ -95,8 +73,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // A file OUTSIDE the destination but on the same device: nothing that
-    // lands inside may share its inode.
+    // A file outside the destination on the same device: nothing inside may share its inode.
     let sentinel = sandbox.path().join("sentinel");
     if std::fs::write(&sentinel, b"sentinel").is_err() {
         return;
@@ -107,25 +84,17 @@ fuzz_target!(|data: &[u8]| {
 
     let _ = extract_compressed_tar(body, compression, &dest, strip.as_ref());
 
-    // Whatever the call returned, nothing may have landed outside the
-    // destination root. A partial extraction on the error path still has to
-    // obey containment.
+    // A partial extraction on the error path must obey containment too.
     assert_contained(&dest);
     assert_no_inode_escape(&dest, &sentinel_meta);
 });
 
-/// Fails if anything extracted shares an inode with a file outside the
-/// destination.
+/// Fails if anything extracted shares an inode with a file outside the destination.
 ///
-/// [`assert_contained`] is a *path* oracle and structurally cannot see this. A
-/// hardlink's path really is inside the tree and `canonicalize` agrees, because
-/// a hardlink has no target to resolve — it is a second name for one inode.
-/// The escape is by identity, not by location.
-///
-/// Not hypothetical: `tar::Entry::unpack` validates a hardlink target only when
-/// handed a `target_base`, which the whole-archive `unpack_in` supplies and a
-/// per-entry call does not, so a relative target resolves against the process
-/// CWD. A path-only oracle watched that happen and reported success.
+/// [`assert_contained`] is a path oracle and cannot see this: a hardlink's path is inside the tree,
+/// and the escape is by identity. `tar::Entry::unpack` validates a hardlink target only when given
+/// a `target_base`, which a per-entry call does not supply, so a relative target resolves against
+/// the process CWD.
 fn assert_no_inode_escape(root: &Path, sentinel: &std::fs::Metadata) {
     use std::os::unix::fs::MetadataExt;
 
@@ -158,21 +127,17 @@ fn assert_no_inode_escape(root: &Path, sentinel: &std::fs::Metadata) {
     }
 }
 
-/// Walks the extracted tree and fails if any entry — including a symlink
-/// target — resolves outside `root`. Symlinks are checked without following
-/// them: a link *pointing* outside the root is itself the escape primitive,
-/// even before anything writes through it.
+/// Walks the extracted tree and fails if any entry, including a symlink target, resolves outside
+/// `root`. Symlinks are checked without following them: a link pointing outside the root is itself
+/// the escape.
 fn assert_contained(root: &Path) {
     let Ok(canonical_root) = root.canonicalize() else {
         return;
     };
 
-    // Seed from the CANONICAL root, not `root`: on macOS the tempdir is
-    // `/var/folders/...` while its canonical form is `/private/var/folders/...`
-    // (`/var` is a symlink). Descending from the non-canonical form would make
-    // `dir.join(target)` carry a prefix `canonical_root` never matches, so
-    // `escapes()` would fire on in-tree symlinks. Linux `/tmp` is not
-    // symlinked, so this only ever reproduced on macOS.
+    // Seed from the canonical root: on macOS the tempdir `/var/folders/...` canonicalizes to
+    // `/private/var/folders/...`, and descending from the non-canonical form makes `escapes()` fire
+    // on in-tree symlinks.
     let mut stack = vec![canonical_root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -191,8 +156,8 @@ fn assert_contained(root: &Path) {
                     } else {
                         dir.join(target)
                     };
-                    // Lexical, not canonical: the target may not exist, and
-                    // canonicalize() would follow the very link being judged.
+                    // Lexical, not canonical: the target may not exist, and canonicalize() would
+                    // follow the very link being judged.
                     assert!(
                         !escapes(&resolved, &canonical_root),
                         "symlink {} points outside root: {}",

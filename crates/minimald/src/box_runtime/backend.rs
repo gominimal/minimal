@@ -3,10 +3,10 @@
 
 use super::*;
 
-/// How a session process ended, as `hakoniwa` accounts for it.
+/// How a box process ended, as `hakoniwa` accounts for it.
 ///
 /// Kept alongside the portable exit code because the code alone cannot say
-/// whether a session *ended* or was *killed*: a clean `exit 0` and a SIGKILL
+/// whether a box *ended* or was *killed*: a clean `exit 0` and a SIGKILL
 /// both close every slave fd, both surface on the master as the same `EIO`,
 /// and both otherwise raise the same silent shell-exit prompt. This is what
 /// separates them, in the log and on the user's terminal.
@@ -36,7 +36,7 @@ impl ExitReason {
     }
 }
 
-/// A handle to a launched session process.
+/// A handle to a launched box process.
 ///
 /// Abstracts the process the [`Host`] supervises so its runtime loop can be
 /// driven against a real sandboxed process or a test double. `try_wait` and
@@ -91,7 +91,7 @@ pub(crate) trait ProcessBackend: Send + 'static {
     fn kill(&mut self) -> io::Result<()>;
     /// Logs the backend's account of an observed exit, `killed` saying whether
     /// the daemon itself had killed the process (see [`exit_log_level`]).
-    /// Called exactly once per session by [`HostProcess::record_exit`]; the
+    /// Called exactly once per box by [`HostProcess::record_exit`]; the
     /// default is silent, so a backend with nothing to say (the mock) need not
     /// implement it.
     fn log_exit(_reason: &ExitReason, _killed: bool) {}
@@ -205,23 +205,90 @@ impl<B: ProcessBackend> BoxProcess for HostProcess<B> {
 pub(crate) struct SandboxBackend {
     pub(super) child: hakoniwa::Child,
     /// The box's classifier leaf (NET-079), removed when this backend — and
-    /// so the session's last process — is dropped: a leaf does not outlive the
+    /// so the box's last process — is dropped: a leaf does not outlive the
     /// box it decided.
     pub(super) leaf: Option<sandbox::config::ClassifierLeaf>,
+    /// Where the init the box's program runs under reports the signal that
+    /// ended the program (#4174), on the daemon's side. `None` for a box
+    /// whose first process is its program itself.
+    pub(super) init_end: Option<std::path::PathBuf>,
 }
 
 impl SandboxBackend {
     /// Reduces `hakoniwa`'s account of an exit to the shared [`ExitReport`].
-    fn report(s: hakoniwa::ExitStatus) -> ExitReport {
+    ///
+    /// A program under the init ends the init with `_exit(128 + n)` when
+    /// signal `n` ended it, which reads as an exit the program made. The
+    /// init's report says it was the signal, so the account is a signal's:
+    /// `exit_code` is `None`, as it is for a first process the signal ended
+    /// itself, and a stop records the signal, not a code (BOX-011, BOX-013).
+    fn report(&self, s: hakoniwa::ExitStatus) -> ExitReport {
+        let signal = self.init_end.as_deref().and_then(read_init_end_signal);
         ExitReport {
             code: s.code,
-            reason: ExitReason {
-                code: s.code,
-                exit_code: s.exit_code,
-                reason: s.reason,
-            },
+            reason: with_init_report(
+                ExitReason {
+                    code: s.code,
+                    exit_code: s.exit_code,
+                    reason: s.reason,
+                },
+                signal,
+            ),
         }
     }
+}
+
+/// `reason`, read with the signal the box's init reported: an exit of
+/// `128 + n` with signal `n` reported is the signal's end, not the
+/// program's own exit. Any other report leaves `reason` as it is.
+pub(super) fn with_init_report(reason: ExitReason, signal: Option<i32>) -> ExitReason {
+    match (reason.exit_code, signal) {
+        (Some(code), Some(signal)) if code == 128 + signal => ExitReason {
+            code: reason.code,
+            exit_code: None,
+            reason: format!("process received signal {}", signal_name(signal)),
+        },
+        _ => reason,
+    }
+}
+
+/// The signal the box's init reported in `path`: `signal <n>`. `None` when
+/// the file is missing or empty, as it is for a program that exited by
+/// itself.
+///
+/// The file is in the box's `/run`, which the box's program can write, so
+/// it is read as untrusted input: a symbolic link is not followed, the open
+/// does not wait on a FIFO, anything but a regular file is refused, and at
+/// most [`INIT_END_REPORT_MAX`] bytes are read.
+pub(super) fn read_init_end_signal(path: &std::path::Path) -> Option<i32> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut report = String::new();
+    file.take(INIT_END_REPORT_MAX)
+        .read_to_string(&mut report)
+        .ok()?;
+    let signal: i32 = report.trim().strip_prefix("signal ")?.parse().ok()?;
+    // Only a signal Linux has: a number the box made up never stands in
+    // for the program's exit code.
+    (1..=libc::SIGRTMAX()).contains(&signal).then_some(signal)
+}
+
+/// The most of the init's report the daemon reads: `signal <n>` and a
+/// newline fit with room to spare.
+const INIT_END_REPORT_MAX: u64 = 32;
+
+/// The name of signal `signal`, such as `SIGTERM`, else its number.
+fn signal_name(signal: i32) -> String {
+    nix::sys::signal::Signal::try_from(signal)
+        .map_or_else(|_| signal.to_string(), |s| format!("{s:?}"))
 }
 
 impl ProcessBackend for SandboxBackend {
@@ -234,7 +301,7 @@ impl ProcessBackend for SandboxBackend {
             .child
             .try_wait()
             .map_err(|e| io::Error::other(format!("wait failed: {e}")))?;
-        Ok(status.map(Self::report))
+        Ok(status.map(|status| self.report(status)))
     }
 
     fn wait(&mut self) -> io::Result<ExitReport> {
@@ -245,7 +312,7 @@ impl ProcessBackend for SandboxBackend {
             .child
             .wait()
             .map_err(|e| io::Error::other(format!("wait failed: {e}")))?;
-        Ok(Self::report(s))
+        Ok(self.report(s))
     }
 
     fn kill(&mut self) -> io::Result<()> {
@@ -254,7 +321,7 @@ impl ProcessBackend for SandboxBackend {
             .map_err(|e| io::Error::other(format!("kill failed: {e}")))
     }
 
-    /// Logs on every exit, not just the non-zero ones, exactly once per session
+    /// Logs on every exit, not just the non-zero ones, exactly once per box
     /// (gated by [`HostProcess::record_exit`]'s cache): `hakoniwa` caches the
     /// status, so a `wait` following a `try_wait` that already saw it would
     /// otherwise log the same death twice.
@@ -323,10 +390,10 @@ impl Drop for SandboxBackend {
         // box's last moments, because a SIGKILLed box's cgroup can refuse
         // its `rmdir` (`EBUSY`) for a few milliseconds after the reap while
         // the kernel empties it. A refusal at the first try would leak the
-        // leaf until a later launch of the same session id reclaimed it or
+        // leaf until a later launch of the same box id reclaimed it or
         // the daemon restarted, so the removal is retried briefly before it
         // is warned about; a leaf that still refuses is a warn and an empty
-        // directory — named by its session's id, so no later session can be
+        // directory — named by its box's id, so no later box can be
         // launched into it, and swept away at the next daemon start.
         if let Err(e) = remove_box_leaf_patiently(leaf.dir(), DROP_LEAF_REMOVAL_ATTEMPTS, |_| {
             std::thread::sleep(DROP_LEAF_REMOVAL_PAUSE)
@@ -378,5 +445,5 @@ pub(super) fn remove_box_leaf_patiently(
     sandbox::classifier::remove_box_leaf(leaf)
 }
 
-/// A launched session process backed by a sandboxed [`hakoniwa::Child`].
+/// A launched box process backed by a sandboxed [`hakoniwa::Child`].
 pub(crate) type SandboxProcess = HostProcess<SandboxBackend>;

@@ -6,13 +6,13 @@ pub enum AttachError {
     SpawnFailed(std::io::Error),
     NoPty,
     ContextCreationFailed(String),
-    /// The session's networking policy is incompatible with its network mode
+    /// The box's networking policy is incompatible with its network mode
     /// (R2.1): e.g. an egress section on a non-`OwnIp` PTask.
     InvalidPolicy(boxes::PolicyError),
     /// Configuring the loadout of an as-yet-unconfigured session, on the way
     /// into the attach, failed.
     LoadoutFailed(std::io::Error),
-    /// Recording the launch's egress-enforcement outcome on the session
+    /// Recording the launch's egress-enforcement outcome on the box
     /// record (NET-079) failed: the box the launch minted was killed and
     /// the attach failed, because a host-address box whose record says
     /// nothing about it must not run as though it had an outcome — the
@@ -23,9 +23,9 @@ pub enum AttachError {
     /// still awaiting the client's contribution verdict
     /// (`SubmitVerdict` hasn't landed), or its composition
     /// finalized but the session is `Materializing` — the
-    /// client still owes a patches upload + `FinalizeSession`
+    /// client still owes an attachments upload + `FinalizeSession`
     /// before a shell can be minted.
-    SessionPending,
+    BoxPending,
     /// The session's `WorkspaceFilesTarZst` upload is still streaming, so
     /// the workspace the attach would configure against is incomplete:
     /// the Draft shortcut would scaffold a default against a half-empty
@@ -34,7 +34,7 @@ pub enum AttachError {
     WorkspaceUploadInFlight,
     /// The session host is alive but busy (its mailbox stayed full past the
     /// attach deadline). The client should retry.
-    SessionBusy,
+    BoxBusy,
     /// This box carries host-handed addresses (T66), the launch that bound
     /// its host-side row no longer holds the slot — its loop ended, a later
     /// launch replaced it, or the daemon restarted — and the VM host daemon
@@ -55,6 +55,11 @@ pub enum AttachError {
     /// cause. The `u32` is the exit status the attach ends with: 2 for the
     /// terminal and the name refusals, 3 for a stored-spec refusal.
     ResumeRefused(std::io::Error, u32),
+    /// The attach named a box whose spec sets `io.pty_enabled` to `false`:
+    /// the box has no terminal for the client's to bind to (BCLI-068). It
+    /// carries the box's name, else its id, for the command that shows the
+    /// box's output.
+    NoTerminal(String),
 }
 
 impl AttachError {
@@ -63,21 +68,23 @@ impl AttachError {
     /// exits 255, and the client reads that as a dropped connection and
     /// writes its blind terminal unwind over the refusal's text. A refused
     /// resume carries its own status, and so does a box whose host-side row
-    /// ended. Every other refusal ends with 1.
+    /// ended. A box with no terminal ends with 2. Every other refusal ends
+    /// with 1.
     pub fn exit_code(&self) -> u32 {
         /// The status of a refusal that carries none of its own.
         const ATTACH_REFUSED: u32 = 1;
         match self {
             AttachError::ResumeRefused(_, code) => *code,
+            AttachError::NoTerminal(_) => 2,
             AttachError::SpawnFailed(_)
             | AttachError::NoPty
             | AttachError::ContextCreationFailed(_)
             | AttachError::InvalidPolicy(_)
             | AttachError::LoadoutFailed(_)
             | AttachError::LaunchRecordUnwritable(_)
-            | AttachError::SessionPending
+            | AttachError::BoxPending
             | AttachError::WorkspaceUploadInFlight
-            | AttachError::SessionBusy => ATTACH_REFUSED,
+            | AttachError::BoxBusy => ATTACH_REFUSED,
             AttachError::BoxHostRowEnded => minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS,
         }
     }
@@ -110,7 +117,7 @@ impl fmt::Display for AttachError {
                 "starting the session failed: the session's saved state could \
                  not be updated: {e}"
             ),
-            AttachError::SessionPending => write!(
+            AttachError::BoxPending => write!(
                 f,
                 "session isn't attachable yet (still being activated; retry \
                  after the activation finishes)"
@@ -120,7 +127,7 @@ impl fmt::Display for AttachError {
                 "session is still receiving its workspace upload; retry the \
                  attach once the upload completes"
             ),
-            AttachError::SessionBusy => {
+            AttachError::BoxBusy => {
                 write!(f, "the session is busy; run the attach again in a moment")
             }
             AttachError::BoxHostRowEnded => {
@@ -131,6 +138,10 @@ impl fmt::Display for AttachError {
                 )
             }
             AttachError::ResumeRefused(e, _) => write!(f, "{e}"),
+            AttachError::NoTerminal(address) => write!(
+                f,
+                "it runs without a terminal. Run `min box logs {address}` to see its output."
+            ),
         }
     }
 }
@@ -138,7 +149,7 @@ impl fmt::Display for AttachError {
 impl BoxActor {
     pub(super) async fn attach(
         &mut self,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
         channel: Channel<Msg>,
         config: ChannelConfig,
@@ -168,7 +179,7 @@ impl BoxActor {
         let session_keys = SessionKeys::from_env(&config.env_vars).validated_or_default();
 
         let attach_env = {
-            let inherited = inherited_session_env(&config.env_vars);
+            let inherited = inherited_box_env(&config.env_vars);
             let mut connection = Vec::new();
             match config.pty.as_ref().map(|pty| pty.term.as_str()) {
                 Some(term) if !term.is_empty() => {
@@ -182,7 +193,7 @@ impl BoxActor {
                 // there is no terminal) but indistinguishable from "nothing
                 // changed" unless it is said out loud. Logged because the
                 // silence here has already cost one debugging session: the
-                // symptom is a session whose `TERM` never follows the client,
+                // symptom is a box whose `TERM` never follows the client,
                 // and this line is the difference between reading it off and
                 // guessing at it.
                 _ => tracing::info!(
@@ -219,15 +230,15 @@ impl BoxActor {
         // the refusal below.
         //
         // The shortcut only works when the composition ends up with
-        // no patches. Patches require the client to run the
-        // `WorkspacePatchesTarZst` upload + `FinalizeSession`
+        // no attachments. Attachments require the client to run the
+        // `WorkspaceAttachmentsTarZst` upload + `FinalizeSession`
         // sequence, and this attach path has no way to obtain those
         // files — nothing on the daemon side reaches back to the
         // client to solicit an upload. If we ran `configure_loadout`
-        // and it produced patches, the record would be stuck at
+        // and it produced attachments, the record would be stuck at
         // `Materializing` with no path to `Active` and every
-        // subsequent attach would hit the `SessionPending` refusal.
-        // So: run the configure, and if patches surfaced, roll the
+        // subsequent attach would hit the `BoxPending` refusal.
+        // So: run the configure, and if attachments surfaced, roll the
         // in-memory state back to `Draft { pending: None }` (the
         // record's on-disk `Materializing` status still leaves it
         // reachable for `DestroySession`) and refuse the attach with
@@ -245,7 +256,7 @@ impl BoxActor {
             // Refuse it too while the creating connection is live, unless
             // that connection is the one attaching: it is mid-activation —
             // before its upload, or after it and before its
-            // `ConfigureLoadout` — and configuring the session from elsewhere
+            // `ConfigureLoadout` — and configuring the box from elsewhere
             // would compose an empty contribution against a workspace it has
             // not finished with, then refuse the creator's own configure.
             if self.creator.as_ref().is_some_and(|creator| {
@@ -254,7 +265,7 @@ impl BoxActor {
                         .as_ref()
                         .is_some_and(|attacher| std::sync::Weak::ptr_eq(attacher, creator))
             }) {
-                return Err(AttachError::SessionPending);
+                return Err(AttachError::BoxPending);
             }
             // Hooks are forced off on this path regardless of the
             // record. The shortcut composes with no client in the loop,
@@ -268,14 +279,14 @@ impl BoxActor {
             self.configure_loadout(WireContribution::default(), false)
                 .await
                 .map_err(AttachError::LoadoutFailed)?;
-            let has_patches = matches!(
+            let has_attachments = matches!(
                 &self.inner,
                 BoxInner::Active {
                     composition: Some(c),
                     ..
-                } if !c.patches().is_empty()
+                } if !c.attachments().is_empty()
             );
-            if has_patches {
+            if has_attachments {
                 // Refuse: this attach path can't run the
                 // upload + FinalizeSession sequence the composition
                 // requires. `finalize`'s per-op guard will refuse
@@ -285,18 +296,18 @@ impl BoxActor {
                 // the full flow.
                 return Err(AttachError::LoadoutFailed(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "this session's configuration includes patches that only \
+                    "this session's configuration includes attachments that only \
                      `min session start` can apply; remove it with \
                      `min box rm --force <box>`, then run \
                      `min session start` again",
                 )));
             }
-            // No patches: finalize inline so the shortcut still
+            // No attachments: finalize inline so the shortcut still
             // yields an attachable session. The marker check inside
-            // `finalize` is gated on `!composition.patches().is_empty()`,
+            // `finalize` is gated on `!composition.attachments().is_empty()`,
             // so an empty composition doesn't need the dir + marker
             // to exist: `finalize` skips the check, `materialize`
-            // iterates zero patches, and the record is written as
+            // iterates zero attachments, and the record is written as
             // `Active`.
             self.finalize().await.map_err(AttachError::LoadoutFailed)?;
         }
@@ -308,7 +319,7 @@ impl BoxActor {
         let resumed = self.resume(StartOp::Resume).await?;
         let launched = self
             .attach_launch(
-                session_hnd,
+                box_hnd,
                 conn_username,
                 channel,
                 sz,
@@ -326,7 +337,7 @@ impl BoxActor {
     /// it hands the channel to the box's host, minting one when none runs.
     async fn attach_launch(
         &mut self,
-        session_hnd: BoxHandle,
+        box_hnd: BoxHandle,
         conn_username: String,
         channel: Channel<Msg>,
         sz: WinSize,
@@ -334,7 +345,7 @@ impl BoxActor {
         session_keys: SessionKeys,
     ) -> Result<(), AttachError> {
         // Attach is gated on `Active` — a Materializing session has
-        // a composition but its patches may not be on disk yet,
+        // a composition but its attachments may not be on disk yet,
         // and materializing without them would produce a broken
         // sandbox rootfs. See [`BoxActor::finalize`] for the
         // transition.
@@ -344,7 +355,24 @@ impl BoxActor {
             .await
             .map_err(AttachError::LoadoutFailed)?;
         if record.status != BoxState::Active {
-            return Err(AttachError::SessionPending);
+            return Err(AttachError::BoxPending);
+        }
+        // An attach binds the client's terminal to the box's, so the box's
+        // spec must set `io.pty_enabled`. A box filed with no spec starts its
+        // login shell on a terminal. A spec that cannot be read is refused by
+        // the launch below, in its own words.
+        if let Ok(Some(spec)) = self.held_spec().await
+            && !spec.pty_enabled
+        {
+            tracing::info!(
+                box_id = %self.record.id(),
+                "refused the attach: the box spec sets no terminal"
+            );
+            let address = record
+                .name
+                .clone()
+                .unwrap_or_else(|| self.record.id().to_string());
+            return Err(AttachError::NoTerminal(address));
         }
         // Before any respawn or re-mint below: a registered box whose row is
         // gone must not be handed a rowless host, whichever way the slot came
@@ -370,8 +398,32 @@ impl BoxActor {
         // host's shell starts only now, when this attach releases its start
         // gate, so its startup still runs after the activate hooks (#2118).
         let declares_terminal = attach_env.declares_terminal();
-        let respawn_for_terminal =
-            replaces_host_for_terminal(self.host_origin, declares_terminal, holds_host_row);
+        // BOX-160: a box that runs a command on its terminal never keeps the
+        // hook-launched shell, whatever the attach declares: the kept shell
+        // would start where the box's command belongs. It is replaced as a
+        // task run replaces it (`ensure_host`): a host-side row is rejoined
+        // while the VM host daemon says it stands, and the attach is refused
+        // when it does not, so the box is never left rowless. The command
+        // starts in the launch below, after the activate hooks, which ended
+        // before the box became attachable.
+        let command_behind_hooks = self.host_origin == HostOrigin::Hooks
+            && matches!(&self.inner, BoxInner::Active { host: Some(_), .. })
+            && self.starts_command_on_terminal().await;
+        let rejoins_row =
+            command_behind_hooks && holds_host_row && self.host_row_stands(&record).await;
+        if command_behind_hooks && holds_host_row && !rejoins_row {
+            tracing::warn!(
+                box_id = %self.record.id(),
+                "refused the attach: the VM host daemon did not confirm the box's host-side \
+                 row stands, so replacing the hook-launched shell with the box's command \
+                 would leave the box rowless"
+            );
+            return Err(AttachError::SpawnFailed(std::io::Error::other(
+                CommandBehindHookShell,
+            )));
+        }
+        let respawn_for_terminal = command_behind_hooks
+            || replaces_host_for_terminal(self.host_origin, declares_terminal, holds_host_row);
         // Kept only for its row: the same host would be replaced without one.
         let kept_for_host_row = !respawn_for_terminal
             && replaces_host_for_terminal(self.host_origin, declares_terminal, false);
@@ -381,14 +433,28 @@ impl BoxActor {
                 ..
             } = &mut self.inner
         {
-            tracing::info!(
-                "replacing the hook-launched session shell with one minted for the attaching terminal"
-            );
+            if command_behind_hooks {
+                tracing::info!(
+                    rejoins_row,
+                    "replacing the hook-launched session shell with the box's command"
+                );
+            } else {
+                tracing::info!(
+                    "replacing the hook-launched session shell with one minted for the attaching terminal"
+                );
+            }
             let (handle, mut join) = slot.take().expect("matched on Some");
             // Bound the wait for the hook host to wind down, aborting a wedged
             // loop rather than parking the attach behind it. Same bounded
             // kill-and-stop as shutdown; see [`BoxActor::kill_and_stop_loop`].
             Self::kill_and_stop_loop(&handle, &mut join, false).await;
+            if command_behind_hooks {
+                // As `ensure_host` does after its kill: the slot no longer
+                // holds the binding launch's host, so the launch below is the
+                // one that rejoins the row, and reads it again once up.
+                self.slot_holds_row = false;
+                self.relaunch_row_confirmed = rejoins_row;
+            }
         } else if kept_for_host_row {
             tracing::info!(
                 "kept the hook-launched session shell: replacing it would end the box's \
@@ -399,13 +465,13 @@ impl BoxActor {
         let host = match &mut self.inner {
             // Awaiting a verdict: a client is mid create flow, and composing
             // over it here would discard the items it is still gating.
-            BoxInner::Draft { .. } => return Err(AttachError::SessionPending),
+            BoxInner::Draft { .. } => return Err(AttachError::BoxPending),
             BoxInner::Active { host, .. } => host,
         };
         match host {
             None => {
-                self.mint_session_host(
-                    session_hnd,
+                self.mint_box_host(
+                    box_hnd,
                     conn_username,
                     channel,
                     sz,
@@ -422,7 +488,15 @@ impl BoxActor {
                     .attach(channel, sz, attach_env.connection_env(), session_keys)
                     .await
                 {
-                    Ok(()) => Ok(()),
+                    // BOX-245: a command on the terminal whose minting attach
+                    // timed out before its binding was in place is still held
+                    // at its gate; this attach's binding opens it. Every other
+                    // host opened its gate at its launch and is sent nothing.
+                    Ok(()) => {
+                        let h = h.clone();
+                        self.release_held_program(&h).await;
+                        Ok(())
+                    }
                     Err(box_runtime::HostAttachError::Closed(channel, sz)) => {
                         // A registered box's row ended with this loop
                         // (NET-138); re-minting would re-attach it rowless.
@@ -434,8 +508,8 @@ impl BoxActor {
                         }
                         // The host's loop has ended; mint a fresh one from the
                         // channel it handed back.
-                        self.mint_session_host(
-                            session_hnd,
+                        self.mint_box_host(
+                            box_hnd,
                             conn_username,
                             channel,
                             sz,
@@ -450,7 +524,7 @@ impl BoxActor {
                         // busy-but-healthy shell, orphaning its processes and
                         // skipping its NetGuard teardown. Refuse instead: the
                         // client can retry once the host drains.
-                        Err(AttachError::SessionBusy)
+                        Err(AttachError::BoxBusy)
                     }
                 }
             }

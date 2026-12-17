@@ -1,27 +1,25 @@
-//! Daemon-side composer: takes the client's wire contribution, gathers
-//! project and package contributions, and produces a final
-//! [`Composition`].
+//! Daemon-side composer: joins the client's wire contribution with the project and package
+//! contributions into a [`Composition`], or into a pending response the client must gate.
 
 use std::collections::BTreeMap;
 
 use crate::SessionId;
 use crate::core::compose::{
-    Composable, ComposeError, ComposeOptions, Composition, Contribution, Error, SessionPatch,
+    Composable, ComposeError, ComposeOptions, Composition, Contribution, Error, SessionAttachment,
     SessionVar, StoredEnv, contribution_to_pending, deferring_env,
 };
-use crate::core::primitives::ResolvedPatch;
+use crate::core::primitives::ResolvedAttachment;
 use crate::core::source::{
-    Provenanced, ProvenancedHook, ProvenancedPackage, ProvenancedPatch, ProvenancedVar, Source,
+    Provenanced, ProvenancedAttachment, ProvenancedHook, ProvenancedPackage, ProvenancedVar, Source,
 };
-use crate::wire::policy::{WirePatchVerdict, WireVarVerdict};
+use crate::wire::policy::{WireAttachmentVerdict, WireVarVerdict};
 use crate::wire::primitives::PendingId;
 use crate::wire::request::{
     ContributionResponse, ContributionVerdict, WireBoxEntry, WireContribution,
 };
 
-/// Daemon-side state retained across a `Pending` outcome. Fed back
-/// into [`resume_from_verdict`] once the client's verdict returns
-/// to reattach provenance the wire schema doesn't carry.
+/// Daemon-side state retained across a `Pending` outcome. [`resume_from_verdict`] uses it to
+/// reattach provenance the wire schema doesn't carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingComposeState {
     /// Daemon-collected packages (no per-item wire verdict).
@@ -30,30 +28,25 @@ pub struct PendingComposeState {
     /// the wire response. Supplies source provenance the verdict
     /// omits.
     pub pending_vars: BTreeMap<PendingId, ProvenancedVar>,
-    /// Daemon-collected patches keyed by [`PendingId`]. Supplies
+    /// Daemon-collected attachments keyed by [`PendingId`]. Supplies
     /// destination and source provenance the verdict omits.
-    pub pending_patches: BTreeMap<PendingId, ProvenancedPatch>,
-    /// Daemon-collected lifecycle hooks keyed by [`PendingId`]. The
-    /// hook itself lives here rather than being reconstructed from the
-    /// verdict, so an approval carries back only a decision — the
-    /// client cannot substitute a different script for the one it was
-    /// shown.
+    pub pending_attachments: BTreeMap<PendingId, ProvenancedAttachment>,
+    /// Daemon-collected lifecycle hooks keyed by [`PendingId`]. The hook stays here, so an
+    /// approval carries back only a decision and the client cannot substitute a different script.
     pub pending_hooks: BTreeMap<PendingId, ProvenancedHook>,
     /// Client's already-gated wire contribution, untouched.
     pub client_contribution: WireContribution,
 }
 
-/// Output of [`SessionComposer::compose`]. `Ready` when the daemon
-/// collected no items needing a per-item user gate (vars, patches);
-/// `Pending` when the client must supply a verdict before the
-/// composition can finalize via [`resume_from_verdict`].
+/// Output of [`SessionComposer::compose`]. `Ready` when the daemon collected no items needing a
+/// per-item user gate (vars, attachments, hooks); `Pending` when the client must supply a verdict
+/// before the composition can finalize via [`resume_from_verdict`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposeOutcome {
     /// All items decided; the assembled composition is ready.
     Ready(Composition),
-    /// The client must gate `response.vars` and `response.patches`
-    /// before composition completes; hand `state` back to
-    /// [`resume_from_verdict`] once the verdict returns.
+    /// The client must gate the items in `response` before composition completes; hand `state`
+    /// back to [`resume_from_verdict`] once the verdict returns.
     Pending {
         response: ContributionResponse,
         state: PendingComposeState,
@@ -115,8 +108,7 @@ impl SessionComposer {
     /// Returns any error the contributor surfaces from [`Composable::contribute`].
     pub fn add(&mut self, c: impl Composable) -> Result<(), Error> {
         let incoming = c.contribute(&*self.env)?;
-        // `merge` is internally atomic — on `Err`, `self.contribution`
-        // is untouched.
+        // `merge` is atomic: on `Err`, `self.contribution` is untouched.
         self.contribution.merge(incoming)?;
         Ok(())
     }
@@ -141,11 +133,10 @@ impl SessionComposer {
     /// [`ContributionResponse`] the client must gate before
     /// resuming via `SubmitVerdict`.
     ///
-    /// The daemon never runs user policy. Any daemon-collected var
-    /// or patch is routed back to the client as a pending item; a
-    /// daemon contribution carrying only packages and/or lifecycle
-    /// hooks (which have no per-item gate) is installed as-is and
-    /// merged with the client's already-gated wire contribution.
+    /// The daemon never runs user policy. Any daemon-collected var, attachment or lifecycle hook is
+    /// routed back to the client as a pending item. A daemon contribution carrying only packages,
+    /// which have no per-item gate, is installed as-is and merged with the client's already-gated
+    /// wire contribution.
     ///
     /// `session_id` correlates a future `SubmitVerdict` back to
     /// this compose call.
@@ -163,57 +154,45 @@ impl SessionComposer {
             mut contribution,
             env,
         } = self;
-        // Packages may not supply patches, nor vars that carry user data
-        // (env-inherited values). Strip them before gating so they never
-        // reach the client as pending items or land in the Composition;
-        // an item a package shares with a project or loadout still
-        // composes in via that other source's own entry.
-        contribution.drop_package_supplied_patches_and_user_data_vars();
-        // BOX-068: the project's part of the box comes from the expanded
-        // entry the client sent, when it sent one. Its items join the
-        // daemon's before the gate, so they face the same verdicts.
+        // Packages may not supply attachments, nor vars that carry user data (env-inherited values).
+        // Strip them before gating so they never reach the client or the Composition. An item a
+        // package shares with a project or loadout still composes in via that source's entry.
+        contribution.drop_package_supplied_attachments_and_user_data_vars();
+        // The entry's items join the daemon's before the gate, so they face the same verdicts.
         if let Some(entry) = client.entry.take() {
             compose_entry(&mut contribution, *entry, &*env)?;
         }
         let Contribution {
             vars,
-            patches,
+            attachments,
             packages,
             lifecycle_hooks,
         } = contribution;
 
-        // All-decided fast path: packages are the only domain with no
-        // per-item verdict, so a daemon contribution carrying nothing
-        // else assembles directly into the Composition.
-        //
-        // Lifecycle hooks must be counted here. They used to ride the
-        // response for information only, which meant a project whose
-        // sole contribution was hooks took this path and never faced
-        // the gate — precisely the case the hooks policy exists to
-        // catch.
+        // All-decided fast path: packages are the only domain with no per-item verdict, so a
+        // daemon contribution carrying nothing else assembles directly into the Composition.
+        // Lifecycle hooks count against it, or a project whose only contribution was hooks would
+        // skip the gate.
         tracing::info!(
             daemon_vars = vars.len(),
-            daemon_patches = patches.len(),
+            daemon_attachments = attachments.len(),
             daemon_packages = packages.len(),
             daemon_hooks = lifecycle_hooks.len(),
             "compose: daemon-side contribution collected",
         );
-        if vars.is_empty() && patches.is_empty() && lifecycle_hooks.is_empty() {
+        if vars.is_empty() && attachments.is_empty() && lifecycle_hooks.is_empty() {
             let mut composition = Composition::from_daemon_passthrough(packages, Vec::new());
             composition.extend_from_wire(client)?;
             return Ok(ComposeOutcome::Ready(composition));
         }
 
-        // Daemon-collected vars, patches, or hooks: route them back to
-        // the client for gating. Packages aren't on the wire at all —
-        // they only live on the stash. Every gated domain is stashed by
-        // `PendingId` so `resume_from_verdict` can reattach provenance
-        // to whatever the client approves.
-        let transform = contribution_to_pending(vars, patches, lifecycle_hooks);
+        // Packages aren't on the wire, they only live on the stash. Every gated domain is
+        // stashed by `PendingId` so `resume_from_verdict` can reattach provenance.
+        let transform = contribution_to_pending(vars, attachments, lifecycle_hooks);
         let response = ContributionResponse {
             session_id,
             vars: transform.wire.vars,
-            patches: transform.wire.patches,
+            attachments: transform.wire.attachments,
             lifecycle_hooks: transform.wire.lifecycle_hooks,
         };
         Ok(ComposeOutcome::Pending {
@@ -221,7 +200,7 @@ impl SessionComposer {
             state: PendingComposeState {
                 daemon_packages: packages,
                 pending_vars: transform.pending_vars,
-                pending_patches: transform.pending_patches,
+                pending_attachments: transform.pending_attachments,
                 pending_hooks: transform.pending_hooks,
                 client_contribution: client,
             },
@@ -230,12 +209,12 @@ impl SessionComposer {
 }
 
 /// Composes the expanded entry the client sent into the daemon's
-/// `contribution`, every item tagged as the project's (BOX-068).
+/// `contribution`, every item tagged as the project's.
 ///
 /// A list the entry leaves out (`None`) leaves the daemon's own list of
 /// that kind as it is. A list it carries is applied as follows:
 ///
-/// - `patches` and `lifecycle_hooks` replace the project's own items of
+/// - `attachments` and `lifecycle_hooks` replace the project's own items of
 ///   that kind, so a present empty list leaves the project none.
 /// - `env_vars`, the entry's one variable table, sets each variable it
 ///   names, in place of the project's value for it. The daemon folds the project's stack
@@ -257,7 +236,7 @@ fn compose_entry(
         project,
         packages,
         env_vars,
-        patches,
+        attachments,
         lifecycle_hooks,
     } = entry;
     tracing::info!(
@@ -265,7 +244,7 @@ fn compose_entry(
         box_type = %box_type,
         packages = ?packages.as_ref().map(Vec::len),
         env_vars = ?env_vars.as_ref().map(std::collections::BTreeMap::len),
-        patches = ?patches.as_ref().map(crate::core::primitives::Patches::len),
+        attachments = ?attachments.as_ref().map(crate::core::primitives::Attachments::len),
         lifecycle_hooks = ?lifecycle_hooks.as_ref().map(Vec::len),
         "compose: composing the project from the received entry (absent lists keep the project's own)",
     );
@@ -276,7 +255,7 @@ fn compose_entry(
         packages.clone().unwrap_or_default(),
         env_vars.clone().unwrap_or_default(),
         Vec::new(),
-        patches.clone().unwrap_or_default(),
+        attachments.clone().unwrap_or_default(),
         lifecycle_hooks.clone().unwrap_or_default(),
         env,
     )
@@ -286,14 +265,14 @@ fn compose_entry(
     })?;
     let Contribution {
         vars: incoming_vars,
-        patches: incoming_patches,
+        attachments: incoming_attachments,
         packages: incoming_packages,
         lifecycle_hooks: incoming_hooks,
     } = incoming;
 
-    if patches.is_some() {
-        contribution.patches.retain(|p| !is_project(p.source()));
-        contribution.patches.extend(incoming_patches);
+    if attachments.is_some() {
+        contribution.attachments.retain(|p| !is_project(p.source()));
+        contribution.attachments.extend(incoming_attachments);
     }
     if lifecycle_hooks.is_some() {
         contribution
@@ -330,12 +309,9 @@ fn compose_entry(
 /// Pure: no env, no policy — every value and decision arrives on
 /// the verdict.
 ///
-/// `Approved` items are included; `Ignored` items are dropped; a
-/// single `Denied` aborts the whole resume with
-/// [`ComposeError::Denied`], because a project- or package-declared
-/// item the user explicitly rejected can't be silently dropped —
-/// the resulting session would be inconsistent with what its
-/// sources declared.
+/// `Approved` items are included and `Ignored` items are dropped. A single `Denied` aborts the
+/// whole resume with [`ComposeError::Denied`], because a rejected item cannot be silently
+/// dropped: the session would differ from what its sources declared.
 ///
 /// # Errors
 ///
@@ -352,7 +328,7 @@ pub fn resume_from_verdict(
     let PendingComposeState {
         daemon_packages,
         pending_vars,
-        pending_patches,
+        pending_attachments,
         pending_hooks,
         client_contribution,
     } = state;
@@ -361,23 +337,19 @@ pub fn resume_from_verdict(
     let mut composition = Composition::from_daemon_passthrough(daemon_packages, accepted_hooks);
 
     let accepted_vars = apply_var_verdicts(pending_vars, verdict.vars)?;
-    let accepted_patches = apply_patch_verdicts(&pending_patches, verdict.patches)?;
-    composition.extend_with(accepted_vars, accepted_patches)?;
+    let accepted_attachments =
+        apply_attachment_verdicts(&pending_attachments, verdict.attachments)?;
+    composition.extend_with(accepted_vars, accepted_attachments)?;
     composition.extend_from_wire(client_contribution)?;
     Ok(composition)
 }
 
 /// Walk the hook verdict, keeping the hooks the client approved.
 ///
-/// A hook the verdict never mentions is **dropped**, not kept: the
-/// stash is the daemon's, and silence from the client must fail closed.
-/// That is what makes a verdict from a client predating this gate safe
-/// — it simply carries no hook decisions, so no project hook runs.
+/// A hook the verdict never mentions is dropped, not kept: silence from the client must fail
+/// closed.
 ///
-/// A `Denied` verdict aborts the whole resume, matching vars and
-/// patches: a project-declared item the user explicitly refused can't
-/// be silently dropped, because the resulting session would differ from
-/// what the project declared without anyone being told.
+/// A `Denied` verdict aborts the whole resume, as it does for vars and attachments.
 ///
 /// # Errors
 ///
@@ -419,11 +391,8 @@ fn apply_hook_verdicts(
             accepted.push(hook);
         }
     }
-    // Anything still in the stash went unaddressed. Log it rather than
-    // failing: an older client legitimately sends no hook verdicts at
-    // all, and refusing the whole activation for that would break it
-    // against a newer daemon for no security gain — the hooks are
-    // already dropped.
+    // Log rather than fail: a client that sends no hook verdicts must still activate, and the
+    // hooks are already dropped.
     if !pending_hooks.is_empty() {
         tracing::info!(
             dropped = pending_hooks.len(),
@@ -442,28 +411,18 @@ fn apply_var_verdicts(
     mut pending_vars: BTreeMap<PendingId, ProvenancedVar>,
     var_verdicts: Vec<WireVarVerdict>,
 ) -> Result<Vec<SessionVar>, ComposeError> {
-    // Snapshot every stashed var's source before walking the
-    // verdict. The walk drains `pending_vars` via `take_pending`,
-    // so a duplicate-id verdict (Approved then Denied for the same
-    // id, or two Denieds for the same id) would otherwise see an
-    // already-drained stash and need to fall back to a placeholder
-    // for the `Denied` provenance. The snapshot makes the lookup
-    // order-independent and lets a duplicate id surface as a
-    // structured `InvalidWireItem` instead.
+    // Snapshot every stashed var's source before walking the verdict. The walk drains
+    // `pending_vars`, so a duplicate-id verdict would otherwise find the stash drained and have
+    // no source for the `Denied` provenance.
     let pending_var_sources: BTreeMap<PendingId, Source> = pending_vars
         .iter()
         .map(|(id, pv)| (*id, pv.source().clone()))
         .collect();
 
     let mut accepted: Vec<SessionVar> = Vec::new();
-    // A `PendingId` fans out to at most one var verdict — unlike
-    // patches, where one pending fans out to many files, each id
-    // here maps 1:1 to a pending var. A verdict carrying two entries
-    // for the same id (Approved+Approved, Approved+Ignored, etc.) is
-    // a broken client. Detect it with a `seen` set so the second
-    // occurrence surfaces as an actionable `duplicate` error rather
-    // than as the `unknown` fallout of the first occurrence having
-    // already drained the stash. Mirrors `apply_patch_verdicts`.
+    // Unlike attachments, each id maps 1:1 to a pending var, so a verdict with two entries for the
+    // same id is a broken client. The `seen` set reports it as `duplicate` rather than as the
+    // `unknown` fallout of the first entry having drained the stash.
     let mut seen: std::collections::BTreeSet<PendingId> = std::collections::BTreeSet::new();
     for v in var_verdicts {
         let id_for_dedupe = match &v {
@@ -480,10 +439,8 @@ fn apply_var_verdicts(
         match v {
             WireVarVerdict::Approved { id, value } => {
                 let pv = take_pending(&mut pending_vars, id, "var")?;
-                // The verdict's `value` is the client-resolved
-                // (possibly user-edited at prompt) value; the
-                // stashed `pv` supplies the source the wire schema
-                // doesn't echo.
+                // The verdict's `value` is the client-resolved value, possibly edited at the
+                // prompt. The stashed `pv` supplies the source the wire schema doesn't echo.
                 let (_, source) = pv.into_parts();
                 accepted.push(SessionVar::new(value.into(), source));
             }
@@ -512,34 +469,31 @@ fn apply_var_verdicts(
     Ok(accepted)
 }
 
-/// Walk the patch verdict against the stash without consuming
+/// Walk the attachment verdict against the stash without consuming
 /// entries — a single stashed `PendingId` backs many verdicts (one
-/// per glob match). Returns the [`SessionPatch`]es that survived or
+/// per glob match). Returns the [`SessionAttachment`]es that survived or
 /// surfaces a structured error for: duplicate `(id, host_path)`
 /// entries, missing/unknown `PendingId`s, stash entries the verdict
 /// never mentioned, or a `Denied` verdict.
-fn apply_patch_verdicts(
-    pending_patches: &BTreeMap<PendingId, ProvenancedPatch>,
-    patch_verdicts: Vec<WirePatchVerdict>,
-) -> Result<Vec<SessionPatch>, ComposeError> {
-    let mut accepted: Vec<SessionPatch> = Vec::new();
+fn apply_attachment_verdicts(
+    pending_attachments: &BTreeMap<PendingId, ProvenancedAttachment>,
+    attachment_verdicts: Vec<WireAttachmentVerdict>,
+) -> Result<Vec<SessionAttachment>, ComposeError> {
+    let mut accepted: Vec<SessionAttachment> = Vec::new();
     let mut touched_ids: std::collections::BTreeSet<PendingId> = std::collections::BTreeSet::new();
-    // Verdicts are deduped by `(PendingId, host_path)` — a client
-    // bug that submits two decisions for the same matched file
-    // (e.g. Approved then Ignored) would otherwise silently land
-    // one of them in the composition; instead, the duplicate
-    // surfaces as a structured error.
+    // Verdicts are deduped by `(PendingId, host_path)`, so two decisions for the same matched
+    // file are an error instead of one silently landing in the composition.
     let mut seen_entries: std::collections::BTreeSet<(PendingId, paths::HostAbsPath)> =
         std::collections::BTreeSet::new();
-    for p in patch_verdicts {
+    for p in attachment_verdicts {
         let (id, host_path_for_dedupe) = match &p {
-            WirePatchVerdict::Approved { id, host_path, .. }
-            | WirePatchVerdict::Ignored { id, host_path }
-            | WirePatchVerdict::Denied { id, host_path } => (*id, host_path.clone()),
+            WireAttachmentVerdict::Approved { id, host_path, .. }
+            | WireAttachmentVerdict::Ignored { id, host_path }
+            | WireAttachmentVerdict::Denied { id, host_path } => (*id, host_path.clone()),
         };
         if !seen_entries.insert((id, host_path_for_dedupe.clone())) {
             return Err(ComposeError::InvalidWireItem {
-                what: "verdict contains duplicate patch entry",
+                what: "verdict contains duplicate attachment entry",
                 context: format!(
                     "pending id {id:?}, host_path `{}`",
                     host_path_for_dedupe.as_str(),
@@ -548,40 +502,32 @@ fn apply_patch_verdicts(
         }
 
         match p {
-            WirePatchVerdict::Approved {
+            WireAttachmentVerdict::Approved {
                 id,
                 host_path,
                 destination,
             } => {
-                let pp = lookup_patch(pending_patches, id)?;
+                let pp = lookup_attachment(pending_attachments, id)?;
                 touched_ids.insert(id);
-                // Use the client-computed `destination`, not
-                // `pp.patch().dest()`. The pending's dest is the
-                // base (e.g. `~/.claude` for a `~/.claude/**` dir
-                // mapping) — reusing it would collapse every file's
-                // dest to that base and trigger the composer's
-                // patch-destination-conflict check on the second
-                // file. See the wire-side rationale on
-                // `WirePatchVerdict::Approved::destination`.
+                // Use the client-computed `destination`, not `pp.attachment().dest()`. The pending's
+                // dest is the base (e.g. `~/.claude` for a `~/.claude/**` mapping), which would
+                // collapse every file's dest to that base and trip the attachment-destination
+                // conflict check on the second file.
                 //
-                // Safe against sandbox-escape via a `..` traversal:
-                // `destination` deserialized through
-                // `SandboxRelPath::try_new`, which rejects both
-                // absolute paths and any `..` component. A malicious
-                // client crafting `"../../etc/foo"` never gets past
-                // wire parsing.
+                // A `..` traversal cannot arrive here: `destination` deserializes through
+                // `SandboxRelPath::try_new`, which rejects absolute paths and any `..` component.
                 let source = pp.source().clone();
-                accepted.push(SessionPatch::new(
-                    ResolvedPatch::new(host_path, destination),
+                accepted.push(SessionAttachment::new(
+                    ResolvedAttachment::new(host_path, destination),
                     source,
                 ));
             }
-            WirePatchVerdict::Ignored { id, host_path: _ } => {
-                lookup_patch(pending_patches, id)?;
+            WireAttachmentVerdict::Ignored { id, host_path: _ } => {
+                lookup_attachment(pending_attachments, id)?;
                 touched_ids.insert(id);
             }
-            WirePatchVerdict::Denied { id, host_path } => {
-                let pp = lookup_patch(pending_patches, id)?;
+            WireAttachmentVerdict::Denied { id, host_path } => {
+                let pp = lookup_attachment(pending_attachments, id)?;
                 let from = pp.source().clone();
                 return Err(ComposeError::Denied {
                     what: host_path.as_str().to_string(),
@@ -590,20 +536,17 @@ fn apply_patch_verdicts(
             }
         }
     }
-    // Every stashed pending patch must have been mentioned at least
-    // once by the verdict — a glob that matched zero files on the
-    // client should still emit an `Ignored` entry per file, or, if
-    // truly zero, a synthetic `Ignored { id, host_path: <glob> }`.
-    // The client today does this; missing means a malformed verdict.
-    if let Some((id, pp)) = pending_patches
+    // Every stashed pending attachment must be mentioned by the verdict. A glob that matched no file
+    // still gets an `Ignored { id, host_path: <glob> }` entry, so a miss is a malformed verdict.
+    if let Some((id, pp)) = pending_attachments
         .iter()
         .find(|(id, _)| !touched_ids.contains(id))
     {
         return Err(ComposeError::InvalidWireItem {
-            what: "verdict missing entry for pending patch",
+            what: "verdict missing entry for pending attachment",
             context: format!(
                 "pending id {id:?} (source pattern `{}`)",
-                pp.patch().source(),
+                pp.attachment().source(),
             ),
         });
     }
@@ -624,16 +567,16 @@ fn take_pending<T>(
     })
 }
 
-/// Look up a stashed pending patch by id without consuming the entry —
-/// a single stashed [`ProvenancedPatch`] backs many wire verdicts (one
+/// Look up a stashed pending attachment by id without consuming the entry —
+/// a single stashed [`ProvenancedAttachment`] backs many wire verdicts (one
 /// per expanded glob match), so the stash entry must outlive any single
 /// lookup. Returns a structured error if the id isn't on the stash.
-fn lookup_patch(
-    map: &BTreeMap<PendingId, ProvenancedPatch>,
+fn lookup_attachment(
+    map: &BTreeMap<PendingId, ProvenancedAttachment>,
     id: PendingId,
-) -> Result<&ProvenancedPatch, ComposeError> {
+) -> Result<&ProvenancedAttachment, ComposeError> {
     map.get(&id).ok_or(ComposeError::InvalidWireItem {
-        what: "verdict references unknown pending patch id",
+        what: "verdict references unknown pending attachment id",
         context: format!("pending id {id:?}"),
     })
 }
@@ -659,8 +602,6 @@ mod tests {
         }
     }
 
-    /// Empty wire contribution + no daemon items → empty composition
-    /// via the all-decided fast path.
     #[test]
     fn empty_inputs_produce_empty_composition() {
         let composer = SessionComposer::new(WireContribution::default());
@@ -675,9 +616,9 @@ mod tests {
             res.vars()
         );
         assert!(
-            res.patches().is_empty(),
+            res.attachments().is_empty(),
             "expected empty, got {:?}",
-            res.patches()
+            res.attachments()
         );
         assert!(
             res.packages().is_empty(),
@@ -691,10 +632,6 @@ mod tests {
         );
     }
 
-    /// A daemon-collected var becomes a `Pending` outcome with the
-    /// item in `response.vars` and the original session id on the
-    /// response. No policy is applied on the daemon side — the var
-    /// is routed back for the client to gate.
     #[test]
     fn daemon_collected_var_routes_to_pending() {
         use crate::core::compose::{Composable, Contribution, Error};
@@ -702,7 +639,6 @@ mod tests {
         use crate::core::source::ProvenancedVar;
         use crate::wire::primitives::WireVarSpec;
 
-        /// Test-only composable that emits a single project-origin var.
         struct ProjectVar;
         impl Composable for ProjectVar {
             fn contribute(
@@ -739,23 +675,19 @@ mod tests {
                 assert_eq!(response.vars.len(), 1);
                 let v = &response.vars[0];
                 assert_eq!(v.name, "PROJECT_VAR");
-                // Already-resolved → ships as Specified so the client
-                // doesn't re-resolve against its env.
                 assert!(
                     matches!(&v.spec, WireVarSpec::Specified { value } if value == "from-project")
                 );
                 assert!(
-                    response.patches.is_empty(),
+                    response.attachments.is_empty(),
                     "expected empty, got {:?}",
-                    response.patches
+                    response.attachments
                 );
                 assert!(
                     response.lifecycle_hooks.is_empty(),
                     "expected empty, got {:?}",
                     response.lifecycle_hooks
                 );
-                // Stash is empty (no packages or hooks collected); the
-                // client's wire contribution is the default we passed.
                 assert!(
                     state.daemon_packages.is_empty(),
                     "expected empty, got {:?}",
@@ -768,23 +700,12 @@ mod tests {
         }
     }
 
-    /// A daemon contribution carrying packages **and lifecycle hooks**
-    /// does *not* take the all-decided fast path: hooks now carry a
-    /// per-item verdict, so the client must gate them.
-    ///
-    /// This inverts the previous contract, deliberately. When hooks
-    /// were pass-through, a project whose only contribution was hooks
-    /// composed straight to `Ready` and never faced the policy — the
-    /// exact hole the hooks gate exists to close. Packages still have
-    /// no verdict and would take the fast path on their own.
     #[test]
     fn daemon_collected_hooks_route_to_pending_not_ready() {
         use crate::core::compose::{Composable, Contribution, Error};
         use crate::core::lifecyclehook::{HookScript, LifecycleHook};
         use crate::core::source::ProvenancedHook;
 
-        /// Test-only composable that emits one package and one hook,
-        /// both with project provenance, and no vars or patches.
         struct ProjectPkgAndHook;
         impl Composable for ProjectPkgAndHook {
             fn contribute(
@@ -813,15 +734,11 @@ mod tests {
             .unwrap()
         {
             ComposeOutcome::Pending { response, state } => {
-                // The hook is on the wire with an id the verdict can
-                // name, and stashed daemon-side under that same id.
                 assert_eq!(response.vars.len(), 0);
-                assert_eq!(response.patches.len(), 0);
+                assert_eq!(response.attachments.len(), 0);
                 assert_eq!(response.lifecycle_hooks.len(), 1);
                 let id = response.lifecycle_hooks[0].id;
                 assert!(state.pending_hooks.contains_key(&id));
-                // The package needs no verdict, so it waits on the
-                // stash rather than riding the response.
                 assert_eq!(state.daemon_packages.len(), 1);
                 assert_eq!(state.daemon_packages[0].package(), "ripgrep");
             }
@@ -831,9 +748,6 @@ mod tests {
         }
     }
 
-    /// Packages alone still take the fast path — adding the hooks
-    /// check to that branch must not have made every package-bearing
-    /// project pay for a round-trip.
     #[test]
     fn daemon_collected_packages_alone_still_route_to_ready() {
         use crate::core::compose::{Composable, Contribution, Error};
@@ -868,13 +782,6 @@ mod tests {
         );
     }
 
-    // ============================================================
-    // resume_from_verdict
-    // ============================================================
-
-    /// Build a `PendingComposeState` with a single daemon-collected
-    /// `PROJECT_VAR` keyed at `PendingId(0)`. Mirrors what
-    /// `SessionComposer::compose` would have stashed.
     fn stash_with_one_var(value: &str) -> (PendingComposeState, SessionId) {
         use crate::core::primitives::{ResolvedVar, VarValue};
         let id = SessionId::parse_str("00000000-0000-0000-0000-000000000042").unwrap();
@@ -895,15 +802,12 @@ mod tests {
             daemon_packages: Vec::new(),
             pending_hooks: BTreeMap::new(),
             pending_vars,
-            pending_patches: BTreeMap::new(),
+            pending_attachments: BTreeMap::new(),
             client_contribution: WireContribution::default(),
         };
         (state, id)
     }
 
-    /// An `Approved` verdict lands the var on the `Composition` with
-    /// the verdict's value and the stashed source — provenance is
-    /// reattached.
     #[test]
     fn resume_from_verdict_keeps_approved_var() {
         let (state, id) = stash_with_one_var("from-project");
@@ -917,7 +821,7 @@ mod tests {
                     carries_user_data: true,
                 },
             }],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         };
         let comp = resume_from_verdict(state, verdict).unwrap();
@@ -927,7 +831,6 @@ mod tests {
         assert!(matches!(comp.vars()[0].source(), Source::Project { .. },));
     }
 
-    /// An `Ignored` verdict drops the item silently.
     #[test]
     fn resume_from_verdict_drops_ignored_var() {
         let (state, id) = stash_with_one_var("v");
@@ -937,7 +840,7 @@ mod tests {
                 id: PendingId::new(0),
                 name: "PROJECT_VAR".into(),
             }],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         };
         let comp = resume_from_verdict(state, verdict).unwrap();
@@ -948,7 +851,6 @@ mod tests {
         );
     }
 
-    /// A `Denied` verdict aborts with `ComposeError::Denied`.
     #[test]
     fn resume_from_verdict_denied_var_aborts() {
         let (state, id) = stash_with_one_var("v");
@@ -958,7 +860,7 @@ mod tests {
                 id: PendingId::new(0),
                 name: "PROJECT_VAR".into(),
             }],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         };
         let err = resume_from_verdict(state, verdict).unwrap_err();
@@ -971,8 +873,6 @@ mod tests {
         }
     }
 
-    /// A verdict referencing a `PendingId` the stash doesn't have →
-    /// `InvalidWireItem`. Catches mis-correlated verdicts.
     #[test]
     fn resume_from_verdict_unknown_pending_id_errors() {
         let (state, id) = stash_with_one_var("v");
@@ -986,7 +886,7 @@ mod tests {
                     carries_user_data: true,
                 },
             }],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         };
         let err = resume_from_verdict(state, verdict).unwrap_err();
@@ -996,16 +896,13 @@ mod tests {
         );
     }
 
-    /// A verdict that omits an entry the stash holds → `InvalidWireItem`.
-    /// Catches under-specified verdicts that would leave items
-    /// silently in limbo.
     #[test]
     fn resume_from_verdict_missing_entry_errors() {
         let (state, id) = stash_with_one_var("v");
         let verdict = ContributionVerdict {
             session_id: id,
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         };
         let err = resume_from_verdict(state, verdict).unwrap_err();
@@ -1015,23 +912,19 @@ mod tests {
         );
     }
 
-    /// A stash with zero pending items + an empty verdict still
-    /// works — the path is degenerate (the composer wouldn't have
-    /// produced a Pending outcome from no pending items) but the
-    /// fn shouldn't error.
     #[test]
     fn resume_from_verdict_empty_inputs_yields_empty_composition() {
         let state = PendingComposeState {
             daemon_packages: Vec::new(),
             pending_hooks: BTreeMap::new(),
             pending_vars: BTreeMap::new(),
-            pending_patches: BTreeMap::new(),
+            pending_attachments: BTreeMap::new(),
             client_contribution: WireContribution::default(),
         };
         let verdict = ContributionVerdict {
             session_id: SessionId::nil(),
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         };
         let comp = resume_from_verdict(state, verdict).unwrap();
@@ -1041,9 +934,9 @@ mod tests {
             comp.vars()
         );
         assert!(
-            comp.patches().is_empty(),
+            comp.attachments().is_empty(),
             "expected empty, got {:?}",
-            comp.patches()
+            comp.attachments()
         );
         assert!(
             comp.packages().is_empty(),
@@ -1057,8 +950,6 @@ mod tests {
         );
     }
 
-    /// Build a `PendingComposeState` holding one package and one
-    /// project-declared hook, both from `/proj`.
     fn state_with_one_package_and_hook() -> PendingComposeState {
         use crate::core::lifecyclehook::{HookScript, LifecycleHook};
         let src = Source::Project {
@@ -1071,7 +962,7 @@ mod tests {
         PendingComposeState {
             daemon_packages: vec![ProvenancedPackage::new("ripgrep", src.clone())],
             pending_vars: BTreeMap::new(),
-            pending_patches: BTreeMap::new(),
+            pending_attachments: BTreeMap::new(),
             pending_hooks: [(PendingId::new(0), ProvenancedHook::new(hook, src))]
                 .into_iter()
                 .collect(),
@@ -1079,15 +970,13 @@ mod tests {
         }
     }
 
-    /// Packages pass through the resume (no per-item verdict); an
-    /// **approved** hook composes in.
     #[test]
     fn resume_from_verdict_passes_packages_and_keeps_approved_hooks() {
         use crate::wire::policy::WireHookVerdict;
         let verdict = ContributionVerdict {
             session_id: SessionId::nil(),
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![WireHookVerdict::Approved {
                 id: PendingId::new(0),
             }],
@@ -1098,18 +987,14 @@ mod tests {
         assert_eq!(comp.lifecycle_hooks().len(), 1);
     }
 
-    /// A hook the verdict never mentions is dropped rather than kept.
-    ///
-    /// This is the compatibility contract for a client that predates
-    /// the hooks gate: its verdict carries no hook decisions at all, so
-    /// silence must mean "do not run", never "run unchecked". Packages
-    /// are unaffected — they were never gated.
+    /// A client that predates the hooks gate sends no hook decisions, so silence must mean
+    /// "do not run".
     #[test]
     fn resume_from_verdict_drops_hooks_with_no_verdict() {
         let verdict = ContributionVerdict {
             session_id: SessionId::nil(),
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         };
         let comp = resume_from_verdict(state_with_one_package_and_hook(), verdict).unwrap();
@@ -1120,16 +1005,13 @@ mod tests {
         );
     }
 
-    /// An `Ignored` hook is dropped without failing the activation,
-    /// while a `Denied` one aborts the whole resume — the same split
-    /// the var and patch domains use.
     #[test]
     fn resume_from_verdict_ignores_or_denies_hooks() {
         use crate::wire::policy::WireHookVerdict;
         let ignored = ContributionVerdict {
             session_id: SessionId::nil(),
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![WireHookVerdict::Ignored {
                 id: PendingId::new(0),
             }],
@@ -1144,7 +1026,7 @@ mod tests {
         let denied = ContributionVerdict {
             session_id: SessionId::nil(),
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![WireHookVerdict::Denied {
                 id: PendingId::new(0),
             }],
@@ -1154,15 +1036,13 @@ mod tests {
         assert!(matches!(err, ComposeError::Denied { .. }), "got: {err:?}");
     }
 
-    /// A verdict naming an id the daemon never issued is a protocol
-    /// fault, not something to silently skip.
     #[test]
     fn resume_from_verdict_rejects_unknown_hook_id() {
         use crate::wire::policy::WireHookVerdict;
         let verdict = ContributionVerdict {
             session_id: SessionId::nil(),
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![WireHookVerdict::Approved {
                 id: PendingId::new(99),
             }],
@@ -1175,8 +1055,6 @@ mod tests {
         );
     }
 
-    /// The client's stashed wire contribution merges in on top of
-    /// the verdict-derived vars/patches.
     #[test]
     fn resume_from_verdict_merges_client_wire_contribution() {
         let client = WireContribution {
@@ -1194,13 +1072,13 @@ mod tests {
             daemon_packages: Vec::new(),
             pending_hooks: BTreeMap::new(),
             pending_vars: BTreeMap::new(),
-            pending_patches: BTreeMap::new(),
+            pending_attachments: BTreeMap::new(),
             client_contribution: client,
         };
         let verdict = ContributionVerdict {
             session_id: SessionId::nil(),
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         };
         let comp = resume_from_verdict(state, verdict).unwrap();
@@ -1208,7 +1086,6 @@ mod tests {
         assert_eq!(comp.vars()[0].var().name(), "EDITOR");
     }
 
-    /// Client-contributed vars survive into the merged composition.
     #[test]
     fn client_vars_appear_in_merged_composition() {
         let client = WireContribution {
@@ -1235,10 +1112,6 @@ mod tests {
         assert_eq!(merged.source(), &user_loadout());
     }
 
-    /// BOX-068: the daemon composes the project's part of the box from
-    /// the expanded entry the client sent. A list the entry carries is
-    /// applied, an empty one included. A list it leaves out keeps the
-    /// daemon's own project items of that kind.
     #[test]
     fn daemon_composes_from_received_spec_keeping_absent_lists_apart() {
         use crate::core::compose::{Composable, Contribution, Error};
@@ -1248,8 +1121,6 @@ mod tests {
         use crate::wire::primitives::WireVarSpec;
         use crate::wire::request::WireBoxEntry;
 
-        /// What the daemon reads from the project's `[session]` table:
-        /// one package, two vars and one hook.
         struct ProjectSession;
         impl Composable for ProjectSession {
             fn contribute(
@@ -1294,8 +1165,6 @@ mod tests {
             }
         };
 
-        // The entry carries packages, env_vars and an empty hook list, and
-        // no patches.
         let mut entry = WireBoxEntry::new("default", "session", project());
         entry.packages = Some(vec!["ripgrep".into(), "jq".into()]);
         entry.env_vars = Some(
@@ -1327,11 +1196,9 @@ mod tests {
             "a present empty hook list leaves the project none: {:?}",
             response.lifecycle_hooks
         );
-        assert_eq!(response.patches, []);
-        // The stash keeps the client's contribution without the entry.
+        assert_eq!(response.attachments, []);
         assert_eq!(state.client_contribution.entry, None);
 
-        // An entry with no lists leaves every project list as it is.
         let (response, state) = compose(WireBoxEntry::new("default", "session", project()));
         assert_eq!(state.daemon_packages.len(), 1);
         assert_eq!(response.vars.len(), 2);
@@ -1340,9 +1207,6 @@ mod tests {
         assert_eq!(response.lifecycle_hooks.len(), 1);
     }
 
-    /// T136: `compose_entry` sets each variable of the entry's one
-    /// `env_vars` table over the project's, a lower-case name included,
-    /// and a contribution's loadout variables travel under `env_vars`.
     #[test]
     fn compose_entry_sets_each_env_var() {
         use crate::core::compose::{Composable, Contribution, Error};
@@ -1351,7 +1215,6 @@ mod tests {
         use crate::wire::primitives::WireVarSpec;
         use crate::wire::request::WireBoxEntry;
 
-        /// The project's own variables: EDITOR and KEEP.
         struct ProjectVars;
         impl Composable for ProjectVars {
             fn contribute(
@@ -1405,8 +1268,6 @@ mod tests {
             entry: Some(Box::new(entry)),
             ..WireContribution::default()
         };
-        // The contribution reaches the daemon as JSON, with its loadout
-        // variables under `env_vars`.
         let json = serde_json_lenient::to_string(&sent).unwrap();
         assert!(json.contains(r#""env_vars":[{"#), "got: {json}");
         let received: WireContribution = serde_json_lenient::from_str(&json).unwrap();

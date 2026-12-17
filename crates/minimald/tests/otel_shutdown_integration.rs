@@ -254,7 +254,7 @@ fn spans_named(bodies: &[Vec<u8>], name: &str) -> usize {
         .sum()
 }
 
-/// TEL-038 (patch 23): a span of a task still alive when `Shutdown` arrives is
+/// TEL-038 (attachment 23): a span of a task still alive when `Shutdown` arrives is
 /// exported: here the `conn` span of a client connection held open across
 /// it, which the server's drain aborts after its grace (`SHUTDOWN_GRACE`).
 ///

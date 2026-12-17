@@ -18,7 +18,7 @@ pub(super) fn write_default_mfile(
 }
 
 /// The daemon log's one line for an activation refused on a declared host
-/// port that something else holds (NET-144): the session, the port, the
+/// port that something else holds (NET-144): the box, the port, the
 /// address and the holder (`box:<name>` or `host`).
 #[cfg(target_os = "linux")]
 fn warn_port_refusal(
@@ -36,7 +36,7 @@ fn warn_port_refusal(
     );
 }
 
-/// The egress *section* the gate compiles for a session: the materialized
+/// The egress *section* the gate compiles for a box: the materialized
 /// form of [`boxes::effective_egress`]'s answer — `None` for the
 /// allow-all default, the deny-all section for an absent declaration under the
 /// in-force default (NET-074), and a declaration with the destination lists
@@ -66,8 +66,8 @@ pub(crate) fn effective_egress_section(
 /// The context with its task state keyed on the record's host project, not
 /// on the workspace tree this daemon parsed the mfile from. Every box
 /// parses its mfile from the tree under `/tree`, native or VM, and that
-/// tree is laid out afresh under a new session id each time, so a key taken
-/// from it changes every session: every run starts empty and leaves an
+/// tree is laid out afresh under a new box id each time, so a key taken
+/// from it changes every box: every run starts empty and leaves an
 /// orphan behind (gominimal/minimal#1373, gominimal/minimal#1729). The host
 /// path does not change with the session, so a task's state is durable
 /// across sessions and bounded per project. Its own function, so a test can
@@ -83,7 +83,7 @@ pub(super) fn keyed_on_project(ctx: mctx::Context, record: &boxes::Record) -> mc
     )
 }
 
-/// The policy the gate enforces for a session: its declared ingress, and its
+/// The policy the gate enforces for a box: its declared ingress, and its
 /// egress resolved to the section [`effective_egress_section`] names — the
 /// deny-all section for an own-address box with no `egress` section once the
 /// default is in force (NET-074), the allow-all default for everything an
@@ -92,7 +92,7 @@ pub(super) fn keyed_on_project(ctx: mctx::Context, record: &boxes::Record) -> mc
 /// under, exactly as [`effective_egress_section`] documents. The
 /// declaration on the record is left untouched: the strict `BoxPolicy`
 /// a client reads back stays exactly what the box was launched with.
-pub(crate) fn effective_session_policy(
+pub(crate) fn effective_box_policy(
     policy: &boxes::BoxPolicy,
     network: boxes::NetworkMode,
     phase: boxes::EgressDefaultPhase,
@@ -113,7 +113,7 @@ pub(crate) fn effective_session_policy(
     }
 }
 
-/// How long [`BoxActor::check_composed_packages`] waits for the session
+/// How long [`BoxActor::check_composed_packages`] waits for the box
 /// graph to resolve before stepping aside.
 ///
 /// Evaluating the graph can clone the upstream repo when the daemon's
@@ -122,9 +122,9 @@ pub(crate) fn effective_session_policy(
 /// round-trip is otherwise the *client's* (`minimal-client`'s 60 s base
 /// plus the activate-hook budget; the dashboard grants only the base),
 /// and a client that expires does not cancel the daemon-side finalize:
-/// the session actor runs on, and may promote the record — running the
+/// the box actor runs on, and may promote the record — running the
 /// activate hooks on the way — while the client, which has already
-/// reported a failed activation and best-effort-destroyed the session,
+/// reported a failed activation and best-effort-destroyed the box,
 /// believes nothing was activated. So the daemon bounds the work it
 /// adds itself: past this deadline the check logs a warning, steps
 /// aside, and reports the skip back to the client. Expiry cancels the
@@ -134,7 +134,7 @@ pub(crate) fn effective_session_policy(
 /// resolving names at first exec as it always has.
 ///
 /// Half the client's 60 s base: a warm cache evaluates in seconds, well
-/// inside it, and what follows the check in finalize — patch
+/// inside it, and what follows the check in finalize — attachment
 /// materialization, and the host mint an activate hook needs — keeps
 /// the other half of the base for itself.
 pub(crate) const PACKAGE_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -150,7 +150,7 @@ pub(super) enum WorkspaceBaseline {
     /// Not armed yet: armed at finalize, or on the first launch of an actor
     /// that did not finalize the box.
     Unarmed,
-    /// Armed once and reused for the session's lifetime. Holds
+    /// Armed once and reused for the box's lifetime. Holds
     /// the arm result verbatim — including the `None` of a walk that timed out
     /// — so a rebuild never re-snapshots against a dirty tree.
     Armed(Option<Arc<DeltaSource>>),
@@ -205,10 +205,10 @@ impl BoxActor {
     fn watch_fallback_landing(&self, record: &Record, ingress: &boxes::IngressPolicy) {
         let book = Arc::clone(&self.loopback);
         let hostnames = Arc::clone(&self.hostnames);
-        let session = record.id;
+        let box_id = record.id;
         let mappings = ingress.port_mappings.clone();
         crate::traced::spawn_detached(
-            tracing::info_span!(parent: None, "session.fallback_port_watch", session = %session),
+            tracing::info_span!(parent: None, "session.fallback_port_watch", session = %box_id),
             async move {
                 if book.await_landing().await != crate::net::dns::RangeVerdict::Absent {
                     return;
@@ -216,7 +216,7 @@ impl BoxActor {
                 let held = hostnames
                     .read()
                     .expect("hostname registry lock poisoned")
-                    .fallback_port_refusal(session);
+                    .fallback_port_refusal(box_id);
                 let Some((port, holder)) = held else {
                     return;
                 };
@@ -230,7 +230,7 @@ impl BoxActor {
                     holder: minimald_rpc::PortHolder::Box(holder),
                 };
                 tracing::warn!(
-                    session = %session,
+                    session = %box_id,
                     port = refusal.port,
                     address = %std::net::Ipv4Addr::LOCALHOST,
                     holder = %refusal.holder.log_label(),
@@ -249,8 +249,8 @@ impl BoxActor {
     /// state until the client gates the returned items (`Ok(Some(response))`).
     ///
     /// Every failure leaves the actor alive and `Draft`: the caller decides
-    /// whether to retry with a different contribution or tear the session
-    /// down, so a compose error can't strand a half-built session.
+    /// whether to retry with a different contribution or tear the box
+    /// down, so a compose error can't strand a half-built box.
     ///
     /// A re-`ConfigureLoadout` against a session that already holds
     /// `Draft{pending: Some(_)}` is refused with `WouldBlock`: overwriting
@@ -285,7 +285,7 @@ impl BoxActor {
             BoxInner::Draft { pending: None } => {}
         }
         // Composing mid-upload would scaffold and resolve against a
-        // half-populated tree, and the session could then go `Active` with
+        // half-populated tree, and the box could then go `Active` with
         // the upload still streaming into it.
         if self.workspace_uploads_in_flight > 0 {
             return Err(std::io::Error::new(
@@ -301,11 +301,11 @@ impl BoxActor {
         // its baseline unioned with the composition's packages (see the note
         // on `BoxInner::Active::composition`), so a default written any
         // later never reaches the sandbox. Propagated, not logged — an
-        // activation that hands back a session id must hand back a usable
+        // activation that hands back a box id must hand back a usable
         // session, and a box with no blueprint can't run anything.
         //
         // Fenced: the scaffold resolves the default package repo over the
-        // network and runs inline on the session actor, so an unfenced call
+        // network and runs inline on the box actor, so an unfenced call
         // would pin a worker for the whole fetch. The compose shares the
         // fence: it resolves the graph through the checkouts cache, whose
         // lock may block for up to the lock timeout, and that wait must not
@@ -321,11 +321,11 @@ impl BoxActor {
             // Phase 1+2: resolve the project and drive the composer. Kept
             // fully synchronous — its non-`Send` intermediaries must not
             // cross an `.await`; `block_in_place` keeps them on this thread.
-            // A session activated with `--no-hooks` drops the project's
+            // A box activated with `--no-hooks` drops the project's
             // hooks here, the same way the client already dropped its
             // loadouts' before sending. Both ends honour the flag, so the
             // composition — and the snapshot persisted from it — records
-            // that the session has no hooks at all, rather than carrying
+            // that the box has no hooks at all, rather than carrying
             // hooks that every later transition has to remember to skip.
             composables::run_compose(
                 &self.daemon_ctx,
@@ -342,7 +342,7 @@ impl BoxActor {
             _ => scaffold_and_compose(),
         }?;
         // Set before the outcome match: whichever arm later promotes
-        // this session to `Active` — the one-shot `Ready` here, or the
+        // this box to `Active` — the one-shot `Ready` here, or the
         // `Pending` park resuming through `handle_verdict` — the
         // finalize check judges against the graph this same compose
         // evaluated, never a re-evaluation.
@@ -358,16 +358,16 @@ impl BoxActor {
                 // Compose finalized in one shot — the record is now
                 // `Materializing`, not yet `Active`. `Active` waits
                 // for `FinalizeSession` after the client has
-                // uploaded the composition's patches. Hostname
+                // uploaded the composition's attachments. Hostname
                 // registration is deferred to the same transition
                 // (a session isn't attachable until then, so
                 // publishing the route would let something reach a
-                // launcher that can't materialize its patches).
+                // launcher that can't materialize its attachments).
                 //
                 // Persist the composition snapshot before the record
                 // write so a crash at any point leaves either a
-                // reaped session (Pending/Materializing records are
-                // reaped at startup) or an Active session with its
+                // reaped box (Pending/Materializing records are
+                // reaped at startup) or an Active box with its
                 // sidecar intact.
                 self.record.store_composition(&composition).await?;
                 let mut record = object.record().clone();
@@ -400,11 +400,11 @@ impl BoxActor {
     /// Resume a `Draft` session with the client's verdict: finalize the
     /// composition and transition to `Active`.
     ///
-    /// Structured refusals — a session that is already `Active` or was never
+    /// Structured refusals — a box that is already `Active` or was never
     /// configured, and a verdict the composer can't apply — come back as a
     /// [`BoxStep::Fault`] and leave the session `Draft` and resumable, so
     /// a client that mis-gated an item can correct it and re-submit rather
-    /// than lose the session.
+    /// than lose the box.
     pub(super) async fn handle_verdict(
         &mut self,
         verdict: ContributionVerdict,
@@ -429,7 +429,7 @@ impl BoxActor {
         };
 
         // Clone rather than take: `resume_from_verdict` consumes the state,
-        // and a rejected verdict has to leave the session resumable.
+        // and a rejected verdict has to leave the box resumable.
         let composition = match resume_from_verdict((**pending).clone(), verdict) {
             Ok(c) => c,
             Err(e) => return Ok(BoxStep::Fault { error: e.into() }),
@@ -439,7 +439,7 @@ impl BoxActor {
         // write failure leaves both the record and the actor
         // `Draft`, so the client can re-submit the same verdict
         // once the store recovers. `Active` waits for a follow-up
-        // `FinalizeSession` after patches upload — see
+        // `FinalizeSession` after attachments upload — see
         // [`Self::finalize`] for the transition and its
         // preconditions.
         //
@@ -458,17 +458,17 @@ impl BoxActor {
         Ok(BoxStep::Materialized { id: record.id })
     }
 
-    /// Finalize a `Materializing` session: verify that the client
-    /// has uploaded its composition patches (marker present under
+    /// Finalize a `Materializing` box: verify that the client
+    /// has uploaded its composition attachments (marker present under
     /// `<workspace>/patches/`), promote the record
     /// `Materializing → Active`, and publish the PTask route so
     /// the session becomes attachable.
     ///
-    /// Idempotent: a session already in `Active` (client retried
+    /// Idempotent: a box already in `Active` (client retried
     /// after a network blip that lost the ack) returns success
     /// without side effects. Refuses `Pending` or `Draft` sessions
     /// with `WrongState`; refuses `Materializing` sessions without
-    /// a patches-ready marker with a "patches upload never
+    /// an attachments-ready marker with a "attachments upload never
     /// finished" fault.
     pub(super) async fn finalize(
         &mut self,
@@ -490,11 +490,11 @@ impl BoxActor {
                 // restart survived the reap in `BoxManager::init`
                 // (delete failed, log-and-skip). Without the
                 // in-memory composition we can't tell whether the
-                // patches were uploaded; `has_patches` below would
+                // attachments were uploaded; `has_attachments` below would
                 // trivially match `false` and skip the marker
-                // check, then `materialize_patches_into_home`
+                // check, then `materialize_attachments_into_home`
                 // would iterate an empty composition and no-op —
-                // silently promoting the session to `Active` with
+                // silently promoting the box to `Active` with
                 // an empty home. Fault the finalize so the client
                 // sees the problem instead of the user attaching
                 // to a broken shell.
@@ -512,33 +512,33 @@ impl BoxActor {
                     ));
                 }
 
-                // Precondition: patches marker present on disk. The
-                // marker is the last thing the patches unpacker
-                // writes, so its presence proves every patch is
+                // Precondition: attachments marker present on disk. The
+                // marker is the last thing the attachments unpacker
+                // writes, so its presence proves every attachment is
                 // staged. Without this check a client-side bug
-                // that skipped the patches upload would silently
-                // yield an Active session with a broken sandbox
+                // that skipped the attachments upload would silently
+                // yield an Active box with a broken sandbox
                 // rootfs.
                 //
-                // Short-circuit: a composition with no patches has
+                // Short-circuit: a composition with no attachments has
                 // nothing for the client to upload, so the marker
                 // isn't required. Callers with empty compositions
                 // (internal ones — sftp/exec/session-recovery — and
                 // any project with no fs mappings) go straight
                 // through here.
                 let paths_obj = self.record.object().await?;
-                let patches_dir = paths_obj.patches_path();
-                let has_patches = matches!(
+                let attachments_dir = paths_obj.attachments_path();
+                let has_attachments = matches!(
                     &self.inner,
                     BoxInner::Active {
                         composition: Some(c),
                         ..
-                    } if !c.patches().is_empty()
+                    } if !c.attachments().is_empty()
                 );
-                if has_patches {
-                    let marker = patches_dir
+                if has_attachments {
+                    let marker = attachments_dir
                         .as_utf8_path()
-                        .join(crate::rpc::PATCHES_READY_MARKER);
+                        .join(crate::rpc::ATTACHMENTS_READY_MARKER);
                     // Distinguish "marker absent" (client forgot the
                     // upload; retry the upload + FinalizeSession)
                     // from "we couldn't tell" (permissions, filesystem
@@ -549,21 +549,24 @@ impl BoxActor {
                     let marker_present = tokio::fs::try_exists(&marker).await.map_err(|e| {
                         std::io::Error::new(
                             e.kind(),
-                            format!("checking patches-ready marker at {}: {e}", marker.as_str()),
+                            format!(
+                                "checking attachments-ready marker at {}: {e}",
+                                marker.as_str()
+                            ),
                         )
                     })?;
                     if !marker_present {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
-                            "patches upload never completed; cannot finalize \
-                             (upload patches, then retry the activation)",
+                            "attachments upload never completed; cannot finalize \
+                             (upload attachments, then retry the activation)",
                         ));
                     }
                 }
 
                 // Same precondition for hook scripts that arrive by
                 // upload. Without it, a client that skipped that upload
-                // would produce an `Active` session whose hooks name
+                // would produce an `Active` box whose hooks name
                 // files that were never staged — and the first symptom
                 // would be an activation hook failing at some later
                 // point, far from the cause. Which hooks those are is
@@ -598,7 +601,7 @@ impl BoxActor {
 
                 // Every composed package name has to resolve before the
                 // record is promoted: otherwise activate hands back an id
-                // for a session whose first spawn fails with `no such
+                // for a box whose first spawn fails with `no such
                 // package`. Refusing here leaves the record unpromoted,
                 // and the client's activate cleanup removes it.
                 let mut package_check_skipped = false;
@@ -611,7 +614,7 @@ impl BoxActor {
                     package_check_skipped = self.check_composed_packages(comp).await?;
                 }
 
-                // Materialize the composition's patches into the
+                // Materialize the composition's attachments into the
                 // session's home dir. Done here — once — rather
                 // than on every attach so the sandbox home is
                 // populated exactly at the point the session
@@ -619,14 +622,14 @@ impl BoxActor {
                 // the same tree without re-copying (which would
                 // clobber any in-sandbox modifications the user
                 // made in prior attaches). If the composition has
-                // no patches, this is a no-op.
+                // no attachments, this is a no-op.
                 if let BoxInner::Active {
                     composition: Some(comp),
                     ..
                 } = &self.inner
                 {
                     let home = paths_obj.home_path();
-                    materialize_patches_into_home(&patches_dir, &home, comp).await?;
+                    materialize_attachments_into_home(&attachments_dir, &home, comp).await?;
                 }
 
                 // The workspace baseline is armed here, once the upload and
@@ -642,7 +645,7 @@ impl BoxActor {
                     self.workspace_baseline = WorkspaceBaseline::Armed(delta);
                 }
 
-                // Activate hooks run here — after the patches are in the
+                // Activate hooks run here — after the attachments are in the
                 // sandbox home, before the session becomes attachable —
                 // so setup work and its failures land at
                 // `min session activate` rather than at some later
@@ -654,7 +657,7 @@ impl BoxActor {
                 // the next attach reuses it, and whatever the hooks put
                 // in `/tmp` survives into the session instead of dying
                 // with a throwaway sandbox. Gated on there actually
-                // being activate hooks, so a session without them pays
+                // being activate hooks, so a box without them pays
                 // nothing and comes up exactly as before.
                 //
                 // The box's name and publish come first (NET-010/NET-011):
@@ -673,10 +676,10 @@ impl BoxActor {
                 // activate hook that fails, a launch that cannot start, the
                 // record write — leaves the publish standing on a
                 // `Materializing` record, and the client's activate cleanup
-                // destroys the session, whose destroy withdraws the publish,
+                // destroys the box, whose destroy withdraws the publish,
                 // the name and any grant for good
                 // ([`Self::deregister_hostname`]). A retried finalize
-                // registers again, which is idempotent for one session id.
+                // registers again, which is idempotent for one box id.
                 #[cfg(target_os = "linux")]
                 let yielded_ports = self.register_hostname(&record, true).await;
                 #[cfg(target_os = "linux")]
@@ -924,17 +927,14 @@ impl BoxActor {
                                 warn_port_refusal(&record, published, &refusal);
                             }
                         })?;
-                    let outcomes = run_session_hooks(
-                        &self.inner,
-                        &self.record,
-                        crate::hooks::HookEvent::Activate,
-                    )
-                    .await;
+                    let outcomes =
+                        run_box_hooks(&self.inner, &self.record, crate::hooks::HookEvent::Activate)
+                            .await;
                     // Unlike every other transition, an activate failure
                     // aborts: a development environment whose setup
                     // script failed is not the environment the user
                     // asked for, and handing back a quietly-wrong
-                    // session is worse than refusing.
+                    // box is worse than refusing.
                     if let Some(failed) = outcomes.iter().find(|o| o.failed()) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
@@ -994,7 +994,7 @@ impl BoxActor {
     }
 
     /// Kicks off a background package build as a side-op and registers it on
-    /// this session, returning the receiver end of its event stream. The build
+    /// this box, returning the receiver end of its event stream. The build
     /// runs against a fresh workspace-rooted context (rebuilt per call so it
     /// tracks `minimal.toml` edits).
     ///
@@ -1019,10 +1019,10 @@ impl BoxActor {
     }
 
     /// Kicks off a background check run as a side-op and registers it on this
-    /// session, returning the receiver end of its result stream. Like
+    /// box, returning the receiver end of its result stream. Like
     /// [`start_build`](Self::start_build) it runs against a fresh
     /// workspace-rooted context, so it sees `minimal.toml` edits made since the
-    /// session came up.
+    /// box came up.
     ///
     /// The returned receiver closes when the run ends.
     pub(super) async fn start_check(
@@ -1042,9 +1042,9 @@ impl BoxActor {
     }
 
     /// Kicks off a background materialize run as a side-op and registers it on
-    /// this session, returning the receiver end of its stream. Like
+    /// this box, returning the receiver end of its stream. Like
     /// [`start_build`](Self::start_build) it runs against a fresh
-    /// workspace-rooted context, so it sees outputs declared since the session
+    /// workspace-rooted context, so it sees outputs declared since the box
     /// came up. The receiver closes when the run ends.
     pub(super) async fn start_materialize(
         &mut self,
@@ -1064,7 +1064,7 @@ impl BoxActor {
         Ok(rx)
     }
 
-    /// Produces this session's arm result for [`WorkspaceBaseline`]: the
+    /// Produces this box's arm result for [`WorkspaceBaseline`]: the
     /// persisted sidecar when one is readable — so a daemon restart keeps
     /// the activation-time baseline — and a fresh walk otherwise, persisted
     /// best-effort so the next restart finds it. Every failure degrades to
@@ -1099,7 +1099,7 @@ impl BoxActor {
         let delta = DeltaSource::arm(workspace_root).await;
         // Persist the arm result — a failed arm included, so a restart
         // honors "change detection disabled" instead of re-snapshotting a
-        // tree the session may already have modified.
+        // tree the box may already have modified.
         match workspace_delta::to_sidecar_bytes(delta.as_ref()) {
             Ok(bytes) => {
                 if let Err(e) = self.record.store_delta_baseline(bytes).await {
@@ -1131,15 +1131,15 @@ impl BoxActor {
         }
     }
 
-    /// Return this session's workspace-rooted [`mctx::Context`].
+    /// Return this box's workspace-rooted [`mctx::Context`].
     ///
-    /// This is NOT cached to enable session execution to change as the
+    /// This is NOT cached to enable box execution to change as the
     /// `minimal.toml` file changes.
     ///
     /// Gated on the same lifecycle status as [`BoxActor::attach`]:
     /// the on-disk record must be `Active`. `BoxInner::Active`
     /// alone doesn't distinguish `Materializing` (composition done,
-    /// patches not yet uploaded and not yet materialized into the
+    /// attachments not yet uploaded and not yet materialized into the
     /// sandbox home) from `Active` (fully ready). Building a
     /// context and running a task against a `Materializing`
     /// session would execute against an unpopulated home dir —
@@ -1189,13 +1189,13 @@ impl BoxActor {
         )
     }
 
-    /// The mctx [`Config`] rooted at this session's workspace, shared by the
-    /// scaffold and context-construction paths so both see one session.
+    /// The mctx [`Config`] rooted at this box's workspace, shared by the
+    /// scaffold and context-construction paths so both see one box.
     ///
     /// [`Config`]: mctx::Config
     pub(super) fn workspace_config(&self, wsp: &DaemonAbsPath) -> Result<mctx::Config, String> {
         // A nested `run <task>` from a task's sandbox is gated (inbox#602).
-        crate::task_patches::config_builder()
+        crate::task_attachments::config_builder()
             .with_repo_dir(wsp.as_utf8_path())
             .with_cache_dir(self.minimal_cache_dir.as_utf8_path())
             .with_state_dir(self.minimal_state_dir.as_utf8_path())
@@ -1205,30 +1205,33 @@ impl BoxActor {
             // surface on the same tracker even though only a mint renders it.
             .with_operation_tracker(self.tracker.clone())
             .with_daemon_id(self.daemon_ctx.daemon_id().unwrap()) // always set under minimald
+            // The box's links are judged as the daemon judges every box's.
+            .with_box_local_links(self.daemon_ctx.config().box_local_links())
             .build()
             .map_err(|e| mctx::Error::from(e).to_string())
     }
 
     /// TEMPORARY: write a default shell-stack `minimal.toml` into the
     /// session's workspace if it has none, so [`mctx::Context::new`] can
-    /// succeed and the session gets a usable set of packages. A workspace
+    /// succeed and the box gets a usable set of packages. A workspace
     /// that already holds an uploaded `minimal.toml` is left alone.
     ///
     /// Runs from [`Self::configure_loadout`], ahead of the composition that
     /// decides the launcher's packages; [`Self::build_context`] repeats it as
-    /// an idempotent backstop for sessions brought up from disk.
+    /// an idempotent backstop for boxes brought up from disk.
     pub(super) fn scaffold_mfile_if_missing(&self, wsp: &DaemonAbsPath) -> Result<(), String> {
-        if wsp.as_utf8_path().join(mfile::MFILE_NAME).exists() {
-            return Ok(());
-        }
-        // Read beneath the workspace: the box controls it.
+        // Looked up beneath the workspace only: the box controls it, so a
+        // look-up by plain path would follow a link there out of it
+        // (inbox#1258).
         match mfile::File::from_dir_within(wsp.as_utf8_path()) {
             Ok(_) => Ok(()), // it exists
             Err(mfile::Error::NotFound) => {
                 let (toml_path, content) = self.default_mfile_plan(wsp)?;
                 write_default_mfile(wsp.as_utf8_path().as_std_path(), &toml_path, content)
             }
-            Err(e) => Err(e.to_string()),
+            // A file is there and the read refused it: no scaffold. The
+            // compose reads it again and reports the refusal.
+            Err(_) => Ok(()),
         }
     }
 
@@ -1269,7 +1272,7 @@ impl BoxActor {
     }
 
     /// Do the actual context construction: run [`mctx::Context::new`] against
-    /// a session-rooted [`Config`]. Called at most once per actor lifetime by
+    /// a box-rooted [`Config`]. Called at most once per actor lifetime by
     /// [`Self::context`].
     ///
     /// The workspace mfile it parses is either the client's uploaded one or
@@ -1358,7 +1361,7 @@ impl BoxActor {
         Ok(minimald_rpc::PrepareBuildBoxesResponse {})
     }
 
-    /// Refuse a composition that names a package the session's graph does
+    /// Refuse a composition that names a package the box's graph does
     /// not declare, naming each such package and who declared it (the
     /// project or a loadout).
     ///
@@ -1383,7 +1386,7 @@ impl BoxActor {
     /// verdict.
     ///
     /// Returns `Ok(true)` when the check stepped aside (expired deadline,
-    /// no session context, or no package graph) so the client can warn the
+    /// no box context, or no package graph) so the client can warn the
     /// operator; `Ok(false)` when it ran to a verdict (nothing unknown, or
     /// an unknown package refused via `Err`).
     pub(super) async fn check_composed_packages(

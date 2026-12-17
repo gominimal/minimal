@@ -1,9 +1,6 @@
-//! The `min session` commands, one module per verb. The clap handlers stay
-//! in `session.rs` and call into these modules.
-//!
-//! `cmd/mod.rs` mounts this file as `box_verbs`, not `boxes`: a `boxes`
-//! module in `cmd` would shadow the `boxes` crate for every sibling that
-//! reaches it through `use super::*`.
+//! One module per box verb. `cmd/mod.rs` mounts this file as `box_verbs`, not `boxes`, because a
+//! `boxes` module in `cmd` would shadow the `boxes` crate for every sibling that reaches it through
+//! `use super::*`.
 
 use super::*;
 
@@ -45,18 +42,29 @@ pub(crate) use events::*;
 pub(crate) use exec::*;
 pub(crate) use exports::*;
 pub(crate) use lifecycle::*;
-pub use lifecycle::{BoxRenameRefusal, BoxRunningRefusal, PruneNeedsYes};
+pub use lifecycle::{BoxBeingCreatedRefusal, BoxRenameRefusal, BoxRunningRefusal, PruneNeedsYes};
 pub use list::*;
 pub use policy::*;
+pub(crate) use show::shell_word;
 pub use show::*;
 pub(crate) use vm_host::*;
 pub use wait::BoxTimedOut;
 pub(crate) use wait::*;
 
-/// `min session logs`, `min task logs` and `min box logs` (BOX-155,
-/// BCLI-012): the `min box logs` verb, filtered to `box_type` under a type
-/// noun. `verb` is the command as the person typed it, for the log.
-pub(crate) async fn cmd_box_logs(
+/// `verb` is the command as the person typed it, for the log.
+pub(crate) async fn cmd_box_logs_or_exec(
+    global: &GlobalArgs,
+    args: BoxLogsExecArgs,
+    box_type: Option<&str>,
+    verb: &'static str,
+) -> Result<(), anyhow::Error> {
+    match args.exec.as_deref() {
+        Some(exec) => cmd_box_logs_exec(global, &args.logs.target, exec, box_type, verb).await,
+        None => cmd_box_logs(global, args.logs, box_type, verb).await,
+    }
+}
+
+async fn cmd_box_logs(
     global: &GlobalArgs,
     args: BoxLogsArgs,
     box_type: Option<&str>,
@@ -69,16 +77,9 @@ pub(crate) async fn cmd_box_logs(
     box_logs_on_hosts(hosts, &args, box_type, verb, stdout_is_terminal, &mut out).await
 }
 
-/// The logs verb over the local `hosts`: resolves the box among the boxes
-/// of `box_type`, or of every type when it is `None`, reads its output log
-/// from the start, and writes it to `out`. With `-f`, it keeps writing new
-/// output until the box is removed. The verb, the box id and the outcome go
-/// to the log.
-///
-/// A box with a terminal writes terminal control sequences into its
-/// output. When `out` is not a terminal and `--raw` is not given, those
-/// sequences are removed, so a pipe or a file gets the text alone. Every
-/// other read writes each byte as the box wrote it.
+/// A box with a terminal writes terminal control sequences into its output. When `out` is not a
+/// terminal and `--raw` is not given, those sequences are removed. Every other read writes each
+/// byte as the box wrote it.
 pub(crate) async fn box_logs_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     args: &BoxLogsArgs,
@@ -116,7 +117,26 @@ pub(crate) async fn box_logs_on_hosts(
                 tracing::warn!(verb, box_id = %box_id, "open the log read: {e:#}");
                 log_read_failed(address)
             })?;
-        copy_log(verb, address, &mut lines, strip.as_mut(), out).await
+        // `-f` reads the box's record over a second connection while it follows, to say when the
+        // box ended.
+        let mut watch = if args.follow {
+            box_host_client(&resolved.host)
+                .await
+                .inspect_err(|e| tracing::info!(verb, box_id = %box_id, "no end watch: {e:#}"))
+                .ok()
+                .map(|client| EndWatch::new(client, box_id, address))
+        } else {
+            None
+        };
+        copy_log(
+            verb,
+            address,
+            &mut lines,
+            strip.as_mut(),
+            out,
+            watch.as_mut(),
+        )
+        .await
     }
     .await;
     let outcome = if written.is_ok() { "ok" } else { "error" };
@@ -124,9 +144,7 @@ pub(crate) async fn box_logs_on_hosts(
     written
 }
 
-/// Whether the stored spec of box `box_id` gives it a terminal. Only the
-/// strip decision depends on this read, so a failed read gives `false`:
-/// the log is then written as the box wrote it. The detail goes to the log.
+/// A failed read gives `false`, so the log is written as the box wrote it.
 async fn box_has_terminal(
     client: &mut client::Client,
     verb: &'static str,
@@ -149,15 +167,159 @@ async fn box_has_terminal(
     }
 }
 
-/// Removes terminal control sequences from a byte stream that arrives in
-/// chunks: CSI sequences (`ESC [`), OSC strings (`ESC ]`, ended by BEL or
-/// `ESC \`), the DCS, SOS, PM and APC strings, the other escape sequences,
-/// and the C0 control codes except tab, line feed and carriage return. A
-/// sequence can be split across chunks: the state carries over. A line
-/// feed ends an OSC, DCS, SOS, PM or APC string that has no end. A line
-/// feed or a carriage return ends a CSI or escape sequence that has no
-/// final byte, and stays as text. Bytes of
-/// 0x80 and up pass through, so UTF-8 text stays whole.
+const END_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub(crate) struct EndWatch {
+    client: client::Client,
+    box_id: boxes::SessionId,
+    label: String,
+    ends: Option<usize>,
+    starts_again: bool,
+}
+
+impl EndWatch {
+    fn new(client: client::Client, box_id: boxes::SessionId, label: &str) -> Self {
+        Self {
+            client,
+            box_id,
+            label: label.to_owned(),
+            ends: None,
+            starts_again: true,
+        }
+    }
+}
+
+/// The ends are the box's `exited` events, so a box that starts again and ends between two reads
+/// still gets its line. Without a watch it never returns.
+async fn watch_end(watch: Option<&mut EndWatch>) {
+    let Some(watch) = watch else {
+        return std::future::pending().await;
+    };
+    tokio::time::sleep(END_WATCH_INTERVAL).await;
+    let Some(reasons) = ended_reasons(&mut watch.client, watch.box_id).await else {
+        return;
+    };
+    let current = match watch.ends {
+        None => {
+            let shown = current_end(&mut watch.client, watch.box_id).await;
+            if let Some((_, starts_again)) = shown {
+                watch.starts_again = starts_again;
+            }
+            shown.map(|(state, _)| state)
+        }
+        Some(_) => None,
+    };
+    for state in ends_to_say(watch.ends, &reasons, current.as_deref()) {
+        crate::human_output::to_stderr(&format!(
+            "{}\n",
+            crate::human_output::Style::for_stderr().dim(&follow_ended_line(
+                &watch.label,
+                state,
+                watch.starts_again
+            ))
+        ));
+    }
+    watch.ends = Some(reasons.len());
+}
+
+pub(crate) fn ends_to_say<'a>(
+    seen: Option<usize>,
+    reasons: &'a [String],
+    current: Option<&'a str>,
+) -> Vec<&'a str> {
+    match seen {
+        None => current
+            .filter(|state| matches!(*state, "stopped" | "exited"))
+            .into_iter()
+            .collect(),
+        Some(seen) => reasons
+            .get(seen..)
+            .unwrap_or_default()
+            .iter()
+            .map(|reason| {
+                if reason == "stopped" {
+                    "stopped"
+                } else {
+                    "exited"
+                }
+            })
+            .collect(),
+    }
+}
+
+async fn ended_reasons(
+    client: &mut client::Client,
+    box_id: boxes::SessionId,
+) -> Option<Vec<String>> {
+    use minimald_rpc::ReadEventsUpdate;
+    let mut lines = client.read_box_events(box_id, false).await.ok()?;
+    let mut reasons = Vec::new();
+    loop {
+        let line = lines.next_line().await.ok()??;
+        match serde_json_lenient::from_str::<ReadEventsUpdate>(&line).ok()? {
+            ReadEventsUpdate::Event { event }
+                if event.kind == boxes::events::BoxEventType::Exited =>
+            {
+                reasons.push(
+                    event
+                        .data
+                        .get("reason")
+                        .and_then(serde_json_lenient::Value::as_str)
+                        .unwrap_or("exit")
+                        .to_owned(),
+                );
+            }
+            ReadEventsUpdate::Event { .. } => {}
+            ReadEventsUpdate::Done | ReadEventsUpdate::Reaped => return Some(reasons),
+            ReadEventsUpdate::Failed { .. } => return None,
+        }
+    }
+}
+
+async fn current_end(
+    client: &mut client::Client,
+    box_id: boxes::SessionId,
+) -> Option<(String, bool)> {
+    use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
+    match client
+        .oneshot_rpc::<ShowBox>(ShowBoxRequest { id: box_id })
+        .await
+    {
+        Ok(Errorable::Ok(shown)) => {
+            let again = starts_again(shown.record.pty_enabled, shown.record.lifetime.as_deref());
+            Some((shown.record.state, again))
+        }
+        _ => None,
+    }
+}
+
+/// `min box attach` and `min box resume` resume a box whose spec sets `pty_enabled`, and `min box
+/// restart` restarts one whose spec sets `lifetime = "until_stopped"`.
+pub(crate) fn starts_again(pty_enabled: bool, lifetime: Option<&str>) -> bool {
+    pty_enabled || lifetime == Some("until_stopped")
+}
+
+/// A watch that could not read the box passes `true` for `starts_again`, which claims no more than
+/// the code knows.
+pub(crate) fn follow_ended_line(label: &str, state: &str, starts_again: bool) -> String {
+    let label = crate::human_errors::printable(label);
+    let ended = if state == "stopped" {
+        "was stopped"
+    } else {
+        "has ended"
+    };
+    if starts_again {
+        format!("{label} {ended}; more comes only if it starts again.")
+    } else {
+        format!("{label} {ended}; its log is complete.")
+    }
+}
+
+/// Removes terminal control sequences from a byte stream that arrives in chunks: CSI, OSC, DCS,
+/// SOS, PM and APC sequences, other escape sequences, and C0 control codes except tab, line feed
+/// and carriage return. The state carries across chunks. A line feed ends a string with no end, and
+/// a line feed or carriage return ends a sequence with no final byte. Either stays as text. Bytes
+/// of 0x80 and up pass through, so UTF-8 text stays whole.
 #[derive(Debug, Default)]
 pub(crate) struct ControlStripper {
     state: StripState,
@@ -165,16 +327,11 @@ pub(crate) struct ControlStripper {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum StripState {
-    /// Plain text.
     #[default]
     Ground,
-    /// After ESC.
     Escape,
-    /// After ESC and one or more intermediate bytes.
     EscapeIntermediate,
-    /// Inside a CSI sequence, before its final byte.
     Csi,
-    /// Inside an OSC, DCS, SOS, PM or APC string.
     ControlString,
     /// After ESC inside such a string.
     StringEscape,
@@ -187,8 +344,6 @@ impl ControlStripper {
     const CAN: u8 = 0x18;
     const SUB: u8 = 0x1a;
 
-    /// Appends the text of `chunk` to `text`, without the control
-    /// sequences.
     pub(crate) fn strip(&mut self, chunk: &[u8], text: &mut Vec<u8>) {
         for &byte in chunk {
             self.step(byte, text);
@@ -279,7 +434,6 @@ impl ControlStripper {
     }
 }
 
-/// The error for a log read that did not start or did not end cleanly.
 fn log_read_failed(address: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "Could not read the output of box {address}. \
@@ -287,20 +441,24 @@ fn log_read_failed(address: &str) -> anyhow::Error {
     )
 }
 
-/// Writes every `Output` chunk of the read to `out`, until the read ends.
-/// A `Failed` update, a line this build cannot decode, and a stream that
-/// ends with no last update are errors. The detail goes to the log.
 async fn copy_log(
     verb: &'static str,
     address: &str,
     lines: &mut client::SubsystemLines,
     mut strip: Option<&mut ControlStripper>,
     out: &mut dyn std::io::Write,
+    mut watch: Option<&mut EndWatch>,
 ) -> Result<(), anyhow::Error> {
     use minimald_rpc::ReadLogUpdate;
     let mut text = Vec::new();
     loop {
-        let line = match lines.next_line().await {
+        let next = loop {
+            tokio::select! {
+                next = lines.next_line() => break next,
+                () = watch_end(watch.as_deref_mut()) => {}
+            }
+        };
+        let line = match next {
             Ok(Some(line)) => line,
             Ok(None) => {
                 tracing::warn!(verb, box_name = address, "the log read ended early");

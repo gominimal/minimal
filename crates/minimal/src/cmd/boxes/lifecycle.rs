@@ -1,37 +1,22 @@
-//! `min session destroy`, `stop` and `rename`: the box lifecycle helpers.
-//! `min box stop` (BOX-013, BCLI-059), `min box rm` (BOX-019, BCLI-060,
-//! BCLI-004), `min box rename` (BOX-010, BCLI-058) and `min box prune`
-//! (BOX-021, BCLI-061, BCLI-005) live here too.
+//! The box lifecycle commands (stop, rm, rename, restart, prune) and the at-risk gate they
+//! share with destroy.
 
 use super::*;
 
-/// What the daemon's at-risk report means for the destroy gate.
-///
-/// The three-way split is deliberate: proven-clean destroys without a word,
-/// proven-dirty gates with the listing, and unknowable gates without one —
-/// an unreadable tree (an RPC failure, a failed read) cannot prove dirt, but
-/// it cannot prove cleanliness either, so the gate stays conservative.
+/// What the daemon's at-risk report means for the destroy gate. A tree that cannot be read proves
+/// neither dirt nor cleanliness, so it gates without a listing.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AtRiskState {
-    /// Proven clean: everything committed and pushed, or nothing changed
-    /// since activation. Destroy proceeds without a prompt.
     Clean,
-    /// At-risk work, with the rendered listing lines to print above the
-    /// confirm. `files_at_risk` is false when the only work at risk is
-    /// commits that no remote has, so the refusal names commits, not files.
+    /// `files_at_risk` is false when the only work at risk is commits that no remote has.
     Dirty {
         lines: Vec<String>,
         files_at_risk: bool,
     },
-    /// The state could not be determined: gate, but without a listing.
     Unknowable,
-    /// The daemon tried to check the files and said what failed: gate, and
-    /// name the failure.
     Unreadable(CheckFailure),
 }
 
-/// What failed when the daemon could not check a box's files: the path it
-/// could not check, and the failure in plain words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CheckFailure {
     pub(crate) path: String,
@@ -39,9 +24,8 @@ pub(crate) struct CheckFailure {
 }
 
 impl CheckFailure {
-    /// The sentence that names the path and the failure. A control
-    /// character in either is printed escaped, so a directory name cannot
-    /// move the cursor or clear the warning it is printed in.
+    /// A control character is printed escaped, so a directory name cannot move the cursor or
+    /// clear the warning it is printed in.
     pub(crate) fn sentence(&self) -> String {
         format!(
             "Checking {} failed: {}.",
@@ -51,8 +35,6 @@ impl CheckFailure {
     }
 }
 
-/// `text` with each control character written as its escape (`\u{1b}`,
-/// `\n`), and every other character as it is.
 fn escape_controls(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
@@ -66,9 +48,6 @@ fn escape_controls(text: &str) -> String {
         .collect()
 }
 
-/// Classifies the daemon's [`minimald_rpc::SessionDeltaResponse`] (or its
-/// absence, on RPC failure/timeout) into the destroy gate's three-way
-/// state, rendering the listing lines for the dirty arm.
 pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -> AtRiskState {
     use minimald_rpc::SessionDeltaResponse as R;
     /// Cap on listing rows, matching the shell-exit prompt's.
@@ -83,16 +62,45 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
             out.push(format!("  ... and {} more", rows.len() - ROWS_SHOWN));
         }
     }
+    /// A subject is the box's text, so its control characters are escaped.
+    fn push_commits(count: u64, subjects: &[String], out: &mut Vec<String>) {
+        let s = if count == 1 { "" } else { "s" };
+        if subjects.is_empty() {
+            out.push(format!("{count} commit{s} not pushed to any remote"));
+            return;
+        }
+        out.push(format!("{count} commit{s} not pushed to any remote:"));
+        let shown = subjects.iter().take(ROWS_SHOWN);
+        let named = shown.len() as u64;
+        for subject in shown {
+            out.push(format!("  {}", escape_controls(subject)));
+        }
+        if count > named {
+            out.push(format!("  ... and {} more", count - named));
+        }
+    }
+    fn push_changed(rows: &[String], out: &mut Vec<String>) {
+        let n = rows.len();
+        // The non-VCS baseline cannot tell committed work from unsaved work.
+        let (noun, verb) = if n == 1 {
+            ("file", "differs")
+        } else {
+            ("files", "differ")
+        };
+        out.push(format!(
+            "{n} {noun} {verb} from activation (may include committed work):"
+        ));
+        push_capped(rows, out);
+    }
     match resp {
         None | Some(R::Unavailable) => AtRiskState::Unknowable,
         Some(R::Unchecked { path, error }) => AtRiskState::Unreadable(CheckFailure { path, error }),
+        Some(answer) if answer.nothing_at_risk() => AtRiskState::Clean,
         Some(R::Vcs {
             uncommitted,
             unpushed_commits,
+            commits,
         }) => {
-            if uncommitted.is_empty() && unpushed_commits == 0 {
-                return AtRiskState::Clean;
-            }
             let mut lines = Vec::new();
             if !uncommitted.is_empty() {
                 let n = uncommitted.len();
@@ -101,10 +109,7 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
                 push_capped(&uncommitted, &mut lines);
             }
             if unpushed_commits > 0 {
-                let s = if unpushed_commits == 1 { "" } else { "s" };
-                lines.push(format!(
-                    "{unpushed_commits} commit{s} not pushed to any remote"
-                ));
+                push_commits(unpushed_commits, &commits, &mut lines);
             }
             AtRiskState::Dirty {
                 lines,
@@ -112,42 +117,39 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
             }
         }
         Some(R::ChangedSinceActivation { rows }) => {
-            if rows.is_empty() {
-                return AtRiskState::Clean;
-            }
-            let n = rows.len();
-            // Honest wording for the non-VCS fallback: the activation
-            // baseline cannot tell committed work from unsaved work.
-            let (noun, verb) = if n == 1 {
-                ("file", "differs")
-            } else {
-                ("files", "differ")
-            };
-            let mut lines = vec![format!(
-                "{n} {noun} {verb} from activation (may include committed work):"
-            )];
-            push_capped(&rows, &mut lines);
+            let mut lines = Vec::new();
+            push_changed(&rows, &mut lines);
             AtRiskState::Dirty {
                 lines,
                 files_at_risk: true,
             }
         }
+        // A box with commits that no remote has is never clean, even when its files match its
+        // start.
+        Some(R::ChangedWithCommits {
+            rows,
+            unpushed_commits,
+            commits,
+        }) => {
+            let mut lines = Vec::new();
+            if !rows.is_empty() {
+                push_changed(&rows, &mut lines);
+            }
+            push_commits(unpushed_commits.max(1), &commits, &mut lines);
+            AtRiskState::Dirty {
+                lines,
+                files_at_risk: !rows.is_empty(),
+            }
+        }
     }
 }
 
-/// How a single-session destroy proceeds past its confirmation gate.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DestroyGate {
-    /// Destroy without prompting: `--force`, or the session is proven
-    /// clean.
     Proceed,
-    /// Prompt interactively (default No) before destroying.
     Confirm,
 }
 
-/// Decides whether a single-session destroy proceeds promptless, may
-/// prompt, or must refuse — one match over (force, at-risk state,
-/// interactivity).
 pub(crate) fn destroy_gate(
     force: bool,
     at_risk: &AtRiskState,
@@ -156,28 +158,24 @@ pub(crate) fn destroy_gate(
 ) -> Result<DestroyGate, anyhow::Error> {
     let interactive = !no_input && stdin_is_terminal;
     match (force, at_risk, interactive) {
-        // --force bypasses the gate; a proven-clean session has nothing to
-        // lose, so no friction either — including headless.
+        // A proven-clean session has nothing to lose, so it proceeds even headless.
         (true, _, _) | (false, AtRiskState::Clean, _) => Ok(DestroyGate::Proceed),
-        // At-risk (or unknowable) work with a human present: ask.
         (false, _, true) => Ok(DestroyGate::Confirm),
-        // The `--all` headless precedent: EOF must never read as consent.
+        // Headless: EOF must never read as consent.
         (false, _, false) => {
             bail!("refusing to destroy the session without confirmation; pass --force")
         }
     }
 }
 
-/// Best-effort fetch of the session's at-risk report for the destroy
-/// confirm. Any failure — RPC error, timeout, a daemon predating the RPC —
-/// reads as `None` (unknowable), and the confirm renders without a listing.
+/// Any failure, including a daemon that predates the RPC, reads as `None`, and the confirm
+/// renders without a listing.
 pub(crate) async fn box_delta(
     client: &mut client::Client,
     id: boxes::SessionId,
 ) -> Option<minimald_rpc::SessionDeltaResponse> {
-    /// Client-side ceiling on the fetch. The daemon bounds each of its
-    /// computations at 5 s; this sits just above so a slow-but-healthy
-    /// answer still lands while a wedged daemon cannot stall the confirm.
+    /// Just above the daemon's 5 s bound on each computation, so a slow but healthy answer lands
+    /// and a wedged daemon cannot stall the confirm.
     const BOX_DELTA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
     use minimald_rpc::{SessionDelta, SessionDeltaRequest};
     tokio::time::timeout(
@@ -192,24 +190,22 @@ pub(crate) async fn box_delta(
 /// Stop the VM whose state directory is `host_dir` from this machine, as
 /// `minvmd stop` does, then wait until minvmd releases the VM's alive lock.
 /// `retry` is the command a VM that is still booting is told to run again.
-/// `min host stop --force` uses it.
 pub(crate) async fn stop_vm_from_host_at(
     host_dir: PathBuf,
     quiesce_guest: bool,
     retry: String,
 ) -> Result<minvmd::cmd::stop::HostStop, anyhow::Error> {
-    // The stop sleep-polls the VMM's exit and the wait polls the alive lock,
-    // so both go on the blocking pool rather than stalling an async worker
-    // (rust-coding-standards: no blocking in an async context).
+    // The stop and the wait both sleep-poll, so they run on the blocking pool rather than on an
+    // async worker.
     tokio::task::spawn_blocking(move || {
         let state_dir = minvmd::state::StateDir::new(host_dir.clone())
             .context("opening the VM's state dir for a host-side stop")?;
         let state = state_dir
             .effective_state()
             .context("reading the VM's state for a host-side stop")?;
-        // Checked first: the VM going down on its own (or a dead supervisor's
-        // stale state being repaired by the read above) since the caller's
-        // liveness probe is the goal state, not a boot to wait out.
+        // Checked first: a VM that went down on its own since the caller's liveness probe, or whose
+        // dead supervisor's stale state the read above repaired, is the goal state, not a boot to
+        // wait out.
         if !state.lifecycle.is_active() {
             return Ok(minvmd::cmd::stop::HostStop::NothingSignalled);
         }
@@ -225,17 +221,12 @@ pub(crate) async fn stop_vm_from_host_at(
     .context("the host-side stop of the VM panicked")?
 }
 
-/// What `min host stop --force` says after killing a VM whose guest did not
-/// acknowledge Shutdown. The same caveat as [`UNACKNOWLEDGED_STOP_CAVEAT`],
-/// for a command that names boxes, not sessions.
 const HOST_UNACKNOWLEDGED_STOP_CAVEAT: &str = "The VM did not respond to shutdown, so it was killed from this machine. \
      Running boxes were killed without their stop steps, and recently written files \
      may be empty or cut short. The VM disk's filesystem itself stays consistent.";
 
-/// How long a host-side stop waits for minvmd to release the VM's alive lock
-/// once the VMM has been signalled: the supervisor has to reap the VMM child
-/// and exit. The same ceiling an acknowledged shutdown is given to reach
-/// `Stopped`.
+/// The supervisor has to reap the VMM child and exit once the VMM is signalled. This is the same
+/// ceiling an acknowledged shutdown is given to reach `Stopped`.
 const HOST_STOP_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Wait until no minvmd (supervisor or VMM child) holds `state_dir`'s alive
@@ -260,15 +251,14 @@ pub(crate) fn wait_for_alive_lock_released(
     Ok(())
 }
 
-/// The line `min task run` prints when its task returns (T43). The task
-/// box ended with its task and keeps its record, so the line names the box
-/// and the command that removes it.
+/// The line `min task run` prints when its task returns. The box keeps its record, so the line
+/// names the command that removes it.
 pub(crate) fn kept_box_line(name: &str) -> String {
     format!("Kept box {name}. Remove it with min box rm {name}.")
 }
 
 /// Stop the daemon of the host named `host`, over `client`, for
-/// `min host stop` (BCLI-049). `vm_dir` is the VM's state directory when
+/// `min host stop`. `vm_dir` is the VM's state directory when
 /// the host is a VM host, and `None` for a native daemon.
 ///
 /// Without `force`, the daemon gets the clean `Shutdown` that `min stop`
@@ -392,7 +382,7 @@ fn wait_for_vm_stopped_at(dir: &std::path::Path, timeout: std::time::Duration) -
     }
 }
 
-/// The refusal of `min box rm` without `--force` (BCLI-004, BOX-019): for
+/// The refusal of `min box rm` without `--force`: for
 /// a running box, and off a terminal for a box whose files changed or could
 /// not be checked. `target` is the box as the user named it. The type keeps
 /// its name because `main` maps it to exit 2 by that name.
@@ -400,40 +390,62 @@ fn wait_for_vm_stopped_at(dir: &std::path::Path, timeout: std::time::Duration) -
 pub struct BoxRunningRefusal {
     pub(crate) target: String,
     cause: RmRefusalCause,
+    /// The removal the person typed, `box rm` unless a typed verb such as
+    /// `session rm` set it, which the text names (gominimal/minimal#4258).
+    verb: &'static str,
 }
 
-/// Why `min box rm` without `--force` refused the box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxBeingCreatedRefusal {
+    message: String,
+}
+
+impl BoxBeingCreatedRefusal {
+    pub const EXIT_CODE: u8 = 2;
+
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for BoxBeingCreatedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BoxBeingCreatedRefusal {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RmRefusalCause {
-    /// The box is running.
     Running,
-    /// The box has work that removing it deletes, and no person was there
-    /// to confirm. Holds the at-risk lines the prompt would have shown, and
-    /// whether any of them is a file rather than only unpushed commits.
+    /// `files_at_risk` is false when the only work at risk is commits that no remote has.
     WorkAtRisk {
         lines: Vec<String>,
         files_at_risk: bool,
     },
-    /// The box's files could not be checked, and no person was there to
-    /// confirm. Holds what failed, when the daemon said.
     Unchecked(Option<CheckFailure>),
 }
 
 impl BoxRunningRefusal {
-    /// The exit code `min box rm` ends with on this refusal.
     pub const EXIT_CODE: u8 = 2;
 
-    /// The refusal for the running box the user named `target`.
     pub fn new(target: impl Into<String>) -> Self {
         Self {
             target: target.into(),
             cause: RmRefusalCause::Running,
+            verb: "box rm",
         }
     }
 
-    /// The headless refusal for the box `target`, which has the work at
-    /// risk that `lines` lists. `files_at_risk` is false when that work is
-    /// only commits that no remote has.
+    #[must_use]
+    pub(crate) fn typed(self, verb: &'static str) -> Self {
+        Self { verb, ..self }
+    }
+
+    /// `files_at_risk` is false when that work is only commits that no remote has.
     pub(crate) fn work_at_risk(
         target: impl Into<String>,
         lines: Vec<String>,
@@ -445,15 +457,15 @@ impl BoxRunningRefusal {
                 lines,
                 files_at_risk,
             },
+            verb: "box rm",
         }
     }
 
-    /// The headless refusal for the box `target`, whose files could not be
-    /// checked for changes. `failure` is what failed, when the daemon said.
     pub(crate) fn unchecked(target: impl Into<String>, failure: Option<CheckFailure>) -> Self {
         Self {
             target: target.into(),
             cause: RmRefusalCause::Unchecked(failure),
+            verb: "box rm",
         }
     }
 }
@@ -461,11 +473,12 @@ impl BoxRunningRefusal {
 impl std::fmt::Display for BoxRunningRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let target = &self.target;
+        let verb = self.verb;
         match &self.cause {
             RmRefusalCause::Running => write!(
                 f,
                 "{target} is running. Stop it with min box stop {target}, \
-                 or remove it now with min box rm {target} --force."
+                 or remove it now with min {verb} {target} --force."
             ),
             RmRefusalCause::WorkAtRisk {
                 lines,
@@ -485,7 +498,7 @@ impl std::fmt::Display for BoxRunningRefusal {
                 for line in lines {
                     writeln!(f, "{line}")?;
                 }
-                write!(f, "Run min box rm {target} --force to remove it anyway.")
+                write!(f, "Run min {verb} {target} --force to remove it anyway.")
             }
             RmRefusalCause::Unchecked(failure) => {
                 write!(
@@ -496,7 +509,7 @@ impl std::fmt::Display for BoxRunningRefusal {
                 if let Some(failure) = failure {
                     write!(f, "{} ", failure.sentence())?;
                 }
-                write!(f, "Run min box rm {target} --force to remove it anyway.")
+                write!(f, "Run min {verb} {target} --force to remove it anyway.")
             }
         }
     }
@@ -510,20 +523,14 @@ impl std::error::Error for BoxRunningRefusal {}
 /// between.
 const DAEMON_RUNNING_REAP: &str = "is running, so it was not removed.";
 
-/// Whether a `ReapBox` error is the daemon's answer that the box is running,
-/// which `min box rm` without `--force` maps to [`BoxRunningRefusal`].
 fn reap_error_is_running(force: bool, error: &str) -> bool {
     !force && error.contains(DAEMON_RUNNING_REAP)
 }
 
-/// The `StopBox` request for `min box stop`: the graceful stop of BOX-013,
-/// or its forced stop under `--force`.
 pub(crate) fn box_stop_request(id: boxes::SessionId, force: bool) -> minimald_rpc::StopBoxRequest {
     minimald_rpc::StopBoxRequest { id, force }
 }
 
-/// The `ReapBox` request for `min box rm`: the reap of BOX-019, or its
-/// forced reap under `--force`.
 pub(crate) fn box_rm_request(id: boxes::SessionId, force: bool) -> minimald_rpc::ReapBoxRequest {
     minimald_rpc::ReapBoxRequest { id, force }
 }
@@ -531,7 +538,9 @@ pub(crate) fn box_rm_request(id: boxes::SessionId, force: bool) -> minimald_rpc:
 /// The error for a daemon answer to a verb on the box `target` names. A
 /// box removed after its address resolved is the not-found refusal.
 pub(crate) fn box_rpc_error(target: &str, error: String) -> anyhow::Error {
-    if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
+    if error.contains(minimald_rpc::STILL_BEING_CREATED_STOP_MARK) {
+        BoxBeingCreatedRefusal::new(error).into()
+    } else if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
         BoxAddressRefusal::NotFound {
             address: target.to_owned(),
         }
@@ -571,26 +580,19 @@ pub(crate) fn rpc_not_served(e: &anyhow::Error) -> bool {
     })
 }
 
-/// `min box stop <box> [--force]`: stops the box and keeps its record.
-/// `<box>` is a box address, looked up on every local host.
 pub async fn cmd_box_stop(global: &GlobalArgs, args: BoxStopArgs) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = std::io::stdout().lock();
     let stopped = stop_box_on_hosts(hosts, &mut out, &args.target, args.force).await?;
-    // A stopped box is not live, so the VM host daemon retires its
-    // `host_ip` egress rules. The row and the name hold stay until the box
-    // is removed. An attach admits the rules again. Best-effort: a box of
-    // another mode has no rules, and no VM host daemon means nothing to do.
-    // The retire goes to the VM that keeps the box, which need not be the
-    // selected one.
+    // A stopped box is not live, so the VM host daemon retires its `host_ip` egress rules. An
+    // attach admits them again. Best-effort: a box of another mode has no rules. The retire goes to
+    // the VM that keeps the box, which need not be the selected one.
     let control_sock = box_host_control_sock(&stopped.host);
     retire_stopped_box_with_vm_host(control_sock, stopped.box_id).await;
     Ok(())
 }
 
-/// Resolves the address `target` over `hosts` and stops that box on the
-/// host that keeps it, forced under `force`. Returns the box and its host.
 pub(crate) async fn stop_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
@@ -599,8 +601,30 @@ pub(crate) async fn stop_box_on_hosts(
 ) -> Result<ResolvedBox, anyhow::Error> {
     let resolved = resolve_box_on_hosts(hosts, target, "box stop").await?;
     let mut client = gated_box_host_client(&resolved.host).await?;
-    stop_listed_box(&mut client, out, resolved.box_id, target, force).await?;
+    stop_named_box(&mut client, out, resolved.box_id, target, force).await?;
     Ok(resolved)
+}
+
+/// [`stop_listed_box`] for a box the person named: a box that is already stopped is not stopped
+/// again, and its line says so. The host's stop answers an earlier stop as its own, so the state
+/// is read first. A read that fails leaves the stop to decide.
+pub(crate) async fn stop_named_box(
+    client: &mut client::Client,
+    out: &mut impl std::io::Write,
+    id: boxes::SessionId,
+    target: &str,
+    force: bool,
+) -> Result<bool, anyhow::Error> {
+    use minimald_rpc::{Errorable, ShowBox, ShowBoxRequest};
+    if let Ok(Errorable::Ok(shown)) = client.oneshot_rpc::<ShowBox>(ShowBoxRequest { id }).await
+        && shown.record.state == "stopped"
+    {
+        crate::output::record_box_id(&id.to_string());
+        tracing::info!(r#box = target, "the box was already stopped");
+        writeln!(out, "{target} was already stopped.")?;
+        return Ok(false);
+    }
+    stop_listed_box(client, out, id, target, force).await
 }
 
 /// The control socket of the VM host daemon that serves `host`, for the
@@ -615,9 +639,8 @@ pub(crate) fn box_host_control_sock(
     }
 }
 
-/// Stops the box `id`, which the address `target` resolved to, as BOX-013
-/// defines, forced under `force`. Writes one line to `out`. Returns true
-/// when this stop stopped the box, and false when the box had already
+/// Stops the box `id`, which the address `target` resolved to, forced under `force`. Writes one
+/// line to `out`. Returns true when this stop stopped the box, and false when the box had already
 /// exited.
 pub(crate) async fn stop_listed_box(
     client: &mut client::Client,
@@ -641,7 +664,6 @@ pub(crate) async fn stop_listed_box(
     Ok(!stopped.already_exited)
 }
 
-/// The one line `min box stop` prints for the daemon's answer `stopped`.
 fn write_stop_line(
     out: &mut impl std::io::Write,
     target: &str,
@@ -649,17 +671,14 @@ fn write_stop_line(
 ) -> std::io::Result<()> {
     if stopped.already_exited {
         tracing::info!(r#box = target, "the box exited before the stop");
-        writeln!(
-            out,
-            "{target} exited before the stop, so the stop changed nothing."
-        )
+        writeln!(out, "{target} was already stopped.")
     } else {
         writeln!(out, "Stopped {target}.")
     }
 }
 
 /// `min box rm <box> [--force]`: removes the box. A running box without
-/// `--force` is refused on stderr with exit 2 (BCLI-004): the refusal
+/// `--force` is refused on stderr with exit 2: the refusal
 /// returns as a [`BoxRunningRefusal`], and the process maps it to its exit
 /// code. Without `--force`, a box whose files changed or could not be
 /// checked is removed only when a person confirms it on a terminal.
@@ -680,7 +699,7 @@ pub async fn cmd_box_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyh
     {
         Ok(removed) => removed,
         Err(e) if e.is::<RmAborted>() => {
-            writeln!(std::io::stdout().lock(), "Aborted.")?;
+            writeln!(std::io::stdout().lock(), "{RmAborted}")?;
             return Ok(());
         }
         Err(e) => return Err(e),
@@ -699,26 +718,21 @@ pub async fn cmd_box_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyh
     Ok(())
 }
 
-/// How `min box rm` without `--force` asks a person before it removes a
-/// box whose files changed or could not be checked.
 pub(crate) struct RmPrompt<'a> {
-    /// `--no-input`: never ask.
     pub(crate) no_input: bool,
-    /// Whether stdin is a terminal, so a person can answer.
     pub(crate) stdin_is_terminal: bool,
-    /// Shows the lines, then asks the question. Returns the answer.
     #[allow(clippy::type_complexity)]
     pub(crate) ask: Box<dyn FnMut(&[String], &str) -> Result<bool, anyhow::Error> + Send + 'a>,
 }
 
-/// The person answered no to the question of `min box rm`, so the box
-/// was not removed. `min box rm` prints `Aborted.` and exits 0.
+/// The person answered no to the question of `min box rm`, so the box was not removed. `min box rm`
+/// prints `Nothing was removed.` and exits 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RmAborted;
 
 impl std::fmt::Display for RmAborted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Aborted.")
+        f.write_str("Nothing was removed.")
     }
 }
 
@@ -785,7 +799,7 @@ pub(crate) async fn rm_box_on_hosts(
     force: bool,
     prompt: &mut RmPrompt<'_>,
 ) -> Result<(crate::cmd::list::LocalHost, RemovedBox), anyhow::Error> {
-    let ResolvedBox { host, box_id } = resolve_box_on_hosts(hosts, target, "box rm").await?;
+    let ResolvedBox { host, box_id, .. } = resolve_box_on_hosts(hosts, target, "box rm").await?;
     let mut client = gated_box_host_client(&host).await?;
     rm_preflight(&mut client, box_id, target, force, prompt).await?;
     let removed = rm_listed_box(&mut client, box_id, target, force).await?;
@@ -824,9 +838,8 @@ pub(crate) async fn rm_preflight(
     rm_gate(target, force, &at_risk, prompt)
 }
 
-/// Reaps the box `id`, which the address `target` resolved to, as BOX-019
-/// defines, forced under `force`. Without `force`, a running box is
-/// refused with [`BoxRunningRefusal`]. Prints nothing on stdout: the
+/// Reaps the box `id`, which the address `target` resolved to, forced under `force`. Without
+/// `force`, a running box is refused with [`BoxRunningRefusal`]. Prints nothing on stdout: the
 /// caller prints the line after its cleanup.
 pub(crate) async fn rm_listed_box(
     client: &mut client::Client,
@@ -836,7 +849,6 @@ pub(crate) async fn rm_listed_box(
 ) -> Result<RemovedBox, anyhow::Error> {
     use minimald_rpc::{Errorable, ReapBox};
 
-    // The host's listing gives the running check and the box's name.
     let listing = list_box_records(client, None).await?;
     crate::output::record_box_id(&id.to_string());
     let running = listing
@@ -888,11 +900,11 @@ pub(crate) async fn rm_listed_box(
     })
 }
 
-/// The daemon's refusal of a rename (BOX-007, BOX-010): the name breaks
+/// The daemon's refusal of a rename: the name breaks
 /// a naming rule, or another box on the host has it, in any state. The
 /// text is the daemon's. It names the holder only when the person may read
-/// that box. `min box rename` ends with [`Self::exit_code`]: 3 for a naming
-/// rule, 2 for a taken name (BCLI-058).
+/// that box. `min box rename` ends with [`Self::exit_code`], which is 2 for a
+/// naming rule and for a taken name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxRenameRefusal {
     pub(crate) message: String,
@@ -905,13 +917,18 @@ impl BoxRenameRefusal {
     pub const EXIT_CODE: u8 = minimald_rpc::HeldNameRefusal::EXIT_CODE;
 
     /// The exit code `min box rename` ends with when the name breaks a
-    /// naming rule (BOX-007).
+    /// naming rule.
     pub const NAME_RULE_EXIT_CODE: u8 = minimald_rpc::NAME_RULE_EXIT_CODE;
 
-    /// The exit code `min box rename` ends with on this refusal.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         self.exit_code
+    }
+
+    /// The daemon's text of the refusal.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
     }
 
     /// The refusal a `RenameSession` error carries, or `None` when the
@@ -933,15 +950,13 @@ impl std::fmt::Display for BoxRenameRefusal {
 
 impl std::error::Error for BoxRenameRefusal {}
 
-/// `min box rename <box> <name>`: renames the box as BOX-010 defines.
-/// `<box>` is a box address, looked up on every local host.
 pub async fn cmd_box_rename(global: &GlobalArgs, args: BoxRenameArgs) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let resolved = resolve_box_on_hosts(hosts, &args.target, "box rename").await?;
     let mut client = gated_box_host_client(&resolved.host).await?;
     // The record says how the box holds its name on the VM host (a zone
-    // hold or a host row), which then moves to the new name (#1116).
+    // hold or a host row), which then moves to the new name.
     let record = get_session_record(&mut client, &resolved.box_id.to_string())
         .await
         .ok()
@@ -963,9 +978,8 @@ pub async fn cmd_box_rename(global: &GlobalArgs, args: BoxRenameArgs) -> Result<
     Ok(())
 }
 
-/// Renames the box `id`, which the address `target` resolved to, to
-/// `new_name`, as BOX-010 defines. Writes one line to `out`, which names
-/// the box by `old_name`, the name its record held, and its id. The
+/// Renames the box `id`, which the address `target` resolved to, to `new_name`. Writes one line
+/// to `out`, which names the box by `old_name`, the name its record held, and its id. The
 /// daemon's refusal returns as a [`BoxRenameRefusal`].
 pub(crate) async fn rename_listed_box(
     client: &mut client::Client,
@@ -1008,7 +1022,7 @@ pub(crate) async fn rename_listed_box(
 
 /// `min box restart <box>`: stops a box whose spec sets
 /// `lifetime = "until_stopped"`, if it runs, and starts it again from its
-/// stored spec under the same id and name (BCLI-074, BOX-176). A refusal
+/// stored spec under the same id and name. A refusal
 /// returns as a [`minimald_rpc::RestartRefusal`], and the process exits
 /// with the code it carries.
 pub async fn cmd_box_restart(
@@ -1020,14 +1034,13 @@ pub async fn cmd_box_restart(
     let mut out = std::io::stdout().lock();
     let here = command_project_root(global);
     let restarted = restart_box_on_hosts(hosts, &mut out, &args.target, here.as_ref()).await?;
-    // NET-169: a box with no row for its builds gets one here.
+    // A box with no row for its builds gets one here.
     register_missing_build_row(&restarted.host, restarted.box_id).await;
     Ok(())
 }
 
-/// Resolves the address `target` over `hosts` and restarts that box on
-/// the host that keeps it, as BOX-176 defines. Returns the box
-/// and its host.
+/// Resolves the address `target` over `hosts` and restarts that box on the host that keeps it.
+/// Returns the box and its host.
 pub(crate) async fn restart_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     out: &mut impl std::io::Write,
@@ -1077,24 +1090,29 @@ pub(crate) async fn restart_box_on_hosts_with(
         origin: listed.as_ref().map(|l| l.name_origin).unwrap_or_default(),
         elsewhere: root_elsewhere(listed.as_ref().and_then(|l| l.project_root.as_ref()), here),
     };
-    finish_restart(out, resolved.box_id, target, &hint, answer)?;
+    finish_restart(
+        out,
+        resolved.box_id,
+        target,
+        resolved.name.as_deref(),
+        &hint,
+        answer,
+    )?;
     Ok(resolved)
 }
 
-/// What a restart refusal's run-again hint is made from.
 struct RunAgain<'a> {
     entry: Option<&'a str>,
     origin: boxes::NameOrigin,
     elsewhere: Option<paths::HostAbsPath>,
 }
 
-/// The daemon's answer to a `RestartBox` request.
 pub(crate) type RestartBoxAnswer = minimald_rpc::Errorable<minimald_rpc::RestartBoxResponse>;
 
 /// The hint that a box which runs to completion comes back with a new run
-/// of its entry (BCLI-009, BCLI-074), for the entry its record names.
+/// of its entry, for the entry its record names.
 /// A box whose name was written keeps that name while it stays, and a new
-/// box from the same entry would ask for it (BCLI-069), so the hint gives
+/// box from the same entry would ask for it, so the hint gives
 /// the new run a name of its own. `None` for a box whose record names no
 /// entry: no command can be named as written, so the refusal says nothing
 /// more.
@@ -1151,11 +1169,9 @@ pub(crate) fn root_elsewhere(
     root.filter(|root| here != Some(*root)).cloned()
 }
 
-/// The refusal `min box restart` prints when the daemon answers
-/// `Lifetime` (BCLI-074): the box's stored spec does not set
-/// `lifetime = "until_stopped"`. That includes a box with no stored spec,
-/// so the text claims no more than that. It names `min box run` with the
-/// box's `entry`, the hint BCLI-009 chooses by `lifetime`.
+/// The refusal `min box restart` prints when the daemon answers `Lifetime`: the box's stored spec
+/// does not set `lifetime = "until_stopped"`. That includes a box with no stored spec, so the text
+/// claims no more than that. It names `min box run` with the box's `entry`.
 pub(crate) fn restart_lifetime_refusal(
     target: &str,
     entry: Option<&str>,
@@ -1198,14 +1214,16 @@ async fn box_entry(
 }
 
 /// Ends a restart of the box `id`, which the address `target` resolved
-/// to, on the daemon's `answer` (BOX-176). Writes one line to `out` when
-/// the box runs again. A refusal returns as a
+/// to, on the daemon's `answer`. Writes one line to `out` when
+/// the box runs again, naming the box by its `name` when it has one, else
+/// by `target`. A refusal returns as a
 /// [`minimald_rpc::RestartRefusal`]: the lifetime refusal with the
 /// client's hint, any other refusal as the daemon wrote it.
 fn finish_restart(
     out: &mut impl std::io::Write,
     id: boxes::SessionId,
     target: &str,
+    name: Option<&str>,
     hint: &RunAgain<'_>,
     answer: RestartBoxAnswer,
 ) -> Result<(), anyhow::Error> {
@@ -1214,7 +1232,11 @@ fn finish_restart(
     match answer {
         Errorable::Ok(RestartBoxResponse::Restarted { was_running }) => {
             tracing::info!(verb = "box restart", box_id = %id, was_running, outcome = "restarted");
-            writeln!(out, "Restarted {target}.")?;
+            writeln!(
+                out,
+                "Restarted {}.",
+                crate::human_errors::printable(name.unwrap_or(target))
+            )?;
             Ok(())
         }
         Errorable::Ok(RestartBoxResponse::Refused(refusal)) => {
@@ -1243,13 +1265,12 @@ fn finish_restart(
     }
 }
 
-/// The refusal of `min box prune` off a terminal without `--yes`
-/// (BCLI-005). It ends the command with exit 2.
+/// The refusal of `min box prune` off a terminal without `--yes`.
+/// It ends the command with exit 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneNeedsYes;
 
 impl PruneNeedsYes {
-    /// The exit code `min box prune` ends with on this refusal.
     pub const EXIT_CODE: u8 = 2;
 }
 
@@ -1263,18 +1284,14 @@ impl std::fmt::Display for PruneNeedsYes {
 
 impl std::error::Error for PruneNeedsYes {}
 
-/// How `min box prune` proceeds past its confirmation gate.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PruneGate {
-    /// Prune without asking: `--yes`.
     Proceed,
-    /// Ask on the terminal first, default No.
     Confirm,
 }
 
-/// Decides whether `min box prune` prunes, asks, or refuses with
-/// [`PruneNeedsYes`]. Off a terminal, or under `--no-input`, nothing can
-/// answer the question, so only `--yes` prunes.
+/// Off a terminal, or under `--no-input`, nothing can answer the question, so only `--yes`
+/// prunes. Without it the result is a refusal with [`PruneNeedsYes`].
 pub(crate) fn prune_gate(
     yes: bool,
     no_input: bool,
@@ -1287,17 +1304,140 @@ pub(crate) fn prune_gate(
     }
 }
 
-/// The `PruneBoxes` request for `min box prune`: BOX-021's `older-than`
-/// selector for `--older-than`, and its `parent` selector for `--parent`,
-/// which the caller resolved to the box `parent`.
 pub(crate) fn box_prune_request(
     older_than: Option<std::time::Duration>,
     parent: Option<boxes::SessionId>,
+    force: bool,
 ) -> minimald_rpc::PruneBoxesRequest {
     minimald_rpc::PruneBoxesRequest {
         older_than_secs: older_than.map(|age| age.as_secs()),
         parent,
+        force,
     }
+}
+
+/// The lines `min box prune` prints for the boxes it kept because each
+/// holds work that removing it deletes, or could not be checked
+/// (gominimal/minimal#4276): a line that counts them, each box's name with
+/// the lines `min box rm` shows for its work, and the commands that remove
+/// them anyway, with the `selectors` and hosts of this prune. `dry_run`
+/// words them as what a prune would do. After a host failed, whose boxes
+/// nobody saw, the prune command it names is a dry run, not a removal.
+/// None when no box was kept.
+pub(crate) fn kept_lines(
+    kept: &[minimald_rpc::PruneKept],
+    dry_run: bool,
+    selectors: PruneSelectors<'_>,
+    host_failed: bool,
+) -> Vec<String> {
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    let n = kept.len();
+    let (boxes, them) = if n == 1 {
+        ("box", "it")
+    } else {
+        ("boxes", "them")
+    };
+    let verb = if dry_run { "Would keep" } else { "Kept" };
+    // A box whose check could not be made may hold no work, so the count
+    // says only that removing them could delete some.
+    let mut lines = vec![format!(
+        "{verb} {n} {boxes}, because removing {them} could delete work:"
+    )];
+    for entry in kept {
+        let name = entry
+            .record
+            .name
+            .as_deref()
+            .map_or_else(|| entry.record.box_id.to_string(), escape_controls);
+        lines.push(format!("  {name}"));
+        if entry.out_of_time {
+            lines.push("    The prune ran out of time before it could check this box.".to_owned());
+            continue;
+        }
+        let work = match assess_at_risk(Some(entry.at_risk.clone())) {
+            AtRiskState::Dirty { lines, .. } => lines,
+            AtRiskState::Unreadable(failure) => vec![
+                "Its files could not be checked for changes.".to_owned(),
+                failure.sentence(),
+            ],
+            AtRiskState::Unknowable | AtRiskState::Clean => {
+                vec!["Its files could not be checked for changes.".to_owned()]
+            }
+        };
+        lines.extend(work.into_iter().map(|line| format!("    {line}")));
+    }
+    let rm_plain = |target: &str| {
+        let mut command = "min ".to_owned();
+        if let Some(hosts) = selectors.hosts {
+            command.push_str(hosts);
+            command.push(' ');
+        }
+        format!("{command}box rm {target}")
+    };
+    // Without --force, `min box rm` checks the box first. It removes a box
+    // that holds no work, asks on a terminal before it removes one that
+    // does, and refuses without one.
+    let late: Vec<_> = kept.iter().filter(|entry| entry.out_of_time).collect();
+    if !late.is_empty() {
+        let target = match late.as_slice() {
+            [entry] => entry.record.box_id.to_string(),
+            _ => "<box>".to_owned(),
+        };
+        lines.push(format!(
+            "Run {} to check a box that the prune ran out of time for. It removes a box \
+             that holds work only if you confirm it.",
+            rm_plain(&target)
+        ));
+    }
+    let forced = PruneSelectors {
+        force: true,
+        ..selectors
+    };
+    // A forced prune would remove a box nobody checked too, so it is named
+    // only when the prune checked every box it kept.
+    let bulk = if host_failed {
+        Some(format!(
+            "Run {} to check every host again, and to see what --force removes.",
+            forced.command("--dry-run")
+        ))
+    } else if late.is_empty() {
+        Some(format!(
+            "Run {} to remove {them} anyway.",
+            forced.command("--yes")
+        ))
+    } else {
+        None
+    };
+    let run = if bulk.is_some() { "Or run" } else { "Run" };
+    lines.extend(bulk);
+    // `min box rm --force` is named only for a box that was checked. The id,
+    // not the name: another host can hold a box of that name.
+    let rm = |target: &str| format!("{} --force", rm_plain(target));
+    let checked: Vec<_> = kept
+        .iter()
+        .filter(|entry| !entry.out_of_time)
+        .map(|entry| entry.record.box_id)
+        .collect();
+    let all_checked = late.is_empty();
+    match (checked.as_slice(), all_checked) {
+        ([], _) => {}
+        ([id], true) => lines.push(format!(
+            "{run} {} to remove only that box.",
+            rm(&id.to_string())
+        )),
+        (_, true) => lines.push(format!("{run} {} to remove one of them.", rm("<box>"))),
+        ([id], false) => lines.push(format!(
+            "{run} {} to remove the box that the prune checked.",
+            rm(&id.to_string())
+        )),
+        (_, false) => lines.push(format!(
+            "{run} {} to remove a box that the prune checked.",
+            rm("<box>")
+        )),
+    }
+    lines
 }
 
 /// The question `min box prune` asks on a terminal. It names each
@@ -1331,6 +1471,36 @@ fn age_label(age: std::time::Duration) -> String {
     format!("{n}{unit}")
 }
 
+/// `age` in words, as a sentence says it: `7 days`, `1 hour`.
+fn age_words(age: std::time::Duration) -> String {
+    let secs = age.as_secs();
+    let (n, unit) = [(86_400, "day"), (3_600, "hour"), (60, "minute")]
+        .into_iter()
+        .find(|(size, _)| secs > 0 && secs.is_multiple_of(*size))
+        .map_or((secs, "second"), |(size, unit)| (secs / size, unit));
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The line of a prune, or a dry run, that matched no box: `Nothing to
+/// remove:` and what the selectors asked for.
+pub(crate) fn nothing_to_remove_line(selectors: PruneSelectors<'_>) -> String {
+    let parent = selectors
+        .parent
+        .map(|parent| format!(" child box of {}", escape_controls(parent)));
+    match (selectors.older_than, parent) {
+        (Some(age), Some(parent)) => format!(
+            "Nothing to remove: no stopped{parent} is older than {}.",
+            age_words(age)
+        ),
+        (Some(age), None) => format!(
+            "Nothing to remove: no stopped box is older than {}.",
+            age_words(age)
+        ),
+        (None, Some(parent)) => format!("Nothing to remove: no{parent} is stopped."),
+        (None, None) => "Nothing to remove: no box is stopped.".to_owned(),
+    }
+}
+
 /// The selectors a `min box prune` passed, as its lines name them. The
 /// `--parent` value prints as the person wrote it. The `--older-than` age
 /// prints in the largest whole unit it takes, as [`age_label`] gives it and
@@ -1342,28 +1512,90 @@ pub(crate) struct PruneSelectors<'a> {
     pub older_than: Option<std::time::Duration>,
     /// The `--parent` box as the person wrote it.
     pub parent: Option<&'a str>,
+    /// The id of the box `--parent` resolved to. The command a dry run
+    /// suggests names it, so it removes the children the dry run listed
+    /// even when another box takes the name.
+    pub parent_id: Option<boxes::SessionId>,
+    /// The global flags that chose the hosts the prune read, as
+    /// [`prune_host_flags`] renders them, such as `--vm work`. The command
+    /// a dry run suggests repeats them, so it removes only from the hosts
+    /// the dry run read.
+    pub hosts: Option<&'a str>,
+    /// `--force`: the prune also removes the boxes that hold work. The
+    /// command a dry run suggests repeats it.
+    pub force: bool,
+}
+
+/// The global flags of `global` that choose which hosts a prune reads:
+/// `--provider`, `--vm` and `--minimal-dir`, each with its value quoted for
+/// a shell, as they go after `min`. `None` when none was passed.
+pub(crate) fn prune_host_flags(global: &GlobalArgs) -> Option<String> {
+    let mut flags = Vec::new();
+    if let Some(provider) = global.provider {
+        let name = match provider {
+            crate::cli::Provider::Local | crate::cli::Provider::LocalMinimald => "local",
+            crate::cli::Provider::LocalMinvmd => "local-minvmd",
+        };
+        flags.push(format!("--provider {name}"));
+    }
+    if let Some(vm) = global.vm.as_deref() {
+        flags.push(format!("--vm {}", shell_word(vm)));
+    }
+    if let Some(dir) = global.minimal_dir.as_deref() {
+        flags.push(format!(
+            "--minimal-dir {}",
+            shell_word(&dir.to_string_lossy())
+        ));
+    }
+    (!flags.is_empty()).then(|| flags.join(" "))
 }
 
 impl PruneSelectors<'_> {
-    /// The flags and their values, as `--older-than 7d and --parent web`,
-    /// or `None` when the prune passed neither.
+    /// The flags and their values, as `--older-than 7d and --parent <id>`,
+    /// or `None` when the prune passed neither. `--parent` names the id it
+    /// resolved to, else the box as the person wrote it.
     fn flags(&self) -> Option<String> {
+        let parent = self
+            .parent_id
+            .map(|id| id.to_string())
+            .or_else(|| self.parent.map(str::to_owned));
         let flags: Vec<String> = self
             .older_than
             .map(|age| format!("--older-than {}", age_label(age)))
             .into_iter()
-            .chain(self.parent.map(|parent| format!("--parent {parent}")))
+            .chain(parent.map(|parent| format!("--parent {parent}")))
             .collect();
         (!flags.is_empty()).then(|| flags.join(" and "))
+    }
+
+    /// The `min box prune` command with these selectors and hosts, and
+    /// `--force` when they carry it, that starts with `first`, such as
+    /// `--yes`.
+    fn command(&self, first: &str) -> String {
+        let mut command = "min ".to_owned();
+        if let Some(hosts) = self.hosts {
+            command.push_str(hosts);
+            command.push(' ');
+        }
+        command.push_str("box prune ");
+        command.push_str(first);
+        if self.force {
+            command.push_str(" --force");
+        }
+        if let Some(flags) = self.flags() {
+            command.push(' ');
+            command.push_str(&flags.replace(" and ", " "));
+        }
+        command
     }
 }
 
 /// `min box prune [--older-than <d>] [--parent <box>] [--yes] [--dry-run]`:
-/// removes the stopped and exited boxes that match, as BOX-021 defines.
+/// removes the stopped and exited boxes that match.
 /// With `--parent`, only the host that keeps that box is pruned. Without
 /// it, every local host that is running is pruned. With `--dry-run`, it
-/// lists the boxes that match with the disk each holds, and removes none
-/// (BCLI-006). A dry run removes nothing, so it asks nothing.
+/// lists the boxes that match with the disk each holds, and removes none.
+/// A dry run removes nothing, so it asks nothing.
 pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<(), anyhow::Error> {
     let mode = if args.dry_run {
         PruneMode::DryRun
@@ -1376,14 +1608,6 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
         prune_gate(args.yes, global.no_input, std::io::stdin().is_terminal())
             .inspect_err(|_| tracing::info!(verb = "box prune", outcome = "refused", "no --yes"))?
     };
-    if gate == PruneGate::Confirm {
-        let question = prune_question(args.older_than, args.parent.as_deref());
-        if !confirm(&question, false)? {
-            tracing::info!(verb = "box prune", outcome = "declined");
-            println!("Nothing was removed.");
-            return Ok(());
-        }
-    }
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let (hosts, parent) = match &args.parent {
@@ -1393,10 +1617,55 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
         }
         None => (hosts, None),
     };
-    let request = box_prune_request(args.older_than, parent);
+    let request = box_prune_request(args.older_than, parent, args.force);
+    let host_flags = prune_host_flags(global);
+    let selectors = PruneSelectors {
+        older_than: args.older_than,
+        parent: args.parent.as_deref(),
+        parent_id: parent,
+        hosts: host_flags.as_deref(),
+        force: args.force,
+    };
+    // stdout and stderr are locked only after the last await: a lock held
+    // across a host operation can block a worker that logs to stderr.
+    if gate == PruneGate::Confirm {
+        // Ask only once something matches. A prune that would remove nothing says so and asks
+        // nothing.
+        let matched = prune_hosts(
+            hosts.clone(),
+            parent.is_some(),
+            request.clone(),
+            PruneMode::DryRun,
+        )
+        .await?;
+        if matched.reaped == 0 && matched.failed_hosts.is_empty() {
+            tracing::info!(verb = "box prune", outcome = "nothing matched");
+            // A box the prune keeps (#4276) is named, so a run that keeps
+            // every match does not read as one that matched nothing.
+            let kept_only = PruneTally {
+                kept: matched.kept,
+                ..PruneTally::default()
+            };
+            return finish_prune(
+                &kept_only,
+                selectors,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            );
+        }
+        let question = prune_question(args.older_than, args.parent.as_deref());
+        if !confirm(&question, false)? {
+            tracing::info!(verb = "box prune", outcome = "declined");
+            writeln!(std::io::stdout().lock(), "Nothing was removed.")?;
+            return Ok(());
+        }
+    }
+    let tally = prune_hosts(hosts, parent.is_some(), request, mode).await?;
     let mut out = std::io::stdout().lock();
-    let tally = prune_hosts(hosts, parent.is_some(), request, mode, &mut out).await?;
     let mut err = std::io::stderr().lock();
+    for line in &tally.lines {
+        writeln!(out, "{line}")?;
+    }
     if mode == PruneMode::DryRun {
         tracing::info!(
             verb = "box prune",
@@ -1407,7 +1676,14 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
             failed_hosts = tally.failed_hosts.len(),
             outcome = "dry run"
         );
-        return finish_prune_dry_run(&tally, &mut out, &mut err);
+        return finish_prune_dry_run(
+            &tally,
+            selectors,
+            global.verbose,
+            crate::human_output::Style::for_stdout(),
+            &mut out,
+            &mut err,
+        );
     }
     tracing::info!(
         verb = "box prune",
@@ -1417,20 +1693,12 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
         failed_hosts = tally.failed_hosts.len(),
         outcome = "pruned"
     );
-    let selectors = PruneSelectors {
-        older_than: args.older_than,
-        parent: args.parent.as_deref(),
-    };
     finish_prune(&tally, selectors, &mut out, &mut err)
 }
 
-/// Whether `min box prune` removes the boxes that match or, under
-/// `--dry-run`, only lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PruneMode {
-    /// Remove the boxes that match.
     Remove,
-    /// List the boxes that match with the disk each holds, and remove none.
     DryRun,
 }
 
@@ -1447,6 +1715,14 @@ pub(crate) struct PruneTally {
     pub failed: usize,
     pub pruned_hosts: usize,
     pub failed_hosts: Vec<(String, anyhow::Error)>,
+    /// Under `--dry-run`, the boxes that matched, from every host.
+    pub matched: Vec<minimald_rpc::PrunePreviewEntry>,
+    /// The lines a prune that removes prints on stdout, one for each box
+    /// it removed.
+    pub lines: Vec<String>,
+    /// The boxes the prune kept, or under `--dry-run` would keep, because
+    /// each holds work (gominimal/minimal#4276), from every host.
+    pub kept: Vec<minimald_rpc::PruneKept>,
 }
 
 /// Prunes each host in `hosts` with `request`. A host that fails does not
@@ -1458,7 +1734,6 @@ pub(crate) async fn prune_hosts(
     by_parent: bool,
     request: minimald_rpc::PruneBoxesRequest,
     mode: PruneMode,
-    out: &mut impl std::io::Write,
 ) -> Result<PruneTally, anyhow::Error> {
     let mut tally = PruneTally::default();
     for host in hosts {
@@ -1476,19 +1751,30 @@ pub(crate) async fn prune_hosts(
         let pruned = match (client, mode) {
             (Ok(None), _) => continue,
             (Ok(Some(mut client)), PruneMode::Remove) => {
-                prune_host(&mut client, &host, out, request.clone()).await
+                prune_host(
+                    &mut client,
+                    &host,
+                    &mut tally.lines,
+                    &mut tally.kept,
+                    request.clone(),
+                )
+                .await
             }
             (Ok(Some(mut client)), PruneMode::DryRun) => {
-                preview_prune_host(&mut client, out, request.clone())
+                preview_prune_host(&mut client, request.clone())
                     .await
-                    .map(|matched| {
+                    .map(|preview| {
+                        tally.kept.extend(preview.kept);
+                        let matched = preview.matched;
                         for entry in &matched {
                             match entry.disk_bytes {
                                 Some(bytes) => tally.disk_bytes += bytes,
                                 None => tally.unmeasured += 1,
                             }
                         }
-                        (matched.len(), 0)
+                        let count = matched.len();
+                        tally.matched.extend(matched);
+                        (count, 0)
                     })
             }
             (Err(e), _) => Err(e),
@@ -1542,30 +1828,35 @@ pub(crate) fn finish_prune(
             )
         ));
     }
+    for line in kept_lines(
+        &tally.kept,
+        false,
+        selectors,
+        !tally.failed_hosts.is_empty(),
+    ) {
+        writeln!(out, "{line}")?;
+    }
     if !summary.is_empty() {
         bail!("{}", summary.join(" "));
     }
-    if tally.reaped == 0 {
-        match selectors.flags() {
-            Some(flags) => writeln!(
-                out,
-                "No stopped or exited box matched {flags}, so nothing was removed."
-            )?,
-            None => writeln!(
-                out,
-                "No stopped or exited box matched, so nothing was removed."
-            )?,
-        }
+    if tally.reaped == 0 && tally.kept.is_empty() {
+        writeln!(out, "{}", nothing_to_remove_line(selectors))?;
     }
     Ok(())
 }
 
 /// Ends `min box prune --dry-run` from its `tally`: one line on `err` for
-/// each host it could not ask, the sum of the disk the matched boxes hold,
-/// and how many of them the sum leaves out. With nothing matched and no
-/// host failed, it says so. A host that failed ends it with an error.
+/// each host it could not ask, then a summary of the boxes that matched:
+/// how many, in how many projects, the disk they hold, a line for each
+/// project with its first box names, the command that removes them, and,
+/// dim, that `-v` lists every box. With `verbose`, every box is listed
+/// under its project instead. With nothing matched and no host failed, it
+/// says so. A host that failed ends it with an error.
 pub(crate) fn finish_prune_dry_run(
     tally: &PruneTally,
+    selectors: PruneSelectors<'_>,
+    verbose: bool,
+    style: crate::human_output::Style,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<(), anyhow::Error> {
@@ -1575,20 +1866,17 @@ pub(crate) fn finish_prune_dry_run(
     if tally.reaped == 0 {
         // A host that failed was not checked and can hold boxes that
         // match, so the no-match line prints only when every host answered.
-        if tally.failed_hosts.is_empty() {
-            writeln!(
-                out,
-                "No stopped or exited box matched, so prune would remove nothing."
-            )?;
+        // A box the prune would keep matched, so it says so instead.
+        if tally.failed_hosts.is_empty() && tally.kept.is_empty() {
+            writeln!(out, "{}", nothing_to_remove_line(selectors))?;
         }
     } else {
-        writeln!(out, "Total: {}", format_disk(tally.disk_bytes))?;
-        match tally.unmeasured {
-            0 => {}
-            1 => writeln!(out, "The total leaves out 1 box whose disk is unknown.")?,
-            n => writeln!(out, "The total leaves out {n} boxes whose disk is unknown.")?,
+        for line in dry_run_lines(&tally.matched, tally, selectors, verbose, style) {
+            writeln!(out, "{line}")?;
         }
-        writeln!(out, "Nothing was removed.")?;
+    }
+    for line in kept_lines(&tally.kept, true, selectors, !tally.failed_hosts.is_empty()) {
+        writeln!(out, "{line}")?;
     }
     if !tally.failed_hosts.is_empty() {
         let hosts = tally.pruned_hosts + tally.failed_hosts.len();
@@ -1601,45 +1889,209 @@ pub(crate) fn finish_prune_dry_run(
     Ok(())
 }
 
+/// A project of a dry run, its label or `None` for boxes with no project,
+/// with the name and the detail of each of its boxes.
+type ProjectGroup = (Option<String>, Vec<(String, String)>);
+
+/// The most box names a project's line of a dry run shows before `+N`.
+const DRY_RUN_NAMES: usize = 5;
+
+/// The label of each project root in `roots`, in the same order, for a
+/// dry run's lines: the root's folder name while no other root in `roots`
+/// has that folder name, else the whole root, with the home directory
+/// `home` written `~`, so two projects whose folders share a name read
+/// apart.
+pub(crate) fn project_labels(roots: &[&str], home: Option<&str>) -> Vec<String> {
+    let folder = |root: &str| {
+        std::path::Path::new(root)
+            .file_name()
+            .map_or_else(|| root.to_owned(), |n| n.to_string_lossy().into_owned())
+    };
+    roots
+        .iter()
+        .map(|root| {
+            let name = folder(root);
+            let shared = roots
+                .iter()
+                .any(|other| other != root && folder(other) == name);
+            if !shared {
+                return name;
+            }
+            match home.and_then(|home| root.strip_prefix(home)) {
+                Some("") => "~".to_owned(),
+                Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+                _ => (*root).to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// The lines of `min box prune --dry-run` for the boxes that `matched`.
+/// Boxes are grouped by their whole project root, and the groups sort by
+/// their label ([`project_labels`]). Boxes with no project come last,
+/// under `(no project)`.
+pub(crate) fn dry_run_lines(
+    matched: &[minimald_rpc::PrunePreviewEntry],
+    tally: &PruneTally,
+    selectors: PruneSelectors<'_>,
+    verbose: bool,
+    style: crate::human_output::Style,
+) -> Vec<String> {
+    let home = ::dirs::home_dir().and_then(|h| h.to_str().map(str::to_owned));
+    dry_run_lines_from(matched, tally, selectors, verbose, style, home.as_deref())
+}
+
+/// [`dry_run_lines`] with the home directory `home` that a project's
+/// label writes `~`.
+pub(crate) fn dry_run_lines_from(
+    matched: &[minimald_rpc::PrunePreviewEntry],
+    tally: &PruneTally,
+    selectors: PruneSelectors<'_>,
+    verbose: bool,
+    style: crate::human_output::Style,
+    home: Option<&str>,
+) -> Vec<String> {
+    // Each project root, with its boxes: their names, or short ids, and
+    // with `verbose` the disk each holds.
+    let mut by_root: std::collections::BTreeMap<Option<String>, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    for entry in matched {
+        let disk = entry
+            .disk_bytes
+            .map_or_else(|| "disk unknown".to_owned(), format_disk);
+        let record = &entry.record;
+        let id = record.box_id.to_string();
+        let short = id.split('-').next().unwrap_or(&id).to_owned();
+        let name = record
+            .name
+            .as_deref()
+            .map_or_else(|| short.clone(), escape_controls);
+        by_root
+            .entry(
+                record
+                    .project_root
+                    .as_ref()
+                    .map(|root| root.as_str().to_owned()),
+            )
+            .or_default()
+            .push((name, format!("{short}, {disk}")));
+    }
+    let roots: Vec<&str> = by_root.keys().flatten().map(String::as_str).collect();
+    let labels = project_labels(&roots, home);
+    let mut labelled = labels.into_iter();
+    let mut groups: Vec<ProjectGroup> = by_root
+        .into_iter()
+        .map(|(root, boxes)| {
+            let label = root
+                .and_then(|_| labelled.next())
+                .map(|label| escape_controls(&label));
+            (label, boxes)
+        })
+        .collect();
+    groups.sort_by(|(a, _), (b, _)| match (a, b) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut size = format_disk(tally.disk_bytes);
+    if tally.unmeasured > 0 {
+        size.push_str(&format!(
+            ", {} not measured",
+            plural(tally.unmeasured, "box", "boxes")
+        ));
+    }
+    let mut lines = vec![format!(
+        "Would remove {} in {} ({size}):",
+        plural(matched.len(), "stopped box", "stopped boxes"),
+        plural(groups.len(), "project", "projects"),
+    )];
+    let label = |root: &Option<String>| root.clone().unwrap_or_else(|| "(no project)".to_owned());
+    let width = groups
+        .iter()
+        .map(|(root, _)| label(root).chars().count())
+        .max()
+        .unwrap_or(0);
+    let count_width = groups
+        .iter()
+        .map(|(_, boxes)| boxes.len().to_string().len())
+        .max()
+        .unwrap_or(0);
+    for (root, boxes) in &groups {
+        let project = label(root);
+        if verbose {
+            lines.push(format!("  {project}"));
+            for (name, detail) in boxes {
+                lines.push(format!("    {name} ({detail})"));
+            }
+            continue;
+        }
+        let mut names: Vec<String> = boxes
+            .iter()
+            .take(DRY_RUN_NAMES)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if boxes.len() > DRY_RUN_NAMES {
+            names.push(format!("+{}", boxes.len() - DRY_RUN_NAMES));
+        }
+        lines.push(format!(
+            "  {project:<width$}   {count:>count_width$}   {}",
+            names.join(", "),
+            count = boxes.len(),
+        ));
+    }
+    // A host that failed was not checked, and a removal could reach boxes
+    // this list does not show, so the step then repeats the dry run.
+    let (flag, does) = if tally.failed_hosts.is_empty() {
+        ("--yes", "remove them")
+    } else {
+        ("--dry-run", "check every host again")
+    };
+    let mut steps = vec![(selectors.command(flag), does.to_owned())];
+    if !verbose {
+        steps.push((
+            selectors.command("--dry-run -v"),
+            "list every box".to_owned(),
+        ));
+    }
+    lines.extend(style.next_steps(&steps).lines().map(str::to_owned));
+    lines
+}
+
 /// Asks the host `client` serves which boxes a prune with `request`
-/// removes, and writes one line for each to `out` with the disk it holds.
-/// Removes nothing. Returns the boxes that matched.
+/// removes. Removes nothing. Returns the boxes that matched.
 pub(crate) async fn preview_prune_host(
     client: &mut client::Client,
-    out: &mut impl std::io::Write,
     request: minimald_rpc::PruneBoxesRequest,
-) -> Result<Vec<minimald_rpc::PrunePreviewEntry>, anyhow::Error> {
+) -> Result<minimald_rpc::PreviewPruneResponse, anyhow::Error> {
     use minimald_rpc::{Errorable, PreviewPrune};
 
+    // The daemon checks each box's work first, within the checks' budget.
     let preview = match client
-        .oneshot_rpc::<PreviewPrune>(request)
+        .oneshot_rpc_with_deadline::<PreviewPrune>(
+            request,
+            minimal_client::RPC_TIMEOUT + minimald_rpc::PRUNE_CHECKS_BUDGET,
+        )
         .await
         .context("PreviewPrune RPC failed")?
     {
         Errorable::Ok(preview) => preview,
         Errorable::Err { error } => bail!("{error}"),
     };
-    for entry in &preview.matched {
-        let disk = entry
-            .disk_bytes
-            .map_or_else(|| "disk unknown".to_owned(), format_disk);
-        let record = &entry.record;
-        match &record.name {
-            Some(name) => writeln!(out, "Would remove {name} ({}): {disk}", record.box_id)?,
-            None => writeln!(out, "Would remove {}: {disk}", record.box_id)?,
-        }
-    }
-    Ok(preview.matched)
+    Ok(preview)
 }
 
-/// Prunes the host `client` serves with `request`, writes one line for each
-/// box it removed to `out` and one line for each it did not to stderr, and
+/// Prunes the host `client` serves with `request`, adds one line for each
+/// box it removed to `out` and prints one for each it did not on stderr, and
 /// retires the row or the name hold each removed box leaves on the VM host
 /// daemon. Returns how many boxes it removed and how many it did not.
 pub(crate) async fn prune_host(
     client: &mut client::Client,
     host: &crate::cmd::list::LocalHost,
-    out: &mut impl std::io::Write,
+    out: &mut Vec<String>,
+    kept: &mut Vec<minimald_rpc::PruneKept>,
     request: minimald_rpc::PruneBoxesRequest,
 ) -> Result<(usize, usize), anyhow::Error> {
     use minimald_rpc::{Errorable, PruneBoxes};
@@ -1665,8 +2117,13 @@ pub(crate) async fn prune_host(
             }
         }
     }
+    // The daemon checks each box's work before its reap, within the
+    // checks' budget, so the reaps keep the time they had without it.
     let pruned = match client
-        .oneshot_rpc::<PruneBoxes>(request)
+        .oneshot_rpc_with_deadline::<PruneBoxes>(
+            request,
+            minimal_client::RPC_TIMEOUT + minimald_rpc::PRUNE_CHECKS_BUDGET,
+        )
         .await
         .context("PruneBoxes RPC failed")?
     {
@@ -1681,33 +2138,60 @@ pub(crate) async fn prune_host(
         withdraw_box_row(control_sock.clone(), name, box_addresses, row_id).await;
         release_held_box_name(control_sock.clone(), entry.box_id, name, box_addresses).await;
     }
-    write_prune_lines(out, &pruned)?;
+    write_prune_lines(out, &pruned);
+    kept.extend(pruned.kept);
     Ok((pruned.reaped.len(), pruned.failed.len()))
 }
 
 /// The lines `min box prune` prints for one host's answer `pruned`: one on
 /// `out` for each box it removed, and one on stderr for each it did not.
-fn write_prune_lines(
-    out: &mut impl std::io::Write,
-    pruned: &minimald_rpc::PruneBoxesResponse,
-) -> std::io::Result<()> {
+fn write_prune_lines(out: &mut Vec<String>, pruned: &minimald_rpc::PruneBoxesResponse) {
     for entry in &pruned.reaped {
-        match &entry.name {
-            Some(name) => writeln!(out, "Removed {name} ({}).", entry.box_id)?,
-            None => writeln!(out, "Removed {}.", entry.box_id)?,
-        }
+        out.push(match &entry.name {
+            Some(name) => format!("Removed {name} ({}).", entry.box_id),
+            None => format!("Removed {}.", entry.box_id),
+        });
     }
     for failure in &pruned.failed {
         eprintln!("Could not remove {}: {}", failure.box_id, failure.error);
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The id of the box the host lists under `name`.
+    #[test]
+    fn rm_refusal_names_the_typed_verb() {
+        assert_eq!(
+            BoxRunningRefusal::new("web")
+                .typed("session rm")
+                .to_string(),
+            "web is running. Stop it with min box stop web, \
+             or remove it now with min session rm web --force."
+        );
+        let at_risk = BoxRunningRefusal::work_at_risk("job", vec!["  a.txt".to_owned()], true)
+            .typed("task rm")
+            .to_string();
+        assert!(
+            at_risk.ends_with("Run min task rm job --force to remove it anyway."),
+            "{at_risk}"
+        );
+        let unchecked = BoxRunningRefusal::unchecked("job", None)
+            .typed("task rm")
+            .to_string();
+        assert!(
+            unchecked.ends_with("Run min task rm job --force to remove it anyway."),
+            "{unchecked}"
+        );
+        assert!(
+            BoxRunningRefusal::new("web")
+                .to_string()
+                .ends_with("min box rm web --force."),
+            "box rm keeps its own verb"
+        );
+    }
+
     async fn listed_id(client: &mut client::Client, name: &str) -> boxes::SessionId {
         list_box_records(client, None)
             .await
@@ -1718,8 +2202,6 @@ mod tests {
             .box_id
     }
 
-    /// A daemon on a fresh socket, with a client connected to it, and a
-    /// configured box for each name in `names`.
     async fn daemon_with_boxes(
         names: &[&str],
     ) -> (
@@ -1735,7 +2217,7 @@ mod tests {
         let project = tempfile::TempDir::new().unwrap();
         let mut daemon = server.connect().await;
         for name in names {
-            minimald::test_harness::create_configured_session(
+            minimald::test_harness::create_configured_box(
                 &mut daemon,
                 name,
                 project.path().to_str().unwrap(),
@@ -1746,8 +2228,6 @@ mod tests {
         (server, dir, project, client)
     }
 
-    /// The state the host lists for the box named `name`, or `None` when
-    /// the host keeps no box of that name.
     async fn listed_state(client: &mut client::Client, name: &str) -> Option<String> {
         list_box_records(client, None)
             .await
@@ -1757,8 +2237,6 @@ mod tests {
             .map(|entry| entry.state)
     }
 
-    /// The daemon's log lines for the stop it served of box `id` with
-    /// `force`. The daemon logs each stop it served with its `force` flag.
     fn served_stops(log: &str, id: boxes::SessionId, force: bool) -> usize {
         log.lines()
             .filter(|line| {
@@ -1769,8 +2247,6 @@ mod tests {
             .count()
     }
 
-    // BCLI-059: `min box stop` stops the box as BOX-013 defines, and asks
-    // for the forced stop under `--force`.
     #[tokio::test]
     async fn box_stop_stops_as_box_013_force_forces() {
         let log = minimald::test_harness::captured_log();
@@ -1797,22 +2273,27 @@ mod tests {
             .await
             .expect("the forced stop succeeds");
         assert_eq!(String::from_utf8(out).unwrap(), "Stopped api.\n");
-        // A stopped box keeps its record until it is removed.
         assert_eq!(
             listed_state(&mut client, "api").await.as_deref(),
             Some("stopped")
         );
 
-        // The daemon served a graceful stop of `web` and a forced stop of
-        // `api`, and no other stop of either.
+        let mut out = Vec::new();
+        let again = stop_named_box(&mut client, &mut out, web, "web", false)
+            .await
+            .expect("the second stop succeeds");
+        assert!(!again);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "web was already stopped.\n"
+        );
+
         let log = log.contents();
         assert_eq!(served_stops(&log, web, false), 1, "{log}");
         assert_eq!(served_stops(&log, web, true), 0, "{log}");
         assert_eq!(served_stops(&log, api, true), 1, "{log}");
         assert_eq!(served_stops(&log, api, false), 0, "{log}");
 
-        // A box that exited before the stop reached it: the daemon answers
-        // `already_exited`, and the line says the stop changed nothing.
         let mut out = Vec::new();
         write_stop_line(
             &mut out,
@@ -1826,17 +2307,91 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "web exited before the stop, so the stop changed nothing.\n"
+            "web was already stopped.\n"
         );
     }
 
-    // BCLI-060: `min box rm` reaps the box as BOX-019 defines, and asks for
-    // the forced reap under `--force`.
+    #[tokio::test]
+    async fn box_stop_of_a_box_being_created_is_refused() {
+        use minimald_rpc::CreateSession;
+        let (server, _dir, project, mut client) = daemon_with_boxes(&[]).await;
+        // The connection that creates the box stays open: the host removes
+        // a box whose create was abandoned.
+        let mut daemon = server.connect().await;
+        let refusal = |id: boxes::SessionId| {
+            format!(
+                "Box `{id}` is still being created, so it was not stopped. \
+                 Run `min box stop {id}` again once `min ls` shows it running."
+            )
+        };
+
+        let pending = daemon
+            .call::<CreateSession>(&minimald::test_harness::create_session_req(
+                "slow",
+                project.path().to_str().unwrap(),
+            ))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(
+            listed_state(&mut client, "slow").await.as_deref(),
+            Some("pending")
+        );
+        let mut out = Vec::new();
+        let error = stop_named_box(&mut client, &mut out, pending, "slow", false)
+            .await
+            .expect_err("a pending box is not stopped");
+        assert_eq!(error.to_string(), refusal(pending));
+        assert_eq!(
+            error
+                .downcast_ref::<BoxBeingCreatedRefusal>()
+                .map(|_| BoxBeingCreatedRefusal::EXIT_CODE),
+            Some(2),
+            "the refusal ends min box stop with exit 2"
+        );
+        assert!(out.is_empty(), "no stop line: {out:?}");
+
+        let materializing = minimald::test_harness::create_unfinalized_box(
+            &mut daemon,
+            "big",
+            project.path().to_str().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            listed_state(&mut client, "big").await.as_deref(),
+            Some("materializing")
+        );
+        let mut out = Vec::new();
+        let error = stop_named_box(&mut client, &mut out, materializing, "big", false)
+            .await
+            .expect_err("a materializing box is not stopped");
+        assert_eq!(error.to_string(), refusal(materializing));
+        assert!(out.is_empty(), "no stop line: {out:?}");
+        assert_eq!(
+            listed_state(&mut client, "big").await.as_deref(),
+            Some("materializing")
+        );
+
+        minimald::test_harness::finalize_configured_box(&mut daemon, materializing).await;
+        assert_eq!(
+            listed_state(&mut client, "big").await.as_deref(),
+            Some("running")
+        );
+        let mut out = Vec::new();
+        stop_named_box(&mut client, &mut out, materializing, "big", false)
+            .await
+            .expect("a running box stops");
+        assert_eq!(String::from_utf8(out).unwrap(), "Stopped big.\n");
+        assert_eq!(
+            listed_state(&mut client, "big").await.as_deref(),
+            Some("stopped")
+        );
+    }
+
     #[tokio::test]
     async fn box_rm_reaps_as_box_019_force_forces() {
         let (_server, _dir, _project, mut client) = daemon_with_boxes(&["web", "api"]).await;
 
-        // A stopped box is removed without `--force`.
         let web = listed_id(&mut client, "web").await;
         stop_listed_box(&mut client, &mut Vec::new(), web, "web", false)
             .await
@@ -1844,11 +2399,9 @@ mod tests {
         let removed = rm_listed_box(&mut client, web, "web", false)
             .await
             .expect("a stopped box is removed");
-        // The caller retires the row or name hold by this name.
         assert_eq!(removed.name.as_deref(), Some("web"));
         assert_eq!(listed_state(&mut client, "web").await, None);
 
-        // A running box is removed under `--force`.
         assert_eq!(
             listed_state(&mut client, "api").await.as_deref(),
             Some("running")
@@ -1861,8 +2414,6 @@ mod tests {
         assert_eq!(listed_state(&mut client, "api").await, None);
     }
 
-    // BCLI-004: `min box rm` of a running box without `--force` is refused
-    // with exit 2, naming `--force`, and the box keeps running.
     #[tokio::test]
     async fn rm_running_box_refuses_naming_force() {
         let (_server, _dir, _project, mut client) = daemon_with_boxes(&["web"]).await;
@@ -1884,9 +2435,8 @@ mod tests {
             Some("running")
         );
 
-        // A box that starts between the listing and the reap gets the
-        // daemon's own answer. Send the unforced reap straight to the daemon
-        // and check that the client maps that answer to the same refusal.
+        // A box that starts between the listing and the reap gets the daemon's own answer, which
+        // the client maps to the same refusal.
         let answer = client
             .oneshot_rpc::<minimald_rpc::ReapBox>(box_rm_request(id, false))
             .await
@@ -1905,10 +2455,6 @@ mod tests {
         );
     }
 
-    // BCLI-058: `min box rename` renames the box as BOX-010 defines. A name
-    // another box holds is refused with exit 2. These boxes record no
-    // creator, so the caller may not read the holder, and the refusal names
-    // only the name (BOX-163). The reserved name `self` is refused too.
     #[tokio::test]
     async fn box_rename_renames_as_box_010() {
         let log = minimald::test_harness::captured_log();
@@ -1931,8 +2477,6 @@ mod tests {
             log.contents()
         );
 
-        // The running box `front` holds the name, so `api` cannot take it.
-        // Its record names no creator, so the refusal hides it.
         let api = listed_id(&mut client, "api").await;
         let mut out = Vec::new();
         let err = rename_listed_box(&mut client, &mut out, api, "api", Some("api"), "front")
@@ -1949,7 +2493,6 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(listed_id(&mut client, "api").await, api);
 
-        // `self` is reserved.
         let err = rename_listed_box(
             &mut client,
             &mut Vec::new(),
@@ -1963,20 +2506,16 @@ mod tests {
         let refusal = err
             .downcast_ref::<BoxRenameRefusal>()
             .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
-        assert_eq!(refusal.exit_code(), 3, "{err:#}");
+        assert_eq!(refusal.exit_code(), 2, "{err:#}");
 
-        // Any other daemon error is not the refusal.
         assert_eq!(
             BoxRenameRefusal::from_error("session is already named `api`"),
             None
         );
     }
 
-    // BCLI-058, BOX-007: `min box rename` to a name that breaks a naming
-    // rule ends with exit 3, and the box keeps its name. The daemon refuses
-    // it before it reads any other box.
     #[tokio::test]
-    async fn box_rename_bad_name_exits_3() {
+    async fn box_rename_bad_name_exits_2() {
         let (_server, _dir, _project, mut client) = daemon_with_boxes(&["web"]).await;
         let web = listed_id(&mut client, "web").await;
         for bad in [
@@ -1993,7 +2532,7 @@ mod tests {
             let refusal = err
                 .downcast_ref::<BoxRenameRefusal>()
                 .unwrap_or_else(|| panic!("{bad}: the refusal is typed: {err:#}"));
-            assert_eq!(refusal.exit_code(), 3, "{bad}: {err:#}");
+            assert_eq!(refusal.exit_code(), 2, "{bad}: {err:#}");
             assert_eq!(refusal.exit_code(), BoxRenameRefusal::NAME_RULE_EXIT_CODE);
             let text = refusal.to_string();
             assert!(text.starts_with("Cannot name a box `"), "{text}");
@@ -2003,27 +2542,23 @@ mod tests {
         assert_eq!(listed_id(&mut client, "web").await, web);
     }
 
-    // BCLI-061: `min box prune` asks for BOX-021's prune, with the
-    // `older-than` selector for `--older-than` and the `parent` selector for
-    // `--parent`. A running box is never removed.
     #[tokio::test]
     async fn box_prune_flags_map_to_box_021_selectors() {
-        // The flags map to the selectors.
         let parent = boxes::SessionId::from_bytes([7; 16]);
         let age = crate::cli::parse_box_age("7d").unwrap();
         assert_eq!(age.as_secs(), 7 * 86_400);
         assert_eq!(
-            box_prune_request(Some(age), Some(parent)),
+            box_prune_request(Some(age), Some(parent), false),
             minimald_rpc::PruneBoxesRequest {
                 older_than_secs: Some(7 * 86_400),
                 parent: Some(parent),
+                force: false,
             }
         );
         assert_eq!(
-            box_prune_request(None, None),
+            box_prune_request(None, None, false),
             minimald_rpc::PruneBoxesRequest::default()
         );
-        // The terminal question names every selector it was given.
         assert_eq!(
             prune_question(None, None),
             "Remove every stopped or exited box?"
@@ -2063,26 +2598,26 @@ mod tests {
                 .expect("the stop succeeds");
         }
 
-        // The boxes stopped just now, so an hour's age matches none.
         let mut out = Vec::new();
         let pruned = prune_host(
             &mut client,
             &host,
             &mut out,
-            box_prune_request(Some(std::time::Duration::from_secs(3_600)), None),
+            &mut Vec::new(),
+            box_prune_request(Some(std::time::Duration::from_secs(3_600)), None, false),
         )
         .await
         .expect("the prune succeeds");
         assert_eq!(pruned, (0, 0));
         assert!(out.is_empty());
 
-        // No box is a child of `db`, so its parent selector matches none.
         let db = listed_id(&mut client, "db").await;
         let pruned = prune_host(
             &mut client,
             &host,
             &mut Vec::new(),
-            box_prune_request(None, Some(db)),
+            &mut Vec::new(),
+            box_prune_request(None, Some(db), false),
         )
         .await
         .expect("the prune succeeds");
@@ -2092,17 +2627,18 @@ mod tests {
             Some("stopped")
         );
 
-        // With no selector, every stopped box goes, and the running one stays.
         let mut out = Vec::new();
-        let pruned = prune_host(&mut client, &host, &mut out, box_prune_request(None, None))
-            .await
-            .expect("the prune succeeds");
+        let pruned = prune_host(
+            &mut client,
+            &host,
+            &mut out,
+            &mut Vec::new(),
+            box_prune_request(None, None, true),
+        )
+        .await
+        .expect("the prune succeeds");
         assert_eq!(pruned, (2, 0));
-        let mut lines: Vec<String> = String::from_utf8(out)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        let mut lines: Vec<String> = out;
         lines.sort();
         let mut want = vec![
             format!("Removed api ({api})."),
@@ -2118,9 +2654,6 @@ mod tests {
         );
     }
 
-    // BCLI-061: a host that `min box prune` cannot prune does not stop the
-    // prune. The other hosts are still pruned, the failed host is named with
-    // its reason, and the command ends with an error that counts it.
     #[tokio::test]
     async fn box_prune_goes_on_past_a_failed_host() {
         let (_server, dir, _project, mut client) = daemon_with_boxes(&["web", "db"]).await;
@@ -2129,7 +2662,6 @@ mod tests {
             .await
             .expect("the stop succeeds");
 
-        // A host whose socket accepts and then closes: its probe fails.
         let broken_sock = dir.path().join("broken.sock");
         let listener = tokio::net::UnixListener::bind(&broken_sock).unwrap();
         tokio::spawn(async move {
@@ -2156,12 +2688,14 @@ mod tests {
         let tally = prune_hosts(
             hosts,
             false,
-            box_prune_request(None, None),
+            box_prune_request(None, None, false),
             PruneMode::Remove,
-            &mut out,
         )
         .await
-        .expect("only a write to out can end the walk");
+        .expect("a failed host does not end the walk");
+        for line in &tally.lines {
+            writeln!(out, "{line}").unwrap();
+        }
         assert_eq!((tally.reaped, tally.failed, tally.pruned_hosts), (1, 0, 1));
         assert_eq!(tally.failed_hosts.len(), 1);
         assert_eq!(tally.failed_hosts[0].0, "broken0");
@@ -2183,7 +2717,6 @@ mod tests {
         assert_eq!(err.lines().count(), 1, "{err}");
         assert_eq!(summary.to_string(), "Prune failed on 1 of 2 hosts.");
 
-        // The box count says "box" for one.
         let one_failed = PruneTally {
             failed: 1,
             pruned_hosts: 1,
@@ -2199,9 +2732,6 @@ mod tests {
         assert_eq!(summary.to_string(), "Prune could not remove 1 of 1 box.");
     }
 
-    // BCLI-005: off a terminal, or under `--no-input`, `min box prune`
-    // without `--yes` is refused with exit 2, naming `--yes`. On a terminal
-    // it asks, and `--yes` prunes without asking.
     #[test]
     fn prune_off_tty_needs_yes() {
         assert_eq!(prune_gate(false, false, false), Err(PruneNeedsYes));
@@ -2216,7 +2746,6 @@ mod tests {
         );
     }
 
-    /// A check failure prints a control character in its path escaped.
     #[test]
     fn check_failure_escapes_control_characters() {
         let failure = super::CheckFailure {

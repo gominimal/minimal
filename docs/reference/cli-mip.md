@@ -10,9 +10,8 @@ CLI. It reads a project's [`minimal.toml`](./minimal-dot-toml.md) and builds
 packages in clean rooms. It also runs [tasks](./tasks.md) in sandboxes and
 keeps the content-addressed local cache. It works without the daemon.
 
-> **Advanced tool.** `mip` is for Linux only, and for advanced users who
-> drive the package and build engine directly. For most work, use the
-> [`min` session CLI](./cli-min.md).
+> `mip` runs on Linux only. It is for users who drive the package and
+> build engine directly. For most work, use the [`min` CLI](./cli-min.md).
 
 ## Global flags
 
@@ -48,8 +47,8 @@ mip run [OPTIONS] --upstream <upstream> --task-spec <task_spec> [task_args]...
 `mip run --upstream ... --task-spec ...` refuses to run unless
 `MINIMAL_SCIENCE_MODE=yeppers` is in the environment.
 
-A task that `mip run <task_name>` runs has its `[patches]` checked against
-your [`user_policy.toml`](./user-policy.md) first.
+`mip run <task_name>` checks the task's `[patches]` against your
+[`user_policy.toml`](./user-policy.md) before it runs the task.
 
 ### `update`
 
