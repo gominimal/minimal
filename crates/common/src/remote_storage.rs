@@ -360,12 +360,11 @@ fn web_transient(e: &reqwest::Error) -> bool {
 fn connect_settled(e: &reqwest::Error) -> bool {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(c) = cause {
-        if let Some(io) = c.downcast_ref::<std::io::Error>() {
-            if io.kind() == std::io::ErrorKind::ConnectionRefused
-                || (e.is_dns() && no_such_name(io))
-            {
-                return true;
-            }
+        if let Some(io) = c.downcast_ref::<std::io::Error>()
+            && (io.kind() == std::io::ErrorKind::ConnectionRefused
+                || (e.is_dns() && no_such_name(io)))
+        {
+            return true;
         }
         cause = c.source();
     }
