@@ -2751,9 +2751,15 @@ echo "::endgroup::"
 # gives state `exited` with reason `timeout`. On a native lane the daemon log
 # holds one line that the box ran past its timeout. Each failure names its
 # step: the terminal, the exit code, the listing or the daemon log.
+ato_restore_log() {
+  if hook_log_readable; then
+    if [ -n "$ATO_SAVED_RUST_LOG" ]; then export RUST_LOG="$ATO_SAVED_RUST_LOG"; else unset RUST_LOG; fi
+  fi
+}
 ato_fail() {
   mnl box rm --force "$ato_name" </dev/null >/dev/null 2>&1 || true
   rm -rf "$ATO_SEED_DIR"; ATO_SEED_DIR=""
+  ato_restore_log
   fail
 }
 
@@ -2771,6 +2777,15 @@ ATO_SEED_DIR="$(hook_mktemp /tmp/mnlato.XXXXXX)"
   printf '\n[sessions.ato]\ntimeout = %s\n' "$ato_secs"
 } > "$ATO_SEED_DIR/minimal.toml"
 mkdir "$ATO_SEED_DIR/.git"
+# The timeout record is INFO from minimald::box_actor, and the lane filter
+# keeps only warn and minimald::exec=info. A daemon reads its filter once at
+# spawn, so stop the daemon here and let the start below spawn one that
+# keeps the record.
+if hook_log_readable; then
+  mnl host stop "$E2E_HOST" >/dev/null 2>&1 || true # a standalone run has no daemon yet
+  ATO_SAVED_RUST_LOG="${RUST_LOG:-}"
+  export RUST_LOG="warn,minimald::exec=info,minimald::box_actor=info"
+fi
 # The timeout starts when the box's entrypoint starts, which is after this
 # clock reading, so an attach that the timeout ends takes at least the
 # timeout measured from here.
@@ -2856,6 +2871,7 @@ fi
 
 mnl box rm --force "$ato_name" </dev/null >/dev/null 2>&1 || true
 rm -rf "$ATO_SEED_DIR"; ATO_SEED_DIR=""
+ato_restore_log
 echo "attached-timeout proof OK (the attach ended $((ato_t1 - ato_t0)) s after the start with exit 0, listed as exited (timeout))"
 echo "::endgroup::"
 }
