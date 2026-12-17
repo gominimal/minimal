@@ -7176,8 +7176,62 @@ exit $rc
         );
     }
 
+    /// The help block of `script` whose `Usage:` line starts with `words`,
+    /// from that line to the end of its heredoc.
+    fn usage_block<'a>(script: &'a str, words: &str) -> Vec<&'a str> {
+        let header = format!("Usage: {words}");
+        let mut lines = script
+            .lines()
+            .skip_while(|line| !(*line == header || line.starts_with(&format!("{header} "))));
+        let mut block: Vec<&str> = Vec::new();
+        for line in lines.by_ref() {
+            if line == "EOF" {
+                break;
+            }
+            block.push(line);
+        }
+        block
+    }
+
     #[tokio::test]
     async fn session_box_serves_every_listed_command() {
+        for method in commands::methods_sent_by(MIN_SCRIPT) {
+            assert!(
+                commands::methods(BoxKind::Session).any(|m| m == method),
+                "the session helper sends '{method}', which the list does not offer in a session box"
+            );
+        }
+        assert!(commands::methods_sent_by(MIN_SCRIPT).contains(&"search"));
+
+        let shared = commands::IN_BOX_COMMANDS
+            .iter()
+            .filter(|listing| listing.offered == commands::Offered::Every)
+            .filter_map(|listing| listing.typed);
+        for typed in shared {
+            let words = typed
+                .split(' ')
+                .take_while(|word| !word.starts_with(['-', '[', '<']))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let session = usage_block(MIN_SCRIPT, &words);
+            let task = usage_block(commands::TASK_BOX_HELPER, &words);
+            assert!(
+                !session.is_empty(),
+                "the session helper has no usage for '{words}'"
+            );
+            assert_eq!(
+                session, task,
+                "the two helpers print different usage for '{typed}'"
+            );
+            for word in typed.split(' ') {
+                assert!(
+                    session[0].contains(word),
+                    "the usage line '{}' does not name '{word}' of '{typed}'",
+                    session[0]
+                );
+            }
+        }
+
         let (_state, _rootfs, _cwd, mut chan) = setup_channel();
         let mut served = 0;
         for method in commands::methods(BoxKind::Session) {

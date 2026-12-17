@@ -232,6 +232,27 @@ pub fn methods(kind: BoxKind) -> impl Iterator<Item = &'static str> {
         .map(|listing| listing.method)
 }
 
+/// The method names that a `min` helper script writes to the box's socket,
+/// in the order the script names them. A method the script builds from a
+/// variable is not read.
+#[must_use]
+pub fn methods_sent_by(script: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for line in script.lines() {
+        let line = line.trim();
+        let quoted = line
+            .strip_prefix("__min_rpc \"")
+            .or_else(|| line.split_once("prefix=\"").map(|(_, rest)| rest));
+        if let Some((method, _)) = quoted.and_then(|rest| rest.split_once('"'))
+            && !method.is_empty()
+            && method.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+        {
+            found.push(method);
+        }
+    }
+    found
+}
+
 /// Reads one `<method>%<data>` request line for a box of `kind`.
 ///
 /// # Errors
@@ -745,26 +766,24 @@ mod tests {
         InBoxCommand::NetExposePublic,
     ];
 
-    /// The methods the task sandbox's helper script writes to the socket.
-    fn task_helper_methods() -> Vec<String> {
-        let script = TASK_BOX_HELPER;
-        let mut found = Vec::new();
-        for line in script.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("__min_rpc \"")
-                && let Some((method, _)) = rest.split_once('"')
-                && !method.starts_with('$')
-            {
-                found.push(method.to_string());
-            }
-            if let Some((_, rest)) = line.split_once("prefix=\"")
-                && let Some((method, _)) = rest.split_once('"')
-                && !method.starts_with('$')
-            {
-                found.push(method.to_string());
-            }
+    /// Names every variant without a wildcard, so a new variant does not
+    /// compile until it is named here and so in `ALL`.
+    fn is_in_all(command: InBoxCommand) -> bool {
+        match command {
+            InBoxCommand::AddSession
+            | InBoxCommand::AddBuild
+            | InBoxCommand::AddRuntime
+            | InBoxCommand::AddTask
+            | InBoxCommand::AddTransient
+            | InBoxCommand::Search
+            | InBoxCommand::Check
+            | InBoxCommand::PatchedPkg
+            | InBoxCommand::Run
+            | InBoxCommand::Build
+            | InBoxCommand::Materialize
+            | InBoxCommand::NetExpose
+            | InBoxCommand::NetExposePublic => ALL.contains(&command),
         }
-        found
     }
 
     #[test]
@@ -783,12 +802,23 @@ mod tests {
             }
         }
         assert_eq!(IN_BOX_COMMANDS.len(), ALL.len());
+        for command in ALL {
+            assert!(is_in_all(*command));
+            assert_eq!(
+                IN_BOX_COMMANDS
+                    .iter()
+                    .filter(|listing| listing.command == *command)
+                    .count(),
+                1,
+                "{command:?} must have exactly one entry in IN_BOX_COMMANDS"
+            );
+        }
 
-        let sent = task_helper_methods();
-        assert!(sent.contains(&"search".to_string()), "{sent:?}");
+        let sent = methods_sent_by(TASK_BOX_HELPER);
+        assert!(sent.contains(&"search"), "{sent:?}");
         for method in &sent {
             assert!(
-                methods(BoxKind::Task).any(|m| m == method),
+                methods(BoxKind::Task).any(|m| m == *method),
                 "the task helper sends '{method}', which the list does not offer in a task box"
             );
         }
