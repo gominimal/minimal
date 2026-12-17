@@ -1457,7 +1457,9 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
                             name.as_deref().unwrap_or("session")
                         ));
                         tokio::spawn(async move {
-                            let result = async {
+                            // The whole create takes its settings from one reading of the
+                            // project's minimal.toml, as `min box create` does.
+                            let result = crate::with_one_project_reading(Box::pin(async {
                                 let canonical =
                                     std::fs::canonicalize(&path).with_context(|| {
                                         format!("cannot resolve project path '{path}'")
@@ -1481,7 +1483,7 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
                                 } = {
                                     let global_blocking = global.clone();
                                     let root = upload_root.clone();
-                                    tokio::task::spawn_blocking(move || {
+                                    crate::spawn_blocking_in_one_project_reading(move || {
                                         prepare_create(
                                             &client_config,
                                             &global_blocking,
@@ -1540,7 +1542,7 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
                                 )
                                 .await
                                 .map(|activated| CreateOutcome::Created(activated, diagnostics))
-                            }
+                            }))
                             .await;
                             let msg = match result {
                                 Ok(CreateOutcome::Created(

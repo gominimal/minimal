@@ -1892,7 +1892,7 @@ pub(crate) async fn with_one_project_reading<T>(
                         .as_ref()
                         .and_then(|r| r.path().map(|p| p.display().to_string()))
                 });
-                tracing::info!(
+                tracing::warn!(
                     project_file = path.as_deref().unwrap_or("none"),
                     error = %format!("{error:#}"),
                     "the start failed"
@@ -1901,6 +1901,36 @@ pub(crate) async fn with_one_project_reading<T>(
             result
         })
         .await
+}
+
+/// Runs `work` on a blocking thread with the start's one reading of the project's
+/// `minimal.toml`, so a read of the file on that thread answers as a read on this task does. A
+/// reading `work` makes first is kept for the rest of the start. Outside
+/// [`with_one_project_reading`] it is [`tokio::task::spawn_blocking`].
+///
+/// # Errors
+///
+/// The [`tokio::task::JoinError`] of a `work` that panicked.
+pub(crate) async fn spawn_blocking_in_one_project_reading<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let Ok(kept) = START_READING.try_with(|kept| kept.borrow().clone()) else {
+        return tokio::task::spawn_blocking(work).await;
+    };
+    let (out, read) = tokio::task::spawn_blocking(move || {
+        START_READING.sync_scope(std::cell::RefCell::new(kept), || {
+            let out = work();
+            (out, START_READING.with(|kept| kept.borrow_mut().take()))
+        })
+    })
+    .await?;
+    START_READING.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.is_none() {
+            *kept = read;
+        }
+    });
+    Ok(out)
 }
 
 /// Whether this runs inside [`with_one_project_reading`].
@@ -1944,6 +1974,18 @@ pub(crate) fn project_file(project: &camino::Utf8Path) -> Result<mfile::File, mf
         Ok(ProjectReading { file: None, .. }) => Err(mfile::Error::NotFound),
         Err(refusal) => Err(refusal.print_and_into_error()),
     }
+}
+
+/// The loaded `minimal.toml` for `project`, from [`project_reading`] as [`project_file`] gets it,
+/// or `None` when the project has none. It prints nothing.
+///
+/// # Errors
+///
+/// The load's refusal for a file that does not load, with its hints.
+pub(crate) fn project_file_quiet(
+    project: &camino::Utf8Path,
+) -> Result<Option<mfile::File>, mfile::Refusal> {
+    kept_project_reading(project).map(|reading| reading.file)
 }
 
 fn kept_project_reading(project: &camino::Utf8Path) -> Result<ProjectReading, mfile::Refusal> {

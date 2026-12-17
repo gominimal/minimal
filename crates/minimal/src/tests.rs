@@ -34633,6 +34633,72 @@ async fn an_edit_during_a_start_mixes_no_settings() {
     assert_eq!(after.2, ["default", "other"]);
 }
 
+/// An edit of a lifecycle hook in `minimal.toml` while a start runs changes no hook of the box
+/// that starts: the hook checks, the hook budget and the file the box gets come from the file as
+/// the start first read it, on the start's task and on a blocking thread of the start.
+#[tokio::test]
+async fn an_edit_of_a_hook_during_a_start_changes_no_hook_of_the_box() {
+    let project = tempfile::tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(project.path())
+        .unwrap()
+        .to_path_buf();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[[defaults.session.lifecycle_hooks]]\n\
+         on_activate = { type = \"inline\", value = \"echo first\", timeout = 30 }\n",
+    )
+    .unwrap();
+    let edit = "[[defaults.session.lifecycle_hooks]]\n\
+                on_activate = { type = \"inline\", value = \" \", timeout = 90 }\n";
+    let abs = paths::HostAbsPath::try_new(root.clone()).unwrap();
+    let hooks_of_the_start = |abs: &paths::HostAbsPath| {
+        let active = crate::loadouts::ActiveLoadouts {
+            loadouts: Vec::new(),
+            loadouts_dir: abs.clone(),
+            legacy_hints: Vec::new(),
+        };
+        let mut diagnostics = crate::FileDiagnostics::default();
+        let checked = crate::loadouts::check_project_hooks(abs, &mut diagnostics).is_ok();
+        let budget = crate::loadouts::activate_hook_budget(
+            &active,
+            abs.as_utf8_path(),
+            true,
+            &mut diagnostics,
+        );
+        let bytes = crate::project_file_bytes(abs.as_utf8_path())
+            .unwrap()
+            .expect("the project has a file");
+        (checked, budget, String::from_utf8(bytes).unwrap())
+    };
+
+    let (first, during, on_a_thread) = crate::with_one_project_reading(async {
+        let first = hooks_of_the_start(&abs);
+        std::fs::write(&file, edit).unwrap();
+        tokio::task::yield_now().await;
+        let during = hooks_of_the_start(&abs);
+        let on_a_thread = {
+            let abs = abs.clone();
+            crate::spawn_blocking_in_one_project_reading(move || hooks_of_the_start(&abs)).await?
+        };
+        Ok((first, during, on_a_thread))
+    })
+    .await
+    .unwrap();
+    assert!(first.0, "the first hook has a script");
+    assert_eq!(first.1, std::time::Duration::from_secs(30));
+    assert!(first.2.contains("echo first"), "{}", first.2);
+    assert_eq!(during, first, "the start read the edited hook");
+    assert_eq!(
+        on_a_thread, first,
+        "a blocking step of the start read the edited hook"
+    );
+
+    let after = hooks_of_the_start(&abs);
+    assert!(!after.0, "the edited hook's script is empty");
+    assert_eq!(after.1, std::time::Duration::from_secs(90));
+}
+
 /// A task start reads `minimal.toml` once: the task it runs and the entry checks come from the
 /// file as the start first read it, though the file changes in the middle of the start.
 #[tokio::test]
