@@ -1453,6 +1453,51 @@ nested_inline_modules_are_not_parts() {   # an inline module inside another inli
         && ok "a nested inline module named in the rules is reported missing" || bad "inner not missing: $out"
 }
 
+# The messages on the box-name channel are defined once, in boxes, and every
+# program reads and writes them through that definition. A second `struct` or
+# `enum` of one of their names anywhere under crates/ fails the case.
+box_name_messages_owner="crates/boxes/src/core/zone_answer.rs"
+box_name_message_definitions() {   # prints each definition outside the owner as path:line: text
+    python3 - "$1" "$box_name_messages_owner" <<'PY'
+import pathlib, re, sys
+root, owner = pathlib.Path(sys.argv[1]), sys.argv[2]
+names = ["Hello", "RegisteredRow", "PublishRequest", "AllocateRequest",
+         "ReleaseAddressRequest", "NodeLine", "RefusedRow", "RegistrationReply"]
+pattern = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum)\s+(" + "|".join(names) + r")\b")
+found = {name: [] for name in names}
+for path in sorted((root / "crates").rglob("*.rs")):
+    if "target" in path.relative_to(root).parts:
+        continue
+    for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+        match = pattern.match(line)
+        if match:
+            found[match.group(1)].append((str(path.relative_to(root)), number, line.strip()))
+for name in names:
+    if [where for where, _, _ in found[name]] != [owner]:
+        for where, number, text in found[name]:
+            if where != owner:
+                print(f"{where}:{number}: {text}")
+        if owner not in [where for where, _, _ in found[name]]:
+            print(f"{owner}: no definition of {name}")
+PY
+}
+
+box_name_messages_have_one_definition() {
+    local out
+    out="$(box_name_message_definitions "$root")"
+    [ -z "$out" ] && ok "every box-name channel message is defined once, in $box_name_messages_owner" \
+        || bad "box-name channel messages defined outside $box_name_messages_owner: $out"
+    # A copy of a message in another crate is reported with its place.
+    local fixture="$tmp/one-definition"
+    mkdir -p "$fixture/crates/boxes/src/core" "$fixture/crates/minvmd/src/net"
+    cp "$root/$box_name_messages_owner" "$fixture/$box_name_messages_owner"
+    printf 'use serde::Deserialize;\n\n#[derive(Deserialize)]\nstruct RegisteredRow {\n    name: String,\n}\n' \
+        > "$fixture/crates/minvmd/src/net/answerer.rs"
+    out="$(box_name_message_definitions "$fixture")"
+    [ "$out" = "crates/minvmd/src/net/answerer.rs:4: struct RegisteredRow {" ] \
+        && ok "a second definition of a box-name channel message is reported" || bad "second definition: '$out'"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1505,6 +1550,7 @@ all_cases=(
     named_parts_stay_outside_the_largest_cycle
     networking_imports_no_box_running_part
     nested_inline_modules_are_not_parts
+    box_name_messages_have_one_definition
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")
