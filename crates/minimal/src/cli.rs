@@ -574,7 +574,7 @@ pub enum Command {
     /// List the loadouts that add your tools
     ///
     /// A loadout is a TOML file that adds packages, environment variables
-    /// and patches to a box. min reads your loadouts from the loadouts
+    /// and attachments to a box. min reads your loadouts from the loadouts
     /// directory in ~/.config/minimal, as NAME.toml or NAME/loadout.toml.
     /// --config-dir or $XDG_CONFIG_HOME moves that directory. min session
     /// start and min box start apply the loadouts you name with --loadout,
@@ -2089,7 +2089,7 @@ pub enum LoadoutCommand {
     /// List your loadouts
     ///
     /// Each row shows a loadout's name and description, and how many
-    /// packages, variables and patches it adds. A * marks each loadout
+    /// packages, variables and attachments it adds. A * marks each loadout
     /// that the default_loadouts key of the [loadouts] table in config.toml
     /// lists. When a loadout does not load, min prints its
     /// error on stderr, lists the other loadouts and exits with an error.

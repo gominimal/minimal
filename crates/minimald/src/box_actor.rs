@@ -69,11 +69,11 @@ pub struct BoxPaths {
     pub working: DaemonAbsPath,
     pub cache: DaemonAbsPath,
     pub home: DaemonAbsPath,
-    /// Where client-uploaded composition patches unpack, keyed by their sandbox-home-relative
+    /// Where client-uploaded composition attachments unpack, keyed by their sandbox-home-relative
     /// destination. The directory is created on the first upload, so it may not exist.
-    pub patches: DaemonAbsPath,
+    pub attachments: DaemonAbsPath,
     /// Where client-uploaded external lifecycle-hook scripts unpack, keyed by their staged path.
-    /// Like `patches`, it may not exist: a box whose hooks are all inline never uploads here.
+    /// Like `attachments`, it may not exist: a box whose hooks are all inline never uploads here.
     pub hooks: DaemonAbsPath,
 }
 
@@ -396,7 +396,7 @@ enum BoxMessage {
         )>,
     ),
     /// Promote a `Materializing` session to `Active`, gating on the
-    /// patches-ready marker under `<workspace>/patches/`. Idempotent
+    /// attachments-ready marker under `<workspace>/patches/`. Idempotent
     /// on an already-`Active` session; refused with `InvalidInput`
     /// on `Pending` (configure the loadout first).
     Finalize(oneshot::Sender<Result<minimald_rpc::FinalizeSessionResponse, std::io::Error>>),
@@ -471,9 +471,9 @@ enum BoxMessage {
     /// the persisted snapshot: `BoxActor::run` loads it at spawn, so this
     /// answers for an actor brought up from disk after a restart.
     GetComposition(oneshot::Sender<Option<Arc<Composition>>>),
-    /// Hand back an `Arc` clone of this session's patches-upload lock, see
-    /// [`BoxActor::patches_upload_lock`].
-    GetPatchesUploadLock(oneshot::Sender<Arc<Mutex<()>>>),
+    /// Hand back an `Arc` clone of this session's attachments-upload lock, see
+    /// [`BoxActor::attachments_upload_lock`].
+    GetAttachmentsUploadLock(oneshot::Sender<Arc<Mutex<()>>>),
     /// Hand back an `Arc` clone of this session's hook-scripts-upload lock,
     /// see [`BoxActor::hook_scripts_upload_lock`].
     GetHookScriptsUploadLock(oneshot::Sender<Arc<Mutex<()>>>),
@@ -689,13 +689,13 @@ pub struct BoxActor {
     /// reports the changes made before that exit. See [`WorkspaceBaseline`].
     workspace_baseline: WorkspaceBaseline,
 
-    /// Serializes `WorkspacePatchesTarZst` uploads for this session: two
+    /// Serializes `WorkspaceAttachmentsTarZst` uploads for this session: two
     /// concurrent uploads would race on the single `<workspace>/patches/`
     /// tree and step on each other.
-    patches_upload_lock: Arc<Mutex<()>>,
+    attachments_upload_lock: Arc<Mutex<()>>,
 
     /// The same, for `WorkspaceHookScriptsTarZst` uploads and the
-    /// `<workspace>/hooks/` tree. A separate lock from the patches one:
+    /// `<workspace>/hooks/` tree. A separate lock from the attachments one:
     /// the two uploads target different trees and run back-to-back, so
     /// sharing a lock would serialize them against each other for no
     /// reason.
@@ -910,7 +910,7 @@ impl BoxActor {
             tracker: OpTracker::new_root(),
             inner,
             workspace_baseline: WorkspaceBaseline::Unarmed,
-            patches_upload_lock: Arc::new(Mutex::new(())),
+            attachments_upload_lock: Arc::new(Mutex::new(())),
             hook_scripts_upload_lock: Arc::new(Mutex::new(())),
             workspace_uploads_in_flight: 0,
             creator,
@@ -2920,8 +2920,8 @@ impl BoxActor {
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
             }
-            BoxMessage::GetPatchesUploadLock(r) => {
-                let _ = r.send(Arc::clone(&self.patches_upload_lock));
+            BoxMessage::GetAttachmentsUploadLock(r) => {
+                let _ = r.send(Arc::clone(&self.attachments_upload_lock));
             }
             BoxMessage::GetHookScriptsUploadLock(r) => {
                 let _ = r.send(Arc::clone(&self.hook_scripts_upload_lock));
@@ -3072,7 +3072,7 @@ impl BoxActor {
             working: obj.workspace_path(),
             cache: obj.cache_path(),
             home: obj.home_path(),
-            patches: obj.patches_path(),
+            attachments: obj.attachments_path(),
             hooks: obj.hooks_path(),
         }
     }

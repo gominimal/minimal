@@ -4013,7 +4013,7 @@ impl BoxManagerHandle {
                 working: object.workspace_path(),
                 cache: object.cache_path(),
                 home: object.home_path(),
-                patches: object.patches_path(),
+                attachments: object.attachments_path(),
                 hooks: object.hooks_path(),
             },
         }))

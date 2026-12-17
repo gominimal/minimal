@@ -2806,7 +2806,7 @@ pub struct ConfigureLoadoutRequest {
 /// `Materialized` when the daemon's composer finalizes in one shot (the session record is now
 /// [`Materializing`](boxes::BoxState::Materializing), not yet `Active`), `Pending` when it
 /// collects items the client must gate before composition completes (the client follows up via
-/// `SubmitVerdict`). In both cases the client still has to upload patches and call
+/// `SubmitVerdict`). In both cases the client still has to upload attachments and call
 /// `FinalizeSession` before the session is attachable.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2831,13 +2831,13 @@ impl OneshotSshRpc for ConfigureLoadout {
 
 /// An RPC to promote a `Materializing` session to `Active`.
 ///
-/// The client uploads composition patches via `WorkspacePatchesTarZst` first. The daemon refuses
-/// to finalize without the patches-ready marker under `<workspace>/patches/`, which means the
+/// The client uploads composition attachments via `WorkspaceAttachmentsTarZst` first. The daemon refuses
+/// to finalize without the attachments-ready marker under `<workspace>/patches/`, which means the
 /// upload never completed.
 ///
 /// Idempotent: calling on an already-`Active` session returns success. Refused with
 /// `InvalidInput` on `Pending` sessions (configure the loadout first) or `Materializing`
-/// sessions missing the patches marker.
+/// sessions missing the attachments marker.
 pub struct FinalizeSession;
 
 /// The request for a [`FinalizeSession`] RPC.
@@ -3994,7 +3994,7 @@ impl OneshotSshRpc for Shutdown {
 ///
 /// The daemon promotes the record to `Materializing` and replies with
 /// [`BoxStep::Materialized`](boxes::wire::request::BoxStep::Materialized). The client still has to
-/// upload patches and call `FinalizeSession` before the session is attachable. A `Fault` reply
+/// upload attachments and call `FinalizeSession` before the session is attachable. A `Fault` reply
 /// carries a [`WireError`](boxes::wire::errors::WireError): `UnknownSessionId` for a verdict
 /// against no stashed session, `WrongState` if the record isn't `Pending`, or
 /// `InvalidContribution` or `Internal` for a failed `resume_from_verdict`.

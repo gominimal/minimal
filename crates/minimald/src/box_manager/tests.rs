@@ -99,7 +99,7 @@ fn approve_all(
                 },
             })
             .collect(),
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     }
 }
@@ -130,7 +130,7 @@ async fn create_active_box(mngr: &BoxManagerHandle) -> BoxId {
     create_active_box_with(mngr, sample_config()).await
 }
 
-/// The fixtures have no patches, so `finalize` takes the composition-empty short-circuit past the
+/// The fixtures have no attachments, so `finalize` takes the composition-empty short-circuit past the
 /// marker precondition.
 async fn create_active_box_with(mngr: &BoxManagerHandle, config: minimald_rpc::BoxConfig) -> BoxId {
     create_active_box_contributing(mngr, config, WireContribution::default()).await
@@ -151,7 +151,7 @@ async fn create_active_box_contributing(
     handle
         .finalize()
         .await
-        .expect("finalize should succeed for a patchless composition");
+        .expect("finalize should succeed for an attachmentless composition");
     id
 }
 
@@ -1378,7 +1378,7 @@ async fn submit_verdict_on_active_box_returns_wrong_state() {
         .submit_verdict(ContributionVerdict {
             session_id: id,
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         })
         .await
@@ -1433,7 +1433,7 @@ async fn denying_verdict_faults_and_leaves_box_resumable() {
                 name: pv.name.clone(),
             })
             .collect(),
-        patches: vec![],
+        attachments: vec![],
         lifecycle_hooks: vec![],
     };
     let step = handle
@@ -1723,7 +1723,7 @@ pub(crate) async fn active_box_needing(mngr: &BoxManagerHandle, name: &str, pkg:
         .configure_loadout(WireContribution::default())
         .await
         .expect("a project-only loadout gates nothing");
-    // No patches, so finalize skips the patches marker.
+    // No attachments, so finalize skips the attachments marker.
     handle.finalize().await.expect("finalize should succeed");
     id
 }
@@ -2311,7 +2311,7 @@ fn run_composer_empty_inputs_yield_ready_empty() {
         ComposeOutcome::Ready(composition) => {
             assert!(composition.packages().is_empty());
             assert!(composition.vars().is_empty());
-            assert!(composition.patches().is_empty());
+            assert!(composition.attachments().is_empty());
             assert!(composition.lifecycle_hooks().is_empty());
         }
         other => panic!("expected Ready, got {other:?}"),
@@ -2825,7 +2825,7 @@ async fn box_visible_dirs(mngr: &BoxManagerHandle, id: BoxId) -> Vec<DaemonAbsPa
         paths.working,
         paths.cache,
         paths.home,
-        paths.patches,
+        paths.attachments,
         paths.hooks,
     ]
 }
@@ -5123,7 +5123,7 @@ async fn reaped_paths(mngr: &BoxManagerHandle, id: BoxId) -> Vec<DaemonAbsPath> 
         object.workspace_path(),
         object.cache_path(),
         object.home_path(),
-        object.patches_path(),
+        object.attachments_path(),
         object.hooks_path(),
     ]
 }

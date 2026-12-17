@@ -284,9 +284,9 @@ pub(crate) fn entrypoint_relayed_refusal(task: &str, box_name: &str) -> String {
 }
 
 /// The refusal of a task run whose box could not launch its entrypoint. It names the build's
-/// reason for a package that did not build, and the state directory's for a state key. A patch
+/// reason for a package that did not build, and the state directory's for a state key. An attachment
 /// entry not under `~/` keeps the words of
-/// [`crate::task_patches::refuse_patches_outside_home`], and a box whose network addresses the VM
+/// [`crate::task_attachments::refuse_attachments_outside_home`], and a box whose network addresses the VM
 /// host released keeps that refusal's text. Any other failure says only that the box could not
 /// start the command, and the launcher's detail goes to the log.
 pub(crate) fn entrypoint_launch_refusal(
@@ -301,7 +301,7 @@ pub(crate) fn entrypoint_launch_refusal(
         crate::box_actor::AttachError::SpawnFailed(err) => Some(err),
         _ => None,
     };
-    if let Some(refused) = spawn.and_then(crate::box_runtime::TaskPatchRefused::of) {
+    if let Some(refused) = spawn.and_then(crate::box_runtime::TaskAttachmentRefused::of) {
         return format!("error: {refused}");
     }
     if let Some(state) = spawn.and_then(crate::box_runtime::StateDirRefused::of) {
@@ -322,12 +322,12 @@ pub(crate) fn entrypoint_launch_refusal(
     }
 }
 
-/// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3 for a patch entry that
+/// The exit code of a task run refused by [`entrypoint_launch_refusal`]: 3 for an attachment entry that
 /// is not under `~/`, a refusal for the project's configuration; else [`RUN_START_FAILED_EXIT`].
 pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i32 {
     match error {
         crate::box_actor::AttachError::SpawnFailed(err)
-            if crate::box_runtime::TaskPatchRefused::of(err).is_some() =>
+            if crate::box_runtime::TaskAttachmentRefused::of(err).is_some() =>
         {
             i32::from(crate::env::EXIT_CONFIG)
         }

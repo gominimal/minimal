@@ -4704,7 +4704,7 @@ mod end_to_end {
 
     /// Brings a session to `Active` with a task-only `minimal.toml` in its workspace, holding the
     /// echo tasks `echo_ok` and `greet`. It has no `[upstream]`, so nothing reaches the
-    /// network-bound package machinery, and its composition has no patches, so `FinalizeSession`
+    /// network-bound package machinery, and its composition has no attachments, so `FinalizeSession`
     /// promotes the record in one call.
     async fn active_box_with_echo_task(
         server: &TestServer,

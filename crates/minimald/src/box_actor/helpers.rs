@@ -1,21 +1,21 @@
-//! Patch materialization, lifecycle-hook running and logging, composition loading, name
+//! Attachment materialization, lifecycle-hook running and logging, composition loading, name
 //! registration, and the inherited-environment builder for [`super`]'s box implementation.
 
 use super::*;
 
-/// Copies every `composition.patches()` entry from the staged `<workspace>/patches/<dest>` into
-/// the session's home dir at the same relative path. A missing staged patch is an `io::Error`.
+/// Copies every `composition.attachments()` entry from the staged `<workspace>/patches/<dest>` into
+/// the session's home dir at the same relative path. A missing staged attachment is an `io::Error`.
 ///
-/// `fs::copy` carries the source's permission bits across, which keeps a patched script
-/// executable. A read-then-write would flatten every patch to the daemon's umask default.
-pub(crate) async fn materialize_patches_into_home(
-    patches_dir: &DaemonAbsPath,
+/// `fs::copy` carries the source's permission bits across, which keeps an attached script
+/// executable. A read-then-write would flatten every attachment to the daemon's umask default.
+pub(crate) async fn materialize_attachments_into_home(
+    attachments_dir: &DaemonAbsPath,
     home_dir: &DaemonAbsPath,
     composition: &Composition,
 ) -> Result<(), std::io::Error> {
-    for sp in composition.patches() {
-        let dest = sp.patch().destination().as_utf8_path();
-        let src = patches_dir.as_utf8_path().join(dest);
+    for sp in composition.attachments() {
+        let dest = sp.attachment().destination().as_utf8_path();
+        let src = attachments_dir.as_utf8_path().join(dest);
         let target = home_dir.as_utf8_path().join(dest);
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent.as_std_path()).await?;
@@ -26,7 +26,7 @@ pub(crate) async fn materialize_patches_into_home(
                 std::io::Error::new(
                     e.kind(),
                     format!(
-                        "materializing patch {} → {}: {e}",
+                        "materializing attachment {} → {}: {e}",
                         src.as_str(),
                         target.as_str()
                     ),

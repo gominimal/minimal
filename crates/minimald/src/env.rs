@@ -21,7 +21,7 @@ use crate::traced::spawn_blocking;
 use camino::{Utf8Path, Utf8PathBuf};
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives};
 use mctx::{AddDepMode, Context, Error};
-use mfile::{EnvPatches, EnvVarValue};
+use mfile::{EnvAttachments, EnvVarValue};
 use op::Runnable;
 use ot::OpTracker;
 use paths::{DaemonAbsPath, DaemonRelPath, SandboxAbsPath};
@@ -95,14 +95,14 @@ const ATTACH_ENV_HOOK_BASH: &str = constcat::concat!(
 ///
 /// The session bash is an interactive non-login shell started `--noprofile --rcfile <rc>`, with no
 /// `-l` and no leading `-` in `argv[0]`.
-/// `--rcfile` displaces the `~/.bashrc` it would have read, so a `~/.bashrc` patched into the
+/// `--rcfile` displaces the `~/.bashrc` it would have read, so a `~/.bashrc` attached into the
 /// session home is reachable only from here. It is sourced after the hook, as every other shell
 /// sources the user's rc after its vendor integration point, so the refresh is in place before
 /// anything a loadout wrote runs.
 ///
 /// The login chain (`~/.bash_profile`, `~/.bash_login`, `~/.profile`) is not read, because bash
 /// reads it only for a login shell and this one is not. A dotfiles tree that keeps its bash setup
-/// in `~/.bash_profile` reaches this shell by naming the patch `dest = ".bashrc"`.
+/// in `~/.bash_profile` reaches this shell by naming the attachment `dest = ".bashrc"`.
 const ATTACH_ENV_BASH_USER_RC: &str = r#"# minimal: user startup file
 if [ -n "${HOME:-}" ] && [ -r "$HOME/.bashrc" ]; then
     . "$HOME/.bashrc"
@@ -199,8 +199,8 @@ pub struct EnvArgs {
     state_base_dir: DaemonAbsPath,
 
     packages: Vec<String>,
-    /// The first process's task name and its `patch` table.
-    patches: Option<(String, EnvPatches)>,
+    /// The first process's task name and its `attachment` table.
+    attachments: Option<(String, EnvAttachments)>,
     env_vars: Option<BTreeMap<String, EnvVarValue>>,
     ot: Option<OpTracker>,
     network: sandbox::NetPlan,
@@ -208,7 +208,7 @@ pub struct EnvArgs {
     /// Recorded as `session.id` on the helper channel's request spans.
     session_id: Option<boxes::SessionId>,
     /// When true (default), [`Env::build`] takes package `env_vars` and `fs_mappings` from
-    /// [`SetupForPackages`]. When false, the caller supplies them through `env_vars` and `patches`,
+    /// [`SetupForPackages`]. When false, the caller supplies them through `env_vars` and `attachments`,
     /// and `state_dirs` is derived from resolved values shaped `/state/<prefix>`.
     include_package_attr_wiring: bool,
 
@@ -237,7 +237,7 @@ impl EnvArgs {
             home: home.into(),
             state_base_dir: state_base_dir.into(),
             packages: Vec::new(),
-            patches: None,
+            attachments: None,
             env_vars: None,
             ot: None,
             network: sandbox::NetPlan::host(),
@@ -256,7 +256,7 @@ impl EnvArgs {
     }
 
     /// Callers must then supply package contributions through `.with_resolved_env_vars` and
-    /// `.with_patches`.
+    /// `.with_attachments`.
     #[must_use]
     pub fn without_package_attr_wiring(mut self) -> Self {
         self.include_package_attr_wiring = false;
@@ -273,11 +273,15 @@ impl EnvArgs {
         self
     }
 
-    /// Mounts the `patch` table of `task`, the box's first process, with `~/` as the box's home. The
-    /// caller first refuses an entry outside `~/` (`crate::task_patches::refuse_patches_outside_home`).
+    /// Mounts the `attachment` table of `task`, the box's first process, with `~/` as the box's home. The
+    /// caller first refuses an entry outside `~/` (`crate::task_attachments::refuse_attachments_outside_home`).
     #[must_use]
-    pub fn with_patches(mut self, task: impl Into<String>, patches: EnvPatches) -> Self {
-        self.patches = Some((task.into(), patches));
+    pub fn with_attachments(
+        mut self,
+        task: impl Into<String>,
+        attachments: EnvAttachments,
+    ) -> Self {
+        self.attachments = Some((task.into(), attachments));
         self
     }
 
@@ -545,10 +549,10 @@ impl Env {
         crate::box_runtime::layer_trust_env(&mut pkg_env_vars, any_ca, ships_bundle);
 
         let home = args.home.as_utf8_path().as_std_path();
-        let fs_mappings = match &args.patches {
-            Some((task, patch)) => mctx::session_patch_mappings(
+        let fs_mappings = match &args.attachments {
+            Some((task, attachment)) => mctx::session_attachment_mappings(
                 task,
-                patch,
+                attachment,
                 home,
                 args.cwd.as_utf8_path().as_std_path(),
             )
@@ -599,12 +603,12 @@ impl Env {
             .build(base_dir, BridgeChannel { tx })
             .await
             .map_err(|e| {
-                // A task's patch entry behind the failure is named as declared.
-                match args.patches.as_ref().and_then(|(task, patch)| {
-                    mctx::session_patch_error(
+                // A task's attachment entry behind the failure is named as declared.
+                match args.attachments.as_ref().and_then(|(task, attachment)| {
+                    mctx::session_attachment_error(
                         &e,
                         task,
-                        patch,
+                        attachment,
                         args.home.as_utf8_path().as_std_path(),
                     )
                 }) {
@@ -791,7 +795,7 @@ fn install_min_helpers(rootfs: &Path) -> std::io::Result<()> {
 
 /// Installs the shell hooks that re-read the per-attach environment (`TERM`) into a rootfs.
 ///
-/// They live in the rootfs, outside the session home where loadout patches land, so no loadout can
+/// They live in the rootfs, outside the session home where loadout attachments land, so no loadout can
 /// collide with or remove them. Each hook hard-codes the file path instead of reading
 /// `$MINIMAL_ATTACH_ENV`, because a composition that set the variable could otherwise break the
 /// refresh.
@@ -1622,10 +1626,10 @@ impl BoxChannel {
         };
 
         // The task comes from the box's own minimal.toml, which
-        // anything in the box can edit, and no policy judged its patches. Only
+        // anything in the box can edit, and no policy judged its attachments. Only
         // entries under `~/`, the session's home, are mounted.
         if let Err(refusal) =
-            crate::task_patches::refuse_patches_outside_home(task_name, &task.patch)
+            crate::task_attachments::refuse_attachments_outside_home(task_name, &task.attachment)
         {
             let _ = writeln!(stream, "error: {refusal}");
             return relay_refusal_exit(stream, relays, task_name, EXIT_CONFIG);
@@ -1727,7 +1731,7 @@ impl BoxChannel {
                     // an `inherit_cwd` task.
                     None,
                     task.state_key.as_ref(),
-                    Some(&task.patch),
+                    Some(&task.attachment),
                     Some(&task.vars),
                     task.packages.clone(),
                     network,
@@ -1736,7 +1740,7 @@ impl BoxChannel {
                     // home would expand a package's `~/.claude.json` onto the
                     // read-only rootfs; the session has a real,
                     // writable home and this channel already holds it.
-                    mctx::PatchHome::Session(self.home.clone()),
+                    mctx::AttachmentHome::Session(self.home.clone()),
                     mctx::WdLayout::Session {
                         home: self.home.as_utf8_path().to_path_buf().into(),
                         working: self.working.as_utf8_path().to_path_buf().into(),
@@ -4067,10 +4071,10 @@ mod tests {
         (tmp, rootfs, home)
     }
 
-    /// A `~/.bashrc` patched into the session home runs after the daemon's hook is in place, so
-    /// the same `dest = ".bashrc"` patch that works for `.zshrc` and `config.fish` works for bash.
+    /// A `~/.bashrc` attached into the session home runs after the daemon's hook is in place, so
+    /// the same `dest = ".bashrc"` attachment that works for `.zshrc` and `config.fish` works for bash.
     #[test]
-    fn a_patched_bashrc_is_sourced_after_the_hook() {
+    fn an_attached_bashrc_is_sourced_after_the_hook() {
         let (_tmp, rootfs, home) = rootfs_and_home();
         std::fs::write(
             home.join(".bashrc"),
@@ -6356,7 +6360,7 @@ exit $rc
     /// Each run reads minimal.toml again, so an entry added after the channel started is refused
     /// too.
     #[tokio::test]
-    async fn in_box_run_refuses_a_patch_outside_home() {
+    async fn in_box_run_refuses_an_attachment_outside_home() {
         let repo = tempdir().unwrap();
         let fakepkgs = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../mctx/testdata/fakepkgs")
@@ -6365,9 +6369,9 @@ exit $rc
         let manifest = format!(
             "[upstream]\ndir = {:?}\n\n\
              [tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
-             patch.dir.\"/etc\" = \"read-only\"\n\n\
+             attachment.dir.\"/etc\" = \"read-only\"\n\n\
              [tasks.home]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
-             patch.dir.\"~/.cache/tool\" = \"read-write\"\n\n\
+             attachment.dir.\"~/.cache/tool\" = \"read-write\"\n\n\
              [tasks.plain]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n",
             fakepkgs.display().to_string()
         );
@@ -6377,8 +6381,8 @@ exit $rc
             "web",
             repo.path(),
         );
-        let refusal = "error: refused task 'abs': its `patch.dir` entry `/etc` is not under \
-                       `~/`, the session's home, and a task may patch in only paths there; a \
+        let refusal = "error: refused task 'abs': its `attachments.dir` entry `/etc` is not under \
+                       `~/`, the session's home, and a task may attach in only paths there; a \
                        loadout copies host files in at activation, not as a live mount";
         for (line, want) in [
             ("run%abs", vec![refusal.to_string()]),
@@ -6402,7 +6406,7 @@ exit $rc
 
         std::fs::write(
             repo.path().join("minimal.toml"),
-            format!("{manifest}patch.file.\"/run/x.sock\" = \"read-only\"\n"),
+            format!("{manifest}attachment.file.\"/run/x.sock\" = \"read-only\"\n"),
         )
         .unwrap();
         let (mut ours, theirs) = UnixStream::pair().unwrap();
@@ -6417,7 +6421,7 @@ exit $rc
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
             lines[0].starts_with(
-                "error: refused task 'plain': its `patch.file` entry `/run/x.sock` is not \
+                "error: refused task 'plain': its `attachments.file` entry `/run/x.sock` is not \
                  under `~/`"
             ),
             "{lines:?}"

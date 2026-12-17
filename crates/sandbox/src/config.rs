@@ -199,7 +199,8 @@ impl WdSetup {
     /// Panics if the variant is not `BoundDir`.
     pub(crate) fn bound_dir_sandbox_cwd(&self) -> &Path {
         let p = match self {
-            Self::BoundDir { path, .. } => match std::env::var("MINIMAL_INTERNAL_PATCH_STRIP") {
+            Self::BoundDir { path, .. } => match std::env::var("MINIMAL_INTERNAL_ATTACHMENT_STRIP")
+            {
                 Err(_) => path,
                 Ok(prefix) => match path.strip_prefix(&prefix) {
                     Err(_) => path,

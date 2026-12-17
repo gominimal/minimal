@@ -558,7 +558,7 @@ pub(super) fn ends_with_entrypoint(spec: Option<&mfile::spec::BoxSpec>) -> bool 
 /// pipes.
 ///
 /// A box whose argv runs on its terminal (a start's) is not one: no run relays it, it mounts no
-/// task patch, its failed setup keeps the sandbox's own status, and it ends as a shell's box ends.
+/// task attachment, its failed setup keeps the sandbox's own status, and it ends as a shell's box ends.
 pub(crate) fn entry_run_as_entrypoint(spec: &mfile::spec::BoxSpec) -> Option<&str> {
     let runs = spec.lifetime == mfile::spec::Lifetime::UntilComplete
         && !spec.pty_enabled

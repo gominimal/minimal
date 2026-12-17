@@ -507,7 +507,7 @@ impl ServerState {
         );
 
         // TODO: thread offline, stdlib override and num-parallel-builds through from the CLI.
-        let mctx_config = crate::task_patches::config_builder()
+        let mctx_config = crate::task_attachments::config_builder()
             .with_cache_dir(minimal_cache_dir.as_utf8_path())
             .with_state_dir(minimal_state_dir.as_utf8_path())
             .with_daemon_id(daemon_id.clone())

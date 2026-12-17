@@ -1178,12 +1178,12 @@ impl boxes::core::hooks::PolicyHooks for RefuseAndRecord {
         boxes::core::hooks::HookResult::Abort
     }
 
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _policy: boxes::core::policy::PatchesPolicy,
+        _policy: boxes::core::policy::AttachmentsPolicy,
         _items: &[boxes::core::hooks::Unapproved<'_, camino::Utf8Path>],
-    ) -> boxes::core::hooks::HookResult<boxes::core::policy::PatchesPolicy> {
-        unreachable!("task env resolution never gates patches")
+    ) -> boxes::core::hooks::HookResult<boxes::core::policy::AttachmentsPolicy> {
+        unreachable!("task env resolution never gates attachments")
     }
 }
 
@@ -2413,12 +2413,12 @@ mod tests {
             boxes::core::hooks::HookResult::decided(vec![self.decision; items.len()])
         }
 
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _policy: boxes::core::policy::PatchesPolicy,
+            _policy: boxes::core::policy::AttachmentsPolicy,
             _items: &[boxes::core::hooks::Unapproved<'_, camino::Utf8Path>],
-        ) -> boxes::core::hooks::HookResult<boxes::core::policy::PatchesPolicy> {
-            unreachable!("task env resolution never gates patches")
+        ) -> boxes::core::hooks::HookResult<boxes::core::policy::AttachmentsPolicy> {
+            unreachable!("task env resolution never gates attachments")
         }
     }
 
@@ -2435,12 +2435,12 @@ mod tests {
             panic!("the policy should have decided alone, was asked about {items:?}");
         }
 
-        fn on_patch_unapproved(
+        fn on_attachment_unapproved(
             &self,
-            _policy: boxes::core::policy::PatchesPolicy,
+            _policy: boxes::core::policy::AttachmentsPolicy,
             _items: &[boxes::core::hooks::Unapproved<'_, camino::Utf8Path>],
-        ) -> boxes::core::hooks::HookResult<boxes::core::policy::PatchesPolicy> {
-            unreachable!("task env resolution never gates patches")
+        ) -> boxes::core::hooks::HookResult<boxes::core::policy::AttachmentsPolicy> {
+            unreachable!("task env resolution never gates attachments")
         }
     }
 
@@ -3484,13 +3484,13 @@ mod tests {
         for (layer, key, toml) in [
             (
                 "[box_types.ci.defaults]",
-                "patch",
-                format!("{ci}\n[box_types.ci.defaults.patch.file]\n\"~/fixture\" = \"ro\"\n"),
+                "attachment",
+                format!("{ci}\n[box_types.ci.defaults.attachment.file]\n\"~/fixture\" = \"ro\"\n"),
             ),
             (
                 "[defaults.ci]",
-                "patches",
-                format!("{ci}\n[defaults.ci.patches.file]\n\"~/fixture\" = \"ro\"\n"),
+                "attachments",
+                format!("{ci}\n[defaults.ci.attachments.file]\n\"~/fixture\" = \"ro\"\n"),
             ),
         ] {
             let (_dir, project) = project_with(&toml);
@@ -3524,10 +3524,10 @@ mod tests {
             format!("{ci}\n[defaults.ci]\nenv_vars = {{ FOO = \"1\" }}\n"),
             format!(
                 "{ci}\n[box_types.ci.defaults]\n\
-                 patches = [{{ source = \"a\", dest = \"b\" }}]\n"
+                 attachments = [{{ source = \"a\", dest = \"b\" }}]\n"
             ),
             format!(
-                "{ci}env_vars = {{ FOO = \"1\" }}\n\n[boxes.check.patch.file]\n\
+                "{ci}env_vars = {{ FOO = \"1\" }}\n\n[boxes.check.attachment.file]\n\
                  \"~/fixture\" = \"ro\"\n"
             ),
         ] {

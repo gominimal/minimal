@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Logs one `info` record per package, var, patch and lifecycle hook the box folds in, with
+/// Logs one `info` record per package, var, attachment and lifecycle hook the box folds in, with
 /// its provenance. Var values go to `debug` so an inherited secret stays out of the default log.
 pub(super) fn log_box_contents(
     box_name: &str,
@@ -47,15 +47,15 @@ pub(super) fn log_box_contents(
             "session var value",
         );
     }
-    for sp in comp.patches() {
-        let patch = sp.patch();
+    for sp in comp.attachments() {
+        let attachment = sp.attachment();
         tracing::info!(
             session = box_name,
-            domain = "patch",
-            host_source = %patch.host_path(),
-            sandbox_dest = %patch.destination(),
+            domain = "attachment",
+            host_source = %attachment.host_path(),
+            sandbox_dest = %attachment.destination(),
             source = ?boxes::core::source::Provenanced::source(sp),
-            "session content (patch: materialized into session home at FinalizeSession)",
+            "session content (attachment: materialized into session home at FinalizeSession)",
         );
     }
     // Logged in setup order, project first, then loadouts (`Composition::lifecycle_hooks`).
@@ -299,37 +299,37 @@ impl LaunchSpec {
     }
 }
 
-/// A task box's launch refused because its task declares a patch entry not under `~/`. It
-/// displays as [`crate::task_patches::refuse_patches_outside_home`] words it.
+/// A task box's launch refused because its task declares an attachment entry not under `~/`. It
+/// displays as [`crate::task_attachments::refuse_attachments_outside_home`] words it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TaskPatchRefused(pub(crate) String);
+pub(crate) struct TaskAttachmentRefused(pub(crate) String);
 
-impl TaskPatchRefused {
+impl TaskAttachmentRefused {
     pub(crate) fn of(err: &io::Error) -> Option<&Self> {
         err.get_ref()?.downcast_ref::<Self>()
     }
 }
 
-impl std::fmt::Display for TaskPatchRefused {
+impl std::fmt::Display for TaskAttachmentRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for TaskPatchRefused {}
+impl std::error::Error for TaskAttachmentRefused {}
 
 impl LaunchSpec {
-    /// The `patch` table of the task a run's box starts as its first process, with the task's
-    /// name, in either spelling (`patch` or `patches`). `None` for a launch that starts the shell,
-    /// a box whose entrypoint is not a run, and a task with no patch entry.
+    /// The `attachment` table of the task a run's box starts as its first process, with the task's
+    /// name, in either spelling (`attachment` or `attachments`). `None` for a launch that starts the
+    /// shell, a box whose entrypoint is not a run, and a task with no attachment entry.
     ///
     /// An entry not under `~/`, the box's home, is refused: the box's copy of the file can be
-    /// edited by anything in the box, and no policy judged the task's patches.
-    pub(crate) fn task_patch(
+    /// edited by anything in the box, and no policy judged the task's attachments.
+    pub(crate) fn task_attachment(
         &self,
         ctx: &mctx::Context,
         entrypoint: &LaunchEntrypoint,
-    ) -> io::Result<Option<(String, mfile::EnvPatches)>> {
+    ) -> io::Result<Option<(String, mfile::EnvAttachments)>> {
         if !matches!(entrypoint, LaunchEntrypoint::Argv { .. }) {
             return Ok(None);
         }
@@ -342,13 +342,14 @@ impl LaunchSpec {
         let Some(task) = ctx.minimal_file().task(&spec.entry) else {
             return Ok(None);
         };
-        if task.patch.dir.is_empty() && task.patch.file.is_empty() {
+        if task.attachment.dir.is_empty() && task.attachment.file.is_empty() {
             return Ok(None);
         }
-        crate::task_patches::refuse_patches_outside_home(&spec.entry, &task.patch).map_err(
-            |refusal| io::Error::new(io::ErrorKind::InvalidInput, TaskPatchRefused(refusal)),
-        )?;
-        Ok(Some((spec.entry.clone(), task.patch)))
+        crate::task_attachments::refuse_attachments_outside_home(&spec.entry, &task.attachment)
+            .map_err(|refusal| {
+                io::Error::new(io::ErrorKind::InvalidInput, TaskAttachmentRefused(refusal))
+            })?;
+        Ok(Some((spec.entry.clone(), task.attachment)))
     }
 }
 
@@ -868,7 +869,7 @@ pub(crate) struct SandboxLauncher {
     /// activating client did not register, which self-allocates on a native host and is refused
     /// on a VM host, where the in-VM daemon draws nothing.
     pub(crate) box_addresses: Option<boxes::BoxAddresses>,
-    /// Composition to merge into the launcher's baseline packages and vars. Patches and lifecycle
+    /// Composition to merge into the launcher's baseline packages and vars. Attachments and lifecycle
     /// hooks are not applied here.
     pub(crate) composition: Option<std::sync::Arc<boxes::core::compose::Composition>>,
     /// Weak handle back to the owning session actor, for  `min` commands
@@ -1296,9 +1297,9 @@ impl BoxLauncher for SandboxLauncher {
         // Resolved before anything is reserved, so a key the state base
         // refuses leaves nothing to release.
         let state_base = self.spec.state_base(&ctx, paths.cache)?;
-        // Read before anything is reserved too: a refused patch entry
+        // Read before anything is reserved too: a refused attachment entry
         // leaves nothing to release.
-        let task_patch = self.spec.task_patch(&ctx, &entrypoint)?;
+        let task_attachment = self.spec.task_attachment(&ctx, &entrypoint)?;
 
         // The classifier leaf this host-address box's egress verdict is decided on, decided before
         // anything is reserved and before the box's first process exists. A none box has no
@@ -1582,8 +1583,8 @@ impl BoxLauncher for SandboxLauncher {
                     .without_package_attr_wiring()
                     .with_network(plan.clone())
                     .with_username(username);
-            if let Some((task, patch)) = task_patch {
-                env_args = env_args.with_patches(task, patch);
+            if let Some((task, attachment)) = task_attachment {
+                env_args = env_args.with_attachments(task, attachment);
             }
             // The leaf created before this build, so the sandbox binds the tree into the box, joins
             // the box's first process to the leaf in its pre-exec closure, and names the leaf on

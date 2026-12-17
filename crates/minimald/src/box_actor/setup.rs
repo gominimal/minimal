@@ -88,7 +88,7 @@ pub(crate) fn effective_box_policy(
 /// was activated. So the daemon bounds the check itself. Expiry cancels the wait, not the
 /// evaluation: the detached blocking task runs on and warms the cache the launch reads.
 ///
-/// Half the client's 60 s base leaves the other half for patch materialization and the host
+/// Half the client's 60 s base leaves the other half for attachment materialization and the host
 /// mint an activate hook needs.
 pub(crate) const PACKAGE_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -266,8 +266,8 @@ impl BoxActor {
         match outcome {
             ComposeOutcome::Ready(composition) => {
                 // The record becomes `Materializing`. `Active` waits for `FinalizeSession`
-                // after the patches upload, and so does hostname registration, because the
-                // route must not publish before the patches materialize.
+                // after the attachments upload, and so does hostname registration, because the
+                // route must not publish before the attachments materialize.
                 //
                 // The snapshot is persisted before the record write. Pending and
                 // Materializing records are reaped at startup, so a crash never leaves a
@@ -351,7 +351,7 @@ impl BoxActor {
     }
 
     /// Finalizes a `Materializing` box: checks the upload markers and package names,
-    /// materializes the patches, runs the activate hooks and promotes the record to `Active`.
+    /// materializes the attachments, runs the activate hooks and promotes the record to `Active`.
     ///
     /// Idempotent: a retry on an `Active` box returns success without side effects.
     pub(super) async fn finalize(
@@ -366,7 +366,7 @@ impl BoxActor {
             }
             BoxState::Materializing => {
                 // An actor spawned from an on-disk `Materializing` record after a restart
-                // (the reap in `BoxManager::init` failed) has no composition. `has_patches`
+                // (the reap in `BoxManager::init` failed) has no composition. `has_attachments`
                 // below would be false and skip the marker check, and the box would be
                 // promoted with an empty home. Fault instead.
                 if !matches!(
@@ -383,35 +383,38 @@ impl BoxActor {
                     ));
                 }
 
-                // The patches marker is the last thing the unpacker writes, so its presence
-                // proves every patch is staged. A composition with no patches has nothing to
+                // The attachments marker is the last thing the unpacker writes, so its presence
+                // proves every attachment is staged. A composition with no attachments has nothing to
                 // upload, so it needs no marker.
                 let paths_obj = self.record.object().await?;
-                let patches_dir = paths_obj.patches_path();
-                let has_patches = matches!(
+                let attachments_dir = paths_obj.attachments_path();
+                let has_attachments = matches!(
                     &self.inner,
                     BoxInner::Active {
                         composition: Some(c),
                         ..
-                    } if !c.patches().is_empty()
+                    } if !c.attachments().is_empty()
                 );
-                if has_patches {
-                    let marker = patches_dir
+                if has_attachments {
+                    let marker = attachments_dir
                         .as_utf8_path()
-                        .join(crate::rpc::PATCHES_READY_MARKER);
+                        .join(crate::rpc::ATTACHMENTS_READY_MARKER);
                     // An absent marker is told apart from an I/O failure, so the operator does
                     // not chase an upload that succeeded when the workspace dir is broken.
                     let marker_present = tokio::fs::try_exists(&marker).await.map_err(|e| {
                         std::io::Error::new(
                             e.kind(),
-                            format!("checking patches-ready marker at {}: {e}", marker.as_str()),
+                            format!(
+                                "checking attachments-ready marker at {}: {e}",
+                                marker.as_str()
+                            ),
                         )
                     })?;
                     if !marker_present {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
-                            "patches upload never completed; cannot finalize \
-                             (upload patches, then retry the activation)",
+                            "attachments upload never completed; cannot finalize \
+                             (upload attachments, then retry the activation)",
                         ));
                     }
                 }
@@ -466,7 +469,7 @@ impl BoxActor {
                 } = &self.inner
                 {
                     let home = paths_obj.home_path();
-                    materialize_patches_into_home(&patches_dir, &home, comp).await?;
+                    materialize_attachments_into_home(&attachments_dir, &home, comp).await?;
                 }
 
                 // The workspace baseline is armed here, once the upload and
@@ -482,7 +485,7 @@ impl BoxActor {
                     self.workspace_baseline = WorkspaceBaseline::Armed(delta);
                 }
 
-                // Activate hooks run after the patches are in the home and before the session
+                // Activate hooks run after the attachments are in the home and before the session
                 // is attachable, so their failures land at `min session activate`.
                 //
                 // A hook runs inside the session, so a shell must exist for its namespaces to
@@ -958,7 +961,7 @@ impl BoxActor {
     /// [`Config`]: mctx::Config
     pub(super) fn workspace_config(&self, wsp: &DaemonAbsPath) -> Result<mctx::Config, String> {
         // A nested `run <task>` from a task's sandbox is gated.
-        crate::task_patches::config_builder()
+        crate::task_attachments::config_builder()
             .with_repo_dir(wsp.as_utf8_path())
             .with_cache_dir(self.minimal_cache_dir.as_utf8_path())
             .with_state_dir(self.minimal_state_dir.as_utf8_path())

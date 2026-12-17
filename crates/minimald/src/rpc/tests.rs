@@ -345,7 +345,7 @@ async fn counting_reader_tallies_every_byte_pulled_through() {
 }
 
 #[tokio::test]
-async fn stream_workspace_patches_unpacks_and_writes_marker() {
+async fn stream_workspace_attachments_unpacks_and_writes_marker() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let box_id = fresh_box(&mut client).await;
@@ -358,7 +358,7 @@ async fn stream_workspace_patches_unpacks_and_writes_marker() {
 
     let channel = client
         .open_subsystem(
-            STREAM_WORKSPACE_PATCHES,
+            STREAM_WORKSPACE_ATTACHMENTS,
             &[(MINIMAL_SESSION_ID_ENV, &box_id.to_string())],
         )
         .await;
@@ -375,25 +375,25 @@ async fn stream_workspace_patches_unpacks_and_writes_marker() {
         .unwrap()
         .expect("session should be retrievable");
     let paths = handle.paths().await.unwrap();
-    let patches = paths.patches.as_utf8_path();
+    let attachments = paths.attachments.as_utf8_path();
 
     assert_eq!(
-        tokio::fs::read(patches.join(".config/helix/config.toml"))
+        tokio::fs::read(attachments.join(".config/helix/config.toml"))
             .await
             .unwrap(),
         b"theme = 'nord'\n",
     );
     assert_eq!(
-        tokio::fs::read(patches.join(".config/other.toml"))
+        tokio::fs::read(attachments.join(".config/other.toml"))
             .await
             .unwrap(),
         b"key = 'value'\n",
     );
     assert!(
-        tokio::fs::try_exists(patches.join(PATCHES_READY_MARKER))
+        tokio::fs::try_exists(attachments.join(ATTACHMENTS_READY_MARKER))
             .await
             .unwrap(),
-        "patches-ready marker must be written on successful unpack",
+        "attachments-ready marker must be written on successful unpack",
     );
 }
 
@@ -475,7 +475,7 @@ async fn stream_workspace_files_preserves_entry_modes() {
 /// `0o600` proves the mode is applied explicitly rather than left to the daemon's umask, which
 /// would give `0o644`. setuid is masked off because the header comes from the peer.
 #[tokio::test]
-async fn stream_workspace_patches_preserves_entry_modes() {
+async fn stream_workspace_attachments_preserves_entry_modes() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let server = TestServer::new().await;
@@ -491,7 +491,7 @@ async fn stream_workspace_patches_preserves_entry_modes() {
 
     let channel = client
         .open_subsystem(
-            STREAM_WORKSPACE_PATCHES,
+            STREAM_WORKSPACE_ATTACHMENTS,
             &[(MINIMAL_SESSION_ID_ENV, &box_id.to_string())],
         )
         .await;
@@ -508,12 +508,12 @@ async fn stream_workspace_patches_preserves_entry_modes() {
         .unwrap()
         .expect("session should be retrievable");
     let paths = handle.paths().await.unwrap();
-    let patches = paths.patches.as_utf8_path();
+    let attachments = paths.attachments.as_utf8_path();
 
     let mode_of = async |rel: &str| {
-        tokio::fs::metadata(patches.join(rel))
+        tokio::fs::metadata(attachments.join(rel))
             .await
-            .unwrap_or_else(|e| panic!("staged patch `{rel}` should exist: {e}"))
+            .unwrap_or_else(|e| panic!("staged attachment `{rel}` should exist: {e}"))
             .permissions()
             .mode()
             & 0o7777
@@ -614,28 +614,29 @@ async fn staged_dirs(
         .expect("session should be retrievable");
     let paths = handle.paths().await.unwrap();
     (
-        paths.patches.as_utf8_path().to_owned(),
+        paths.attachments.as_utf8_path().to_owned(),
         paths.hooks.as_utf8_path().to_owned(),
     )
 }
 
 #[tokio::test]
-async fn stream_workspace_patches_rejects_traversal_end_to_end() {
+async fn stream_workspace_attachments_rejects_traversal_end_to_end() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst_forged_name(b"../escape.toml", b"pwned\n").await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &payload).await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_ATTACHMENTS, box_id, &payload)
+            .await;
 
     assert!(
         stderr.contains("`..`") || stderr.contains("absolute path"),
         "expected a traversal rejection, got: {stderr:?}",
     );
-    let (patches, _) = staged_dirs(&server, box_id).await;
+    let (attachments, _) = staged_dirs(&server, box_id).await;
     assert!(
-        !tokio::fs::try_exists(patches.join(PATCHES_READY_MARKER))
+        !tokio::fs::try_exists(attachments.join(ATTACHMENTS_READY_MARKER))
             .await
             .unwrap_or(false),
         "a rejected upload must not leave a ready marker",
@@ -643,16 +644,17 @@ async fn stream_workspace_patches_rejects_traversal_end_to_end() {
 }
 
 /// An entry named like the ready marker would otherwise be copied into the sandbox home by
-/// `materialize_patches_into_home`, zeroing whatever the user had at that path.
+/// `materialize_attachments_into_home`, zeroing whatever the user had at that path.
 #[tokio::test]
-async fn stream_workspace_patches_rejects_marker_collision() {
+async fn stream_workspace_attachments_rejects_marker_collision() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let box_id = fresh_box(&mut client).await;
 
-    let payload = tar_zst(&[(PATCHES_READY_MARKER, b"")]).await;
+    let payload = tar_zst(&[(ATTACHMENTS_READY_MARKER, b"")]).await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &payload).await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_ATTACHMENTS, box_id, &payload)
+            .await;
 
     assert!(
         stderr.contains("ready-marker"),
@@ -663,14 +665,15 @@ async fn stream_workspace_patches_rejects_marker_collision() {
 /// A directory entry would otherwise be written as an empty file, which breaks `create_dir_all`
 /// for anything nested beneath it.
 #[tokio::test]
-async fn stream_workspace_patches_rejects_non_regular_entry() {
+async fn stream_workspace_attachments_rejects_non_regular_entry() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let box_id = fresh_box(&mut client).await;
 
     let payload = tar_zst_raw(&[("adir", b"", async_tar::EntryType::Directory, None)]).await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &payload).await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_ATTACHMENTS, box_id, &payload)
+            .await;
 
     assert!(
         stderr.contains("only regular files"),
@@ -681,7 +684,7 @@ async fn stream_workspace_patches_rejects_non_regular_entry() {
 /// The refusal comes from the header alone, before the body is read, so `Vec::with_capacity` is
 /// never driven into an allocation failure.
 #[tokio::test]
-async fn stream_workspace_patches_rejects_oversize_declared_entry() {
+async fn stream_workspace_attachments_rejects_oversize_declared_entry() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let box_id = fresh_box(&mut client).await;
@@ -690,11 +693,12 @@ async fn stream_workspace_patches_rejects_oversize_declared_entry() {
         "big.toml",
         b"small body",
         async_tar::EntryType::Regular,
-        Some(MAX_PATCH_ENTRY_BYTES + 1),
+        Some(MAX_ATTACHMENT_ENTRY_BYTES + 1),
     )])
     .await;
     let stderr =
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &payload).await;
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_ATTACHMENTS, box_id, &payload)
+            .await;
 
     assert!(
         stderr.contains("per-entry cap"),
@@ -705,37 +709,37 @@ async fn stream_workspace_patches_rejects_oversize_declared_entry() {
 /// Covers both swap branches: the first upload renames plainly (no prior tree), the second uses
 /// `RENAME_EXCHANGE`.
 #[tokio::test]
-async fn stream_workspace_patches_second_upload_replaces_the_tree() {
+async fn stream_workspace_attachments_second_upload_replaces_the_tree() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let box_id = fresh_box(&mut client).await;
 
     let first = tar_zst(&[("only-in-first.toml", b"a\n")]).await;
     assert_eq!(
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &first).await,
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_ATTACHMENTS, box_id, &first).await,
         "",
     );
     let second = tar_zst(&[("only-in-second.toml", b"b\n")]).await;
     assert_eq!(
-        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_PATCHES, box_id, &second).await,
+        upload_and_collect_stderr(&mut client, STREAM_WORKSPACE_ATTACHMENTS, box_id, &second).await,
         "",
     );
 
-    let (patches, _) = staged_dirs(&server, box_id).await;
+    let (attachments, _) = staged_dirs(&server, box_id).await;
     assert!(
-        tokio::fs::try_exists(patches.join("only-in-second.toml"))
+        tokio::fs::try_exists(attachments.join("only-in-second.toml"))
             .await
             .unwrap(),
         "the second upload's contents must be present",
     );
     assert!(
-        !tokio::fs::try_exists(patches.join("only-in-first.toml"))
+        !tokio::fs::try_exists(attachments.join("only-in-first.toml"))
             .await
             .unwrap(),
         "the first upload's contents must be gone, not merged",
     );
     assert!(
-        tokio::fs::try_exists(patches.join(PATCHES_READY_MARKER))
+        tokio::fs::try_exists(attachments.join(ATTACHMENTS_READY_MARKER))
             .await
             .unwrap(),
         "the marker must survive the swap",
@@ -3962,7 +3966,7 @@ async fn submit_verdict_unknown_id_returns_unknown_session_id() {
         .call::<minimald_rpc::SubmitVerdict>(&boxes::wire::request::ContributionVerdict {
             session_id: BoxId::nil(),
             vars: vec![],
-            patches: vec![],
+            attachments: vec![],
             lifecycle_hooks: vec![],
         })
         .await;

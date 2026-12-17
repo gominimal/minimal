@@ -73,17 +73,20 @@ impl BoxHandle {
         })
     }
 
-    /// Serializes `WorkspacePatchesTarZst` RPCs, which accumulate patches in a fixed per-session
-    /// directory.
-    pub async fn patches_upload_lock(&self) -> Result<Arc<Mutex<()>>, std::io::Error> {
+    /// Serializes `WorkspaceAttachmentsTarZst` RPCs, which accumulate attachments in a fixed
+    /// per-session directory.
+    pub async fn attachments_upload_lock(&self) -> Result<Arc<Mutex<()>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
-        let _ = self.0.send(BoxMessage::GetPatchesUploadLock(send)).await;
+        let _ = self
+            .0
+            .send(BoxMessage::GetAttachmentsUploadLock(send))
+            .await;
         recv.await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
         })
     }
 
-    /// Serializes `WorkspaceHookScriptsTarZst` RPCs like [`Self::patches_upload_lock`].
+    /// Serializes `WorkspaceHookScriptsTarZst` RPCs like [`Self::attachments_upload_lock`].
     pub async fn hook_scripts_upload_lock(&self) -> Result<Arc<Mutex<()>>, std::io::Error> {
         let (send, recv) = oneshot::channel();
         let _ = self
@@ -486,7 +489,7 @@ impl BoxHandle {
     }
 
     /// On success the record goes from `Pending` to `Materializing` and the reply is
-    /// [`BoxStep::Materialized`]. The session is not attachable until the client uploads patches
+    /// [`BoxStep::Materialized`]. The session is not attachable until the client uploads attachments
     /// and calls `FinalizeSession`. Structured failures come back as [`BoxStep::Fault`]. A dead
     /// actor maps to `NotConnected`, which the caller reads as unknown-session.
     pub(crate) async fn submit_verdict(
@@ -506,7 +509,7 @@ impl BoxHandle {
         })
     }
 
-    /// Gated on the patches-ready marker written by a completed `WorkspacePatchesTarZst` upload.
+    /// Gated on the attachments-ready marker written by a completed `WorkspaceAttachmentsTarZst` upload.
     /// Idempotent on an `Active` session. See [`BoxActor::finalize`].
     pub(crate) async fn finalize(
         &self,

@@ -1218,9 +1218,9 @@ async fn serve_submit_verdict(
 }
 
 /// `FinalizeSession`: promotes a `Materializing` session to `Active`. When the composition declares
-/// patches it is gated on the patches-ready marker under `<workspace>/patches/`, so a missing
-/// marker (client crashed mid-upload, or skipped the upload) is an `Errorable::Err`. Idempotent
-/// on an `Active` session.
+/// attachments it is gated on the attachments-ready marker under `<workspace>/patches/`, so a
+/// missing marker (client crashed mid-upload, or skipped the upload) is an `Errorable::Err`.
+/// Idempotent on an `Active` session.
 async fn serve_finalize_session(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -2791,14 +2791,14 @@ async fn read_channel_request<T: serde::de::DeserializeOwned>(
 pub(crate) const STREAM_WORKSPACE_FILES: &str =
     constcat::concat!(RPC_SUBSYSTEM_PREFIX, "WorkspaceFilesTarZst");
 
-pub(crate) const STREAM_WORKSPACE_PATCHES: &str =
-    constcat::concat!(RPC_SUBSYSTEM_PREFIX, "WorkspacePatchesTarZst");
+pub(crate) const STREAM_WORKSPACE_ATTACHMENTS: &str =
+    constcat::concat!(RPC_SUBSYSTEM_PREFIX, "WorkspaceAttachmentsTarZst");
 
-/// Marker file the patches unpacker drops after a successful swap. `FinalizeSession` requires it
-/// before promoting a session whose composition declares patches from `Materializing` to
+/// Marker file the attachments unpacker drops after a successful swap. `FinalizeSession` requires
+/// it before promoting a session whose composition declares attachments from `Materializing` to
 /// `Active`, so a client crash between upload and finalize cannot leave an `Active` session
-/// without patches on disk.
-pub(crate) const PATCHES_READY_MARKER: &str = ".patches_ready";
+/// without attachments on disk.
+pub(crate) const ATTACHMENTS_READY_MARKER: &str = ".patches_ready";
 
 pub(crate) const STREAM_WORKSPACE_HOOK_SCRIPTS: &str =
     constcat::concat!(RPC_SUBSYSTEM_PREFIX, "WorkspaceHookScriptsTarZst");
@@ -2812,14 +2812,15 @@ pub(crate) const HOOKS_READY_MARKER: &str = ".hooks_ready";
 /// `Vec::with_capacity` into an allocation failure.
 const MAX_HOOK_SCRIPT_BYTES: u64 = 1024 * 1024;
 
-/// Per-entry size cap on incoming patch archives. It stops a forged tar header from driving
+/// Per-entry size cap on incoming attachment archives. It stops a forged tar header from driving
 /// `Vec::with_capacity` into an allocation error (a panic) or the allocator's OOM handler (which
 /// aborts the daemon).
-const MAX_PATCH_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_ATTACHMENT_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Total bytes held in memory across every in-flight patch write in one `WorkspacePatchesTarZst`
-/// unpack. The per-entry cap is no memory bound alone, because the concurrency multiplies it. Fixed
-/// regardless of core count, as a backstop against adversarial input.
+/// Total bytes held in memory across every in-flight attachment write in one
+/// `WorkspaceAttachmentsTarZst` unpack. The per-entry cap is no memory bound alone, because the
+/// concurrency multiplies it. Fixed regardless of core count, as a backstop against adversarial
+/// input.
 const MAX_UNPACK_INFLIGHT_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Tallies the bytes pulled through an [`AsyncRead`] into a shared counter.
@@ -2931,12 +2932,12 @@ async fn serve_stream_workspace_files(
     outcome
 }
 
-async fn serve_stream_workspace_patches(
+async fn serve_stream_workspace_attachments(
     s: ServerStateHandle,
     config: ChannelConfig,
     mut c: RuChannel<Msg>,
 ) -> Result<(), ConnectionError> {
-    let outcome = match unpack_workspace_patches(&s, &config, &mut c).await {
+    let outcome = match unpack_workspace_attachments(&s, &config, &mut c).await {
         Ok(()) => Ok(()),
         Err(msg) => {
             let _ = c.extended_data_bytes(1, msg.clone()).await;
@@ -3191,8 +3192,8 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
                     entry_path.display()
                 ));
             }
-            // Reject an entry that would clobber the ready marker: for patches,
-            // `materialize_patches_into_home` would copy the emptied marker into the sandbox home.
+            // Reject an entry that would clobber the ready marker: for attachments,
+            // `materialize_attachments_into_home` would copy the emptied marker into the sandbox home.
             if entry_path == StdPath::new(marker) {
                 return Err(format!(
                     "{label} archive entry rejected: `{}` collides with the daemon's \
@@ -3216,8 +3217,8 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
                 ));
             }
             let entry_size = entry.header().size().unwrap_or(0);
-            // The entry's permission bits, reproduced by the write below so a patched script stays
-            // executable and a patched secret stays unreadable. Masked to the standard nine,
+            // The entry's permission bits, reproduced by the write below so an attached script stays
+            // executable and an attached secret stays unreadable. Masked to the standard nine,
             // because the header came off the wire and the daemon does not trust it with setuid,
             // setgid or sticky. `async_tar::Archive::unpack` applies the same `& 0o777`. An
             // unparsable mode falls back to 0o644.
@@ -3370,25 +3371,25 @@ async fn unpack_tar_zst_into(target: UnpackTarget, c: &mut RuChannel<Msg>) -> Re
     Ok(())
 }
 
-/// Unpacks the composition-patches tarball streamed over `c` into `<workspace>/patches/`, keyed
-/// by each patch's sandbox-home-relative destination.
-async fn unpack_workspace_patches(
+/// Unpacks the composition-attachments tarball streamed over `c` into `<workspace>/patches/`, keyed
+/// by each attachment's sandbox-home-relative destination.
+async fn unpack_workspace_attachments(
     s: &ServerStateHandle,
     config: &ChannelConfig,
     c: &mut RuChannel<Msg>,
 ) -> Result<(), String> {
     let (box_handle, paths) = upload_box_handle(s, config).await?;
     let lock = box_handle
-        .patches_upload_lock()
+        .attachments_upload_lock()
         .await
         .map_err(|e| format!("session is gone: {e}"))?;
     unpack_tar_zst_into(
         UnpackTarget {
-            dir: paths.patches.as_utf8_path().as_std_path().to_path_buf(),
-            marker: PATCHES_READY_MARKER,
-            max_entry_bytes: MAX_PATCH_ENTRY_BYTES,
+            dir: paths.attachments.as_utf8_path().as_std_path().to_path_buf(),
+            marker: ATTACHMENTS_READY_MARKER,
+            max_entry_bytes: MAX_ATTACHMENT_ENTRY_BYTES,
             lock,
-            label: "patch",
+            label: "attachment",
         },
         c,
     )
@@ -3501,7 +3502,7 @@ pub async fn handle_ssh_rpc(
         | GetSessionScreen::NAME
         | GetMeshStatus::NAME
         | STREAM_WORKSPACE_FILES
-        | STREAM_WORKSPACE_PATCHES
+        | STREAM_WORKSPACE_ATTACHMENTS
         | STREAM_WORKSPACE_HOOK_SCRIPTS
         | minimald_rpc::DIAG_BUNDLE_SUBSYSTEM
         | minimald_rpc::CLEAN_CACHE_SUBSYSTEM
@@ -3598,7 +3599,9 @@ pub async fn handle_ssh_rpc(
         GetSessionScreen::NAME => serve!(serve_get_session_screen(s, channel)),
         GetMeshStatus::NAME => serve!(serve_get_mesh_status(s, channel)),
         STREAM_WORKSPACE_FILES => serve!(serve_stream_workspace_files(s, config, channel)),
-        STREAM_WORKSPACE_PATCHES => serve!(serve_stream_workspace_patches(s, config, channel)),
+        STREAM_WORKSPACE_ATTACHMENTS => {
+            serve!(serve_stream_workspace_attachments(s, config, channel))
+        }
         STREAM_WORKSPACE_HOOK_SCRIPTS => {
             serve!(serve_stream_workspace_hook_scripts(s, config, channel))
         }
@@ -4056,7 +4059,7 @@ mod read_log_tests {
             working: paths::sub_path!(root, "tree"),
             cache: paths::sub_path!(root, "cache"),
             home: paths::sub_path!(root, "home"),
-            patches: paths::sub_path!(root, "patches"),
+            attachments: paths::sub_path!(root, "patches"),
             hooks: paths::sub_path!(root, "hooks"),
         }
     }
@@ -4066,7 +4069,7 @@ mod read_log_tests {
             &paths.working,
             &paths.cache,
             &paths.home,
-            &paths.patches,
+            &paths.attachments,
             &paths.hooks,
         ]
     }

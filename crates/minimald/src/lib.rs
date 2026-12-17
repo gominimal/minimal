@@ -30,7 +30,7 @@ mod sandbox_progress;
 pub mod server;
 mod sftp;
 mod store;
-mod task_patches;
+mod task_attachments;
 #[cfg(target_os = "linux")]
 pub mod telemetry_forward;
 #[cfg(any(test, feature = "test-support"))]

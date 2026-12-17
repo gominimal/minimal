@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use boxes::core::decision::ItemDecision;
 use boxes::core::hooks::{HookResult, PolicyHooks, Unapproved};
-use boxes::core::policy::{HooksPolicy, PatchesPolicy, VarsPolicy};
+use boxes::core::policy::{AttachmentsPolicy, HooksPolicy, VarsPolicy};
 use serial_test::serial;
 use tempfile::TempDir;
 
@@ -678,8 +678,8 @@ impl BoxSession {
 
 /// Client-side gate for the pending items `ConfigureLoadout` routes back,
 /// answering the way the CLI's `--no-prompt` hook does for vars (allow once)
-/// and failing the test, naming the items, on any patch or hook: a box here
-/// declares none, and this harness cannot upload a patch's host file.
+/// and failing the test, naming the items, on any attachment or hook: a box here
+/// declares none, and this harness cannot upload an attachment's host file.
 struct NoPromptVars;
 
 impl PolicyHooks for NoPromptVars {
@@ -691,12 +691,12 @@ impl PolicyHooks for NoPromptVars {
         HookResult::decided(vec![ItemDecision::AllowOnce; items.len()])
     }
 
-    fn on_patch_unapproved(
+    fn on_attachment_unapproved(
         &self,
-        _policy: PatchesPolicy,
+        _policy: AttachmentsPolicy,
         items: &[Unapproved<'_, camino::Utf8Path>],
-    ) -> HookResult<PatchesPolicy> {
-        refuse_unexpected("patch", items)
+    ) -> HookResult<AttachmentsPolicy> {
+        refuse_unexpected("attachment", items)
     }
 
     fn on_hook_unapproved(
@@ -735,9 +735,9 @@ async fn submit_verdict(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     eprintln!(
-        "vm_escape_integration: ConfigureLoadout pending: {} vars, {} patches, {} hooks",
+        "vm_escape_integration: ConfigureLoadout pending: {} vars, {} attachments, {} hooks",
         response.vars.len(),
-        response.patches.len(),
+        response.attachments.len(),
         response.lifecycle_hooks.len(),
     );
     let (verdict, _policy) = boxes::client::handler::handle_response(

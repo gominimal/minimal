@@ -224,7 +224,7 @@ async fn run_session_exec(
     }
 
     // Exec passes the daemon's status gate only after FinalizeSession promotes the session to
-    // `Active`, even with no patches to upload.
+    // `Active`, even with no attachments to upload.
     {
         let channel = handle
             .channel_open_session()

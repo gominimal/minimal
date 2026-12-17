@@ -16,8 +16,8 @@ pub enum AttachError {
     /// about it must not run: reads would answer the host's state for a box that did launch.
     LaunchRecordUnwritable(std::io::Error),
     /// The session isn't attachable yet. Its composition awaits the client's verdict
-    /// (`SubmitVerdict`), or the session is `Materializing` and the client still owes a patches
-    /// upload and `FinalizeSession`.
+    /// (`SubmitVerdict`), or the session is `Materializing` and the client still owes an
+    /// attachments upload and `FinalizeSession`.
     BoxPending,
     /// The `WorkspaceFilesTarZst` upload is still streaming, so the Draft shortcut would
     /// scaffold a default against a half-empty tree. The client should retry once it lands.
@@ -188,8 +188,8 @@ impl BoxActor {
         // composition that comes back `Pending` needs a client-side gate and falls through to
         // the refusal below.
         //
-        // The shortcut works only when the composition has no patches. Patches need the
-        // client's `WorkspacePatchesTarZst` upload and `FinalizeSession`, which this path cannot
+        // The shortcut works only when the composition has no attachments. Attachments need the
+        // client's `WorkspaceAttachmentsTarZst` upload and `FinalizeSession`, which this path cannot
         // solicit, so the record would stay `Materializing` and every later attach would hit
         // `BoxPending`.
         if let BoxInner::Draft { pending: None } = &self.inner {
@@ -216,23 +216,23 @@ impl BoxActor {
             self.configure_loadout(WireContribution::default(), false)
                 .await
                 .map_err(AttachError::LoadoutFailed)?;
-            let has_patches = matches!(
+            let has_attachments = matches!(
                 &self.inner,
                 BoxInner::Active {
                     composition: Some(c),
                     ..
-                } if !c.patches().is_empty()
+                } if !c.attachments().is_empty()
             );
-            if has_patches {
+            if has_attachments {
                 return Err(AttachError::LoadoutFailed(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "this session's configuration includes patches that only \
+                    "this session's configuration includes attachments that only \
                      `min session start` can apply; remove it with \
                      `min box rm --force <box>`, then run \
                      `min session start` again",
                 )));
             }
-            // `finalize` checks the patch marker only when the composition has patches, so an
+            // `finalize` checks the attachment marker only when the composition has attachments, so an
             // empty composition needs no dir or marker.
             self.finalize().await.map_err(AttachError::LoadoutFailed)?;
         }
@@ -268,7 +268,7 @@ impl BoxActor {
         attach_env: box_runtime::AttachEnv,
         session_keys: SessionKeys,
     ) -> Result<(), AttachError> {
-        // A Materializing session's patches may not be on disk yet, and materializing without
+        // A Materializing session's attachments may not be on disk yet, and materializing without
         // them would produce a broken sandbox rootfs.
         let record = self
             .record

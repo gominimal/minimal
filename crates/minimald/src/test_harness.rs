@@ -738,7 +738,7 @@ pub async fn create_unfinalized_box(client: &mut TestClient, name: &str, project
 
 pub async fn finalize_configured_box(client: &mut TestClient, id: BoxId) {
     use minimald_rpc::{FinalizeSession, FinalizeSessionRequest};
-    // An empty composition has no patches, so `FinalizeSession` skips the marker check.
+    // An empty composition has no attachments, so `FinalizeSession` skips the marker check.
     match client
         .call::<FinalizeSession>(&FinalizeSessionRequest {
             session_id: id,

@@ -381,7 +381,7 @@ pub(crate) fn build_composables(
             package = %bs.name,
             state_wiring_len = state_wiring.len(),
             fs_mappings = ?fs_mappings,
-            "compose: package contributes vars and/or patches",
+            "compose: package contributes vars and/or attachments",
         );
         package_composables.push(mfile::PackageComposable::new(
             bs.name.clone(),
