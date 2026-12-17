@@ -7,7 +7,6 @@
 //! is closed, and an `Upgrade: h2c` offer is stripped.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
@@ -18,6 +17,7 @@ use tokio::io::{
 };
 use tokio::net::{TcpListener, TcpStream};
 
+use bep::http::{self, Ambiguity, BodyFraming, CloseReason, Parse};
 use boxes::BoxId;
 
 use super::dns::HostnameRegistry;
@@ -570,9 +570,9 @@ enum RequestKind {
     Forward,
 }
 
-struct ParsedRequest<'a> {
+struct ParsedRequest {
     kind: RequestKind,
-    authority: &'a str,
+    authority: String,
 }
 
 /// Handles one client connection over any byte stream: reads the request head, routes it by authority, then
@@ -595,8 +595,26 @@ where
         _ => CallerLookup::NoBox,
     };
 
-    let head = match tokio::time::timeout(HEAD_READ_TIMEOUT, read_head(&mut client)).await {
-        Ok(result) => result?,
+    let (read, head) = match tokio::time::timeout(HEAD_READ_TIMEOUT, read_head(&mut client)).await {
+        Ok(result) => match result? {
+            HeadRead::Request { head, buf } => (head, buf),
+            // A connection that opens with the HTTP/2 prior-knowledge preface is closed with no status, because
+            // there is no HTTP/1.1 exchange to answer inside. Tunneling it would bypass the routing refusals.
+            HeadRead::Refused(CloseReason::H2Preface) => {
+                tracing::warn!(
+                    component = "dns-proxy",
+                    reason = "the proxy routes HTTP/1.1 requests and CONNECT tunnels only; \
+                              closed an HTTP/2 prior-knowledge connection",
+                    "refused a proxied connection"
+                );
+                return Ok(());
+            }
+            // A head the proxy and the box could read two ways is refused before any route lookup or dial.
+            HeadRead::Refused(reason) => {
+                log_refusal(None, unreadable_head_reason(&reason), "400 Bad Request");
+                return write_status(&mut client, "400 Bad Request").await;
+            }
+        },
         Err(_elapsed) => {
             log_refusal(
                 None,
@@ -607,21 +625,9 @@ where
         }
     };
 
-    // A connection that opens with the HTTP/2 prior-knowledge preface is closed with no status, because there is
-    // no HTTP/1.1 exchange to answer inside. Tunneling it would bypass the routing refusals.
-    if is_h2_prior_knowledge_preface(&head) {
-        tracing::warn!(
-            component = "dns-proxy",
-            reason = "the proxy routes HTTP/1.1 requests and CONNECT tunnels only; \
-                      closed an HTTP/2 prior-knowledge connection",
-            "refused a proxied connection"
-        );
-        return Ok(());
-    }
-
     // The upstream leg is plain TCP, so forwarding an absolute-form `https://` target would send the request in
     // plaintext to a port expecting TLS. A client tunnels TLS with `CONNECT` instead.
-    if is_https_absolute_form(&head) {
+    if is_https_absolute_form(&read.request.target) {
         log_refusal(
             None,
             "absolute-form https:// target; use CONNECT to tunnel TLS",
@@ -630,20 +636,12 @@ where
         return write_status(&mut client, "400 Bad Request").await;
     }
 
-    // A head the proxy and the box could read two ways is refused before any route lookup or dial. Two `Host`
-    // fields could route by one and be served by the other (RFC 9112 §3.2), and `Content-Length` beside
-    // `Transfer-Encoding` could end the body in two places (RFC 9112 §6.1).
-    if let Some(reason) = ambiguous_head(&head) {
-        log_refusal(None, reason, "400 Bad Request");
-        return write_status(&mut client, "400 Bad Request").await;
-    }
-
-    let Some(request) = parse_request(&head) else {
+    let Some(request) = route_of(&read.request) else {
         log_refusal(None, "unparseable request head", "400 Bad Request");
         return write_status(&mut client, "400 Bad Request").await;
     };
 
-    let (host, port) = split_authority(request.authority);
+    let (host, port) = split_authority(&request.authority);
 
     let Some(route) = router.resolve(host) else {
         log_refusal(
@@ -827,28 +825,11 @@ where
         // rewritten to origin-form with `Host:` set to its authority (RFC 9112 §3.2.2), because many origin
         // servers reject the absolute URI. An h2c upgrade offer is stripped first.
         RequestKind::Forward => {
-            // The proxy ends the head at the first `\r\n\r\n`, and an upstream that tolerates bare LF could end it
-            // earlier and read a second request out of what the proxy took for one head.
-            if has_bare_lf(head.get(..head_end(&head)).unwrap_or_default()) {
-                log_refusal(
-                    Some(host),
-                    "the request head has a bare-LF line ending",
-                    "400 Bad Request",
-                );
-                return write_status(&mut client, "400 Bad Request").await;
-            }
             let stripped = strip_h2c_upgrade(&head);
             let rewritten = rewrite_absolute_form(&stripped);
             let lines = head_lines(rewritten.get(..head_end(&rewritten)).unwrap_or_default());
             let is_upgrade = carries_upgrade(&lines);
-            let Some(body) = request_body(&lines) else {
-                log_refusal(
-                    Some(host),
-                    "the request body's framing cannot be delimited",
-                    "400 Bad Request",
-                );
-                return write_status(&mut client, "400 Bad Request").await;
-            };
+            let body = read.request.body;
             let head = if is_upgrade {
                 rewritten.into_owned()
             } else {
@@ -889,84 +870,45 @@ where
     Ok(())
 }
 
-/// Parses the authority to route to out of a buffered request head: a `CONNECT` request line's authority, else
-/// an absolute-form target's authority, else the `Host:` header. Only the head is decoded as text, because body
-/// bytes buffered after the end-of-head marker can be anything.
-fn parse_request(head: &[u8]) -> Option<ParsedRequest<'_>> {
-    let head_end = head
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map_or(head.len(), |at| at + 4);
-    let text = std::str::from_utf8(head.get(..head_end)?).ok()?;
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next()?;
-    let mut parts = request_line.split(' ');
-    let method = parts.next()?;
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        let authority = parts.next()?;
+/// The authority to route to: a `CONNECT` request's target, else an absolute-form target's authority (RFC 9112
+/// §3.2.3), else the `Host:` header. `None` when the request names no authority.
+fn route_of(request: &http::Request) -> Option<ParsedRequest> {
+    if request.method.eq_ignore_ascii_case("CONNECT") {
         return Some(ParsedRequest {
             kind: RequestKind::Connect,
-            authority,
+            authority: request.target.clone(),
         });
     }
-
-    // An absolute-form target's authority takes precedence over `Host:` (RFC 9112 §3.2.3).
-    let path = parts.next()?;
-    let authority = if let Some((auth, _)) = split_absolute_form(path) {
-        auth
-    } else {
-        lines.find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("host")
-                .then(|| value.trim())
-        })?
+    let authority = match split_absolute_form(&request.target) {
+        Some((authority, _)) => authority,
+        None => std::str::from_utf8(request.header_values("host").next()?).ok()?,
     };
     Some(ParsedRequest {
         kind: RequestKind::Forward,
-        authority,
+        authority: authority.to_owned(),
     })
 }
 
-/// Why a request head is ambiguous, or `None`: more than one `Host` field (RFC 9112 §3.2), both
-/// `Content-Length` and `Transfer-Encoding` (RFC 9112 §6.1), or differing `Content-Length` values (RFC 9112
-/// §6.3). A `Content-Length` that is not a decimal number is left to [`request_body`], which refuses it.
-fn ambiguous_head(head: &[u8]) -> Option<&'static str> {
-    let lines = head_lines(head.get(..head_end(head)).unwrap_or_default());
-    let headers: Vec<(&[u8], &[u8])> = lines
-        .iter()
-        .skip(1)
-        .filter_map(|line| header_parts(line))
-        .collect();
-    let values = |want: &'static [u8]| {
-        headers
-            .iter()
-            .filter(move |(name, _)| is_header(name, want))
-            .map(|(_, value)| *value)
-    };
-    let lengths: BTreeSet<u64> = values(b"content-length")
-        .flat_map(value_tokens)
-        .filter_map(|token| std::str::from_utf8(token).ok()?.parse().ok())
-        .collect();
-    if values(b"host").count() > 1 {
-        Some("the request head has more than one Host header")
-    } else if values(b"content-length").next().is_some()
-        && values(b"transfer-encoding").next().is_some()
-    {
-        Some("the request head has both Content-Length and Transfer-Encoding")
-    } else if lengths.len() > 1 {
-        Some("the request head has Content-Length values that differ")
-    } else {
-        None
+/// The reason the refusal log line gives for a head the shared reader refused.
+fn unreadable_head_reason(reason: &CloseReason) -> &'static str {
+    match reason {
+        // RFC 9112 §3.2: two `Host` fields could route by one and be served by the other.
+        CloseReason::Malformed("duplicate_host") => {
+            "the request head has more than one Host header"
+        }
+        // An upstream that tolerates a bare LF could end the head earlier than the proxy and read a second
+        // request out of what the proxy took for one head.
+        CloseReason::Malformed("bare_cr_or_lf") => "the request head has a bare CR or LF in a line",
+        // RFC 9112 §6.1: `Content-Length` beside `Transfer-Encoding` could end the body in two places.
+        CloseReason::FramingAmbiguous(Ambiguity::ContentLengthWithTransferEncoding) => {
+            "the request head has both Content-Length and Transfer-Encoding"
+        }
+        CloseReason::FramingAmbiguous(Ambiguity::DuplicateContentLength) => {
+            "the request head has more than one Content-Length value"
+        }
+        CloseReason::FramingAmbiguous(_) => "the request body's framing cannot be delimited",
+        _ => "unparseable request head",
     }
-}
-
-/// Whether the head opens with the HTTP/2 prior-knowledge request line (`PRI * HTTP/2.0`, RFC 9113 §3.4).
-/// Matched on the request line alone, because `read_head` stops at the `\r\n\r\n` inside the preface and the
-/// full 24-byte preface is never buffered.
-fn is_h2_prior_knowledge_preface(head: &[u8]) -> bool {
-    head.starts_with(b"PRI * HTTP/2.0")
 }
 
 /// Strips an h2c upgrade from a request head: the `Upgrade: h2c` token, the `HTTP2-Settings` header and the
@@ -1030,15 +972,11 @@ fn strip_h2c_upgrade(head: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-/// Whether the request line carries an absolute-form `https://` target. The scheme matches
-/// case-insensitively (RFC 3986 §3.1).
-fn is_https_absolute_form(head: &[u8]) -> bool {
+/// Whether a request target is absolute-form `https://`. The scheme matches case-insensitively (RFC 3986 §3.1).
+fn is_https_absolute_form(target: &str) -> bool {
     const SCHEME: &str = "https://";
-    head.split(|&b| b == b'\n')
-        .next()
-        .and_then(|line| std::str::from_utf8(line).ok())
-        .and_then(|line| line.split(' ').nth(1))
-        .and_then(|target| target.get(..SCHEME.len()))
+    target
+        .get(..SCHEME.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SCHEME))
 }
 
@@ -1210,63 +1148,10 @@ fn set_connection_close(head: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-fn has_bare_lf(headers: &[u8]) -> bool {
-    headers.first() == Some(&b'\n')
-        || headers
-            .windows(2)
-            .any(|w| matches!(w, [prev, b'\n'] if *prev != b'\r'))
-}
-
 fn head_end(head: &[u8]) -> usize {
     head.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map_or(head.len(), |at| at + 4)
-}
-
-/// How a forwarded request's body is delimited (RFC 9112 §6.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RequestBody {
-    None,
-    Length(u64),
-    Chunked,
-}
-
-/// The body framing a request head declares, or `None` when the proxy cannot delimit the body the way the
-/// upstream would: a transfer coding not ending in `chunked`, a `Content-Length` that is not one decimal
-/// number, or both headers. RFC 9112 §6.3 lets a server reject both headers, and rejecting them here keeps the
-/// proxy and the upstream from disagreeing on where the request ends.
-fn request_body(lines: &[&[u8]]) -> Option<RequestBody> {
-    let mut transfer_encoded = false;
-    let mut last_coding: Option<&[u8]> = None;
-    let mut length: Option<u64> = None;
-    for line in lines.iter().skip(1) {
-        let Some((name, value)) = header_parts(line) else {
-            continue;
-        };
-        if is_header(name, b"transfer-encoding") {
-            transfer_encoded = true;
-            last_coding = value_tokens(value).last();
-        } else if is_header(name, b"content-length") {
-            for token in value_tokens(value) {
-                if token.is_empty() || !token.iter().all(u8::is_ascii_digit) {
-                    return None;
-                }
-                let declared: u64 = std::str::from_utf8(token).ok()?.parse().ok()?;
-                if length.is_some_and(|seen| seen != declared) {
-                    return None;
-                }
-                length = Some(declared);
-            }
-        }
-    }
-    match (transfer_encoded, length) {
-        (true, Some(_)) => None,
-        (true, None) => last_coding
-            .is_some_and(|coding| is_token(coding, b"chunked"))
-            .then_some(RequestBody::Chunked),
-        (false, Some(length)) => Some(RequestBody::Length(length)),
-        (false, None) => Some(RequestBody::None),
-    }
 }
 
 /// Relays one forwarded request's exchange once its head has been replayed to `upstream`. Both directions
@@ -1283,7 +1168,7 @@ async fn relay_exchange<C: AsyncRead + AsyncWrite + Unpin>(
     client: &mut C,
     upstream: &mut TcpStream,
     buffered: &[u8],
-    body: RequestBody,
+    body: BodyFraming,
     upgrade: bool,
 ) -> io::Result<u64> {
     let (client_read, mut client_write) = tokio::io::split(client);
@@ -1399,7 +1284,7 @@ async fn fill_head<R: AsyncRead + Unpin>(stream: &mut R, buf: &mut Vec<u8>) -> i
                 "stream ended before end of response head",
             ));
         }
-        buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
+        buf.extend_from_slice(&chunk[..n]);
     }
     Ok(())
 }
@@ -1422,15 +1307,15 @@ const MAX_BODY_LINE: u64 = 4 * 1024;
 ///
 /// Errors if the client ends mid-body, a chunked body is malformed, or a write
 /// to the upstream fails.
-async fn forward_body<R, W>(reader: &mut R, upstream: &mut W, body: RequestBody) -> io::Result<()>
+async fn forward_body<R, W>(reader: &mut R, upstream: &mut W, body: BodyFraming) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     match body {
-        RequestBody::None => Ok(()),
-        RequestBody::Length(length) => forward_exact(reader, upstream, length).await,
-        RequestBody::Chunked => loop {
+        BodyFraming::None => Ok(()),
+        BodyFraming::ContentLength(length) => forward_exact(reader, upstream, length).await,
+        BodyFraming::Chunked => loop {
             let line = read_body_line(reader).await?;
             upstream.write_all(&line).await?;
             let size = chunk_size(&line)
@@ -1538,13 +1423,24 @@ fn rewritten_header<'a>(line: &'a [u8], name: &'a [u8], tokens: &[&[u8]]) -> Vec
     out
 }
 
-/// Reads from `client` up to and including the end-of-head marker (`\r\n\r\n`),
-/// returning the buffered head.
+/// What the head read gave the proxy.
+enum HeadRead {
+    /// The request the shared reader read, and every byte read from the client: the head, then any bytes
+    /// after it.
+    Request {
+        head: http::RequestHead,
+        buf: Vec<u8>,
+    },
+    /// The shared reader refused the head.
+    Refused(CloseReason),
+}
+
+/// Reads from `client` until the shared request reader reads a whole head or refuses it.
 ///
 /// # Errors
 ///
-/// Errors if the head exceeds [`MAX_HEAD`] or the stream ends before the marker.
-async fn read_head<C: AsyncRead + Unpin>(client: &mut C) -> io::Result<Vec<u8>> {
+/// Errors if the head exceeds [`MAX_HEAD`], the stream ends before the head does, or a read fails.
+async fn read_head<C: AsyncRead + Unpin>(client: &mut C) -> io::Result<HeadRead> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     loop {
@@ -1556,8 +1452,10 @@ async fn read_head<C: AsyncRead + Unpin>(client: &mut C) -> io::Result<Vec<u8>> 
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Ok(buf);
+        match http::read_request(&buf) {
+            Ok(Parse::Complete { head, .. }) => return Ok(HeadRead::Request { head, buf }),
+            Ok(Parse::Partial) => {}
+            Err(reason) => return Ok(HeadRead::Refused(reason)),
         }
         if buf.len() > MAX_HEAD {
             return Err(io::Error::new(
@@ -1660,6 +1558,14 @@ mod tests {
         proxied_request_verdict,
     };
     use crate::test_harness::CaptureWriter;
+
+    /// Reads `head` with the shared reader and returns where the proxy routes it.
+    fn parse_request(head: &[u8]) -> Option<ParsedRequest> {
+        let Ok(Parse::Complete { head, .. }) = http::read_request(head) else {
+            return None;
+        };
+        route_of(&head.request)
+    }
 
     #[tokio::test]
     async fn host_header_routes_through_proxy_then_not_found_after_deregister() {
@@ -2389,19 +2295,11 @@ mod tests {
     /// case: the upstream leg is plain TCP. `http://` and `CONNECT` are not.
     #[test]
     fn https_absolute_form_is_detected_for_refusal() {
-        assert!(is_https_absolute_form(
-            b"GET https://web.min.internal/ HTTP/1.1\r\n\r\n"
-        ));
-        assert!(is_https_absolute_form(
-            b"GET HTTPS://web.min.internal/ HTTP/1.1\r\n\r\n"
-        ));
-        assert!(!is_https_absolute_form(
-            b"GET http://web.min.internal/ HTTP/1.1\r\n\r\n"
-        ));
-        assert!(!is_https_absolute_form(
-            b"CONNECT web.min.internal:443 HTTP/1.1\r\n\r\n"
-        ));
-        assert!(!is_https_absolute_form(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(is_https_absolute_form("https://web.min.internal/"));
+        assert!(is_https_absolute_form("HTTPS://web.min.internal/"));
+        assert!(!is_https_absolute_form("http://web.min.internal/"));
+        assert!(!is_https_absolute_form("web.min.internal:443"));
+        assert!(!is_https_absolute_form("/"));
         assert!(split_absolute_form("https://web.min.internal/").is_none());
     }
 
@@ -2855,10 +2753,6 @@ mod tests {
             box_a_received.lock().unwrap().is_empty(),
             "the box must receive nothing of a refused head"
         );
-
-        assert!(has_bare_lf(b"GET / HTTP/1.1\nHost: a\r\n\r\n"));
-        assert!(has_bare_lf(b"\nGET / HTTP/1.1\r\n\r\n"));
-        assert!(!has_bare_lf(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"));
     }
 
     #[tokio::test]
@@ -3340,81 +3234,81 @@ mod tests {
             "the proxy must not dial the box for an ambiguous head"
         );
         assert!(
-            logged.contains("the request head has Content-Length values that differ"),
+            logged.contains("the request head has more than one Content-Length value"),
             "expected the refusal to be logged with its reason, got: {logged}"
         );
     }
 
     #[tokio::test]
-    async fn request_with_identical_content_lengths_still_routes() {
+    async fn request_with_identical_content_lengths_is_refused_before_dialing() {
+        let (response, logged, dialed) = drive_toward_unanswered_box(|port| {
+            format!(
+                "POST / HTTP/1.1\r\nHost: web.min.internal:{port}\r\n\
+                 Content-Length: 4\r\nContent-Length: 4\r\n\r\nping"
+            )
+        })
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {response}"
+        );
+        assert!(
+            !dialed,
+            "the proxy must not dial the box for an ambiguous head"
+        );
+        assert!(
+            logged.contains("the request head has more than one Content-Length value"),
+            "expected the refusal to be logged with its reason, got: {logged}"
+        );
+    }
+
+    /// The proxy reads the head with the shared reader, routes by what it read, and forwards the head bytes the
+    /// client wrote, with only `Connection: close` added. A head the reader refuses is answered `400` before any
+    /// dial.
+    #[tokio::test]
+    async fn hostname_proxy_reads_requests_with_the_shared_reader() {
         let proxy_addr = spawn_two_box_proxy().await;
         let (box_a_port, box_a_received) = spawn_recording_backend().await;
+
         let mut client = TcpStream::connect(proxy_addr).await.unwrap();
         let request = format!(
-            "POST / HTTP/1.1\r\nHost: box-a.min.internal:{box_a_port}\r\n\
-             Content-Length: 4\r\nContent-Length: 4\r\n\r\nping"
+            "GET /a HTTP/1.0\r\nhOsT:  box-a.min.internal:{box_a_port}  \r\nX-Pad:\t v \r\n\r\n"
         );
         client.write_all(request.as_bytes()).await.unwrap();
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         let response = String::from_utf8_lossy(&response);
         assert!(response.starts_with("HTTP/1.1 200 OK"), "got: {response}");
+        assert_eq!(
+            String::from_utf8_lossy(&box_a_received.lock().unwrap()),
+            format!(
+                "GET /a HTTP/1.0\r\nhOsT:  box-a.min.internal:{box_a_port}  \r\nX-Pad:\t v \r\n\
+                 Connection: close\r\n\r\n"
+            ),
+            "the box must receive the head bytes the client wrote"
+        );
+
+        let (box_b_port, box_b_received) = spawn_recording_backend().await;
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let request = format!(
+            "GET /b HTTP/1.1\r\nHost: box-b.min.internal:{box_b_port}\r\nX-A: b\r\n c\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8_lossy(&response);
         assert!(
-            String::from_utf8_lossy(&box_a_received.lock().unwrap()).contains("Host: box-a"),
-            "the box must receive the request"
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "a folded header line must be refused, got: {response}"
+        );
+        assert!(
+            box_b_received.lock().unwrap().is_empty(),
+            "the box must receive nothing of a refused head"
         );
     }
 
     #[test]
-    fn ambiguous_head_flags_duplicate_host_and_dual_framing() {
-        assert!(ambiguous_head(b"GET / HTTP/1.1\r\nHost: a\r\nHOST: b\r\n\r\n").is_some());
-        assert!(
-            ambiguous_head(
-                b"POST / HTTP/1.1\r\nHost: a\r\ncontent-length: 1\r\n\
-                  transfer-encoding: chunked\r\n\r\n"
-            )
-            .is_some()
-        );
-        assert!(ambiguous_head(b"GET http://a:80/ HTTP/1.1\r\nHost: a\r\n\r\n").is_none());
-        assert!(
-            ambiguous_head(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nHost: b\r\n")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn request_body_framing() {
-        let framing = |head: &[u8]| request_body(&head_lines(head));
-        assert_eq!(
-            framing(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"),
-            Some(RequestBody::None)
-        );
-        assert_eq!(
-            framing(b"POST / HTTP/1.1\r\ncontent-length: 12\r\n\r\n"),
-            Some(RequestBody::Length(12))
-        );
-        assert_eq!(
-            framing(b"POST / HTTP/1.1\r\nContent-Length: 3, 3\r\n\r\n"),
-            Some(RequestBody::Length(3))
-        );
-        assert_eq!(
-            framing(b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n"),
-            Some(RequestBody::Chunked)
-        );
-        for refused in [
-            &b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"[..],
-            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: \r\n\r\n",
-        ] {
-            assert_eq!(
-                framing(refused),
-                None,
-                "{}",
-                String::from_utf8_lossy(refused)
-            );
-        }
+    fn chunk_size_and_response_status() {
         assert_eq!(chunk_size(b"1aF;name=value\r\n"), Some(0x1af));
         assert_eq!(chunk_size(b"0\r\n"), Some(0));
         assert_eq!(chunk_size(b"+5\r\n"), None);
