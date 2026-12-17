@@ -641,6 +641,7 @@ dependencies = [
 name = "boxes"
 version = "0.0.1"
 dependencies = [
+ "boxtypes",
  "camino",
  "client-config",
  "common",
@@ -686,6 +687,20 @@ name = "boxplan-probe"
 version = "0.0.1"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "boxtypes"
+version = "0.0.1"
+dependencies = [
+ "client-config",
+ "indoc",
+ "proptest",
+ "serde",
+ "serde_json_lenient",
+ "toml",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -4435,6 +4450,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "version",
+ "vmhost",
 ]
 
 [[package]]
@@ -8470,6 +8486,19 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vmhost"
+version = "0.9.0"
+dependencies = [
+ "fd-lock",
+ "libc",
+ "paths",
+ "serde",
+ "tempfile",
+ "toml",
+ "tracing",
+]
 
 [[package]]
 name = "vsock"
