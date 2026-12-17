@@ -260,6 +260,74 @@ pub fn judge_task_attachment_entries(
     })
 }
 
+/// Refuses `kept`, the entries of task `task_name` that the policy allowed, when one of them lies
+/// inside a read-write directory entry among them, or at its path. `home` is what `~/` expands to.
+///
+/// What the inner entry's path names can change between the judgement and the mount, and the
+/// mount goes by the path. Each path is compared component by component, as declared and as
+/// resolved, so `/work/cache2` is not inside `/work/cache`. An outer read-only entry is allowed:
+/// the holder of a read-only mount cannot change what a path inside it names. An entry the
+/// policy ignored is not in `kept` and is not mounted, so it counts for nothing here.
+///
+/// # Errors
+///
+/// The refusal naming both entries, or a path that cannot be resolved.
+pub fn refuse_entries_inside_read_write(
+    task_name: &str,
+    kept: &crate::EnvAttachments,
+    home: Option<&Path>,
+) -> anyhow::Result<()> {
+    let forms = |declared: &str| -> anyhow::Result<Vec<Utf8PathBuf>> {
+        let at = crate::EnvAttachments::expand_home(declared, home)
+            .map_err(|e| anyhow!("task `{task_name}`: {e}"))?;
+        let at = Utf8PathBuf::from(at);
+        let mut forms = vec![at.clone()];
+        if let Some(resolved) = resolve(&at)?
+            && resolved != at
+        {
+            forms.push(resolved);
+        }
+        Ok(forms)
+    };
+    let mut entries = Vec::new();
+    for (is_file, table) in [(false, &kept.dir), (true, &kept.file)] {
+        for (declared, setting) in table {
+            entries.push((declared, is_file, setting, forms(declared)?));
+        }
+    }
+    let kind = |is_file: bool| {
+        if is_file {
+            "attachments.file"
+        } else {
+            "attachments.dir"
+        }
+    };
+    for (outer, outer_file, outer_setting, outer_forms) in &entries {
+        if *outer_file || !matches!(outer_setting, crate::AttachmentSetting::ReadWrite) {
+            continue;
+        }
+        for (inner, inner_file, _, inner_forms) in &entries {
+            if inner == outer && inner_file == outer_file {
+                continue;
+            }
+            let inside = inner_forms
+                .iter()
+                .any(|i| outer_forms.iter().any(|o| i.starts_with(o)));
+            if inside {
+                return Err(anyhow!(
+                    "task `{task_name}` declares {inner_kind}.\"{inner}\" inside the read-write \
+                     attachments.dir.\"{outer}\". What a path inside a read-write attachment names \
+                     can change between the check and the mount, so such a pair is not mounted. \
+                     Keep one tree: drop the inner entry and reach its path through the outer one \
+                     in the box, or make the outer entry read-only.",
+                    inner_kind = kind(*inner_file),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `[patches] allow` snippet approving `paths`, through the policy's own
 /// serializer so a path that needs TOML escaping still yields a snippet that
 /// parses. Each path is written as a literal pattern, so a `$` or a glob character in it

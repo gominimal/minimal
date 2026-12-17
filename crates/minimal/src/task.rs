@@ -1307,14 +1307,18 @@ pub(crate) fn gate_task_attachments(
     }
     let home = std::env::home_dir();
     let vars = judge::ProcessEnv::current();
+    // An allowed entry inside another one that is read-write is refused
+    // before anything is reported, as a denial is.
     let report = |kept: &mfile::EnvAttachments, ignored: &[String]| {
+        judge::refuse_entries_inside_read_write(task_name, kept, home.as_deref())
+            .map_err(attachments_refused)?;
         for entry in ignored {
             eprintln!(
                 "task '{task_name}': your policy ignores the attachment `{entry}`; it is not \
                  mounted"
             );
         }
-        held_attachments(&outside, kept)
+        Ok::<_, anyhow::Error>(held_attachments(&outside, kept))
     };
     if global.no_input || !crate::can_prompt_interactively() {
         let (kept, ignored) = judge::judge_task_attachments(
@@ -1327,7 +1331,7 @@ pub(crate) fn gate_task_attachments(
             &vars,
         )
         .map_err(attachments_refused)?;
-        return Ok((report(&kept, &ignored), user_policy));
+        return Ok((report(&kept, &ignored)?, user_policy));
     }
     let judged = |policy: &boxes::core::policy::UserPolicy| {
         judge::judge_task_attachment_entries(
@@ -1342,7 +1346,7 @@ pub(crate) fn gate_task_attachments(
     };
     let first = judged(&user_policy).map_err(attachments_refused)?;
     if first.undecided.is_empty() {
-        return Ok((report(&first.kept, &first.ignored), user_policy));
+        return Ok((report(&first.kept, &first.ignored)?, user_policy));
     }
     let source = boxes::core::source::Source::Project {
         path: paths::HostPath::try_new(project.to_owned()).context("Invalid project path")?,
@@ -1393,7 +1397,7 @@ pub(crate) fn gate_task_attachments(
     .map_err(attachments_refused)?;
     // Print what was not saved, and fail for a write that failed.
     crate::client_file::finish_after_attach(Ok(()))?;
-    Ok((report(&kept, &ignored), after))
+    Ok((report(&kept, &ignored)?, after))
 }
 
 /// The non-interactive lane's hook: records what the policy could not
@@ -3169,6 +3173,122 @@ mod tests {
         );
         let denied = denied.to_string();
         assert!(denied.contains("attachments.file"), "{denied}");
+    }
+
+    /// The attachment gate with no prompt, over a task whose attachment lines
+    /// are `entries`, under `policy`.
+    fn gate_entries(
+        entries: &str,
+        policy: &str,
+    ) -> Result<Vec<boxes::HostTaskAttachment>, anyhow::Error> {
+        let (_dir, project) = project_with(&format!("[tasks.cache]\nexec = 'true'\n{entries}"));
+        let declared = declared_task(&project, "cache", true).expect("the task loads");
+        let config = tempfile::tempdir().unwrap();
+        let policy_path = config.path().join("user_policy.toml");
+        std::fs::write(&policy_path, policy).unwrap();
+        let user_policy = boxes::core::policy::read_user_policy_or_default(&policy_path).unwrap();
+        let global = GlobalArgs {
+            no_input: true,
+            ..Default::default()
+        };
+        gate_task_attachments(
+            &global,
+            &declared,
+            "cache",
+            &project,
+            user_policy,
+            &policy_path,
+        )
+        .map(|(held, _)| held)
+    }
+
+    /// An allowed entry inside an allowed read-write directory entry, or at its
+    /// path, is refused before the create with exit 3, naming both; compared
+    /// by component on the declared and the resolved paths. An outer entry
+    /// that is read-only or ignored lets the inner one through.
+    #[test]
+    fn an_entry_inside_a_read_write_entry_is_refused_before_the_create() {
+        let host = tempfile::tempdir().unwrap();
+        let host = host.path().canonicalize().unwrap();
+        let p = |path: std::path::PathBuf| path.to_str().unwrap().to_owned();
+        let work = p(host.join("work"));
+        let cache = format!("{work}/cache");
+        let token = format!("{work}/token");
+        let link = p(host.join("link"));
+        let via_link = format!("{link}/cache");
+        let close = p(host.join("cache"));
+        let cache2 = p(host.join("cache2"));
+        for dir in [&cache, &close, &cache2] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&token, "x").unwrap();
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        let all = [&work, &cache, &token, &via_link, &close, &cache2];
+        let allow = format!("[patches]\nallow = {all:?}\n");
+        // An outer directory entry and an inner entry of `kind`.
+        let pair = |outer: &str, set: &str, kind: &str, inner: &str, inner_set: &str| {
+            format!(
+                "attachments.dir.{outer:?} = \"{set}\"\n\
+                 attachments.{kind}.{inner:?} = \"{inner_set}\"\n"
+            )
+        };
+        let refused = |entries: String, inner: &str| {
+            let refused = gate_entries(&entries, &allow).expect_err(inner);
+            assert!(
+                refused.downcast_ref::<TaskAttachmentsRefused>().is_some(),
+                "{refused:?}"
+            );
+            let text = refused.to_string();
+            assert!(
+                text.contains(&format!("\"{inner}\" inside the read-write"))
+                    && text.contains(&format!("attachments.dir.\"{work}\""))
+                    && text.ends_with("No box was created."),
+                "{text}"
+            );
+        };
+
+        refused(
+            pair(&work, "read-write", "dir", &cache, "read-only"),
+            &cache,
+        );
+        refused(
+            pair(&work, "read-write", "file", &token, "read-only"),
+            &token,
+        );
+        // Declared elsewhere, the entry resolves inside the outer one.
+        refused(
+            pair(&work, "read-write", "dir", &via_link, "read-only"),
+            &via_link,
+        );
+        // The same path as a directory and as a file.
+        refused(pair(&work, "read-write", "file", &work, "read-only"), &work);
+
+        // The holder of a read-only mount cannot change what a path inside it names.
+        gate_entries(
+            &pair(&work, "read-only", "dir", &cache, "read-write"),
+            &allow,
+        )
+        .expect("an outer read-only entry lets the inner one through");
+        // An ignored entry is not mounted.
+        let held = gate_entries(
+            &pair(&work, "read-write", "dir", &cache, "read-write"),
+            &format!("[patches]\nallow = [{cache:?}]\nignore = [{work:?}]\n"),
+        )
+        .expect("an ignored outer entry lets the inner one through");
+        let decisions: Vec<_> = held.iter().map(|h| (h.path.as_str(), h.decision)).collect();
+        assert_eq!(
+            decisions,
+            [
+                (work.as_str(), boxes::HostTaskAttachmentDecision::Ignored),
+                (cache.as_str(), boxes::HostTaskAttachmentDecision::ReadWrite),
+            ]
+        );
+        // A sibling whose name starts with the other's is not inside it.
+        gate_entries(
+            &pair(&close, "read-write", "dir", &cache2, "read-write"),
+            &allow,
+        )
+        .expect("`cache2` is not inside `cache`");
     }
 
     /// Under the version-skew override a run that carries an entry outside

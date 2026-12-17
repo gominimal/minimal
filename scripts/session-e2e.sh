@@ -8654,6 +8654,21 @@ deny = [\"$tp_host_entry\"]"
     && [ ! -e "$tp_host_entry/mark" ]; } \
     || tp_fail "a task attachment the policy denies was not refused with exit 3 before the create"
   echo "task run parity e2e-p-attachment-host: a denied attachment outside ~/ refused OK"
+  # An allowed entry inside another allowed entry that is read-write is
+  # refused with exit 3 before the create, on every lane, naming both.
+  printf '\n[tasks.e2e-p-attachment-nested]\n%s\n%s\nbash = "echo NESTED > %s/mark"\n' \
+    "attachments.dir.\"$TP_HOST_DIR\" = \"read-write\"" \
+    "attachments.dir.\"$tp_host_entry\" = \"read-only\"" \
+    "$TP_HOST_DIR" >> "$TP_DIR/minimal.toml"
+  e2e_policy "[patches]
+allow = [\"$TP_HOST_DIR\", \"$tp_host_entry\"]"
+  tp_run "$TP_DIR" e2e-p-attachment-nested
+  { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
+    && grep -qF "\"$tp_host_entry\" inside the read-write" "$WORK/tp.err" \
+    && grep -qF "No box was created." "$WORK/tp.err" \
+    && [ ! -e "$TP_HOST_DIR/mark" ]; } \
+    || tp_fail "an attachment inside a read-write attachment was not refused with exit 3 before the create"
+  echo "task run parity e2e-p-attachment-nested: an entry inside a read-write entry refused OK"
   e2e_policy
   rm -rf "$TP_HOST_DIR"
   TP_HOST_DIR=""
