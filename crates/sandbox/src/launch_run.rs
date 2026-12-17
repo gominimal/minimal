@@ -291,34 +291,44 @@ where
         net_guard = Some(plan_owner.attach(spawned).await.map_err(io::Error::other)?);
     }
 
-    let (mut launching, mut reading, mut telemetry, at_gate) =
-        spawn_blocking(move || -> io::Result<_> {
-            let mut launching = launching;
-            let mut telemetry = telemetry;
-            if handed_a_tap {
-                launching.attached(&mut telemetry);
+    let driven = spawn_blocking(move || -> io::Result<_> {
+        let mut launching = launching;
+        let mut telemetry = telemetry;
+        if handed_a_tap {
+            launching.attached(&mut telemetry);
+        }
+        let mut reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
+        let mut held = None;
+        if launching.held_at_its_gate() {
+            // The box exists and its program has not started. An error
+            // here drops the launch, which ends the box.
+            held = Some(at_gate(&launching)?);
+            // A box whose tap is moved in waits for it below.
+            if program == Program::Started && !moved_in {
+                launching.release(&mut telemetry);
+                reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
             }
-            let mut reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
-            let mut held = None;
-            if launching.held_at_its_gate() {
-                // The box exists and its program has not started. An error
-                // here drops the launch, which ends the box.
-                held = Some(at_gate(&launching)?);
-                // A box whose tap is moved in waits for it below.
-                if program == Program::Started && !moved_in {
-                    launching.release(&mut telemetry);
-                    reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
-                }
+        }
+        if reading == Launch::Started
+            && let Some(pid) = launching.first_pid()
+        {
+            telemetry.confirm(pid);
+        }
+        Ok((launching, reading, telemetry, held))
+    })
+    .await
+    .map_err(io::Error::other)
+    .and_then(|driven| driven);
+    let (mut launching, mut reading, mut telemetry, at_gate) = match driven {
+        Ok(driven) => driven,
+        Err(e) => {
+            // The launch went with the thread, which ended the box.
+            if let Some(guard) = net_guard {
+                guard.teardown().await;
             }
-            if reading == Launch::Started
-                && let Some(pid) = launching.first_pid()
-            {
-                telemetry.confirm(pid);
-            }
-            Ok((launching, reading, telemetry, held))
-        })
-        .await
-        .map_err(io::Error::other)??;
+            return Err(e);
+        }
+    };
 
     // Every other box's provider is attached here, after the program runs:
     // a none or host-address box's wires nothing. An own-address box that
@@ -339,7 +349,7 @@ where
 
     // A box whose tap was moved in has it now, and its program starts.
     if moved_in && program == Program::Started && launching.held_at_its_gate() {
-        (launching, reading, telemetry) = spawn_blocking(move || -> io::Result<_> {
+        let released = spawn_blocking(move || -> io::Result<_> {
             launching.release(&mut telemetry);
             let reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
             if reading == Launch::Started
@@ -350,7 +360,17 @@ where
             Ok((launching, reading, telemetry))
         })
         .await
-        .map_err(io::Error::other)??;
+        .map_err(io::Error::other)
+        .and_then(|released| released);
+        (launching, reading, telemetry) = match released {
+            Ok(released) => released,
+            Err(e) => {
+                if let Some(guard) = net_guard {
+                    guard.teardown().await;
+                }
+                return Err(e);
+            }
+        };
     }
     Ok(Started {
         planned_box,
@@ -847,20 +867,24 @@ impl<C: Channel> Sandbox<C> {
             );
             let stdout_fwd = async {
                 while let Some(chunk) = stdout_rx.recv().await {
-                    if let Some(w) = stdout_writer.as_mut() {
-                        w.write_all(&chunk).await.map_err(|e| {
-                            Error::IO("writing to stdout writer", PathBuf::new(), e)
-                        })?;
+                    if let Some(w) = stdout_writer.as_mut()
+                        && let Err(e) = w.write_all(&chunk).await
+                    {
+                        // Closed, so the reader drains the pipe with no one to send to.
+                        stdout_rx.close();
+                        return Err(Error::IO("writing to stdout writer", PathBuf::new(), e));
                     }
                 }
                 Ok::<(), Error>(())
             };
             let stderr_fwd = async {
                 while let Some(chunk) = stderr_rx.recv().await {
-                    if let Some(w) = stderr_writer.as_mut() {
-                        w.write_all(&chunk).await.map_err(|e| {
-                            Error::IO("writing to stderr writer", PathBuf::new(), e)
-                        })?;
+                    if let Some(w) = stderr_writer.as_mut()
+                        && let Err(e) = w.write_all(&chunk).await
+                    {
+                        // Closed, so the reader drains the pipe with no one to send to.
+                        stderr_rx.close();
+                        return Err(Error::IO("writing to stderr writer", PathBuf::new(), e));
                     }
                 }
                 Ok::<(), Error>(())
@@ -874,6 +898,9 @@ impl<C: Channel> Sandbox<C> {
                     if let Err(error) = launching.end(&mut telemetry) {
                         tracing::debug!(%error, "ending a cancelled box");
                     }
+                    // A reader waiting on a full channel would not see the pipe's end.
+                    stdout_rx.close();
+                    stderr_rx.close();
                     if let Ok(Ok((f, _tail))) = stdout_thread.join() {
                         self.stdout = f;
                     }

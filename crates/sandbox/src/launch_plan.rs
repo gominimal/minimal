@@ -3585,6 +3585,7 @@ static void reopen(int fd, int how) {
 }
 int main(int argc, char **argv) {
   char b[4096];
+  if (argc > 1 && !strcmp(argv[1], "flood")) { static char z[65536]; for (;;) if (write(1, z, sizeof z) < 0) return 0; }
   printf("argv0 %s\n", argv[0]);
   for (int i = 1; i < argc; i++) printf("arg %s\n", argv[i]);
   printf("ids %d %d %d %d\n", (int)getuid(), (int)geteuid(), (int)getgid(), (int)getegid());
@@ -5916,6 +5917,58 @@ int main(int argc, char **argv) {
         assert_eq!(
             fs::read_to_string(sandbox.base_dir.join("stdout")).unwrap(),
             ""
+        );
+    }
+
+    /// A run cancelled while its box writes more than its caller reads
+    /// ends: no reader is left waiting on a full channel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_run_ends_though_its_output_was_not_read() {
+        let name = "a_cancelled_run_ends_though_its_output_was_not_read";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("run-cancelled")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let invocation = crate::config::Invocation {
+            executable: "probe".to_owned(),
+            args: vec!["flood".to_owned()],
+            envs: std::collections::HashMap::default(),
+        };
+        // A writer that takes one byte and no more.
+        let (mut stalled, _unread) = tokio::io::duplex(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let fire = cancel.clone();
+        let firing = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            fire.cancel();
+        });
+        let result = sandbox
+            .run_launched(
+                vec![invocation],
+                Some(&mut stalled),
+                None::<&mut Vec<u8>>,
+                cancel,
+            )
+            .await;
+        firing.await.unwrap();
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Execution(crate::error::ExecutionError::Cancelled))
+            ),
+            "{result:?}"
         );
     }
 }
