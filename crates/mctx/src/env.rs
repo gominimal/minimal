@@ -441,7 +441,7 @@ impl sandbox::Channel for EnvChannel<'_> {
                 }
                 Ok(pkgs) => {
                     self.install(&pkgs, stream, rootfs);
-                    None
+                    Some((AddDepMode::SessionPackages, pkgs))
                 }
             },
             InBoxCommand::AddBuild => match self.parse_pkgs_line(data) {
@@ -2768,6 +2768,35 @@ mod tests {
         (state, ctx, graph)
     }
 
+    /// A context whose project file is a copy in a temporary directory, for a
+    /// request that records packages in it.
+    fn setup_writable_ctx_and_graph() -> (TempDir, TempDir, Context, Graph) {
+        let state = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let manifest_dir =
+            std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).to_path_buf();
+        std::fs::write(
+            project.path().join("minimal.toml"),
+            format!(
+                "[upstream]\ndir = \"{}\"\n",
+                manifest_dir.join("testdata").join("fakepkgs").display()
+            ),
+        )
+        .unwrap();
+        let config = ConfigBuilder::new()
+            .with_state_dir(state.path().to_path_buf())
+            .with_repo_dir(project.path().to_path_buf())
+            .with_stdlib_dir(manifest_dir.join("../stdlib/minimal-ncl"))
+            .with_no_fetch(true)
+            .build()
+            .unwrap();
+
+        let mut ctx = Context::new(config).unwrap();
+        let mut graph = ctx.graph_from_all_packages().unwrap();
+        graph.top_levels = vec![];
+        (state, project, ctx, graph)
+    }
+
     fn read_lines(stream: &std::os::unix::net::UnixStream) -> Vec<String> {
         stream
             .set_nonblocking(true)
@@ -2985,7 +3014,7 @@ mod tests {
 
     #[test]
     fn env_channel_add_session() {
-        let (state_dir, mut ctx, mut graph) = setup_ctx_and_graph();
+        let (state_dir, project, mut ctx, mut graph) = setup_writable_ctx_and_graph();
         let rootfs = ctx.daemon.cache.temp_dir().unwrap();
         let mut chan = EnvChannel {
             graph: &mut graph,
@@ -3015,6 +3044,49 @@ mod tests {
             HashSet::from_iter([*chan.graph.by_name("uroot").unwrap()])
         );
         assert!(std::fs::exists(rootfs.path().join("bin")).unwrap());
+        let recorded = std::fs::read_to_string(project.path().join("minimal.toml")).unwrap();
+        assert!(
+            recorded.contains("[defaults.session]\npackages = [\"uroot\"]"),
+            "{recorded}"
+        );
+    }
+
+    #[test]
+    fn task_box_serves_every_listed_command() {
+        let (state_dir, _project, mut ctx, mut graph) = setup_writable_ctx_and_graph();
+        let mut chan = EnvChannel {
+            graph: &mut graph,
+            ctx: &mut ctx,
+            task_name: "test-task".to_string(),
+            state_dir: state_dir.path().to_path_buf(),
+            has_packages: HashSet::new(),
+            ot: None,
+            daemon_id: None,
+        };
+        let rootfs = tempdir().unwrap();
+
+        let mut served = 0;
+        for method in commands::methods(BoxKind::Task) {
+            let line = format!("{method}%");
+            let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            chan.handle(&mut ours, &line, rootfs.path());
+            drop(ours);
+            let reply = read_lines(&theirs);
+            assert!(
+                !reply.iter().any(|l| l.contains("has no min command")),
+                "the task box refused '{line}', which the list offers it: {reply:?}"
+            );
+            served += 1;
+        }
+        assert!(served > 0);
+
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        chan.handle(&mut ours, "net-expose%8080", rootfs.path());
+        drop(ours);
+        assert_eq!(
+            read_lines(&theirs),
+            [commands::unknown_command("net-expose%8080", BoxKind::Task)]
+        );
     }
 
     /// A `set_env:` variable name began as package metadata. Bash evaluates the name of a
