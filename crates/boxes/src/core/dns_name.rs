@@ -84,47 +84,47 @@ fn punycode(out: &mut String, input: &[char]) {
     if basic_count > 0 {
         out.push('-');
     }
-    let mut n = u64::from(INITIAL_N);
+    let mut code_point = u64::from(INITIAL_N);
     let mut delta: u64 = 0;
     let mut bias = INITIAL_BIAS;
     let mut handled = basic_count;
     let total = input.len() as u64;
     while handled < total {
-        let Some(m) = input
+        let Some(next) = input
             .iter()
-            .map(|&c| u64::from(u32::from(c)))
-            .filter(|&c| c >= n)
+            .map(|&letter| u64::from(u32::from(letter)))
+            .filter(|&letter| letter >= code_point)
             .min()
         else {
             return;
         };
-        delta += (m - n) * (handled + 1);
-        n = m;
-        for &c in input {
-            let c = u64::from(u32::from(c));
-            if c < n {
+        delta += (next - code_point) * (handled + 1);
+        code_point = next;
+        for &letter in input {
+            let letter = u64::from(u32::from(letter));
+            if letter < code_point {
                 delta += 1;
             }
-            if c == n {
-                let mut q = delta;
-                let mut k = u64::from(BASE);
+            if letter == code_point {
+                let mut rest = delta;
+                let mut position = u64::from(BASE);
                 loop {
-                    let t = threshold(k, bias);
-                    if q < t {
+                    let limit = threshold(position, bias);
+                    if rest < limit {
                         break;
                     }
-                    out.push(digit(t + (q - t) % (u64::from(BASE) - t)));
-                    q = (q - t) / (u64::from(BASE) - t);
-                    k += u64::from(BASE);
+                    out.push(digit(limit + (rest - limit) % (u64::from(BASE) - limit)));
+                    rest = (rest - limit) / (u64::from(BASE) - limit);
+                    position += u64::from(BASE);
                 }
-                out.push(digit(q));
+                out.push(digit(rest));
                 bias = adapt(delta, handled + 1, handled == basic_count);
                 delta = 0;
                 handled += 1;
             }
         }
         delta += 1;
-        n += 1;
+        code_point += 1;
     }
 }
 
