@@ -2367,7 +2367,7 @@ pub fn load_guest_table_over(
     Ok(GuestLoad { digest })
 }
 
-/// Removes the marker and every ct-mark mask record beside it, refusing a load that cannot take a stale one away. On
+/// Removes the marker and every ct-mark mask and rules version record beside it, refusing a load that cannot take a stale one away. On
 /// the guest these are cgroups this daemon made, so only a daemon still holding one keeps the removal from
 /// succeeding.
 fn clear_marker_records(root: &Path) -> Result<(), String> {
@@ -2387,7 +2387,9 @@ fn clear_marker_records(root: &Path) -> Result<(), String> {
         let name = record.file_name();
         if name
             .to_str()
-            .is_some_and(|name| name.strip_prefix(MASK_RECORD_PREFIX).is_some())
+            .is_some_and(|name| {
+                name.starts_with(MASK_RECORD_PREFIX) || name.starts_with(RULES_VERSION_RECORD_PREFIX)
+            })
         {
             std::fs::remove_dir(record.path()).map_err(|cause| {
                 format!(
@@ -2400,20 +2402,30 @@ fn clear_marker_records(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes the mask record and then the marker, the commit point, as the installer does. On real cgroupfs a directory
-/// is the cgroup, and both hold no process and are delegated to nobody.
+/// Writes the mask and rules version records and then the marker, the commit point, as the installer does. On real
+/// cgroupfs a directory is the cgroup, and each holds no process and is delegated to nobody.
 fn write_guest_marker(mask: u32, root: &Path) -> Result<(), String> {
-    let record = root.join(format!("{MASK_RECORD_PREFIX}0x{mask:08x}"));
-    std::fs::create_dir(&record).or_else(|cause| {
-        if cause.kind() == std::io::ErrorKind::AlreadyExists {
-            Ok(())
-        } else {
-            Err(format!(
-                "recording the table's ct-mark mask at {}: {cause}",
-                record.display()
-            ))
-        }
-    })?;
+    for (record, what) in [
+        (
+            root.join(format!("{MASK_RECORD_PREFIX}0x{mask:08x}")),
+            "ct-mark mask",
+        ),
+        (
+            root.join(format!("{RULES_VERSION_RECORD_PREFIX}{RULES_VERSION}")),
+            "rules version",
+        ),
+    ] {
+        std::fs::create_dir(&record).or_else(|cause| {
+            if cause.kind() == std::io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(format!(
+                    "recording the table's {what} at {}: {cause}",
+                    record.display()
+                ))
+            }
+        })?;
+    }
     let marker = root.join(sandbox::classifier::TABLE_MARKER);
     std::fs::create_dir(&marker).or_else(|cause| {
         if cause.kind() == std::io::ErrorKind::AlreadyExists {
@@ -3081,6 +3093,71 @@ pub(crate) fn stale_carve_out_refusal(
 /// Must match `MASK_RECORD_PREFIX` in scripts/install-host-classifier.sh.
 const MASK_RECORD_PREFIX: &str = "ct-mark-mask-";
 
+/// The version of the rules the installer renders. Must match `RULES_VERSION` in
+/// scripts/install-host-classifier.sh.
+pub(crate) const RULES_VERSION: &str = "0.9";
+
+/// Must match `RULES_VERSION_RECORD_PREFIX` in scripts/install-host-classifier.sh.
+const RULES_VERSION_RECORD_PREFIX: &str = "rules-version-";
+
+/// Which rules the loaded table carries, as the records beside its marker say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstalledRules {
+    /// The table records [`RULES_VERSION`].
+    Current,
+    /// The table records another version, or none: an install from before the version was recorded.
+    OutOfDate {
+        /// The version the table records, if any.
+        recorded: Option<String>,
+    },
+    /// No table is marked loaded.
+    Absent,
+}
+
+/// Reads which rules the table under `root` carries. A marker with no ct-mark mask record is an unfinished install
+/// and reads as [`InstalledRules::Absent`], as [`table_marker_present`] reads it.
+pub fn installed_rules(root: &Path) -> InstalledRules {
+    if !table_marker_present(root) {
+        return InstalledRules::Absent;
+    }
+    let recorded = std::fs::read_dir(root).ok().and_then(|entries| {
+        entries.flatten().find_map(|entry| {
+            entry
+                .file_name()
+                .to_str()?
+                .strip_prefix(RULES_VERSION_RECORD_PREFIX)
+                .map(str::to_string)
+        })
+    });
+    if recorded.as_deref() == Some(RULES_VERSION) {
+        InstalledRules::Current
+    } else {
+        InstalledRules::OutOfDate { recorded }
+    }
+}
+
+/// Logs which rules the table under `root` carries. The daemon calls it once, at start.
+pub fn log_installed_rules(root: &Path) {
+    match installed_rules(root) {
+        InstalledRules::Current => tracing::info!(
+            root = %root.display(),
+            version = RULES_VERSION,
+            "the installed box network rules are current"
+        ),
+        InstalledRules::OutOfDate { recorded } => tracing::warn!(
+            root = %root.display(),
+            version = RULES_VERSION,
+            recorded = recorded.as_deref().unwrap_or("none"),
+            "the installed box network rules are out of date: boxes start, and a box that shares the host's \
+             address is not refused link-local and shared addresses until the rules are installed again"
+        ),
+        InstalledRules::Absent => tracing::info!(
+            root = %root.display(),
+            "no box network rules are installed"
+        ),
+    }
+}
+
 /// The source identities the ruleset tests render the installer's table with, the installer's
 /// own harness pair.
 #[cfg(test)]
@@ -3251,6 +3328,25 @@ fn run_install_with(mount: &StandinMount, flags: &[&str], nft_dir: &Path) -> std
 pub(crate) fn rendered_ruleset() -> String {
     let mount = standin_mount();
     let printed = run_step(&mount, &["--print-ruleset"], None);
+    assert!(
+        printed.status.success(),
+        "the step's print mode renders its ruleset: {}",
+        String::from_utf8_lossy(&printed.stderr),
+    );
+    String::from_utf8(printed.stdout).expect("the rendered ruleset is text")
+}
+
+/// The installer's rendered table over a stand-in tree, with the host's DNS servers read from a
+/// resolv.conf that holds `resolv_conf`.
+#[cfg(test)]
+pub(crate) fn rendered_ruleset_with_resolv_conf(resolv_conf: &str) -> String {
+    let mount = standin_mount();
+    let file = mount.mountinfo.with_file_name("resolv.conf");
+    std::fs::write(&file, resolv_conf).expect("writing the stand-in resolv.conf");
+    let printed = step_command(&mount, &["--print-ruleset"], None)
+        .env("MINIMAL_OVERRIDE_RESOLV_CONF", &file)
+        .output()
+        .expect("running the privileged step over the stand-in mount");
     assert!(
         printed.status.success(),
         "the step's print mode renders its ruleset: {}",
@@ -5702,7 +5798,13 @@ mod tests {
         }
         assert_eq!(
             refusing,
-            ["output", "proxy_lane", "deny_out", "ipv6_refuse"],
+            [
+                "output",
+                "proxy_lane",
+                "deny_out",
+                "shared_refuse",
+                "ipv6_refuse"
+            ],
             "the guest's table refuses in these chains and no other: {ruleset}"
         );
 
@@ -5715,7 +5817,7 @@ mod tests {
             "a host-address box is placed in a classifier leaf"
         );
 
-        for base in ["output", "ipv6_out"] {
+        for base in ["output", "shared_out", "ipv6_out"] {
             let rules = chain_rules(&ruleset, base);
             assert!(
                 !rules.is_empty(),
@@ -8374,6 +8476,225 @@ mod tests {
         );
     }
 
+    /// The IPv4 addresses and prefixes of one `ip daddr` match: a `{ … }` set or a single one.
+    fn daddr_matches(rule: &str) -> Vec<String> {
+        let Some(after) = rule.split("ip daddr ").nth(1) else {
+            return Vec::new();
+        };
+        if let Some(set) = after.strip_prefix("{ ") {
+            let (set, _) = set.split_once(" }").expect("the set closes");
+            set.split(", ").map(str::to_string).collect()
+        } else {
+            vec![after.split(' ').next().unwrap_or_default().to_string()]
+        }
+    }
+
+    fn v4_in(prefix: &str, address: Ipv4Addr) -> bool {
+        let (network, length) = prefix.split_once('/').unwrap_or((prefix, "32"));
+        let network: Ipv4Addr = network.parse().expect("an IPv4 prefix");
+        let length: u32 = length.parse().expect("a prefix length");
+        let mask = u32::MAX.checked_shl(32 - length).unwrap_or(0);
+        u32::from(network) & mask == u32::from(address) & mask
+    }
+
+    /// Whether the rendered table refuses a box in the boxes subtree a new connection to
+    /// `address` with protocol `l4` at port `port`, as the shared-range chains decide it.
+    fn shared_range_refuses(ruleset: &str, address: Ipv4Addr, l4: &str, port: u16) -> bool {
+        let jump = chain_rules(ruleset, "shared_out");
+        let [jump] = jump.as_slice() else {
+            panic!("the shared-range chain holds one rule: {jump:?}");
+        };
+        assert!(jump.ends_with("jump shared_refuse"), "{jump}");
+        if !daddr_matches(jump).iter().any(|range| v4_in(range, address)) {
+            return false;
+        }
+        let admits = chain_rules(ruleset, "shared_refuse")
+            .into_iter()
+            .filter(|rule| rule.ends_with(" accept") && rule.contains("ip daddr "))
+            .any(|rule| {
+                let to = daddr_matches(rule).iter().any(|net| v4_in(net, address));
+                let on_port = if rule.contains("th dport ") {
+                    rule.contains(&format!("th dport {port} "))
+                        && rule.contains("meta l4proto { tcp, udp }")
+                } else if rule.contains(" dport ") {
+                    rule.contains(&format!("{l4} dport {port} "))
+                } else {
+                    true
+                };
+                to && on_port
+            });
+        !admits
+    }
+
+    #[test]
+    fn host_address_box_never_reaches_link_local_or_shared_range() {
+        let ruleset = rendered_ruleset_with_resolv_conf("nameserver 127.0.0.53\n");
+        let boxes = format!("{}/{}", tree_root_name(), sandbox::classifier::BOXES_DIR);
+        assert_eq!(
+            chain_rules(&ruleset, "shared_out"),
+            [format!(
+                "ip daddr {{ 169.254.0.0/16, 100.64.0.0/10 }} socket cgroupv2 level {} \"{boxes}\" jump shared_refuse",
+                boxes.split('/').count()
+            )
+            .as_str()],
+            "every box in the boxes subtree meets the shared-range refusal"
+        );
+        assert!(
+            ruleset.contains(
+                "chain shared_out {\n        type filter hook output priority filter; policy accept;"
+            ),
+            "the chain is a base chain of its own, so its accepts never admit what the deny \
+             chain refuses: {ruleset}"
+        );
+        let refuse = chain_rules(&ruleset, "shared_refuse");
+        assert_eq!(
+            refuse[refuse.len() - 3..],
+            [
+                "counter name \"refused\"",
+                "limit rate 1/second burst 4 packets log prefix \"minimal-classifier: refused \" level warn",
+                "reject with icmpx admin-prohibited",
+            ],
+            "the refusal is the deny chain's: one counter, one log prefix, an active reject"
+        );
+        let box_network = crate::net::DEFAULT_SUBNET.to_string();
+        assert!(
+            chain_rules(&ruleset, "shared_refuse")
+                .contains(&format!("ip daddr {box_network} accept").as_str()),
+            "the box network the switch serves stays reachable: {ruleset}"
+        );
+        for (address, port) in [
+            ("169.254.169.254", 80),
+            ("169.254.169.254", 443),
+            ("169.254.0.1", 22),
+            ("169.254.169.253", 53),
+            ("100.100.100.100", 53),
+            ("100.65.0.1", 443),
+            ("100.127.255.254", 80),
+        ] {
+            let address: Ipv4Addr = address.parse().expect("a test address");
+            for l4 in ["tcp", "udp"] {
+                assert!(
+                    shared_range_refuses(&ruleset, address, l4, port),
+                    "{l4} to {address}:{port} is refused"
+                );
+            }
+        }
+        for address in ["100.64.0.1", "100.64.255.254"] {
+            let address: Ipv4Addr = address.parse().expect("a test address");
+            assert!(
+                !shared_range_refuses(&ruleset, address, "tcp", 443),
+                "the box network's {address} stays reachable"
+            );
+        }
+        assert!(
+            !shared_range_refuses(
+                &ruleset,
+                ANSWERER_ADDRESS,
+                "udp",
+                crate::net::answerer::ANSWERER_PORT
+            ),
+            "the answerer stays reachable"
+        );
+    }
+
+    #[test]
+    fn ipv6_metadata_addresses_are_refused() {
+        let ruleset = rendered_ruleset();
+        let ipv6_out = chain_rules(&ruleset, "ipv6_out");
+        let named = ipv6_out
+            .iter()
+            .find(|rule| rule.starts_with("ip6 daddr {"))
+            .unwrap_or_else(|| panic!("the IPv6 chain names addresses: {ipv6_out:?}"));
+        for address in ["fe80::/10", "fd00:ec2::254", "fd20:ce::254", "fd00:c1::a9fe:a9fe"] {
+            assert!(
+                named.contains(&format!(" {address},")) || named.contains(&format!(" {address} }}")),
+                "{address} is refused by name: {named}"
+            );
+        }
+        assert!(
+            named.ends_with("jump ipv6_refuse"),
+            "the named addresses meet the IPv6 refusal: {named}"
+        );
+        assert!(
+            ipv6_out
+                .iter()
+                .any(|rule| rule.starts_with("meta nfproto ipv6 oifname != \"lo\"")
+                    && rule.ends_with("jump ipv6_refuse")),
+            "every other non-loopback IPv6 connection is still refused: {ipv6_out:?}"
+        );
+    }
+
+    #[test]
+    fn host_address_box_reaches_the_hosts_dns_server() {
+        let ruleset = rendered_ruleset_with_resolv_conf(
+            "# written by the host's DHCP client\n\
+             nameserver 169.254.169.253\n\
+             nameserver 100.100.100.100\n\
+             nameserver fd00:ec2::253\n\
+             nameserver 169.254.169.253\n\
+             search example.internal\n",
+        );
+        assert!(
+            chain_rules(&ruleset, "shared_refuse").contains(
+                &"ip daddr { 169.254.169.253, 100.100.100.100 } meta l4proto { tcp, udp } th dport 53 accept"
+            ),
+            "each IPv4 server is named once, in file order: {ruleset}"
+        );
+        for server in ["169.254.169.253", "100.100.100.100"] {
+            let server: Ipv4Addr = server.parse().expect("a test address");
+            for l4 in ["tcp", "udp"] {
+                assert!(
+                    !shared_range_refuses(&ruleset, server, l4, 53),
+                    "{l4} DNS to the host's server {server} is admitted"
+                );
+            }
+            assert!(
+                shared_range_refuses(&ruleset, server, "tcp", 443),
+                "only the DNS port of {server} is admitted"
+            );
+        }
+        let metadata: Ipv4Addr = "169.254.169.254".parse().expect("a test address");
+        assert!(shared_range_refuses(&ruleset, metadata, "tcp", 80));
+
+        // A deny-all box is refused everything but the answerer before this chain is reached.
+        let output = chain_rules(&ruleset, "output");
+        assert!(
+            output[0].contains(sandbox::config::DENY_DIR) && output[0].ends_with("jump deny_out"),
+            "{output:?}"
+        );
+        assert!(
+            !chain_rules(&ruleset, "deny_out")
+                .iter()
+                .any(|rule| rule.contains("169.254.169.253") || rule.contains("100.100.100.100")),
+            "the deny chain admits none of the host's DNS servers: {ruleset}"
+        );
+    }
+
+    #[test]
+    fn host_address_box_keeps_loopback() {
+        let ruleset = rendered_ruleset_with_resolv_conf("nameserver 127.0.0.53\n");
+        for address in ["127.0.0.1", "127.0.0.53", "127.0.64.5", "127.255.255.254"] {
+            let address: Ipv4Addr = address.parse().expect("a test address");
+            for l4 in ["tcp", "udp"] {
+                assert!(
+                    !shared_range_refuses(&ruleset, address, l4, 8080),
+                    "{l4} to loopback {address} is not refused"
+                );
+            }
+        }
+        let ipv6_out = chain_rules(&ruleset, "ipv6_out");
+        assert!(
+            ipv6_out.iter().all(|rule| !rule.contains("::1")),
+            "no IPv6 rule names the loopback address: {ipv6_out:?}"
+        );
+        assert!(
+            ipv6_out
+                .iter()
+                .all(|rule| rule.contains("oifname != \"lo\"")),
+            "every IPv6 refusal leaves loopback alone: {ipv6_out:?}"
+        );
+    }
+
     #[test]
     fn host_ip_box_ipv6_egress_refused() {
         let ruleset = rendered_ruleset();
@@ -8386,7 +8707,7 @@ mod tests {
         );
         let ipv6_out = chain_rules(&ruleset, "ipv6_out");
         assert_eq!(
-            ipv6_out,
+            ipv6_out[1..],
             [format!(
                 "meta nfproto ipv6 oifname != \"lo\" socket cgroupv2 level {} \"{boxes}\" jump ipv6_refuse",
                 boxes.split('/').count()

@@ -463,6 +463,7 @@ pub async fn read_fact_and_watch_placement(
     read: impl FnOnce(),
 ) -> Option<tokio::task::JoinHandle<()>> {
     let at_reading = if in_guest { None } else { own_cgroup() };
+    crate::net::classifier::log_installed_rules(&root);
     read();
     let at_reading = at_reading?;
     *FACT_CGROUP.lock().await = Some(at_reading);
@@ -1919,5 +1920,106 @@ mod namespace_tests {
             !host_address_namespaces().by_box.contains_key(&id),
             "no record"
         );
+    }
+}
+
+#[cfg(test)]
+mod rules_version_tests {
+    use super::refused_unenforced_host_address_box;
+    use crate::net::classifier::{Cause, InstalledRules, Reading, decide_over, installed_rules};
+    use boxes::NetworkMode;
+    use sandbox::config::Verdict;
+
+    /// A stand-in cgroup2 mount with the tree's two subtrees delegated, and its mount table line.
+    fn delegated_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let scratch = tempfile::tempdir().expect("a temp dir standing in for the cgroup2 mount");
+        let mountpoint = scratch.path().join("cgroup");
+        let root = mountpoint.join("minimald.slice");
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            let subtree = root
+                .join(sandbox::classifier::BOXES_DIR)
+                .join(verdict.dir_name());
+            std::fs::create_dir_all(&subtree).expect("the step makes the subtree");
+            for file in ["cgroup.procs", "cgroup.threads", "cgroup.subtree_control"] {
+                std::fs::write(subtree.join(file), "").expect("the step delegates the subtree");
+            }
+        }
+        let mountinfo = format!(
+            "35 30 0:26 / {} rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
+            mountpoint.display()
+        );
+        (scratch, root, mountinfo)
+    }
+
+    fn launch_refusal(
+        decision: &crate::net::classifier::Decision,
+        verdict: Verdict,
+        placed: bool,
+    ) -> Option<String> {
+        refused_unenforced_host_address_box(
+            false,
+            NetworkMode::HostNet,
+            verdict,
+            placed,
+            Some(decision),
+        )
+    }
+
+    #[test]
+    fn host_address_box_starts_where_host_cannot_decide() {
+        let (_scratch, root, mountinfo) = delegated_tree();
+
+        // No table: the host cannot decide per box, and a host-address box of
+        // either verdict starts unplaced, as it did before the table existed.
+        assert_eq!(installed_rules(&root), InstalledRules::Absent);
+        let undecided = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            || panic!("a host without the table runs no probe"),
+            || unreachable!("a native host lists no table"),
+        );
+        assert_eq!(undecided.cause(), Some(Cause::StepNotInstalled));
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&undecided, verdict, false),
+                None,
+                "a host that cannot decide per box starts the {verdict:?} box"
+            );
+        }
+
+        // A table installed before the rules carried a version: it still
+        // decides per box, and every box starts as it did over it.
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        assert_eq!(
+            installed_rules(&root),
+            InstalledRules::OutOfDate { recorded: None }
+        );
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        assert!(
+            older.can_decide_per_box(),
+            "an older table decides per box: {older:?}"
+        );
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&older, verdict, true),
+                None,
+                "an older table starts the placed {verdict:?} box"
+            );
+        }
+
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        assert_eq!(installed_rules(&root), InstalledRules::Current);
     }
 }
