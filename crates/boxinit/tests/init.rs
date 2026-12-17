@@ -307,7 +307,12 @@ fn the_init_holds_nothing_of_the_process_it_was() {
         libc::waitpid(copy, std::ptr::null_mut(), 0);
     }
 
-    let init = start(&[sleep(), "30"], Some(&file), || ());
+    // A descriptor the process left open for an exec is closed all the same.
+    let init = start(&[sleep(), "30"], Some(&file), || {
+        // SAFETY: open with a NUL-terminated path.
+        let left_open = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(left_open >= 0);
+    });
     wait_for_the_init(init);
     let environment = std::fs::read(format!("/proc/{init}/environ"));
     let program = exe(init);

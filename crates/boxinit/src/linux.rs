@@ -74,6 +74,27 @@ impl AsFd for Image {
     }
 }
 
+/// The step of [`Image::fork_under_init`] that failed, with its errno.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failed {
+    /// Making the copy of the image this process runs. No process was made.
+    Image(libc::c_int),
+    /// Making the program's process. No process was made.
+    Fork(libc::c_int),
+    /// The exec of the image. The program's process ends itself.
+    Exec(libc::c_int),
+}
+
+impl Failed {
+    /// The errno of the step.
+    #[must_use]
+    pub const fn errno(self) -> libc::c_int {
+        match self {
+            Self::Image(errno) | Self::Fork(errno) | Self::Exec(errno) => errno,
+        }
+    }
+}
+
 /// Why this machine gives no init.
 #[derive(Debug)]
 pub struct Unavailable {
@@ -147,28 +168,26 @@ impl Image {
     /// Returns `Ok` in the new process, which goes on to exec the program
     /// once this one has become the init. In this process it does not
     /// return when the exec of the image succeeds. It returns `Err` in this
-    /// process, with the errno, when a step failed: the caller must then
-    /// end the process, and the new one, if it was made, ends itself.
-    ///
-    /// When the fork itself fails it returns `Ok` in this process, which
-    /// then runs the program as the first process, as with no init.
+    /// process when a step failed. After [`Failed::Exec`] the caller must
+    /// end the process, and the new one ends itself. After any other, no
+    /// process was made.
     ///
     /// `report` is where the init writes the signal that ended the program.
     /// The init is given that descriptor and no other: every other one this
-    /// process holds past the standard streams must be close-on-exec.
+    /// process holds is closed by the exec.
     ///
     /// The init runs from a copy of the image this process makes, so the
     /// process needs no descriptor from before it was made.
     ///
     /// # Errors
     ///
-    /// The errno of the step that failed.
+    /// The step that failed and its errno.
     ///
     /// # Safety
     ///
     /// Call it in a single-threaded process, such as the box's first
     /// process just before it execs its program. It is async-signal-safe.
-    pub unsafe fn fork_under_init(&self, report: Option<RawFd>) -> Result<(), libc::c_int> {
+    pub unsafe fn fork_under_init(&self, report: Option<RawFd>) -> Result<(), Failed> {
         let errno = || {
             std::io::Error::last_os_error()
                 .raw_os_error()
@@ -189,18 +208,22 @@ impl Image {
             }
             libc::sigprocmask(libc::SIG_BLOCK, &raw const blocked, &raw mut previous);
         }
-        let image = sealed().map_err(|(_, errno)| errno)?;
+        let image = sealed().map_err(|(_, errno)| Failed::Image(errno))?;
         // The new process waits on this pipe for the exec below: the write
         // end closes with it.
         let mut ends = [0; 2];
         // SAFETY: pipe2 writes two descriptors into the array.
         if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
-            return Err(errno());
+            let failed = Failed::Image(errno());
+            // SAFETY: closing the descriptor made above.
+            unsafe { libc::close(image) };
+            return Err(failed);
         }
         let [waits, closes] = ends;
         // SAFETY: the caller is single-threaded.
         let program = unsafe { libc::fork() };
         if program <= 0 {
+            let failed = Failed::Fork(errno());
             // SAFETY: closing and reading this process's own descriptors,
             // restoring the mask saved above, and ending the process.
             unsafe {
@@ -222,7 +245,7 @@ impl Image {
                 libc::close(waits);
                 libc::sigprocmask(libc::SIG_SETMASK, &raw const previous, std::ptr::null_mut());
             }
-            return Ok(());
+            return if program == 0 { Ok(()) } else { Err(failed) };
         }
         // The init reads no input and writes no output. Its copies of the
         // standard streams would keep the program's pipes open after the
@@ -235,6 +258,14 @@ impl Image {
             for stream in 0..=2 {
                 libc::fcntl(stream, libc::F_SETFD, libc::FD_CLOEXEC);
             }
+            // Whatever else the caller left open closes with the exec too.
+            // A kernel older than the flag leaves that to the caller.
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            );
             if let Some(report) = report {
                 libc::fcntl(report, libc::F_SETFD, 0);
             }
@@ -248,7 +279,7 @@ impl Image {
             let byte = 1u8;
             libc::write(closes, (&raw const byte).cast(), 1);
         }
-        Err(failed)
+        Err(Failed::Exec(failed))
     }
 }
 
