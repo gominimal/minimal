@@ -1227,6 +1227,26 @@ pub(crate) fn add_session_refusal(packages: &[String]) -> String {
     )
 }
 
+/// `min add --session` typed from the refusing release on. It is a usage error, so the run ends
+/// with exit 2 (`main.rs`), as `min add --session` inside a box does.
+#[derive(Debug)]
+pub struct AddSessionRefusal {
+    /// The refusal, with the `min add --box` command to run.
+    pub message: String,
+}
+
+impl AddSessionRefusal {
+    pub const EXIT_CODE: u8 = 2;
+}
+
+impl std::fmt::Display for AddSessionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AddSessionRefusal {}
+
 /// What a typed `min add --session` does at `release`: the hint line to print before the add
 /// inside the grace window, or the refusal from the refusing release on.
 pub(crate) fn add_session_flag_at(packages: &[String], release: &str) -> Result<String, String> {
@@ -1268,7 +1288,9 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
             Ok(hint) => eprintln!("{hint}"),
             Err(refusal) => {
                 tracing::info!(spelling = "--session", "refused the old min add flag");
-                return Err(mctx::Error::Other(anyhow::anyhow!(refusal)));
+                return Err(mctx::Error::Other(anyhow::Error::new(AddSessionRefusal {
+                    message: refusal,
+                })));
             }
         }
     }

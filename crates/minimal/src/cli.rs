@@ -2405,7 +2405,13 @@ pub struct GlobalArgs {
     )]
     pub config_dir: Option<PathBuf>,
     /// One of: local, local-minvmd
-    #[arg(long, global = true, value_name = "NAME", hide_possible_values = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        hide_possible_values = true,
+        value_parser = provider_value_parser()
+    )]
     pub provider: Option<Provider>,
     /// Use this named minvmd VM
     #[arg(long, global = true, value_name = "NAME")]
@@ -2652,7 +2658,8 @@ pub enum Provider {
     /// /dev/kvm opens).
     LocalMinvmd,
     /// The old name of `local`.
-    // Read as `local` with a hint on stderr after the command ends, and refused from 0.9.0.
+    // Read as `local` with a hint on stderr after the command ends. From 0.9.0 the `--provider`
+    // parser refuses it.
     #[value(hide = true)]
     LocalMinimald,
 }
@@ -2739,6 +2746,21 @@ pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
          internationalized name in its punycode xn-- form."
             .to_owned(),
     )
+}
+
+/// The parser of `--provider`. It keeps the names that `Provider` offers, and from the refusing
+/// release on it refuses `local-minimald` as a usage error that names `local`, whatever command
+/// follows the flag.
+pub(crate) fn provider_value_parser() -> impl clap::builder::TypedValueParser<Value = Provider> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::EnumValueParser::<Provider>::new().try_map(|provider| {
+        crate::hosts::refuse_old_provider(
+            provider,
+            crate::hosts::ProviderSource::Flag,
+            mfile::legacy::this_release(),
+        )
+        .map_err(|error| error.to_string())
+    })
 }
 
 /// Parses the `--network <none|host_ip|own_ip>` value at the release this build reports.

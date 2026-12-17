@@ -2376,9 +2376,11 @@ fn provider_local_minvmd_selects_the_vm_backend() {
 
 #[test]
 fn provider_local_minimald_is_the_host_backend() {
-    use clap::Parser as _;
-    let cli = Cli::try_parse_from(["min", "--provider", "local-minimald", "ls"]).unwrap();
-    assert!(!cli.global_args.use_minvmd());
+    let global = GlobalArgs {
+        provider: Some(Provider::LocalMinimald),
+        ..GlobalArgs::default()
+    };
+    assert!(!global.use_minvmd());
 }
 
 #[test]
@@ -9912,8 +9914,22 @@ fn local_provider_and_host_names() {
 fn local_minimald_is_refused_from_0_9() {
     use clap::Parser as _;
     use cmd::hosts::{ProviderSource, refuse_old_provider};
-    let cli = Cli::try_parse_from(["min", "--provider", "local-minimald", "ls"]).unwrap();
-    let provider = cli.global_args.provider.expect("the flag names a provider");
+    // The flag is parsed before any command runs, so a command that reads no provider is
+    // refused too.
+    let parsed = Cli::try_parse_from(["min", "--provider", "local-minimald", "doctor"]);
+    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+        let err = parsed.err().expect("the old name is refused");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string()
+                .contains("local-minimald is now called local. Use --provider local."),
+            "{err}"
+        );
+    } else {
+        assert!(parsed.is_ok());
+    }
+    let provider = Provider::LocalMinimald;
     let path = std::path::Path::new("/c/config.toml");
     for (source, refusal) in [
         (
@@ -9952,11 +9968,14 @@ fn local_minimald_is_refused_from_0_9() {
 fn local_minimald_alias_reads_as_local() {
     use clap::Parser as _;
     use clap::ValueEnum as _;
-    let mut cli = Cli::try_parse_from(["min", "--provider", "local-minimald", "ls"]).unwrap();
-    let hint = cmd::hosts::read_provider_alias(&mut cli.global_args);
+    let mut global = GlobalArgs {
+        provider: Some(Provider::LocalMinimald),
+        ..GlobalArgs::default()
+    };
+    let hint = cmd::hosts::read_provider_alias(&mut global);
     assert_eq!(hint, Some("local-minimald is now called local."));
-    assert_eq!(cli.global_args.provider, Some(Provider::Local));
-    assert!(!cli.global_args.use_minvmd());
+    assert_eq!(global.provider, Some(Provider::Local));
+    assert!(!global.use_minvmd());
 
     for provider in ["local", "local-minvmd"] {
         let mut cli = Cli::try_parse_from(["min", "--provider", provider, "ls"]).unwrap();

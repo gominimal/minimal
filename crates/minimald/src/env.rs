@@ -4966,7 +4966,8 @@ exit $rc
     }
 
     /// From release 0.9.0, `min add --session` in a box prints the
-    /// `min add --box` command to run, exits 1 and makes no request.
+    /// `min add --box` command to run, exits 2 as a usage error does on
+    /// the host, and makes no request.
     #[test]
     fn in_box_add_session_flag_is_refused_from_0_9() {
         assert!(MIN_SCRIPT.contains(REFUSES_OLD_SPELLINGS_LINE));
@@ -4986,7 +4987,7 @@ exit $rc
         ) else {
             return;
         };
-        assert_eq!(code, 1, "{stdout} {stderr}");
+        assert_eq!(code, 2, "{stdout} {stderr}");
         assert_eq!(
             stderr,
             "min add --session is now --box. Run min add --box jq ripgrep\n"

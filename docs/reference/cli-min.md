@@ -158,9 +158,9 @@ line. That line says `min` used the VM because `/dev/kvm` can run VMs for you, a
 ## Old spellings
 
 Release 0.8 reads each of these old spellings as the one to use, and prints
-a hint that names the change. Release 0.9.0 and later refuse each one. The
-refusal names the old spelling and the one to use, and the command does
-nothing else.
+a hint that names the change. Release 0.9.0 and later refuse each one with
+exit code 2. The refusal names the old spelling and the one to use, and the
+command does nothing else.
 
 | Old spelling | Use instead |
 |---|---|
@@ -171,7 +171,8 @@ nothing else.
 
 For example, `min add --session jq` prints
 `min add --session is now --box. Run min add --box jq` and changes nothing.
-The same release refuses the old provider name in `--provider`,
+The same release refuses the old provider name in `--provider` before any
+command runs, and in
 `MIN_PROVIDER` and `config.toml`, which
 [Old command names](../concepts/domain-model.md#old-command-names) names. The old spellings
 in `minimal.toml` are in

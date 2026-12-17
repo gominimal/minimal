@@ -676,7 +676,7 @@ min_add() {
         --session)
             if [[ "$__min_refuses_old_spellings" == 1 ]]; then
                 echo "min add --session is now --box. Run min add --box $*" >&2
-                return 1
+                return 2
             fi
             echo "min add --session is now --box. min add --box $* does the same. 0.9 removes --session." >&2
             prefix="add-session"
