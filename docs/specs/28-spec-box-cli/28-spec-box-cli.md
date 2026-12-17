@@ -626,6 +626,14 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal the_create_reads_the_terminal_and_lifetime_of_the_spec
     <!-- ubiquitous; architecture.md Box Types: a Box Type is a named bundle of defaults and constraints. A box with no terminal prints the notes of its creation, since no box shell paints over them, keeps a yes at the credential question as a rule (BEP-108), and holds no name on the VM host. A box with no terminal whose lifetime is `until_complete` is removed when its creation fails after the box exists, since no entrypoint starts in it -->
+  - IF, after a command checked a declared entry and before the box is created, `minimal.toml` stops declaring that entry or gives it another `pty_enabled` or `lifetime`, THEN THE SYSTEM SHALL fail and create nothing. The refusal SHALL name the entry and say that it changed.
+    tier:   T0
+    verify: cargo nextest run -p minimal an_entry_that_changed_after_its_check_is_refused
+    <!-- unwanted; the checks of a run and of a start hold only for the settings they read. A run of an entry that becomes `until_stopped` would leave a box that nothing ends, and a removed entry would give the box the settings of another one. The rule compares settings, so it holds for every command -->
+  - IF an entry with a terminal declares `args` with no `default` THEN THE SYSTEM SHALL refuse its start with exit 3, say that a start passes no arguments, and name the `default` to set.
+    tier:   T0
+    verify: cargo nextest run -p minimal a_start_refuses_an_entry_whose_run_command_does_not_resolve
+    <!-- unwanted; no command passes arguments to an entry with a terminal, so a usage line would name a command that does not work -->
   - WHEN `min task run <entry>` or `min box run <entry>` creates a box whose expansion takes `env_vars` from a layer other than the entry's own table THE SYSTEM SHALL resolve and gate those variables as a start does. IF one of them inherits its value and the invoking shell does not set it, THEN THE SYSTEM SHALL fail the run and name the variable. IF the user policy decides nothing for one of them and the run cannot ask, THEN THE SYSTEM SHALL fail the run and print the rule that allows it.
     tier:   T0
     verify: cargo nextest run -p minimal a_run_resolves_and_gates_the_variables_of_its_defaults

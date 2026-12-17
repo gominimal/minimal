@@ -364,7 +364,8 @@ refuses the creation with exit code 2.
 
 In two cases `min` leaves a credential out instead of refusing. The box
 starts without it and keeps the service's hosts. In the first case, the
-creation of a box with no terminal, such as a task run's, cannot ask. The
+box has no terminal, as a task run's box has none, and `min` cannot ask,
+because `min` itself has no terminal or runs with `--no-input`. The
 tables decide `ask` for a credential that only a
 service gives, through `network.uses` or a selected loadout. The command prints
 a note that says why. When no rule speaks and a rule can name the project,
