@@ -335,8 +335,8 @@ fn egress_with_services(network: &toml::Table, mode: boxes::NetworkMode) -> Opti
 }
 
 /// Whether the task's `egress` table gives the rules `ours`. Each list is
-/// compared as a set. A table with a key that is not an egress list is equal
-/// to nothing.
+/// compared as a set, and a subnet without its host bits. A table with a key
+/// that is not an egress list is equal to nothing.
 fn same_egress(declared: Option<&toml::Value>, ours: Option<&boxes::EgressPolicy>) -> bool {
     const LISTS: [&str; 4] = [
         "allow_subnets",
@@ -359,10 +359,18 @@ fn same_egress(declared: Option<&toml::Value>, ours: Option<&boxes::EgressPolicy
     fn set<T: ToString>(list: Option<&Vec<T>>) -> Option<BTreeSet<String>> {
         list.map(|items| items.iter().map(ToString::to_string).collect())
     }
-    set(theirs.allow_subnets.as_ref()) == set(ours.allow_subnets.as_ref())
+    let subnets = |list: Option<&Vec<String>>| -> Option<BTreeSet<String>> {
+        list.map(|items| {
+            items
+                .iter()
+                .map(|item| boxes::normalized_cidr(item).unwrap_or_else(|| item.clone()))
+                .collect()
+        })
+    };
+    subnets(theirs.allow_subnets.as_ref()) == subnets(ours.allow_subnets.as_ref())
         && set(theirs.allow_dns_hosts.as_ref()) == set(ours.allow_dns_hosts.as_ref())
         && set(theirs.allow_protocols.as_ref()) == set(ours.allow_protocols.as_ref())
-        && set(theirs.deny_subnets.as_ref()) == set(ours.deny_subnets.as_ref())
+        && subnets(theirs.deny_subnets.as_ref()) == subnets(ours.deny_subnets.as_ref())
 }
 
 /// Whether the box's stored spec holds `declared` under the same key.
@@ -486,6 +494,28 @@ mod tests {
             ..own_ip(None)
         };
         assert_eq!(check(file, &open, &grant), None);
+    }
+
+    // The box's create masks the host bits of a subnet, and the task's file
+    // keeps them.
+    #[test]
+    fn a_task_whose_subnets_have_host_bits_runs_in_the_box() {
+        let file = r#"
+            [tasks.check]
+            exec = "true"
+            network = { egress = { allow_subnets = ["10.1.2.3/8"], deny_subnets = ["10.9.9.9/16"] } }
+        "#;
+        let mut network = own_ip(None);
+        let mut rules = boxes::EgressPolicy {
+            allow_subnets: Some(vec!["10.0.0.0/8".to_owned()]),
+            deny_subnets: Some(vec!["10.9.0.0/16".to_owned()]),
+            ..boxes::EgressPolicy::default()
+        };
+        network.policy = boxes::BoxPolicy::new(Some(rules.clone()), None);
+        assert_eq!(check(file, &network, ""), None);
+        rules.deny_subnets = Some(vec!["10.8.0.0/16".to_owned()]);
+        network.policy = boxes::BoxPolicy::new(Some(rules), None);
+        assert!(check(file, &network, "").is_some_and(|text| text.contains("`network.egress`")));
     }
 
     #[test]
