@@ -198,14 +198,12 @@ enum Decision {
     Spawn,
 }
 
-/// `Lifecycle` is `#[non_exhaustive]`, so any future state is treated as "spawn".
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn classify(lifecycle: Lifecycle) -> Decision {
     match lifecycle {
         Lifecycle::Running | Lifecycle::Starting => Decision::AlreadyRunning,
         Lifecycle::Stopping => Decision::WaitForStopping,
         Lifecycle::Stopped | Lifecycle::NotProvisioned => Decision::Spawn,
-        _ => Decision::Spawn,
     }
 }
 

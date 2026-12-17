@@ -44,6 +44,7 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 - `boxes`: box types shared by `min` and `minimald`.
 - `minimal-client`: the SSH client that `min` uses to reach `minimald`.
 - `minimald-rpc`: the wire contract between `min` and `minimald`.
+- `vmhost`: a VM's saved state, its locks and its lifecycle states, which `min` and `minvmd` both read.
 
 ## Facade
 
