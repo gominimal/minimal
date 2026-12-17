@@ -116,7 +116,11 @@ fn invalid_text(path: &Path, problems: &[Problem]) -> String {
                 path.display(),
                 one.text
             ),
-            None => format!("the user policy {} has an error: {}", path.display(), one.text),
+            None => format!(
+                "the user policy {} has an error: {}",
+                path.display(),
+                one.text
+            ),
         },
         _ => {
             let mut text = format!(
@@ -220,7 +224,10 @@ fn problem(text: &str, diagnostic: &dyn Diagnostic, message: String) -> Problem 
 
 fn line_of(text: &str, offset: usize) -> usize {
     let end = offset.min(text.len());
-    1 + text.as_bytes()[..end].iter().filter(|&&b| b == b'\n').count()
+    1 + text.as_bytes()[..end]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
 }
 
 /// A problem for each rule whose `@effect` value is not in [`EFFECTS`].
@@ -229,7 +236,11 @@ fn unknown_effects(text: &str, policies: &PolicySet) -> Vec<Problem> {
     let ids: HashSet<String> = policies
         .policies()
         .map(|policy| policy.id().to_string())
-        .chain(policies.templates().map(|template| template.id().to_string()))
+        .chain(
+            policies
+                .templates()
+                .map(|template| template.id().to_string()),
+        )
         .collect();
     let mut problems = Vec::new();
     for id in ids {
@@ -406,14 +417,14 @@ mod tests {
         );
 
         // An action the schema does not declare.
-        let (_, problems, _) = invalid(
-            "\n\npermit(principal, action == Action::\"readHostFiles\", resource);\n",
-        );
+        let (_, problems, _) =
+            invalid("\n\npermit(principal, action == Action::\"readHostFiles\", resource);\n");
         assert_eq!(problems[0].line, Some(3), "{problems:?}");
         assert!(problems[0].text.contains("readHostFiles"), "{problems:?}");
 
         // Text that does not parse.
-        let (_, problems, message) = invalid("permit(principal, action, resource)\nwhen { true ;\n");
+        let (_, problems, message) =
+            invalid("permit(principal, action, resource)\nwhen { true ;\n");
         assert_eq!(problems[0].line, Some(2), "{problems:?}");
         assert!(message.contains("line 2: "), "{message}");
     }
@@ -439,7 +450,10 @@ mod tests {
             let entity = kind.entity(id);
             assert_eq!(entity.uid().type_name().to_string(), kind.type_name());
             assert_eq!(entity.uid().id().unescaped(), id);
-            let attribute = entity.attr(kind.attribute()).expect("set").expect("a value");
+            let attribute = entity
+                .attr(kind.attribute())
+                .expect("set")
+                .expect("a value");
             assert_eq!(
                 attribute,
                 cedar_policy::EvalResult::String(id.to_string()),
