@@ -836,6 +836,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald an_in_box_task_with_an_attachment_or_a_secret_is_refused
     verify: cargo nextest run -p minimald a_task_with_an_attachment_or_a_secret_is_refused
     verify: cargo nextest run -p minimald a_task_with_another_state_key_is_refused
+    verify: cargo nextest run -p minimald a_task_whose_type_sets_another_state_key_is_refused
     verify: cargo nextest run -p minimald a_task_that_opts_out_of_kept_state_is_refused_in_a_box_that_keeps_it
     <!-- unwanted; the stored spec carries no task's attachments, so every attachment entry is refused, under `~/` or not. A box with no stored spec holds no secret -->
   - IF the expansion of a run's entry gives it a `lifetime` other than `until_complete` THEN THE SYSTEM SHALL refuse the run with exit 2 before it creates a box. The refusal SHALL name the entry, its lifetime and the table of `minimal.toml` that sets it. WHERE no type of the entry's chain fixes `pty_enabled`, it SHALL name the change that lets `min box start <entry>` start the entry, which runs the command on the box's terminal: setting `pty_enabled = true` in the entry's own table. It SHALL offer only a change to `minimal.toml` that clears the refusal.

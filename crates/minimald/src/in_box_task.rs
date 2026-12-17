@@ -93,7 +93,9 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<Declared>, Stri
 ///
 /// `declared` is the task's settings ([`Declared::settings`]), `attachment` and
 /// `state_key` are the task's own, and `packages` names each package the task
-/// lists that the box does not hold. The rules, in the order checked:
+/// lists that the box does not hold. `state_key` is read only with no
+/// `declared`, which holds the key that the task's type gives it as well. The
+/// rules, in the order checked:
 ///
 /// - Packages: the box has every package the task lists and its runtime
 ///   dependencies, as the builds the project now defines.
@@ -194,6 +196,10 @@ pub(crate) fn refusal(
         .spec
         .and_then(|spec| spec.state_key.as_deref())
         .filter(|key| !key.is_empty());
+    let state_key = match declared {
+        Some(spec) => spec.get("state_key").and_then(toml::Value::as_str),
+        None => state_key,
+    };
     match state_key {
         Some("") if box_state_key.is_some() => Some(refused(
             task,
@@ -724,6 +730,27 @@ mod tests {
         );
     }
 
+    // A task takes the `state_key` that the defaults of its type set.
+    #[test]
+    fn a_task_whose_type_sets_another_state_key_is_refused() {
+        let file = r#"
+            [box_types.ci]
+            extends = "task"
+            [defaults.ci]
+            state_key = "cache"
+            [boxes.check]
+            type = "ci"
+            exec = "true"
+        "#;
+        assert_eq!(
+            check(file, &own_ip(None), ""),
+            Some(format!(
+                "Cannot run check in this box: its `state_key` is `cache`, and this box keeps \
+                 its `/state` under another key. {HOST}"
+            ))
+        );
+    }
+
     // An empty `state_key` opts the task out of a kept `/state`. A box that
     // keeps its `/state` under a key does not give a temporary one.
     #[test]
@@ -734,11 +761,15 @@ mod tests {
             .task("check")
             .expect("the task is declared");
         assert_eq!(task.state_key.as_deref(), Some(""));
+        let settings = declared(file.as_bytes(), "check")
+            .expect("the entry expands")
+            .expect("the task is declared")
+            .settings;
         let network = own_ip(None);
-        let refusal_in = |spec: &mfile::spec::BoxSpec| {
+        let refusal_of = |declared: Option<&toml::Table>, spec: &mfile::spec::BoxSpec| {
             refusal(
                 "check",
-                None,
+                declared,
                 &task.attachment,
                 task.state_key.as_deref(),
                 &Packages::default(),
@@ -749,15 +780,17 @@ mod tests {
                 },
             )
         };
-        let mut spec = spec_of(network.clone(), "");
-        assert_eq!(refusal_in(&spec), None);
-        spec.state_key = Some("shared".to_owned());
-        assert_eq!(
-            refusal_in(&spec),
-            Some(format!(
-                "Cannot run check in this box: its `state_key` is empty, which asks for a \
-                 temporary `/state`, and this box keeps its `/state` under a key. {HOST}"
-            ))
-        );
+        for declared in [None, Some(&settings)] {
+            let mut spec = spec_of(network.clone(), "");
+            assert_eq!(refusal_of(declared, &spec), None);
+            spec.state_key = Some("shared".to_owned());
+            assert_eq!(
+                refusal_of(declared, &spec),
+                Some(format!(
+                    "Cannot run check in this box: its `state_key` is empty, which asks for a \
+                     temporary `/state`, and this box keeps its `/state` under a key. {HOST}"
+                ))
+            );
+        }
     }
 }
