@@ -13514,6 +13514,58 @@ fn attached_terminal_says_the_box_ran_past_its_timeout() {
     }
 }
 
+#[test]
+fn timed_out_box_reads_the_same_everywhere() {
+    let target = ending_target("local0");
+    let mut entry = ending_entry("exited");
+    entry.reason = Some("timeout".to_owned());
+    entry.exit_code = Some(124);
+    let after = BoxAfterAttach::Listed(entry.clone());
+
+    let ending = box_attach_ending(
+        &target,
+        ENTRYPOINT_ENDED_ATTACH,
+        &after,
+        BoxRestart::NotRestarted,
+    )
+    .expect("the terminal: an attach its timeout ended has an ending");
+    let notice = ending.notice.as_deref().unwrap_or_default();
+    assert!(
+        notice.starts_with("web ran past its timeout and ended. Its files are kept.\n"),
+        "the terminal: {notice:?}"
+    );
+    assert!(
+        notice.contains("min box attach web"),
+        "the terminal names the command that starts the box again: {notice:?}"
+    );
+    assert_eq!(ending.code, 0, "the exit code of min box attach");
+    assert_eq!(
+        crate::cmd::attach_ended_outcome(&ending, &after),
+        "timed out",
+        "the attach log line"
+    );
+
+    let listed = vec![cmd::ListedBox {
+        provider: LOCAL_PROVIDER.to_owned(),
+        host: "local0".to_owned(),
+        record: entry,
+    }];
+    let mut table = Vec::new();
+    cmd::render_box_list(&mut table, &listed, false, cmd::BoxListView::Wide, None).unwrap();
+    let table = String::from_utf8(table).unwrap();
+    let row = table
+        .lines()
+        .find(|line| line.contains("web"))
+        .unwrap_or_else(|| panic!("the listing has no row for web:\n{table}"));
+    assert!(row.contains("  exited (timeout)  "), "the listing: {row}");
+    let mut json = Vec::new();
+    cmd::render_box_list_json(&mut json, &listed).unwrap();
+    let json: serde_json_lenient::Value = serde_json_lenient::from_slice(&json).unwrap();
+    assert_eq!(json[0]["state"], "exited", "the listing as JSON: {json}");
+    assert_eq!(json[0]["reason"], "timeout", "the listing as JSON: {json}");
+    assert_eq!(json[0]["exit_code"], 124, "the listing as JSON: {json}");
+}
+
 #[tokio::test]
 async fn attach_ended_from_other_side_notice_exit254() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
