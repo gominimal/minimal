@@ -1623,6 +1623,10 @@ pub(crate) fn plan_start_with(
     if !start.detach && !has_terminal {
         return Err(StartNeedsTerminal::new(&entry.name).into());
     }
+    let entry_io = bytes
+        .filter(|_| !entry.implicit)
+        .map(|bytes| picked_spec_io(bytes, &entry))
+        .transpose()?;
     let mut args = ActivateArgs::unflagged();
     args.name.clone_from(&start.name);
     args.attach = !start.detach;
@@ -1643,7 +1647,7 @@ pub(crate) fn plan_start_with(
         options: ActivationOptions {
             offer_scaffold: false,
             entry: Some(entry.name.clone()),
-            entry_declared: !entry.implicit,
+            entry_io,
             box_name: start.name.clone(),
             quic443: other.quic443,
             vpn_network_names: other.vpn_network_names.clone(),
@@ -2087,9 +2091,9 @@ pub struct ActivationOptions {
     pub offer_scaffold: bool,
     /// The session entry the box is created from, when it is not `default`.
     pub entry: Option<String>,
-    /// Whether `entry` was read from a `minimal.toml`. It is false for the
-    /// implicit `default` entry.
-    pub entry_declared: bool,
+    /// The settings that `entry` had in the `minimal.toml` the caller
+    /// checked it from. `None` for the implicit `default` entry.
+    pub entry_io: Option<SpecIo>,
     /// The `[box] name` of the box's spec.
     pub box_name: Option<String>,
     /// The `--quic443` of a start. `min session activate` does
@@ -5791,9 +5795,11 @@ pub(crate) fn plain_entry_box_spec(
 /// steps: whether the box has a terminal (`io.pty_enabled`) and its
 /// `box.lifetime`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SpecIo {
-    pub(crate) pty_enabled: bool,
-    pub(crate) lifetime: mfile::spec::Lifetime,
+pub struct SpecIo {
+    /// Whether the box has a terminal.
+    pub pty_enabled: bool,
+    /// When the box ends.
+    pub lifetime: mfile::spec::Lifetime,
 }
 
 impl SpecIo {
@@ -5842,11 +5848,24 @@ pub(crate) fn entry_spec_io(
         Some(found) => found.clone(),
         None => pick_session_entry(&bytes, &entries)?,
     };
-    let facts = crate::loadouts::entry_verb_facts(Some(&bytes), &picked)
+    picked_spec_io(&bytes, &picked)
+}
+
+/// The [`SpecIo`] that `entry` gets from its layers in `bytes`, the
+/// project's `minimal.toml`.
+///
+/// # Errors
+///
+/// An invalid `minimal.toml` (exit 3).
+pub(crate) fn picked_spec_io(
+    bytes: &[u8],
+    entry: &mfile::entry::BoxEntry,
+) -> anyhow::Result<SpecIo> {
+    let facts = crate::loadouts::entry_verb_facts(Some(bytes), entry)
         .map_err(|error| ProjectFileInvalid { error })?;
     Ok(SpecIo {
         // A box with no run command runs its login shell on a terminal.
-        pty_enabled: !picked.sets_run_command() || facts.attributes.pty_enabled == Some(true),
+        pty_enabled: !entry.sets_run_command() || facts.attributes.pty_enabled == Some(true),
         lifetime: facts.attributes.lifetime,
     })
 }
@@ -6152,9 +6171,11 @@ pub(crate) struct BoxEntryCreate<'a> {
     pub(crate) project_root: &'a camino::Utf8Path,
     /// The entry. `None` applies the session entry pick.
     pub(crate) entry: Option<&'a str>,
-    /// Whether the caller read the entry from a `minimal.toml`. Such an
-    /// entry never falls back to the implicit `default` entry.
-    pub(crate) entry_declared: bool,
+    /// The settings that the entry had in the `minimal.toml` the caller
+    /// checked it from. Such an entry never falls back to another one, and
+    /// the create refuses a spec with other settings. `None` for an entry
+    /// the file does not declare.
+    pub(crate) entry_io: Option<SpecIo>,
     /// The arguments typed after the entry's name, for its run command.
     pub(crate) entry_args: &'a [String],
     /// The spec's `[box] name`.
@@ -6216,15 +6237,8 @@ pub(crate) fn put_box_entry(
         create.selected,
         create.entry_args,
     )?;
-    // Checked after the spec is built, so a file that went away during the
-    // build is seen. The implicit entry has the name `default`, so the name
-    // cannot tell it from a declared one.
-    if create.entry_declared && project_file_bytes(create.dir)?.is_none() {
-        return Err(crate::task::ProjectFileNotFound {
-            dir: create.dir.as_std_path().to_path_buf(),
-            message: crate::task::project_file_not_found_message(create.dir),
-        }
-        .into());
+    if let Some(checked) = create.entry_io {
+        refuse_changed_entry(request, create.dir, create.entry, checked)?;
     }
     if let Some(hooks) = spec_hooks {
         put_spec_hooks(request, hooks)?;
@@ -6235,6 +6249,44 @@ pub(crate) fn put_box_entry(
         "put the entry's spec on the create request"
     );
     Ok(())
+}
+
+/// Refuses the create of the declared `entry` whose `minimal.toml` changed
+/// after the caller checked it: the file is gone, it no longer declares the
+/// entry, or the spec on `request` has settings other than `checked`.
+/// Called after the spec is built, so a change during the build is seen.
+///
+/// # Errors
+///
+/// That refusal, and an invalid `minimal.toml` (exit 3).
+fn refuse_changed_entry(
+    request: &minimald_rpc::CreateSessionRequest,
+    dir: &camino::Utf8Path,
+    entry: Option<&str>,
+    checked: SpecIo,
+) -> anyhow::Result<()> {
+    let Some(bytes) = project_file_bytes(dir)? else {
+        return Err(crate::task::ProjectFileNotFound {
+            dir: dir.as_std_path().to_path_buf(),
+            message: crate::task::project_file_not_found_message(dir),
+        }
+        .into());
+    };
+    // The implicit entry has the name `default`, so the name on the spec
+    // cannot tell it from a declared one.
+    let declared = mfile::entry::read_entries(&bytes)
+        .map_err(|error| ProjectFileInvalid { error })?
+        .iter()
+        .any(|found| entry == Some(found.name.as_str()));
+    if declared && request_spec_io(request)? == checked {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Cannot create the box: the entry {entry} in {file} changed while the box was being \
+         created. No box was created. Run the command again.",
+        entry = printable(entry.unwrap_or(mfile::entry::DEFAULT_ENTRY_NAME)),
+        file = mfile::MFILE_NAME,
+    )
 }
 
 /// The project root to record for an activation from `dir`. Tarball sync already resolved it as
@@ -8078,7 +8130,7 @@ pub(crate) async fn activate_box(
                         dir: &utf8_path,
                         project_root: &project_root,
                         entry: options.entry.as_deref(),
-                        entry_declared: options.entry_declared,
+                        entry_io: options.entry_io,
                         box_name: options.box_name.as_deref(),
                         selected: &selected,
                         global: Some(global),
@@ -9084,7 +9136,7 @@ mod tests {
     }
 
     /// [`entry_request`] with `selected` loadouts, for an entry that the
-    /// caller read from a `minimal.toml` when `entry_declared`.
+    /// caller checked from a `minimal.toml` when `entry_declared`.
     fn entry_request_with(
         root: &camino::Utf8Path,
         entry: &str,
@@ -9101,6 +9153,9 @@ mod tests {
             boxes::BoxPolicy::default(),
         );
         let mut contribution = boxes::wire::request::WireContribution::default();
+        let entry_io = entry_declared
+            .then(|| entry_spec_io(root, Some(entry)))
+            .transpose()?;
         put_box_entry(
             &mut request,
             &mut contribution,
@@ -9108,7 +9163,7 @@ mod tests {
                 dir: root,
                 project_root: root,
                 entry: Some(entry),
-                entry_declared,
+                entry_io,
                 entry_args: &[],
                 box_name: None,
                 selected,
@@ -9304,6 +9359,70 @@ mod tests {
         }
     }
 
+    /// A create sends the settings its command checked. An entry that the
+    /// file no longer declares, or declares with another terminal or
+    /// lifetime, is refused, and no other entry takes its place.
+    #[test]
+    fn an_entry_that_changed_after_its_check_is_refused() {
+        const FILE: &str = "[sessions.dev]\n\n[tasks.build]\nexec = [\"make\"]\n";
+        let dir = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let write = |text: &str| std::fs::write(root.join(mfile::MFILE_NAME), text).unwrap();
+        let create = |entry: &str, checked: SpecIo| {
+            let mut request = minimald_rpc::CreateSessionRequest::new(
+                String::new(),
+                paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+                boxes::NetworkMode::HostNet,
+                boxes::BoxPolicy::default(),
+            );
+            put_box_entry(
+                &mut request,
+                &mut boxes::wire::request::WireContribution::default(),
+                &BoxEntryCreate {
+                    dir: root,
+                    project_root: root,
+                    entry: Some(entry),
+                    entry_io: Some(checked),
+                    entry_args: &[],
+                    box_name: None,
+                    selected: &SelectedLoadouts::default(),
+                    global: None,
+                },
+            )
+        };
+        write(FILE);
+        let build = entry_spec_io(root, Some("build")).unwrap();
+        let dev = entry_spec_io(root, Some("dev")).unwrap();
+        create("build", build).expect("an unchanged task entry");
+        create("dev", dev).expect("an unchanged session entry");
+
+        for (entry, checked, text) in [
+            ("build", build, "[sessions.dev]\n"),
+            (
+                "build",
+                build,
+                "[tasks.build]\nexec = [\"make\"]\nlifetime = \"until_stopped\"\n",
+            ),
+            (
+                "build",
+                build,
+                "[boxes.build]\nexec = [\"make\"]\npty_enabled = true\n",
+            ),
+            ("dev", dev, "[boxes.dev]\nexec = [\"make\"]\n"),
+        ] {
+            write(text);
+            let error = create(entry, checked).expect_err(text);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Cannot create the box: the entry {entry} in minimal.toml changed while the \
+                     box was being created. No box was created. Run the command again."
+                ),
+                "{text}"
+            );
+        }
+    }
+
     /// The stored command of a task is the one its run checked: its strings
     /// read the task's `packages` and the file's `[args]`.
     #[test]
@@ -9488,7 +9607,7 @@ mod tests {
                 dir: root,
                 project_root: root,
                 entry: None,
-                entry_declared: false,
+                entry_io: None,
                 box_name: None,
                 selected: &SelectedLoadouts::default(),
                 global: None,

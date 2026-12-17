@@ -719,7 +719,11 @@ impl RunEntry {
             options: crate::ActivationOptions {
                 offer_scaffold: false,
                 entry: Some(self.entry.clone()),
-                entry_declared: true,
+                // The settings `refuse_run_entry_verb` lets a run have.
+                entry_io: Some(crate::SpecIo {
+                    pty_enabled: false,
+                    lifetime: mfile::spec::Lifetime::UntilComplete,
+                }),
                 box_name: self.box_name.clone(),
                 quic443: other.quic443,
                 vpn_network_names: other.vpn_network_names.clone(),
