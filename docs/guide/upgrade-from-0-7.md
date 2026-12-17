@@ -54,8 +54,9 @@ platform from [Install](./install.md).
   [loadout](./glossary.md#loadout) files. `min` refuses `vars` and
   `vars_lenient` in a session, task or defaults table and in a loadout file
   with exit code 3. The error names the file and the key. Rename
-  `vars` to `env_vars`. Move each `vars_lenient` entry into `env_vars` and
-  keep its value form: a literal stays `NAME = "value"`, and an inherited
+  `vars` to `env_vars`, or when the table already has an `env_vars` table,
+  move the entries into it and keep each name once. Move each
+  `vars_lenient` entry into `env_vars` and keep its value form: a literal stays `NAME = "value"`, and an inherited
   value stays `NAME = { inherit = true }`, with its default when it has one.
   Minimal refuses a name in `env_vars` that starts with a digit, or that
   holds a character other than a letter, a digit or `_`, with exit code 3.
