@@ -9607,6 +9607,61 @@ mod tests {
         [Duration::from_millis(10), Duration::from_millis(10)];
 
     #[tokio::test]
+    async fn withdrawn_port_uses_the_shared_switch_client() {
+        let dir = tempfile::TempDir::new().expect("a tempdir");
+        let sock = dir.path().join("switch.sock");
+        static ANSWERS: [(&str, &str); 1] = [("200 OK", "")];
+        let (server, mut asked) = forwarder_answering(&sock, &ANSWERS);
+        let (registry, forwards, withdrawal) = withdrawn_with_one_forward();
+
+        let kept = super::revoke_box_forwards(
+            sock,
+            Arc::clone(&forwards),
+            crate::box_registry::KernelPorts::unattached(),
+            withdrawal,
+            &TWO_QUICK_RETRIES,
+        )
+        .await;
+        server.abort();
+
+        assert!(kept.is_none(), "the withdrawal unbound the forward");
+        let requests = asked_so_far(&mut asked);
+        let expected = switch::control::request_bytes(
+            "/services/forwarder/unexpose",
+            UNEXPOSE_SHARED.as_bytes(),
+        );
+        assert_eq!(
+            requests,
+            vec![String::from_utf8(expected).expect("the request is text")],
+            "the unexpose is spelled by the switch crate's client"
+        );
+        assert!(forwards.published_at(LEASE).is_empty());
+        assert!(!registry.table().revocation_pending(LEASE));
+
+        let stalled_sock = dir.path().join("stalled.sock");
+        let stalled = UnixListener::bind(&stalled_sock).expect("binding the stalled switch");
+        let holder = tokio::spawn(async move {
+            let held = stalled.accept().await;
+            std::future::pending::<()>().await;
+            drop(held);
+        });
+        let error = super::forward_revoke::unexpose(
+            &stalled_sock,
+            "127.0.0.1:8080",
+            "tcp",
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a stalled switch fails the unexpose");
+        holder.abort();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            error.to_string(),
+            "the switch did not answer POST /services/forwarder/unexpose within 50ms"
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_unbind_is_retried_and_holds_the_address_until_it_succeeds() {
         let dir = tempfile::TempDir::new().expect("a tempdir");
         let sock = dir.path().join("switch.sock");
