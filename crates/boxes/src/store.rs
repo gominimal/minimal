@@ -2531,11 +2531,12 @@ mod tests {
             let key = loader.create(sample_record()).unwrap();
             let object = loader.get(&key).unwrap();
             object.store_spec(br#"{"box":{"type":"session"}}"#).unwrap();
-            // A rewrite over a wide temporary file left by a crash is
-            // owner-only too.
-            let tmp_spec = object.root_path().as_utf8_path().join("spec.json.tmp");
-            std::fs::write(&tmp_spec, b"{}").unwrap();
-            std::fs::set_permissions(&tmp_spec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            // A rewrite over a wide spec file is owner-only too.
+            std::fs::set_permissions(
+                object.spec_path().as_utf8_path(),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
             object.store_spec(br#"{"box":{"type":"task"}}"#).unwrap();
             object.spec_path()
         });

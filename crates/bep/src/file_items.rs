@@ -895,7 +895,9 @@ impl<K: KeySource> FileItems<K> {
             before()?;
             Ok(locked)
         })?;
-        staged.commit().map_err(files_cause)?;
+        // The directory sync is in `settle`, so a failed sync after the
+        // rename reports the item as written and not yet on disk.
+        staged.rename().map_err(files_cause)?;
         drop(locked);
         Ok(Published {
             bytes: file,
