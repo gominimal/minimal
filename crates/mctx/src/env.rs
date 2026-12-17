@@ -325,16 +325,15 @@ impl EnvChannel<'_> {
             Ok(ctx) => ctx,
         };
 
-        if relays && request.invalid_arg {
-            return refuse_usage(stream, &commands::invalid_arg_refusal(task_name));
-        }
-
         // An `echo` task carries its whole output in its declaration, so it needs no package
         // graph or sandbox. Only mfile-local tasks are matched here. A stack-provided echo task
         // takes the sandboxed path below.
         if let Some(task) = build_ctx.minimal_file().task(task_name)
             && task.action.as_echo().is_some()
         {
+            if relays && request.invalid_arg {
+                return refuse_usage(stream, &commands::invalid_arg_refusal(task_name));
+            }
             let parsed_args = if task.args.is_empty() {
                 None
             } else {
@@ -391,6 +390,11 @@ impl EnvChannel<'_> {
                 gated.task
             }
         };
+        // Checked once the task is found, so a missing task is refused as
+        // missing whatever its arguments hold.
+        if relays && request.invalid_arg {
+            return refuse_usage(stream, &commands::invalid_arg_refusal(task_name));
+        }
         let parsed_args = if !task.args.is_empty() {
             Some(match parse_run_args(&task.args, task_name, &request.args) {
                 Err(lines) => {
@@ -3101,6 +3105,22 @@ mod tests {
         let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let rootfs = tempdir().unwrap();
         chan.handle(&mut ours, "run%/tmp\u{1e}no-such\u{1e}", rootfs.path());
+        drop(ours);
+
+        assert_eq!(
+            read_lines(&theirs),
+            [
+                commands::no_such_task("no-such"),
+                format!("exit:{}", commands::EXIT_NOT_FOUND)
+            ]
+        );
+
+        // An argument that is not valid UTF-8 does not change the refusal
+        // of a missing task, as in a session box.
+        let raw = b"run%/tmp\x1eno-such\x1fbad\xff\x1e";
+        let line = String::from_utf8_lossy(raw).into_owned();
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        chan.handle_raw(&mut ours, &line, Some(raw), rootfs.path());
         drop(ours);
 
         assert_eq!(
