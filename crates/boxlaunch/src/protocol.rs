@@ -231,7 +231,7 @@ impl FirstExit {
 /// to keep names one of them twice.
 ///
 /// Every other descriptor of the daemon arrives in a fork-style clone,
-/// close-on-exec or not, and the supervisor never execs in this slice. A
+/// close-on-exec or not, and the supervisor never execs. A
 /// supervisor that kept another box's lifeline would keep that box alive.
 #[must_use]
 pub fn stray_ranges(keep: [u32; 5]) -> [Option<(u32, u32)>; 6] {

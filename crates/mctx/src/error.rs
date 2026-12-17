@@ -288,7 +288,8 @@ impl From<sandbox::Error> for Error {
                     Self::Other(anyhow::anyhow!(e.to_string()))
                 }
                 #[cfg(target_os = "linux")]
-                sandbox::error::ExecutionError::LaunchRefused(_) => {
+                sandbox::error::ExecutionError::LaunchRefused(_)
+                | sandbox::error::ExecutionError::NoInit(_) => {
                     Self::Other(anyhow::anyhow!(e.to_string()))
                 }
             },

@@ -276,7 +276,7 @@ fn ranged() -> bool {
 fn host_refuses() -> Option<String> {
     if let Some(refused) = self_map_refused() {
         return Some(format!(
-            "this slice self-maps the box onto the caller's ids, and {refused}"
+            "this launch self-maps the box onto the caller's ids, and {refused}"
         ));
     }
     let read = |path: &str| {
@@ -1111,6 +1111,32 @@ fn a_program_under_an_init_is_not_the_first_process_of_its_box() {
     let (exit, first) = run_to_its_end(&mut launching);
     assert_eq!(exit.code(), Some(42), "the program's pid plus 40: {exit:?}");
     assert_eq!(first, Some(FirstExit::Code(42)));
+}
+
+/// Under an init the box's first process runs the init's own program, with
+/// no environment: nothing of the launch is read from it.
+#[test]
+fn the_first_process_under_an_init_runs_the_inits_own_program() {
+    let name = "the_first_process_under_an_init_runs_the_inits_own_program";
+    let spec = shell_spec("sleep 2").with_init(None).unwrap();
+    let Some(mut launching) = start(name, &spec) else {
+        return;
+    };
+    let mut events: Vec<String> = Vec::new();
+    assert_eq!(
+        launching.drive(&mut events).unwrap(),
+        Launch::Started,
+        "{events:?}"
+    );
+    let init = launching.first_pid().expect("the box's first process");
+    let program = std::fs::read_link(format!("/proc/{init}/exe")).unwrap();
+    let environment = std::fs::read(format!("/proc/{init}/environ")).unwrap();
+    launching.wait().unwrap();
+    assert!(
+        program.to_string_lossy().starts_with("/memfd:box-init"),
+        "{program:?}"
+    );
+    assert_eq!(environment, b"", "the init has no environment");
 }
 
 /// A signal with nothing set for it ends a program under an init, whoever

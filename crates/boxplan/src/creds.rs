@@ -563,10 +563,10 @@ pub enum DropStep {
     InstallSeccomp,
     /// Exec the box's program.
     Exec,
-    /// Fork, exec the box's program in the child, and stay the box's first
-    /// process as that program's init: a copy of the state the exec is
-    /// accepted from, which passes signals on, reaps, and ends with the
-    /// program.
+    /// Make the program's process, exec the box's program there, and exec
+    /// the init's own program here, in the box's first process: each from
+    /// the state the exec is accepted from. The init passes signals on,
+    /// reaps, and ends with the program.
     ExecUnderInit,
 }
 

@@ -127,7 +127,7 @@ set -eu
 # Which lane: the proved crates above (no argument) or some of them
 # (`only`), netcore's default set, or one of netcore's heavy harnesses by
 # name.
-CRATES="boxes rcache mlog minvmd bep boxplan boxplan-model"
+CRATES="boxes boxinit rcache mlog minvmd bep boxplan boxplan-model"
 NETCORE_HEAVY="dnsq::proofs::heavy::kani_too_short_refuses
 dnsq::proofs::heavy::kani_a_bad_header_refuses
 dnsq::proofs::heavy::kani_one_shortest_question_agrees"
@@ -403,7 +403,7 @@ check_list() { # crate, label, want-file, list file, [cargo kani arguments]
         exit 1
     fi
 }
-# The default lane's crates (boxes, rcache, mlog, minvmd, bep, boxplan, boxplan-model) are named the
+# The default lane's crates (boxes, boxinit, rcache, mlog, minvmd, bep, boxplan, boxplan-model) are named the
 # same way in scripts/kani-harnesses.txt, one to a line: the crate, what the
 # harness's report must show (cover, fails, panics or -), and the harness's
 # name. Each crate's list is checked against Kani's, and its counts are read

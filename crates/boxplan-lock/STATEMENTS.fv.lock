@@ -1,10 +1,10 @@
 ==== the plan the crate is read by
-plan 0fab79953467281e030d935f8cdded093ca65a14b0e7284a7e7093024aa6e6ae
+plan e847b5db108686995190e33e0611e61fb2bf05befbd356b97e870ab88ea05355
 
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
-whole ff23111d1bc2e990a08319310be5453e124d1dfba9307ae9b4faf4074770dbed README.md
-whole f39bb1ec32433c79f66234a66fc3d789d52e09cf96ce55f65c5e617bb40e2709 axioms/AXIOMS.md
+whole f4772633706f0cd155d8ad0b9bf92419f6f2be4941412b8aceb02d711281d83b README.md
+whole 268bbbabee2f0e76861a1004342fbbc56a0eb21113e280bf4bb8ff5d68f5b68e axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -48,7 +48,6 @@ source src/mounts.rs
 source src/net.rs
 source src/path.rs
 source src/status.rs
-source src/streams.rs
 
 ==== src/creds.rs
   use vstd::prelude::*;  @ #[cfg(verus_keep_ghost)]
@@ -231,7 +230,7 @@ source src/streams.rs
       | step_refused(state,step)is None==>(exec_only_when_dropped(state)
       | ==>exec_only_when_dropped(state_after(state,step))),
       | { proof }
-=   pub proof fn lemma_one_step_kept(state:CredState,step:DropStep)
+=   pub proof fn lemma_one_step(state:CredState,step:DropStep)
       | ensures
       | match step_result(state,step){
       | Ok(next)=>{
@@ -243,9 +242,6 @@ source src/streams.rs
       | },
       | Err(_)=>true,
       | },
-      | { proof }
-=   pub proof fn lemma_one_step_refused(state:CredState,step:DropStep)
-      | ensures
       | step is ClearGroups&&state.groups is DaemonsHeld==>step_result(state,step)is Err,
       | state.execed==>step_result(state,step)is Err,
       | state.seccomp&&!(step is Exec||step is ExecUnderInit)==>step_result(state,step)is Err,
@@ -1932,7 +1928,6 @@ source src/streams.rs
 = verus! { ... }  @ #[cfg(verus_keep_ghost)]
 =   pub open spec fn nothing_held()->Held{
       | Held{
-      | slot_lock:false,
       | status_read:false,
       | status_write:false,
       | control_read:false,
@@ -1987,14 +1982,12 @@ source src/streams.rs
       | &&&(state.daemon.binds==>state.supervisor_exists)
       | &&&!state.supervisor.terminal_master
       | &&&(state.daemon.terminal_master==>state.supervisor_exists)
-      | &&&(state.supervisor_exists==>state.supervisor.slot_lock==state.daemon.slot_lock)
       | }
 =   pub open spec fn descriptors_as_planned(state:FdState,has_terminal:bool)->bool{
       | &&&state.executed
       | &&&state.waiting
       | &&&holds_only_its_streams(state.launch)
       | &&&state.supervisor==Held{
-      | slot_lock:state.daemon.slot_lock,
       | lifeline_read:true,
       | alive_write:true,
       | launch_pidfd:true,
@@ -2008,7 +2001,6 @@ source src/streams.rs
       | supervisor_pidfd:true,
       | daemon_streams:true,
       | terminal_master:has_terminal,
-      | slot_lock:state.daemon.slot_lock,
       | other:state.daemon.other,
       | ..nothing_held()
       | }
@@ -2030,8 +2022,6 @@ source src/streams.rs
       | ==>step is SendBinds&&state.daemon.binds)
       | &&&(step is SendBinds||step is SendTerminal
       | ==>state.daemon.control_write&&state.launch.control_read)
-      | &&&next.daemon.slot_lock==state.daemon.slot_lock
-      | &&&(state.supervisor_exists==>next.supervisor.slot_lock==state.supervisor.slot_lock)
       | &&&next.daemon.other==state.daemon.other
       | &&&next.daemon.daemon_streams==state.daemon.daemon_streams
       | }
@@ -2068,12 +2058,11 @@ source src/streams.rs
       | }
       | }
       | }
-=   pub open spec fn initial_state(daemon_holds_others:bool,holds_slot_lock:bool)->FdState{
+=   pub open spec fn initial_state(daemon_holds_others:bool)->FdState{
       | FdState{
       | daemon:Held{
       | daemon_streams:true,
       | box_streams:true,
-      | slot_lock:holds_slot_lock,
       | other:daemon_holds_others,
       | ..nothing_held()
       | },
@@ -2161,18 +2150,17 @@ source src/streams.rs
       | }
 =   pub proof fn lemma_the_planned_order_leaves_the_planned_table(
       | daemon_holds_others:bool,
-      | holds_slot_lock:bool,
       | sends_binds:bool,
       | has_terminal:bool,
       | )
       | ensures
       | run_result(
-      | initial_state(daemon_holds_others,holds_slot_lock),
+      | initial_state(daemon_holds_others),
       | planned_descriptors(sends_binds,has_terminal),
       | )is Ok,
       | descriptors_as_planned(
       | run_result(
-      | initial_state(daemon_holds_others,holds_slot_lock),
+      | initial_state(daemon_holds_others),
       | planned_descriptors(sends_binds,has_terminal),
       | )->Ok_0,
       | has_terminal,
@@ -2195,13 +2183,11 @@ source src/streams.rs
     | pub daemon_streams:bool,
     | pub box_streams:bool,
     | pub terminal_master:bool,
-    | pub slot_lock:bool,
     | pub other:bool,
     | }
 = impl Held  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
 =   pub fn nothing()->Self{  @ #[must_use]
       | Self{
-      | slot_lock:false,
       | status_read:false,
       | status_write:false,
       | control_read:false,
@@ -2250,7 +2236,6 @@ source src/streams.rs
       | ))]
 =   pub fn without_strays(self)->Self{  @ #[must_use] #[cfg_attr(verus_keep_ghost,verifier::allow_in_spec)]
       | Held{
-      | slot_lock:self.slot_lock,
       | status_write:self.status_write,
       | control_read:self.control_read,
       | lifeline_read:self.lifeline_read,
@@ -2271,10 +2256,8 @@ source src/streams.rs
       | !result.alive_write,
       | !result.binds,
       | !result.terminal_master,
-      | result.slot_lock==self.slot_lock,
       | returns
       | (Held{
-      | slot_lock:self.slot_lock,
       | status_write:self.status_write,
       | control_read:self.control_read,
       | lifeline_read:self.lifeline_read,
@@ -2287,13 +2270,12 @@ source src/streams.rs
       | let kept=Held{
       | daemon_streams:self.daemon_streams,
       | box_streams:self.box_streams,
-      | slot_lock:self.slot_lock,
       | other:self.other,
       | ..Self::nothing()
       | };
       | if self.terminal_master{
       | Err(FdViolation::TerminalNotSent)
-      | }else if kept.other||kept.daemon_streams||kept.slot_lock{
+      | }else if kept.other||kept.daemon_streams{
       | Err(FdViolation::WouldInherit)
       | }else if!kept.box_streams{
       | Err(FdViolation::WithoutStreams)
@@ -2313,13 +2295,12 @@ source src/streams.rs
       | let kept=Held{
       | daemon_streams:self.daemon_streams,
       | box_streams:self.box_streams,
-      | slot_lock:self.slot_lock,
       | other:self.other,
       | ..nothing_held()
       | };
       | if self.terminal_master{
       | Err(FdViolation::TerminalNotSent)
-      | }else if kept.other||kept.daemon_streams||kept.slot_lock{
+      | }else if kept.other||kept.daemon_streams{
       | Err(FdViolation::WouldInherit)
       | }else if!kept.box_streams{
       | Err(FdViolation::WithoutStreams)
@@ -2455,11 +2436,10 @@ source src/streams.rs
     | pub executed:bool,
     | }
 = impl FdState  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
-=   pub fn initial(daemon_holds_others:bool,holds_slot_lock:bool)->Self{  @ #[must_use]
+=   pub fn initial(daemon_holds_others:bool)->Self{  @ #[must_use]
       | let mut daemon=Held::nothing();
       | daemon.daemon_streams=true;
       | daemon.box_streams=true;
-      | daemon.slot_lock=holds_slot_lock;
       | daemon.other=daemon_holds_others;
       | Self{
       | daemon,
@@ -2475,21 +2455,19 @@ source src/streams.rs
       | }
       | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
       | ensures
-      | result==initial_state(daemon_holds_others,holds_slot_lock),
+      | result==initial_state(daemon_holds_others),
       | descriptors_are_sound(result),
       | !result.executed,
       | !result.launch_exists,
       | result.daemon.other==daemon_holds_others,
       | result.daemon.daemon_streams,
       | result.daemon.box_streams,
-      | result.daemon.slot_lock==holds_slot_lock,
       | ))]
 =   pub fn as_planned(self,has_terminal:bool)->bool{  @ #[must_use]
       | let mut supervisor=Held::nothing();
       | supervisor.lifeline_read=true;
       | supervisor.alive_write=true;
       | supervisor.launch_pidfd=true;
-      | supervisor.slot_lock=self.daemon.slot_lock;
       | let mut daemon=Held::nothing();
       | daemon.status_read=true;
       | daemon.control_write=true;
@@ -2498,7 +2476,6 @@ source src/streams.rs
       | daemon.supervisor_pidfd=true;
       | daemon.daemon_streams=true;
       | daemon.terminal_master=has_terminal;
-      | daemon.slot_lock=self.daemon.slot_lock;
       | daemon.other=self.daemon.other;
       | self.executed
       | &&self.waiting
@@ -2799,7 +2776,6 @@ source src/streams.rs
     | }else{
     | Ok(FdState{
     | launch:Held{
-    | slot_lock:false,
     | alive_write:false,
     | lifeline_read:false,
     | info_write:false,
@@ -2821,7 +2797,6 @@ source src/streams.rs
     | }else{
     | Ok(FdState{
     | launch:Held{
-    | slot_lock:false,
     | alive_write:false,
     | lifeline_read:false,
     | info_write:false,
@@ -3221,7 +3196,7 @@ source src/streams.rs
     | (true,true,true),
     | ]{
     | let plan=fd_plan(sends_binds,has_terminal);
-    | let end=run(FdState::initial(daemon_holds_others,false),plan);
+    | let end=run(FdState::initial(daemon_holds_others),plan);
     | let end=end.unwrap_or_else(|violation|panic!("{violation:?}"));
     | assert!(end.as_planned(has_terminal),"{end:?}");
     | assert!(!end.as_planned(!has_terminal),"{end:?}");
@@ -3238,38 +3213,6 @@ source src/streams.rs
     | }
     | }
     | #[test]
-    | fn a_slots_lock_is_the_daemons_and_the_supervisors_and_never_the_programs(){
-    | for(sends_binds,has_terminal)in[(false,false),(true,true)]{
-    | let plan=fd_plan(sends_binds,has_terminal);
-    | let mut state=FdState::initial(true,true);
-    | for step in plan{
-    | state=apply(state,*step).unwrap();
-    | assert!(state.daemon.slot_lock);
-    | assert!(!state.supervisor_exists||state.supervisor.slot_lock);
-    | }
-    | assert!(state.as_planned(has_terminal),"{state:?}");
-    | assert!(state.supervisor.slot_lock&&!state.launch.slot_lock);
-    | let none=run(FdState::initial(true,false),plan).unwrap();
-    | assert!(none.as_planned(has_terminal),"{none:?}");
-    | assert!(!none.daemon.slot_lock&&!none.supervisor.slot_lock);
-    | }
-    | let born=run(
-    | FdState::initial(false,true),
-    | &[
-    | FdStep::OpenPipes,
-    | FdStep::CloneSupervisor,
-    | FdStep::SupervisorClosesStrays,
-    | FdStep::OpenAlive,
-    | FdStep::CloneLaunch,
-    | ],
-    | )
-    | .unwrap();
-    | assert!(born.launch.slot_lock);
-    | assert_eq!(apply(born,FdStep::Exec),Err(FdViolation::WouldInherit));
-    | let closed=apply(born,FdStep::LaunchClosesSupervisorEnds).unwrap();
-    | assert!(!closed.launch.slot_lock&&closed.supervisor.slot_lock);
-    | }
-    | #[test]
     | fn a_clone_of_a_bind_is_the_daemons_then_the_launchs_and_nobody_elses(){
     | let before_the_launch=[
     | FdStep::OpenPipes,
@@ -3278,13 +3221,13 @@ source src/streams.rs
     | FdStep::SupervisorClosesStrays,
     | FdStep::OpenAlive,
     | ];
-    | let state=run(FdState::initial(true,false),&before_the_launch).unwrap();
+    | let state=run(FdState::initial(true),&before_the_launch).unwrap();
     | assert_eq!(
     | apply(state,FdStep::MakeBinds),
     | Err(FdViolation::NeedsLaunch(FdStep::MakeBinds))
     | );
     | assert_eq!(
-    | apply(FdState::initial(false,false),FdStep::MakeBinds),
+    | apply(FdState::initial(false),FdStep::MakeBinds),
     | Err(FdViolation::NeedsSupervisor(FdStep::MakeBinds))
     | );
     | let made=run(
@@ -3319,7 +3262,7 @@ source src/streams.rs
     | FdStep::DaemonClosesChildEnds,
     | FdStep::OpenAlive,
     | ];
-    | let state=run(FdState::initial(true,false),&early).unwrap();
+    | let state=run(FdState::initial(true),&early).unwrap();
     | assert!(state.supervisor.other&&state.supervisor.lifeline_write);
     | assert_eq!(
     | apply(state,FdStep::CloneLaunch),
@@ -3340,7 +3283,7 @@ source src/streams.rs
     | FdStep::OpenAlive,
     | FdStep::CloneLaunch,
     | ];
-    | let state=run(FdState::initial(false,false),&to_the_launch).unwrap();
+    | let state=run(FdState::initial(false),&to_the_launch).unwrap();
     | assert!(state.launch.alive_write);
     | assert_eq!(
     | apply(state,FdStep::Look),
@@ -3352,7 +3295,7 @@ source src/streams.rs
     | #[test]
     | fn a_supervisor_that_kept_the_lifelines_write_end_does_not_wait(){
     | let cloned=run(
-    | FdState::initial(false,false),
+    | FdState::initial(false),
     | &[FdStep::OpenPipes,FdStep::CloneSupervisor],
     | )
     | .unwrap();
@@ -3364,7 +3307,7 @@ source src/streams.rs
     | }
     | #[test]
     | fn the_program_holds_its_streams_and_gets_nothing_more(){
-    | let done=run(FdState::initial(true,false),fd_plan(true,true)).unwrap();
+    | let done=run(FdState::initial(true),fd_plan(true,true)).unwrap();
     | for step in FdStep::ALL{
     | if let Ok(next)=apply(done,step){
     | assert_eq!(next.launch,Held::only_the_streams(),"{step:?}");
@@ -3390,7 +3333,7 @@ source src/streams.rs
     | FdStep::CloneSupervisor,
     | FdStep::DaemonClosesChildEnds,
     | ];
-    | let born=run(FdState::initial(false,false),&early).unwrap();
+    | let born=run(FdState::initial(false),&early).unwrap();
     | assert!(born.supervisor.daemon_streams&&born.supervisor.box_streams);
     | assert!(born.daemon.daemon_streams&&!born.daemon.box_streams);
     | let mut only_the_streams_left=born;
@@ -3443,12 +3386,12 @@ source src/streams.rs
     | FdStep::LaunchClosesSupervisorEnds,
     | FdStep::SupervisorClosesLaunchEnds,
     | ];
-    | let before=run(FdState::initial(true,false),&to_the_launch[..5]).unwrap();
+    | let before=run(FdState::initial(true),&to_the_launch[..5]).unwrap();
     | assert_eq!(
     | apply(before,FdStep::MakeTerminal),
     | Err(FdViolation::NeedsLaunch(FdStep::MakeTerminal))
     | );
-    | let launched=run(FdState::initial(true,false),&to_the_launch).unwrap();
+    | let launched=run(FdState::initial(true),&to_the_launch).unwrap();
     | assert_eq!(
     | apply(launched,FdStep::SendTerminal),
     | Err(FdViolation::NoTerminalToSend)
@@ -3471,7 +3414,7 @@ source src/streams.rs
     | fn a_send_needs_both_ends_of_the_control_socket(){
     | let before=|plan:&[FdStep],step:FdStep|{
     | let at=plan.iter().position(|planned|*planned==step).unwrap();
-    | run(FdState::initial(false,false),&plan[..at]).unwrap()
+    | run(FdState::initial(false),&plan[..at]).unwrap()
     | };
     | let cases=[
     | (
@@ -3498,7 +3441,7 @@ source src/streams.rs
     | }
     | #[test]
     | fn each_step_is_taken_once_and_needs_what_it_touches(){
-    | let empty=FdState::initial(false,false);
+    | let empty=FdState::initial(false);
     | assert_eq!(
     | apply(empty,FdStep::CloneSupervisor),
     | Err(FdViolation::NeedsPipes(FdStep::CloneSupervisor))
@@ -3537,15 +3480,13 @@ source src/streams.rs
     | let sends_binds:bool=kani::any();
     | let has_terminal:bool=kani::any();
     | let end=run(
-    | FdState::initial(kani::any(),kani::any()),
+    | FdState::initial(kani::any()),
     | fd_plan(sends_binds,has_terminal),
     | );
     | assert!(end.is_ok());
     | if let Ok(state)=end{
     | assert!(state.as_planned(has_terminal));
     | assert!(state.daemon.terminal_master==has_terminal);
-    | assert!(state.supervisor.slot_lock==state.daemon.slot_lock);
-    | assert!(!state.launch.slot_lock);
     | kani::cover!(
     | sends_binds&&has_terminal,
     | "the longest planned order ends accepted"
@@ -3560,7 +3501,7 @@ source src/streams.rs
     | #[kani::unwind(20)]
     | fn no_order_of_steps_leaks_a_descriptor_into_the_box(){
     | let longest=fd_plan(true,true);
-    | let mut state=FdState::initial(kani::any(),kani::any());
+    | let mut state=FdState::initial(kani::any());
     | let mut followed=0;
     | let mut taken=0;
     | while taken<19{
@@ -3582,9 +3523,6 @@ source src/streams.rs
     | assert!(!state.launch.daemon_streams);
     | assert!(!state.supervisor.binds);
     | assert!(!state.supervisor.terminal_master);
-    | assert!(
-    | !state.supervisor_exists||state.supervisor.slot_lock==state.daemon.slot_lock
-    | );
     | taken+=1;
     | kani::cover!(
     | followed==longest.len()&&state.executed,
@@ -4729,7 +4667,6 @@ source src/streams.rs
   pub mod net;
   pub mod path;
   pub mod status;
-  pub mod streams;
 
 ==== src/mounts.rs
   use core::cmp::Ordering;
@@ -7270,24 +7207,6 @@ source src/streams.rs
       | observed(reading_after(events,(count-1)as nat),events[count-1])
       | }
       | }
-=   pub open spec fn ended(launch:Launch,first:Option<FirstEnd>)->End{
-      | match launch{
-      | Launch::Started=>match first{
-      | Some(FirstEnd::Code(code))=>End::Exited(code),
-      | Some(FirstEnd::Signal(signal))=>End::Signalled(signal),
-      | None=>End::Unrecorded,
-      | },
-      | Launch::Failed{stage,errno}=>if stage==Stage::Exec{
-      | End::ExecFailed(errno)
-      | }else{
-      | End::Unstarted
-      | },
-      | _=>End::Unstarted,
-      | }
-      | }
-=   pub open spec fn end_is_the_programs(end:End)->bool{
-      | end is Exited||end is Signalled
-      | }
 =   pub proof fn lemma_a_launch_starts_at_the_first_stage(events:Seq<Event>)
       | ensures
       | Launch::START==Launch::Expecting(Stage::FIRST),
@@ -7329,21 +7248,6 @@ source src/streams.rs
       | ensures
       | reading_after(events,to)==reading_after(events,from),
       | decreases to-from,
-      | { proof }
-=   pub proof fn lemma_a_programs_end_follows_a_start(
-      | events:Seq<Event>,
-      | count:nat,
-      | first:Option<FirstEnd>,
-      | )
-      | requires
-      | count<=events.len(),
-      | end_is_the_programs(ended(reading_after(events,count),first)),
-      | ensures
-      | reading_after(events,count)is Started,
-      | first is Some,
-      | count>=8,
-      | clean_prefix(events,7),
-      | events[7]==Event::Closed,
       | { proof }
 = pub enum Stage{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify,derive(Structural))]
     | Cloned,
@@ -7513,44 +7417,9 @@ source src/streams.rs
     | result==observed(launch,event),
     | launch_is_final(launch)==>result==launch,
     | ))]
-= pub enum FirstEnd{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
-    | Code(i32),
-    | Signal(i32),
-    | }
-= pub enum End{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
-    | Exited(i32),
-    | Signalled(i32),
-    | ExecFailed(i32),
-    | Unrecorded,
-    | Unstarted,
-    | }
-= pub fn end(launch:Launch,first:Option<FirstEnd>)->End{  @ #[must_use]
-    | match launch{
-    | Launch::Started=>match first{
-    | Some(FirstEnd::Code(code))=>End::Exited(code),
-    | Some(FirstEnd::Signal(signal))=>End::Signalled(signal),
-    | None=>End::Unrecorded,
-    | },
-    | Launch::Failed{stage,errno}=>{
-    | if stage==Stage::Exec{
-    | End::ExecFailed(errno)
-    | }else{
-    | End::Unstarted
-    | }
-    | }
-    | Launch::Expecting(_)|Launch::Ready|Launch::Broken{..}=>End::Unstarted,
-    | }
-    | }
-    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
-    | ensures
-    | result==ended(launch,first),
-    | end_is_the_programs(result)==>(launch is Started&&first is Some),
-    | ))]
   mod tests{  @ #[cfg(test)]
     | use proptest::prelude::*;
-    | use super::{
-    | End,Event,FirstEnd,Launch,RECORD_LEN,RecordError,Stage,StatusRecord,end,observe,
-    | };
+    | use super::{Event,Launch,RECORD_LEN,RecordError,Stage,StatusRecord,observe};
     | const STAGES:[Stage;7]=[
     | Stage::Cloned,
     | Stage::Mapped,
@@ -7668,33 +7537,6 @@ source src/streams.rs
     | }
     | }
     | }
-    | #[test]
-    | fn only_a_started_launch_ends_as_its_program(){
-    | let exited=Some(FirstEnd::Code(7));
-    | let signalled=Some(FirstEnd::Signal(9));
-    | assert_eq!(end(Launch::Started,exited),End::Exited(7));
-    | assert_eq!(end(Launch::Started,signalled),End::Signalled(9));
-    | assert_eq!(end(Launch::Started,None),End::Unrecorded);
-    | let exec=Launch::Failed{
-    | stage:Stage::Exec,
-    | errno:2,
-    | };
-    | assert_eq!(end(exec,exited),End::ExecFailed(2));
-    | let unstarted=[
-    | Launch::START,
-    | Launch::Ready,
-    | Launch::Failed{
-    | stage:Stage::Mounted,
-    | errno:13,
-    | },
-    | Launch::Broken{expecting:None},
-    | ];
-    | for launch in unstarted{
-    | for first in[exited,signalled,None]{
-    | assert_eq!(end(launch,first),End::Unstarted,"{launch:?} {first:?}");
-    | }
-    | }
-    | }
     | fn reading_name(launch:Launch)->String{
     | match launch{
     | Launch::Expecting(stage)=>format!("E{}",stage.tag()),
@@ -7771,7 +7613,7 @@ source src/streams.rs
     | }
     | }
   mod kani_proofs{  @ #[cfg(kani)]
-    | use super::{End,Event,FirstEnd,Launch,RECORD_LEN,Stage,StatusRecord,end,observe};
+    | use super::{Event,Launch,RECORD_LEN,Stage,StatusRecord,observe};
     | fn any_stage()->Stage{
     | let tag:u8=kani::any();
     | match Stage::from_tag(tag){
@@ -7876,118 +7718,11 @@ source src/streams.rs
     | );
     | }
     | }
-    | #[kani::proof]
-    | #[kani::unwind(10)]
-    | fn a_programs_end_follows_a_start(){
-    | let mut launch=Launch::START;
-    | let mut taken=0;
-    | while taken<9{
-    | launch=observe(launch,any_event());
-    | taken+=1;
-    | }
-    | let kind:u8=kani::any();
-    | kani::assume(kind<3);
-    | let first=if kind==0{
-    | Some(FirstEnd::Code(kani::any()))
-    | }else if kind==1{
-    | Some(FirstEnd::Signal(kani::any()))
-    | }else{
-    | None
-    | };
-    | let read=end(launch,first);
-    | match read{
-    | End::Exited(code)=>{
-    | assert!(launch==Launch::Started&&first==Some(FirstEnd::Code(code)));
-    | }
-    | End::Signalled(signal)=>{
-    | assert!(launch==Launch::Started&&first==Some(FirstEnd::Signal(signal)));
-    | }
-    | End::ExecFailed(errno)=>{
-    | assert!(
-    | launch
-    | ==Launch::Failed{
-    | stage:Stage::Exec,
-    | errno
-    | }
-    | );
-    | }
-    | End::Unrecorded=>assert!(launch==Launch::Started&&first.is_none()),
-    | End::Unstarted=>assert!(launch!=Launch::Started),
-    | }
-    | kani::cover!(matches!(read,End::Exited(_)),"an exit is read");
-    | kani::cover!(matches!(read,End::Signalled(_)),"a signal's end is read");
-    | kani::cover!(matches!(read,End::ExecFailed(_)),"a failed exec is read");
-    | kani::cover!(
-    | matches!(read,End::Unstarted)&&first.is_some(),
-    | "a record of a launch that never started is among those checked"
-    | );
-    | }
-    | }
-
-==== src/streams.rs
-  use vstd::prelude::*;  @ #[cfg(verus_keep_ghost)]
-= pub enum ShownOn{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
-    | Input,
-    | Output,
-    | Error,
-    | }
-= pub struct RunStreams{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
-    | pub own_terminal:bool,
-    | pub output_is_it:bool,
-    | pub error_is_it:bool,
-    | pub shown_on:Option<ShownOn>,
-    | }
-= pub fn run_streams(input:bool,output:bool,error:bool)->RunStreams{  @ #[must_use]
-    | let shown_on=if!input{
-    | None
-    | }else if output{
-    | Some(ShownOn::Output)
-    | }else if error{
-    | Some(ShownOn::Error)
-    | }else{
-    | Some(ShownOn::Input)
-    | };
-    | RunStreams{
-    | own_terminal:input,
-    | output_is_it:input&&output,
-    | error_is_it:input&&error,
-    | shown_on,
-    | }
-    | }
-    | #[cfg_attr(verus_keep_ghost,verus_spec(result=>
-    | ensures
-    | result.own_terminal==input,
-    | result.output_is_it==(input&&output),
-    | result.error_is_it==(input&&error),
-    | !input==>result.shown_on==None::<ShownOn>,
-    | input==>result.shown_on!=None::<ShownOn>,
-    | result.shown_on==Some(ShownOn::Output)==>output,
-    | result.shown_on==Some(ShownOn::Error)==>error&&!output,
-    | ))]
-  mod tests{  @ #[cfg(test)]
-    | use super::{ShownOn,run_streams};
-    | #[test]
-    | fn a_run_on_a_terminal_input_gives_the_box_its_own_and_keeps_what_is_redirected(){
-    | for bits in 0..8_u8{
-    | let(input,output,error)=(bits&1!=0,bits&2!=0,bits&4!=0);
-    | let streams=run_streams(input,output,error);
-    | assert_eq!(streams.own_terminal,input);
-    | assert_eq!(streams.output_is_it,input&&output);
-    | assert_eq!(streams.error_is_it,input&&error);
-    | let shown=match(input,output,error){
-    | (false,_,_)=>None,
-    | (true,true,_)=>Some(ShownOn::Output),
-    | (true,false,true)=>Some(ShownOn::Error),
-    | (true,false,false)=>Some(ShownOn::Input),
-    | };
-    | assert_eq!(streams.shown_on,shown);
-    | }
-    | }
     | }
 
 ==== beside the crate
 tables ../boxplan-lock/controls.toml
-  runs = ["run-36"]
+  runs = ["run-32"]
   [[control]]
     id = "creds:1"
     module = "creds"
@@ -8105,7 +7840,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "A38"
     what = "A38: the rules and the function alike let a step clear the groups held for good"
-    fail_in = ["creds::lemma_one_step_kept", "creds::lemma_one_step_refused"]
+    fail_in = ["creds::lemma_one_step"]
     state = "live"
     edit = [
       {file = "creds.rs", text = "            DropStep::ClearGroups => if state.groups is DaemonsHeld {\n                Some(Violation::SetgroupsDenied)", replacement = "            DropStep::ClearGroups => if false {\n                Some(Violation::SetgroupsDenied)", within = "step_refused"},
@@ -8189,7 +7924,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "C5"
     what = "C5: the rules and the function alike accept a step after the filter"
-    fail_in = ["creds::lemma_one_step_refused"]
+    fail_in = ["creds::lemma_one_step"]
     also_in = []
     state = "live"
     edit = [
@@ -8201,7 +7936,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "A5"
     what = "A5: the rules and the function alike install a filter with neither no_new_privs nor a capability"
-    fail_in = ["creds::lemma_one_step_refused"]
+    fail_in = ["creds::lemma_one_step"]
     also_in = []
     state = "live"
     edit = [
@@ -8221,7 +7956,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "C6"
     what = "C6: the rules and the function alike let clearing the groups give them for good"
-    fail_in = ["creds::lemma_one_step_kept"]
+    fail_in = ["creds::lemma_one_step"]
     also_in = []
     state = "live"
     edit = [
@@ -8233,7 +7968,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "C6"
     what = "C6: the rules and the function alike let a change of gid clear the groups held for good"
-    fail_in = ["creds::lemma_one_step_kept"]
+    fail_in = ["creds::lemma_one_step"]
     also_in = []
     state = "live"
     edit = [
@@ -8263,7 +7998,7 @@ tables ../boxplan-lock/controls.toml
     clause = "C8"
     what = "C8: the rules and the function alike leave an init standing after the exec with none"
     fail_in = ["creds::lemma_an_init_stands_only_by_the_exec_under_one"]
-    also_in = ["creds::lemma_one_step_kept", "creds::lemma_one_step_refused"]
+    also_in = ["creds::lemma_one_step"]
     state = "live"
     edit = [
       {file = "creds.rs", text = "        DropStep::Exec => CredState { execed: true, ..state },", replacement = "        DropStep::Exec => CredState { execed: true, under_init: true, ..state },", within = "state_after"},
@@ -8346,7 +8081,7 @@ tables ../boxplan-lock/controls.toml
     module = "creds"
     clause = "C7"
     what = "C7: the rules and the function alike clear the capability sets of a process that is dumpable"
-    fail_in = ["creds::lemma_cleared_sets_stay_undumpable", "creds::lemma_one_step_refused"]
+    fail_in = ["creds::lemma_cleared_sets_stay_undumpable", "creds::lemma_one_step"]
     also_in = []
     state = "live"
     edit = [
@@ -8812,8 +8547,8 @@ tables ../boxplan-lock/controls.toml
   [[control]]
     id = "fds:15"
     edit = [
-      {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "                } else if kept.daemon_streams || kept.slot_lock {", within = "Held::across_an_exec"},
-      {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "\n        } else if kept.daemon_streams || kept.slot_lock {", within = "Held::across_an_exec"},
+      {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams {", replacement = "                } else if kept.daemon_streams {", within = "Held::across_an_exec"},
+      {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams {", replacement = "\n        } else if kept.daemon_streams {", within = "Held::across_an_exec"},
     ]
     module = "fds"
     clause = "D4"
@@ -8823,8 +8558,8 @@ tables ../boxplan-lock/controls.toml
   [[control]]
     id = "fds:16"
     edit = [
-      {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "                } else if kept.other || kept.slot_lock {", within = "Held::across_an_exec"},
-      {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "\n        } else if kept.other || kept.slot_lock {", within = "Held::across_an_exec"},
+      {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams {", replacement = "                } else if kept.other {", within = "Held::across_an_exec"},
+      {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams {", replacement = "\n        } else if kept.other {", within = "Held::across_an_exec"},
     ]
     module = "fds"
     clause = "D6"
@@ -9403,81 +9138,6 @@ tables ../boxplan-lock/controls.toml
     edit = [
       {file = "fds.rs", text = "                        info_write: false,\n                        ..state.launch", replacement = "                        info_write: false,\n                        terminal_master: false,\n                        ..state.launch", within = "launch_closes_supervisor_ends"},
       {file = "fds.rs", text = "                info_write: false,\n                ..state.launch", replacement = "                info_write: false,\n                terminal_master: false,\n                ..state.launch", within = "launch_closes_supervisor_ends"},
-    ]
-  [[control]]
-    id = "fds:73"
-    module = "fds"
-    clause = "D8"
-    what = "D8: closing the strays closes the lock of the box's slot"
-    fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "Held::without_strays"]
-    state = "live"
-    edit = [
-      {file = "fds.rs", text = "            (Held {\n                slot_lock: self.slot_lock,\n", replacement = "            (Held {\n", within = "Held::without_strays"},
-      {file = "fds.rs", text = "        Held {\n            slot_lock: self.slot_lock,\n", replacement = "        Held {\n", within = "Held::without_strays"},
-    ]
-  [[control]]
-    id = "fds:74"
-    module = "fds"
-    clause = "D8"
-    what = "D8: the launch keeps its copy of the lock of the box's slot"
-    fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table"]
-    state = "live"
-    edit = [
-      {file = "fds.rs", text = "                        slot_lock: false,\n                        alive_write: false,\n", replacement = "                        alive_write: false,\n", within = "launch_closes_supervisor_ends"},
-      {file = "fds.rs", text = "            launch: Held {\n                slot_lock: false,\n", replacement = "            launch: Held {\n", within = "launch_closes_supervisor_ends"},
-    ]
-  [[control]]
-    id = "fds:75"
-    module = "fds"
-    clause = "D8"
-    what = "D8: the daemon closes the lock of the box's slot with the supervisor's ends"
-    fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::daemon_closes_child_ends"]
-    state = "live"
-    edit = [
-      {file = "fds.rs", text = "                        box_streams: false,\n                        ..state.daemon\n", replacement = "                        box_streams: false,\n                        slot_lock: false,\n                        ..state.daemon\n", within = "daemon_closes_child_ends"},
-      {file = "fds.rs", text = "                box_streams: false,\n                ..state.daemon\n", replacement = "                box_streams: false,\n                slot_lock: false,\n                ..state.daemon\n", within = "daemon_closes_child_ends"},
-    ]
-  [[control]]
-    id = "fds:76"
-    module = "fds"
-    clause = "D8"
-    what = "D8: the supervisor closes the lock of the box's slot with the launch's ends"
-    fail_in = ["fds::lemma_the_planned_order_leaves_the_planned_table", "fds::supervisor_closes_launch_ends"]
-    state = "live"
-    edit = [
-      {file = "fds.rs", text = "                        box_streams: false,\n                        ..state.supervisor\n", replacement = "                        box_streams: false,\n                        slot_lock: false,\n                        ..state.supervisor\n", within = "supervisor_closes_launch_ends"},
-      {file = "fds.rs", text = "                box_streams: false,\n                ..state.supervisor\n", replacement = "                box_streams: false,\n                slot_lock: false,\n                ..state.supervisor\n", within = "supervisor_closes_launch_ends"},
-    ]
-  [[control]]
-    id = "fds:77"
-    module = "fds"
-    clause = "D8"
-    what = "D8: an exec takes the lock of the box's slot into the program"
-    fail_in = ["Held::across_an_exec"]
-    state = "live"
-    edit = [
-      {file = "fds.rs", text = "                } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "                } else if kept.other || kept.daemon_streams {", within = "Held::across_an_exec"},
-      {file = "fds.rs", text = "\n        } else if kept.other || kept.daemon_streams || kept.slot_lock {", replacement = "\n        } else if kept.other || kept.daemon_streams {", within = "Held::across_an_exec"},
-    ]
-  [[control]]
-    id = "fds:78"
-    module = "fds"
-    clause = "D8"
-    what = "D8: the planned table leaves the supervisor without the lock of the box's slot"
-    fail_in = ["FdState::as_planned"]
-    state = "live"
-    edit = [
-      {file = "fds.rs", text = "        supervisor.slot_lock = self.daemon.slot_lock;\n", replacement = "", within = "FdState::as_planned"},
-    ]
-  [[control]]
-    id = "fds:79"
-    module = "fds"
-    clause = "D8"
-    what = "D8: a daemon that holds the lock of a box's slot starts as holding none"
-    fail_in = ["FdState::initial"]
-    state = "live"
-    edit = [
-      {file = "fds.rs", text = "        daemon.slot_lock = holds_slot_lock;\n", replacement = "", within = "FdState::initial"},
     ]
   [[control]]
     id = "fds:8"
@@ -10887,39 +10547,6 @@ tables ../boxplan-lock/controls.toml
       {file = "status.rs", text = "        Launch::Failed { stage, errno } => Launch::Failed { stage, errno },", replacement = "        Launch::Failed { .. } => Launch::Started,", within = "observe"},
     ]
   [[control]]
-    id = "status:14"
-    module = "status"
-    clause = "S4"
-    what = "S4: the table reads a launch that never started as its program's exit"
-    fail_in = ["status::lemma_a_programs_end_follows_a_start"]
-    also_in = []
-    state = "live"
-    edit = [
-      {file = "status.rs", text = "            End::Unstarted\n        },\n        _ => End::Unstarted,\n    }\n}", replacement = "            End::Unstarted\n        },\n        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        _ => End::Unstarted,\n    }\n}", within = "ended"},
-      {file = "status.rs", text = "        result == ended(launch, first),\n", replacement = "", within = "end"},
-    ]
-  [[control]]
-    id = "status:15"
-    module = "status"
-    clause = "S4"
-    what = "S4: the function reads a signal's end as an exit"
-    fail_in = ["status::end"]
-    also_in = []
-    state = "live"
-    edit = [{file = "status.rs", text = "            Some(FirstEnd::Signal(signal)) => End::Signalled(signal),\n            None => End::Unrecorded,\n        },\n        Launch::Failed { stage, errno } => {", replacement = "            Some(FirstEnd::Signal(signal)) => End::Exited(signal),\n            None => End::Unrecorded,\n        },\n        Launch::Failed { stage, errno } => {", within = "end"}]
-  [[control]]
-    id = "status:16"
-    module = "status"
-    clause = "S4"
-    what = "S4: the table and the function alike read a launch that never started as its program's exit"
-    fail_in = ["status::end", "status::lemma_a_programs_end_follows_a_start"]
-    also_in = []
-    state = "live"
-    edit = [
-      {file = "status.rs", text = "            End::Unstarted\n        },\n        _ => End::Unstarted,\n    }\n}", replacement = "            End::Unstarted\n        },\n        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        _ => End::Unstarted,\n    }\n}", within = "ended"},
-      {file = "status.rs", text = "        Launch::Expecting(_) | Launch::Ready | Launch::Broken { .. } => End::Unstarted,", replacement = "        Launch::Ready => match first {\n            Some(FirstEnd::Code(code)) => End::Exited(code),\n            _ => End::Unstarted,\n        },\n        Launch::Expecting(_) | Launch::Broken { .. } => End::Unstarted,", within = "end"},
-    ]
-  [[control]]
     id = "status:2"
     module = "status"
     what = "code: a failed stage is read as progress"
@@ -10994,90 +10621,20 @@ tables ../boxplan-lock/controls.toml
     fail_in = ["Stage::from_tag"]
     state = "live"
     edit = [{file = "status.rs", text = "            1 => Some(Stage::Cloned),", replacement = "            1 => Some(Stage::Mapped),", within = "Stage::from_tag"}]
-  [[control]]
-    id = "streams:1"
-    module = "streams"
-    clause = "R1"
-    what = "R1: a box has a terminal of its own whatever the caller's input is"
-    fail_in = ["streams::run_streams"]
-    state = "live"
-    edit = [
-      {file = "streams.rs", text = "        own_terminal: input,\n", replacement = "        own_terminal: true,\n", within = "run_streams"},
-    ]
-  [[control]]
-    id = "streams:2"
-    module = "streams"
-    clause = "R1"
-    what = "R1: a caller's terminal output is the box's output beside the box's own terminal"
-    fail_in = ["streams::run_streams"]
-    state = "live"
-    edit = [
-      {file = "streams.rs", text = "        output_is_it: input && output,\n", replacement = "        output_is_it: false,\n", within = "run_streams"},
-    ]
-  [[control]]
-    id = "streams:3"
-    module = "streams"
-    clause = "R1"
-    what = "R1: an output that is no terminal is replaced by the box's terminal"
-    fail_in = ["streams::run_streams"]
-    state = "live"
-    edit = [
-      {file = "streams.rs", text = "        output_is_it: input && output,\n", replacement = "        output_is_it: input,\n", within = "run_streams"},
-    ]
-  [[control]]
-    id = "streams:4"
-    module = "streams"
-    clause = "R1"
-    what = "R1: an error stream that is no terminal is replaced by the box's terminal"
-    fail_in = ["streams::run_streams"]
-    state = "live"
-    edit = [
-      {file = "streams.rs", text = "        error_is_it: input && error,\n", replacement = "        error_is_it: input,\n", within = "run_streams"},
-    ]
-  [[control]]
-    id = "streams:5"
-    module = "streams"
-    clause = "R1"
-    what = "R1: the box's terminal is shown on an output that is no terminal"
-    fail_in = ["streams::run_streams"]
-    state = "live"
-    edit = [
-      {file = "streams.rs", text = "        Some(ShownOn::Input)\n", replacement = "        Some(ShownOn::Output)\n", within = "run_streams"},
-    ]
-  [[control]]
-    id = "streams:6"
-    module = "streams"
-    clause = "R1"
-    what = "R1: a box with no terminal of its own has one shown"
-    fail_in = ["streams::run_streams"]
-    state = "live"
-    edit = [
-      {file = "streams.rs", text = "    let shown_on = if !input {\n        None\n", replacement = "    let shown_on = if !input {\n        Some(ShownOn::Input)\n", within = "run_streams"},
-    ]
-  [[control]]
-    id = "streams:7"
-    module = "streams"
-    clause = "R1"
-    what = "R1: a caller's terminal error stream is the box's beside the box's own terminal"
-    fail_in = ["streams::run_streams"]
-    state = "live"
-    edit = [
-      {file = "streams.rs", text = "        error_is_it: input && error,\n", replacement = "        error_is_it: false,\n", within = "run_streams"},
-    ]
-whole b3d1b22f4df1340681ef0ddaf8280aa63daa99b5ddf5bd8643e21db2d99f1f04 ../boxplan-lock/results/run-36.tsv
-whole 9e584aef80cdb89d5682e457c010a7e1851cfedcaa4973bc0fe641113eb079f8 ../boxplan-lock/refusals.toml
+whole ef9c9c5212ee786b0d7f63557a2de07027502c4189aa0ae1706b0a661b7ff90c ../boxplan-lock/results/run-24.tsv
+whole 85d948097f5a945042e18d35523ff8d2a8ab86acb7c643456a5b7ce4d89056ba ../boxplan-lock/results/run-32.tsv
+whole 229c8784c0308371a7ae36cbc0bdbd8a966509341a35bc81d97cfeb1e2ab0dfc ../boxplan-lock/refusals.toml
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
-whole ad32d3209436127a6d168dd1baeee6119a6fa96fb628905f68c8819be8e99378 ../boxplan-model/src/ends.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
 whole 409b3280f1db8b3b22bef589f01de73bf5febfdc7912e0c20740a372f2fd6da5 ../boxplan-model/src/found.rs
 whole e536f261e1091931b4e152abe9830947b222c0e5c105b0480d5204eb249c4ff3 ../boxplan-model/src/launch.rs
-whole d27cbc1b7daac65c7dbbb9623d625b312a13e2b528af9fa8058a3d09e3d8c1ad ../boxplan-model/src/lib.rs
+whole 979716fa5830ec7735d6256bcbccb5ed48cb5042c5fd54b3f0c64bf01b53699a ../boxplan-model/src/lib.rs
 whole 93fb45ecbd68a4f8f8153c42fde01c8584bc2a432bfce1339625ed491669bf9c ../boxplan-model/src/proofs.rs
 whole 69ff41dff30d3bd92351e92b41c9da7340c2420952712e31285562f082094e10 ../boxplan-model/src/props.rs
 whole 9663942fa35320bc0376e6b4aebf4d37baa9568ccdad717e9012b03632103a84 ../boxplan-model/Cargo.toml
-whole de6c0d0ce72c31c26b941e896c7c444ded7bb4d46b4da6184421fc7d0525cad8 ../boxplan-probe/src/authority.rs
-whole a0a75435244251f63e7e3b5c5e0531eeb90086781294568934a9f437806679b2 ../boxplan-probe/src/authority_sys.rs
+whole 018d66617df6361ebd4667e40e5a4868144048e97bda0219df416539bc221400 ../boxplan-probe/src/authority.rs
+whole c9b87301dd2f226bf87f241cb551dd7213785034a7b53b51e1e9e510a75ddea0 ../boxplan-probe/src/authority_sys.rs
 whole 89eeb9f1cd275e9243da08b7bddc2d36b350c4ed3c775e97e482ea6c494c781f ../boxplan-probe/src/credentials.rs
 whole b67ce6e9083c830e198b23d6a371975e7d443316ce2beac23b97c0a4956c16c2 ../boxplan-probe/src/exec.rs
 whole aaf50b7822ffb10e520fd8f3cacb933c5406830c44c4b723f5b6a18c4a763090 ../boxplan-probe/src/exec_sys.rs
@@ -11087,7 +10644,7 @@ whole aa20eeae96f499b2f3194fad34f6736d8d3fc310f40f710e86e1fbe8873c4f37 ../boxpla
 whole 7cba7ff664e5df05430da7fc86bd334201a1b7285896f70f888bae163a00d4e1 ../boxplan-probe/src/groups_sys.rs
 whole e259a9c1637b1bb5c6e72ce42e5d3ca6541ded50b8b891264c3b96b5ffb13808 ../boxplan-probe/src/handover.rs
 whole ec555a86b674fd6d89ea60e8cd36ad9066424a6343cd2f8ee3ea8cb849e8fbe5 ../boxplan-probe/src/lifetime.rs
-whole 281805d4c5852312c0770fcc8b091399c0ae28ff54db495607840e04063aa534 ../boxplan-probe/src/main.rs
+whole b72c09ecaf4b45180c45c8a69f6dd25576d85162f78577c843dfae37447cc53e ../boxplan-probe/src/main.rs
 whole ef53bac2331d1ae843df921a4e9fe9a325feed1bbed3b351bd00753f88a4fdc4 ../boxplan-probe/src/mounts.rs
 whole 8801e2e6149d3fcebe2ba8350aa26fbf62a48595997ddc712207f953af203fa9 ../boxplan-probe/src/mounts_sys.rs
 whole aed47e596cf287a3f0b3cd61eebf6539dec5ebefe644c61eaad18d65c0b22a4d ../boxplan-probe/src/network.rs
@@ -11108,9 +10665,8 @@ whole e9f81768dcddbb2555d9d070454ceee030b41682bd3cc44379b16f3f08bee135 ../fv-cer
 whole ef743783a28a69f5b8f2684db344cd89ffd67dc72003d3db7fc4fcf1d8708d4e ../fv-certfile/src/lib.rs
 whole 1c9f521da2e589e920892cc375c748479e3e49850f3136d5c37ccd9ec349ce37 ../fv-recheck/Cargo.toml
 whole 3fd7582f3c9022d28562dd03eb2003e809c6eb4669ab6e7c346ae9b3e18661cd ../fv-recheck/src/lib.rs
-whole bef5205c1291362b5c5dc1ec19c1c216412a16ef213bbfc42b674981ea11b415 ../fv-boxplan/src/lib.rs
-whole 5b9de3258ad96f956e5364e7b1be1542a9680ddaffcd11c0b0382aff2a6a47c1 ../fv-boxplan/tests/certificates.rs
-whole a33216880fc292e2cfa473e59cb27767760e970c2cb6ba0b6624a3719cfa8c72 ../fv-boxplan/tests/ends.rs
+whole 845865a432ea7bfcad733077402937fee181d5adeb9e48df255bd913aa4fcce9 ../fv-boxplan/src/lib.rs
+whole 01da7a42d921c83e442c2d510b5df6dab8dcbbc5b695aebf9c7994f93e6d7c21 ../fv-boxplan/tests/certificates.rs
 whole 21903b473393a62295fd21b3196dd46124b67f9e84bd9ca647262b03e1cf1ad9 ../fv-boxplan/tests/extent.rs
 whole 1aceb8e1e09cb31d46fdb868bd8a623510e820036879d44e00a40075a1ed4740 ../fv-boxplan/tests/replay.rs
 whole 4ec82ec7d9d6507520d85ac6935779c49cba15358f260ff64dc308a4cc6aa3d1 ../fv-boxplan/tests/rows.rs
@@ -11189,8 +10745,8 @@ absent ../fv-explore/build.rs
 absent ../fv-cert/build.rs
 absent ../fv-certfile/build.rs
 absent ../fv-recheck/build.rs
-whole 0232c2f8ae6d9222a1ce20937b4964c3e7009ad41bbccf5c05af39563b901032 ../../.github/workflows/ci-kani.yml
-whole 7046762a683988cb03b3f6aa122eeffea715e096ffd2026d29baa29b65527fdb ../../scripts/kani.sh
+whole c1a1fe4c31b00bd6d872d89c246df01f8a5b325ff69d15c4759b7947b92b9936 ../../.github/workflows/ci-kani.yml
+whole 42994eafc2b9aa2d5bed4f7b0389e3c4df527e3ab53e92269070fb8941607ef1 ../../scripts/kani.sh
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::no_order_of_steps_execs_before_the_full_drop
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_reaches_the_exec
 row ../../scripts/kani-harnesses.txt: boxplan cover creds::kani_proofs::the_planned_drop_under_an_init_reaches_the_exec
@@ -11203,7 +10759,6 @@ row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::the_ranges
 row ../../scripts/kani-harnesses.txt: boxplan cover ids::kani_proofs::the_slot_given_is_no_live_boxs
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::every_planned_order_reaches_the_report
 row ../../scripts/kani-harnesses.txt: boxplan cover net::kani_proofs::no_order_of_steps_reports_a_network_that_is_not_as_planned
-row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_programs_end_follows_a_start
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_record_decodes_from_its_bytes
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::a_start_means_every_stage_succeeded_in_order
 row ../../scripts/kani-harnesses.txt: boxplan cover status::kani_proofs::accepted_bytes_encode_back_to_themselves
@@ -11233,4 +10788,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 3885fd83298d7f6e97a0bfdb8c21b5a3c94235602bac2715c64538d5ad1b628c ../../scripts/verus.sh
+whole 493384144b5cc6e1c56336787b143079cf748e42394fdc965f4aa2ca42bdccab ../../scripts/verus.sh

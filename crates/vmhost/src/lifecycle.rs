@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 /// The lifecycle states of the `minvmd` daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[non_exhaustive]
 pub enum Lifecycle {
     /// No state file exists; daemon has never been provisioned.
     NotProvisioned,

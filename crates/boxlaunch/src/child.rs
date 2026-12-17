@@ -11,9 +11,8 @@
 //!
 //! Both processes are fork-style copies of the daemon (no `CLONE_VM`), so the
 //! pointers in a [`ChildPlan`] stay valid here whatever the daemon does with
-//! its own copies after the clone. The design's supervisor is a separate
-//! sealed binary started with shared memory and an immediate exec, so that no
-//! daemon memory enters the box; that is a later step.
+//! its own copies after the clone. Neither is a separate binary started with
+//! an exec.
 
 use boxplan::creds::{DropStep, under_init};
 use boxplan::status::{Stage, StatusRecord};
@@ -69,6 +68,16 @@ pub(crate) struct Faults {
     pub(crate) keep_terminal: bool,
 }
 
+/// What a launch that becomes its program's init is given.
+#[derive(Clone, Copy)]
+pub(crate) struct Init {
+    /// Where the init reports the signal that ended its program, a path
+    /// inside the box's root, or null for an init with no report.
+    pub(crate) report: *const libc::c_char,
+    /// The init's program, which this machine was seen to run.
+    pub(crate) image: &'static boxinit::Image,
+}
+
 /// Everything the two processes need, built by the daemon before the clone.
 pub(crate) struct ChildPlan {
     /// The status pipe's write end.
@@ -111,11 +120,9 @@ pub(crate) struct ChildPlan {
     /// The steps of the credential drop, in the kernel's order
     /// ([`boxplan::creds::drop_plan`]). The last is the exec.
     pub(crate) drop_steps: &'static [DropStep],
-    /// For a launch that stays in the box as its program's init: where the
-    /// init reports the signal that ended its program, a path inside the
-    /// box's root, or null for an init with no report. Each step of such a
+    /// For a launch that becomes its program's init. Each step of such a
     /// launch is what [`boxplan::creds::under_init`] gives for it.
-    pub(crate) init: Option<*const libc::c_char>,
+    pub(crate) init: Option<Init>,
     /// The capabilities no box may hold, dropped from the bounding set.
     pub(crate) forbidden: *const u32,
     /// How many of them there are.
@@ -133,7 +140,7 @@ pub(crate) struct ChildPlan {
     pub(crate) box_uid: libc::uid_t,
     /// The directory the box's root is built on, by the number of the
     /// descriptor the daemon opened for it, or none for a launch that keeps
-    /// the daemon's root (the first slices' tests).
+    /// the daemon's root (some tests).
     pub(crate) root_staging: Option<libc::c_int>,
     /// The mounts of the box's root, in the kernel's order.
     pub(crate) root_steps: *const RawStep,
@@ -834,8 +841,7 @@ impl ChildPlan {
     }
 
     /// Makes every mount in the new mount namespace private, as the
-    /// prototype does: the one real mount operation of this slice, and the
-    /// proof that the launch holds its namespace's capabilities.
+    /// prototype does.
     fn make_root_private(&self) {
         // SAFETY: mount with static NUL-terminated strings and null fstype
         // and data, which a propagation change ignores; async-signal-safe.

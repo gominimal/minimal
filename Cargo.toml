@@ -40,10 +40,13 @@ members = [
     "crates/sandbox",
     "crates/boxes",
     "crates/boxlaunch",
+    "crates/boxinit",
     "crates/boxplan",
+    "crates/boxtypes",
     "crates/stdlib",
     "crates/switch",
     "crates/version",
+    "crates/vmhost",
 ]
 # Local checkout of our ChrisTitusTech/vt100-rust fork (vt100-ctt); built and
 # published standalone.
@@ -305,8 +308,11 @@ boxplan = { path = "crates/boxplan" }
 boxlaunch = { path = "crates/boxlaunch" }
 sandbox = { path = "crates/sandbox" }
 boxes = { path = "crates/boxes" }
+boxinit = { path = "crates/boxinit" }
+boxtypes = { path = "crates/boxtypes" }
 switch = { path = "crates/switch" }
 version = { path = "crates/version" }
+vmhost = { path = "crates/vmhost" }
 
 stdlib = { path = "crates/stdlib" }
 

@@ -2,17 +2,17 @@
 //!
 //! `MINIMALD_BOX_LAUNCHER` is read once, when the daemon starts
 //! ([`init_box_launcher_from_env`], the sandbox layer's). Unset, empty or `hakoniwa`, every box
-//! launches through hakoniwa as it always has. `boxlaunch` runs the first
-//! slice through our own launcher (`boxlaunch`, planned by
+//! launches through hakoniwa as it always has. `boxlaunch` runs these
+//! boxes through our own launcher (`boxlaunch`, planned by
 //! `sandbox::launch_plan`): an argv entrypoint on pipes, or the login shell
 //! or an argv on the terminal the daemon opens for the box (the launch takes
 //! its slave; the daemon keeps its master and writes its notices onto the
 //! slave, as for hakoniwa), any network, no lifecycle-hook launch, on a
 //! daemon whose own ids the kernel's planner maps a box onto
 //! (`sandbox::launch_plan::Refusal::Ids`). A `host_ip` box's program waits at the launcher's held gate until
-//! the box's PID namespace is recorded for the hostname proxy (NET-070), as
+//! the box's PID namespace is recorded for the hostname proxy, as
 //! the hakoniwa path's namespace gate holds it, and a box the host placed in
-//! a classifier leaf (NET-079) is born in it.
+//! a classifier leaf is born in it.
 //! Every other box is refused by name while the switch is on (the sandbox's
 //! own `PlanError`); none falls back to hakoniwa, so a run with the switch
 //! on never measures hakoniwa by accident.
@@ -43,9 +43,16 @@ pub(crate) use sandbox::config::chosen_box_launcher;
 pub use sandbox::config::{BOX_LAUNCHER_ENV, BoxLauncherChoice, init_box_launcher_from_env};
 
 /// A refusal of the sandbox's plan, which names its feature itself, with
-/// the word that the switch is on.
+/// the word that the switch is on and what launches the box. An attachment
+/// the hakoniwa path's box fails on too gets no such word.
 fn sandbox_refusal(refusal: &sandbox::Refusal) -> String {
-    format!("{BOX_LAUNCHER_ENV}=boxlaunch is set: {refusal}")
+    if matches!(refusal, sandbox::Refusal::AttachmentRefused { .. }) {
+        return format!("{BOX_LAUNCHER_ENV}=boxlaunch is set: {refusal}");
+    }
+    format!(
+        "{BOX_LAUNCHER_ENV}=boxlaunch is set: {refusal}. To launch this box, start the daemon \
+         without {BOX_LAUNCHER_ENV}"
+    )
 }
 
 /// The account of a boxlaunch box's end
@@ -102,7 +109,7 @@ pub(crate) struct BoxlaunchBackend {
     exit: Option<ExitReason>,
     /// The plan's sources and staging directory, held for the box's life.
     _planned: sandbox::PlannedBox,
-    /// The box's classifier leaf (NET-079), removed once the box is gone: a
+    /// The box's classifier leaf, removed once the box is gone: a
     /// leaf does not outlive the box it decided.
     leaf: Option<sandbox::config::ClassifierLeaf>,
 }
@@ -213,7 +220,7 @@ impl ProcessBackend for BoxlaunchBackend {
     }
 
     /// The daemon's word on a gate the launch holds for a program the spec
-    /// names (#4184): the gate opens, when the kernel's bookkeeping says it
+    /// names: the gate opens, when the kernel's bookkeeping says it
     /// is owed (`boxplan::duty`, theorem G4), and the launch is read on to
     /// its program for a moment. Nothing for a box that was not held, and
     /// nothing the second time.
@@ -283,7 +290,7 @@ pub(super) struct BoxProgram {
 /// whose master the daemon keeps, as [`Launched::master`].
 ///
 /// A host-address box (`host_ip`) is held at its gate until its PID
-/// namespace is recorded for the hostname proxy's owner lookup (NET-070), so
+/// namespace is recorded for the hostname proxy's owner lookup, so
 /// no connection it opens reaches the proxy unattributed; a box whose
 /// namespace cannot be recorded is ended before its program runs. The record
 /// reads the box's first process: unlike hakoniwa's supervisor, the
@@ -291,7 +298,7 @@ pub(super) struct BoxProgram {
 ///
 /// With `hold_program`, a program the spec names stays at that gate past the
 /// launch, in every network mode, as the hakoniwa path's
-/// [`Launched::program_gate`] holds it (#4184): the box is whole, wired and
+/// [`Launched::program_gate`] holds it: the box is whole, wired and
 /// recorded, and its program has not started. The host opens the gate on
 /// the box actor's word ([`BoxProcess::release_program`]). A box that is
 /// ended or dropped first never runs its program: the gate is the launch's,
@@ -397,8 +404,8 @@ pub(super) async fn launch(
     } else {
         planned_box
     };
-    // A program the spec names runs under an init, as on the hakoniwa path
-    // (#4174), which reports a signal's end here.
+    // A program the spec names runs under an init, as on the hakoniwa path,
+    // which reports a signal's end here.
     let (planned_box, init_end) = if named {
         (
             planned_box.with_program_under_init()?,
@@ -506,8 +513,8 @@ pub(crate) struct Started {
 
 pub(crate) use sandbox::launch_run::Program;
 
-/// Records the box `launching`, held at its gate, against task run `run`
-/// (BOX-013), as a task container is recorded, so a stop of the run's box
+/// Records the box `launching`, held at its gate, against task run `run`,
+/// as a task container is recorded, so a stop of the run's box
 /// ends it too: by its supervisor, this daemon's child, not yet reaped.
 ///
 /// The box's processes are the supervisor's descendants in the daemon's own
@@ -527,7 +534,7 @@ pub(crate) fn record_held_task_box(
 ///
 /// `held_for`: a host-address box held at its gate (`with_held_gate`) until
 /// its PID namespace is recorded for the hostname proxy's owner lookup
-/// (NET-070) under this session; a box whose namespace cannot be recorded is
+/// under this session; a box whose namespace cannot be recorded is
 /// ended before its program runs. The record reads the box's first process:
 /// unlike hakoniwa's supervisor, the launcher's stays outside the box's PID
 /// namespace.
@@ -545,7 +552,7 @@ pub(crate) async fn start_box(
 ) -> io::Result<Started> {
     let at_gate = move |launching: &boxlaunch::Launching| -> io::Result<_> {
         if let Some(session_id) = held_for {
-            // NET-070: a box the proxy could not attribute does not run.
+            // A box the proxy could not attribute does not run.
             let first = launching.first_pid().ok_or_else(|| {
                 io::Error::other("box launcher: the box's first process is not known")
             })?;
@@ -613,5 +620,9 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("network provider"), "{said}");
+        assert!(
+            said.ends_with("start the daemon without MINIMALD_BOX_LAUNCHER"),
+            "{said}"
+        );
     }
 }

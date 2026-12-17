@@ -1,35 +1,26 @@
-//! The rule the daemon applies to a task's `attachments.dir` / `attachments.file` entries
-//! (inbox#602).
+//! The rule the daemon applies to a task's `attachments.dir` and `attachments.file` entries.
 //!
-//! A task's entries come from the project's `minimal.toml`, and the copy the
-//! daemon reads is the one in the box's working tree, which anything in the box
-//! can edit. The daemon holds no copy of the user's `[patches]` policy to judge
-//! them against, so it allows only what stays inside the box: an entry under
-//! `~/`, which the daemon expands against the session's home (see
-//! [`mctx::AttachmentHome::Session`]; `mctx` refuses a link or a `..` on such a
-//! path). Any other entry names a path on the machine the daemon runs on, and
-//! the task is refused before anything is read or mounted. A loadout's
-//! attachments, which `min` judges against the policy, copy host files into the
-//! box at activation; they are not a live mount.
+//! The daemon reads `minimal.toml` from the box's working tree, which anything in the box can
+//! edit, and holds no copy of the user's `[patches]` policy. So it allows only an entry under
+//! `~/`, expanded against the session's home (see [`mctx::AttachmentHome::Session`]), where `mctx`
+//! refuses a link or a `..` on the path. Any other
+//! entry names a path on the daemon's machine, and the task is refused before anything is read
+//! or mounted.
 //!
-//! A nested `run <task>` that a task's sandbox sends over its environment
-//! channel is judged by [`NestedTaskAttachmentGate`], set on every context the
-//! daemon builds ([`config_builder`]). That path expands `~/` against the
-//! daemon's own home, not the box's, so it refuses every entry, and every
-//! mapping the task's packages declare.
+//! A nested `run <task>` from a task's sandbox is judged by [`NestedTaskAttachmentGate`]. That path
+//! expands `~/` against the daemon's own home, so it refuses every entry, and every mapping the
+//! task's packages declare.
 
 use std::sync::Arc;
 
-/// The first entry of `attachment` that is not under `~/`, as declared, and
-/// whether it is a file entry. Directory entries come first, each kind in
-/// declaration-key order, so the same entry is named on every run.
+/// The first entry of `attachment` that is not under `~/`, and whether it is a file entry.
+/// Directory entries come first, each kind in key order, so the same entry is named on every run.
 fn first_entry_outside_home(attachment: &mfile::EnvAttachments) -> Option<(&str, bool)> {
     let dirs = attachment.dir.keys().map(|key| (key.as_str(), false));
     let files = attachment.file.keys().map(|key| (key.as_str(), true));
     dirs.chain(files).find(|(key, _)| !key.starts_with("~/"))
 }
 
-/// `attachments.dir` or `attachments.file`, for a refusal naming an entry.
 fn kind(is_file: bool) -> &'static str {
     if is_file {
         "attachments.file"
@@ -38,8 +29,7 @@ fn kind(is_file: bool) -> &'static str {
     }
 }
 
-/// Refuses task `task_name` when `attachment` declares an entry that is not under
-/// `~/`.
+/// Refuses task `task_name` when `attachment` declares an entry that is not under `~/`.
 ///
 /// # Errors
 ///
@@ -61,10 +51,8 @@ pub(crate) fn refuse_attachments_outside_home(
     ))
 }
 
-/// The gate of a nested `run <task>` sent over a task sandbox's environment
-/// channel, on a context the daemon built. It refuses a task that declares
-/// any attachment entry. The refusal names `min task run <task>` only when every
-/// entry is under `~/`, since that run refuses any other entry too.
+/// Refuses a nested `run <task>` that declares any attachment entry. The refusal names
+/// `min task run <task>` only when every entry is under `~/`, since that run refuses any other.
 #[derive(Debug, Default)]
 pub(crate) struct NestedTaskAttachmentGate;
 
@@ -109,10 +97,15 @@ impl mctx::TaskAttachmentGate for NestedTaskAttachmentGate {
         let Some(first) = mappings.first() else {
             return Ok(());
         };
+        let task_name = task_name.escape_debug();
+        let remedy = if mappings.iter().all(|m| m.declared.starts_with("~/")) {
+            format!("; run it with `min task run {task_name}` instead")
+        } else {
+            String::new()
+        };
         Err(mctx::Error::Other(anyhow::anyhow!(
             "refused task '{task_name}': package `{package}` maps in the {kind} `{entry}`, and a \
-             task run from inside another task may map in nothing",
-            task_name = task_name.escape_debug(),
+             task run from inside another task may map in nothing{remedy}",
             package = first.package.escape_debug(),
             kind = if first.is_file { "file" } else { "directory" },
             entry = first.declared.escape_debug(),
@@ -120,20 +113,17 @@ impl mctx::TaskAttachmentGate for NestedTaskAttachmentGate {
     }
 }
 
-/// The task attachment policy of every context the daemon builds.
 fn policy() -> mctx::TaskAttachmentPolicy {
     mctx::TaskAttachmentPolicy::Gated(Arc::new(NestedTaskAttachmentGate))
 }
 
-/// A config builder for a context the daemon builds, with [`policy`] set.
+/// A config builder with [`policy`] set, for every context the daemon builds.
 pub(crate) fn config_builder() -> mctx::ConfigBuilder {
     mctx::ConfigBuilder::new().with_task_attachment_policy(policy())
 }
 
-/// A context over a scratch project whose `minimal.toml` holds `manifest`
-/// after an `[upstream]` on mctx's fake package set, built as the daemon
-/// builds one ([`config_builder`]). Returns the project and state
-/// directories, which must outlive the context.
+/// A context over a scratch project whose `minimal.toml` holds `manifest` after an `[upstream]`
+/// on mctx's fake package set. The returned directories must outlive the context.
 #[cfg(test)]
 pub(crate) fn fixture_ctx(manifest: &str) -> (tempfile::TempDir, tempfile::TempDir, mctx::Context) {
     let repo = tempfile::tempdir().unwrap();
@@ -231,8 +221,6 @@ mod tests {
         ));
     }
 
-    /// The daemon's contexts gate a nested `run <task>`: a task with any
-    /// attachment entry, `~/` or absolute, is refused, and one with none passes.
     #[test]
     fn daemon_contexts_refuse_every_attachment_on_a_nested_run() {
         let (_repo, _state, mut ctx) = fixture_ctx(
@@ -289,7 +277,8 @@ mod tests {
         assert_eq!(
             err,
             "refused task 'peek': package `codex` maps in the directory `~/.codex`, and a task \
-             run from inside another task may map in nothing"
+             run from inside another task may map in nothing; run it with `min task run peek` \
+             instead"
         );
     }
 }

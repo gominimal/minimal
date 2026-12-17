@@ -13444,6 +13444,76 @@ async fn an_attach_whose_box_exited_names_the_exit_on_every_path() {
     );
 }
 
+#[test]
+fn attached_terminal_says_the_box_ran_past_its_timeout() {
+    let target = ending_target("local0");
+    let exec_id = minimald_rpc::exec::ExecId::parse(AN_EXEC_ID).unwrap();
+    let timed_out = |state: &str, exit_code: Option<i32>| {
+        let mut entry = ending_entry(state);
+        entry.reason = Some("timeout".to_owned());
+        entry.exit_code = exit_code;
+        BoxAfterAttach::Listed(entry)
+    };
+    let message = "web ran past its timeout and ended. Its files are kept.\n".to_owned()
+        + &crate::human_output::Style::for_stderr()
+            .next_step("min box attach web", "start it again");
+    // (record state, exit code in the record, code ssh reported, exit code of min)
+    let ways = [
+        ("exited", Some(124), ENTRYPOINT_ENDED_ATTACH, 0),
+        ("exited", Some(124), DAEMON_ENDED_ATTACH, 0),
+        ("exited", None, DAEMON_ENDED_ATTACH, 0),
+        ("exited", Some(124), 0, 0),
+        ("stopped", None, DAEMON_ENDED_ATTACH, DAEMON_ENDED_ATTACH),
+        (
+            "stopped",
+            None,
+            ENTRYPOINT_ENDED_ATTACH,
+            DAEMON_ENDED_ATTACH,
+        ),
+        ("stopped", None, 0, DAEMON_ENDED_ATTACH),
+    ];
+    for (state, exit_code, reported, exit) in ways {
+        let after = timed_out(state, exit_code);
+        let expected = AttachEnding {
+            code: exit,
+            notice: Some(message.clone()),
+        };
+        let way = format!("{state} {exit_code:?}, reported {reported}");
+        assert_eq!(
+            attach_ending(&target, reported, &after).as_ref(),
+            Ok(&expected),
+            "attach_ending: {way}"
+        );
+        assert_eq!(
+            box_attach_ending(&target, reported, &after, BoxRestart::NotRestarted).as_ref(),
+            Ok(&expected),
+            "box_attach_ending: {way}"
+        );
+        assert_eq!(
+            box_attach_ending(&target, reported, &after, BoxRestart::Unread).as_ref(),
+            Ok(&expected),
+            "box_attach_ending, restart unread: {way}"
+        );
+        assert_eq!(
+            crate::cmd::attach_ended_outcome(&expected, &after),
+            "timed out",
+            "{way}"
+        );
+    }
+    // An exec attach ends with the same message whatever code the exec
+    // ended with.
+    for reported in [0, 1, 137, ENTRYPOINT_ENDED_ATTACH, DAEMON_ENDED_ATTACH] {
+        let ending =
+            exec_attach_ending(&target, &exec_id, reported, &timed_out("exited", Some(124)))
+                .expect("an ending");
+        assert_eq!(
+            ending.notice.as_deref(),
+            Some(message.as_str()),
+            "reported {reported}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn attach_ended_from_other_side_notice_exit254() {
     let alpha = AttachHost::start("alpha.local-minvmd0").await;
@@ -13536,7 +13606,11 @@ async fn attach_ended_from_other_side_notice_exit254() {
         exited_ending("timeout", None),
         AttachEnding {
             code: 0,
-            notice: Some("Detached: web ran past its timeout and ended.".to_owned())
+            notice: Some(
+                "web ran past its timeout and ended. Its files are kept.\n".to_owned()
+                    + &crate::human_output::Style::for_stderr()
+                        .next_step("min box attach web", "start it again")
+            )
         }
     );
     // An OOM record stores exit code 137 too. The line names the OOM.
@@ -30569,8 +30643,8 @@ fn is_error_code(text: &str) -> bool {
 /// object, read from the product source: the literal each
 /// `MachineModeFailure::new` call passes, each `CODE` constant and `code:`
 /// field, and each literal or string constant a `fn code` returns. The
-/// defined errors of a refused box spec live in the `boxes` crate, so its
-/// `bep.rs` is read too.
+/// defined errors of a refused box spec live in the `boxtypes` crate, so
+/// its `bep.rs` is read too.
 fn emitted_error_codes(manifest_dir: &str) -> std::collections::BTreeSet<String> {
     const NEW_NEEDLE: &str = concat!("MachineModeFailure", "::new(");
     const FN_CODE_NEEDLE: &str = concat!("fn ", "code(");
@@ -30589,7 +30663,7 @@ fn emitted_error_codes(manifest_dir: &str) -> std::collections::BTreeSet<String>
             }
         }
     }
-    files.push(manifest.join("../boxes/src/core/bep.rs"));
+    files.push(manifest.join("../boxtypes/src/core/bep.rs"));
     let sources: Vec<String> = files.iter().map(|path| product_source(path)).collect();
 
     // String constants, so a `fn code` that returns one resolves to its value.

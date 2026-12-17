@@ -8,9 +8,14 @@
 //! The zone never says NXDOMAIN for a box that exists and never hands out an address nothing is
 //! answering on. Every in-zone negative is authoritative and carries the zone's SOA so the host
 //! resolver caches it (RFC 2308).
+//!
+//! The module also holds the one definition of the lines on the box-name channel, from
+//! [`Hello`] to [`RegistrationReply`], which every node and every answerer reads and writes.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
+
+use serde::{Deserialize, Serialize};
 
 /// The zone every decision here is authoritative for, and nothing else: `min.internal`. Every
 /// other name is out of zone.
@@ -27,8 +32,8 @@ const _: () = assert!(ANSWER_TTL_SECS <= 15);
 ///
 /// Bump it whenever a line on the channel changes shape, including an added optional field,
 /// because an installed answerer from an earlier release ignores a field it does not know and
-/// misreads the line. The wire snapshot test beside the VM host daemon's channel types fails when
-/// they change while this number stays the same.
+/// misreads the line. The VM host daemon's wire snapshot test fails when a channel message in this
+/// module changes while this number stays the same.
 pub const CHANNEL_PROTOCOL_VERSION: u32 = 4;
 
 /// The label of the host's node row, whose zone name is [`HOST_ROW_NAME`]. The store's reserved
@@ -252,6 +257,161 @@ fn in_zone(name: &str) -> bool {
         .is_some_and(|label| !label.is_empty())
 }
 
+/// The `holder` a hello's reply names when the installed host service holds the answerer.
+pub const SERVICE_HOLDER: &str = "service";
+
+/// The `holder` a hello's reply names when a daemon holds the answerer in the interim.
+pub const DAEMON_HOLDER: &str = "daemon";
+
+/// One zone row on the channel. The holder re-applies the address gate as it folds the row in, so
+/// no registration can put an address in the zone that the host may not be told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredRow {
+    /// The row's full zone name, such as `web.min.internal`.
+    pub name: String,
+    /// The address the name answers at. A live row with no address is a held name with nothing
+    /// to tell (NODATA), not a dead one.
+    pub address: Option<Ipv4Addr>,
+    /// Whether the row's box is running.
+    pub live: bool,
+    /// A dormant creation's row, whose box is away and may resume at the address. It answers
+    /// nothing and never takes a name from another node's row. Absent on the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub address_only: bool,
+    /// A running host-address box's name, which answers at the node's own address that every such
+    /// box on the node shares. Such a row claims nothing in the address book, so one box's end
+    /// never frees the node's address. Absent on the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub node_address: bool,
+}
+
+/// The first line a node sends on the channel. A version other than [`CHANNEL_PROTOCOL_VERSION`]
+/// is the one reason a healthy channel refuses a node outright.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Hello {
+    /// The node's id: its canonical state directory and VM name, joined by `#`.
+    pub node: String,
+    /// The channel protocol version the node speaks.
+    pub version: u32,
+}
+
+/// One publish line: a whole table's zone rows.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PublishRequest {
+    /// Every row of the node's table.
+    pub rows: Vec<RegisteredRow>,
+}
+
+/// Asks the answerer for an address of the box range. The answerer picks the lowest free address,
+/// so co-resident nodes never self-assign. Asking again for the same box returns the same address.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AllocateRequest {
+    /// The box name the address is for.
+    pub allocate: String,
+    /// The address the box was created at, when a resume asks. The answerer returns it while no
+    /// other box holds it, so a resume never moves the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Ipv4Addr>,
+}
+
+/// Gives back the address an [`AllocateRequest`] handed out for a box.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReleaseAddressRequest {
+    /// The box name whose address is released.
+    pub release: String,
+}
+
+/// Any line a node sends after its hello. The line carries no tag, so each variant's fields
+/// tell it apart.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum NodeLine {
+    /// A [`PublishRequest`].
+    Publish(PublishRequest),
+    /// An [`AllocateRequest`].
+    Allocate(AllocateRequest),
+    /// A [`ReleaseAddressRequest`].
+    Release(ReleaseAddressRequest),
+}
+
+/// A published row the answerer did not take, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedRow {
+    /// The row's zone name.
+    pub name: String,
+    /// Why the answerer did not take it.
+    pub reason: String,
+}
+
+/// The answerer's reply to every line a node sends.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RegistrationReply {
+    /// Whether the answerer accepted the line.
+    pub ok: bool,
+    /// Why the answerer refused the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The published rows the answerer did not take.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedRow>,
+    /// [`SERVICE_HOLDER`] or [`DAEMON_HOLDER`]. Present only on a hello's reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// The address an [`AllocateRequest`] was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<Ipv4Addr>,
+}
+
+impl RegistrationReply {
+    /// The reply that accepts a hello, naming who holds the answerer.
+    #[must_use]
+    pub fn hello(holder: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            refused: Vec::new(),
+            holder: Some(holder.into()),
+            address: None,
+        }
+    }
+
+    /// The reply that accepts a publish, with the rows it did not take.
+    #[must_use]
+    pub fn published(refused: Vec<RefusedRow>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            refused,
+            holder: None,
+            address: None,
+        }
+    }
+
+    /// The reply that hands out `address` to an [`AllocateRequest`].
+    #[must_use]
+    pub fn allocated(address: Ipv4Addr) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            refused: Vec::new(),
+            holder: None,
+            address: Some(address),
+        }
+    }
+
+    /// The reply that refuses a line for `reason`.
+    #[must_use]
+    pub fn refused(reason: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(reason.into()),
+            refused: Vec::new(),
+            holder: None,
+            address: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -461,5 +621,73 @@ mod tests {
         for name in [soa.owner, soa.mname, soa.rname] {
             assert!(name.ends_with('.'), "{name} is absolute");
         }
+    }
+
+    /// Every channel type in the pinned wire document, as both forms, read and written again
+    /// byte for byte, so a `default` taken off a field fails on the minimal form.
+    #[test]
+    fn box_name_messages_round_trip() {
+        use super::{
+            AllocateRequest, CHANNEL_PROTOCOL_VERSION, Hello, NodeLine, PublishRequest, RefusedRow,
+            RegisteredRow, RegistrationReply, ReleaseAddressRequest,
+        };
+        use serde::Serialize;
+        use serde::de::DeserializeOwned;
+        use serde_json_lenient::Value;
+
+        fn round_trips<T: Serialize + DeserializeOwned>(types: &Value, ty: &str) {
+            let forms = types[ty]
+                .as_object()
+                .unwrap_or_else(|| panic!("the wire document has no {ty}"));
+            for (form, json) in forms {
+                let parsed: T = serde_json_lenient::from_value(json.clone())
+                    .unwrap_or_else(|error| panic!("the {form} {ty} does not parse: {error}"));
+                assert_eq!(
+                    &serde_json_lenient::to_value(&parsed).expect("the value serializes"),
+                    json,
+                    "the {form} {ty} changes when it is read and written again"
+                );
+            }
+        }
+
+        let document: Value = serde_json_lenient::from_str(include_str!(
+            "../../../minvmd/tests/golden/answerer_channel.json"
+        ))
+        .expect("the wire document is JSON");
+        assert_eq!(document["version"], CHANNEL_PROTOCOL_VERSION);
+        let types = &document["types"];
+        assert_eq!(
+            types.as_object().map(serde_json_lenient::Map::len),
+            Some(7),
+            "the wire document pins a type this test does not read"
+        );
+        round_trips::<Hello>(types, "Hello");
+        round_trips::<RegisteredRow>(types, "RegisteredRow");
+        round_trips::<PublishRequest>(types, "PublishRequest");
+        round_trips::<AllocateRequest>(types, "AllocateRequest");
+        round_trips::<ReleaseAddressRequest>(types, "ReleaseAddressRequest");
+        round_trips::<RefusedRow>(types, "RefusedRow");
+        round_trips::<RegistrationReply>(types, "RegistrationReply");
+
+        let node_line = |ty: &str, form: &str| -> NodeLine {
+            serde_json_lenient::from_value(types[ty][form].clone())
+                .unwrap_or_else(|error| panic!("the {form} {ty} is not a node line: {error}"))
+        };
+        assert!(matches!(
+            node_line("PublishRequest", "full"),
+            NodeLine::Publish(_)
+        ));
+        assert!(matches!(
+            node_line("AllocateRequest", "full"),
+            NodeLine::Allocate(_)
+        ));
+        assert!(matches!(
+            node_line("AllocateRequest", "minimal"),
+            NodeLine::Allocate(_)
+        ));
+        assert!(matches!(
+            node_line("ReleaseAddressRequest", "full"),
+            NodeLine::Release(_)
+        ));
     }
 }

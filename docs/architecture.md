@@ -8,6 +8,7 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 
 - `args`: types for the argument schema of tasks and sideload parameters.
 - `async-dialog`: terminal prompts over any async reader and writer.
+- `boxinit`: the first process of a box that runs its program under an init.
 - `client-config`: the client's `config.toml` and its secret-store rules.
 - `diagnostics`: the machinery for diagnostic support bundles.
 - `netcore`: the decision kernel of the host-side network gate.
@@ -44,6 +45,7 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 - `boxes`: box types shared by `min` and `minimald`.
 - `minimal-client`: the SSH client that `min` uses to reach `minimald`.
 - `minimald-rpc`: the wire contract between `min` and `minimald`.
+- `vmhost`: a VM's saved state, its locks and its lifecycle states, which `min` and `minvmd` both read.
 
 ## Facade
 

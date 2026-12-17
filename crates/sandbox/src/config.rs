@@ -1759,10 +1759,6 @@ mod tests {
         }
     }
 
-    /// A leaf's verdict reads back off its path: the caller that knows the
-    /// directory knows which subtree its box was placed in — the spelling the
-    /// injection shim's fatal join is keyed on (a deny-all box's leaf cannot
-    /// be joined non-fatally, NET-079).
     #[test]
     fn a_leaf_is_deny_only_when_its_parent_is_the_deny_subtree() {
         assert!(

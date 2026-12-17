@@ -21,7 +21,7 @@ use boxplan::status::{Event, Launch, RECORD_LEN, Stage};
 
 use crate::EventSink;
 use crate::binds::{Source, send_binds};
-use crate::child::{ChildPlan, Faults};
+use crate::child::{ChildPlan, Faults, Init};
 use crate::inherit::{Limit, Shed};
 use crate::join::{RawJoin, namespaces_of_the_box, ptrace_is_scoped};
 use crate::net::{Network, receive_tap};
@@ -248,7 +248,7 @@ impl LaunchSpec {
     /// The same launch, in a root filesystem of its own: the launch builds
     /// `root` and pivots into it before anything else, and the program's
     /// path is then a path inside it. Without one the program sees the
-    /// daemon's root, which only the first slices' tests want.
+    /// daemon's root, which only tests want.
     #[must_use]
     pub fn with_root(mut self, root: BoxRoot) -> Self {
         self.root = Some(root);
@@ -307,8 +307,8 @@ impl LaunchSpec {
     }
 
     /// The same launch, connected as `network` says. Without this the box
-    /// is on the daemon's own network ([`Network::Host`]), which only the
-    /// first slices' tests want.
+    /// is on the daemon's own network ([`Network::Host`]), which only
+    /// tests want.
     ///
     /// A launch with a tap ([`Network::OwnIp`]) hands the tap's descriptor
     /// to the daemon and does not pass its gate until the daemon says it has
@@ -702,11 +702,17 @@ fn start(
         // say: the box user for a self-mapped box, the namespace's root for
         // a box with a range, whose supervisor becomes that root first.
         drop_steps: drop_plan(begins),
-        init: (spec.under_init && join.is_none()).then(|| {
-            spec.init_report
-                .as_ref()
-                .map_or(std::ptr::null(), |report| report.as_ptr())
-        }),
+        init: if spec.under_init && join.is_none() {
+            Some(Init {
+                report: spec
+                    .init_report
+                    .as_ref()
+                    .map_or(std::ptr::null(), |report| report.as_ptr()),
+                image: boxinit::image().map_err(io::Error::other)?,
+            })
+        } else {
+            None
+        },
         becomes_root: matches!(begins, StartsAs::NamespaceRoot),
         forbidden: spec.confinement.forbidden.as_ptr(),
         forbidden_len: spec.confinement.forbidden.len(),
@@ -853,11 +859,9 @@ fn clone_supervisor(
     plan: &ChildPlan,
     cgroup: Option<BorrowedFd<'_>>,
 ) -> io::Result<(libc::pid_t, OwnedFd)> {
-    // Fork-style: no CLONE_VM, so the child is a copy of this process. The
-    // design starts a sealed supervisor binary with shared memory and an
-    // immediate exec instead, so that no daemon memory enters the box; that
-    // is a later step. The pid, mount and other namespaces of the box are
-    // not made here: the supervisor stays outside them.
+    // Fork-style: no CLONE_VM, so the child is a copy of this process, and
+    // no supervisor binary is started. The pid, mount and other namespaces
+    // of the box are not made here: the supervisor stays outside them.
     //
     // The supervisor of a command that joins a box gets no user namespace
     // of its own: it is the daemon's rights over the box's that let it
