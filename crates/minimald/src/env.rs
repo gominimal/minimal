@@ -38,6 +38,7 @@ use std::task::Poll;
 use crate::traced::spawn_blocking;
 use camino::{Utf8Path, Utf8PathBuf};
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives};
+use mctx::commands::{self, BoxKind, InBoxCommand};
 use mctx::{AddDepMode, Context, Error};
 use mfile::{EnvAttachments, EnvVarValue};
 use op::Runnable;
@@ -1189,7 +1190,8 @@ const OTEL_PREFIX: &str = "otel";
 /// span as `box.id` and `session.id`, and nothing the box sends can set
 /// them. The box-supplied part of the line (the prefix) only parents or
 /// opts out the span, and the method is recorded as one of
-/// [`CHANNEL_METHODS`] or `other` ([`channel_method`]), never as the text
+/// the session box's methods in [`commands::IN_BOX_COMMANDS`] or `other`
+/// ([`channel_method`]), never as the text
 /// the box sent.
 fn channel_request_span<'a>(
     line: &'a str,
@@ -1240,24 +1242,6 @@ fn task_traceparent(sent: bool, recorded: Option<String>) -> Option<String> {
     recorded.filter(|_| sent)
 }
 
-/// The methods [`BoxChannel::handle`] dispatches: the only values the
-/// `session.channel` span's `method` takes besides `other`. Keep it in step
-/// with the arms of `handle`.
-const CHANNEL_METHODS: &[&str] = &[
-    "add-transient",
-    "add-build",
-    "add-runtime",
-    "add-session",
-    "search",
-    "check",
-    "patched-pkg",
-    "run",
-    "build",
-    "materialize",
-    "net-expose",
-    "net-expose-public",
-];
-
 /// The `method` a helper request is recorded under: the text before its
 /// first `%` when that is a method [`BoxChannel::handle`] dispatches,
 /// else `other` (a line with no `%` is never dispatched, so it is `other`
@@ -1267,8 +1251,7 @@ const CHANNEL_METHODS: &[&str] = &[
 fn channel_method(request: &str) -> &'static str {
     request
         .split_once('%')
-        .and_then(|(method, _)| CHANNEL_METHODS.iter().find(|known| **known == method))
-        .copied()
+        .and_then(|(method, _)| commands::methods(BoxKind::Session).find(|known| *known == method))
         .unwrap_or("other")
 }
 
@@ -1324,8 +1307,15 @@ impl BoxChannel {
         trace: TaskTrace,
         stream: &mut UnixStream,
     ) {
-        let add_dep = match line.split_once('%') {
-            Some(("add-transient", pkgs)) => match self.parse_pkgs_line(pkgs) {
+        let (command, data) = match commands::parse(line, BoxKind::Session) {
+            Ok(request) => request,
+            Err(refusal) => {
+                let _ = writeln!(stream, "{refusal}");
+                return;
+            }
+        };
+        let add_dep = match command {
+            InBoxCommand::AddTransient => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     let _ = writeln!(stream, "error: no such package '{n}'");
                     None
@@ -1335,7 +1325,7 @@ impl BoxChannel {
                     None
                 }
             },
-            Some(("add-build", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddBuild => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     let _ = writeln!(stream, "error: no such package '{n}'");
                     None
@@ -1345,7 +1335,7 @@ impl BoxChannel {
                     Some((AddDepMode::BuildPackages, pkgs))
                 }
             },
-            Some(("add-runtime", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddRuntime => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     let _ = writeln!(stream, "error: no such package '{n}'");
                     None
@@ -1355,7 +1345,7 @@ impl BoxChannel {
                     Some((AddDepMode::RuntimePackages, pkgs))
                 }
             },
-            Some(("add-session", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddSession => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     let _ = writeln!(stream, "error: no such package '{n}'");
                     None
@@ -1365,54 +1355,56 @@ impl BoxChannel {
                     Some((AddDepMode::SessionPackages, pkgs))
                 }
             },
-            Some(("search", term)) => {
-                self.search(term, stream);
+            InBoxCommand::Search => {
+                self.search(data, stream);
                 None
             }
-            Some(("check", args)) => {
-                self.run_check(stream, args).await;
+            InBoxCommand::Check => {
+                self.run_check(stream, data).await;
                 None
             }
-            Some(("patched-pkg", name)) => {
-                self.run_patched_pkg(stream, name).await;
+            InBoxCommand::PatchedPkg => {
+                self.run_patched_pkg(stream, data).await;
                 None
             }
-            Some(("run", request)) => {
-                let mut request = TaskRunRequest::parse(request);
+            InBoxCommand::Run => {
+                let mut request = TaskRunRequest::parse(data);
                 if let Some(data) = raw.and_then(run_data_bytes) {
                     request.mark_invalid_bytes(data);
                 }
                 self.run_task(stream, request, trace).await;
                 None
             }
-            Some(("build", args)) => {
-                self.run_build(stream, args).await;
+            InBoxCommand::Build => {
+                self.run_build(stream, data).await;
                 None
             }
             // `<cwd>%<args>`: the helper's sandbox working directory, so a
             // relative `--output` resolves where the user typed it.
-            Some(("materialize", request)) => {
-                self.run_materialize(stream, request).await;
+            InBoxCommand::Materialize => {
+                self.run_materialize(stream, data).await;
                 None
             }
             // `<port>`: the box's own `min net expose <port>` (NET-043) — the
             // port a process inside the box asks to publish, decided and
             // published by the session that owns it.
-            Some(("net-expose", port)) => {
-                self.expose_port(stream, port).await;
+            InBoxCommand::NetExpose => {
+                self.expose_port(stream, data).await;
                 None
             }
             // `<port>` or nothing: the box's own `min net expose --public
             // [<port>]` (NET-145). No public surface exists on this host, so
             // the request is refused and nothing is published.
-            Some(("net-expose-public", port)) => {
-                self.refuse_public_expose(stream, port);
+            InBoxCommand::NetExposePublic => {
+                self.refuse_public_expose(stream, data);
                 None
             }
-            // A new arm above also goes in `CHANNEL_METHODS`, or its span
-            // records `other`.
-            _ => {
-                let _ = writeln!(stream, "error: unhandled input '{line}'");
+            InBoxCommand::AddTask => {
+                let _ = writeln!(
+                    stream,
+                    "{}",
+                    commands::unknown_command(line, BoxKind::Session)
+                );
                 None
             }
         };
@@ -3974,8 +3966,8 @@ mod tests {
             let last = served.last().expect("a session.channel span");
             assert_eq!(last.field("method"), Some(method), "{:.40}", line);
         }
-        for method in super::CHANNEL_METHODS {
-            assert_eq!(super::channel_method(&format!("{method}%")), *method);
+        for method in commands::methods(BoxKind::Session) {
+            assert_eq!(super::channel_method(&format!("{method}%")), method);
         }
     }
 
@@ -7740,6 +7732,33 @@ exit $rc
     }
 
     #[tokio::test]
+    async fn session_box_serves_every_listed_command() {
+        let (_state, _rootfs, _cwd, mut chan) = setup_channel();
+        let mut served = 0;
+        for method in commands::methods(BoxKind::Session) {
+            let line = format!("{method}%");
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                channel_reply(&mut chan, &line),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("'{line}' got no answer"));
+            assert!(
+                !reply.iter().any(|l| l.contains("has no min command")),
+                "the session box refused '{line}', which the list offers it: {reply:?}"
+            );
+            served += 1;
+        }
+        assert!(served > 0);
+
+        let reply = channel_reply(&mut chan, "add-task%jq").await;
+        assert_eq!(
+            reply,
+            [commands::unknown_command("add-task%jq", BoxKind::Session)]
+        );
+    }
+
+    #[tokio::test]
     async fn errs_on_unknown_command() {
         let (_state, _rootfs, _cwd, mut chan) = setup_channel();
         let (mut ours, theirs) = UnixStream::pair().unwrap();
@@ -7750,7 +7769,7 @@ exit $rc
         let lines = read_lines(&theirs);
         assert_eq!(lines.len(), 1);
         assert!(
-            lines[0].contains("error: unhandled input 'garbage-input'"),
+            lines[0].starts_with("error: this box has no min command for 'garbage-input'."),
             "unexpected output: {lines:?}"
         );
     }
