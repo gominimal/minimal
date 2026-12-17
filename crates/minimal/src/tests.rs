@@ -272,6 +272,9 @@ fn every_daemon_connection_is_classified() {
             // skewed host still lists the boxes an operator needs to see.
             "cmd/boxes/list.rs::list_other_host = ungated",
             "cmd/boxes/list.rs::list_selected_host = gated",
+            // Not a product path: the failed-finalize test's own connection to
+            // the harness daemon.
+            "cmd/boxes/vm_host.rs::a_failed_finalize_destroys_a_box_only_its_creator_starts = ungated",
             // A read-only lookup around an attach the gated `cmd_attach` already made: it reads the box's
             // pair before, and asks whether the session is gone after, to withdraw its row or release a
             // `host_ip` name hold, and which live session holds a name a re-hold took over. It builds

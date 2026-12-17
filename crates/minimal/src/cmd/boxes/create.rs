@@ -9005,11 +9005,8 @@ pub(crate) async fn activate_box(
                 // `min ls` doesn't fill with half-finalized sessions, and
                 // withdraw the row the registration bought with it,
                 // unless the session finished first and was kept, or may
-                // have been. A box that only its creator starts is destroyed
-                // whatever its finalize did: this command starts no
-                // entrypoint in it, and so nothing would end a kept one.
-                let outcome =
-                    best_effort_destroy(&mut client, id, !io.entrypoint_needs_its_creator()).await;
+                // have been.
+                let outcome = destroy_after_failed_finalize(&mut client, id, io).await;
                 // A session that is kept, or may be, keeps its egress: its
                 // destroy retires it.
                 if outcome != CleanupOutcome::Destroyed
@@ -9078,16 +9075,15 @@ pub(crate) async fn activate_box(
     // host refuses its report.
     ActivationStep::HoldName
         .run(async {
-            // A box with no terminal takes no hold: nobody attaches to it,
-            // so it is not reached by its name.
-            if !io.pty_enabled {
-                return Ok(());
-            }
-            if holds_name_with_vm_host(kind, request.config.network)
-                && let Some(name) = box_name.as_deref()
-            {
-                hold_box_name_with_vm_host(control_sock.clone(), name, Some(id), true).await;
-            }
+            hold_created_box_name(
+                io,
+                kind,
+                request.config.network,
+                control_sock.clone(),
+                box_name.as_deref(),
+                id,
+            )
+            .await;
             Ok::<_, anyhow::Error>(())
         })
         .await?;
@@ -9110,6 +9106,35 @@ pub(crate) async fn activate_box(
         project_root,
         timeout,
     })
+}
+
+/// The cleanup of the box `id` after a failed finalize. A box that only its creator starts is
+/// destroyed whatever its finalize did: this command starts no entrypoint in it, and so nothing
+/// would end a kept one. Any other box is kept when its finalize completed after all.
+pub(crate) async fn destroy_after_failed_finalize(
+    client: &mut client::Client,
+    id: boxes::SessionId,
+    io: SpecIo,
+) -> CleanupOutcome {
+    best_effort_destroy(client, id, !io.entrypoint_needs_its_creator()).await
+}
+
+/// Holds the name of the created box `id` with the VM host, where the host takes one. A box with
+/// no terminal takes no hold: nobody attaches to it, so it is not reached by its name.
+pub(crate) async fn hold_created_box_name(
+    io: SpecIo,
+    kind: paths::HostKind,
+    network: boxes::NetworkMode,
+    control_sock: Option<std::path::PathBuf>,
+    name: Option<&str>,
+    id: boxes::SessionId,
+) {
+    if io.pty_enabled
+        && holds_name_with_vm_host(kind, network)
+        && let Some(name) = name
+    {
+        hold_box_name_with_vm_host(control_sock, name, Some(id), true).await;
+    }
 }
 
 /// The normalized form of each subnet flag entry, such as `10.0.0.1/8` to `10.0.0.0/8`. Entries
