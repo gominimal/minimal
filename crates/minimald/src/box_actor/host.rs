@@ -2320,9 +2320,9 @@ pub(crate) struct TasksEnded {
 }
 
 /// Ends the tasks that run inside the box, through the shim that each task
-/// run records. A task box's entrypoint is the in-box relay, not the task: signalling only the box ends the relay and leaves the task
-/// running, its TERM trap unrun. This sends the task containers the stop's
-/// signals first — SIGTERM, the grace period, SIGKILL to what is left, a
+/// run records. A task box's entrypoint is the in-box relay, not the task:
+/// signalling only the box ends the relay and leaves the task running, its
+/// TERM trap unrun. This sends the tasks the stop's signals first — SIGTERM, the grace period, SIGKILL to what is left, a
 /// forced stop's SIGKILL at once — while the relay stays up, so the task's
 /// last output and its `exit:N` line still reach the box, and the
 /// entrypoint that ends with the task is the exit status the box records.
