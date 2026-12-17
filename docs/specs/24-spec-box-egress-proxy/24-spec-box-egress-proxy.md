@@ -1370,7 +1370,7 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p client-config credential_decision_deny_then_ask_then_allow
   <!-- ubiquitous; the architecture's Deciding a credential, with the user's table replaced by the Cedar policy of spec 32. There a plain `forbid` is a deny, a `forbid` with `@effect("ask")` is an ask and a `permit` is an allow. A plain `forbid` beats an ask rule, an ask rule beats an ignore rule, and an ignore rule beats a `permit` (UPOL-183). In the organization's table the rules that speak are the rule for this project and any rule that names no project -->
-  - THE SYSTEM SHALL match a rule to a credential exactly, at the breadth that the box would hold, so that an approval of a narrowed credential does not cover a wider one, and to treat GitHub scopes that give the same token as the same credential, whatever their spelling.
+  - THE SYSTEM SHALL match a rule to a credential exactly, at the breadth that the box would hold, so that an approval of a narrowed credential does not cover a wider one, and SHALL treat GitHub scopes that give the same token as the same credential, whatever their spelling.
     tier:   T0
     verify: cargo nextest run -p client-config credential_rule_matches_exact_breadth
     verify: cargo nextest run -p client-config credential_deny_holds_for_every_spelling_of_one_github_token
