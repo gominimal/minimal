@@ -989,7 +989,7 @@ pub(super) async fn resolve_project_off_worker(
     dir: &camino::Utf8Path,
 ) -> Result<(camino::Utf8PathBuf, bool), anyhow::Error> {
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_in_one_project_reading(move || {
         // The TUI owns the screen: the create puts the file's hints on the
         // status line.
         let root = crate::resolve_upload_root_quiet(&dir)?;
@@ -1188,7 +1188,7 @@ async fn put_picked_entry_off_worker(
     ),
     anyhow::Error,
 > {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_in_one_project_reading(move || {
         let grants = put_picked_entry(&mut request, &mut contribution, &upload_root, &picked)?;
         Ok::<_, anyhow::Error>((request, contribution, grants))
     })
@@ -1199,6 +1199,31 @@ async fn put_picked_entry_off_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dashboard resolves the upload root on a blocking thread from the start's one reading,
+    /// so a `minimal.toml` written nearer the directory during the start does not move the root.
+    #[tokio::test]
+    async fn the_upload_root_comes_from_the_starts_reading() {
+        let project = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(project.path())
+            .unwrap()
+            .to_path_buf();
+        std::fs::write(root.join(mfile::MFILE_NAME), "[project]\nname = \"web\"\n").unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let (during, _) = crate::with_one_project_reading(async {
+            crate::project_file_quiet(&sub).unwrap();
+            std::fs::write(sub.join(mfile::MFILE_NAME), "[project]\nname = \"api\"\n").unwrap();
+            resolve_project_off_worker(&sub).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(during, root);
+
+        let (after, _) = resolve_project_off_worker(&sub).await.unwrap();
+        assert_eq!(after, sub);
+    }
 
     /// A stand-in VM host daemon on `control_sock`: it answers one connection per reply in
     /// `replies`, in order, and hands back the request lines it read. Each connection is held
