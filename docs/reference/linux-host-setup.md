@@ -115,3 +115,30 @@ namespaces enabled. Debian-derived kernels that carry
 `kernel.unprivileged_userns_clone` need it set to `1` too. The daemon
 does not check that key. The create succeeds, and the box then fails
 at attach with the `uid_map` error above.
+
+## Box network rules
+
+`min finalize-install` also installs the network rules for boxes that
+share this machine's address (`--network host_ip`). The rules apply to
+every such box, whatever its allow list says:
+
+- A connection to an IPv4 link-local address in `169.254.0.0/16` is
+  refused. Cloud metadata services listen at `169.254.169.254`.
+- A connection to an address in `100.64.0.0/10` is refused, except in
+  `100.64.0.0/16`, the network Minimal gives its boxes.
+- Every IPv6 connection is refused, except to loopback. The rules name
+  the IPv6 link-local range `fe80::/10` and the metadata addresses
+  `fd00:ec2::254`, `fd20:ce::254` and `fd00:c1::a9fe:a9fe`.
+- A DNS query on port 53 to an IPv4 server in `/etc/resolv.conf` is
+  admitted, even when that server is in a refused range. A box with
+  `--deny-all-egress` still reaches only Minimal's own DNS service.
+- Loopback addresses are not refused.
+
+A refused connection fails at once. It is counted in
+`nft list counter inet minimal_class refused`, and the kernel log
+carries a line that starts with `minimal-classifier: refused`.
+
+The rules read the DNS servers in `/etc/resolv.conf` when they are
+installed. Run `min finalize-install` again after those servers change.
+Run it again after you upgrade Minimal too. `min finalize-install --show`
+names rules from an older version as missing their current version.
