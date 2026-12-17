@@ -1714,12 +1714,14 @@ impl TokenEndpoint for GitHubTokenEndpoint {
                 "a token is narrowed under the App's client secret, and this build has none".into(),
             ));
         };
-        let basic = base64::engine::general_purpose::STANDARD
-            .encode(format!("{GITHUB_APP_CLIENT_ID}:{}", secret.as_str()));
+        let pair = Zeroizing::new(format!("{GITHUB_APP_CLIENT_ID}:{}", secret.as_str()));
+        let basic =
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
         let head = Zeroizing::new(format!(
-            "POST /applications/{GITHUB_APP_CLIENT_ID}/token/scoped HTTP/1.1\r\nAuthorization: Basic {basic}\r\nAccept: application/vnd.github+json\r\nContent-Type: application/json"
+            "POST /applications/{GITHUB_APP_CLIENT_ID}/token/scoped HTTP/1.1\r\nAuthorization: Basic {}\r\nAccept: application/vnd.github+json\r\nContent-Type: application/json",
+            basic.as_str()
         ));
-        let body = Zeroizing::new(scoped_body(token, narrowing));
+        let body = scoped_body(token, narrowing)?;
         let (status, reply) = self
             .send(GITHUB_API_HOST, &head, &body)
             .map_err(RefreshError::Failed)?;
@@ -1731,32 +1733,44 @@ impl TokenEndpoint for GitHubTokenEndpoint {
 const GITHUB_API_HOST: &str = "api.github.com";
 
 /// The JSON body that asks GitHub to narrow `token` to `narrowing`.
-fn scoped_body(token: &str, narrowing: &Narrowing) -> String {
-    let permissions: serde_json::Map<String, serde_json::Value> = narrowing
-        .permissions
-        .iter()
-        .map(|(permission, access)| (permission.clone(), access.as_str().into()))
-        .collect();
-    serde_json::json!({
-        "access_token": token,
-        "target": narrowing.owner,
-        "repositories": narrowing.repositories,
-        "permissions": permissions,
+fn scoped_body(token: &str, narrowing: &Narrowing) -> Result<Zeroizing<String>, RefreshError> {
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        access_token: &'a str,
+        target: &'a str,
+        repositories: &'a [String],
+        permissions: BTreeMap<&'a str, &'static str>,
+    }
+    serde_json::to_string(&Body {
+        access_token: token,
+        target: &narrowing.owner,
+        repositories: &narrowing.repositories,
+        permissions: narrowing
+            .permissions
+            .iter()
+            .map(|(permission, access)| (permission.as_str(), access.as_str()))
+            .collect(),
     })
-    .to_string()
+    .map(Zeroizing::new)
+    .map_err(|e| RefreshError::Failed(format!("the narrowing request was not written: {e}")))
 }
 
 /// The narrowed token in GitHub's answer `reply` with status `status`. The
-/// answer must grant a selection of repositories and exactly `narrowing`'s
-/// permissions. GitHub's answer names no repositories, so the repositories
-/// are not compared.
+/// answer must grant a selection of `narrowing`'s owner's repositories and
+/// exactly its permissions. GitHub's answer names no repositories, so the
+/// repositories are not compared.
 fn read_scoped_reply(
     status: u16,
     reply: &[u8],
     narrowing: &Narrowing,
 ) -> Result<Narrowed, RefreshError> {
     #[derive(serde::Deserialize)]
+    struct Account {
+        login: String,
+    }
+    #[derive(serde::Deserialize)]
     struct Installation {
+        account: Account,
         permissions: BTreeMap<String, String>,
         repository_selection: String,
     }
@@ -1788,12 +1802,18 @@ fn read_scoped_reply(
     match parsed.installation {
         Some(installation)
             if installation.repository_selection == "selected"
+                && installation
+                    .account
+                    .login
+                    .eq_ignore_ascii_case(&narrowing.owner)
                 && installation.permissions == asked =>
         {
             Ok(narrowed)
         }
         _ => Err(RefreshError::Failed(
-            "GitHub granted other permissions or repositories than the narrowing asked for".into(),
+            "GitHub granted another owner, other permissions or other repositories than the \
+             narrowing asked for"
+                .into(),
         )),
     }
 }
@@ -4110,7 +4130,7 @@ mod tests {
     #[test]
     fn the_scoped_body_names_the_owner_repositories_and_permissions() {
         let body: serde_json::Value =
-            serde_json::from_str(&scoped_body("ghu_t", &acme_app())).unwrap();
+            serde_json::from_str(&scoped_body("ghu_t", &acme_app()).unwrap()).unwrap();
         assert_eq!(
             body,
             serde_json::json!({
@@ -4122,11 +4142,12 @@ mod tests {
         );
     }
 
-    fn reply(selection: &str, permissions: &serde_json::Value) -> Vec<u8> {
+    fn reply(owner: &str, selection: &str, permissions: &serde_json::Value) -> Vec<u8> {
         serde_json::json!({
             "token": "ghu_narrowed",
             "expires_at": "2026-12-10T18:00:00Z",
             "installation": {
+                "account": {"login": owner},
                 "permissions": permissions,
                 "repository_selection": selection,
             },
@@ -4139,16 +4160,20 @@ mod tests {
     fn a_scoped_reply_is_taken_only_with_exactly_the_permissions_asked() {
         let asked =
             serde_json::json!({"contents": "read", "metadata": "read", "workflows": "write"});
-        let narrowed = read_scoped_reply(200, &reply("selected", &asked), &acme_app()).unwrap();
+        let narrowed =
+            read_scoped_reply(200, &reply("Acme", "selected", &asked), &acme_app()).unwrap();
         assert_eq!(narrowed.token, "ghu_narrowed");
         assert_eq!(narrowed.expires_at, Some(1_796_925_600));
 
         let fewer = serde_json::json!({"contents": "read", "metadata": "read"});
-        read_scoped_reply(200, &reply("selected", &fewer), &acme_app()).unwrap_err();
+        read_scoped_reply(200, &reply("Acme", "selected", &fewer), &acme_app()).unwrap_err();
         let wider =
             serde_json::json!({"contents": "write", "metadata": "read", "workflows": "write"});
-        read_scoped_reply(200, &reply("selected", &wider), &acme_app()).unwrap_err();
-        read_scoped_reply(200, &reply("all", &asked), &acme_app()).unwrap_err();
+        read_scoped_reply(200, &reply("Acme", "selected", &wider), &acme_app()).unwrap_err();
+        read_scoped_reply(200, &reply("Acme", "all", &asked), &acme_app()).unwrap_err();
+        read_scoped_reply(200, &reply("other", "selected", &asked), &acme_app()).unwrap_err();
+        let no_installation = br#"{"token": "ghu_narrowed", "installation": null}"#;
+        read_scoped_reply(200, no_installation, &acme_app()).unwrap_err();
         assert!(matches!(
             read_scoped_reply(422, b"{}", &acme_app()),
             Err(RefreshError::Refused(_))
