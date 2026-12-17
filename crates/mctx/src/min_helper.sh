@@ -193,7 +193,7 @@ EOF
 }
 
 # Holds back a SIGINT, SIGTERM or SIGHUP while a `run` starts a process
-# whose pid it has not recorded yet (#4284): the signal is kept in
+# whose pid it has not recorded yet: the signal is kept in
 # `__min_pending`, a local of the `__min_rpc` that calls this, and
 # `__min_arm_signals` acts on it once the pid is known. Ending the command
 # there would leave that process, and the connection, behind.
@@ -203,7 +203,7 @@ __min_defer_signals() {
     trap '__min_pending=129' HUP
 }
 
-# Lets a SIGINT, SIGTERM or SIGHUP end the `run` (#4284), and ends it now
+# Lets a SIGINT, SIGTERM or SIGHUP end the `run`, and ends it now
 # for a signal `__min_defer_signals` held back.
 __min_arm_signals() {
     trap '__min_run_interrupted 130' INT
@@ -214,7 +214,7 @@ __min_arm_signals() {
     fi
 }
 
-# Ends an interrupted `run` (#4284): stops the stdin copy and socat, so
+# Ends an interrupted `run`: stops the stdin copy and socat, so
 # the connection to the host closes, then exits with `$1`, 128 + the
 # signal. Reads the locals of the `__min_rpc`
 # that set the trap.
@@ -238,7 +238,7 @@ __min_rpc() {
     local env_pairs=()
     local request="${method}%${data}"
 
-    # #4284: a SIGINT, SIGTERM or SIGHUP sent to this command alone, as
+    # A SIGINT, SIGTERM or SIGHUP sent to this command alone, as
     # `kill` or a supervisor sends it, leaves socat running and the
     # connection open. End socat and the stdin copy, which closes the
     # connection. The command exits with 128 + signal, as the shell does.
