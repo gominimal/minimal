@@ -40,6 +40,7 @@ members = [
     "crates/sandbox",
     "crates/boxes",
     "crates/boxlaunch",
+    "crates/boxinit",
     "crates/boxplan",
     "crates/stdlib",
     "crates/switch",
@@ -305,6 +306,7 @@ boxplan = { path = "crates/boxplan" }
 boxlaunch = { path = "crates/boxlaunch" }
 sandbox = { path = "crates/sandbox" }
 boxes = { path = "crates/boxes" }
+boxinit = { path = "crates/boxinit" }
 switch = { path = "crates/switch" }
 version = { path = "crates/version" }
 

@@ -29,6 +29,9 @@ pub enum ExecutionError {
         stdout: String,
     },
     #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    NoInit(#[source] boxinit::Unavailable),
+    #[cfg(target_os = "linux")]
     #[error("Invocation spawn failed: {0}")]
     SpawnFailed(#[source] hakoniwa::Error),
     #[error("Failed to mount {}: {}", path.display(), msg)]

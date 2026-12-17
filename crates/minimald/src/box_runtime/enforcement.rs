@@ -44,122 +44,12 @@ pub(super) fn host_ip_enforcement(
     }
 }
 
-/// The daemon's one node fact about per-box egress enforcement (NET-079):
-/// whether this host can decide a host-address box's egress verdict per box,
-/// and — while it cannot — the cause it cannot. One fact for the whole node,
-/// because nothing it rests on is a box's: the decision reads the host's
-/// own cgroup tree, its mount table, and the loaded table's effect, and the
-/// cause names a state of the host, not of any box on it. The daemon's
-/// start-up read seeds it ([`set_host_ip_enforcement_fact`]'s caller in
-/// `main`) and every host-address launch's [`re_read_classifier_fact`]
-/// refreshes it, because the fact it rests on is the table's *effect*
-/// (design §7.4) — a marker survives whatever emptied the table and the
-/// refusal does not.
-///
-/// Held as a process-global rather than a field on the server's state for
-/// the same reason: the start-up read that seeds it runs before any server
-/// exists. It is the node's half of every surface that shows a box: the
-/// create reply states it outright (no box has launched yet to have its own
-/// outcome), each read surface's refusal gate answers over its cause, and
-/// the listing and the runtime-facts reply lower a box's own launch record
-/// by its state — never raise one to it.
-///
-/// `cause` rides beside the state because the two are one fact: the state a
-/// display shows and the advice the create reply carries both come from the
-/// one decision the probe read — the cause is `None` only while the host
-/// decides — and a fact that held the state alone could not say why.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HostIpEnforcementFact {
-    /// The state itself, in the enum the listing's entries carry.
-    pub(crate) enforcement: minimald_rpc::HostIpEnforcement,
-    /// Why the host cannot decide per box; `None` while it can, and on a
-    /// fact no read has set yet (the cell's default, below), where the
-    /// cause is as unread as the state.
-    pub(crate) cause: Option<crate::net::classifier::Cause>,
-}
-
-impl HostIpEnforcementFact {
-    /// The fact as a [`classifier::Decision`], for the gate that refuses a
-    /// box over a cause. Lossless in the one direction that matters: a
-    /// `per_box` state is a decided verdict with no cause, and a cause
-    /// carries its own state — while a cause-less `none` state (the cell's
-    /// default, before any read has set it) is not a decision at all, so it
-    /// is `None`: a daemon that has not read its host refuses nothing over
-    /// it, and its displays show the state without claiming a cause.
-    fn decision(&self) -> Option<crate::net::classifier::Decision> {
-        match (self.enforcement, self.cause) {
-            (minimald_rpc::HostIpEnforcement::PerBox, _) => {
-                Some(crate::net::classifier::Decision::decided())
-            }
-            (_, Some(cause)) => Some(crate::net::classifier::Decision::undecidable(cause)),
-            (_, None) => None,
-        }
-    }
-
-    /// Whether the host this fact stands for can decide a host-address
-    /// box's egress verdict per box (NET-079) — the one bit of the node
-    /// fact the create path reads, taking the fact exactly as the create
-    /// response does rather than re-probing the host itself: a create is
-    /// not a place that decides a box, and the launch that follows reads
-    /// the host again for its own gate. A fact no read has set yet — the
-    /// cell's default — answers `false`, so a daemon that has not read its
-    /// host creates what it is handed and leaves the verdicts to its
-    /// launches.
-    pub(crate) fn can_decide_per_box(&self) -> bool {
-        self.enforcement == minimald_rpc::HostIpEnforcement::PerBox
-    }
-}
-
-/// The fact itself: the cell every surface that shows a box reads, in
-/// the state the daemon's start-up read left it — `none`, with no cause, the
-/// state of a daemon that has not read its host yet. Const-initializable,
-/// so the one lock it sits behind is taken only by the reads and writes
-/// that swap or copy a fact two machine words wide.
-pub(super) static HOST_IP_ENFORCEMENT_FACT: std::sync::Mutex<HostIpEnforcementFact> =
-    std::sync::Mutex::new(HostIpEnforcementFact {
-        enforcement: minimald_rpc::HostIpEnforcement::None,
-        cause: None,
-    });
-
-/// Sets the fact from a decision the classifier read — the one write path
-/// both its writers go through: the daemon's start-up read, which owns the
-/// host before any box exists, and each host-address launch's
-/// [`re_read_classifier_fact`], whose re-read keeps the fact current in the
-/// face of the table's own effect changing under it. `pub` because the
-/// start-up read is the daemon binary's (`main`), which owns the fact before
-/// any of this crate's servers exist.
-pub fn set_host_ip_enforcement_fact(decision: &crate::net::classifier::Decision) {
-    let mut fact = HOST_IP_ENFORCEMENT_FACT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    fact.enforcement = if decision.can_decide_per_box() {
-        minimald_rpc::HostIpEnforcement::PerBox
-    } else {
-        minimald_rpc::HostIpEnforcement::None
-    };
-    fact.cause = decision.cause();
-}
-
-/// The fact as it stands, copied out for a surface that shows a box —
-/// the copy is two machine words, so the lock is held for the copy alone and
-/// never across a decision a re-read is making.
-pub(crate) fn host_ip_enforcement_fact() -> HostIpEnforcementFact {
-    *HOST_IP_ENFORCEMENT_FACT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Puts the fact back to its start-up default — no read, no cause — so a
-/// test that set a fact of its own leaves the daemon it shares a process
-/// with as it found it.
+// The node's fact and its writer live with networking, which reads them
+// without importing the part of the daemon that runs boxes.
 #[cfg(test)]
-pub(crate) fn clear_host_ip_enforcement_fact() {
-    let mut fact = HOST_IP_ENFORCEMENT_FACT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    fact.enforcement = minimald_rpc::HostIpEnforcement::None;
-    fact.cause = None;
-}
+pub(crate) use crate::net::clear_host_ip_enforcement_fact;
+pub use crate::net::set_host_ip_enforcement_fact;
+pub(crate) use crate::net::{HostIpEnforcementFact, host_ip_enforcement_fact};
 
 /// The per-box egress enforcement a session's display surfaces show
 /// (NET-079): the box's own launch record — what the launch that produced
@@ -354,7 +244,7 @@ pub(super) fn live_classifier_reading(
 ///
 /// The launch's read — the decision the placement and the refusal answer
 /// over — and the write that keeps the daemon's
-/// one node fact ([`HOST_IP_ENFORCEMENT_FACT`]) current, in one move: the
+/// one node fact ([`host_ip_enforcement_fact`]) current, in one move: the
 /// read is fresh rather than a kept start-time reading, because the fact
 /// the decision rests on is the table's *effect* (design §7.4) — a marker
 /// survives whatever emptied the table and the refusal does not, and a
@@ -1454,6 +1344,7 @@ fn record_host_address_box_namespace_with(
     match (boxed, own) {
         (Some(boxed), Some(own)) if boxed != own => {
             host_address_namespaces().record(id, process, parent, link, boxed);
+            crate::net::set_box_in_namespace(host_address_box_in_namespace);
             tracing::debug!(
                 session = %id,
                 process,
@@ -1532,7 +1423,7 @@ fn require_host_address_box_namespace_with(
 /// The running host-address box whose PID namespace is `namespace`, the
 /// `(device, inode)` of a process's `/proc/<pid>/ns/pid` (NET-070). `None`
 /// when no running host-address box runs in it.
-pub(crate) fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> {
+fn host_address_box_in_namespace(namespace: (u64, u64)) -> Option<boxes::BoxId> {
     host_address_namespaces().owner(namespace)
 }
 
@@ -1979,43 +1870,6 @@ pub(crate) fn pin_task_container(supervisor: u32) -> std::io::Result<TaskContain
 #[cfg(test)]
 pub(crate) fn pid_namespace_of(pid: u32) -> Option<(u64, u64)> {
     namespace_id(std::path::Path::new(&format!("/proc/{pid}/ns/pid")))
-}
-
-/// The deepest PID namespace nesting the kernel allows, plus the daemon's own.
-const MAX_PID_NAMESPACE_DEPTH: usize = 33;
-
-/// The `(device, inode)` of process `pid`'s PID namespace and of each of its
-/// parents, innermost first, up to the daemon's own (NET-070). A process in a
-/// box that makes a nested PID namespace (`unshare -p`, a container in the
-/// box) runs in a namespace no box recorded. Its box's namespace is one of
-/// the parents, so the owner lookup checks each of them. `None` when `/proc`
-/// does not show the namespace or the kernel refuses to name a parent.
-pub(crate) fn pid_namespaces_of(pid: u32) -> Option<Vec<(u64, u64)>> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    use std::os::unix::fs::MetadataExt as _;
-    // `_IO(0xb7, 0x2)` from `<linux/nsfs.h>`.
-    const NS_GET_PARENT: u32 = 0xb702;
-    let mut current = std::fs::File::open(format!("/proc/{pid}/ns/pid")).ok()?;
-    let mut lineage = Vec::new();
-    loop {
-        let meta = current.metadata().ok()?;
-        lineage.push((meta.dev(), meta.ino()));
-        if lineage.len() > MAX_PID_NAMESPACE_DEPTH {
-            return None;
-        }
-        // SAFETY: `current` is an open namespace file for the whole call,
-        // and `NS_GET_PARENT` takes no argument.
-        // The request is `c_ulong` on glibc and `c_int` on musl.
-        let parent = unsafe { libc::ioctl(current.as_raw_fd(), NS_GET_PARENT as _) };
-        if parent < 0 {
-            // EPERM: the parent lies outside the daemon's own namespace, or
-            // there is none. The walk is complete.
-            return (std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
-                .then_some(lineage);
-        }
-        // SAFETY: the ioctl returned a new descriptor that nothing else owns.
-        current = unsafe { std::fs::File::from_raw_fd(parent) };
-    }
 }
 
 #[cfg(test)]

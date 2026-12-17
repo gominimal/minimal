@@ -46,6 +46,7 @@ pub fn run(protocol_version: bool) -> Result<()> {
         listener,
         channel,
         expected_uid,
+        None,
         Arc::new(AtomicBool::new(false)),
     );
     Ok(())

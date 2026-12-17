@@ -35,8 +35,6 @@ pub use hakoniwa::Command;
 #[cfg(target_os = "linux")]
 pub use launch_plan::{BoxStreams, Mounted, Origin, PlanError, PlannedBox, PlannedMount, Refusal};
 
-#[cfg(target_os = "linux")]
-mod init;
 mod listener;
 #[cfg(target_os = "linux")]
 mod session_bind;
@@ -1137,6 +1135,12 @@ fn install_box_credentials(
     unstarted_code: i32,
     pid1_init: bool,
 ) -> Result<(), Error> {
+    // The init's image is made here, where a machine that cannot run it is an error of the launch.
+    let init = if pid1_init {
+        Some(boxinit::image().map_err(ExecutionError::NoInit)?)
+    } else {
+        None
+    };
     let program = command.get_program().to_string();
     let args = command.get_args();
     let current_dir = command.get_current_dir().map(Path::to_path_buf);
@@ -1183,7 +1187,7 @@ fn install_box_credentials(
                 new_session,
                 &session_binds,
                 unstarted_code,
-                pid1_init,
+                init,
             )
         })
     };
@@ -1334,7 +1338,7 @@ fn exec_box_program(
     new_session: bool,
     session_binds: &[session_bind::SessionBind],
     unstarted_code: i32,
-    pid1_init: bool,
+    init: Option<&'static boxinit::Image>,
 ) -> ! {
     let exit = ChildExit {
         report: closure_report,
@@ -1518,7 +1522,7 @@ fn exec_box_program(
     // The init's report is opened while the box still holds its user namespace's root,
     // close-on-exec so the program never holds it. The program can still replace the file in
     // `/run`, so the daemon reads it as untrusted input. A box that cannot open it still runs.
-    let init_end = if pid1_init {
+    let init_end = if init.is_some() {
         open_init_end_report()
     } else {
         None
@@ -1536,11 +1540,6 @@ fn exec_box_program(
             exit_child("installing the socket-family filter", &e, &exit);
         }
     }
-    // Held until the daemon releases the gate. The box is complete (placed, credentialed, sealed),
-    // so processes injected into its namespaces find the box the program will run in.
-    if let Some(gate) = start_gate {
-        wait_at_start_gate(gate);
-    }
     // Nothing past the standard streams goes with the exec. hakoniwa closes the descriptors it does
     // not keep before it builds the container, so this marks only what the container's own steps
     // opened since.
@@ -1554,13 +1553,22 @@ fn exec_box_program(
             &exit,
         );
     }
-    // Under the init, the child goes on to the exec below and this process stays the namespace's
-    // first process until the program ends.
-    if pid1_init {
-        // SAFETY: this child is single-threaded and the init is
-        // async-signal-safe: it forks, then only calls `sigaction`, `kill`,
-        // `waitpid` and `_exit`.
-        unsafe { init::fork_into_init(init_end.as_ref()) };
+    // Under the init, the process made here goes on to the exec below, and this one becomes the
+    // init by an exec of its own: it stays the namespace's first process until the program ends.
+    if let Some(init) = init {
+        use std::os::fd::AsRawFd as _;
+        let report = init_end.as_ref().map(|report| report.as_raw_fd());
+        // SAFETY: this child is single-threaded, and the call is async-signal-safe.
+        if let Err(errno) = unsafe { init.fork_under_init(report) } {
+            let e = std::io::Error::from_raw_os_error(errno);
+            exit_child("making the box's init", &e, &exit);
+        }
+    }
+    // Held until the daemon releases the gate. The box is complete (placed, credentialed, sealed,
+    // under its init when it has one), so processes injected into its namespaces find the box the
+    // program will run in.
+    if let Some(gate) = start_gate {
+        wait_at_start_gate(gate);
     }
     exec_or_exit(program, args, &exit)
 }
@@ -6879,6 +6887,7 @@ int main(void) {
     #[cfg(target_os = "linux")]
     const CGROUP_PROBE_C: &str = r#"
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -6955,7 +6964,10 @@ int main(int argc, char **argv) {
                         without its leading slash, so no -lrt is needed);
          MQOPEN:<name>  open that queue without creating it;
          MARK:<path>    create that file, telling the test the operations
-                        before it have run. */
+                        before it have run;
+         FIRST:<name>   the file the box's first process runs, how many bytes
+                        its environment has and whether they name <name>,
+                        the descriptors it holds, and this process's own pid. */
     const char *release = NULL;
     int msq = -1, sem = -1, shm = -1;
     const char *mq = NULL;
@@ -7057,6 +7069,46 @@ int main(int argc, char **argv) {
             long fd = syscall(SYS_mq_open, argv[i] + 7, O_RDWR, 0, NULL);
             printf("mq open: errno %d\n", fd >= 0 ? 0 : errno);
             if (fd >= 0) close((int)fd);
+        } else if (strncmp(argv[i], "FIRST:", 6) == 0) {
+            static char env[65536];
+            char link[128];
+            ssize_t n = readlink("/proc/1/exe", link, sizeof link - 1);
+            if (n >= 0) {
+                link[n] = 0;
+                printf("first exe: %s\n", link);
+            } else {
+                printf("first exe: errno %d\n", errno);
+            }
+            int fd = open("/proc/1/environ", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                printf("first environ: errno %d\n", errno);
+            } else {
+                size_t len = 0, want = strlen(argv[i] + 6);
+                while ((n = read(fd, env + len, sizeof env - len)) > 0) len += (size_t)n;
+                close(fd);
+                int named = 0;
+                for (size_t at = 0; want && at + want < len; at++)
+                    if (memcmp(env + at, argv[i] + 6, want) == 0 && env[at + want] == '=') named = 1;
+                printf("first environ: %zu bytes\n", len);
+                printf("first environ names it: %d\n", named);
+            }
+            DIR *fds = opendir("/proc/1/fd");
+            if (!fds) {
+                printf("first descriptors: errno %d\n", errno);
+            } else {
+                struct dirent *entry;
+                printf("first descriptors:");
+                while ((entry = readdir(fds))) {
+                    if (entry->d_name[0] == '.') continue;
+                    n = readlinkat(dirfd(fds), entry->d_name, link, sizeof link - 1);
+                    if (n < 0) n = 0;
+                    link[n] = 0;
+                    printf(" %s=%s", entry->d_name, link);
+                }
+                printf("\n");
+                closedir(fds);
+            }
+            printf("own pid: %d\n", (int)getpid());
         } else if (strncmp(argv[i], "MARK:", 5) == 0) {
             int fd = open(argv[i] + 5, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
             printf("mark: errno %d\n", fd >= 0 ? 0 : errno);
@@ -7399,6 +7451,94 @@ int main(int argc, char **argv) {
         let held = launch_box_probe(name, leaf, probe_args, false).await;
         held.release_hold();
         held.report().await
+    }
+
+    /// Under the init, the box's first process runs the init's own program and has no environment,
+    /// and the box's program is its child: nothing of the process that launched the box is read
+    /// from it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn under_the_init_the_first_process_holds_nothing_of_its_launcher() {
+        use std::io::Read as _;
+
+        if let Some(reason) = user_namespaces_restriction() {
+            eprintln!(
+                "skipping under_the_init_the_first_process_holds_nothing_of_its_launcher: \
+                 this host denies the unprivileged user namespace every \
+                 sandbox starts by unsharing: {reason}"
+            );
+            return;
+        }
+        assert!(
+            std::env::var_os("PATH").is_some(),
+            "this process has the variable the probe looks for"
+        );
+
+        let name = "init-holds-nothing";
+        let base_dir = box_base_dir(name);
+        let build = tempfile::tempdir_in(&base_dir)
+            .unwrap_or_else(|e| panic!("a temp dir under {}: {e}", base_dir.display()));
+        let probe = compile_cgroup_probe(build.path());
+        let source = build.path().join("rootfs-src");
+        probe_rootfs(&source, &probe);
+        let sandbox_home = tempfile::tempdir_in(&base_dir)
+            .unwrap_or_else(|e| panic!("a temp dir under {}: {e}", base_dir.display()));
+        let mut sandbox = Config::new(name)
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(source)))
+            .with_dns(false)
+            .build(sandbox_home.path().join("sandbox"), ())
+            .await
+            .expect("building the box");
+
+        let plan = sandbox.built_in_plan();
+        let mut container = sandbox
+            .new_container(&plan)
+            .expect("building the box's container");
+        container.run_program_under_init();
+        let mut command = sandbox
+            .command(
+                &container,
+                "/usr/bin/probe",
+                ["FIRST:PATH".to_string()],
+                std::iter::empty::<(&str, &str)>(),
+            )
+            .expect("building the probe command");
+        command.stdout(hakoniwa::Stdio::MakePipe);
+        let mut child = command.spawn().expect("spawning the probe in the box");
+        let mut said = String::new();
+        child
+            .stdout
+            .take()
+            .expect("the probe's stdout")
+            .read_to_string(&mut said)
+            .expect("reading the probe's report");
+        let status = child.wait().expect("waiting for the box");
+
+        let report: std::collections::BTreeMap<&str, &str> = said
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .collect();
+        assert_eq!(report.get("own pid"), Some(&"2"), "{said}{status:?}");
+        assert!(
+            report
+                .get("first exe")
+                .is_some_and(|exe| exe.starts_with("/memfd:box-init")),
+            "the first process runs the init's program: {said}"
+        );
+        assert_eq!(report.get("first environ"), Some(&"0 bytes"), "{said}");
+        assert_eq!(report.get("first environ names it"), Some(&"0"), "{said}");
+        let held: Vec<&str> = said
+            .lines()
+            .find_map(|line| line.strip_prefix("first descriptors:"))
+            .unwrap_or_else(|| panic!("the probe lists the first process's descriptors: {said}"))
+            .split_whitespace()
+            .collect();
+        assert!(
+            held.iter()
+                .all(|descriptor| descriptor.ends_with(&format!("/run/{INIT_END_NAME}"))),
+            "the first process holds its report and nothing else: {said}"
+        );
+        assert!(held.len() <= 1, "{said}");
     }
 
     /// A command whose container holds its start builds its box and waits, before it execs its
