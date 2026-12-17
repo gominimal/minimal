@@ -1,0 +1,21 @@
+# The named parts of the daemon, read by scripts/metrics/parts.py.
+#
+# A part is a top-level module of the daemon's library crate. The check fails
+# when a part in [named] is in the daemon's largest import cycle, or when a
+# part in [box_running].kept_from imports, outside its tests, a part in
+# [box_running].parts. `metrics/README.md` says how to read the report.
+schema = 1
+root = "crates/minimald/src/lib.rs"
+
+# What each named part is called in the report, and the module that holds it.
+[named]
+networking = "net"
+in-box-helper = "env"
+audit = "audit"
+hooks = "hooks"
+
+# The parts that create, run or end boxes, and the named parts that must not
+# import them.
+[box_running]
+parts = ["box_actor", "box_manager", "box_runtime", "build_boxes"]
+kept_from = ["networking"]

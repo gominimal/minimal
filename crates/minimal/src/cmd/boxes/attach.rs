@@ -1632,7 +1632,7 @@ where
         exec_id = %exec_id,
         exec_exit = code,
         exit = ending.code,
-        outcome = if ending.code == DAEMON_ENDED_ATTACH { "ended by the host" } else { "ended" },
+        outcome = attach_ended_outcome(&ending, &after),
         "attach ended"
     );
     Ok(ending)
@@ -1868,7 +1868,7 @@ where
                 verb = name,
                 box_id = %target.box_id,
                 exit = ending.code,
-                outcome = if ending.code == DAEMON_ENDED_ATTACH { "ended by the host" } else { "ended" },
+                outcome = attach_ended_outcome(&ending, &after),
                 "attach ended"
             );
             Ok(ending)
@@ -2643,6 +2643,24 @@ pub(crate) fn attach_ending(
                 address: label.clone(),
             })
         }
+        // A box its timeout ended can read `exited` or `stopped`, and its
+        // end reaches the client as any of these codes. Each one says the
+        // files are kept and how to start the box again.
+        (0 | ENTRYPOINT_ENDED_ATTACH | DAEMON_ENDED_ATTACH, BoxAfterAttach::Listed(entry))
+            if timed_out(entry) =>
+        {
+            let by_host =
+                stopped(entry) || (code == DAEMON_ENDED_ATTACH && entry.state != "exited");
+            Ok(AttachEnding {
+                code: if by_host { DAEMON_ENDED_ATTACH } else { 0 },
+                notice: Some(box_exited_lines(
+                    crate::human_output::Style::for_stderr(),
+                    label,
+                    &target.step_label(),
+                    after,
+                )),
+            })
+        }
         // The box's entrypoint returned, which ended the box (BOX-038): the
         // caller ended it, so the attach ends with 0, and the line says how
         // the box exited (#4278).
@@ -2703,11 +2721,11 @@ pub(crate) fn attach_ending(
         (_, BoxAfterAttach::Listed(entry))
             if entry.state == "exited"
                 && entry.reason.as_deref() == Some("exit")
-                && entry.type_root.as_deref().or(entry.box_type.as_deref()) == Some("session") =>
+                && entry.pty_enabled =>
         {
-            // The attach ended with the session's shell, which ended the box. The shell is the
-            // session's entrypoint, and an entrypoint's own exit ends the attach with 0, whatever
-            // the shell's code. The box keeps its files, and an attach starts it again.
+            // The attach ended with the entrypoint of a box with a terminal, which ended the box. An
+            // entrypoint's own exit ends the attach with 0, whatever its code. The box keeps its
+            // files, and an attach starts it again.
             Ok(AttachEnding {
                 code: 0,
                 notice: Some(box_exited_lines(
@@ -2770,6 +2788,21 @@ pub(crate) fn box_exited_lines(
     )
 }
 
+/// Whether the record says the box's timeout ended it.
+fn timed_out(entry: &minimald_rpc::BoxListingEntry) -> bool {
+    entry.state != "running" && entry.reason.as_deref() == Some("timeout")
+}
+
+/// The outcome the log line of an ended attach records: `timed out` when
+/// the box's timeout ended it, otherwise whether the host ended the attach.
+pub(crate) fn attach_ended_outcome(ending: &AttachEnding, after: &BoxAfterAttach) -> &'static str {
+    match after {
+        BoxAfterAttach::Listed(entry) if timed_out(entry) => "timed out",
+        _ if ending.code == DAEMON_ENDED_ATTACH => "ended by the host",
+        _ => "ended",
+    }
+}
+
 /// The line for a box the daemon ended the attach of that is neither
 /// running nor stopped.
 fn ended_box_line(label: &str, entry: &minimald_rpc::BoxListingEntry) -> String {
@@ -2778,7 +2811,6 @@ fn ended_box_line(label: &str, entry: &minimald_rpc::BoxListingEntry) -> String 
     match (entry.exit_code, entry.reason.as_deref()) {
         (_, Some("oom")) => format!("Detached: {label} ran out of memory and ended."),
         (Some(code), _) => format!("Detached: {label} exited with code {code}."),
-        (None, Some("timeout")) => format!("Detached: {label} ran past its timeout and ended."),
         _ => format!("Detached: {label} is {}.", box_state_label(entry)),
     }
 }

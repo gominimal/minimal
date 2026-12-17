@@ -1,0 +1,25 @@
+# A project with network rules, in the spelling that release 0.8.0 reads with
+# no warning.
+
+[defaults.network]
+mode = "none"
+
+[defaults.session]
+packages = ["base", "git"]
+
+[sessions.default]
+network = { mode = "own_ip", uses = ["github", "claude-code", "claude-code-oauth-token"] }
+
+[sessions.web.network]
+mode = "own_ip"
+egress = { allow_dns_hosts = ["registry.npmjs.org"], allow_subnets = ["10.0.0.0/8"], deny_subnets = ["10.1.0.0/16"] }
+ingress = [{ proto = "tcp", port = 8080 }]
+
+[sessions.proxied.network]
+mode = "host_ip"
+egress = { allow_dns_hosts = ["crates.io", "static.crates.io"] }
+bep = { proxy_env = true, no_proxy = ["internal.example.com"] }
+
+[tasks.fetch]
+exec = "cargo fetch"
+network = { mode = "own_ip", egress = { allow_dns_hosts = ["crates.io", "static.crates.io", "index.crates.io"] } }

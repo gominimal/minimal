@@ -26,9 +26,9 @@ pub(crate) async fn vm_host_proxy_ports_at(sock_path: Option<std::path::PathBuf>
 
 pub async fn cmd_session_start(
     global: &GlobalArgs,
-    args: SessionStartArgs,
+    args: BoxStartArgs,
 ) -> Result<(), anyhow::Error> {
-    start_entry(global, args.into()).await
+    start_entry(global, StartEntry::new(StartVerb::Session, args)).await
 }
 
 /// The entry `min session start` starts: the typed session

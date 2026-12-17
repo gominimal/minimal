@@ -82,7 +82,7 @@ existing box.
 `min` and the Box Host combine four sources into one box, in this order:
 
 1. **Your loadouts.** `min` reads the loadouts you selected and combines
-   their packages, variables, file patches and hooks. A file patch copies
+   their packages, variables, file attachments and hooks. A file attachment copies
    files from your machine into the box. A hook is a script that runs inside
    the box. This step runs on your machine. A box whose
    [loadout mode](../guide/glossary.md#loadout-mode) is `sealed` takes no
@@ -100,26 +100,26 @@ existing box.
 A loadout adds to the project and replaces none of its values. When a
 loadout and the project set one variable to two different values, the start
 fails and names the conflict. The Box Host records which source contributed
-each package, variable, file patch and hook.
+each package, variable, file attachment and hook.
 
 Only `min` checks your [user policy](../guide/glossary.md#user-policy), on
 your machine. The Box Host does not read `user_policy.toml`. It sends each
-variable, file patch and hook that needs a decision back to `min`, and `min`
+variable, file attachment and hook that needs a decision back to `min`, and `min`
 applies your `deny`, `ignore` and `allow` rules.
 
 `min` asks you about three things when no rule decides them:
 
 - A variable that the project inherits from your environment.
-- A file patch from the project.
+- A file attachment from the project.
 - The hooks of the project.
 
 These pass without a question:
 
 - A variable that the project or a package sets to a fixed value.
-- A variable, a file patch or a hook from your own loadout. Your `deny` and
-  `ignore` rules still apply to the variables and file patches.
+- A variable, a file attachment or a hook from your own loadout. Your `deny` and
+  `ignore` rules still apply to the variables and file attachments.
 
-[Approve variables and file patches](../how-to/loadouts.md#approve-variables-and-file-patches)
+[Approve variables and file attachments](../how-to/loadouts.md#approve-variables-and-file-attachments)
 shows the prompt and the policy file. It also says what `min` does when it
 cannot ask.
 

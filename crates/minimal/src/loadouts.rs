@@ -34,7 +34,7 @@ pub(crate) fn entry_loadout_gate(
     entry: &mfile::entry::BoxEntry,
     named: &[String],
 ) -> Result<mfile::expand::LoadoutMode, mfile::Error> {
-    let layers = entry_gate_layers(bytes, entry, named)?;
+    let layers = mfile::expand::entry_layers(bytes, entry, named)?;
     let mode = mfile::expand::loadout_gate(entry, &layers)?;
     tracing::info!(entry = %entry.name, loadout_mode = ?mode, "the box's loadout mode");
     Ok(mode)
@@ -44,72 +44,8 @@ pub(crate) fn entry_verb_facts(
     bytes: Option<&[u8]>,
     entry: &mfile::entry::BoxEntry,
 ) -> Result<mfile::expand::EntryVerbFacts, mfile::Error> {
-    let layers = entry_gate_layers(bytes, entry, &[])?;
+    let layers = mfile::expand::entry_layers(bytes, entry, &[])?;
     mfile::expand::verb_facts(entry, &layers)
-}
-
-pub(crate) fn entry_gate_layers(
-    bytes: Option<&[u8]>,
-    entry: &mfile::entry::BoxEntry,
-    named: &[String],
-) -> Result<mfile::expand::Layers, mfile::Error> {
-    let mut doc = match bytes {
-        Some(bytes) => toml::from_slice::<toml::Table>(bytes).map_err(mfile::Error::Format)?,
-        None => toml::Table::new(),
-    };
-    // The hint for a legacy table prints when the file loads, so the hints
-    // this rewrite returns do not print again.
-    mfile::legacy::canonicalize(&mut doc, mfile::legacy::this_release())?;
-    let defaults = doc
-        .get("defaults")
-        .and_then(toml::Value::as_table)
-        .cloned()
-        .unwrap_or_default();
-    let types = mfile::box_types::BoxTypes::from_file(&doc);
-    let project_types = types
-        .as_ref()
-        .map(|types| types.project().keys().cloned().collect())
-        .unwrap_or_default();
-    let resolved = match types {
-        Ok(types) => mfile::expand::expandable_type(entry, &types),
-        Err(error) => Err(error),
-    };
-    let (type_defaults, type_constraints) = match resolved {
-        Ok(resolved) => (resolved.defaults, resolved.constraints),
-        // A built-in type name keeps its built-in defaults and constraints, so a `build` entry
-        // that sets `open` is refused. Another name has constraints the gate cannot read, so the
-        // gate refuses the entry.
-        Err(error) => match builtin_type_layer(entry) {
-            Some(layer) => {
-                tracing::debug!(%error, "the loadout gate reads the entry with its built-in type");
-                layer
-            }
-            None => return Err(mfile::Error::BoxType(Box::new(error))),
-        },
-    };
-    let layers = mfile::expand::Layers {
-        type_defaults,
-        type_constraints,
-        named_loadouts: named.to_vec(),
-        ..mfile::expand::Layers::default()
-    }
-    .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
-    Ok(layers)
-}
-
-type TypeLayer = (Vec<(String, toml::Table)>, Vec<(String, toml::Table)>);
-
-fn builtin_type_layer(entry: &mfile::entry::BoxEntry) -> Option<TypeLayer> {
-    entry
-        .box_type
-        .as_deref()
-        .and_then(mfile::box_types::builtin)
-        .map(|root| {
-            (
-                vec![(root.to_owned(), mfile::box_types::builtin_defaults(root))],
-                vec![(root.to_owned(), mfile::box_types::builtin_constraints(root))],
-            )
-        })
 }
 
 /// A sealed box selects no loadout, so its default loadouts are never read.
@@ -203,7 +139,7 @@ fn write_default_loadout(loadouts_dir: &paths::HostAbsPath, enabled: bool) {
 pub(crate) struct ActiveLoadouts {
     pub(crate) loadouts: Vec<boxes::core::loadout::Loadout>,
     /// Travels with the loadouts so everything anchored at a loadout's own directory (hook scripts,
-    /// `$LOADOUT_ROOT` in patch sources) resolves against the directory the files came from.
+    /// `$LOADOUT_ROOT` in attachment sources) resolves against the directory the files came from.
     pub(crate) loadouts_dir: paths::HostAbsPath,
     /// One hint for each 0.7 variable key that a loadout file sets. Each names the file.
     pub(crate) legacy_hints: Vec<String>,
@@ -349,7 +285,7 @@ fn default_loadout_exists(loadouts_dir: &paths::HostAbsPath) -> Result<bool, any
 }
 
 /// UTF-8 is required because the directory anchors a loadout's own files (hook scripts,
-/// `$LOADOUT_ROOT` patch sources), and those anchors travel through UTF-8 path types to the
+/// `$LOADOUT_ROOT` attachment sources), and those anchors travel through UTF-8 path types to the
 /// daemon.
 ///
 /// A relative `--config-dir` is anchored at the working directory rather than refused, because
@@ -539,7 +475,7 @@ pub(crate) fn activate_hook_budget(
 }
 
 /// User-origin items pass the allow step, but the policy's `deny` and `ignore` rules still apply,
-/// so a loadout patch matching a deny rule fails here rather than at the daemon. Returns the policy
+/// so a loadout attachment matching a deny rule fails here rather than at the daemon. Returns the policy
 /// because a hook (interactive prompt) may have appended rules the caller persists.
 pub(crate) fn compose_user_contribution(
     active: ActiveLoadouts,
@@ -811,10 +747,10 @@ impl LoadoutRow {
             name: entry.name.clone(),
             desc: loadout.description().unwrap_or("").to_string(),
             counts: format!(
-                "{} pkg / {} var / {} patch",
+                "{} pkg / {} var / {} attachment",
                 loadout.packages().len(),
                 loadout.vars().len(),
-                loadout.patches().iter().count(),
+                loadout.attachments().iter().count(),
             ),
         }
     }
@@ -836,7 +772,7 @@ mod tests {
         let entry = &entries[0];
         let loadout = entry.loadout.as_ref().expect("loads");
         let row = LoadoutRow::from_entry(entry, loadout, &std::collections::HashSet::new());
-        assert_eq!(row.counts, "0 pkg / 2 var / 0 patch");
+        assert_eq!(row.counts, "0 pkg / 2 var / 0 attachment");
     }
 
     #[test]

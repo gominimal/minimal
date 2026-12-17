@@ -48,11 +48,12 @@ pub enum Error {
         table: &'static str,
         name: String,
     },
-    /// A `[boxes.<name>]` entry whose type's built-in root is `task` does not read as a task, and
-    /// a run names it. `source` is the reader's error, or `None` when the entry sets no action key.
+    /// A `[boxes.<name>]` entry that sets a run command and has no terminal
+    /// does not read as a task, and a run names it. Carries the
+    /// entry name and the reader's error. Exits 3.
     BoxTaskEntry {
         name: String,
-        source: Option<String>,
+        source: String,
     },
     /// A task, `[defaults]` or `[defaults.task]` sets a non-empty `state_key` that is not one
     /// directory name. `reason` is why [`crate::File::validate_state_component`] refused it.
@@ -252,6 +253,9 @@ pub enum SpecKeyProblem {
     },
     /// A project lifecycle hook sets `declared_by`, which only the expansion writes.
     DeclarerSet { hook: String },
+    /// The layer sets two names of one key, such as `attachments` and its alias `patches`.
+    /// `other` is the name already set.
+    SameKeyTwice { other: &'static str },
 }
 
 /// The naming rule that an entry name breaks.
@@ -532,6 +536,11 @@ impl fmt::Display for Error {
                     "{layer} sets `{key}` in {hook}. A project cannot set \
                      the declarer of its own hook. Remove `{key}` from that hook."
                 ),
+                SpecKeyProblem::SameKeyTwice { other } => write!(
+                    f,
+                    "{layer} sets both `{other}` and `{key}`. They are two names of one \
+                     setting. Keep `{other}` and remove `{key}`."
+                ),
             },
             Error::LegacyTable { path, legacy } => {
                 match (path, legacy.other_file()) {
@@ -555,22 +564,13 @@ impl fmt::Display for Error {
                 EntryHeader(table, name),
                 EntryHeader("sessions", name)
             ),
-            Error::BoxTaskEntry { name, source } => {
-                let header = EntryHeader("boxes", name);
-                match source {
-                    None => write!(
-                        f,
-                        "`{header}` in minimal.toml declares a task, and it sets no \
-                         action. Set one of `exec`, `bash` or `echo` in `{header}`."
-                    ),
-                    Some(source) => write!(
-                        f,
-                        "`{header}` in minimal.toml declares a task, and it does not \
-                         read as one: {}. Fix the entry.",
-                        source.trim_end_matches('.')
-                    ),
-                }
-            }
+            Error::BoxTaskEntry { name, source } => write!(
+                f,
+                "`{header}` in minimal.toml sets a run command, and the entry does not read \
+                 as a task: {}. Fix the entry.",
+                source.trim_end_matches('.'),
+                header = EntryHeader("boxes", name),
+            ),
             Error::InvalidStateKey {
                 entry,
                 value,

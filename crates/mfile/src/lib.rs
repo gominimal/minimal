@@ -1,6 +1,6 @@
 //! Finding & reading the `minimal.toml` file.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::hash::{Hash, Hasher};
@@ -256,9 +256,9 @@ impl serde::Serialize for EnvVarValue {
     }
 }
 
-/// Describes options for how a directory or file is patched into some task environment.
+/// Describes options for how a directory or file is attached into some task environment.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub enum PatchSetting {
+pub enum AttachmentSetting {
     #[default]
     #[serde(alias = "ro", alias = "read-only")]
     ReadOnly,
@@ -266,39 +266,39 @@ pub enum PatchSetting {
     ReadWrite,
 }
 
-/// Describes the set of directories/files patched into a task environment, from the host environment.
+/// Describes the set of directories/files attached into a task environment, from the host environment.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct EnvPatches {
-    /// Directories to patch in. Keys are absolute paths, or paths starting with `~/` that are
+pub struct EnvAttachments {
+    /// Directories to attach in. Keys are absolute paths, or paths starting with `~/` that are
     /// rooted in the user's home directory.
     #[serde(default, alias = "dirs")]
-    pub dir: BTreeMap<String, PatchSetting>,
-    /// Files to patch in. Keys are absolute paths, or paths starting with `~/` that are rooted
+    pub dir: BTreeMap<String, AttachmentSetting>,
+    /// Files to attach in. Keys are absolute paths, or paths starting with `~/` that are rooted
     /// in the user's home directory.
     #[serde(default, alias = "files")]
-    pub file: BTreeMap<String, PatchSetting>,
+    pub file: BTreeMap<String, AttachmentSetting>,
 }
 
-/// Why a `~/`-rooted patch path had no home directory to expand against.
+/// Why a `~/`-rooted attachment path had no home directory to expand against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeUnusable {
     /// `HOME` is unset.
     Unset,
-    /// A home that cannot hold a patched-in file: a relative path, one that isn't valid
+    /// A home that cannot hold an attached file: a relative path, one that isn't valid
     /// UTF-8, or `/`, which a daemon running as pid 1 inside the guest reports.
     NotAHome(PathBuf),
 }
 
-/// A patch path rooted at `~/` whose home could not be resolved.
+/// An attachment path rooted at `~/` whose home could not be resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PatchHomeError {
+pub struct AttachmentHomeError {
     /// The path exactly as it was declared.
     pub declared: String,
     /// What was wrong with the home it would have expanded against.
     pub home: HomeUnusable,
 }
 
-impl std::fmt::Display for PatchHomeError {
+impl std::fmt::Display for AttachmentHomeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "cannot map `{}` into the environment: ", self.declared)?;
         match &self.home {
@@ -308,7 +308,7 @@ impl std::fmt::Display for PatchHomeError {
             ),
             HomeUnusable::NotAHome(home) => write!(
                 f,
-                "the home directory is `{}`, which is not somewhere a file can be patched in \
+                "the home directory is `{}`, which is not somewhere a file can be attached in \
                  (a daemon running as pid 1 sees `HOME=/`)",
                 home.display()
             ),
@@ -316,10 +316,10 @@ impl std::fmt::Display for PatchHomeError {
     }
 }
 
-impl std::error::Error for PatchHomeError {}
+impl std::error::Error for AttachmentHomeError {}
 
-impl EnvPatches {
-    /// Combines the given [EnvPatches] into `self`. If keys conflict, `other` takes precedence.
+impl EnvAttachments {
+    /// Combines the given [EnvAttachments] into `self`. If keys conflict, `other` takes precedence.
     pub fn union(&mut self, other: &Self) {
         self.dir
             .extend(other.dir.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -327,7 +327,7 @@ impl EnvPatches {
             .extend(other.file.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 
-    /// Lowers these patches into sandbox filesystem mappings, expanding
+    /// Lowers these attachments into sandbox filesystem mappings, expanding
     /// `~/`-rooted paths against `home`.
     ///
     /// `home` is the home of the environment being built, not the running process's: `minimald`
@@ -340,25 +340,25 @@ impl EnvPatches {
     pub fn to_fs_mappings(
         &self,
         home: Option<&Path>,
-    ) -> Result<Vec<common::FsMapping>, PatchHomeError> {
+    ) -> Result<Vec<common::FsMapping>, AttachmentHomeError> {
         let mut mappings = Vec::with_capacity(self.dir.len() + self.file.len());
         for (is_file, entries) in [(false, &self.dir), (true, &self.file)] {
             for (path, settings) in entries {
                 mappings.push(common::FsMapping {
                     host_path: Self::expand_home(path, home)?,
                     sandbox_path: None,
-                    create_if_missing: matches!(settings, PatchSetting::ReadWrite),
+                    create_if_missing: matches!(settings, AttachmentSetting::ReadWrite),
                     is_file,
-                    read_only: matches!(settings, PatchSetting::ReadOnly),
+                    read_only: matches!(settings, AttachmentSetting::ReadOnly),
                 });
             }
         }
         Ok(mappings)
     }
 
-    /// Resolves one declared patch path against `home`: `~/`-rooted paths are
+    /// Resolves one declared attachment path against `home`: `~/`-rooted paths are
     /// expanded, anything else is returned as-is.
-    pub fn expand_home(path: &str, home: Option<&Path>) -> Result<String, PatchHomeError> {
+    pub fn expand_home(path: &str, home: Option<&Path>) -> Result<String, AttachmentHomeError> {
         let Some(stripped) = path.strip_prefix("~/") else {
             return Ok(path.to_string());
         };
@@ -370,13 +370,13 @@ impl EnvPatches {
                 None => HomeUnusable::NotAHome(h.to_path_buf()),
             },
         };
-        Err(PatchHomeError {
+        Err(AttachmentHomeError {
             declared: path.to_string(),
             home,
         })
     }
 
-    /// Normalizes `home` and returns it only if a patched-in file could live there: absolute,
+    /// Normalizes `home` and returns it only if an attached file could live there: absolute,
     /// valid UTF-8, and naming at least one directory below `/`.
     ///
     /// The test is on normalized [`Component`]s, not the string, because `/`, `//` and `/.` all
@@ -435,7 +435,7 @@ pub struct Stack {
 
 impl Eq for Stack {}
 
-/// The per-project `[session]` block: packages, variables, patches and lifecycle hooks for
+/// The per-project `[session]` block: packages, variables, attachments and lifecycle hooks for
 /// every session on this project. There is at most one per mfile.
 ///
 /// The variables are one `env_vars` table. A name in it that is strict POSIX
@@ -451,7 +451,7 @@ pub struct Session {
     pub vars: BTreeMap<boxes::core::primitives::StrictVarName, boxes::core::primitives::VarValue>,
     /// The variables of `env_vars` with any other name the kernel accepts.
     pub vars_lenient: Vec<boxes::core::primitives::LenientVarEntry>,
-    pub patches: boxes::core::primitives::Patches,
+    pub attachments: boxes::core::primitives::Attachments,
     /// Run in declaration order, after any hooks from the client's loadout.
     pub lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
     /// `[session.secrets.<VAR>]`: the credential grants, by the environment
@@ -477,9 +477,11 @@ struct SessionTable {
     env_vars: BTreeMap<String, boxes::core::primitives::VarValue>,
     #[serde(
         default,
-        skip_serializing_if = "boxes::core::primitives::Patches::is_empty"
+        alias = "patches",
+        alias = "patch",
+        skip_serializing_if = "boxes::core::primitives::Attachments::is_empty"
     )]
-    patches: boxes::core::primitives::Patches,
+    attachments: boxes::core::primitives::Attachments,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
     #[serde(
@@ -518,7 +520,7 @@ impl From<SessionTable> for Session {
             packages: table.packages,
             vars,
             vars_lenient,
-            patches: table.patches,
+            attachments: table.attachments,
             lifecycle_hooks: table.lifecycle_hooks,
             secrets: table.secrets,
             extra: table.extra,
@@ -540,7 +542,7 @@ impl From<Session> for SessionTable {
         Self {
             packages: session.packages,
             env_vars,
-            patches: session.patches,
+            attachments: session.attachments,
             lifecycle_hooks: session.lifecycle_hooks,
             secrets: session.secrets,
             extra: session.extra,
@@ -562,7 +564,7 @@ impl Session {
             packages,
             vars,
             vars_lenient,
-            patches,
+            attachments,
             lifecycle_hooks,
             // Grants are box policy, not composition primitives: the
             // client carries them on the box's policy.
@@ -572,7 +574,7 @@ impl Session {
         packages.is_empty()
             && vars.is_empty()
             && vars_lenient.is_empty()
-            && patches.is_empty()
+            && attachments.is_empty()
             && lifecycle_hooks.is_empty()
     }
 }
@@ -925,23 +927,19 @@ pub struct File {
     /// Task definitions, invoked with `minimal run <task name>`.
     #[serde(default)]
     pub tasks: BTreeMap<String, Task>,
-    /// The `[boxes.<name>]` entries whose type's built-in root is `task`, read as tasks.
-    /// [`File::task`] and [`File::iter_tasks`] read them beside [`File::tasks`]. They stay out
-    /// of that map, so a serialized file writes no `[tasks.<name>]` table the file did not write.
+    /// The `[boxes.<name>]` entries that a run serves, each read as a task:
+    /// an entry that sets a run command and has no terminal (BOX-063,
+    /// BOX-160). [`File::task`] and [`File::iter_tasks`] read them beside
+    /// [`File::tasks`]. They stay out of that map, so a serialized file
+    /// writes no `[tasks.<name>]` table that the file did not write.
     #[serde(skip)]
     box_tasks: BTreeMap<String, Task>,
-    /// The `[boxes.<name>]` entries whose type's built-in root is `task`
-    /// and that do not read as a task, each with why. The load keeps them out of
-    /// the tasks and does not fail on them, so the rest of the file still
-    /// serves, as `min init <entry> --type task` writes such an entry. A run of the entry
-    /// refuses it ([`File::task_entry_refusal`]).
+    /// The `[boxes.<name>]` entries with no terminal that do not read as a
+    /// task, each with why. The load keeps them out of the tasks and does
+    /// not fail on them, so the rest of the file still serves. A run of the
+    /// entry refuses it ([`File::task_entry_refusal`]).
     #[serde(skip)]
     box_task_refusals: BTreeMap<String, BoxTaskRefusal>,
-    /// The `[boxes.<name>]` entries of the type `box` that set an action
-    /// key, among [`File::box_tasks`] and [`File::box_task_refusals`]. Only
-    /// `min box run` runs one ([`File::runs_as_box`]).
-    #[serde(skip)]
-    box_runs: BTreeSet<String>,
     /// Output definitions.
     #[serde(default)]
     pub outputs: HashMap<String, Output>,
@@ -1375,12 +1373,9 @@ impl Reader<'_> {
     }
 }
 
-/// Why a `[boxes.<name>]` entry whose type's built-in root is `task` is no
-/// task.
+/// Why a `[boxes.<name>]` entry with no terminal is no task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BoxTaskRefusal {
-    /// The entry sets no action key.
-    NoAction,
     /// The entry sets `cmdcmd`, which the task schema does not have.
     RemovedCmdCmd,
     /// The entry does not read as a task: the reader's error.
@@ -1456,41 +1451,41 @@ fn refuse_reserved_box_type(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// An entry table that does not read, an entry whose type does not
-/// resolve, and a broken `[box_types]` add no task here. The start of such
-/// an entry refuses it with the entry reader's error. An entry that does not
-/// read as a task comes back in the refusals, with why. A `box`-rooted
-/// entry with no action key is no task and no refusal. The box runs name
-/// the `box`-rooted entries among the tasks and the refusals.
+/// The `[boxes.<name>]` entries a run serves, each read as a task: an entry
+/// that sets a run command and whose expansion gives it no terminal
+/// (BOX-160). The type is not read, only what it sets.
+///
+/// An entry table that does not read, an entry this release does not
+/// expand, and an entry whose expansion fails add no task here. The start
+/// or the run of such an entry refuses it with the entry reader's error. An
+/// entry that sets `cmdcmd`, or sets a run command and does not read as a
+/// task, comes back in the refusals, with why.
 fn read_box_tasks(bytes: &[u8]) -> BoxTasks {
     let mut read = BoxTasks::default();
     let Ok(entries) = entry::read_entries(bytes) else {
         return read;
     };
     for entry in entries {
-        if entry.table != entry::EntryTable::Boxes {
+        if entry.table != entry::EntryTable::Boxes || expand::unsupported_entry(&entry).is_some() {
             continue;
         }
-        let as_box = match entry.root {
-            Some(boxes::TASK_BOX_TYPE) => false,
-            Some(boxes::UNTYPED_BOX_TYPE) if entry.sets_run_command() => true,
-            _ => continue,
+        let terminal = expand::entry_layers(Some(bytes), &entry, &[])
+            .and_then(|layers| expand::verb_facts(&entry, &layers))
+            .map(|facts| facts.attributes.pty_enabled == Some(true));
+        let Ok(false) = terminal else {
+            continue;
         };
-        let mut body = entry.body;
-        // The type is the entry's, not a task setting.
-        body.remove("type");
-        if as_box {
-            read.box_runs.insert(entry.name.clone());
-        }
-        if body.contains_key("cmdcmd") {
+        if entry.body.contains_key("cmdcmd") {
             read.refusals
                 .insert(entry.name, BoxTaskRefusal::RemovedCmdCmd);
             continue;
         }
-        if !TaskAction::KEYS.iter().any(|key| body.contains_key(*key)) {
-            read.refusals.insert(entry.name, BoxTaskRefusal::NoAction);
+        if !entry.sets_run_command() {
             continue;
         }
+        let mut body = entry.body;
+        // The type is the entry's, not a task setting.
+        body.remove("type");
         match toml::Value::Table(body).try_into::<Task>() {
             Ok(task) => {
                 read.tasks.insert(entry.name, task);
@@ -1511,7 +1506,6 @@ fn read_box_tasks(bytes: &[u8]) -> BoxTasks {
 struct BoxTasks {
     tasks: BTreeMap<String, Task>,
     refusals: BTreeMap<String, BoxTaskRefusal>,
-    box_runs: BTreeSet<String>,
 }
 
 /// What [`File::resolve_beneath`] found for a name under a workspace.
@@ -1565,8 +1559,7 @@ impl File {
         let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
         hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
         let read = read_box_tasks(bytes);
-        (file.box_tasks, file.box_task_refusals, file.box_runs) =
-            (read.tasks, read.refusals, read.box_runs);
+        (file.box_tasks, file.box_task_refusals) = (read.tasks, read.refusals);
         file.diagnostics
             .extend(hints.into_iter().map(|legacy| legacy.to_string()));
         Ok(file)
@@ -3214,8 +3207,8 @@ impl File {
     }
 
     /// Iterates the tasks defined in the minimal file, in name order: the
-    /// `[tasks.<name>]` entries and the `[boxes.<name>]` entries whose
-    /// type's built-in root is `task`, or `box` with an action key.
+    /// `[tasks.<name>]` entries and the `[boxes.<name>]` entries that set a
+    /// run command and have no terminal.
     pub fn iter_tasks(&self) -> impl Iterator<Item = (&String, &Task)> {
         let mut tasks: Vec<(&String, &Task)> =
             self.tasks.iter().chain(self.box_tasks.iter()).collect();
@@ -3223,31 +3216,18 @@ impl File {
         tasks.into_iter()
     }
 
-    /// Why the `[boxes.<name>]` entry `name`, whose type's built-in root is
-    /// `task`, or `box` with an action key, is no task: it sets no action
-    /// key, sets `cmdcmd`, or does not read as a task. `None`
-    /// for any other name.
+    /// Why the `[boxes.<name>]` entry `name`, which has no terminal, is no
+    /// task: it sets the removed `cmdcmd`, or its run command does not read
+    /// as a task. `None` for any other name.
     #[must_use]
     pub fn task_entry_refusal(&self, name: &str) -> Option<Error> {
-        let source = match self.box_task_refusals.get(name)? {
-            BoxTaskRefusal::NoAction => None,
-            BoxTaskRefusal::RemovedCmdCmd => {
-                return Some(removed_cmdcmd(entry::EntryTable::Boxes.key(), name));
-            }
-            BoxTaskRefusal::Unreadable(error) => Some(error.clone()),
-        };
-        Some(Error::BoxTaskEntry {
-            name: name.to_owned(),
-            source,
+        Some(match self.box_task_refusals.get(name)? {
+            BoxTaskRefusal::RemovedCmdCmd => removed_cmdcmd(entry::EntryTable::Boxes.key(), name),
+            BoxTaskRefusal::Unreadable(error) => Error::BoxTaskEntry {
+                name: name.to_owned(),
+                source: error.clone(),
+            },
         })
-    }
-
-    /// Whether `name` is a `[boxes.<name>]` entry of the type `box` that
-    /// sets an action key. Its box runs through `min box run`, never `min
-    /// task run`.
-    #[must_use]
-    pub fn runs_as_box(&self, name: &str) -> bool {
-        self.box_runs.contains(name)
     }
 
     /// The entry table that declares task `name`: `boxes` for a
@@ -3840,24 +3820,36 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn boxes_typeless_run_entries_read_as_tasks() {
+    fn boxes_entries_read_as_tasks_by_their_settings() {
         let file = File::from_toml_bytes(
-            b"[boxes.job]\nbash = \"echo hi\"\npty_enabled = false\n\
+            b"[box_types.term]\nextends = \"box\"\ndefaults = { pty_enabled = true }\n\
+              [boxes.job]\nbash = \"echo hi\"\n\
+              [boxes.quiet]\nbash = \"echo hi\"\npty_enabled = false\n\
               [boxes.shell]\npty_enabled = true\n\
-              [boxes.check]\ntype = \"task\"\nexec = \"true\"\n",
+              [boxes.onterm]\npty_enabled = true\nexec = \"htop\"\n\
+              [boxes.typedterm]\ntype = \"term\"\nexec = \"htop\"\n\
+              [boxes.sess]\ntype = \"session\"\nexec = \"htop\"\n\
+              [boxes.idle]\ntype = \"task\"\n\
+              [boxes.check]\ntype = \"task\"\nexec = \"true\"\n\
+              [boxes.svc]\ntype = \"service\"\nexec = \"true\"\n\
+              [boxes.bld]\ntype = \"build\"\nexec = \"true\"\n",
         )
         .expect("the file reads");
         let names: Vec<&str> = file.iter_tasks().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["check", "job"]);
+        assert_eq!(names, ["check", "job", "quiet"]);
+        // An entry of a type that no command creates boxes of is no task,
+        // though its root gives it no terminal.
+        for name in ["svc", "bld"] {
+            assert!(file.task(name).is_none(), "{name}");
+        }
         assert_eq!(
             file.task("job").expect("a box run entry").action,
             TaskAction::Bash("echo hi".to_owned())
         );
-        assert!(file.runs_as_box("job"));
-        assert!(!file.runs_as_box("check"));
-        assert!(!file.runs_as_box("shell"));
-        assert!(file.task("shell").is_none());
-        assert!(file.task_entry_refusal("shell").is_none());
+        for name in ["shell", "onterm", "typedterm", "sess", "idle"] {
+            assert!(file.task(name).is_none(), "{name}");
+            assert!(file.task_entry_refusal(name).is_none(), "{name}");
+        }
     }
 
     #[test]
@@ -3913,15 +3905,9 @@ mod tests {
             "a built-in type still resolves"
         );
 
-        // A task entry that does not read as a task is no task, and the
-        // file still loads: `min init <entry> --type task` writes one with
-        // no action. Its run refuses it, exit 3.
+        // An entry with no terminal that does not read as a task is no
+        // task, and the file still loads. Its run refuses it, exit 3.
         for (body, text) in [
-            (
-                "[box_types.ci]\nextends = \"task\"\n[boxes.check]\ntype = \"ci\"\n",
-                "`[boxes.check]` in minimal.toml declares a task, and it sets no action. \
-                 Set one of `exec`, `bash` or `echo` in `[boxes.check]`.",
-            ),
             (
                 "[boxes.check]\ntype = \"task\"\ncmdcmd = [\"./list-steps\"]\n",
                 "`[boxes.check]` in minimal.toml sets `cmdcmd`, which is not a box setting. \
@@ -3930,8 +3916,8 @@ mod tests {
             ),
             (
                 "[boxes.check]\ntype = \"task\"\nexec = \"true\"\ninteractive = \"yes\"\n",
-                "`[boxes.check]` in minimal.toml declares a task, and it does not read as \
-                 one: invalid type: string \"yes\", expected a boolean. Fix the entry.",
+                "`[boxes.check]` in minimal.toml sets a run command, and the entry does not \
+                 read as a task: invalid type: string \"yes\", expected a boolean. Fix the entry.",
             ),
         ] {
             let file = File::from_toml_bytes(body.as_bytes()).expect("the file loads");
@@ -4052,7 +4038,7 @@ mod tests {
 
             [tasks.test]
             state_key = "test"
-            patch.dir."~/.claude" = "read-write"
+            attachment.dir."~/.claude" = "read-write"
             packages = ["base", "go"]
             exec = "go test ./..."
 
@@ -4102,8 +4088,8 @@ mod tests {
                         profile: None,
                         description: None,
                         vars: BTreeMap::new(),
-                        patch: EnvPatches {
-                            dir: [("~/.claude".to_string(), PatchSetting::ReadWrite)].into(),
+                        attachment: EnvAttachments {
+                            dir: [("~/.claude".to_string(), AttachmentSetting::ReadWrite)].into(),
                             file: BTreeMap::new()
                         },
                         packages: vec!["base".to_string(), "go".to_string()],
@@ -4141,7 +4127,6 @@ mod tests {
                 session_tables: "",
                 box_tasks: BTreeMap::new(),
                 box_task_refusals: BTreeMap::new(),
-                box_runs: BTreeSet::new(),
             }
         )
     }
@@ -4221,18 +4206,18 @@ mod tests {
     }
 
     #[test]
-    fn env_patches_union() {
-        let mut slf: EnvPatches = toml::from_str(indoc! {
+    fn env_attachments_union() {
+        let mut slf: EnvAttachments = toml::from_str(indoc! {
             r#"
             dir."slf" = "read-write"
             dir."~/.claude" = "read-write"
             "#
         })
         .unwrap();
-        let other = EnvPatches {
+        let other = EnvAttachments {
             dir: BTreeMap::from_iter([
-                ("~/.claude".to_string(), PatchSetting::ReadOnly),
-                ("other".to_string(), PatchSetting::ReadOnly),
+                ("~/.claude".to_string(), AttachmentSetting::ReadOnly),
+                ("other".to_string(), AttachmentSetting::ReadOnly),
             ]),
             ..Default::default()
         };
@@ -4241,11 +4226,11 @@ mod tests {
 
         assert_eq!(
             slf,
-            EnvPatches {
+            EnvAttachments {
                 dir: [
-                    ("~/.claude".to_string(), PatchSetting::ReadOnly),
-                    ("slf".to_string(), PatchSetting::ReadWrite),
-                    ("other".to_string(), PatchSetting::ReadOnly),
+                    ("~/.claude".to_string(), AttachmentSetting::ReadOnly),
+                    ("slf".to_string(), AttachmentSetting::ReadWrite),
+                    ("other".to_string(), AttachmentSetting::ReadOnly),
                 ]
                 .into(),
                 file: BTreeMap::new()
@@ -4255,16 +4240,16 @@ mod tests {
 
     #[test]
     fn to_fs_mappings_expands_against_the_given_home() {
-        let patches = EnvPatches {
-            dir: [("~/.claude".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            dir: [("~/.claude".to_string(), AttachmentSetting::ReadWrite)].into(),
             file: [
-                ("~/.claude.json".to_string(), PatchSetting::ReadOnly),
-                ("/etc/hosts".to_string(), PatchSetting::ReadOnly),
+                ("~/.claude.json".to_string(), AttachmentSetting::ReadOnly),
+                ("/etc/hosts".to_string(), AttachmentSetting::ReadOnly),
             ]
             .into(),
         };
 
-        let mappings = patches
+        let mappings = attachments
             .to_fs_mappings(Some(Path::new("/home/dev")))
             .expect("a real home expands");
 
@@ -4286,18 +4271,18 @@ mod tests {
     /// declared so the caller can point at the package.
     #[test]
     fn to_fs_mappings_refuses_a_root_home() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [("~/.claude.json".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
 
-        let err = patches
+        let err = attachments
             .to_fs_mappings(Some(Path::new("/")))
             .expect_err("`/` is not a home directory");
 
         assert_eq!(
             err,
-            PatchHomeError {
+            AttachmentHomeError {
                 declared: "~/.claude.json".to_string(),
                 home: HomeUnusable::NotAHome(PathBuf::from("/")),
             }
@@ -4312,14 +4297,14 @@ mod tests {
     /// to `/.claude.json` against them.
     #[test]
     fn to_fs_mappings_refuses_every_spelling_of_root() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [("~/.claude.json".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
 
         for home in ["//", "/.", "///", "/./."] {
             assert_eq!(
-                patches
+                attachments
                     .to_fs_mappings(Some(Path::new(home)))
                     .unwrap_err()
                     .home,
@@ -4331,13 +4316,13 @@ mod tests {
 
     #[test]
     fn to_fs_mappings_normalizes_the_home_it_expands_against() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [("~/.claude.json".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
 
         for home in ["/home/dev", "/home/dev/", "/home//dev", "/home/./dev/."] {
-            let mappings = patches.to_fs_mappings(Some(Path::new(home))).unwrap();
+            let mappings = attachments.to_fs_mappings(Some(Path::new(home))).unwrap();
             assert_eq!(
                 mappings[0].host_path, "/home/dev/.claude.json",
                 "`HOME={home}` should expand like `/home/dev`"
@@ -4348,13 +4333,13 @@ mod tests {
     /// A relative `HOME` would make the mapping depend on the daemon's working directory.
     #[test]
     fn to_fs_mappings_refuses_a_relative_home() {
-        let patches = EnvPatches {
-            file: [("~/.claude.json".to_string(), PatchSetting::ReadWrite)].into(),
+        let attachments = EnvAttachments {
+            file: [("~/.claude.json".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
 
         assert_eq!(
-            patches
+            attachments
                 .to_fs_mappings(Some(Path::new("home/dev")))
                 .unwrap_err()
                 .home,
@@ -4364,20 +4349,20 @@ mod tests {
 
     #[test]
     fn to_fs_mappings_without_a_home() {
-        let tilde = EnvPatches {
-            dir: [("~/.cache".to_string(), PatchSetting::ReadWrite)].into(),
+        let tilde = EnvAttachments {
+            dir: [("~/.cache".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
         assert_eq!(
             tilde.to_fs_mappings(None).unwrap_err(),
-            PatchHomeError {
+            AttachmentHomeError {
                 declared: "~/.cache".to_string(),
                 home: HomeUnusable::Unset,
             }
         );
 
-        let absolute = EnvPatches {
-            dir: [("/var/cache".to_string(), PatchSetting::ReadWrite)].into(),
+        let absolute = EnvAttachments {
+            dir: [("/var/cache".to_string(), AttachmentSetting::ReadWrite)].into(),
             ..Default::default()
         };
         assert_eq!(
@@ -4391,23 +4376,31 @@ mod tests {
 
     #[test]
     fn to_fs_mappings_and_serialization_are_insertion_order_independent() {
-        let mut forward = EnvPatches::default();
+        let mut forward = EnvAttachments::default();
         for k in ["~/a", "~/b", "~/c"] {
-            forward.dir.insert(k.to_string(), PatchSetting::ReadOnly);
+            forward
+                .dir
+                .insert(k.to_string(), AttachmentSetting::ReadOnly);
         }
         for k in ["/x", "/y", "/z"] {
-            forward.file.insert(k.to_string(), PatchSetting::ReadWrite);
+            forward
+                .file
+                .insert(k.to_string(), AttachmentSetting::ReadWrite);
         }
 
-        let mut reverse = EnvPatches::default();
+        let mut reverse = EnvAttachments::default();
         for k in ["~/c", "~/b", "~/a"] {
-            reverse.dir.insert(k.to_string(), PatchSetting::ReadOnly);
+            reverse
+                .dir
+                .insert(k.to_string(), AttachmentSetting::ReadOnly);
         }
         for k in ["/z", "/y", "/x"] {
-            reverse.file.insert(k.to_string(), PatchSetting::ReadWrite);
+            reverse
+                .file
+                .insert(k.to_string(), AttachmentSetting::ReadWrite);
         }
 
-        let seq = |p: &EnvPatches| {
+        let seq = |p: &EnvAttachments| {
             p.to_fs_mappings(Some(Path::new("/home/dev")))
                 .unwrap()
                 .into_iter()
@@ -4425,20 +4418,20 @@ mod tests {
     /// missing path.
     #[test]
     fn to_fs_mappings_derives_create_if_missing_from_the_mode() {
-        let patches = EnvPatches {
+        let attachments = EnvAttachments {
             dir: [
-                ("/ro-dir".to_string(), PatchSetting::ReadOnly),
-                ("/rw-dir".to_string(), PatchSetting::ReadWrite),
+                ("/ro-dir".to_string(), AttachmentSetting::ReadOnly),
+                ("/rw-dir".to_string(), AttachmentSetting::ReadWrite),
             ]
             .into(),
             file: [
-                ("/ro-file".to_string(), PatchSetting::ReadOnly),
-                ("/rw-file".to_string(), PatchSetting::ReadWrite),
+                ("/ro-file".to_string(), AttachmentSetting::ReadOnly),
+                ("/rw-file".to_string(), AttachmentSetting::ReadWrite),
             ]
             .into(),
         };
 
-        let mappings = patches.to_fs_mappings(None).unwrap();
+        let mappings = attachments.to_fs_mappings(None).unwrap();
         let flags = mappings
             .iter()
             .map(|m| (m.host_path.as_str(), m.create_if_missing))
@@ -5017,7 +5010,7 @@ mod tests {
             r#"
             [session]
             packages = ["rustc", "cargo", "postgresql-client"]
-            patches = [
+            attachments = [
                 { dest = "~/.cargo/config.toml", source = "config/cargo.toml" },
                 { dest = "~/.psqlrc",            source = "config/psqlrc" },
             ]
@@ -5038,7 +5031,7 @@ mod tests {
             vec!["rustc", "cargo", "postgresql-client"]
         );
         assert_eq!(session.vars.len(), 3);
-        assert_eq!(session.patches.len(), 2);
+        assert_eq!(session.attachments.len(), 2);
         assert_eq!(session.lifecycle_hooks.len(), 1);
     }
 

@@ -5,16 +5,19 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use crate::core::decision::{CheckOutcome, Decision, ItemDecision};
-use crate::core::enumerate::{ExpandedProvenancedPatch, PatchFile, enumerate_patch_files};
-use crate::core::hooks::{HookResult, PolicyHooks, Unapproved};
-use crate::core::policy::{PatchesPolicy, UserPolicy, VarsPolicy};
-use crate::core::primitives::{ResolvedPatch, ResolvedVar, VarError};
-use crate::core::source::{
-    Provenanced, ProvenancedHook, ProvenancedPackage, ProvenancedPatch, ProvenancedVar, Source,
+use crate::core::enumerate::{
+    AttachmentFile, ExpandedProvenancedAttachment, enumerate_attachment_files,
 };
-use crate::wire::policy::{WirePatchVerdict, WireVarVerdict};
+use crate::core::hooks::{HookResult, PolicyHooks, Unapproved};
+use crate::core::policy::{AttachmentsPolicy, UserPolicy, VarsPolicy};
+use crate::core::primitives::{ResolvedAttachment, ResolvedVar, VarError};
+use crate::core::source::{
+    Provenanced, ProvenancedAttachment, ProvenancedHook, ProvenancedPackage, ProvenancedVar, Source,
+};
+use crate::wire::policy::{WireAttachmentVerdict, WireVarVerdict};
 use crate::wire::primitives::{
-    PendingId, WirePendingHook, WirePendingPatch, WirePendingVar, WireSessionPatch, WireSessionVar,
+    PendingId, WirePendingAttachment, WirePendingHook, WirePendingVar, WireSessionAttachment,
+    WireSessionVar,
 };
 
 /// Errors from materializing a [`Contribution`] or merging two of them.
@@ -26,10 +29,10 @@ pub enum Error {
         #[from]
         source: crate::core::primitives::VarError,
     },
-    #[error("patch contribution failed: {source}")]
-    Patch {
+    #[error("attachment contribution failed: {source}")]
+    Attachment {
         #[from]
-        source: crate::core::primitives::PatchError,
+        source: crate::core::primitives::AttachmentError,
     },
     #[error("lifecycle hook contribution failed: {source}")]
     LifecycleHook {
@@ -46,7 +49,7 @@ pub enum Error {
     DuplicateLoadout { name: String },
 }
 
-/// Two contributions disagree on a var value or a patch destination.
+/// Two contributions disagree on a var value or an attachment destination.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum Conflict {
@@ -56,23 +59,23 @@ pub enum Conflict {
         /// Every contributor of this name with its value, agreeing ones included. At least two.
         disagreeing_values: Vec<(Source, String)>,
     },
-    #[error("{}", PatchSourceMismatchDisplay { dest, disagreeing_sources })]
-    PatchSourceMismatch {
+    #[error("{}", AttachmentSourceMismatchDisplay { dest, disagreeing_sources })]
+    AttachmentSourceMismatch {
         dest: paths::SandboxRelPath,
         /// The `String` is the raw glob pattern before the gate and the resolved `host_path` after.
         disagreeing_sources: Vec<(Source, String)>,
     },
-    /// One destination is a path prefix of the other, so one patch wants a file where the other
-    /// expects a directory and `materialize_patches_into_home` cannot create both.
+    /// One destination is a path prefix of the other, so one attachment wants a file where the other
+    /// expects a directory and `materialize_attachments_into_home` cannot create both.
     #[error(
         "{}",
-        PatchDestPrefixCollisionDisplay {
+        AttachmentDestPrefixCollisionDisplay {
             shorter,
             longer,
             contributors
         }
     )]
-    PatchDestPrefixCollision {
+    AttachmentDestPrefixCollision {
         shorter: paths::SandboxRelPath,
         longer: paths::SandboxRelPath,
         /// Boxed to keep [`Conflict`] under the `result_large_err` size threshold.
@@ -105,39 +108,42 @@ impl fmt::Display for VarValueMismatchDisplay<'_> {
     }
 }
 
-struct PatchSourceMismatchDisplay<'a> {
+struct AttachmentSourceMismatchDisplay<'a> {
     dest: &'a paths::SandboxRelPath,
     disagreeing_sources: &'a Vec<(Source, String)>,
 }
 
-impl fmt::Display for PatchSourceMismatchDisplay<'_> {
+impl fmt::Display for AttachmentSourceMismatchDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             dest,
             disagreeing_sources,
         } = self;
-        write!(f, "patch destination `{dest}` has conflicting sources:")?;
+        write!(
+            f,
+            "attachment destination `{dest}` has conflicting sources:"
+        )?;
         for (source, src) in *disagreeing_sources {
             write!(f, "\n  - {src:?} (from {source})")?;
         }
-        // PatchesPolicy matches source paths, not destinations, so the hint must point at the
+        // AttachmentsPolicy matches source paths, not destinations, so the hint must point at the
         // sources shown above.
         write!(
             f,
             "\nhint: add a pattern matching the conflicting source path(s) \
-             above to your patch policy's ignore list to drop both, \
+             above to your attachment policy's ignore list to drop both, \
              or remove one of the contributors"
         )
     }
 }
 
-struct PatchDestPrefixCollisionDisplay<'a> {
+struct AttachmentDestPrefixCollisionDisplay<'a> {
     shorter: &'a paths::SandboxRelPath,
     longer: &'a paths::SandboxRelPath,
     contributors: &'a [(Source, paths::SandboxRelPath); 2],
 }
 
-impl fmt::Display for PatchDestPrefixCollisionDisplay<'_> {
+impl fmt::Display for AttachmentDestPrefixCollisionDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             shorter,
@@ -146,7 +152,7 @@ impl fmt::Display for PatchDestPrefixCollisionDisplay<'_> {
         } = self;
         write!(
             f,
-            "patch destinations `{shorter}` and `{longer}` collide: \
+            "attachment destinations `{shorter}` and `{longer}` collide: \
              one wants a file where the other expects a directory"
         )?;
         for (source, dest) in *contributors {
@@ -156,7 +162,7 @@ impl fmt::Display for PatchDestPrefixCollisionDisplay<'_> {
             f,
             "\nhint: pick destinations that don't nest — e.g. move the \
              file target under a distinct name, or add a pattern \
-             matching one contributor's source to your patch policy's \
+             matching one contributor's source to your attachment policy's \
              ignore list to drop it"
         )
     }
@@ -166,11 +172,11 @@ mod conflict;
 
 pub(crate) use conflict::*;
 
-/// The vars, patches, packages and lifecycle hooks one source contributes, before the gate.
+/// The vars, attachments, packages and lifecycle hooks one source contributes, before the gate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Contribution {
     pub(crate) vars: Vec<ProvenancedVar>,
-    pub(crate) patches: Vec<ProvenancedPatch>,
+    pub(crate) attachments: Vec<ProvenancedAttachment>,
     pub(crate) packages: Vec<ProvenancedPackage>,
     pub(crate) lifecycle_hooks: Vec<ProvenancedHook>,
 }
@@ -187,9 +193,9 @@ impl Contribution {
         self.vars.push(v);
     }
 
-    /// Append a patch in place.
-    pub fn push_patch(&mut self, p: ProvenancedPatch) {
-        self.patches.push(p);
+    /// Append an attachment in place.
+    pub fn push_attachment(&mut self, p: ProvenancedAttachment) {
+        self.attachments.push(p);
     }
 
     /// Append a package in place.
@@ -202,16 +208,16 @@ impl Contribution {
         self.lifecycle_hooks.push(h);
     }
 
-    /// Overwrite the `follow_symlinks` override on every accumulated patch.
-    pub fn set_follow_symlinks_on_patches(&mut self, follow: Option<bool>) {
-        for p in std::mem::take(&mut self.patches) {
-            let (patch, source, _) = p.into_parts();
-            self.patches
-                .push(ProvenancedPatch::new(patch, source).with_follow_symlinks(follow));
+    /// Overwrite the `follow_symlinks` override on every accumulated attachment.
+    pub fn set_follow_symlinks_on_attachments(&mut self, follow: Option<bool>) {
+        for p in std::mem::take(&mut self.attachments) {
+            let (attachment, source, _) = p.into_parts();
+            self.attachments
+                .push(ProvenancedAttachment::new(attachment, source).with_follow_symlinks(follow));
         }
     }
 
-    /// Concatenate vars, patches and hooks and dedupe packages. Cross-contributor conflicts are
+    /// Concatenate vars, attachments and hooks and dedupe packages. Cross-contributor conflicts are
     /// detected after the gate in [`compose_contribution`], not here.
     #[allow(
         clippy::unnecessary_wraps,
@@ -219,23 +225,23 @@ impl Contribution {
     )]
     pub(crate) fn merge(&mut self, other: Contribution) -> Result<(), Conflict> {
         self.vars.extend(other.vars);
-        self.patches.extend(other.patches);
+        self.attachments.extend(other.attachments);
         self.packages.extend(other.packages);
         dedupe_by_name(&mut self.packages, ProvenancedPackage::package);
         self.lifecycle_hooks.extend(other.lifecycle_hooks);
         Ok(())
     }
 
-    /// Drop every package-sourced patch and every package-sourced var that carries user data
+    /// Drop every package-sourced attachment and every package-sourced var that carries user data
     /// ([`ResolvedVar::carries_user_data`]).
     ///
     /// Entries from other sources stay, so an item requested by a package and by something else
     /// still composes in.
     ///
     /// [`ResolvedVar::carries_user_data`]: crate::core::primitives::ResolvedVar::carries_user_data
-    pub(crate) fn drop_package_supplied_patches_and_user_data_vars(&mut self) {
+    pub(crate) fn drop_package_supplied_attachments_and_user_data_vars(&mut self) {
         use crate::core::source::{Provenanced, Source};
-        self.patches
+        self.attachments
             .retain(|p| !matches!(p.source(), Source::Package { .. }));
         self.vars.retain(|v| {
             !(matches!(v.source(), Source::Package { .. }) && v.var().carries_user_data())
@@ -246,7 +252,7 @@ impl Contribution {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.vars.is_empty()
-            && self.patches.is_empty()
+            && self.attachments.is_empty()
             && self.packages.is_empty()
             && self.lifecycle_hooks.is_empty()
     }
@@ -257,10 +263,10 @@ impl Contribution {
         &self.vars
     }
 
-    /// All patches contributed so far.
+    /// All attachments contributed so far.
     #[must_use]
-    pub fn patches(&self) -> &[ProvenancedPatch] {
-        &self.patches
+    pub fn attachments(&self) -> &[ProvenancedAttachment] {
+        &self.attachments
     }
 
     /// All packages contributed so far.
@@ -292,7 +298,7 @@ pub fn deferring_env() -> StoredEnv {
     Box::new(|_name| Ok(String::new()))
 }
 
-/// A source of vars, patches, packages and lifecycle hooks for a composer.
+/// A source of vars, attachments, packages and lifecycle hooks for a composer.
 pub trait Composable {
     /// Produce this source's [`Contribution`], resolving inherited variables through `env`.
     ///
@@ -328,13 +334,13 @@ pub fn contribute_primitives(
         crate::core::primitives::VarValue,
     >,
     vars_lenient: Vec<crate::core::primitives::LenientVarEntry>,
-    patches: crate::core::primitives::Patches,
+    attachments: crate::core::primitives::Attachments,
     lifecycle_hooks: Vec<crate::core::lifecyclehook::LifecycleHook>,
     env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<Contribution, Error> {
     use crate::core::primitives::ResolvedVar;
     use crate::core::source::{
-        ProvenancedHook, ProvenancedPackage, ProvenancedPatch, ProvenancedVar,
+        ProvenancedAttachment, ProvenancedHook, ProvenancedPackage, ProvenancedVar,
     };
 
     let mut c = Contribution::new();
@@ -347,8 +353,8 @@ pub fn contribute_primitives(
         let resolved = ResolvedVar::resolve_with(name.into_inner(), value, env)?;
         c.push_var(ProvenancedVar::new(resolved, source.clone()));
     }
-    for patch in patches {
-        c.push_patch(ProvenancedPatch::new(patch, source.clone()));
+    for attachment in attachments {
+        c.push_attachment(ProvenancedAttachment::new(attachment, source.clone()));
     }
     for pkg in packages {
         c.push_package(ProvenancedPackage::new(pkg, source.clone()));
@@ -375,18 +381,18 @@ pub enum ComposeError {
     #[error("non-user-origin `{what}` (from {from}) requires a policy hook, but none was provided")]
     HookRequired { what: String, from: Source },
     /// Accumulates every error from every `FileSet::resolve` walk.
-    #[error("patch enumeration produced {} error{}:{}", sources.len(), if sources.len() == 1 { "" } else { "s" }, DisplayJoin(sources))]
-    PatchWalk {
-        sources: Vec<crate::core::primitives::PatchError>,
+    #[error("attachment enumeration produced {} error{}:{}", sources.len(), if sources.len() == 1 { "" } else { "s" }, DisplayJoin(sources))]
+    AttachmentWalk {
+        sources: Vec<crate::core::primitives::AttachmentError>,
     },
     #[error("invalid wire item: {what} ({context})")]
     InvalidWireItem { what: &'static str, context: String },
-    #[error("invalid pending patch destination: {source}")]
-    InvalidPendingPatchDest {
+    #[error("invalid pending attachment destination: {source}")]
+    InvalidPendingAttachmentDest {
         #[source]
-        source: crate::core::primitives::PatchError,
+        source: crate::core::primitives::AttachmentError,
     },
-    #[error("patch source expansion failed: {0}")]
+    #[error("attachment source expansion failed: {0}")]
     Expansion(#[from] crate::core::expansion::ExpandError),
     #[error("could not resolve pending var `{name}`: {source}")]
     VarResolution {
@@ -405,7 +411,7 @@ pub enum ComposeError {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum HookDomain {
     Var,
-    Patch,
+    Attachment,
     Hook,
 }
 
@@ -413,7 +419,9 @@ impl ComposeError {
     pub(crate) fn use_rule_undecided(domain: HookDomain, item_label: String) -> Self {
         let kind = match domain {
             HookDomain::Var => "UseRule returned for a var the policy still cannot decide",
-            HookDomain::Patch => "UseRule returned for a patch file the policy still cannot decide",
+            HookDomain::Attachment => {
+                "UseRule returned for an attachment file the policy still cannot decide"
+            }
             HookDomain::Hook => {
                 "UseRule returned for a project whose hooks the policy still cannot decide"
             }
@@ -431,7 +439,9 @@ impl ComposeError {
     ) -> Self {
         let kind = match domain {
             HookDomain::Var => "var-domain hook returned the wrong number of decisions",
-            HookDomain::Patch => "patch-domain hook returned the wrong number of decisions",
+            HookDomain::Attachment => {
+                "attachment-domain hook returned the wrong number of decisions"
+            }
             HookDomain::Hook => "lifecycle-hook-domain hook returned the wrong number of decisions",
         };
         Self::HookContract {
@@ -501,44 +511,44 @@ impl From<WireSessionVar> for SessionVar {
     }
 }
 
-/// A patch file that survived the policy gate, with its origin. Only the gate or a
-/// [`WireSessionPatch`] can construct one.
+/// An attachment file that survived the policy gate, with its origin. Only the gate or a
+/// [`WireSessionAttachment`] can construct one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SessionPatch {
-    patch: ResolvedPatch,
+pub struct SessionAttachment {
+    attachment: ResolvedAttachment,
     source: Source,
 }
 
-impl SessionPatch {
+impl SessionAttachment {
     #[must_use]
-    pub(crate) fn new(patch: ResolvedPatch, source: Source) -> Self {
-        Self { patch, source }
+    pub(crate) fn new(attachment: ResolvedAttachment, source: Source) -> Self {
+        Self { attachment, source }
     }
 
-    /// The resolved patch — host source path plus the destination
+    /// The resolved attachment — host source path plus the destination
     /// relative to the sandbox user's home directory.
     #[must_use]
-    pub fn patch(&self) -> &ResolvedPatch {
-        &self.patch
+    pub fn attachment(&self) -> &ResolvedAttachment {
+        &self.attachment
     }
 
-    /// Consume the [`SessionPatch`] and return `(patch, source)`.
+    /// Consume the [`SessionAttachment`] and return `(attachment, source)`.
     #[must_use]
-    pub fn into_parts(self) -> (ResolvedPatch, Source) {
-        (self.patch, self.source)
+    pub fn into_parts(self) -> (ResolvedAttachment, Source) {
+        (self.attachment, self.source)
     }
 }
 
-impl Provenanced for SessionPatch {
+impl Provenanced for SessionAttachment {
     fn source(&self) -> &Source {
         &self.source
     }
 }
 
-impl From<WireSessionPatch> for SessionPatch {
-    fn from(p: WireSessionPatch) -> Self {
+impl From<WireSessionAttachment> for SessionAttachment {
+    fn from(p: WireSessionAttachment) -> Self {
         Self {
-            patch: p.patch.into(),
+            attachment: p.attachment.into(),
             source: p.source.into(),
         }
     }
@@ -614,33 +624,33 @@ impl PendingVar {
     }
 }
 
-/// A pending patch file: its wire id and the [`PatchFile`] the client's walker produced.
-pub(crate) struct PendingPatchFile {
+/// A pending attachment file: its wire id and the [`AttachmentFile`] the client's walker produced.
+pub(crate) struct PendingAttachmentFile {
     id: PendingId,
-    file: PatchFile,
+    file: AttachmentFile,
 }
 
-impl PendingPatchFile {
+impl PendingAttachmentFile {
     #[must_use]
-    pub(crate) fn new(id: PendingId, file: PatchFile) -> Self {
+    pub(crate) fn new(id: PendingId, file: AttachmentFile) -> Self {
         Self { id, file }
     }
 
     #[must_use]
-    pub(crate) fn file(&self) -> &PatchFile {
+    pub(crate) fn file(&self) -> &AttachmentFile {
         &self.file
     }
 
     #[must_use]
-    pub(crate) fn into_parts(self) -> (PendingId, PatchFile) {
+    pub(crate) fn into_parts(self) -> (PendingId, AttachmentFile) {
         (self.id, self.file)
     }
 
     /// The daemon reuses `destination` verbatim so a directory mapping's files land at distinct
     /// sandbox paths.
     #[must_use]
-    pub(crate) fn into_approved_verdict(self) -> WirePatchVerdict {
-        WirePatchVerdict::Approved {
+    pub(crate) fn into_approved_verdict(self) -> WireAttachmentVerdict {
+        WireAttachmentVerdict::Approved {
             id: self.id,
             host_path: self.file.target_path,
             destination: self.file.dest,
@@ -648,8 +658,8 @@ impl PendingPatchFile {
     }
 
     #[must_use]
-    pub(crate) fn into_denied_verdict(self) -> WirePatchVerdict {
-        WirePatchVerdict::Denied {
+    pub(crate) fn into_denied_verdict(self) -> WireAttachmentVerdict {
+        WireAttachmentVerdict::Denied {
             id: self.id,
             host_path: self.file.target_path,
         }
@@ -666,11 +676,11 @@ pub struct Orientation {
 
 /// Everything that survived the policy gate.
 ///
-/// Vars and patches are policy-gated. Packages and lifecycle hooks pass through unchanged.
+/// Vars and attachments are policy-gated. Packages and lifecycle hooks pass through unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Composition {
     vars: Vec<SessionVar>,
-    patches: Vec<SessionPatch>,
+    attachments: Vec<SessionAttachment>,
     packages: Vec<ProvenancedPackage>,
     lifecycle_hooks: Vec<ProvenancedHook>,
     /// First-prompt orientation facts. Only the client sets them, through
@@ -692,12 +702,12 @@ impl Composition {
         &self.vars
     }
 
-    /// The patches that survived the policy gate, each paired with its
-    /// source. Multi-file patches appear as one [`SessionPatch`] per
+    /// The attachments that survived the policy gate, each paired with its
+    /// source. Multi-file attachments appear as one [`SessionAttachment`] per
     /// matched file.
     #[must_use]
-    pub fn patches(&self) -> &[SessionPatch] {
-        &self.patches
+    pub fn attachments(&self) -> &[SessionAttachment] {
+        &self.attachments
     }
 
     /// The packages contributed to the session, each paired with its
@@ -732,17 +742,22 @@ impl Composition {
         self,
     ) -> (
         Vec<SessionVar>,
-        Vec<SessionPatch>,
+        Vec<SessionAttachment>,
         Vec<ProvenancedPackage>,
         Vec<ProvenancedHook>,
     ) {
-        (self.vars, self.patches, self.packages, self.lifecycle_hooks)
+        (
+            self.vars,
+            self.attachments,
+            self.packages,
+            self.lifecycle_hooks,
+        )
     }
 
     /// Append an already-gated wire contribution.
     ///
     /// Atomic: every conversion and conflict check runs before any mutation, so `self` is
-    /// untouched on `Err`. Vars and patches error on mismatched values or sources, packages
+    /// untouched on `Err`. Vars and attachments error on mismatched values or sources, packages
     /// dedupe by name, and hooks concatenate.
     pub(crate) fn extend_from_wire(
         &mut self,
@@ -761,20 +776,23 @@ impl Composition {
             })
             .collect::<Result<Vec<ProvenancedHook>, _>>()?;
         let incoming_vars: Vec<SessionVar> = wire.vars.into_iter().map(SessionVar::from).collect();
-        let incoming_patches: Vec<SessionPatch> =
-            wire.patches.into_iter().map(SessionPatch::from).collect();
+        let incoming_attachments: Vec<SessionAttachment> = wire
+            .attachments
+            .into_iter()
+            .map(SessionAttachment::from)
+            .collect();
         let incoming_packages: Vec<ProvenancedPackage> = wire
             .requested_packages
             .into_iter()
             .map(Into::into)
             .collect();
 
-        self.check_incoming_conflicts(&incoming_vars, &incoming_patches)?;
+        self.check_incoming_conflicts(&incoming_vars, &incoming_attachments)?;
 
         // The client is the sole source of orientation, so its value is installed rather than
         // merged.
         self.vars.extend(incoming_vars);
-        self.patches.extend(incoming_patches);
+        self.attachments.extend(incoming_attachments);
         self.packages.extend(incoming_packages);
         dedupe_by_name(&mut self.packages, ProvenancedPackage::package);
         self.lifecycle_hooks.extend(incoming_hooks);
@@ -789,43 +807,44 @@ impl Composition {
         dedupe_by_name(&mut packages, ProvenancedPackage::package);
         Self {
             vars: Vec::new(),
-            patches: Vec::new(),
+            attachments: Vec::new(),
             packages,
             lifecycle_hooks,
             orientation: Orientation::default(),
         }
     }
 
-    /// Append already-gated vars and patches. Atomic: `self` is untouched on `Err`.
+    /// Append already-gated vars and attachments. Atomic: `self` is untouched on `Err`.
     pub(crate) fn extend_with(
         &mut self,
         vars: Vec<SessionVar>,
-        patches: Vec<SessionPatch>,
+        attachments: Vec<SessionAttachment>,
     ) -> Result<(), ComposeError> {
-        self.check_incoming_conflicts(&vars, &patches)?;
+        self.check_incoming_conflicts(&vars, &attachments)?;
         self.vars.extend(vars);
-        self.patches.extend(patches);
+        self.attachments.extend(attachments);
         Ok(())
     }
 
     fn check_incoming_conflicts(
         &self,
         incoming_vars: &[SessionVar],
-        incoming_patches: &[SessionPatch],
+        incoming_attachments: &[SessionAttachment],
     ) -> Result<(), ComposeError> {
         check_var_mismatches(
             self.vars.iter().chain(incoming_vars.iter()),
             |v| v.var().name(),
             |v| v.var().value(),
         )?;
-        check_patch_mismatches(
-            self.patches.iter().chain(incoming_patches.iter()),
-            |p| p.patch().destination(),
-            |p| p.patch().host_path().as_str(),
+        check_attachment_mismatches(
+            self.attachments.iter().chain(incoming_attachments.iter()),
+            |p| p.attachment().destination(),
+            |p| p.attachment().host_path().as_str(),
         )?;
-        check_patch_prefix_collisions(self.patches.iter().chain(incoming_patches.iter()), |p| {
-            p.patch().destination()
-        })?;
+        check_attachment_prefix_collisions(
+            self.attachments.iter().chain(incoming_attachments.iter()),
+            |p| p.attachment().destination(),
+        )?;
         Ok(())
     }
 }
@@ -849,7 +868,7 @@ impl TryFrom<crate::wire::request::WireComposition> for Composition {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             vars: wire.vars.into_iter().map(Into::into).collect(),
-            patches: wire.patches.into_iter().map(Into::into).collect(),
+            attachments: wire.attachments.into_iter().map(Into::into).collect(),
             packages: wire.packages.into_iter().map(Into::into).collect(),
             lifecycle_hooks: hooks,
             orientation: wire.orientation.into(),
@@ -858,12 +877,12 @@ impl TryFrom<crate::wire::request::WireComposition> for Composition {
 }
 
 /// Options for the compose pipeline. The default does not follow symlinks, because a symlink in a
-/// dotfile tree may point outside the patch source.
+/// dotfile tree may point outside the attachment source.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct ComposeOptions {
     /// If `true`, [`FileSet::resolve`](crate::core::primitives::FileSet::resolve)
-    /// follows symlinks while walking patch sources. Off by default.
+    /// follows symlinks while walking attachment sources. Off by default.
     pub follow_symlinks: bool,
 }
 
@@ -879,16 +898,16 @@ impl ComposeOptions {
 /// The `HOME` fallback for the `~` prefix and the directory the user's loadouts were read from.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
-pub(crate) struct PatchAnchors<'a> {
+pub(crate) struct AttachmentAnchors<'a> {
     /// `HOME` for the `~` / `~/…` prefix, when the session's vars don't
     /// carry one. Explicit `$HOME` references stay strict.
     pub(crate) home: Option<&'a str>,
     /// Where the user's loadout files were read from. `None` on the daemon-response path, so no
-    /// patch in the batch can resolve `$LOADOUT_ROOT`.
+    /// attachment in the batch can resolve `$LOADOUT_ROOT`.
     pub(crate) loadouts_dir: Option<&'a paths::HostAbsPath>,
 }
 
-impl<'a> PatchAnchors<'a> {
+impl<'a> AttachmentAnchors<'a> {
     #[must_use]
     pub(crate) fn home(home: Option<&'a str>) -> Self {
         Self {
@@ -906,8 +925,8 @@ impl<'a> PatchAnchors<'a> {
         self
     }
 
-    /// The directory `$LOADOUT_ROOT` resolves to for a patch declared by `provenance`: its own
-    /// loadout's, or `None` for a patch no loadout declared.
+    /// The directory `$LOADOUT_ROOT` resolves to for an attachment declared by `provenance`: its own
+    /// loadout's, or `None` for an attachment no loadout declared.
     fn loadout_root(self, provenance: &Source) -> Option<paths::HostAbsPath> {
         self.loadouts_dir.and_then(|d| provenance.loadout_dir(d))
     }
@@ -937,12 +956,12 @@ pub(crate) fn prompt_var_hook(
 }
 
 /// The returned `bool` is true when the hook installed an `updated_policy`.
-pub(crate) fn prompt_patch_hook(
+pub(crate) fn prompt_attachment_hook(
     hooks: &dyn PolicyHooks,
-    policy: PatchesPolicy,
+    policy: AttachmentsPolicy,
     view: &[Unapproved<'_, camino::Utf8Path>],
-) -> Result<(Vec<ItemDecision>, PatchesPolicy, bool), ComposeError> {
-    match hooks.on_patch_unapproved(policy.clone(), view) {
+) -> Result<(Vec<ItemDecision>, AttachmentsPolicy, bool), ComposeError> {
+    match hooks.on_attachment_unapproved(policy.clone(), view) {
         HookResult::Abort => Err(ComposeError::Aborted),
         HookResult::Decided {
             decisions,
@@ -950,7 +969,7 @@ pub(crate) fn prompt_patch_hook(
         } => {
             if decisions.len() != view.len() {
                 return Err(ComposeError::hook_decision_count_mismatch(
-                    HookDomain::Patch,
+                    HookDomain::Attachment,
                     view.len(),
                     decisions.len(),
                 ));
@@ -1166,23 +1185,23 @@ pub(crate) fn gate_vars(
     ))
 }
 
-/// Expand every patch's raw source string against `gated_vars` into a `FileSet` source.
+/// Expand every attachment's raw source string against `gated_vars` into a `FileSet` source.
 ///
 /// Fails on the first [`ExpandError`](crate::core::expansion::ExpandError), because a partial
-/// expansion would let patches reach the walker with unexpanded references, which silently match
-/// wrong paths. `$LOADOUT_ROOT` expands against the patch's own loadout directory (see
-/// [`PatchAnchors::loadout_root`]). A patch from a non-loadout source has none, so the reference
-/// is an error. A patch's own `follow_symlinks` wins over `default_follow_symlinks`.
-pub(crate) fn expand_patch_sources(
-    patches: Vec<ProvenancedPatch>,
+/// expansion would let attachments reach the walker with unexpanded references, which silently match
+/// wrong paths. `$LOADOUT_ROOT` expands against the attachment's own loadout directory (see
+/// [`AttachmentAnchors::loadout_root`]). An attachment from a non-loadout source has none, so the reference
+/// is an error. An attachment's own `follow_symlinks` wins over `default_follow_symlinks`.
+pub(crate) fn expand_attachment_sources(
+    attachments: Vec<ProvenancedAttachment>,
     gated_vars: &[SessionVar],
-    anchors: PatchAnchors<'_>,
+    anchors: AttachmentAnchors<'_>,
     default_follow_symlinks: bool,
-) -> Result<Vec<ExpandedProvenancedPatch>, ComposeError> {
-    patches
+) -> Result<Vec<ExpandedProvenancedAttachment>, ComposeError> {
+    attachments
         .into_iter()
         .map(|pp| {
-            let (patch, provenance, follow_override) = pp.into_parts();
+            let (attachment, provenance, follow_override) = pp.into_parts();
             let loadout_root = anchors.loadout_root(&provenance);
             let project_root = match &provenance {
                 Source::Project { path } => Some(path.as_str()),
@@ -1192,14 +1211,14 @@ pub(crate) fn expand_patch_sources(
                 .with_loadout_root(loadout_root.as_ref().map(paths::HostAbsPath::as_str))
                 .with_project_root(project_root);
             let (source, plain_directory) = crate::core::expansion::expand_source_with_plain_dir(
-                patch.source(),
+                attachment.source(),
                 gated_vars,
                 pattern_anchors,
             )?;
             let follow_symlinks = follow_override.unwrap_or(default_follow_symlinks);
-            Ok(ExpandedProvenancedPatch {
+            Ok(ExpandedProvenancedAttachment {
                 source,
-                dest: patch.dest().clone(),
+                dest: attachment.dest().clone(),
                 provenance,
                 follow_symlinks,
                 plain_directory,
@@ -1208,16 +1227,16 @@ pub(crate) fn expand_patch_sources(
         .collect()
 }
 
-pub(crate) fn gate_patches(
-    items: Vec<ProvenancedPatch>,
-    mut policy: PatchesPolicy,
+pub(crate) fn gate_attachments(
+    items: Vec<ProvenancedAttachment>,
+    mut policy: AttachmentsPolicy,
     hooks: Option<&dyn PolicyHooks>,
     options: ComposeOptions,
     gated_vars: &[SessionVar],
-    anchors: PatchAnchors<'_>,
-) -> Result<(Vec<SessionPatch>, PatchesPolicy), ComposeError> {
-    let name_of = |pf: &PatchFile| pf.user_facing().as_str().to_owned();
-    let source_of = |pf: PatchFile| pf.provenance;
+    anchors: AttachmentAnchors<'_>,
+) -> Result<(Vec<SessionAttachment>, AttachmentsPolicy), ComposeError> {
+    let name_of = |pf: &AttachmentFile| pf.user_facing().as_str().to_owned();
+    let source_of = |pf: AttachmentFile| pf.provenance;
 
     // `policy` stays in raw `~/` and `$VAR` form because it goes to the hook and back to the
     // caller. `expanded` is the var-expanded copy that `check` matches against the absolute paths
@@ -1227,12 +1246,12 @@ pub(crate) fn gate_patches(
     // costly walk.
     let mut expanded = policy.expand_with(gated_vars, anchors.home)?;
 
-    let expanded_patches =
-        expand_patch_sources(items, gated_vars, anchors, options.follow_symlinks)?;
-    let files = enumerate_patch_files(expanded_patches)?;
+    let expanded_attachments =
+        expand_attachment_sources(items, gated_vars, anchors, options.follow_symlinks)?;
+    let files = enumerate_attachment_files(expanded_attachments)?;
 
-    let mut allowed: Vec<PatchFile> = Vec::new();
-    let mut unapproved: Vec<PatchFile> = Vec::new();
+    let mut allowed: Vec<AttachmentFile> = Vec::new();
+    let mut unapproved: Vec<AttachmentFile> = Vec::new();
     for pf in files {
         let link = pf
             .link_path
@@ -1260,7 +1279,7 @@ pub(crate) fn gate_patches(
                 source: &pf.provenance,
             })
             .collect();
-        let (decisions, new_policy, policy_updated) = prompt_patch_hook(hooks, policy, &view)?;
+        let (decisions, new_policy, policy_updated) = prompt_attachment_hook(hooks, policy, &view)?;
         policy = new_policy;
         if policy_updated {
             expanded = policy.expand_with(gated_vars, anchors.home)?;
@@ -1281,7 +1300,7 @@ pub(crate) fn gate_patches(
                         }
                         CheckOutcome::NeedsApproval(pf) => {
                             return Err(ComposeError::use_rule_undecided(
-                                HookDomain::Patch,
+                                HookDomain::Attachment,
                                 format!("source path `{}`", pf.user_facing()),
                             ));
                         }
@@ -1294,10 +1313,10 @@ pub(crate) fn gate_patches(
     Ok((
         allowed
             .into_iter()
-            .map(|pf| SessionPatch {
+            .map(|pf| SessionAttachment {
                 // `host_path` is the canonical target, where the content lives. `dest` follows the
                 // user-facing path (the link if distinct) relative to the walk root.
-                patch: ResolvedPatch::new(pf.target_path, pf.dest),
+                attachment: ResolvedAttachment::new(pf.target_path, pf.dest),
                 source: pf.provenance,
             })
             .collect(),
@@ -1306,7 +1325,7 @@ pub(crate) fn gate_patches(
 }
 
 /// Compose a populated [`Contribution`] into a [`Composition`] by applying the policy, any hook
-/// prompts and patch expansion.
+/// prompts and attachment expansion.
 ///
 /// `anchors` carries the `HOME` fallback and the loadouts directory for `$LOADOUT_ROOT`. Only the
 /// client composes loadouts, so the daemon side leaves the directory unset.
@@ -1316,17 +1335,17 @@ pub(crate) fn compose_contribution(
     policy: UserPolicy,
     hooks: Option<&dyn PolicyHooks>,
     options: ComposeOptions,
-    anchors: PatchAnchors<'_>,
+    anchors: AttachmentAnchors<'_>,
 ) -> Result<(Composition, UserPolicy), ComposeError> {
     let Contribution {
         vars,
-        patches,
+        attachments,
         packages,
         lifecycle_hooks,
     } = contribution;
     // The hooks policy passes through: a loadout's hooks are the user's own files. Only
     // project-declared hooks face the gate, on the daemon-response path in `client::handler`.
-    let (vars_policy, patches_policy, hooks_policy) = policy.into_parts();
+    let (vars_policy, attachments_policy, hooks_policy) = policy.into_parts();
     let (gated_vars, vars_policy) = gate_vars(vars, vars_policy, hooks)?;
     // Conflict detection runs post-gate so the `ignore` policy can drop contributors before they
     // are compared.
@@ -1343,27 +1362,27 @@ pub(crate) fn compose_contribution(
         .cloned()
         .chain(gated_vars.iter().cloned())
         .collect();
-    let (gated_patches, patches_policy) = gate_patches(
-        patches,
-        patches_policy,
+    let (gated_attachments, attachments_policy) = gate_attachments(
+        attachments,
+        attachments_policy,
         hooks,
         options,
         &combined_for_lookup,
         anchors,
     )?;
-    check_patch_mismatches(
-        gated_patches.iter(),
-        |p| p.patch().destination(),
-        |p| p.patch().host_path().as_str(),
+    check_attachment_mismatches(
+        gated_attachments.iter(),
+        |p| p.attachment().destination(),
+        |p| p.attachment().host_path().as_str(),
     )?;
-    check_patch_prefix_collisions(gated_patches.iter(), |p| p.patch().destination())?;
+    check_attachment_prefix_collisions(gated_attachments.iter(), |p| p.attachment().destination())?;
     let final_policy = UserPolicy::empty()
         .with_vars(vars_policy)
-        .with_patches(patches_policy)
+        .with_attachments(attachments_policy)
         .with_hooks(hooks_policy);
     let composition = Composition {
         vars: gated_vars,
-        patches: gated_patches,
+        attachments: gated_attachments,
         packages,
         lifecycle_hooks,
         // Orientation is control-plane data the caller attaches outside the gate (see
@@ -1381,24 +1400,24 @@ pub(crate) fn compose_contribution(
 pub(crate) struct PendingTransform {
     pub(crate) wire: WirePending,
     pub(crate) pending_vars: BTreeMap<PendingId, ProvenancedVar>,
-    pub(crate) pending_patches: BTreeMap<PendingId, ProvenancedPatch>,
+    pub(crate) pending_attachments: BTreeMap<PendingId, ProvenancedAttachment>,
     pub(crate) pending_hooks: BTreeMap<PendingId, ProvenancedHook>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct WirePending {
     pub(crate) vars: Vec<WirePendingVar>,
-    pub(crate) patches: Vec<WirePendingPatch>,
+    pub(crate) attachments: Vec<WirePendingAttachment>,
     pub(crate) lifecycle_hooks: Vec<WirePendingHook>,
 }
 
-/// Convert daemon-collected vars, patches, and lifecycle hooks into their wire pending shape plus
+/// Convert daemon-collected vars, attachments, and lifecycle hooks into their wire pending shape plus
 /// a per-item [`PendingId`] stash. Pure: no policy consulted, no env touched.
 ///
 /// Ids are assigned by position within each domain.
 pub(crate) fn contribution_to_pending(
     vars: Vec<ProvenancedVar>,
-    patches: Vec<ProvenancedPatch>,
+    attachments: Vec<ProvenancedAttachment>,
     lifecycle_hooks: Vec<ProvenancedHook>,
 ) -> PendingTransform {
     let mut pending_vars: BTreeMap<PendingId, ProvenancedVar> = BTreeMap::new();
@@ -1419,21 +1438,21 @@ pub(crate) fn contribution_to_pending(
         pending_vars.insert(id, pv);
     }
 
-    let mut pending_patches: BTreeMap<PendingId, ProvenancedPatch> = BTreeMap::new();
-    let mut wire_patches: Vec<WirePendingPatch> = Vec::with_capacity(patches.len());
-    for (i, pp) in patches.into_iter().enumerate() {
-        let id = PendingId::new(u32::try_from(i).expect("pending patch index fits in u32"));
-        wire_patches.push(WirePendingPatch {
+    let mut pending_attachments: BTreeMap<PendingId, ProvenancedAttachment> = BTreeMap::new();
+    let mut wire_attachments: Vec<WirePendingAttachment> = Vec::with_capacity(attachments.len());
+    for (i, pp) in attachments.into_iter().enumerate() {
+        let id = PendingId::new(u32::try_from(i).expect("pending attachment index fits in u32"));
+        wire_attachments.push(WirePendingAttachment {
             id,
-            source_pattern: pp.patch().source().to_string(),
-            destination: pp.patch().dest().as_sandbox_path().clone(),
+            source_pattern: pp.attachment().source().to_string(),
+            destination: pp.attachment().dest().as_sandbox_path().clone(),
             description: None,
             source: pp.source().clone().into(),
         });
-        pending_patches.insert(id, pp);
+        pending_attachments.insert(id, pp);
     }
 
-    // Hooks are stashed by id like vars and patches so the daemon can drop the ones the client
+    // Hooks are stashed by id like vars and attachments so the daemon can drop the ones the client
     // refuses.
     let mut pending_hooks: BTreeMap<PendingId, ProvenancedHook> = BTreeMap::new();
     let mut wire_hooks: Vec<WirePendingHook> = Vec::with_capacity(lifecycle_hooks.len());
@@ -1450,11 +1469,11 @@ pub(crate) fn contribution_to_pending(
     PendingTransform {
         wire: WirePending {
             vars: wire_vars,
-            patches: wire_patches,
+            attachments: wire_attachments,
             lifecycle_hooks: wire_hooks,
         },
         pending_vars,
-        pending_patches,
+        pending_attachments,
         pending_hooks,
     }
 }

@@ -491,13 +491,13 @@ the setup, such as `min finalize-install --show`.
 
 ```
 min session logs [-f|--follow] [--raw] <BOX>
+min session logs --exec <EXEC_ID> <BOX>
 min session stop [--force | --exec <EXEC_ID>] <BOX>
 min session rm [--force] <BOX>
 ```
 
 These are the [`box logs`](#box-logs), [`box stop`](#box-stop) and
 [`box rm`](#box-rm) commands for session boxes only, with the same flags.
-`min session logs` does not take `--exec`.
 
 ### `task run`
 
@@ -522,9 +522,9 @@ that stance. `network.ingress` needs an `own_ip` box, so the
 command refuses it on any other mode. The box takes the `env_vars` of each
 of those tables, by name, and the entry's own value wins. This holds for a
 `[tasks.<name>]` entry too. Put a `network` key or a variable meant only
-for session boxes in `[defaults.session]`. The box mounts the `patch` table
+for session boxes in `[defaults.session]`. The box mounts the `attachments` table
 of the entry's own table only. A `[box_types]` type that the entry extends
-can set a `patch` table in its `defaults` or in `[defaults.<type>]`. The
+can set a `attachments` table in its `defaults` or in `[defaults.<type>]`. The
 command then refuses the run with exit code 3. The refusal names the table
 and the entry to move it to. A `[box_types]` type
 that does not resolve refuses the run of an entry of any other `[box_types]`
@@ -593,6 +593,7 @@ the entry's `[box] name`.
 ```
 min task list [--all] [--parent <BOX>] [--json | -o|--output json|wide]
 min task logs [-f|--follow] [--raw] <BOX>
+min task logs --exec <EXEC_ID> <BOX>
 min task stop [--force | --exec <EXEC_ID>] <BOX>
 min task rm [--force] <BOX>
 ```
@@ -606,7 +607,7 @@ box of the type `box` is not a task box, even when `min box run` ran it, so
 `min task list` leaves it out. `min box list` and `min ls` show it. A task
 that ended shows its exit code in the list, such as `exited (exit 3)`, until
 `min box prune` removes it. `--json` writes the same JSON array as `-o json`,
-and cannot be combined with `-o`. `min task logs` does not take `--exec`.
+and cannot be combined with `-o`.
 
 ### `box start`
 
@@ -1281,7 +1282,7 @@ host stores it. It takes `-o` and no override flag. An override flag with a
 box gives exit code 2.
 
 The spec of a box holds the packages that its loadouts add, and the
-`env_vars` and `patches` of every layer, the loadouts included. So
+`env_vars` and `attachments` of every layer, the loadouts included. So
 `min box spec <BOX>` shows what `min box spec <ENTRY>` shows when you pass it
 the same `--loadout` or `--no-loadouts` flags that you gave `min box start`.
 A box that an older `min` created has a spec without them. The host

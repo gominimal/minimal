@@ -1,21 +1,11 @@
-//! Named VMs: a VM named with `--vm` gets its own state
-//! directory, socket, and daemon under a per-name subdirectory of the host
-//! directory, the default VM's paths are unchanged, and stopping one VM leaves
-//! the other running. Reaping scoped to this checkout's VMs is a
-//! shell harness, `scripts/reap-vms_test.sh`.
+//! Named VMs: each VM named with `--vm` has its own state directory, socket and daemon under a
+//! per-name subdirectory, the default VM's paths are unchanged, and stopping one VM leaves the
+//! other running.
 //!
-//! These tests run on hosts with or without libkrun — every lane. A VM's
-//! *identity* is host-side state `minvmd` resolves before the hypervisor is ever
-//! reached, so the tests drive the real binary and the real lock/state
-//! machinery rather than a booted VM. Where a live "daemon" is needed it is a
-//! real child process holding the VM's alive lock and named as `vmm_pid` in the
-//! VM's state file — exactly what `run`/`boot` leave behind for every
-//! host-side observer (`status`, `stop`, the CLI's probes).
-//!
-//! Being a `*_integration.rs` harness, the VM lanes replay it from a nextest
-//! archive on a machine that did not build it (`--workspace-remap`, see
-//! ci-macos.yml/ci-linux-kvm.yml), so no path baked at build time exists
-//! there: the binary comes from [`minvmd_bin`]'s `MINVMD_BIN`.
+//! The tests run on hosts with or without libkrun. They drive the real binary and a real child
+//! process that holds the VM's alive lock and is named as `vmm_pid`. The VM lanes replay this
+//! harness from a nextest archive on a machine that did not build it, so no path baked at build
+//! time exists there and the binary comes from [`minvmd_bin`]'s `MINVMD_BIN`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -26,17 +16,14 @@ use minvmd::lifecycle::Lifecycle;
 use minvmd::state::{State, StateDir};
 use paths::{DaemonAbsPath, HostKind, SSH_SOCK_FILE};
 
-/// The `minvmd` binary under test: `MINVMD_BIN` when set — the VM lanes' split
-/// build/test runners, where the absolute path baked by `CARGO_BIN_EXE_minvmd`
-/// does not exist — else the compile-time cargo-built path (the same contract
-/// every other `*_integration` harness follows).
+/// `MINVMD_BIN` when set, because the absolute path baked by `CARGO_BIN_EXE_minvmd` does not exist
+/// on the VM lanes' split build/test runners.
 fn minvmd_bin() -> std::ffi::OsString {
     std::env::var_os("MINVMD_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_minvmd").into())
 }
 
-/// Run the `minvmd` binary under test ([`minvmd_bin`]) against a
-/// `--minimal-state-dir` base. `RUST_LOG` is dropped so the default `info`
-/// filter applies and these tests observe the info lines every install gets.
+/// `RUST_LOG` is dropped so the default `info` filter applies and the tests see the info lines
+/// every install gets.
 fn run_minvmd(base: &Path, args: &[&str]) -> BinRun {
     let out = Command::new(minvmd_bin())
         .arg("--minimal-state-dir")
@@ -52,9 +39,7 @@ fn run_minvmd(base: &Path, args: &[&str]) -> BinRun {
     }
 }
 
-/// One `minvmd` invocation: its exit status and both output streams. In the
-/// foreground, tracing writes to stdout and errors to stderr — a single
-/// assertion often spans both, so [`BinRun::output`] joins them.
+/// In the foreground tracing writes to stdout and errors to stderr, so `output` joins them.
 struct BinRun {
     status: ExitStatus,
     stdout: String,
@@ -67,16 +52,12 @@ impl BinRun {
     }
 }
 
-/// The state directory a VM named `vm` owns under `base`: the
-/// per-name subdirectory of the host dir for a named VM, the host dir
-/// itself for the default VM.
 fn host_dir(base: &Path, vm: &str) -> PathBuf {
     let base = DaemonAbsPath::try_new(base.to_str().expect("tempdir path is UTF-8"))
         .expect("tempdir path is absolute");
     minvmd::state::host_dir_for(&base, vm)
 }
 
-/// The host dir under `base`, by the pre-named-VMs spelling.
 fn base_host_dir(base: &Path) -> PathBuf {
     let base = DaemonAbsPath::try_new(base.to_str().expect("tempdir path is UTF-8"))
         .expect("tempdir path is absolute");
@@ -86,11 +67,9 @@ fn base_host_dir(base: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// The host-side half of a live VM: a `Running` state file whose `vmm_pid` is
-/// a real process, and that process holding the VM's alive lock alone — the
-/// shape of a running daemon every host-side observer sees. Dropping it makes
-/// the holder die (but never signals a pid that has already been reaped and
-/// may have been recycled).
+/// A `Running` state file whose `vmm_pid` is a real process holding the VM's alive lock alone.
+/// Dropping it kills the holder, unless the holder was already reaped and its pid may have been
+/// recycled.
 struct LiveVm {
     state_dir: StateDir,
     pid: libc::pid_t,
@@ -108,9 +87,7 @@ fn live_vm(base: &Path, vm: &str) -> LiveVm {
     cmd.arg("300");
     lock.inherit_into(&mut cmd);
     let mut child = cmd.spawn().expect("spawning the lock-holding child");
-    // The holder alone keeps the lock: this process's fd closes, so the VM's
-    // daemon is exactly the child — when `stop` kills it, the alive lock reads
-    // released, as it does when a real supervisor dies.
+    // Only the child holds the lock, so when `stop` kills it the alive lock reads released.
     drop(lock);
 
     state_dir
@@ -122,9 +99,8 @@ fn live_vm(base: &Path, vm: &str) -> LiveVm {
         })
         .expect("writing Running state");
 
-    // Reap the holder from a side thread the moment anything kills it: `stop`
-    // polls liveness with kill(pid, 0), and a zombie still answers that, so an
-    // unreaped holder would ride out stop's whole 5 s SIGTERM window.
+    // Reap the holder from a side thread: `stop` polls with kill(pid, 0), which a zombie still
+    // answers, so an unreaped holder would ride out stop's whole 5 s SIGTERM window.
     let pid = libc::pid_t::try_from(child.id()).expect("pid fits pid_t");
     let reaped = Arc::new(AtomicBool::new(false));
     {
@@ -143,7 +119,6 @@ fn live_vm(base: &Path, vm: &str) -> LiveVm {
 }
 
 impl LiveVm {
-    /// The VM's state directory.
     fn dir(&self) -> &Path {
         self.state_dir.dir()
     }
@@ -160,17 +135,12 @@ impl Drop for LiveVm {
     }
 }
 
-// ── NET-052 ───────────────────────────────────────────────────────────────────
-
 #[test]
 fn named_vm_has_own_state_socket_daemon() {
     let base = tempfile::tempdir().unwrap();
     let alpha = host_dir(base.path(), "alpha");
     let default = host_dir(base.path(), paths::DEFAULT_VM_NAME);
 
-    // The daemon resolves the named VM's own state directory: `status` acts
-    // on it (creating it; a never-booted VM reports "stopped", exit 1), and it
-    // alone — the default VM's directory is not disturbed.
     let status = run_minvmd(base.path(), &["--vm", "alpha", "status"]);
     assert_eq!(
         status.status.code(),
@@ -182,26 +152,17 @@ fn named_vm_has_own_state_socket_daemon() {
         alpha.is_dir(),
         "the named VM must own its own state directory"
     );
-    // The default VM's *files* are untouched: its state directory is the
-    // host dir the named VM nests under, so the directory exists as a
-    // parent, but nothing of the default VM's own was written.
     assert!(
         !default.join("minvmd.toml").exists(),
         "acting on a named VM must not write the default VM's state"
     );
 
-    // Its own socket: the bridge socket the named VM's daemon serves lives in
-    // its own state directory, not the default VM's.
     assert_ne!(
         alpha.join(SSH_SOCK_FILE),
         default.join(SSH_SOCK_FILE),
         "a named VM's socket must not collide with the default VM's"
     );
 
-    // Its own daemon: two VMs can each have a live daemon at once. The alive
-    // lock is the single mutual-exclusion primitive, so with one shared state
-    // directory two daemons cannot coexist — holding both is the named VM's
-    // daemon being its own.
     let _alpha_vm = live_vm(base.path(), "alpha");
     let _default_vm = live_vm(base.path(), paths::DEFAULT_VM_NAME);
     assert!(
@@ -212,8 +173,6 @@ fn named_vm_has_own_state_socket_daemon() {
         _default_vm.state_dir.daemon_alive().unwrap(),
         "the default VM's daemon must be alive at the same time"
     );
-    // While the exclusion itself still holds per VM: a second daemon for the
-    // *same* VM cannot start.
     assert!(
         _alpha_vm
             .state_dir
@@ -223,10 +182,7 @@ fn named_vm_has_own_state_socket_daemon() {
         "a second daemon for one VM must still be excluded"
     );
 
-    // One info line per VM start names the VM and its state directory
-    // (observability): the line is logged before the hypervisor is reached, so
-    // it appears on this libkrun-less host too (where the start then reports
-    // it cannot boot).
+    // The line is logged before the hypervisor is reached, so it appears on a libkrun-less host.
     let start = run_minvmd(base.path(), &["--vm", "alpha", "run"]);
     assert!(
         start.output().contains("starting VM"),
@@ -241,8 +197,6 @@ fn named_vm_has_own_state_socket_daemon() {
     );
 }
 
-// ── NET-053 ───────────────────────────────────────────────────────────────────
-
 #[test]
 fn default_vm_paths_unchanged() {
     let base = tempfile::tempdir().unwrap();
@@ -250,8 +204,6 @@ fn default_vm_paths_unchanged() {
         DaemonAbsPath::try_new(base.path().to_str().unwrap()).expect("tempdir path is absolute");
     let default = minvmd::state::host_dir_for(&state, paths::DEFAULT_VM_NAME);
 
-    // The default VM's directory is the host dir itself, named or
-    // not — the pre-named-VMs resolution, byte for byte.
     assert_eq!(
         default,
         paths::host_dir(&state, HostKind::Minvmd, 0)
@@ -260,8 +212,6 @@ fn default_vm_paths_unchanged() {
     );
     assert_eq!(minvmd::state::host_dir_for(&state, "default"), default);
 
-    // Every runtime file keeps its name and place directly in the host
-    // dir — none moved into a per-name subdirectory:
     let sd = StateDir::open_existing(default.clone());
     let files = [
         sd.state_path(),
@@ -284,8 +234,6 @@ fn default_vm_paths_unchanged() {
         );
     }
 
-    // And the binary agrees: with no `--vm` and with `--vm default`, the state
-    // directory it creates is the host dir, never a `default/` subdir.
     run_minvmd(base.path(), &["status"]);
     assert!(default.is_dir());
     assert!(
@@ -299,21 +247,15 @@ fn default_vm_paths_unchanged() {
     );
 }
 
-// ── NET-054 ───────────────────────────────────────────────────────────────────
-
 #[test]
 fn named_vm_under_per_name_subdirectory() {
     let base = tempfile::tempdir().unwrap();
 
-    // A named VM's state sits in a per-name subdirectory of the host
-    // directory.
     assert_eq!(
         host_dir(base.path(), "alpha"),
         base_host_dir(base.path()).join("alpha")
     );
 
-    // The binary places it there: `--vm alpha` provisions exactly that
-    // subdirectory, and nothing at the host dir's own level.
     run_minvmd(base.path(), &["--vm", "alpha", "status"]);
     let alpha = base_host_dir(base.path()).join("alpha");
     assert!(
@@ -325,10 +267,7 @@ fn named_vm_under_per_name_subdirectory() {
         "the named VM must not act on the provider dir itself"
     );
 
-    // A name outside the allowlist never resolves anywhere: each of these
-    // would otherwise reach outside the host dir, or shadow the host
-    // dir's own entries (`guest`). In a fresh state dir, a rejected name
-    // creates nothing at all.
+    // Each of these would reach outside the host dir or shadow its own entries (`guest`).
     let fresh = tempfile::tempdir().unwrap();
     let over_long = "a".repeat(25);
     for bad in [
@@ -352,9 +291,8 @@ fn named_vm_under_per_name_subdirectory() {
             rejected.output()
         );
     }
-    // A leading `-` is refused by the allowlist too. Clap reads a separate
-    // `--vm <name>` token starting with `-` as flags, so the value form is
-    // the one that reaches the validator.
+    // Clap reads a separate `--vm <name>` token starting with `-` as flags, so the `=` form is the
+    // one that reaches the validator.
     let rejected = run_minvmd(fresh.path(), &["--vm=-alpha", "status"]);
     assert_ne!(
         rejected.status.code(),
@@ -372,15 +310,12 @@ fn named_vm_under_per_name_subdirectory() {
     );
 }
 
-// ── NET-055 ───────────────────────────────────────────────────────────────────
-
 #[test]
 fn stop_one_vm_leaves_other_running() {
     let base = tempfile::tempdir().unwrap();
     let _alpha = live_vm(base.path(), "alpha");
     let _default = live_vm(base.path(), paths::DEFAULT_VM_NAME);
 
-    // Stop the named VM only.
     let stop = run_minvmd(base.path(), &["--vm", "alpha", "stop"]);
     assert!(
         stop.status.success(),
@@ -388,12 +323,8 @@ fn stop_one_vm_leaves_other_running() {
         stop.output()
     );
 
-    // The one-per-stop line belongs to the witness that observes
-    // the VM die — the `run` supervisor, or a foreground `boot` — so a real
-    // stop's line lands in that witness's log, never on the CLI's stdout.
-    // This libkrun-less harness cannot run a supervisor, so what it pins
-    // here is the CLI-side invariant that keeps the line one-per-stop: the
-    // CLI never emits it itself, so a supervised stop is not logged twice.
+    // The one-per-stop line belongs to the witness that observes the VM die (the `run` supervisor
+    // or a foreground `boot`). The CLI never emits it, so a supervised stop is not logged twice.
     assert!(
         !stop.output().contains("stopping VM"),
         "the stop CLI must not log the one-per-stop line; the supervisor \
@@ -401,8 +332,6 @@ fn stop_one_vm_leaves_other_running() {
         stop.output()
     );
 
-    // And a stop that stops nothing logs no stop line either: "stopping VM"
-    // for a VM that is already down would be a stop that never happened.
     let noop = run_minvmd(base.path(), &["--vm", "beta", "stop"]);
     assert!(
         noop.status.success(),
@@ -420,8 +349,6 @@ fn stop_one_vm_leaves_other_running() {
         noop.output()
     );
 
-    // The stop dialed *alpha's* socket, the named VM's own: the best-effort
-    // guest RPC fails by naming the bridge socket it tried.
     assert!(
         stop.output().contains("connect to minimald at"),
         "the guest shutdown attempt must name the socket it dialed: {}",
@@ -434,7 +361,6 @@ fn stop_one_vm_leaves_other_running() {
         stop.output()
     );
 
-    // The named VM is stopped: its state file says so and its daemon is gone.
     assert_eq!(
         _alpha.state_dir.read_state().unwrap().lifecycle,
         Lifecycle::Stopped,
@@ -445,7 +371,6 @@ fn stop_one_vm_leaves_other_running() {
         "the stopped VM's daemon must be down"
     );
 
-    // Every other VM is untouched: still running, still holding its daemon.
     assert_eq!(
         _default.state_dir.read_state().unwrap().lifecycle,
         Lifecycle::Running,

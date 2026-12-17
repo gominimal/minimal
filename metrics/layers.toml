@@ -3,9 +3,8 @@
 # `scripts/metrics/layers.py` reads this table and `cargo metadata`, and
 # reports every normal dependency edge between workspace crates that the
 # table forbids. Development and build dependencies are not edges: a test
-# may reach anywhere. The table is derived from docs/architecture.md §0
-# (core crates versus the product surface) and §3 (planes); when a crate
-# moves plane, change both.
+# may reach anywhere. docs/architecture.md groups the crates by these
+# layers. When a crate moves layer, change both.
 #
 # Every workspace member must appear in exactly one layer, or the
 # `layers.unassigned` gate fails. A forbidden edge that the tree
@@ -21,6 +20,7 @@ schema = 1
 leaf = [
     "args",
     "async-dialog",
+    "boxplan",
     "client-config",
     "diagnostics",
     "netcore",
@@ -32,7 +32,7 @@ leaf = [
     "version",
 ]
 # Shared by both planes; may reach only leaves and each other.
-shared = ["common", "mlog"]
+shared = ["boxtypes", "common", "mlog"]
 # The build plane: config evaluation, the graph, caches, build execution.
 build = [
     "check",
@@ -48,11 +48,24 @@ build = [
     "sandbox",
 ]
 # The session plane's library crates.
-session = ["bep", "boxes", "minimal-client", "minimald-rpc"]
+session = ["bep", "boxes", "minimal-client", "minimald-rpc", "vmhost"]
 # The build-plane facade the product crates embed.
 facade = ["mctx"]
 # The product surface: the binaries users run.
 product = ["minimal", "minimald", "minvmd", "minzoned", "mip"]
+# What checks a verified kernel: its model, the explorer and the checkers of
+# the model's graphs, and the probe of the facts it assumes. No other layer
+# may depend on these.
+verify = [
+    "boxplan-model",
+    "boxplan-probe",
+    "fv-boxplan",
+    "fv-cert",
+    "fv-certfile",
+    "fv-explore",
+    "fv-model",
+    "fv-recheck",
+]
 
 # from-layer -> the layers it may depend on. A layer that may depend on
 # itself names itself; `product` does not, so a binary embedding another
@@ -64,6 +77,7 @@ build = ["leaf", "shared", "build"]
 session = ["leaf", "shared", "session"]
 facade = ["leaf", "shared", "build"]
 product = ["leaf", "shared", "build", "session", "facade"]
+verify = ["leaf", "verify"]
 
 # Edges the tree carries today. Remove the entry when the edge goes.
 

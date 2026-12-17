@@ -19,6 +19,100 @@ pub use boxes::{
 
 pub const RPC_SUBSYSTEM_PREFIX: &str = "minimald-v1-";
 
+/// Declares [`DaemonRequest`] from one list of `Variant = "WireSuffix", served: bool` entries.
+macro_rules! daemon_requests {
+    ($($variant:ident = $wire:literal, served: $served:literal;)*) => {
+        /// Every request the daemon answers on an SSH subsystem channel, listed once.
+        ///
+        /// The subsystem name of each request is [`RPC_SUBSYSTEM_PREFIX`] followed by its wire
+        /// suffix. The daemon matches on this type without a wildcard arm, so a request added here
+        /// does not compile until the daemon serves it or the list marks it as not served.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum DaemonRequest {
+            $(
+                #[doc = concat!("The `", $wire, "` request.")]
+                $variant,
+            )*
+        }
+
+        impl DaemonRequest {
+            /// Every request, in the order of the list.
+            pub const ALL: &'static [DaemonRequest] = &[$(DaemonRequest::$variant),*];
+
+            /// The SSH subsystem name a client requests to make this request.
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(DaemonRequest::$variant => constcat::concat!(RPC_SUBSYSTEM_PREFIX, $wire),)*
+                }
+            }
+
+            /// Whether the daemon serves this request. The daemon refuses the channel of a
+            /// request that is not served, as it refuses a name that is not in the list.
+            #[must_use]
+            pub const fn served(self) -> bool {
+                match self {
+                    $(DaemonRequest::$variant => $served,)*
+                }
+            }
+        }
+    };
+}
+
+daemon_requests! {
+    GetVersion = "GetVersion", served: true;
+    ListSessions = "ListSessions", served: true;
+    GetSessionRecord = "GetSessionRecord", served: true;
+    CreateSession = "CreateSession", served: true;
+    ConfigureLoadout = "ConfigureLoadout", served: true;
+    PrepareBuildBoxes = "PrepareBuildBoxes", served: true;
+    SubmitVerdict = "SubmitVerdict", served: true;
+    FinalizeSession = "FinalizeSession", served: true;
+    RenameSession = "RenameSession", served: true;
+    DestroySession = "DestroySession", served: true;
+    StopBox = "StopBox", served: true;
+    RestartBox = "RestartBox", served: true;
+    ResumeDetached = "ResumeDetached", served: true;
+    StopExec = "StopExec", served: true;
+    ReapBox = "ReapBox", served: true;
+    PruneBoxes = "PruneBoxes", served: true;
+    PreviewPrune = "PreviewPrune", served: true;
+    ListBoxes = "ListBoxes", served: true;
+    ShowBox = "ShowBox", served: true;
+    GetBoxSpec = "GetBoxSpec", served: true;
+    ClaimExports = "ClaimExports", served: true;
+    ReportExport = "ReportExport", served: true;
+    Shutdown = "Shutdown", served: true;
+    AbortSession = "AbortSession", served: true;
+    GetSessionPolicy = "GetSessionPolicy", served: true;
+    GetEffectiveSessionPolicy = "GetEffectiveSessionPolicy", served: true;
+    GetLiveIngress = "GetLiveIngress", served: true;
+    GetSessionRuntimeFacts = "GetSessionRuntimeFacts", served: true;
+    GetSessionHooks = "GetSessionHooks", served: true;
+    SessionDelta = "SessionDelta", served: true;
+    GetSessionScreen = "GetSessionScreen", served: true;
+    GetMeshStatus = "GetMeshStatus", served: true;
+    WorkspaceFilesTarZst = "WorkspaceFilesTarZst", served: true;
+    WorkspaceAttachmentsTarZst = "WorkspaceAttachmentsTarZst", served: true;
+    WorkspaceHookScriptsTarZst = "WorkspaceHookScriptsTarZst", served: true;
+    DiagBundleTarZst = "DiagBundleTarZst", served: true;
+    CleanCache = "CleanCache", served: true;
+    ReadEvents = "ReadEvents", served: true;
+    ReadLog = "ReadLog", served: true;
+    DynamicPortMap = "DynamicPortMap", served: false;
+}
+
+impl DaemonRequest {
+    /// The request whose subsystem name is `name`, or `None` when no listed request has it.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|request| request.name() == name)
+    }
+}
+
 /// The daemon's grace period between a stop's SIGTERM and its SIGKILL.
 /// A client that waits for a stop to land waits this long.
 pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -164,7 +258,7 @@ pub fn expander_skew_message(cli: &str, daemon: Option<&str>) -> Option<String> 
 }
 
 impl OneshotSshRpc for GetVersion {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetVersion");
+    const NAME: &'static str = DaemonRequest::GetVersion.name();
     type Request<'a> = ();
     type Response = GetVersionResponse;
 }
@@ -469,7 +563,7 @@ impl EgressPosture {
 }
 
 impl OneshotSshRpc for ListSessions {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ListSessions");
+    const NAME: &'static str = DaemonRequest::ListSessions.name();
     type Request<'a> = ();
     type Response = ListSessionsResponse;
 }
@@ -503,7 +597,7 @@ pub struct GetSessionRecordResponse {
 }
 
 impl OneshotSshRpc for GetSessionRecord {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetSessionRecord");
+    const NAME: &'static str = DaemonRequest::GetSessionRecord.name();
     type Request<'a> = GetSessionRecordRequest;
     type Response = GetSessionRecordResponse;
 }
@@ -544,7 +638,7 @@ pub struct ScreenSnapshot {
 }
 
 impl OneshotSshRpc for GetSessionScreen {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetSessionScreen");
+    const NAME: &'static str = DaemonRequest::GetSessionScreen.name();
     type Request<'a> = SessionId;
     type Response = Errorable<ScreenSnapshot>;
 }
@@ -2680,7 +2774,7 @@ pub struct NameHolder {
 }
 
 impl OneshotSshRpc for CreateSession {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "CreateSession");
+    const NAME: &'static str = DaemonRequest::CreateSession.name();
     type Request<'a> = CreateSessionRequest;
     type Response = CreateSessionReply;
 }
@@ -2785,7 +2879,7 @@ pub struct PrepareBuildBoxesRequest {
 pub struct PrepareBuildBoxesResponse {}
 
 impl OneshotSshRpc for PrepareBuildBoxes {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "PrepareBuildBoxes");
+    const NAME: &'static str = DaemonRequest::PrepareBuildBoxes.name();
     type Request<'a> = PrepareBuildBoxesRequest;
     type Response = Errorable<PrepareBuildBoxesResponse>;
 }
@@ -2806,7 +2900,7 @@ pub struct ConfigureLoadoutRequest {
 /// `Materialized` when the daemon's composer finalizes in one shot (the session record is now
 /// [`Materializing`](boxes::BoxState::Materializing), not yet `Active`), `Pending` when it
 /// collects items the client must gate before composition completes (the client follows up via
-/// `SubmitVerdict`). In both cases the client still has to upload patches and call
+/// `SubmitVerdict`). In both cases the client still has to upload attachments and call
 /// `FinalizeSession` before the session is attachable.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2824,20 +2918,20 @@ pub enum ConfigureLoadoutResponse {
 }
 
 impl OneshotSshRpc for ConfigureLoadout {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ConfigureLoadout");
+    const NAME: &'static str = DaemonRequest::ConfigureLoadout.name();
     type Request<'a> = ConfigureLoadoutRequest;
     type Response = Errorable<ConfigureLoadoutResponse>;
 }
 
 /// An RPC to promote a `Materializing` session to `Active`.
 ///
-/// The client uploads composition patches via `WorkspacePatchesTarZst` first. The daemon refuses
-/// to finalize without the patches-ready marker under `<workspace>/patches/`, which means the
+/// The client uploads composition attachments via `WorkspaceAttachmentsTarZst` first. The daemon refuses
+/// to finalize without the attachments-ready marker under `<workspace>/patches/`, which means the
 /// upload never completed.
 ///
 /// Idempotent: calling on an already-`Active` session returns success. Refused with
 /// `InvalidInput` on `Pending` sessions (configure the loadout first) or `Materializing`
-/// sessions missing the patches marker.
+/// sessions missing the attachments marker.
 pub struct FinalizeSession;
 
 /// The request for a [`FinalizeSession`] RPC.
@@ -3039,7 +3133,7 @@ pub struct RanHook {
 }
 
 impl OneshotSshRpc for FinalizeSession {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "FinalizeSession");
+    const NAME: &'static str = DaemonRequest::FinalizeSession.name();
     type Request<'a> = FinalizeSessionRequest;
     type Response = Errorable<FinalizeSessionResponse>;
 }
@@ -3059,7 +3153,7 @@ pub struct RenameSessionRequest {
 pub struct RenameSessionResponse;
 
 impl OneshotSshRpc for RenameSession {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "RenameSession");
+    const NAME: &'static str = DaemonRequest::RenameSession.name();
     type Request<'a> = RenameSessionRequest;
     type Response = Errorable<RenameSessionResponse>;
 }
@@ -3125,7 +3219,7 @@ pub struct StopBoxResponse {
 }
 
 impl OneshotSshRpc for StopBox {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "StopBox");
+    const NAME: &'static str = DaemonRequest::StopBox.name();
     type Request<'a> = StopBoxRequest;
     type Response = Errorable<StopBoxResponse>;
 }
@@ -3214,7 +3308,7 @@ impl RestartRefusalKind {
 }
 
 impl OneshotSshRpc for RestartBox {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "RestartBox");
+    const NAME: &'static str = DaemonRequest::RestartBox.name();
     type Request<'a> = RestartBoxRequest;
     type Response = Errorable<RestartBoxResponse>;
 }
@@ -3271,7 +3365,7 @@ impl std::fmt::Display for ResumeRefusal {
 impl std::error::Error for ResumeRefusal {}
 
 impl OneshotSshRpc for ResumeDetached {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ResumeDetached");
+    const NAME: &'static str = DaemonRequest::ResumeDetached.name();
     type Request<'a> = ResumeDetachedRequest;
     type Response = Errorable<ResumeDetachedResponse>;
 }
@@ -3410,7 +3504,7 @@ pub struct ListBoxesResponse {
 }
 
 impl OneshotSshRpc for ListBoxes {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ListBoxes");
+    const NAME: &'static str = DaemonRequest::ListBoxes.name();
     type Request<'a> = ListBoxesRequest;
     type Response = Errorable<ListBoxesResponse>;
 }
@@ -3486,7 +3580,7 @@ pub struct ShowBoxResponse {
 }
 
 impl OneshotSshRpc for ShowBox {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ShowBox");
+    const NAME: &'static str = DaemonRequest::ShowBox.name();
     type Request<'a> = ShowBoxRequest;
     type Response = Errorable<ShowBoxResponse>;
 }
@@ -3515,7 +3609,7 @@ pub struct GetBoxSpecResponse {
 }
 
 impl OneshotSshRpc for GetBoxSpec {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetBoxSpec");
+    const NAME: &'static str = DaemonRequest::GetBoxSpec.name();
     type Request<'a> = GetBoxSpecRequest;
     type Response = Errorable<GetBoxSpecResponse>;
 }
@@ -3552,7 +3646,7 @@ pub struct ClaimExportsResponse {
 }
 
 impl OneshotSshRpc for ClaimExports {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ClaimExports");
+    const NAME: &'static str = DaemonRequest::ClaimExports.name();
     type Request<'a> = ClaimExportsRequest;
     type Response = Errorable<ClaimExportsResponse>;
 }
@@ -3597,7 +3691,7 @@ pub struct ReportExportResponse {
 }
 
 impl OneshotSshRpc for ReportExport {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ReportExport");
+    const NAME: &'static str = DaemonRequest::ReportExport.name();
     type Request<'a> = ReportExportRequest;
     type Response = Errorable<ReportExportResponse>;
 }
@@ -3637,7 +3731,7 @@ pub struct ReapBoxResponse {
 }
 
 impl OneshotSshRpc for ReapBox {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ReapBox");
+    const NAME: &'static str = DaemonRequest::ReapBox.name();
     type Request<'a> = ReapBoxRequest;
     type Response = Errorable<ReapBoxResponse>;
 }
@@ -3721,7 +3815,7 @@ pub struct PruneBoxesResponse {
 }
 
 impl OneshotSshRpc for PruneBoxes {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "PruneBoxes");
+    const NAME: &'static str = DaemonRequest::PruneBoxes.name();
     type Request<'a> = PruneBoxesRequest;
     type Response = Errorable<PruneBoxesResponse>;
 }
@@ -3759,7 +3853,7 @@ pub struct PreviewPruneResponse {
 }
 
 impl OneshotSshRpc for PreviewPrune {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "PreviewPrune");
+    const NAME: &'static str = DaemonRequest::PreviewPrune.name();
     type Request<'a> = PruneBoxesRequest;
     type Response = Errorable<PreviewPruneResponse>;
 }
@@ -3852,7 +3946,7 @@ impl From<DestroySessionResponse> for DestroySessionResponseWire {
 }
 
 impl OneshotSshRpc for DestroySession {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "DestroySession");
+    const NAME: &'static str = DaemonRequest::DestroySession.name();
     type Request<'a> = DestroySessionRequest;
     type Response = Errorable<DestroySessionResponse>;
 }
@@ -3939,7 +4033,7 @@ impl SessionDeltaResponse {
 }
 
 impl OneshotSshRpc for SessionDelta {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "SessionDelta");
+    const NAME: &'static str = DaemonRequest::SessionDelta.name();
     type Request<'a> = SessionDeltaRequest;
     type Response = SessionDeltaResponse;
 }
@@ -3985,7 +4079,7 @@ pub enum ShutdownResponse {
 }
 
 impl OneshotSshRpc for Shutdown {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "Shutdown");
+    const NAME: &'static str = DaemonRequest::Shutdown.name();
     type Request<'a> = ShutdownRequest;
     type Response = ShutdownResponse;
 }
@@ -3994,14 +4088,14 @@ impl OneshotSshRpc for Shutdown {
 ///
 /// The daemon promotes the record to `Materializing` and replies with
 /// [`BoxStep::Materialized`](boxes::wire::request::BoxStep::Materialized). The client still has to
-/// upload patches and call `FinalizeSession` before the session is attachable. A `Fault` reply
+/// upload attachments and call `FinalizeSession` before the session is attachable. A `Fault` reply
 /// carries a [`WireError`](boxes::wire::errors::WireError): `UnknownSessionId` for a verdict
 /// against no stashed session, `WrongState` if the record isn't `Pending`, or
 /// `InvalidContribution` or `Internal` for a failed `resume_from_verdict`.
 pub struct SubmitVerdict;
 
 impl OneshotSshRpc for SubmitVerdict {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "SubmitVerdict");
+    const NAME: &'static str = DaemonRequest::SubmitVerdict.name();
     type Request<'a> = boxes::wire::request::ContributionVerdict;
     type Response = Errorable<boxes::wire::request::BoxStep>;
 }
@@ -4024,7 +4118,7 @@ pub struct AbortSessionRequest {
 pub struct AbortSessionResponse;
 
 impl OneshotSshRpc for AbortSession {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "AbortSession");
+    const NAME: &'static str = DaemonRequest::AbortSession.name();
     type Request<'a> = AbortSessionRequest;
     type Response = Errorable<AbortSessionResponse>;
 }
@@ -4041,7 +4135,7 @@ pub enum GetSessionPolicyRequest {
 }
 
 impl OneshotSshRpc for GetSessionPolicy {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetSessionPolicy");
+    const NAME: &'static str = DaemonRequest::GetSessionPolicy.name();
     type Request<'a> = GetSessionPolicyRequest;
     type Response = Errorable<BoxPolicy>;
 }
@@ -4064,7 +4158,7 @@ pub enum GetEffectiveSessionPolicyRequest {
 }
 
 impl OneshotSshRpc for GetEffectiveSessionPolicy {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetEffectiveSessionPolicy");
+    const NAME: &'static str = DaemonRequest::GetEffectiveSessionPolicy.name();
     type Request<'a> = GetEffectiveSessionPolicyRequest;
     type Response = Errorable<EffectiveBoxPolicy>;
 }
@@ -4127,7 +4221,7 @@ pub enum GetLiveIngressRequest {
 }
 
 impl OneshotSshRpc for GetLiveIngress {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetLiveIngress");
+    const NAME: &'static str = DaemonRequest::GetLiveIngress.name();
     type Request<'a> = GetLiveIngressRequest;
     type Response = Errorable<Vec<LiveMapping>>;
 }
@@ -4229,7 +4323,7 @@ pub struct RefusedName {
 }
 
 impl OneshotSshRpc for GetSessionRuntimeFacts {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetSessionRuntimeFacts");
+    const NAME: &'static str = DaemonRequest::GetSessionRuntimeFacts.name();
     type Request<'a> = GetSessionRuntimeFactsRequest;
     type Response = Errorable<BoxRuntimeFacts>;
 }
@@ -4250,7 +4344,7 @@ pub enum GetSessionHooksRequest {
 }
 
 impl OneshotSshRpc for GetSessionHooks {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetSessionHooks");
+    const NAME: &'static str = DaemonRequest::GetSessionHooks.name();
     type Request<'a> = GetSessionHooksRequest;
     /// Each hook paired with the loadout or project that declared it, in
     /// setup order (project first, then loadouts). Teardown order is the
@@ -4288,7 +4382,7 @@ impl DynamicPortMapRequest {
 pub struct DynamicPortMapResponse;
 
 impl OneshotSshRpc for DynamicPortMap {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "DynamicPortMap");
+    const NAME: &'static str = DaemonRequest::DynamicPortMap.name();
     type Request<'a> = DynamicPortMapRequest;
     type Response = Errorable<DynamicPortMapResponse>;
 }
@@ -4379,7 +4473,7 @@ impl MeshStatus {
 pub struct GetMeshStatus;
 
 impl OneshotSshRpc for GetMeshStatus {
-    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetMeshStatus");
+    const NAME: &'static str = DaemonRequest::GetMeshStatus.name();
     type Request<'a> = ();
     type Response = MeshStatus;
 }
@@ -4390,7 +4484,7 @@ impl OneshotSshRpc for GetMeshStatus {
 /// zstd-compressed tar archive and closes. An error before streaming starts arrives on
 /// extended-data stream 1, so a client that reads zero payload bytes reports that as the failure.
 /// The archive's `meta.json` says whether the native or the in-VM daemon answered.
-pub const DIAG_BUNDLE_SUBSYSTEM: &str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "DiagBundleTarZst");
+pub const DIAG_BUNDLE_SUBSYSTEM: &str = DaemonRequest::DiagBundleTarZst.name();
 
 /// Request body for [`DIAG_BUNDLE_SUBSYSTEM`].
 #[non_exhaustive]
@@ -4437,7 +4531,7 @@ fn default_true() -> bool {
 /// The client writes one JSON [`CleanCacheRequest`] (an empty body asks for the defaults) and
 /// half-closes. The daemon streams one JSON [`CleanCacheUpdate`] per line and ends with exactly
 /// one `Done` or `Failed`.
-pub const CLEAN_CACHE_SUBSYSTEM: &str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "CleanCache");
+pub const CLEAN_CACHE_SUBSYSTEM: &str = DaemonRequest::CleanCache.name();
 
 /// Request body for [`CLEAN_CACHE_SUBSYSTEM`].
 #[non_exhaustive]
@@ -4487,7 +4581,7 @@ impl CleanCacheUpdate {
 /// [`ReadEventsUpdate`] per line: each retained event in write order, then with `follow` each new
 /// event, ending with exactly one `Done`, `Reaped` or `Failed`. A request refused before any event
 /// is read leaves the stream empty and gives the reason on extended data.
-pub const READ_EVENTS_SUBSYSTEM: &str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ReadEvents");
+pub const READ_EVENTS_SUBSYSTEM: &str = DaemonRequest::ReadEvents.name();
 
 /// Request body for [`READ_EVENTS_SUBSYSTEM`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4539,7 +4633,7 @@ impl ReadEventsUpdate {
 /// twice across a drop, so an `Output` offset can be smaller than the one before it. A stream
 /// that fell behind by more than one drop restarts at the first byte of the new file, and the
 /// dropped-output line marks the gap.
-pub const READ_LOG_SUBSYSTEM: &str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ReadLog");
+pub const READ_LOG_SUBSYSTEM: &str = DaemonRequest::ReadLog.name();
 
 /// Request body for [`READ_LOG_SUBSYSTEM`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

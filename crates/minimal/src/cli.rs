@@ -574,7 +574,7 @@ pub enum Command {
     /// List the loadouts that add your tools
     ///
     /// A loadout is a TOML file that adds packages, environment variables
-    /// and patches to a box. min reads your loadouts from the loadouts
+    /// and attachments to a box. min reads your loadouts from the loadouts
     /// directory in ~/.config/minimal, as NAME.toml or NAME/loadout.toml.
     /// --config-dir or $XDG_CONFIG_HOME moves that directory. min session
     /// start and min box start apply the loadouts you name with --loadout,
@@ -909,7 +909,14 @@ pub enum SessionCommand {
     /// min session start creates the box from a session entry in
     /// minimal.toml. With no minimal.toml, it uses a default session entry.
     /// --detach creates the box, prints its id and returns.
-    Start(SessionStartArgs),
+    #[command(mut_arg("entry", |arg| arg
+        .help("The session entry of minimal.toml to create the box from")
+        .long_help(
+            "The session entry of minimal.toml to create the box from\n\n\
+             With no entry named, min uses the session entry named default, else the \
+             project's only session entry. A project with no session entry gets a default one."
+        )))]
+    Start(BoxStartArgs),
     /// Attach this terminal to a session box
     ///
     /// With no box named, min attaches to this project's running session
@@ -941,7 +948,7 @@ pub enum SessionCommand {
     ///
     /// The output starts from the box's start. -f keeps showing new output
     /// until the box is removed or you interrupt the command.
-    Logs(BoxLogsArgs),
+    Logs(BoxLogsExecArgs),
     /// Stop a running session box and keep it
     ///
     /// It works as min box stop does. --force kills every process in the
@@ -1136,7 +1143,7 @@ pub enum BoxCommand {
     /// you give --detach. Any other box starts with no input, and min prints
     /// its id and returns.
     Start(BoxStartArgs),
-    /// Run a task entry and exit with its code
+    /// Run an entry and exit with its code
     ///
     /// The box runs without a terminal. This command's stdin, stdout and
     /// stderr are the box's. --detach starts the box, prints its id and
@@ -1209,8 +1216,6 @@ pub struct BoxLogsArgs {
     pub raw: bool,
 }
 
-// Only `min box logs` takes `--exec`, so `min session logs` and `min task logs` use
-// `BoxLogsArgs` alone.
 #[derive(Debug, Args)]
 pub struct BoxLogsExecArgs {
     #[command(flatten)]
@@ -2084,7 +2089,7 @@ pub enum LoadoutCommand {
     /// List your loadouts
     ///
     /// Each row shows a loadout's name and description, and how many
-    /// packages, variables and patches it adds. A * marks each loadout
+    /// packages, variables and attachments it adds. A * marks each loadout
     /// that the default_loadouts key of the [loadouts] table in config.toml
     /// lists. When a loadout does not load, min prints its
     /// error on stderr, lists the other loadouts and exits with an error.
@@ -2143,7 +2148,12 @@ pub enum TaskCommand {
     /// This command's flags go before the task's own arguments. min refuses
     /// a network or egress flag after a task argument. A task argument that
     /// has a flag's name goes after --.
-    Run(TaskRunArgs),
+    #[command(mut_arg("entry", |arg| arg.value_name("TASK").help("The task of minimal.toml to run")))]
+    #[command(mut_arg("detach", |arg| arg.long_help(
+        "Start the box, print its id and return\n\nThe task gets no input."
+    )))]
+    #[command(mut_arg("args", |arg| arg.help("Arguments for the task, passed to the args it declares")))]
+    Run(BoxRunArgs),
     /// List this project's task boxes
     ///
     /// The list has task boxes in any state, in the table that min box list
@@ -2157,7 +2167,7 @@ pub enum TaskCommand {
     /// until the box is removed or you interrupt the command.
     // Its completion offers task boxes only.
     #[command(mut_arg("target", |arg| arg.add(completion::task_box_completer())))]
-    Logs(BoxLogsArgs),
+    Logs(BoxLogsExecArgs),
     /// Stop a running task box and keep it
     ///
     /// It works as min box stop does. --force kills every process in the
@@ -2171,27 +2181,8 @@ pub enum TaskCommand {
 }
 
 #[derive(Debug, Args)]
-pub struct TaskRunArgs {
-    /// The task of minimal.toml to run
-    pub task: String,
-    /// Name the box, in place of the [box] name in minimal.toml
-    #[arg(long)]
-    pub name: Option<String>,
-    #[command(flatten)]
-    pub overrides: StartOverrideArgs,
-    /// Start the box, print its id and return
-    ///
-    /// The task gets no input.
-    #[arg(long)]
-    pub detach: bool,
-    /// Arguments for the task, passed to the args it declares
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
-    pub args: Vec<String>,
-}
-
-#[derive(Debug, Args)]
 pub struct BoxRunArgs {
-    /// The task entry of minimal.toml to run
+    /// The entry of minimal.toml to run
     pub entry: String,
     /// Name the box, in place of the [box] name in minimal.toml
     #[arg(long)]
@@ -2216,26 +2207,6 @@ pub struct BoxStartArgs {
     /// with no session entry and no entry named default gets a default
     /// session entry, and min uses that. Else min uses the project's only
     /// entry.
-    pub entry: Option<String>,
-    /// Name the box, in place of the [box] name in minimal.toml
-    #[arg(long)]
-    pub name: Option<String>,
-    /// Create the box, print its id and return
-    ///
-    /// min does not attach this terminal to the box.
-    #[arg(long)]
-    pub detach: bool,
-    #[command(flatten)]
-    pub overrides: StartOverrideArgs,
-}
-
-#[derive(Debug, Args)]
-pub struct SessionStartArgs {
-    /// The session entry of minimal.toml to create the box from
-    ///
-    /// With no entry named, min uses the session entry named default, else
-    /// the project's only session entry. A project with no session entry
-    /// gets a default one.
     pub entry: Option<String>,
     /// Name the box, in place of the [box] name in minimal.toml
     #[arg(long)]

@@ -51,7 +51,20 @@ pub(crate) use vm_host::*;
 pub use wait::BoxTimedOut;
 pub(crate) use wait::*;
 
-pub(crate) async fn cmd_box_logs(
+/// `verb` is the command as the person typed it, for the log.
+pub(crate) async fn cmd_box_logs_or_exec(
+    global: &GlobalArgs,
+    args: BoxLogsExecArgs,
+    box_type: Option<&str>,
+    verb: &'static str,
+) -> Result<(), anyhow::Error> {
+    match args.exec.as_deref() {
+        Some(exec) => cmd_box_logs_exec(global, &args.logs.target, exec, box_type, verb).await,
+        None => cmd_box_logs(global, args.logs, box_type, verb).await,
+    }
+}
+
+async fn cmd_box_logs(
     global: &GlobalArgs,
     args: BoxLogsArgs,
     box_type: Option<&str>,
