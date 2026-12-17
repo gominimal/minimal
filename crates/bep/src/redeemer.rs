@@ -2735,12 +2735,12 @@ mod tests {
     impl PausedRead {
         fn pause(&self) {
             self.read.lock().unwrap().send(()).unwrap();
-            drop(
-                self.resume
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(std::time::Duration::from_millis(200)),
-            );
+            // A timeout only ends the pause.
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .unwrap_or_default();
         }
     }
 
@@ -2799,7 +2799,8 @@ mod tests {
             let identifier = format!("{}:{INSTANCE}", GITHUB.id);
             let (token, renewed) = world.redeemer.credential(&identifier, NOW + 3600).unwrap();
             assert_eq!((token.as_str(), renewed), (RENEWED, true));
-            drop(resume.send(()));
+            // The pause may have ended on its own.
+            resume.send(()).unwrap_or_default();
             let (_, end, _) = narrowing.join().unwrap();
             assert_eq!(refused(&end), None, "{end:?}");
         });
