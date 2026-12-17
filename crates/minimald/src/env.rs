@@ -6091,8 +6091,11 @@ exit $rc
     fn end_run_after_a_stdin_reset(result: Result<bool, Error>, after_task_ended: bool) -> String {
         use std::io::Read as _;
         let (connection, helper) = UnixStream::pair().unwrap();
-        let mut forwarded =
-            crate::exec::ForwardedStdin::start(&connection, std::io::sink()).unwrap();
+        let null = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let mut forwarded = crate::exec::ForwardedStdin::start(&connection, null).unwrap();
         if after_task_ended {
             forwarded.task_ended();
         }
@@ -7182,12 +7185,13 @@ exit $rc
         assert!(termed.exists(), "the command got SIGTERM");
     }
 
-    // BOX-245: a process that the task left behind can hold the task's stdin
-    // pipe open and read nothing. The run's end does not wait for it.
+    // A process that the task left behind can hold the task's stdin pipe open
+    // and read nothing. The run's end does not wait for it, and the copy lets
+    // go of the pipe.
     #[test]
     fn a_forwarded_stdin_on_a_full_pipe_does_not_hold_the_run() {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let (_unread, pipe) = std::io::pipe().unwrap();
+        let (unread, pipe) = std::io::pipe().unwrap();
         let forwarded = crate::exec::ForwardedStdin::start(&ours, pipe).unwrap();
         let mut sender = theirs.try_clone().unwrap();
         // More than the pipe holds. The write fails once the run closes the
@@ -7199,6 +7203,20 @@ exit $rc
         assert!(
             sent.join().unwrap().is_err(),
             "the helper's connection closed"
+        );
+        // The pipe hangs up for its reader once the copy closed its write
+        // end. Nothing read the pipe, so no room in it released the copy.
+        let mut poll = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&unread),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one valid `pollfd` on a descriptor the test keeps open. The
+        // call writes only its `revents`.
+        unsafe { libc::poll(&raw mut poll, 1, 5_000) };
+        assert!(
+            poll.revents & libc::POLLHUP != 0,
+            "the copy closed the task's stdin pipe"
         );
     }
 

@@ -516,7 +516,8 @@ async fn relay_entrypoint_stream(
 /// connection's EOF, so the task reads EOF. When the task closes its stdin
 /// or ends first, the thread reads on and drops the rest until the helper
 /// closes its side. So the helper's writes never fail, and the run's last
-/// lines (its `exit:` line among them) reach it.
+/// lines (its `exit:` line among them) reach it. While the pipe is full, the
+/// thread waits for room or for the connection to close.
 pub(crate) struct ForwardedStdin {
     connection: std::os::unix::net::UnixStream,
     done: std::sync::mpsc::Receiver<io::Result<()>>,
@@ -528,8 +529,9 @@ impl ForwardedStdin {
     /// Starts the copy of `connection` to `task_stdin`.
     pub(crate) fn start(
         connection: &std::os::unix::net::UnixStream,
-        task_stdin: impl io::Write + Send + 'static,
+        task_stdin: impl io::Write + std::os::fd::AsFd + Send + 'static,
     ) -> io::Result<Self> {
+        set_nonblocking(task_stdin.as_fd())?;
         let reader = connection.try_clone()?;
         let connection = connection.try_clone()?;
         let (tx, done) = std::sync::mpsc::channel();
@@ -538,7 +540,7 @@ impl ForwardedStdin {
         std::thread::Builder::new()
             .name("task-stdin".to_string())
             .spawn(move || {
-                let _ = tx.send(copy_forwarded_stdin(reader, task_stdin, &ended_flag));
+                let _ = tx.send(copy_forwarded_stdin(&reader, task_stdin, &ended_flag));
             })?;
         Ok(Self {
             connection,
@@ -581,10 +583,10 @@ impl ForwardedStdin {
     }
 
     /// Waits, up to `wait`, for the helper to close its side once the run
-    /// sent its last line. Past `wait`, the connection closes, and the copy
-    /// ends unless it waits on a full pipe. A process the task left behind
-    /// can hold that pipe open without reading it. The copy's thread then
-    /// ends when that process does. Blocks, so call it off the runtime.
+    /// sent its last line. Past `wait`, the connection closes, which ends
+    /// the copy, also one that waits on a full pipe: a process the task left
+    /// behind can hold that pipe open without reading it. Blocks, so call it
+    /// off the runtime.
     pub(crate) fn finish(self, wait: Duration) {
         if self.ended {
             return;
@@ -605,14 +607,14 @@ impl ForwardedStdin {
 /// fails while the task reads its stdin is an error. A read that fails
 /// once `task_ended` is set is not.
 fn copy_forwarded_stdin(
-    mut from: impl io::Read,
-    to: impl io::Write,
+    mut from: &std::os::unix::net::UnixStream,
+    to: impl io::Write + std::os::fd::AsFd,
     task_ended: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
     let mut to = Some(to);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = match from.read(&mut buf) {
+        let n = match io::Read::read(&mut from, &mut buf) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -622,14 +624,72 @@ fn copy_forwarded_stdin(
             Err(_) => return Ok(()),
         };
         if let Some(pipe) = to.as_mut()
-            && pipe
-                .write_all(&buf[..n])
-                .and_then(|()| pipe.flush())
-                .is_err()
+            && write_while_connected(pipe, &buf[..n], from).is_err()
         {
             to = None;
         }
     }
+}
+
+/// Writes all of `buf` to `pipe`, which does not block. A full pipe waits
+/// until it takes more.
+///
+/// # Errors
+///
+/// A write that fails, and a pipe that is still full when `connection` is
+/// closed in both directions. A helper that closes only its sending side, at
+/// the end of its stdin, does not stop the write.
+fn write_while_connected(
+    pipe: &mut (impl io::Write + std::os::fd::AsFd),
+    mut buf: &[u8],
+    connection: &std::os::unix::net::UnixStream,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    while !buf.is_empty() {
+        match pipe.write(buf) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                // `POLLHUP` is reported without being asked for, so no event
+                // is requested of the connection.
+                let mut fds = [
+                    libc::pollfd {
+                        fd: pipe.as_fd().as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: connection.as_raw_fd(),
+                        events: 0,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: two valid `pollfd`s on descriptors that the borrows
+                // keep open. The call writes only their `revents`.
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if ready < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                } else if fds[0].revents == 0 {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Makes writes to `pipe` return at once when it is full. The flag is the
+/// write end's alone: the task's read end still blocks.
+fn set_nonblocking(pipe: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let flags = OFlag::from_bits_retain(fcntl(pipe, FcntlArg::F_GETFL)?);
+    fcntl(pipe, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    Ok(())
 }
 
 /// The [`Process`] of a task run whose task is its box's entrypoint (T43).
