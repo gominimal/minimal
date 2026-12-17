@@ -106,21 +106,22 @@ pub fn launch_end(
         return failure(format!("container received signal {}", signal_name(signal)));
     }
     let code = status.code().unwrap_or(LAUNCH_FAILURE_CODE);
+    // A person reads the reason. The stage and the supervisor's exit code
+    // are for the log.
+    tracing::debug!(
+        ?reading,
+        supervisor_exit = code,
+        "a box ended with no record of its program's end"
+    );
     match reading {
         Launch::Started => match code {
             boxlaunch::protocol::EXIT_LIFELINE_CLOSED => {
-                failure("box launcher: the supervisor's lifeline closed".to_owned())
+                failure("the box was ended because what started it went away".to_owned())
             }
-            boxlaunch::protocol::EXIT_NOBODY_ASKS => failure(
-                "box launcher: the supervisor could not name the box's first process".to_owned(),
-            ),
-            boxlaunch::protocol::EXIT_WATCH_FAILED => {
-                failure("box launcher: the supervisor could not watch the box".to_owned())
+            boxlaunch::protocol::EXIT_NOBODY_ASKS | boxlaunch::protocol::EXIT_WATCH_FAILED => {
+                failure("the box was ended because it could not be watched".to_owned())
             }
-            _ => failure(format!(
-                "box launcher: the supervisor exited with code {code} and left no record of the \
-                 box's first process"
-            )),
+            _ => failure("the box ended with no record of how its program ended".to_owned()),
         },
         Launch::Failed {
             stage: Stage::Exec,
@@ -129,29 +130,17 @@ pub fn launch_end(
             code: 127,
             exit_code: Some(127),
             reason: format!(
-                "box launcher: exec {program} failed: {}",
+                "{program} could not be run: {}",
                 io::Error::from_raw_os_error(errno)
             ),
         },
-        Launch::Failed { stage, errno } => failure(format!(
-            "box launcher: the launch failed at its {} stage: {}",
-            boxlaunch::telemetry::stage_word(stage),
+        Launch::Failed { errno, .. } => failure(format!(
+            "the box could not be set up: {}",
             io::Error::from_raw_os_error(errno)
         )),
-        Launch::Broken { expecting } => failure(format!(
-            "box launcher: the launch broke off {} (supervisor exit {code})",
-            expecting.map_or_else(
-                || "after its last stage".to_owned(),
-                |stage| format!("at its {} stage", boxlaunch::telemetry::stage_word(stage))
-            )
-        )),
-        Launch::Expecting(stage) => failure(format!(
-            "box launcher: the launch ended at its {} stage (supervisor exit {code})",
-            boxlaunch::telemetry::stage_word(stage)
-        )),
-        Launch::Ready => failure(format!(
-            "box launcher: the launch ended before its exec (supervisor exit {code})"
-        )),
+        Launch::Broken { .. } | Launch::Expecting(_) | Launch::Ready => {
+            failure("the box ended before its program started".to_owned())
+        }
     }
 }
 
@@ -1083,7 +1072,11 @@ mod tests {
             "p",
         );
         assert_eq!((reason.code, reason.exit_code), (125, None));
-        assert!(reason.reason.contains("mounted stage"), "{}", reason.reason);
+        assert!(
+            reason.reason.starts_with("the box could not be set up: "),
+            "{}",
+            reason.reason
+        );
         assert_ne!(reason.reason, "container received signal SIGKILL");
         for broken in [
             Launch::Broken {
@@ -1095,6 +1088,7 @@ mod tests {
         ] {
             let reason = launch_end(exited(1), broken, None, "p");
             assert_eq!((reason.code, reason.exit_code), (125, None), "{broken:?}");
+            assert_eq!(reason.reason, "the box ended before its program started");
         }
     }
 
