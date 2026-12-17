@@ -227,10 +227,10 @@ Minting and sealing
   property: for every box spec on an un-enrolled host, expansion refuses with exit 3 iff a GitHub grant declares `mode = "installation"`
   <!-- Gatehouse §6.10 Validation, un-enrolled: no App private key exists locally -->
 
-- **BEP-057** IF a box spec declares a GitHub grant whose `github:` scopes are not either `github:user-token` or `github:repo:full` alone, or one or more `github:repo:<owner>/<name>:<permission>:<ro|rw>` scopes that name one owner, each naming a repository permission of the GitHub App at an access GitHub offers for it, THEN THE SYSTEM SHALL refuse expansion with exit 3 naming the grant and the reason.
+- **BEP-057** IF a box spec declares a GitHub grant whose `github:` scopes are neither only scopes for the whole sign-in (`github:user-token`, `github:repo:full`) nor only `github:repo:<owner>/<name>:<permission>:<ro|rw>` scopes that name one owner, each naming a repository permission of the GitHub App at an access GitHub offers for it, THEN THE SYSTEM SHALL refuse expansion with exit 3 naming the grant and the reason.
   tier:     T1
   verify:   cargo nextest run -p boxes prop_refused_github_scopes_are_exit_3
-  property: for every box spec on every host, expansion refuses with exit 3 iff some GitHub grant's scopes are refused, once per such grant, naming it and the reason
+  property: for every box spec on every host, expansion gives one GitHub-scope refusal for each GitHub grant whose scopes are refused and for no other grant, naming the grant and the reason, and a spec with such a refusal exits 3
   <!-- Gatehouse §5.8 scope grammar and §6.4 narrowing: one narrowed token is for one owner, and GitHub's scoped-token request carries one permission set for all its repositories, so a grant's token holds the union of its scopes' permissions on every repository they name, and `min box spec` shows that union; the App's repository permissions are Gatehouse §6.4.1's manifest with `workflows` (amended); GitHub gives `metadata` read only and `workflows` write only; the grammar and the permission list are one table in `client-config`, read by `boxes` and the proxy -->
   - WHEN a GitHub grant's scopes name repositories THE SYSTEM SHALL mint its member `narrow`, with the owner, the repositories and the permissions in the member's signed handle, and render it in `min box spec` as `narrow` with the reach of its token.
     tier:   T0

@@ -814,7 +814,9 @@ only, and `workflows` as `rw` only.
 The Box Egress Proxy asks GitHub for a token that reaches only those
 repositories, with only those permissions, and the box uses that token. One
 token reaches the repositories of one owner. It carries every permission
-that the grant's scopes name, on every repository that they name.
+that the grant's scopes name, on every repository that they name. GitHub
+also gives every such token `metadata` as `ro`, whether a scope names it or
+not.
 [`min box spec`](./cli-min.md) shows what the token reaches.
 
 `min` refuses a grant with exit code 3 when a scope does not have this form.
