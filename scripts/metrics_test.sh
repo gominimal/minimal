@@ -1431,6 +1431,23 @@ EOF
     [ "$status" -eq 0 ] && ok "networking that imports no box part exits 0" || bad "clean exit $status: $out"
 }
 
+nested_inline_modules_are_not_parts() {   # an inline module inside another inline module
+    local status=0 out
+    out="$(cd "$root" && python3 "$parts" --json --root scripts/metrics/testdata/parts/nested.rs)" || status=$?
+    [ "$status" -eq 0 ] && ok "a sample with a nested inline module exits 0" || bad "nested exit $status: $out"
+    printf '%s' "$out" > "$tmp/nested.json"
+    [ "$(py "$tmp/nested.json" '"inner" in s["parts"]')" = False ] \
+        && ok "a nested inline module is not a part" || bad "inner listed as a part: $out"
+    [ "$(py "$tmp/nested.json" '[e["from"] for e in s["edges"]]')" = "['net']" ] \
+        && ok "an import in a nested inline module counts for its top-level part" || bad "edges: $out"
+    sed -e 's/^hooks = "hooks"$/hooks = "inner"/' "$root/metrics/parts.toml" > "$tmp/nested-parts.toml"
+    status=0
+    out="$(cd "$root" && python3 "$parts" --rules "$tmp/nested-parts.toml" --root scripts/metrics/testdata/parts/nested.rs)" || status=$?
+    [ "$status" -eq 2 ] && ok "a rule naming a nested inline module exits 2" || bad "nested rule exit $status: $out"
+    grep -q '^parts: `inner` is named in metrics/parts.toml, but the crate has no top-level module with that name$' <<<"$out" \
+        && ok "a nested inline module named in the rules is reported missing" || bad "inner not missing: $out"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1482,6 +1499,7 @@ all_cases=(
     clippy_strict_unchanged
     named_parts_stay_outside_the_largest_cycle
     networking_imports_no_box_running_part
+    nested_inline_modules_are_not_parts
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")

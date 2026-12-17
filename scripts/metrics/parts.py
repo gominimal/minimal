@@ -256,9 +256,10 @@ def resolve(path: str, module: list[str]) -> list[str] | None:
 
 
 def scan_file(text: str, module: list[str], on_path, on_mod) -> None:
-    """Walk one stripped file, calling `on_path(target, offset, here)` and `on_mod(name, here)`.
+    """Walk one stripped file, calling `on_path(target, offset, here)` and `on_mod(name, here, inline)`.
 
     `here` is the module path at that point, inline `mod x { ... }` blocks included.
+    `inline` is true for a `mod x { ... }` block and false for a `mod x;` declaration.
     """
     stack: list[str | None] = []
     pos = 0
@@ -272,10 +273,10 @@ def scan_file(text: str, module: list[str], on_path, on_mod) -> None:
                 on_path(resolve(p, here), m.start(), here)
             pos = end + 1
         elif m.group("mod"):
-            if m.group("end") == "{":
+            inline = m.group("end") == "{"
+            on_mod(m.group("name"), here, inline)
+            if inline:
                 stack.append(m.group("name"))
-            else:
-                on_mod(m.group("name"), here)
         elif m.group("open"):
             stack.append(None)
         elif m.group("close"):
@@ -334,11 +335,13 @@ def analyse(root: Path, rules: dict, shown_from: Path | None = None) -> dict:
             if target and here:
                 refs.append((target, offset, here))
 
-        def on_mod(name, here, path=path, owns_dir=owns_dir, raw=raw, text=text, test_mods=test_mods):
+        def on_mod(name, here, inline, path=path, owns_dir=owns_dir, raw=raw, text=text, test_mods=test_mods):
             if name in test_mods:
                 return
             if not here:
                 parts.add(name)
+            if inline:
+                return
             decl = re.search(rf"\bmod\s+{name}\s*;", text)
             attr = path_attr(raw, decl.start()) if decl else None
             if attr is not None:
@@ -350,9 +353,6 @@ def analyse(root: Path, rules: dict, shown_from: Path | None = None) -> dict:
                 files.append((child, here + [name], child.name == "mod.rs"))
 
         scan_file(text, module, on_path, on_mod)
-        for name in re.findall(r"\bmod\s+(\w+)\s*\{", text):
-            if not module:
-                parts.add(name)
         for target, offset, here in refs:
             line = bisect.bisect_right(starts, offset)
             a, b = here[0], target[0]
