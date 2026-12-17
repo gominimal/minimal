@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio_vsock::VsockAddr;
 
@@ -1488,10 +1487,8 @@ fn dns_add_body(host_id: &str, box_name: &str, lease_ip: Ipv4Addr) -> DnsZone {
     }
 }
 
-/// `POST`s `body` as JSON to `path` on gvproxy's control socket over a fresh HTTP/1.1
-/// keep-alive connection, succeeding on a 2xx status. The request has no
-/// `Connection: close`, so the server never closes first, which the response needs to
-/// survive the KVM vsock shuttle (see [`exchange`]).
+/// `POST`s `body` as JSON to `path` on gvproxy's control socket through
+/// [`::switch::control::post`], succeeding on a 2xx status.
 pub(crate) async fn post_json<T: Serialize>(
     control: &ControlChannel,
     path: &str,
@@ -1520,66 +1517,40 @@ async fn post_json_reply_within<T: Serialize>(
     body: &T,
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
+    use ::switch::control::post;
+
     let body = serde_json_lenient::to_vec(body).map_err(io::Error::other)?;
-    let mut request = Vec::with_capacity(128 + body.len());
-    // No `Connection: close`. On the KVM libkrun `add_vsock_port2(listen=false)` shuttle a
-    // server-initiated close drops the response bytes still buffered, so the guest reads
-    // EOF with 0 bytes and fails with "the control connection closed before any answer
-    // came back" even though the forward was applied. With the connection held open the
-    // response drains, and the guest reads `Content-Length` bytes and closes itself.
-    request.extend_from_slice(format!("POST {path} HTTP/1.1\r\n").as_bytes());
-    request.extend_from_slice(b"Host: localhost\r\n");
-    request.extend_from_slice(b"Content-Type: application/json\r\n");
-    request.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    request.extend_from_slice(b"\r\n");
-    request.extend_from_slice(&body);
-
-    // Bound the whole exchange: a gvproxy that accepts the socket and then stalls must not
-    // hang the launch or teardown path.
-    let response = tokio::time::timeout(timeout, async {
-        match control {
-            ControlChannel::Unix(sock) => {
-                exchange(UnixStream::connect(sock).await?, &request).await
-            }
-            ControlChannel::Vsock { cid, port } => {
-                let stream = crate::cloexec_vsock::connect(VsockAddr::new(*cid, *port)).await?;
-                exchange(stream, &request).await
-            }
+    let answer = match control {
+        ControlChannel::Unix(sock) => post(UnixStream::connect(sock), path, &body, timeout).await?,
+        ControlChannel::Vsock { cid, port } => {
+            let connect = crate::cloexec_vsock::connect(VsockAddr::new(*cid, *port));
+            post(connect, path, &body, timeout).await?
         }
-    })
-    .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("gvproxy {path} control request timed out after {timeout:?}"),
-        )
-    })??;
-
-    let status = parse_status_code(&response)?;
-    if (200..300).contains(&status) {
-        Ok(body_after_headers(&response).to_vec())
-    } else {
-        let said = String::from_utf8_lossy(body_after_headers(&response));
-        // A refusal that says the listener is already held, by another host process or by a
-        // forward this forwarder runs, is `AddrInUse`: the address exists, which a caller
-        // reading the kind (the range walk) tells apart from a missing one.
-        let kind = if status == 500
-            && (said.contains(ADDRESS_IN_USE_BODY) || said.contains(ALREADY_RUNNING_BODY))
-        {
-            io::ErrorKind::AddrInUse
-        } else if status == RANGE_PROBE_CONTENTION_STATUS {
-            // The VM host's egress gate answers 409 while it holds another range probe round.
-            // gvproxy never does, so it says nothing about the host's loopback and the walk waits
-            // it out.
-            io::ErrorKind::ResourceBusy
-        } else {
-            io::ErrorKind::Other
-        };
-        Err(io::Error::new(
-            kind,
-            ForwarderRefusal(format!("gvproxy {path} returned HTTP {status}: {said}")),
-        ))
+    };
+    if answer.is_success() {
+        return Ok(answer.body);
     }
+    let status = answer.status;
+    let said = String::from_utf8_lossy(&answer.body);
+    // A refusal that says the listener is already held, by another host process or by a
+    // forward this forwarder runs, is `AddrInUse`: the address exists, which a caller
+    // reading the kind (the range walk) tells apart from a missing one.
+    let kind = if status == 500
+        && (said.contains(ADDRESS_IN_USE_BODY) || said.contains(ALREADY_RUNNING_BODY))
+    {
+        io::ErrorKind::AddrInUse
+    } else if status == RANGE_PROBE_CONTENTION_STATUS {
+        // The VM host's egress gate answers 409 while it holds another range probe round.
+        // gvproxy never does, so it says nothing about the host's loopback and the walk waits
+        // it out.
+        io::ErrorKind::ResourceBusy
+    } else {
+        io::ErrorKind::Other
+    };
+    Err(io::Error::new(
+        kind,
+        ForwarderRefusal(format!("gvproxy {path} returned HTTP {status}: {said}")),
+    ))
 }
 
 /// The error for a non-2xx answer: the forwarder was reached and said no. The range
@@ -1596,118 +1567,18 @@ impl std::fmt::Display for ForwarderRefusal {
 
 impl std::error::Error for ForwarderRefusal {}
 
-fn is_forwarder_refusal(error: &io::Error) -> bool {
+/// Whether `error` is the forwarder's answer refusing a request, as opposed to a
+/// request that got no answer.
+pub(crate) fn is_forwarder_refusal(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<ForwarderRefusal>())
-}
-
-/// Writes `request` to a fresh control stream and reads the response framed by its
-/// `Content-Length`, for both the unix and the vsock channel.
-///
-/// It must not read to EOF, because gvproxy keeps the connection open after responding
-/// (see [`post_json`]) and the read would block until [`GVPROXY_CONTROL_TIMEOUT`]. The
-/// caller drops the stream, closing from the guest side. The write side is not
-/// `shutdown()` either, because that prompts a server close, and a server-initiated
-/// close loses the buffered response on the KVM libkrun vsock splice.
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    request: &[u8],
-) -> io::Result<Vec<u8>> {
-    stream.write_all(request).await?;
-
-    // Cap the buffered bytes: forwarder replies are tiny, so a stream that never completes
-    // its headers within the bound is misbehaving.
-    let mut response = Vec::with_capacity(256);
-    let mut buf = [0u8; 512];
-    let header_end = loop {
-        if let Some(i) = find_header_end(&response) {
-            break i;
-        }
-        if response.len() as u64 >= MAX_CONTROL_RESPONSE {
-            return Err(io::Error::other(
-                "gvproxy control response exceeded the size cap before its headers ended",
-            ));
-        }
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            // EOF before any byte: the far end closed without answering, which is also how a VM
-            // host's egress gate refuses a request it does not admit.
-            if response.is_empty() {
-                return Err(io::Error::other(
-                    "the control connection closed before any answer came back",
-                ));
-            }
-            // EOF after part of the head: the caller names the malformed status line or headers.
-            return Ok(response);
-        }
-        response.extend_from_slice(&buf[..n]);
-    };
-
-    // Read until the body is fully buffered, so completion never depends on a server close.
-    let want = content_length(&response[..header_end]).unwrap_or(0);
-    let body_have = response.len() - header_end;
-    let mut remaining = want.saturating_sub(body_have);
-    while remaining > 0 {
-        if response.len() as u64 >= MAX_CONTROL_RESPONSE {
-            break;
-        }
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        response.extend_from_slice(&buf[..n]);
-        remaining = remaining.saturating_sub(n);
-    }
-    Ok(response)
-}
-
-fn parse_status_code(response: &[u8]) -> io::Result<u16> {
-    let line_end = response
-        .iter()
-        .position(|&b| b == b'\r' || b == b'\n')
-        .unwrap_or(response.len());
-    let line = std::str::from_utf8(&response[..line_end])
-        .map_err(|_| io::Error::other("gvproxy response status line was not UTF-8"))?;
-    line.split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| io::Error::other(format!("malformed gvproxy status line: {line:?}")))
-}
-
-fn find_header_end(response: &[u8]) -> Option<usize> {
-    response
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
-}
-
-fn content_length(headers: &[u8]) -> Option<usize> {
-    std::str::from_utf8(headers).ok()?.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse::<usize>().ok())
-            .flatten()
-    })
-}
-
-/// Returns the whole buffer when there is no header terminator.
-fn body_after_headers(response: &[u8]) -> &[u8] {
-    response
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map_or(response, |i| &response[i + 4..])
 }
 
 /// Upper bound on a single gvproxy control request. A socket that accepts and then
 /// stalls would otherwise block teardown's `remove_ingress` before the switch
 /// `detach`, leaving the PTask attached with its forwards present.
 const GVPROXY_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Upper bound on bytes buffered from one control response. Replies are a status line
-/// and a tiny body, so 64 KiB is far above any legitimate one.
-const MAX_CONTROL_RESPONSE: u64 = 64 * 1024;
 
 /// The port the range probe binds at each address of the reserved local range. It is
 /// obscure so no box declares it, and each round's unexpose releases it before the
@@ -2275,20 +2146,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_status_code_reads_the_code() {
-        assert_eq!(parse_status_code(b"HTTP/1.1 200 OK\r\n\r\n").unwrap(), 200);
-        assert_eq!(
-            parse_status_code(b"HTTP/1.0 500 Internal Server Error\r\n").unwrap(),
-            500
-        );
-    }
-
-    #[test]
-    fn parse_status_code_rejects_a_malformed_line() {
-        assert!(parse_status_code(b"not http\r\n").is_err());
-    }
-
-    #[test]
     fn warn_limiter_suppresses_within_the_interval() {
         let limiter = PolicyWarnLimiter::new();
         let t0 = Instant::now();
@@ -2351,68 +2208,71 @@ mod tests {
         assert_eq!(Proto::None.to_string(), "none");
     }
 
-    #[test]
-    fn content_length_parses_case_insensitively_or_absent() {
-        assert_eq!(
-            content_length(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n"),
-            Some(6)
-        );
-        assert_eq!(
-            content_length(b"HTTP/1.1 200 OK\r\ncontent-length:  0\r\n\r\n"),
-            Some(0)
-        );
-        assert_eq!(content_length(b"HTTP/1.1 200 OK\r\n\r\n"), None);
-    }
-
+    /// Both publish paths reach the switch through the client in the `switch` crate. A
+    /// switch that answers in pieces and keeps the connection open completes a publish on
+    /// the answer's `Content-Length`. A switch that never answers fails the publish with
+    /// the client's own timeout line, which is the line every daemon logs for it.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn exchange_frames_by_content_length_without_a_server_close() {
-        // Frame by `Content-Length`, never by the server closing: on the KVM libkrun vsock
-        // shuttle a server-initiated close drops the buffered response. A revert to read-to-EOF
-        // hangs this test, because the peer never closes.
-        let (client, mut server) = tokio::io::duplex(1024);
-        let server = crate::traced::spawn(async move {
-            let mut buf = [0u8; 256];
-            let _ = server.read(&mut buf).await.unwrap();
-            server
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nWEB_OK")
+    async fn published_port_uses_the_shared_switch_client() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let answering = dir.path().join("answering.sock");
+        let listener = UnixListener::bind(&answering).unwrap();
+        crate::traced::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let body = String::from_utf8(forwarder_probe::read_request(&mut sock).await).unwrap();
+            assert!(
+                body.contains("127.0.0.2:8080"),
+                "the expose names the port: {body}"
+            );
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-")
                 .await
                 .unwrap();
-            // The peer holds the connection open until the caller is done.
-            server
+            sock.flush().await.unwrap();
+            tokio::task::yield_now().await;
+            sock.write_all(b"Length: 2\r\n\r\nok").await.unwrap();
+            let mut rest = [0u8; 64];
+            while sock.read(&mut rest).await.is_ok_and(|n| n > 0) {}
         });
-
-        let resp = exchange(
-            client,
-            b"POST /services/forwarder/expose HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        let mapping = expose_mapping(
+            &ControlChannel::Unix(answering),
+            Ipv4Addr::new(127, 0, 0, 2),
+            Ipv4Addr::new(100, 64, 0, 9),
+            8080,
         )
         .await
-        .expect("exchange returns the framed response without waiting for EOF");
+        .expect("a whole answer completes the publish while the switch holds the connection");
+        assert_eq!(mapping.local, "127.0.0.2:8080");
 
-        assert_eq!(parse_status_code(&resp).unwrap(), 200);
-        assert_eq!(body_after_headers(&resp), b"WEB_OK");
-        drop(server.await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn exchange_says_the_connection_closed_before_an_answer() {
-        let (client, mut server) = tokio::io::duplex(1024);
-        let server = crate::traced::spawn(async move {
-            let mut buf = [0u8; 256];
-            let _ = server.read(&mut buf).await.unwrap();
-            drop(server);
+        let silent = dir.path().join("silent.sock");
+        let listener = UnixListener::bind(&silent).unwrap();
+        crate::traced::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
         });
-
-        let err = exchange(
-            client,
-            b"POST /services/dns/add HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        let failure = crate::server::publish_listener_on_control(
+            &ControlChannel::Unix(silent),
+            Ipv4Addr::new(100, 64, 0, 2),
+            7654,
+            7654,
+            "tcp",
         )
         .await
-        .expect_err("a close with no answer is an error");
-        server.await.unwrap();
-
-        assert_eq!(
-            err.to_string(),
-            "the control connection closed before any answer came back"
+        .expect("a switch that never answers fails the publish");
+        assert!(
+            !failure.port_taken,
+            "no answer says nothing about the port: {}",
+            failure.report
+        );
+        assert!(
+            failure
+                .report
+                .contains("the switch did not answer POST /services/forwarder/expose within 1s"),
+            "the report carries the shared client's line: {}",
+            failure.report
         );
     }
 
@@ -2458,6 +2318,7 @@ mod tests {
             let listener = UnixListener::bind(&path).unwrap();
             let (tx, rx) = mpsc::channel(16);
             let handle = crate::traced::spawn(async move {
+                use tokio::io::AsyncWriteExt as _;
                 loop {
                     let Ok((mut sock, _)) = listener.accept().await else {
                         return;

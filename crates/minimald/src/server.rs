@@ -3121,11 +3121,11 @@ const HOST_EXPOSE_PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::fr
 #[derive(Debug, Clone)]
 pub(crate) struct HostPublishFailure {
     /// The reason and the remedy as one text.
-    report: String,
+    pub(crate) report: String,
     /// Whether the forwarder was reached and refused to take the host-side
     /// port — on this endpoint, a host port some other process already
     /// holds — versus a failure that never got an answer from the forwarder.
-    port_taken: bool,
+    pub(crate) port_taken: bool,
 }
 
 /// Publishes a guest-side listener bound on `daemon_ip:port` — a routing
@@ -3172,55 +3172,40 @@ async fn expose_proxy_on_host(
 /// caller picks; the request shape, the bound, the report, and the
 /// taken-versus-transient classification are the same on every channel.
 #[cfg(target_os = "linux")]
-async fn publish_listener_on_control(
+pub(crate) async fn publish_listener_on_control(
     control: &crate::net::policy::ControlChannel,
     daemon_ip: std::net::Ipv4Addr,
     port: u16,
     host_port: u16,
     protocol: &'static str,
 ) -> Option<HostPublishFailure> {
-    use crate::net::policy::{ExposeRequest, post_json};
+    use crate::net::policy::{ExposeRequest, is_forwarder_refusal, post_json_within};
 
     let request = ExposeRequest {
         local: format!("127.0.0.1:{host_port}"),
         remote: format!("{daemon_ip}:{port}"),
         protocol: protocol.to_string(),
     };
-    match tokio::time::timeout(
+    let error = post_json_within(
+        control,
+        "/services/forwarder/expose",
+        &request,
         HOST_EXPOSE_PUBLISH_TIMEOUT,
-        post_json(control, "/services/forwarder/expose", &request),
     )
     .await
-    {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) => {
-            // The forwarder answered and refused: it could not take the
-            // host-side port (`post_json` folds an HTTP error status into one
-            // io::Error whose text names it), which on this endpoint is a
-            // host port some other process holds. Everything else reaching
-            // this arm — a refused or unreachable shuttle, a socket error —
-            // never got an answer at all, so the port may still be free.
-            let port_taken = error.to_string().contains("returned HTTP");
-            Some(HostPublishFailure {
-                report: format!(
-                    "the daemon could not publish port {host_port} on the host loopback via \
-                     the gvproxy forwarder: {error}. Remedy: check that the host \
-                     gvproxy (minvmd) is running and reachable over the shuttle"
-                ),
-                port_taken,
-            })
-        }
-        Err(_) => Some(HostPublishFailure {
-            report: format!(
-                "publishing port {host_port} on the host loopback did not complete within \
-                 {HOST_EXPOSE_PUBLISH_TIMEOUT:?}. Remedy: check that the host \
-                 gvproxy (minvmd) is running and reachable over the shuttle"
-            ),
-            // A stalled exchange says nothing about the port; it is the
-            // transient case by construction.
-            port_taken: false,
-        }),
-    }
+    .err()?;
+    // Only an answer that refused says the host port is held. A refused or
+    // unreachable shuttle, a socket error or a switch that did not answer in
+    // time got no answer at all, so the port may still be free.
+    let port_taken = is_forwarder_refusal(&error);
+    Some(HostPublishFailure {
+        report: format!(
+            "the daemon could not publish port {host_port} on the host loopback via \
+             the gvproxy forwarder: {error}. Remedy: check that the host \
+             gvproxy (minvmd) is running and reachable over the shuttle"
+        ),
+        port_taken,
+    })
 }
 
 /// The host-loopback publish a startup driver gates its bound listener

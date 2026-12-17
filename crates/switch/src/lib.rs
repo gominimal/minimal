@@ -1,5 +1,6 @@
 //! gvproxy-switch primitives: subnet arithmetic, MAC derivation, vsock constants, `-config`
-//! rendering, the default address plan and the refusal shape ([`refusal`]).
+//! rendering, the default address plan, the refusal shape ([`refusal`]) and the client for the
+//! switch's control API ([`control`]).
 
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub mod bep_host;
 #[cfg(feature = "stack-peer")]
 pub use bep_host::{BepDevice, BepDeviceEnds, BepHost, BepPeer};
+pub mod control;
 pub mod loopback;
 pub mod refusal;
 
