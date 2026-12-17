@@ -128,8 +128,9 @@ refuses `own_ip` for a task whose box has no written name. See
   message names those packages and the command that installs them:
   `min add <package>` in the box. Run it, then run the task again.
 - lists a package that the box cannot install as the project now defines it.
-  This happens when the package's definition changed after the box started,
-  or when the project gained the package after the box started. `min add` in
+  This happens when the definition of the package, or of a package it needs
+  at run time, changed after the box started, or when the project gained the
+  package after the box started. `min add` in
   the box does not install it, so the message names only the host command.
 - sets a `network` key to a value other than the one the box runs with. The
   task's `network` is the one that its own table, its type and `[defaults]`

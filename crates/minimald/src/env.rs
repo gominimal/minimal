@@ -2595,9 +2595,11 @@ fn installed_builds<'a>(
 /// of the project as it is now, with the task's packages as its top levels.
 /// `held` is the graph the box installs from, `has` the packages of it that
 /// `min add` does not install again, and `installed` the builds in the box's
-/// root filesystem. A package is held when the box has installed the build
-/// that `wanted` names: two graphs name one build when its spec hash is the
-/// same in both.
+/// root filesystem. A package is held when the box has installed the builds
+/// that `wanted` names of it and of each of its runtime dependencies: two
+/// graphs name one build when its spec hash is the same in both. The
+/// box can install a package when `min add` links each of these builds that
+/// is absent.
 fn task_packages(
     held: &Graph,
     has: &HashSet<BuildSpecRef>,
@@ -2609,13 +2611,18 @@ fn task_packages(
         let Some(spec) = wanted.get(bsr) else {
             continue;
         };
-        let build = wanted.spec_hash(bsr);
-        if installed.get(&spec.name) == Some(&build) {
+        let mut absent = installed_builds(
+            wanted,
+            Transitives::for_toplevels(wanted, vec![*bsr], false).keys(),
+        );
+        absent.retain(|name, build| installed.get(name) != Some(build));
+        if absent.is_empty() {
             continue;
         }
-        let can_install = held
-            .by_name(&spec.name)
-            .is_some_and(|ours| !has.contains(ours) && held.spec_hash(ours) == build);
+        let can_install = absent.iter().all(|(name, build)| {
+            held.by_name(name)
+                .is_some_and(|ours| !has.contains(ours) && held.spec_hash(ours) == *build)
+        });
         if can_install {
             packages.missing.push(spec.name.clone());
         } else {
@@ -6749,6 +6756,37 @@ exit $rc
         repo
     }
 
+    /// A project whose upstream is a copy of the fake packages that a test
+    /// can edit: the upstream, its recipe of `uroot`, and the project.
+    fn editable_upstream_repo() -> (TempDir, PathBuf, TempDir) {
+        let upstream = tempdir().unwrap();
+        let pkgs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mctx/testdata/fakepkgs");
+        let recipe = upstream.path().join("packages/uroot/build.ncl");
+        std::fs::create_dir_all(recipe.parent().unwrap()).unwrap();
+        std::fs::copy(
+            pkgs.join("minimal.toml"),
+            upstream.path().join("minimal.toml"),
+        )
+        .unwrap();
+        for file in ["build.ncl", "u-root-core-amd64.tar.zst"] {
+            std::fs::copy(
+                pkgs.join("packages/uroot").join(file),
+                recipe.with_file_name(file),
+            )
+            .unwrap();
+        }
+        let repo = tempdir().unwrap();
+        std::fs::write(
+            repo.path().join("minimal.toml"),
+            format!(
+                "[upstream]\ndir = {:?}\n",
+                upstream.path().to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        (upstream, recipe, repo)
+    }
+
     /// The channel of a live `own_ip` box over a project, with what keeps
     /// the box and the project alive.
     struct InBoxChannel {
@@ -7345,31 +7383,7 @@ exit $rc
     // one the box cannot install.
     #[tokio::test]
     async fn a_task_package_is_held_only_as_the_build_the_project_defines() {
-        let upstream = tempdir().unwrap();
-        let pkgs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mctx/testdata/fakepkgs");
-        let recipe = upstream.path().join("packages/uroot/build.ncl");
-        std::fs::create_dir_all(recipe.parent().unwrap()).unwrap();
-        std::fs::copy(
-            pkgs.join("minimal.toml"),
-            upstream.path().join("minimal.toml"),
-        )
-        .unwrap();
-        for file in ["build.ncl", "u-root-core-amd64.tar.zst"] {
-            std::fs::copy(
-                pkgs.join("packages/uroot").join(file),
-                recipe.with_file_name(file),
-            )
-            .unwrap();
-        }
-        let repo = tempdir().unwrap();
-        std::fs::write(
-            repo.path().join("minimal.toml"),
-            format!(
-                "[upstream]\ndir = {:?}\n",
-                upstream.path().to_str().unwrap()
-            ),
-        )
-        .unwrap();
+        let (_upstream, recipe, repo) = editable_upstream_repo();
         let (_state, _rootfs, _cwd, mut chan, _sender) = setup_channel_in(
             crate::box_actor::WeakBoxHandle::dangling(),
             "web",
@@ -7411,6 +7425,67 @@ exit $rc
         let packages = wanted(&mut chan, redefined);
         assert_eq!(packages.missing, names(&[]));
         assert_eq!(packages.changed, names(&["uroot"]));
+    }
+
+    // A package is the box's only with the builds of its runtime
+    // dependencies that the project now defines. `min add` does not install
+    // a dependency again that the box holds as another build.
+    #[tokio::test]
+    async fn a_task_package_is_held_only_with_its_runtime_dependencies() {
+        let (upstream, recipe, repo) = editable_upstream_repo();
+        let app = upstream.path().join("packages/app/build.ncl");
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::write(
+            &app,
+            "let { BuildSpec, .. } = import \"minimal.ncl\" in\n\
+             let uroot = import \"../uroot/build.ncl\" in\n\
+             { name = \"app\", build_deps = [], runtime_deps = [uroot], cmd = \"\" } | BuildSpec\n",
+        )
+        .unwrap();
+        let (_state, _rootfs, _cwd, mut chan, _sender) = setup_channel_in(
+            crate::box_actor::WeakBoxHandle::dangling(),
+            "web",
+            repo.path(),
+        );
+        let (mut ours, _theirs) = UnixStream::pair().unwrap();
+        let wanted = |chan: &BoxChannel| {
+            let mut graph = chan.graph.clone();
+            graph.top_levels = vec![*graph.by_name("app").unwrap()];
+            task_packages(&chan.graph, &chan.has_packages, &chan.installed, &graph)
+        };
+        let of = |chan: &BoxChannel, name: &str| *chan.graph.by_name(name).unwrap();
+        let app_alone = vec!["app".to_owned()];
+
+        // The box holds the dependency as the project defines it, so
+        // `min add` gives the rest.
+        chan.link_packages(vec![of(&chan, "uroot")], vec![])
+            .await
+            .expect("nothing to link");
+        assert_eq!(wanted(&chan).missing, app_alone);
+        assert_eq!(wanted(&chan).changed, Vec::<String>::new());
+
+        // The project redefines the dependency, and `min patched-pkg` takes
+        // the new graph and links nothing.
+        let text = std::fs::read_to_string(&recipe).unwrap();
+        std::fs::write(&recipe, text.replace("usr/**/*", "bbin/**/*")).unwrap();
+        let (_ctx, redefined, has) = chan.refresh(&mut ours).await.expect("the project reads");
+        (chan.graph, chan.has_packages) = (redefined, has);
+        assert_eq!(wanted(&chan).missing, Vec::<String>::new());
+        assert_eq!(wanted(&chan).changed, app_alone);
+
+        // `min add app` links `app` alone. The dependency is still the
+        // first build.
+        chan.link_packages(vec![of(&chan, "app")], vec![])
+            .await
+            .expect("nothing to link");
+        assert_eq!(wanted(&chan).missing, Vec::<String>::new());
+        assert_eq!(wanted(&chan).changed, app_alone);
+
+        // With the dependency's new build in place the task can run.
+        chan.link_packages(vec![of(&chan, "uroot")], vec![])
+            .await
+            .expect("nothing to link");
+        assert_eq!(wanted(&chan), crate::in_box_task::Packages::default());
     }
 
     // BOX-245: a task whose network is not the box's is refused before

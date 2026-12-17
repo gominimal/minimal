@@ -95,8 +95,8 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<Declared>, Stri
 /// `state_key` are the task's own, and `packages` names each package the task
 /// lists that the box does not hold. The rules, in the order checked:
 ///
-/// - Packages: the box has every package the task lists, as the build the
-///   project now defines.
+/// - Packages: the box has every package the task lists and its runtime
+///   dependencies, as the builds the project now defines.
 /// - Network: the task sets no `network` key, or every key it sets has the
 ///   value the box runs with. `mode` and `egress` are compared with the box's
 ///   record, and an unset `egress` is equal only to a box with no egress

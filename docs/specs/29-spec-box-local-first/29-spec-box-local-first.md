@@ -822,8 +822,9 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald an_in_box_task_with_a_missing_package_is_refused_with_min_add
     verify: cargo nextest run -p minimald a_task_with_a_missing_package_is_refused_with_min_add
     verify: cargo nextest run -p minimald a_task_package_is_held_only_as_the_build_the_project_defines
+    verify: cargo nextest run -p minimald a_task_package_is_held_only_with_its_runtime_dependencies
     verify: cargo nextest run -p minimald a_task_with_a_package_the_project_redefined_is_refused_without_min_add
-    <!-- unwanted; the box has a package when its root filesystem holds the build that the project now defines, and an install counts only once every file of it is in place. The host neither installs nor prompts -->
+    <!-- unwanted; the box has a package when its root filesystem holds the builds that the project now defines of the package and of its runtime dependencies, and an install counts only once every file of it is in place. The host neither installs nor prompts -->
   - IF the `network` that the task's own table, its type chain, `[defaults]` and `[defaults.<type>]` give the task sets a key to a value other than the one the box runs with, or sets any `ingress`, THEN THE SYSTEM SHALL refuse the run with exit 2. The refusal SHALL name the key and the host command that runs the task in a box of its own. The system SHALL read what the box runs with from the box's record and stored spec, never from the box's copy of `minimal.toml`.
     tier:   T0
     verify: cargo nextest run -p minimald an_in_box_task_with_a_stricter_network_is_refused
