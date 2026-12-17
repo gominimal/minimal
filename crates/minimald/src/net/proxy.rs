@@ -906,7 +906,17 @@ fn unreadable_head_reason(reason: &CloseReason) -> &'static str {
         CloseReason::FramingAmbiguous(Ambiguity::DuplicateContentLength) => {
             "the request head has more than one Content-Length value"
         }
-        CloseReason::FramingAmbiguous(_) => "the request body's framing cannot be delimited",
+        CloseReason::FramingAmbiguous(
+            Ambiguity::InvalidContentLength | Ambiguity::TransferCodingNotFinalChunked,
+        ) => "the request body's framing cannot be delimited",
+        // A hop that unfolds the line and one that does not read different headers.
+        CloseReason::FramingAmbiguous(Ambiguity::ObsoleteLineFold) => {
+            "the request head has a header line continued on the next line"
+        }
+        // A later hop that honours the option removes the framing header and reads the body differently.
+        CloseReason::FramingAmbiguous(Ambiguity::ConnectionNamesFramingHeader) => {
+            "the request head's Connection header names Content-Length or Transfer-Encoding"
+        }
         _ => "unparseable request head",
     }
 }
@@ -3304,6 +3314,16 @@ mod tests {
         assert!(
             box_b_received.lock().unwrap().is_empty(),
             "the box must receive nothing of a refused head"
+        );
+        assert_eq!(
+            unreadable_head_reason(&CloseReason::FramingAmbiguous(Ambiguity::ObsoleteLineFold)),
+            "the request head has a header line continued on the next line"
+        );
+        assert_eq!(
+            unreadable_head_reason(&CloseReason::FramingAmbiguous(
+                Ambiguity::ConnectionNamesFramingHeader
+            )),
+            "the request head's Connection header names Content-Length or Transfer-Encoding"
         );
     }
 
