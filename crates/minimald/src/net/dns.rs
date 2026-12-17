@@ -2570,15 +2570,11 @@ pub enum ConnectingOwner {
 ///
 /// A holder in no classifier leaf is put to its PID namespace, because a host
 /// without the classifier places no box in a leaf
-/// ([`crate::box_runtime::host_address_box_in_namespace`]). A holder whose
+/// ([`super::box_in_namespace`]). A holder whose
 /// namespace cannot be read makes the owner unknown.
 #[must_use]
 pub fn connecting_box(peer: SocketAddrV4, local: SocketAddrV4) -> ConnectingOwner {
-    connecting_box_with(
-        peer,
-        local,
-        crate::box_runtime::host_address_box_in_namespace,
-    )
+    connecting_box_with(peer, local, super::box_in_namespace)
 }
 
 /// [`connecting_box`], with the box that runs in a PID namespace named by
@@ -2605,7 +2601,7 @@ pub(crate) fn connecting_box_with(
         // so it counts as unreadable.
         owner_of_holders(holders.into_iter().map(|pid| {
             let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-            let namespaces = crate::box_runtime::pid_namespaces_of(pid);
+            let namespaces = super::pid_namespaces_of(pid);
             if !holds_socket(pid, inode) {
                 return None;
             }
@@ -2624,7 +2620,7 @@ pub(crate) fn connecting_box_with(
 /// not grow with the number of pairs.
 #[must_use]
 pub fn connecting_boxes(pairs: &[(SocketAddrV4, SocketAddrV4)]) -> Vec<ConnectingOwner> {
-    connecting_boxes_with(pairs, crate::box_runtime::host_address_box_in_namespace)
+    connecting_boxes_with(pairs, super::box_in_namespace)
 }
 
 /// [`connecting_boxes`], with the box that runs in a PID namespace named by
@@ -2743,7 +2739,7 @@ fn socket_holders_of(wanted: &BTreeSet<u64>) -> Option<BTreeMap<u32, Holder>> {
                 return None;
             }
             let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
-            let namespaces = crate::box_runtime::pid_namespaces_of(pid);
+            let namespaces = super::pid_namespaces_of(pid);
             let still = held_by(pid);
             Some((
                 pid,
@@ -4097,7 +4093,7 @@ mod tests {
             let own = crate::box_runtime::pid_namespace_of(std::process::id())
                 .expect("this process's namespace is readable");
             assert_eq!(
-                crate::box_runtime::pid_namespaces_of(std::process::id())
+                crate::net::pid_namespaces_of(std::process::id())
                     .expect("this process's namespaces are readable")
                     .first(),
                 Some(&own),

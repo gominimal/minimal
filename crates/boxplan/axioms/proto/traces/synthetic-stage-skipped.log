@@ -1,0 +1,6 @@
+# hand-made, not recorded: the mount stage was read without the network stage before it. Diagnostic only.
+read 1 0
+maps
+read 2 0
+read 4 0
+closed
