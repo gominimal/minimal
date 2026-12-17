@@ -8619,16 +8619,19 @@ allow = ["E2E_P_LIT", "E2E_P_INH"]'
   # the path it names: the host reads what the task wrote. A daemon in a VM
   # does not see this machine's paths, and refuses the create.
   # The directory is this run's own, so the teardown removes only what the
-  # test made; hook_mktemp prints it with no symbolic link on the way.
+  # test made; hook_mktemp prints it with no symbolic link on the way. The
+  # user makes the parent, and the entry names a directory in it that does
+  # not exist yet, which the read-write mapping creates.
   TP_HOST_DIR="$(hook_mktemp /var/tmp/mnl-e2e-p-host.XXXXXX)"
+  tp_host_entry="$TP_HOST_DIR/cache"
   printf '\n[tasks.e2e-p-attachment-host]\nattachments.dir."%s" = "read-write"\nbash = "echo FROM_THE_BOX > %s/mark && echo WROTE"\n' \
-    "$TP_HOST_DIR" "$TP_HOST_DIR" >> "$TP_DIR/minimal.toml"
+    "$tp_host_entry" "$tp_host_entry" >> "$TP_DIR/minimal.toml"
   e2e_policy "[patches]
-allow = [\"$TP_HOST_DIR\"]"
+allow = [\"$tp_host_entry\"]"
   if [ -z "$E2E_VM" ] && [ "$(uname -s)" = Linux ]; then
     tp_expect 0 "WROTE" e2e-p-attachment-host
-    [ "$(cat "$TP_HOST_DIR/mark" 2>/dev/null)" = FROM_THE_BOX ] \
-      || tp_fail "the host did not see the file the task wrote in its approved attachment"
+    [ "$(cat "$tp_host_entry/mark" 2>/dev/null)" = FROM_THE_BOX ] \
+      || tp_fail "the host did not see the file the task wrote in its approved attachment, which the mapping created"
     echo "task run parity e2e-p-attachment-host: an approved attachment outside ~/ mounted OK"
   else
     tp_run "$TP_DIR" e2e-p-attachment-host
@@ -8640,15 +8643,15 @@ allow = [\"$TP_HOST_DIR\"]"
   # A `deny` rule wins over the `allow` that names the same path: the run is
   # refused with exit 3 before the create, on every lane, and writes nothing.
   e2e_policy "[patches]
-allow = [\"$TP_HOST_DIR\"]
-deny = [\"$TP_HOST_DIR\"]"
-  rm -f "$TP_HOST_DIR/mark"
+allow = [\"$tp_host_entry\"]
+deny = [\"$tp_host_entry\"]"
+  rm -f "$tp_host_entry/mark"
   tp_run "$TP_DIR" e2e-p-attachment-host
   # shellcheck disable=SC2016 # the backticks are literal text in the refusal.
   { [ "$tp_rc" = 3 ] && [ -z "$tp_box" ] \
     && grep -qF 'The rule is in `[patches]`' "$WORK/tp.err" \
     && grep -qF "No box was created." "$WORK/tp.err" \
-    && [ ! -e "$TP_HOST_DIR/mark" ]; } \
+    && [ ! -e "$tp_host_entry/mark" ]; } \
     || tp_fail "a task attachment the policy denies was not refused with exit 3 before the create"
   echo "task run parity e2e-p-attachment-host: a denied attachment outside ~/ refused OK"
   e2e_policy
