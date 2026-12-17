@@ -47,8 +47,9 @@ fn warn_port_refusal(
 /// prove does not hang on that constant. `opt_out` is the daemon's deny-all
 /// opt-out (NET-077), threaded from the server config.
 ///
-/// Shared by the box's launcher (the box's own gate) and the builds the box
-/// asks for, so a build runs under the same egress its box does.
+/// Shared by the box's launcher (the box's own gate) and the builds that
+/// follow the box's own rules, so such a build runs under the same egress its
+/// box does. A build with a grant runs under the grant's egress instead.
 pub(crate) fn effective_egress_section(
     policy: &boxes::BoxPolicy,
     network: boxes::NetworkMode,
