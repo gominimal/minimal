@@ -226,7 +226,7 @@ impl DiskBox {
         sub_path!(self.root_path(), "spec.json")
     }
 
-    /// Writes the box's spec beside its record, atomically (tmp + rename). The bytes are stored as
+    /// Writes the box's spec beside its record, atomically (staging file + rename). The bytes are stored as
     /// given.
     ///
     /// # Errors
@@ -238,33 +238,9 @@ impl DiskBox {
         create_owner_only_dir_all(dir)?;
         let dest = self.spec_path();
         let dest = dest.as_utf8_path();
-        let tmp = dir.join("spec.json.tmp");
         // The spec holds every env_vars value as written, so it is owner-only whatever the umask,
         // as the record files are.
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        // A temporary file left by a crash keeps its old mode on open, so
-        // set the mode on the handle too.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::io::Write::write_all(&mut file, spec)?;
-        file.sync_all()?;
-        drop(file);
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp.as_std_path(), dest.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp, dest)?;
-
+        paths::replace::replace_file(dest.as_std_path(), spec, 0o600)?;
         Ok(())
     }
 
@@ -1754,18 +1730,8 @@ impl DiskLoader {
     fn flush_index(&self) -> Result<(), std::io::Error> {
         let sessions_dir = self.minimal_dir.as_utf8_path().join("sessions");
         let index_file = sessions_dir.join("index.json");
-        let tmp_file = sessions_dir.join("index.json.tmp");
-
-        let file = std::fs::File::create(&tmp_file)?;
-        serde_json_lenient::to_writer(&file, &self.index)?;
-        file.sync_all()?;
-        drop(file);
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp_file.as_std_path(), index_file.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp_file, &index_file)?;
-
+        let json = serde_json_lenient::to_vec(&self.index)?;
+        paths::replace::replace_file(index_file.as_std_path(), &json, 0o600)?;
         Ok(())
     }
 
@@ -1775,18 +1741,8 @@ impl DiskLoader {
         let session_dir = self.minimal_dir.as_utf8_path().join("sessions").join(short);
         create_owner_only_dir_all(&session_dir)?;
         let record_file = session_dir.join("record.json");
-        let tmp_file = session_dir.join("record.json.tmp");
-
-        let file = std::fs::File::create(&tmp_file)?;
-        serde_json_lenient::to_writer(&file, &record)?;
-        file.sync_all()?;
-        drop(file);
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp_file.as_std_path(), record_file.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp_file, &record_file)?;
-
+        let json = serde_json_lenient::to_vec(&record)?;
+        paths::replace::replace_file(record_file.as_std_path(), &json, 0o600)?;
         Ok(())
     }
 
@@ -2294,18 +2250,10 @@ impl Loader for DiskLoader {
             .join(&short);
         create_owner_only_dir_all(&session_dir)?;
         let dest = session_dir.join("composition.json");
-        let tmp = session_dir.join("composition.json.tmp");
-
         let wire = crate::wire::request::WireComposition::from(composition);
         let json = serde_json_lenient::to_vec_pretty(&wire)
             .map_err(|e| std::io::Error::other(format!("serializing composition snapshot: {e}")))?;
-        std::fs::write(&tmp, &json)?;
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp.as_std_path(), dest.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp, dest)?;
-
+        paths::replace::replace_file(dest.as_std_path(), &json, 0o600)?;
         Ok(())
     }
 
@@ -2333,15 +2281,7 @@ impl Loader for DiskLoader {
             .join(&short);
         create_owner_only_dir_all(&session_dir)?;
         let dest = session_dir.join("delta-baseline.json");
-        let tmp = session_dir.join("delta-baseline.json.tmp");
-
-        std::fs::write(&tmp, payload)?;
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp.as_std_path(), dest.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp, dest)?;
-
+        paths::replace::replace_file(dest.as_std_path(), payload, 0o600)?;
         Ok(())
     }
 }
@@ -2600,6 +2540,50 @@ mod tests {
             object.spec_path()
         });
         assert_eq!(mode_of(spec_path.as_utf8_path().as_std_path()), 0o600);
+    }
+
+    /// A saved record is the whole new record, and a save that fails leaves the whole old one.
+    #[cfg(unix)]
+    #[test]
+    fn box_record_is_whole_or_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new().unwrap();
+        let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+        let key = loader.create(sample_record()).unwrap();
+        let box_dir = loader.get(&key).unwrap().root_path();
+        let box_dir = box_dir.as_utf8_path().as_std_path();
+        let record_file = box_dir.join("record.json");
+        let read = || -> Record {
+            serde_json_lenient::from_slice(&std::fs::read(&record_file).unwrap()).unwrap()
+        };
+
+        let mut renamed = loader.get(&key).unwrap().record().clone();
+        renamed.name = Some("renamed".to_string());
+        loader.save(&key, &renamed).unwrap();
+        assert_eq!(read(), renamed);
+        assert_eq!(mode_of(&record_file), 0o600);
+        let names: Vec<_> = std::fs::read_dir(box_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["record.json"], "no staging file stays");
+
+        // A directory the daemon cannot write to refuses the save. Root writes
+        // there anyway, so the refusal is checked only where the probe fails.
+        std::fs::set_permissions(box_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let writable = std::fs::write(box_dir.join("probe"), b"").is_ok();
+        let mut again = renamed.clone();
+        again.name = Some("again".to_string());
+        let saved = loader.save(&key, &again);
+        std::fs::set_permissions(box_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !writable {
+            let err = saved.unwrap_err();
+            assert!(
+                err.to_string().contains(record_file.to_str().unwrap()),
+                "the error names the record: {err}"
+            );
+            assert_eq!(read(), renamed);
+        }
     }
 
     /// Under a permissive umask the sessions directory and each box directory are created
