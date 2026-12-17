@@ -1555,9 +1555,14 @@ fn exec_box_program(
         use std::os::fd::AsRawFd as _;
         let report = init_end.as_ref().map(|report| report.as_raw_fd());
         // SAFETY: this child is single-threaded, and the call is async-signal-safe.
-        if let Err(errno) = unsafe { init.fork_under_init(report) } {
-            let e = std::io::Error::from_raw_os_error(errno);
-            exit_child("making the box's init", &e, &exit);
+        match unsafe { init.fork_under_init(report) } {
+            // With no process to run it in, the program runs as the first process, as it does
+            // with no init.
+            Ok(()) | Err(boxinit::Failed::Fork(_)) => {}
+            Err(failed) => {
+                let e = std::io::Error::from_raw_os_error(failed.errno());
+                exit_child("making the box's init", &e, &exit);
+            }
         }
     }
     // Held until the daemon releases the gate. The box is complete (placed, credentialed, sealed,

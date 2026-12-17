@@ -23,4 +23,4 @@ pub mod logic;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Image, Unavailable, image};
+pub use linux::{Failed, Image, Unavailable, image};
