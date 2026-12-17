@@ -23,6 +23,7 @@ shlex.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+boxinit.workspace = true
 hakoniwa.workspace = true
 libc.workspace = true
 nix.workspace = true
