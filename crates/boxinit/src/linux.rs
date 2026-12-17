@@ -1,7 +1,7 @@
 //! The image in memory, and the exec of it.
 
 use std::ffi::CStr;
-use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::sync::OnceLock;
 
 use crate::logic;
@@ -15,11 +15,10 @@ const NAME: &CStr = c"box-init";
 /// What the first process exits with when it cannot become the init.
 const NO_INIT: libc::c_int = 125;
 
-/// The init's image, which this machine was seen to run.
+/// That this machine was seen to run the init's image. A process that
+/// becomes the init runs a copy of the image it makes itself.
 #[derive(Debug)]
-pub struct Image {
-    file: OwnedFd,
-}
+pub struct Image(());
 
 /// The image in a new file in memory that nothing can change, ready for an
 /// exec: the descriptor, close-on-exec, or the step that failed and its
@@ -68,12 +67,6 @@ fn sealed() -> Result<RawFd, (&'static str, libc::c_int)> {
     Ok(fd)
 }
 
-impl AsFd for Image {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.file.as_fd()
-    }
-}
-
 /// The step of [`Image::fork_under_init`] that failed, with its errno.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failed {
@@ -106,13 +99,25 @@ impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the box's init cannot run on this machine: {}: {}",
+            "this machine does not run a program held in memory, which a box needs to start: \
+             {} failed: {}",
             self.what, self.error
-        )
+        )?;
+        if self.error.raw_os_error() == Some(libc::EACCES) {
+            write!(
+                f,
+                ". The kernel setting vm.memfd_noexec forbids it at 2; set it to 0 or 1"
+            )?;
+        }
+        Ok(())
     }
 }
 
-impl std::error::Error for Unavailable {}
+impl std::error::Error for Unavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
 
 /// The image, made once for the process and run once to see that this
 /// machine runs it. A machine that refuses to run a program held in memory
@@ -139,17 +144,28 @@ impl Image {
         })?;
         // SAFETY: `sealed` returned a descriptor nothing else owns.
         let file = unsafe { OwnedFd::from_raw_fd(fd) };
-        let image = Self { file };
-        image.check().map_err(|error| Unavailable {
+        Self::check(&file).map_err(|error| Unavailable {
             what: "running the image",
             error,
         })?;
-        Ok(image)
+        Ok(Self(()))
+    }
+
+    /// A new copy of the image in a file in memory that nothing can change,
+    /// close-on-exec.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's error.
+    pub fn copy(&self) -> std::io::Result<OwnedFd> {
+        let fd = sealed().map_err(|(_, errno)| std::io::Error::from_raw_os_error(errno))?;
+        // SAFETY: `sealed` returned a descriptor nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
     /// Runs the image once, asked only whether it runs.
-    fn check(&self) -> std::io::Result<()> {
-        let path = format!("/proc/self/fd/{}", self.file.as_raw_fd());
+    fn check(file: &OwnedFd) -> std::io::Result<()> {
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         let status = std::process::Command::new(path)
             .arg("check")
             .env_clear()
@@ -170,7 +186,7 @@ impl Image {
     /// return when the exec of the image succeeds. It returns `Err` in this
     /// process when a step failed. After [`Failed::Exec`] the caller must
     /// end the process, and the new one ends itself. After any other, no
-    /// process was made.
+    /// process was made and the signal mask is as it was.
     ///
     /// `report` is where the init writes the signal that ended the program.
     /// The init is given that descriptor and no other: every other one this
@@ -208,7 +224,17 @@ impl Image {
             }
             libc::sigprocmask(libc::SIG_BLOCK, &raw const blocked, &raw mut previous);
         }
-        let image = sealed().map_err(|(_, errno)| Failed::Image(errno))?;
+        // SAFETY: the mask saved above.
+        let unblock = || unsafe {
+            libc::sigprocmask(libc::SIG_SETMASK, &raw const previous, std::ptr::null_mut());
+        };
+        let image = match sealed() {
+            Ok(image) => image,
+            Err((_, errno)) => {
+                unblock();
+                return Err(Failed::Image(errno));
+            }
+        };
         // The new process waits on this pipe for the exec below: the write
         // end closes with it.
         let mut ends = [0; 2];
@@ -217,6 +243,7 @@ impl Image {
             let failed = Failed::Image(errno());
             // SAFETY: closing the descriptor made above.
             unsafe { libc::close(image) };
+            unblock();
             return Err(failed);
         }
         let [waits, closes] = ends;

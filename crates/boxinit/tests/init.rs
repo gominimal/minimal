@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use std::ffi::CString;
-use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::fd::AsRawFd as _;
 use std::time::{Duration, Instant};
 
 use boxinit::logic;
@@ -42,20 +42,24 @@ fn exe(pid: libc::pid_t) -> String {
         .unwrap_or_default()
 }
 
-/// Waits until `pid` runs the image and has its handlers.
+/// Waits until `pid` runs the image, has its handlers and has taken the
+/// mask it was given, which blocks no SIGTERM in these tests.
 fn wait_for_the_init(pid: libc::pid_t) {
     let started = Instant::now();
+    let term = 1 << (libc::SIGTERM - 1);
     loop {
-        let caught = std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .unwrap_or_default()
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("SigCgt:")
-                    .map(|mask| mask.trim().to_owned())
-            })
-            .and_then(|mask| u64::from_str_radix(&mask, 16).ok())
-            .unwrap_or(0);
-        if exe(pid).contains("box-init") && caught & (1 << (libc::SIGTERM - 1)) != 0 {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let mask = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        };
+        let (caught, blocked) = (mask("SigCgt:"), mask("SigBlk:"));
+        if exe(pid).contains("box-init")
+            && caught.is_some_and(|caught| caught & term != 0)
+            && blocked.is_some_and(|blocked| blocked & term == 0)
+        {
             return;
         }
         assert!(
@@ -190,7 +194,10 @@ fn the_program_has_the_mask_its_first_process_had() {
 
 #[test]
 fn a_stop_that_waited_for_the_init_reaches_the_program() {
-    let image = boxinit::image().expect("the image");
+    let image = boxinit::image()
+        .expect("the image")
+        .copy()
+        .expect("a copy of the image");
     let program = CString::new(sleep()).unwrap();
     let seconds = CString::new("30").unwrap();
     let sleep_argv = [program.as_ptr(), seconds.as_ptr(), std::ptr::null()];
@@ -230,7 +237,7 @@ fn a_stop_that_waited_for_the_init_reaches_the_program() {
                 std::ptr::null(),
             ];
             let envp: [*const libc::c_char; 1] = [std::ptr::null()];
-            libc::fexecve(image.as_fd().as_raw_fd(), argv.as_ptr(), envp.as_ptr());
+            libc::fexecve(image.as_raw_fd(), argv.as_ptr(), envp.as_ptr());
             libc::_exit(126);
         }
     }

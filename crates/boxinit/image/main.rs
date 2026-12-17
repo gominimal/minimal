@@ -223,7 +223,9 @@ extern "C" fn forward(signal: i32, info: *const SigInfo, _: *const u8) {
     }
 }
 
-/// The kernel's `sigaction`, which has the restorer on both architectures.
+/// The kernel's `sigaction`. It has the restorer on both architectures:
+/// arm64 defines `SA_RESTORER` for its 32-bit tasks, and the field comes
+/// with the flag.
 #[repr(C)]
 struct Action {
     handler: usize,

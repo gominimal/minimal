@@ -1555,14 +1555,9 @@ fn exec_box_program(
         use std::os::fd::AsRawFd as _;
         let report = init_end.as_ref().map(|report| report.as_raw_fd());
         // SAFETY: this child is single-threaded, and the call is async-signal-safe.
-        match unsafe { init.fork_under_init(report) } {
-            // With no process to run it in, the program runs as the first process, as it does
-            // with no init.
-            Ok(()) | Err(boxinit::Failed::Fork(_)) => {}
-            Err(failed) => {
-                let e = std::io::Error::from_raw_os_error(failed.errno());
-                exit_child("making the box's init", &e, &exit);
-            }
+        if let Err(failed) = unsafe { init.fork_under_init(report) } {
+            let e = std::io::Error::from_raw_os_error(failed.errno());
+            exit_child("making the box's init", &e, &exit);
         }
     }
     // Held until the daemon releases the gate. The box is complete (placed, credentialed, sealed,
@@ -7386,13 +7381,20 @@ int main(int argc, char **argv) {
             .expect("building the probe command");
         command.stdout(hakoniwa::Stdio::MakePipe);
         let mut child = command.spawn().expect("spawning the probe in the box");
-        let mut said = String::new();
-        child
-            .stdout
-            .take()
-            .expect("the probe's stdout")
-            .read_to_string(&mut said)
-            .expect("reading the probe's report");
+        let mut stdout = child.stdout.take().expect("the probe's stdout");
+        let said = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || {
+                let mut said = String::new();
+                stdout
+                    .read_to_string(&mut said)
+                    .expect("reading the probe's report");
+                said
+            }),
+        )
+        .await
+        .expect("the probe reports within 30s")
+        .expect("joining the reader");
         let status = child.wait().expect("waiting for the box");
 
         let report: std::collections::BTreeMap<&str, &str> = said
