@@ -5,7 +5,8 @@
 # `gh` is stubbed by prepending a temp dir to PATH. The stub answers the open
 # pull request query from $STUB_OPEN, each runs query from
 # $STUB_DIR/runs-<status>.json, and each cancel from $STUB_ENDED and
-# $STUB_DENIED. It fails each runs query whose status is in $STUB_FAIL_RUNS, and
+# $STUB_DENIED. A run in $STUB_STUCK reports in_progress and any other run
+# reports completed. It fails each runs query whose status is in $STUB_FAIL_RUNS, and
 # logs every call to $STUB_DIR/calls. Run directly or via `just test-shell`.
 
 set -euo pipefail
@@ -42,6 +43,11 @@ case "$args" in
     case " $STUB_DENIED " in *" $id "*) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;; esac
     echo '{}'
     ;;
+*"/actions/runs/"*)
+    id="${args##*/actions/runs/}"
+    id="${id%% *}"
+    case " $STUB_STUCK " in *" $id "*) echo in_progress ;; *) echo completed ;; esac
+    ;;
 *)
     echo "unexpected gh call: $args" >&2
     exit 99
@@ -58,7 +64,7 @@ bad() { fail=$((fail + 1)); printf 'FAIL - %s\n' "$*"; }
 # run_case — a fresh stub directory, with no open pull request and no runs.
 fresh() {
     STUB_DIR="$(mktemp -d "$root/case.XXXXXX")"
-    export STUB_DIR STUB_OPEN='[]' STUB_ENDED='' STUB_DENIED='' STUB_FAIL_RUNS=''
+    export STUB_DIR STUB_OPEN='[]' STUB_ENDED='' STUB_DENIED='' STUB_STUCK='' STUB_FAIL_RUNS=''
 }
 
 # run <args...> — run the script, keeping its output and exit status.
@@ -127,6 +133,28 @@ if [ "$status" -eq 1 ] && [ "$(cancels)" -eq 2 ] && [[ "$output" == *"Could not 
     ok "a refused cancel exits 1 after trying every run"
 else
     bad "refused cancel: status=$status cancels=$(cancels) output=$output"
+fi
+
+# 4b. A 409 on a run that is still unfinished is a failure.
+fresh
+printf '{"workflow_runs":[%s,%s]}\n' \
+    "$(run_json 43 'CI (macOS)' acme/app)" "$(run_json 44 CI acme/app)" >"$STUB_DIR/runs-queued.json"
+STUB_ENDED='43'
+STUB_STUCK='43'
+run acme/app acme/app fix/thing
+if [ "$status" -eq 1 ] && [ "$(cancels)" -eq 2 ] && [[ "$output" == *"Could not cancel run 43"* ]]; then
+    ok "a 409 on an unfinished run exits 1 after trying every run"
+else
+    bad "stuck run: status=$status cancels=$(cancels) output=$output"
+fi
+
+# 4c. A deleted head repository cancels nothing and says so.
+fresh
+run acme/app "" fix/thing
+if [ "$status" -eq 0 ] && [ ! -e "$STUB_DIR/calls" ] && [[ "$output" == *"was deleted"* ]]; then
+    ok "an empty head repository exits 0 without querying"
+else
+    bad "deleted head repo: status=$status output=$output"
 fi
 
 # 5. No unfinished runs.

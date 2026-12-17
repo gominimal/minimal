@@ -9,12 +9,17 @@
 # same pull request replaces it. A run that started before the pull request
 # closed keeps its runner until it ends. This cancels those runs.
 #
+# A pull request whose head repository was deleted has no head repository name.
+# Its runs are left to finish and the script exits 0. Only same-repository
+# branches use the self-hosted runners, so those runs hold up no queue.
+#
 # A run whose head comes from another repository with the same branch name is
 # left alone. Nothing is cancelled while another open pull request has the
 # same head, because that pull request's runs carry the same branch.
 #
 # Exits 0 when every matching run was cancelled or had already ended, 1 when a
-# query or a cancel request failed, and 2 on a usage error.
+# query or a cancel request failed, or a run that refused to cancel is not
+# completed, and 2 on a usage error.
 
 set -euo pipefail
 
@@ -25,6 +30,11 @@ fi
 repo=$1
 head_repo=$2
 head_ref=$3
+
+if [ -z "$head_repo" ]; then
+    echo "The head repository of $head_ref was deleted. Its runs are left to finish."
+    exit 0
+fi
 
 open="$(gh api -X GET "repos/$repo/pulls" -f state=open -f "head=${head_repo%%/*}:$head_ref" | jq length)"
 if [ "$open" -gt 0 ]; then
@@ -61,7 +71,8 @@ failed=0
 while IFS=$'\t' read -r id name; do
     if out="$(gh api -X POST "repos/$repo/actions/runs/$id/cancel" 2>&1)"; then
         echo "Cancelled run $id ($name)."
-    elif printf '%s' "$out" | grep -q 'HTTP 409'; then
+    elif printf '%s' "$out" | grep -q 'HTTP 409' &&
+        [ "$(gh api -X GET "repos/$repo/actions/runs/$id" --jq .status 2>/dev/null)" = completed ]; then
         echo "Run $id ($name) had already ended."
     else
         echo "Could not cancel run $id ($name): $out" >&2
