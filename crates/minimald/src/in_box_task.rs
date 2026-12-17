@@ -61,31 +61,15 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<Declared>, Stri
     let Some(entry) = entries.iter().find(is_task) else {
         return Ok(None);
     };
-    let text = std::str::from_utf8(file).map_err(|e| e.to_string())?;
-    let doc: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
-    let types = mfile::box_types::BoxTypes::from_file(&doc).map_err(|e| e.to_string())?;
-    let resolved = types.resolve_entry(entry).map_err(|e| e.to_string())?;
-    let defaults = doc
-        .get("defaults")
-        .and_then(toml::Value::as_table)
-        .cloned()
-        .unwrap_or_default();
-    let project_types = types.project().keys().cloned().collect();
-    let type_chain: Vec<String> = resolved
-        .defaults
+    let layers = mfile::expand::entry_layers(Some(file), entry, &[]).map_err(|e| e.to_string())?;
+    let type_chain: Vec<String> = layers
+        .type_defaults
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
-    let layers = mfile::expand::Layers {
-        type_defaults: resolved.defaults,
-        type_constraints: resolved.constraints,
-        ..mfile::expand::Layers::default()
-    }
-    .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
     let expansion = mfile::expand::expand(entry, &layers).map_err(|e| e.to_string())?;
     let timeout = mfile::spec::BoxSpec::from_entry(
         mfile::spec::EntrySource {
-            root: resolved.root,
             entry: name,
             settings: mfile::spec::EntrySettings::Expanded {
                 spec: &expansion.spec,
@@ -93,7 +77,7 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<Declared>, Stri
                 type_chain: &type_chain,
             },
             run: Some(Vec::new()),
-            terminal: false,
+            ..mfile::spec::EntrySource::default()
         },
         mfile::spec::SpecFlags::default(),
     )
