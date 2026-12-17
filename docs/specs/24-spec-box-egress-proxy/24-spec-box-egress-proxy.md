@@ -5,7 +5,7 @@ owner: norrietaylor
 epic: gominimal/inbox#625
 arch: https://github.com/gominimal/arch/blob/5c1201517ba07347344fb9725efb06ee39d5c03e/specs/authn-authz/gatehouse-spec.md
 arch_sha: "5c1201517ba07347344fb9725efb06ee39d5c03e"
-updated: 2026-12-10
+updated: 2026-12-16
 ---
 
 # BEP — Local Box Egress Proxy — sealed GitHub credentials and host-store secrets without Gatehouse
@@ -1370,9 +1370,10 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p client-config credential_decision_deny_then_ask_then_allow
   <!-- ubiquitous; the architecture's Deciding a credential, with the user's table replaced by the Cedar policy of spec 32. There a plain `forbid` is a deny, a `forbid` with `@effect("ask")` is an ask and a `permit` is an allow. A plain `forbid` beats an ask rule, an ask rule beats an ignore rule, and an ignore rule beats a `permit` (UPOL-183). In the organization's table the rules that speak are the rule for this project and any rule that names no project -->
-  - THE SYSTEM SHALL match a rule to a credential exactly, at the breadth that the box would hold, so that an approval of a narrowed credential does not cover a wider one.
+  - THE SYSTEM SHALL match a rule to a credential exactly, at the breadth that the box would hold, so that an approval of a narrowed credential does not cover a wider one, and to treat GitHub scopes that give the same token as the same credential, whatever their spelling.
     tier:   T0
     verify: cargo nextest run -p client-config credential_rule_matches_exact_breadth
+    verify: cargo nextest run -p client-config credential_deny_holds_for_every_spelling_of_one_github_token
     <!-- ubiquitous; gominimal/arch#209. An un-narrowed GitHub grant is a different credential from a narrowed one, as the scopes and mode differ. A wider scope is a new question. This matters when an entry sets its own `[secrets]` and an inherited `uses = ["github"]` derives the un-narrowed grant (BOX-242). In spec 32 the two have different `BoxCredential` ids (UPOL-188) -->
   - WHERE the user's policy gives a credential the outcome Ignored THE SYSTEM SHALL leave the credential out, unless the organization's table denies it. An `ask` of the organization's table does not change an Ignored outcome, but it holds against an `allow` of the user's policy.
     tier:   T0

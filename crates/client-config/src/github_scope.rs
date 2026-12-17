@@ -57,6 +57,14 @@ impl Access {
             Self::Write => "write",
         }
     }
+
+    /// The word a scope writes for this access: `ro` or `rw`.
+    fn as_scope(self) -> &'static str {
+        match self {
+            Self::Read => "ro",
+            Self::Write => "rw",
+        }
+    }
 }
 
 /// One `github:repo:<owner>/<name>:<permission>:<ro|rw>` scope.
@@ -218,17 +226,13 @@ pub fn parse_repo_scope(scope: &str) -> Result<RepoScope, ScopeError> {
         });
     };
     if !offered.contains(&access) {
-        let short = |access: Access| match access {
-            Access::Read => "ro",
-            Access::Write => "rw",
-        };
         return Err(ScopeError::AccessNotOffered {
             scope: scope.to_owned(),
             permission: permission.to_owned(),
             written: written.to_owned(),
             offered: offered
                 .iter()
-                .map(|a| short(*a))
+                .map(|a| a.as_scope())
                 .collect::<Vec<_>>()
                 .join(", "),
         });
@@ -294,6 +298,43 @@ pub fn narrowing(scopes: &[String]) -> Result<Option<Narrowing>, ScopeError> {
         repositories,
         permissions,
     }))
+}
+
+/// `scopes` in the one spelling that every grant of the same token shares, sorted, each once.
+///
+/// The whole sign-in is [`USER_TOKEN`]. A narrowing is one lowercase repository scope for each
+/// permission of the token on each of its repositories. Scopes that [`narrowing`] refuses, and
+/// scopes that do not start with `github:`, stay as written.
+#[must_use]
+pub fn canonical(scopes: &[String]) -> Vec<String> {
+    let github = |scope: &&String| scope.starts_with("github:");
+    let mut canonical = match narrowing(scopes) {
+        Ok(narrowing) if scopes.iter().any(|scope| github(&scope)) => {
+            let mut list: Vec<String> = scopes.iter().filter(|s| !github(s)).cloned().collect();
+            match narrowing {
+                None => list.push(USER_TOKEN.to_owned()),
+                Some(Narrowing {
+                    owner,
+                    repositories,
+                    permissions,
+                }) => {
+                    for repository in &repositories {
+                        for (permission, access) in &permissions {
+                            let access = access.as_scope();
+                            list.push(format!(
+                                "{REPO_PREFIX}{owner}/{repository}:{permission}:{access}"
+                            ));
+                        }
+                    }
+                }
+            }
+            list
+        }
+        _ => scopes.to_vec(),
+    };
+    canonical.sort_unstable();
+    canonical.dedup();
+    canonical
 }
 
 #[cfg(test)]
@@ -409,13 +450,51 @@ mod tests {
     }
 
     #[test]
+    fn scopes_of_one_token_have_one_canonical_spelling() {
+        let app_write = [
+            "github:repo:acme/app:contents:rw",
+            "github:repo:acme/app:metadata:ro",
+        ];
+        for spelling in [
+            &["github:repo:acme/app:contents:rw"][..],
+            &["github:repo:Acme/App:contents:rw"],
+            &[
+                "github:repo:acme/app:contents:rw",
+                "github:repo:acme/app:contents:ro",
+            ],
+            &app_write,
+        ] {
+            assert_eq!(canonical(&scopes(spelling)), app_write, "{spelling:?}");
+        }
+        // The list names everything the token carries on each repository.
+        assert_eq!(
+            canonical(&scopes(&[
+                "github:repo:acme/site:workflows:rw",
+                "github:repo:acme/app:contents:ro",
+            ])),
+            [
+                "github:repo:acme/app:contents:ro",
+                "github:repo:acme/app:metadata:ro",
+                "github:repo:acme/app:workflows:rw",
+                "github:repo:acme/site:contents:ro",
+                "github:repo:acme/site:metadata:ro",
+                "github:repo:acme/site:workflows:rw",
+            ]
+        );
+        assert_eq!(canonical(&scopes(&[REPO_FULL])), [USER_TOKEN]);
+        // Refused scopes and other scopes stay as written.
+        assert_eq!(
+            canonical(&scopes(&["github:repo:Acme", "svc:read", "svc:read"])),
+            ["github:repo:Acme", "svc:read"]
+        );
+        assert_eq!(canonical(&scopes(&["svc:read"])), ["svc:read"]);
+    }
+
+    #[test]
     fn every_app_permission_parses_at_each_access_it_offers() {
         for (permission, offered) in APP_PERMISSIONS {
             for access in *offered {
-                let written = match access {
-                    Access::Read => "ro",
-                    Access::Write => "rw",
-                };
+                let written = access.as_scope();
                 let scope = format!("github:repo:acme/app:{permission}:{written}");
                 assert_eq!(parse_repo_scope(&scope).unwrap().access, *access);
             }
