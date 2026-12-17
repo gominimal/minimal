@@ -11,12 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-// The `[patches]` gate every `mip` context runs a named task's patches
-// through (inbox#1128).
-mod patch_gate;
+mod attachment_gate;
 
-// `cmd_pkg` owns the `mip package` subcommand table and dispatches into the
-// `cmd_pkg_*` modules below.
 mod cmd_pkg;
 mod cmd_pkg_build_plan;
 mod cmd_pkg_dep;
@@ -171,14 +167,11 @@ pub(crate) fn enforce_science_mode() -> Result<(), Error> {
 
 /// The config every `mip` command starts from, before the global flags.
 ///
-/// A task `mip` runs by name, from `mip run <task>` or from a nested
-/// `run <task>` a sandbox sends back over its channel, has its patches judged
-/// against the user's `user_policy.toml` (inbox#1128). `mip` runs on the
-/// user's own host, where that file is the user's, so the policy is on for
-/// every context `mip` builds, the `--task-spec` lane's included.
+/// `mip` runs on the user's own host, where `user_policy.toml` is the user's, so a named task's
+/// attachments are judged against it in every context, including the `--task-spec` path.
 fn base_config() -> ConfigBuilder {
-    ConfigBuilder::new().with_task_patch_policy(mctx::TaskPatchPolicy::Gated(Arc::new(
-        patch_gate::UserPolicyGate::user(),
+    ConfigBuilder::new().with_task_attachment_policy(mctx::TaskAttachmentPolicy::Gated(Arc::new(
+        attachment_gate::UserPolicyGate::user(),
     )))
 }
 
@@ -218,9 +211,6 @@ async fn run_cli(cli: Cli) -> Result<(), Error> {
         global_args,
     } = cli;
 
-    // One operation tree for this CLI invocation, rendered to stderr. Threaded
-    // into the Context so all operations attach to it (replacing the former
-    // process-global root).
     let ot_root = ot::OpTracker::new_root();
     ot::render_to_stderr(ot_root.clone());
 
@@ -287,14 +277,12 @@ async fn run_cli(cli: Cli) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    /// Every context `mip` builds judges a named task's patches against the
-    /// user's policy (inbox#1128). Without this the gate `mip run` and the
-    /// nested-run channel share is off.
+    /// Every context `mip` builds gates a named task's attachments on the user's policy.
     #[test]
-    fn mip_contexts_gate_task_patches_on_the_user_policy() {
+    fn mip_contexts_gate_task_attachments_on_the_user_policy() {
         let config = base_config().with_no_fetch(true).build().unwrap();
-        let mctx::TaskPatchPolicy::Gated(gate) = config.task_patch_policy() else {
-            panic!("mip's contexts run task patches ungated");
+        let mctx::TaskAttachmentPolicy::Gated(gate) = config.task_attachment_policy() else {
+            panic!("mip's contexts run task attachments ungated");
         };
         // the user's own policy file, not a fixed one
         assert_eq!(format!("{gate:?}"), "UserPolicyGate { policy_file: None }");

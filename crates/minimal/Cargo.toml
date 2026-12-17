@@ -57,7 +57,8 @@ hickory-proto.workspace = true
 # `signal`: `min net forward` dies of the SIGTERM it caught (cmd::die_of).
 # `ioctl`: the default-provider probe asks /dev/kvm for its API version.
 # `poll`: a failed run asks whether the reader of its stdout went away.
-nix = { workspace = true, features = ["signal", "ioctl", "poll"] }
+# `process`: the `sg` that starts the VM host daemon gets its own session.
+nix = { workspace = true, features = ["signal", "ioctl", "poll", "process"] }
 mctx.workspace = true
 mfile.workspace = true
 minimal-client.workspace = true

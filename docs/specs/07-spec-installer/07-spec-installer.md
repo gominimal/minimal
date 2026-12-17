@@ -933,7 +933,7 @@ keeps CI logs and any future output parsing clean, and the one thing here
 worth a regression test.
 
 The closing card's status marks follow the CLI's output rules
-(`docs/reference/cli-output.md`, rule 7). A mark prints only when stderr is a
+(`docs/internal/cli-output.md`, rule 7). A mark prints only when stderr is a
 terminal and the glyph axis is on. The marks are a green `✓`, a red `✗` and a
 yellow `!`. The colour of a mark needs the attribute axis too. So `NO_COLOR`
 and `TERM=dumb` keep the mark and drop the colour. A piped or redirected card

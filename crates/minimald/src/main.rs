@@ -145,7 +145,7 @@ enum Command {
     Completions(CompletionsArgs),
     /// Runs the minimald server in the foreground.
     Run(ListenArgs),
-    /// Internal: join a session's namespaces and run a program there.
+    /// Internal: join a box's namespaces and run a program there.
     ///
     /// Not a supported command line — this is the daemon re-execing itself to
     /// power launching a process in existing namespaces.
@@ -376,6 +376,15 @@ fn guest_ready_span() -> tracing::Span {
         );
     }
     span
+}
+
+/// Sets `path` to `mode`, whatever the umask gave it. The daemon's socket
+/// takes every command its user may run, and an un-enrolled host has no other
+/// check on who connects, so the socket and the directory that holds it
+/// must admit their owner alone.
+fn restrict_to_owner(path: impl AsRef<std::path::Path>, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 /// Open (creating if absent) a lock file; only its fd matters, for flock.
@@ -920,7 +929,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     // traffic is decided as the daemon's (NET-080), never classed with a
     // box's, and so the daemon sits in a *sibling* of every box leaf — never
     // above them, where a controller it enabled could make the box leaves
-    // domain invalid (spike finding F). Each box then joins its own leaf in
+    // domain invalid. Each box then joins its own leaf in
     // the sandbox's pre-exec closure and unshares its cgroup namespace onto
     // it, which is what keeps a box out of every other leaf on the tree (see
     // `sandbox::classifier`).
@@ -960,9 +969,9 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     }
 
     // NET-079: the empty leaves a daemon death left behind are swept here, at
-    // the next start, so a leaf named by a session's id is never mistaken for
+    // the next start, so a leaf named by a box's id is never mistaken for
     // a leftover its next launch could take: a fresh launch finding one
-    // reports the collision. A leaf that still holds a session refuses its
+    // reports the collision. A leaf that still holds a box refuses its
     // own removal and stays, which is the emptiness the sweep tests by.
     match sandbox::classifier::sweep_box_leaves(tree_root) {
         Ok(swept) if swept.is_empty() => {}
@@ -1051,7 +1060,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     //
     // R2.4/R2.5: a mount failure is loud and terminal — emit MOUNT_FAILED
     // instead of READY and park. No code path substitutes the /run/minimal
-    // tmpfs: session state is user data with no host copy, so a silent fallback
+    // tmpfs: box state is user data with no host copy, so a silent fallback
     // would serve a ghost READY over a VM that quietly loses everything on stop.
     let mut state_volume_mounted = false;
     if let Some(dev) = cli.listen_args().unwrap().mk_mount_state_volume.clone() {
@@ -1174,6 +1183,14 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         && e.kind() != std::io::ErrorKind::AlreadyExists
     {
         return Err(MainError::IO(e, "creating provider dir"));
+    }
+    // A guest daemon is the only user of its VM, and its state volume is
+    // mounted for it, so only a native daemon restricts its directory. The
+    // minimal dir above it can be one the user names and shares, so its
+    // mode stays as it is.
+    if !minimald::guest::is_microvm_daemon() {
+        restrict_to_owner(cli.client_instance_dir(), 0o700)
+            .map_err(|e| MainError::IO(e, "restricting the provider dir to its owner"))?;
     }
 
     // Single-instance guard, held for the daemon's lifetime (the kernel
@@ -1320,7 +1337,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         known_hosts.as_utf8_path(),
     )?;
 
-    // Preflight: every session sandbox starts by unsharing an unprivileged
+    // Preflight: every box sandbox starts by unsharing an unprivileged
     // user namespace, forked from this process with no exec in between — so
     // this process's own privileges and AppArmor label are what the kernel
     // will check. On a restricted host (stock Ubuntu 24.04+ with an
@@ -1387,6 +1404,8 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         }
         let listener = UnixListener::bind(cli.listen_on())
             .map_err(|e| MainError::IO(e, "listening to socket"))?;
+        restrict_to_owner(cli.listen_on(), 0o600)
+            .map_err(|e| MainError::IO(e, "restricting the socket to its owner"))?;
 
         tracing::info!("Started listening on {}", cli.listen_on());
         request_daemon_placement(tree_root).await;
@@ -1430,7 +1449,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
 
         // Widen the receive window before anything connects: `__vsock_create`
         // copies `buffer_size` from the listening socket onto every socket it
-        // accepts, so this one call covers every session. Best effort — a
+        // accepts, so this one call covers every box. Best effort — a
         // daemon with the default window is the old, buggy behaviour, not a
         // reason to refuse to boot.
         match set_vsock_rx_window(&listener, VSOCK_RX_WINDOW_BYTES) {
@@ -1709,6 +1728,25 @@ fn is_minimal_microvm() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_socket_and_its_directory_admit_their_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let host_dir = dir.path().join("host");
+        std::fs::create_dir(&host_dir).unwrap();
+        std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let sock = host_dir.join("ssh.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        restrict_to_owner(&host_dir, 0o700).unwrap();
+        restrict_to_owner(&sock, 0o600).unwrap();
+
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&host_dir), 0o700);
+        assert_eq!(mode(&sock), 0o600);
+    }
 
     /// Builds a `Cli` for a native (UDS) daemon with deterministic state and
     /// cache overrides, so path-derived assertions do not depend on the

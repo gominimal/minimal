@@ -110,7 +110,7 @@ sandbox consists of namespaces, mounts and cgroups. The mounts give the box a
 file system of its own. It holds the box's packages and their runtime
 dependencies. Every box holds a copy of the project files, at
 `/workbench`. By default the box holds nothing from above the project root. A
-[loadout](../how-to/loadouts.md) `patches` entry can copy a host file from
+[loadout](../how-to/loadouts.md) `attachments` entry can copy a host file from
 outside the project into the box, after you approve it in your
 [user policy](../reference/user-policy.md).
 

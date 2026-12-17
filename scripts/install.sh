@@ -118,7 +118,7 @@ die() { end_row; printf 'install: %s\n' "$*" >&2; exit 1; }
 #           Independent of attr: UTF-8 in a redirected log is still fine.
 #
 # The closing card's status marks follow the CLI's output rules
-# (docs/reference/cli-output.md, rule 7): a green ✓, a red ✗ or a yellow !
+# (docs/internal/cli-output.md, rule 7): a green ✓, a red ✗ or a yellow !
 # on a terminal, and the same words with no mark when stderr is a pipe or a
 # file. A mark needs a terminal on stderr and the glyph axis. Its colour
 # needs attr as well, so NO_COLOR and TERM=dumb keep the mark and drop the

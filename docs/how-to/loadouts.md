@@ -1,5 +1,5 @@
 ---
-description: Add your own tools, variables, file patches, hooks and network access to a box with a loadout. Create one, apply it, make it a default and approve the variables and file patches that a project asks for.
+description: Add your own tools, variables, file attachments, hooks and network access to a box with a loadout. Create one, apply it, make it a default and approve the variables and file attachments that a project asks for.
 ---
 
 # Loadouts
@@ -39,7 +39,7 @@ mkdir -p ~/.config/minimal/loadouts
 description = "helix and zellij with my dotfiles"
 packages = ["helix", "zellij"]
 
-patches = [
+attachments = [
     { dest = ".config/helix/config.toml", source = "~/dotfiles/helix/config.toml" },
     { dest = ".config/zellij/", source = "~/dotfiles/zellij/**/*.kdl" },
 ]
@@ -55,7 +55,7 @@ on_activate = { type = "inline", value = "hx --grammar fetch >/dev/null 2>&1 || 
 The example uses four kinds of settings:
 
 - `packages` lists tools that the box gets beside the project's packages.
-- `patches` copies files from the host into the box. `source` is a
+- `attachments` copies files from the host into the box. `source` is a
   path or a glob on the host, and `dest` is a path under the home directory
   of the box user. `min` skips a `source` that does not exist.
 - `[env_vars]` sets variables. `{ inherit = true }` copies the value from
@@ -110,12 +110,12 @@ writes a `default` loadout there with common Linux tools and the `github`
 service. To stop that, set `write_default = false` under `[loadouts]` in
 `config.toml`. Without a loadout named `default`, `min` applies no loadout.
 
-## Approve variables and file patches
+## Approve variables and file attachments
 
 Your [user policy](../guide/glossary.md#user-policy) is the file
 `~/.config/minimal/user_policy.toml`. `min` checks every variable and every
-file patch of a box against it before it creates the box. The policy
-matches a variable by its name and a file patch by the host paths that it
+file attachment of a box against it before it creates the box. The policy
+matches a variable by its name and a file attachment by the host paths that it
 reads.
 
 ```toml
@@ -135,9 +135,9 @@ ignore = ["**/.DS_Store"]
 2. `ignore` drops the variable or the file, and the box starts without it.
 3. `allow` lets it into the box.
 
-A variable or a file patch from your own loadout needs no `allow` rule,
+A variable or a file attachment from your own loadout needs no `allow` rule,
 because you wrote it. `deny` and `ignore` still apply to it. A variable or a
-file patch from the project needs an `allow` rule. When no rule matches it,
+file attachment from the project needs an `allow` rule. When no rule matches it,
 `min` asks you at the terminal. The prompt has six choices:
 
 | Choice | What it does |
@@ -226,7 +226,7 @@ min loadout ls
 
 The command prints one row for each loadout. The `NAME` and `DESCRIPTION`
 columns identify it. The `CONTRIBUTES` column counts its packages, variables
-and file patches, such as `2 pkg / 1 var / 2 patch`.
+and file attachments, such as `2 pkg / 1 var / 2 attachment`.
 
 A leading `*` marks a loadout that `default_loadouts` names. A loadout that
 fails to load stays out of the table. Its error goes to stderr, and the

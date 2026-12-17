@@ -1,27 +1,17 @@
-//! `minvmd config` / `status --json` CLI end-to-end tests (#747, R2.3–R2.5,
-//! R1.3).
-//!
-//! These drive the real `minvmd` binary against an isolated `XDG_STATE_HOME` and
-//! need no VM, so — unlike the boot harness — they are neither `#[ignore]`d nor
-//! `MINVMD_E2E`-gated and run on every lane. They prove the config surface and
-//! the `status --json` schema through the actual CLI, including that a persisted
-//! value is what the boot path's `effective_ram_mib()` would read (surfaced as
-//! `ram_mib_source: "config"` by `config show`).
+//! Drives the real `minvmd` binary's `config` and `status --json` commands against an isolated
+//! `XDG_STATE_HOME`. They need no VM and run on every lane.
 
 use std::process::Command;
 
-/// The minvmd binary under test: `MINVMD_BIN` when set (CI's split build/test
-/// runners), else the compile-time cargo-built path.
+/// `MINVMD_BIN` when set, for CI's split build and test runners.
 fn minvmd_bin() -> std::ffi::OsString {
     std::env::var_os("MINVMD_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_minvmd").into())
 }
 
-/// Run `minvmd <args>` with an isolated state dir; returns (success, stdout, stderr).
 fn run(state_home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
     let out = Command::new(minvmd_bin())
         .args(args)
         .env("XDG_STATE_HOME", state_home)
-        // Ensure no ambient override leaks into the effective-value resolution.
         .env_remove("MINVMD_VM_RAM_MIB")
         .env_remove("MINVMD_VM_VCPUS")
         .output()
@@ -53,17 +43,15 @@ fn set_then_show_reports_persisted_value_and_source() {
         v["ram_mib_source"], "config",
         "a persisted value's source is config"
     );
-    // vcpus was not set, so it falls back to the default.
     assert_eq!(v["vcpus_source"], "default");
 }
 
 #[test]
 fn set_merges_without_clobbering_the_other_field() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    // Values valid on any runner: 3072 MiB is off the arch defaults (2048/4096)
-    // and MMIO-hole-safe; 1 vcpu is below the host-derived ceiling on even a
-    // 2-core CI runner yet differs from the DEFAULT_VM_VCPUS (2) floor, so both
-    // assertions distinguish a persisted value from a fallback default.
+    // 3072 MiB is off the arch defaults (2048/4096) and below the x86_64 MMIO hole. 1 vcpu is
+    // below the ceiling on a 2-core runner yet differs from `DEFAULT_VM_VCPUS` (2), so both
+    // distinguish a persisted value from a default.
     let (ok, _o, err) = run(tmp.path(), &["config", "set", "--ram", "3072MB"]);
     assert!(ok, "first `config set --ram` must succeed; stderr: {err}");
     let (ok, _o, err) = run(tmp.path(), &["config", "set", "--vcpus", "1"]);
@@ -146,7 +134,7 @@ fn show_prints_ram_in_gb() {
 #[test]
 fn status_json_schema_when_stopped() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    // No daemon running → status exits 1 (stopped) but still prints JSON.
+    // With no daemon running, status exits 1 but still prints JSON.
     let (_ok, out, _err) = run(tmp.path(), &["status", "--json"]);
     let v: serde_json_lenient::Value =
         serde_json_lenient::from_str(out.trim()).expect("valid JSON");
