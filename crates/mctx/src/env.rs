@@ -471,7 +471,8 @@ impl EnvChannel<'_> {
                 },
                 ..sandbox::RunOptions::default()
             };
-            let (mut stdout_writer, mut stderr_writer) = StreamWriter::pair_tagged(stream, note_tag);
+            let (mut stdout_writer, mut stderr_writer) =
+                StreamWriter::pair_tagged(stream, note_tag);
             let ran = env
                 .run_with_options(
                     invocations,
@@ -529,7 +530,13 @@ impl sandbox::Channel for EnvChannel<'_> {
 impl EnvChannel<'_> {
     /// Answers one request line. `raw` is the line as the box sent it, when
     /// `line` is its lossy decode.
-    fn handle_raw(&mut self, stream: &mut UnixStream, line: &str, raw: Option<&[u8]>, rootfs: &Path) {
+    fn handle_raw(
+        &mut self,
+        stream: &mut UnixStream,
+        line: &str,
+        raw: Option<&[u8]>,
+        rootfs: &Path,
+    ) {
         // handle, eg: echo 'add-ephemeral%mermaid-ascii' | socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock
 
         let (command, data) = match commands::parse(line, BoxKind::Task) {
@@ -1831,7 +1838,12 @@ fn parse_run_args(
             declared.parse_argv_named(&format!("min task run {task_name}"), argv.iter())
         }
     }
-    .map_err(|e| format!("{}", e.render().ansi()).lines().map(str::to_string).collect())
+    .map_err(|e| {
+        format!("{}", e.render().ansi())
+            .lines()
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 /// An [`tokio::io::AsyncWrite`] implementation that writes complete lines
@@ -3649,9 +3661,9 @@ mod tests {
         }
     }
 
-    /// A nested `min task run` whose connection fails says so and exits
-    /// non-zero. The daemon sends no end line for a run, so socat's own
-    /// status is the only sign. A run that ends well prints nothing extra.
+    /// A nested `min task run` whose connection fails before the `exit:`
+    /// line says so and exits 125, as in a session box. A run that ends with
+    /// its `exit:` line prints nothing extra.
     #[test]
     fn min_helper_run_reports_a_failed_connection() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3671,12 +3683,12 @@ mod tests {
         for (stand_in, want_code, want_stdout, want_stderr) in [
             (
                 "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n",
-                1,
+                125,
                 "",
-                "No such file or directory",
+                "error: the connection closed before the task reported its exit status",
             ),
             (
-                "#!/bin/sh\nIFS= read -r line\necho 'msg:task output'\n",
+                "#!/bin/sh\nIFS= read -r line\necho 'msg:task output'\necho 'exit:0'\n",
                 0,
                 "task output\n",
                 "",

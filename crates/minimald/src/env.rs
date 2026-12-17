@@ -40,9 +40,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives};
 use mctx::commands::{
     self, BoxKind, EXIT_CONFIG, EXIT_MIN_FAILURE, EXIT_NOT_FOUND, EXIT_USAGE,
-    FORWARDED_STDIN_CLOSE_WAIT, InBoxCommand, RUN_GROUP_SEP,
-    TaskRunArgs, TaskRunRequest, inherit_from_caller, inherit_refusal, invalid_arg_refusal,
-    one_line, refusal_exit_code, relay_refusal_exit,
+    FORWARDED_STDIN_CLOSE_WAIT, InBoxCommand, RUN_GROUP_SEP, TaskRunArgs, TaskRunRequest,
+    inherit_from_caller, inherit_refusal, invalid_arg_refusal, one_line, refusal_exit_code,
+    relay_refusal_exit,
 };
 use mctx::{AddDepMode, Context, Error};
 use mfile::{EnvAttachments, EnvVarValue};
@@ -2051,7 +2051,6 @@ impl BoxChannel {
         }
         ctx
     }
-
 
     /// Implements `min build [--verbose] [--rebuild] pkgs...`: kicks off
     /// a session side-op build and streams its progress back to the client
@@ -4754,7 +4753,11 @@ exit $rc
     /// Runs the `min` helper under `rootfs` with a `socat` stand-in that
     /// answers `reply`, and saves the request it read under `rootfs`.
     /// Returns stdout, stderr, the exit code and the request.
-    fn run_min_with_reply(rootfs: &Path, args: &[&str], reply: &str) -> (String, String, i32, String) {
+    fn run_min_with_reply(
+        rootfs: &Path,
+        args: &[&str],
+        reply: &str,
+    ) -> (String, String, i32, String) {
         use std::os::unix::fs::PermissionsExt as _;
 
         let bin = rootfs.join("replybin");
@@ -5720,8 +5723,7 @@ exit $rc
     fn end_run_after_a_stdin_reset(result: Result<bool, Error>, after_task_ended: bool) -> String {
         use std::io::Read as _;
         let (connection, helper) = UnixStream::pair().unwrap();
-        let mut forwarded =
-            commands::ForwardedStdin::start(&connection, std::io::sink()).unwrap();
+        let mut forwarded = commands::ForwardedStdin::start(&connection, std::io::sink()).unwrap();
         if after_task_ended {
             forwarded.task_ended();
         }
