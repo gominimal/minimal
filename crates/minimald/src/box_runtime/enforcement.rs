@@ -2074,7 +2074,7 @@ mod namespace_tests {
         child.wait().unwrap();
     }
 
-    /// NET-070, for the box launcher's boxes: a namespace read from a
+    /// For the box launcher's boxes: a namespace read from a
     /// process that is not this process's child, but its child's (the box's
     /// first process, a child of the launcher's supervisor), names its box
     /// while that process keeps its parent, and drops once it is gone.

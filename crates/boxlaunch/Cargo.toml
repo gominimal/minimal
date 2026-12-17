@@ -25,9 +25,11 @@ libc.workspace = true
 
 [dev-dependencies]
 # The crate's own test build turns its fault hooks on, so `cargo test -p
-# boxlaunch` builds the recorded-run tests without a `--features` flag. A
-# dev-dependency shapes only this crate's test targets, never another crate's
-# build.
+# boxlaunch` builds the recorded-run tests without a `--features` flag. Cargo
+# unifies features across one invocation: a build with this crate's tests
+# among its targets, such as `cargo test --workspace`, builds every dependent
+# against a `boxlaunch` with these features on. A build of `minimald` alone
+# does not.
 boxlaunch = { path = ".", features = ["test-faults", "telemetry"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

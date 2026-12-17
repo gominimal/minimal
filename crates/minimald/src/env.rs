@@ -3536,7 +3536,7 @@ impl HangupStop {
         Self::refuse_hung_up(&state)?;
         // A container that cannot be pinned could not be signalled
         // safely once its helper hangs up, so it is refused, as a stop
-        // of the box refuses it (BOX-013), with the same words.
+        // of the box refuses it, with the same words.
         let container = crate::box_runtime::pin_task_container(supervisor).map_err(|e| {
             std::io::Error::other(crate::box_runtime::TaskContainerRefused::Unpinned(e))
         })?;
@@ -3651,7 +3651,7 @@ trait TaskBoxes {
 /// (`MINIMALD_BOX_LAUNCHER=boxlaunch`): one plan, launch and attach per
 /// invocation. With `task_run`, each invocation's box is held at its gate
 /// until it is recorded against that run of its box, and stays recorded
-/// until it is reaped (BOX-013), so `min box stop` ends it with the box. A
+/// until it is reaped, so `min box stop` ends it with the box. A
 /// box whose record is refused never runs its program, and the run starts
 /// no later invocation, as on the hakoniwa path ([`task_container_hook`]).
 struct PlannedTaskBoxes<'a, 'e> {
@@ -3726,7 +3726,7 @@ impl TaskBoxes for PlannedTaskBoxes<'_, '_> {
 /// reports it. An invocation given no stdin reads an empty one. `Ok(true)`
 /// is a run that passed.
 ///
-/// #4284, as on the hakoniwa path ([`run_invocations_relayed`]): a helper
+/// As on the hakoniwa path ([`run_invocations_relayed`]): a helper
 /// that hung up before the run starts gets no task, and `Ok(false)`. One
 /// that hangs up before the run ends stops the task: its box gets SIGTERM,
 /// then SIGKILL to what still runs after `hangup_grace`, and the run starts
@@ -8187,7 +8187,7 @@ exit $rc
         ))
     }
 
-    /// #4284 under the box launcher switch: a helper that hangs up stops
+    /// Under the box launcher switch: a helper that hangs up stops
     /// the task. The box's program gets SIGTERM, its trap runs and it exits
     /// 0, and the run still starts no later invocation.
     #[cfg(target_os = "linux")]
@@ -8215,7 +8215,7 @@ exit $rc
         );
     }
 
-    /// #4284 under the box launcher switch: a box whose program ignores
+    /// Under the box launcher switch: a box whose program ignores
     /// SIGTERM gets SIGKILL once the grace period passes, and the run ends
     /// with the box's end.
     #[cfg(target_os = "linux")]
@@ -8246,7 +8246,7 @@ exit $rc
         assert!(took >= grace, "the box had its grace: {took:?}");
     }
 
-    /// #4284 under the box launcher switch: a helper that hung up before
+    /// Under the box launcher switch: a helper that hung up before
     /// the run starts gets no box.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_helper_that_hung_up_before_the_run_gets_no_launcher_box() {

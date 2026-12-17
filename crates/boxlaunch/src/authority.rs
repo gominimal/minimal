@@ -62,9 +62,50 @@ impl std::error::Error for Unread {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdsRefused(pub IdError);
 
+impl IdsRefused {
+    /// The rule the planner refused by, in words.
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        match self.0 {
+            IdError::SelfMappedUidIsRoot => "the box would run as the kernel's root user",
+            IdError::SelfMappedGidIsRoot => "the box would run in the kernel's root group",
+            IdError::SelfMappedIdIsNoId | IdError::RangeDaemonIdIsNoId => {
+                "an id of the daemon is 4294967295, which the kernel reads as no id"
+            }
+            IdError::SelfMappedRootNeedsSetFcap => {
+                "the daemon's uid is 0 and it does not hold CAP_SETFCAP"
+            }
+            IdError::RangeStartsAtRoot => "the box's range of ids starts at the daemon's id 0",
+            IdError::RangeIsEmpty => "the box's range of ids is empty",
+            IdError::RangeOverflows => "the box's range of ids runs past the last id",
+            IdError::BoxUidOutsideRange => "the box's uid is outside its range of ids",
+            IdError::BoxGidOutsideRange => "the box's gid is outside its range of ids",
+            IdError::RangeNeedsSetUid => {
+                "the daemon does not hold CAP_SETUID, which a range of ids needs"
+            }
+            IdError::RangeNeedsSetGid => {
+                "the daemon does not hold CAP_SETGID, which a range of ids needs"
+            }
+            IdError::RangeOutsideUidMap => {
+                "the box's range of ids is not inside the daemon's own uid map"
+            }
+            IdError::RangeOutsideGidMap => {
+                "the box's range of ids is not inside the daemon's own gid map"
+            }
+            IdError::RangeHoldsRootUid => "the box's range of ids holds the kernel's root user",
+            IdError::RangeHoldsRootGid => "the box's range of ids holds the kernel's root group",
+            IdError::RangeCannotClearGroups => {
+                "setgroups is denied to the daemon, so the box would keep the daemon's groups"
+            }
+            IdError::RangeHoldsDaemonUid => "the box's range of ids holds the daemon's own uid",
+            IdError::RangeHoldsDaemonGid => "the box's range of ids holds the daemon's own gid",
+        }
+    }
+}
+
 impl std::fmt::Display for IdsRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the box's ids cannot be planned: {:?}", self.0)
+        write!(f, "the box's ids cannot be planned: {}", self.reason())
     }
 }
 

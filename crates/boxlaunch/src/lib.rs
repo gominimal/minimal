@@ -5,7 +5,7 @@
 //! launch back through [`boxplan::status::observe`]. It stays thin: a decision
 //! made here is one the kernel does not make yet, and is marked as such.
 //!
-//! This is the first slice: the process tree only.
+//! The process tree:
 //!
 //! ```text
 //! daemon ──clone3──▶ supervisor   shares the box's user namespace and nothing else

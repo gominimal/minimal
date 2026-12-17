@@ -188,7 +188,7 @@ pub enum Refusal {
     /// or its uid is 0 and it does not hold `CAP_SETFCAP`: the rule named is
     /// that one for a box with no slot or a slot with no range, and
     /// otherwise the one the range of the box's slot breaks.
-    #[error("the box launcher cannot launch this box: the planner refuses its ids ({0:?})")]
+    #[error("the box launcher cannot launch this box: {}", boxlaunch::IdsRefused(*.0).reason())]
     Ids(IdError),
     /// The daemon could not read what the kernel lets it write into a box's
     /// id maps ([`boxlaunch::authority`]): it launches nothing.
@@ -200,15 +200,15 @@ pub enum Refusal {
     /// ([`Sandbox::boxlaunch_spec`]), or with another provider's launch
     /// ([`Sandbox::boxlaunch_spec_attaching`]).
     #[error(
-        "the box launcher cannot launch this box yet: it has a network provider, and the \
-         launch was planned without that provider's planned launch, which wires it after the spawn"
+        "the box launcher cannot launch this box yet: it has a network provider, which connects \
+         the box after it starts, and this launch was not prepared for one"
     )]
     NetworkProvider,
     /// The box's network is one the launcher does not build: an isolated
     /// namespace with no tap, and no provider's launch held to move one in.
     #[error(
-        "the box launcher cannot launch this box yet: its network is {0}, whose tap the \
-         launcher does not build"
+        "the box launcher cannot launch this box yet: its network mode is {0}, which the \
+         launcher does not set up"
     )]
     Network(String),
     /// The box's streams are a terminal of its own; one the daemon made is
@@ -358,7 +358,7 @@ pub enum BoxStreams {
     },
     /// The null device, three times.
     Null,
-    /// A terminal of the box's own. Refused in this slice
+    /// A terminal of the box's own. Refused
     /// ([`Refusal::Terminal`]).
     Terminal,
     /// The box end (the slave) of a terminal the daemon made, as hakoniwa's
@@ -1060,7 +1060,7 @@ impl<C: Channel> Sandbox<C> {
         if let Some((base, len)) = translation.range {
             spec = spec.with_id_range(base, len);
         }
-        // NET-079: every process of the box is born in its classifier leaf,
+        // Every process of the box is born in its classifier leaf,
         // the supervisor first, so none of them is ever outside it.
         if let Some(leaf) = &translation.leaf {
             let opened = open_cgroup(leaf)?;

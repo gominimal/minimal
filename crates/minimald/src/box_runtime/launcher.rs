@@ -2008,7 +2008,7 @@ impl BoxLauncher for SandboxLauncher {
         if let Some((task, attachment)) = task_attachment {
             env_args = env_args.with_attachments(task, attachment);
         }
-        // NET-079: the leaf created before this build, so the sandbox
+        // The leaf is created before this build, so the sandbox
         // binds the tree into the box, joins the box's own first process
         // to the leaf in its pre-exec closure, and names the leaf it
         // entered on its launch log line. The guard keeps the leaf for the
@@ -2022,7 +2022,7 @@ impl BoxLauncher for SandboxLauncher {
         if !trust_cas.is_empty() {
             env_args = env_args.with_trust_cas(trust_cas);
         }
-        // The box launcher's first slice: the env built from the arguments
+        // The box launcher: the env built from the arguments
         // above, then a launch of our own. The refusals above admit a box on
         // pipes, not for hooks, on a native daemon, on any network; a
         // `host_ip` box's namespace gate is the launcher's held gate, and a
@@ -2114,7 +2114,7 @@ impl BoxLauncher for SandboxLauncher {
                 env,
                 program,
                 // A program the spec names waits at the launcher's held
-                // gate until the box actor releases it (#4184), as it waits
+                // gate until the box actor releases it, as it waits
                 // at the hakoniwa path's gate below.
                 releases_after_attach(&entrypoint),
                 // A launch minted only for hooks holds its shell there
@@ -2619,7 +2619,7 @@ pub(crate) fn restart_from_stored_spec(record: &mut boxes::Record, spec: &mfile:
 /// What a box's listen plan is built from, besides its address.
 struct ListenPlanInputs<'a> {
     network_mode: NetworkMode,
-    /// Whether the declaration lets a listen publish at all (NET-016).
+    /// Whether the declaration lets a listen publish at all.
     listens_can_publish: bool,
     box_label: String,
     box_id: boxes::BoxId,
@@ -2671,7 +2671,7 @@ impl AttachedAddress {
         {
             // An own-address box whose listens will never publish: said once
             // per launch, naming the fact that is missing, so a listen that
-            // never publishes is not silent (NET-016) — a warning where the
+            // never publishes is not silent — a warning where the
             // declaration allows listens to publish, since one it allows will
             // not.
             if inputs.listens_can_publish {

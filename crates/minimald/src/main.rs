@@ -1279,7 +1279,6 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
         )));
     }
 
-    // Setup the server config (shared by the UDS and vsock transports).
     // Which launcher runs a box's first process: hakoniwa unless
     // `MINIMALD_BOX_LAUNCHER=boxlaunch`, read once, here, for the daemon's
     // life. A value that names no launcher stops the start.
@@ -1295,6 +1294,7 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     {
         tracing::warn!(%unread, "the box launcher launches no box");
     }
+    // Setup the server config (shared by the UDS and vsock transports).
     let mut config = Config {
         host_key: HostKey::OnDisk {
             path: sub_path!(cli.client_instance_dir(), "ssh_host_ed25519_key")

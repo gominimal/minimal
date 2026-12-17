@@ -16155,7 +16155,7 @@ fn run_launcher_box_recording(
     (entrypoint, cleanup)
 }
 
-/// BOX-013 under the box launcher switch: a stop ends the box a task run
+/// Under the box launcher switch: a stop ends the box a task run
 /// recorded at its gate. The program's TERM trap runs and its own exit is
 /// the box's end: the launcher's supervisor ignores the stop's SIGTERM and
 /// reports how the program ended.
@@ -16212,7 +16212,7 @@ async fn stop_ends_a_recorded_launcher_task_box() {
     );
 }
 
-/// BOX-013 under the box launcher switch: what the record is for. A box no
+/// Under the box launcher switch: what the record is for. A box no
 /// task run recorded is not the stop's to end: the stop of the task
 /// containers returns at once and the box runs on.
 #[cfg(target_os = "linux")]
@@ -16248,7 +16248,7 @@ async fn a_stop_does_not_reach_an_unrecorded_launcher_task_box() {
     entrypoint.await.unwrap().unwrap();
 }
 
-/// BOX-013 under the box launcher switch: a forced stop kills a recorded
+/// Under the box launcher switch: a forced stop kills a recorded
 /// box whose program ignores TERM, at once.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16378,7 +16378,7 @@ async fn stop_a_named_launcher_program_under(
     Some((outcome, exit, took))
 }
 
-/// BOX-013 under the box launcher, as the daemon runs a named program: under
+/// Under the box launcher, as the daemon runs a named program: under
 /// an init. The SIGTERM the stop sends every process of the box ends the
 /// program, which has set nothing for it, at once, and the init's report
 /// makes the box's end the signal's.
@@ -16605,7 +16605,7 @@ async fn a_named_first_process_is_not_ended_by_its_own_sigterm() {
     assert_eq!((exit.code, reason.exit_code), (128 + libc::SIGTERM, None));
 }
 
-/// BOX-013 under the box launcher switch: a box held at its gate while a
+/// Under the box launcher switch: a box held at its gate while a
 /// stop of its task run's box is under way is refused its record, and so is
 /// one of a run that a stop overtook; neither runs its program.
 #[cfg(target_os = "linux")]

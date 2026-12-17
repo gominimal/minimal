@@ -484,7 +484,7 @@ pub(super) fn remove_box_leaf_patiently(
 pub(crate) enum LaunchBackend {
     /// A [`hakoniwa::Child`], as every box until the switch.
     Hakoniwa(SandboxBackend),
-    /// A box of the box launcher's first slice.
+    /// A box of the box launcher.
     Boxlaunch(super::box_launcher::BoxlaunchBackend),
 }
 

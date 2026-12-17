@@ -2797,7 +2797,7 @@ impl BoxLauncher for HeldProgramLauncher {
 
 /// A box whose launcher holds the program at a gate of the launch's own
 /// hands back no [`Launched::program_gate`]: the host tells the process to
-/// let the program start when the box actor asks (#4184), and not before.
+/// let the program start when the box actor asks, and not before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_host_tells_a_process_that_holds_its_program_when_to_start_it() {
     let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

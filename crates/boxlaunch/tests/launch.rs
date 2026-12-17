@@ -276,7 +276,7 @@ fn ranged() -> bool {
 fn host_refuses() -> Option<String> {
     if let Some(refused) = self_map_refused() {
         return Some(format!(
-            "this slice self-maps the box onto the caller's ids, and {refused}"
+            "this launch self-maps the box onto the caller's ids, and {refused}"
         ));
     }
     let read = |path: &str| {

@@ -2723,7 +2723,7 @@ pub(crate) async fn stop_task_containers(
     stop
 }
 
-/// The processes a stop signals (BOX-013), from what the host reported: a
+/// The processes a stop signals, from what the host reported: a
 /// box launcher's box by its first process ([`box_runtime::BoxProcesses::of_box`]),
 /// a hakoniwa box by its container supervisor
 /// ([`box_runtime::BoxProcesses::of_container`]). `None` when the host named
