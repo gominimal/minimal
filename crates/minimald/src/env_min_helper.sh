@@ -203,8 +203,21 @@ EOF
             cat <<'EOF'
 Usage: min task run <task> [args]
 
-Run a task from minimal.toml and pass it the arguments.
-min run is the same command.
+Run a task from minimal.toml in a new sandbox and pass it the
+arguments. min run is the same command.
+
+A task gets the values of the variables that it declares with
+{ inherit = true }. A task with inherit_cwd = true starts in the
+current directory. An interactive task cannot run from inside a
+box. Run it on the host.
+
+In a session box, the task gets only those variables, and their
+values come from this shell. The command exits with the task's
+exit code. The task reads stdin when stdin is a pipe or a file. A
+task with inherit_cwd = true starts in /workbench when the current
+directory is not under /workbench.
+
+In a task box, the task does not read stdin.
 
 Flags:
   -h, --help   Print this help, when it comes before <task>. After
