@@ -32175,8 +32175,8 @@ fn docs_name_aliases_only_in_one_migration_note() {
         path.display()
     );
     assert!(
-        note.contains("--provider local"),
-        "the note names the replacement `local`:\n{note}"
+        note.contains("--provider local") && note.contains("0.9"),
+        "the note names the replacement `local` and the removal in 0.9:\n{note}"
     );
     for old in [
         "min session activate",

@@ -259,5 +259,5 @@ command ends, `min` prints this line on stderr:
     local-minimald is now called local.
 
 In a machine output mode, a command that fails puts that line in the `hint`
-field of its error object instead. Use `--provider local` in place of
-`local-minimald`.
+field of its error object instead. Release 0.9 removes `local-minimald`, so
+use `--provider local`.
