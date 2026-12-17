@@ -568,10 +568,10 @@ mod tests {
         }
     }
 
-    /// A followed link back to an ancestor fails the patch with the loop
+    /// A followed link back to an ancestor fails the attachment with the loop
     /// named, and the walk does not go round it.
     #[test]
-    fn a_followed_symlink_loop_fails_the_patch_and_names_the_loop() {
+    fn a_followed_symlink_loop_fails_the_attachment_and_names_the_loop() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
         std::fs::create_dir(root.join("a").as_std_path()).unwrap();
@@ -584,7 +584,7 @@ mod tests {
         let Err(ComposeError::AttachmentWalk { sources }) =
             enumerate_attachment_files(vec![walked_glob(&root, true)])
         else {
-            panic!("a followed loop must fail the patch");
+            panic!("a followed loop must fail the attachment");
         };
         assert_eq!(sources.len(), 1, "{sources:?}");
         assert_eq!(
@@ -597,7 +597,7 @@ mod tests {
     }
 
     /// A followed link to nothing is dropped like a missing source: the
-    /// patch keeps its other files and fails nothing.
+    /// attachment keeps its other files and fails nothing.
     #[test]
     fn a_followed_dangling_symlink_is_dropped() {
         let tmp = tempfile::tempdir().unwrap();
@@ -612,11 +612,11 @@ mod tests {
         }
     }
 
-    /// A directory the walk cannot read fails the patch, naming the
+    /// A directory the walk cannot read fails the attachment, naming the
     /// directory and the reason. Skipped when the process reads it anyway
     /// (it runs as root).
     #[test]
-    fn an_unreadable_directory_fails_the_patch_and_names_it() {
+    fn an_unreadable_directory_fails_the_attachment_and_names_it() {
         use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
@@ -633,7 +633,7 @@ mod tests {
             return;
         }
         let Err(ComposeError::AttachmentWalk { sources }) = result else {
-            panic!("an unreadable directory must fail the patch");
+            panic!("an unreadable directory must fail the attachment");
         };
         assert_eq!(sources.len(), 1, "{sources:?}");
         let text = sources[0].to_string();

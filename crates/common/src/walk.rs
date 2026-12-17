@@ -1,23 +1,27 @@
-//! A directory walk's errors in the words they had before walkdir 3.
+//! Directory walks with a bound on open directories, and walk errors whose
+//! text says why.
 //!
-//! walkdir 3 prints a walk error as `<path>: i/o error for operation`: the
-//! I/O error itself is left out of the text and kept only as the error's
-//! source. Messages that print a walk error with `{}` would then say that
-//! something failed but not why. [`error_text`] and [`io_error`] give the
-//! text walkdir 2 gave: the path and the I/O error, or the symlink loop.
+//! [`new`] builds every walk: it holds a bounded number of directories open,
+//! so a tree deeper than the process's open-file limit is walked whole.
+//!
+//! walkdir prints a walk error as `<path>: i/o error for operation`: the I/O
+//! error itself is left out of the text and kept only as the error's source,
+//! so a message that prints a walk error with `{}` says that something
+//! failed but not why. [`error_text`], [`io_error`] and [`metadata_error`]
+//! give a text with the path and the I/O error, or the symlink loop.
 
 use std::path::Path;
 
-/// The most directories a walk holds open at once: walkdir 2's default.
+/// The most directories a walk holds open at once.
 const MAX_OPEN: usize = 10;
 
 /// A walk of `root` that holds at most [`MAX_OPEN`] directories open at once.
 ///
-/// walkdir 3 holds every directory from the root to the entry open, so a
-/// tree deeper than the process's open-file limit fails with "too many open
-/// files" part way down, where walkdir 2 walked it whole. This walk keeps
-/// walkdir 2's bound and reaches every depth. `WalkDir::new` is disallowed
-/// in clippy.toml so that every walk is built here.
+/// Without the bound walkdir holds every directory from the root to the
+/// entry open, so a tree deeper than the process's open-file limit fails with
+/// "too many open files" part way down. With it the walk reaches every depth.
+/// `WalkDir::new` is disallowed in clippy.toml so that every walk is built
+/// here.
 #[must_use]
 #[expect(
     clippy::disallowed_methods,
@@ -189,7 +193,7 @@ mod tests {
     }
 
     /// A walk built by [`new`] holds about [`MAX_OPEN`] descriptors however
-    /// deep the tree; without the bound walkdir 3 holds one per level.
+    /// deep the tree; without the bound walkdir holds one per level.
     #[test]
     fn max_open_bounds_the_descriptors_a_deep_walk_holds() {
         let tmp = tempfile::TempDir::new().unwrap();

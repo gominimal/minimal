@@ -49,9 +49,9 @@ pub fn listing_pruned(
     std::fs::read_dir(root).with_context(|| format!("listing {}", root.display()))?;
     let mut text = String::from("type\tsize\tmtime\tmode\tpath\n");
     let mut truncated = false;
-    // At most 10 directories open at once, walkdir 2's bound: walkdir 3 holds
-    // one open per level, so a tree deeper than the open-file limit would
-    // stop part way down.
+    // At most 10 directories open at once: unbounded, walkdir holds one open
+    // per level, so a tree deeper than the open-file limit would stop part
+    // way down.
     #[expect(
         clippy::disallowed_methods,
         reason = "a leaf crate may not depend on common, so it sets common::walk::new's bound itself"
