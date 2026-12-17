@@ -1064,8 +1064,14 @@ fn put_picked_entry_with(
     // not declare as a session is refused, and no entry picks one.
     // The only entry a start admits takes the place of the implicit
     // `default` session, as for a start with no entry name.
-    let entries = crate::project_entries(&dir)?;
-    let bytes = crate::project_file_bytes(&dir)?;
+    // The entries and the settings checked below come from one read, so a
+    // declared entry always has settings for the create to compare.
+    let (bytes, _) = crate::project_file_read(&dir)?;
+    let entries = match &bytes {
+        Some(bytes) => mfile::entry::read_entries(bytes)
+            .map_err(|error| crate::ProjectFileInvalid { error })?,
+        None => Vec::new(),
+    };
     let sole = bytes
         .as_deref()
         .and_then(|bytes| crate::sole_startable_entry(bytes, &entries));

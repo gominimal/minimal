@@ -1826,7 +1826,7 @@ pub(crate) fn project_file_bytes(project: &camino::Utf8Path) -> anyhow::Result<O
 /// [`project_file_bytes`], with the lines the load has for the person: its
 /// legacy-table hints and unknown-field warnings. It prints nothing. A
 /// refused file's hints come back on a [`FileRefusal`].
-fn project_file_read(
+pub(crate) fn project_file_read(
     project: &camino::Utf8Path,
 ) -> anyhow::Result<(Option<Vec<u8>>, FileDiagnostics)> {
     crate::human_errors::note_project_dir(project.as_std_path());
