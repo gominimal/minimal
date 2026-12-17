@@ -125,6 +125,7 @@ refuses `own_ip` for a task whose box has no written name. See
 [Networking](./tasks.md#networking). The helper refuses a task that:
 
 - lists a package that the box can install and has not installed. The
+  task's packages include those that its type and `[defaults]` list. The
   message names those packages and the command that installs them:
   `min add <package>` in the box. Run it, then run the task again.
 - lists a package that the box cannot install as the project now defines it.

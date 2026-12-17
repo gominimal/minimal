@@ -1659,9 +1659,6 @@ impl BoxChannel {
             }
             Ok(Some(v)) => v,
         };
-        // `Context::task` leaves the task's packages as the graph's top
-        // levels.
-        let packages = task_packages(&self.graph, &self.has_packages, &self.installed, &graph);
 
         // The laptop refuses an argument that is not valid UTF-8 before the task runs, so the in-box
         // run does as well.
@@ -1750,7 +1747,7 @@ impl BoxChannel {
             return refuse_run(stream, relays, task_name, EXIT_MIN_FAILURE);
         };
         let (host, timeout) = match self
-            .box_process_host(&session, task_name, &task, file.as_deref(), &packages)
+            .box_process_host(&session, task_name, &task, file.as_deref(), graph)
             .await
         {
             Ok(admitted) => admitted,
@@ -1829,6 +1826,8 @@ impl BoxChannel {
     /// ([`crate::in_box_task::refusal`]). The task's settings are read from
     /// `file`, the bytes of the box's copy of `minimal.toml` that gave
     /// `task`, and what the box provides from its record and its stored spec.
+    /// `wanted` is the project's graph with the task's packages as its top
+    /// levels, as `Context::task` leaves it.
     ///
     /// # Errors
     ///
@@ -1839,7 +1838,7 @@ impl BoxChannel {
         task_name: &str,
         task: &mfile::Task,
         file: Option<&[u8]>,
-        packages: &crate::in_box_task::Packages,
+        mut wanted: Graph,
     ) -> Result<(crate::box_runtime::HostHandle, Option<std::time::Duration>), (String, u8)> {
         let unreadable = |e: std::io::Error| {
             tracing::warn!(task = %task_name, error = %e, "cannot read the box of an in-box task run");
@@ -1856,6 +1855,26 @@ impl BoxChannel {
                 .map_err(|e| (one_line(&e).into_owned(), EXIT_CONFIG))?,
             None => None,
         };
+        // The packages that the task's type and `[defaults]` list are the task's as well.
+        if let Some(declared) = &declared {
+            let listed: Vec<String> = declared
+                .settings
+                .get("packages")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let listed = mctx::PackageSelection::as_bsrs(&listed, &wanted)
+                .map_err(|e| (one_line(&e.to_string()).into_owned(), refusal_exit_code(&e)))?;
+            for bsr in listed {
+                if !wanted.top_levels.contains(&bsr) {
+                    wanted.top_levels.push(bsr);
+                }
+            }
+        }
+        let packages = task_packages(&self.graph, &self.has_packages, &self.installed, &wanted);
         let record = session.record().await.map_err(unreadable)?;
         let spec_file = self
             .home
@@ -1875,7 +1894,7 @@ impl BoxChannel {
             declared.as_ref().map(|declared| &declared.settings),
             &task.attachment,
             task.state_key.as_deref(),
-            packages,
+            &packages,
             crate::in_box_task::Provided {
                 mode: record.network,
                 policy: &record.policy,
@@ -7204,6 +7223,32 @@ exit $rc
             format!(
                 "error: Cannot run keyed in this box: it declares the secret API_KEY, which \
                  this box does not hold. {RUN_ON_THE_HOST} keyed` on the host.\nexit:2\n"
+            )
+        );
+    }
+
+    // The packages that a task's type lists are the task's as well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_box_task_whose_type_lists_a_missing_package_is_refused_with_min_add() {
+        let repo = tempdir().unwrap();
+        let pkgs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mctx/testdata/fakepkgs");
+        std::fs::write(
+            repo.path().join("minimal.toml"),
+            format!(
+                "[upstream]\ndir = {:?}\n\n\
+                 [box_types.ci]\nextends = \"task\"\n\n\
+                 [defaults.ci]\npackages = [\"uroot\"]\n\n\
+                 [boxes.typed]\ntype = \"ci\"\nexec = \"/bbin/true\"\n",
+                pkgs.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            in_box_run_reply_over(repo, "typed").await,
+            format!(
+                "error: Cannot run typed in this box: it lists a package that this box \
+                 does not have: uroot. Run `min add uroot` in this box, then run the task \
+                 again. {RUN_ON_THE_HOST} typed` on the host.\nexit:2\n"
             )
         );
     }

@@ -818,10 +818,11 @@ After this ships, a developer on a stock install with no identity plane runs ses
     verify: cargo nextest run -p minimald an_in_box_task_ends_when_its_helper_goes_away
     verify: cargo nextest run -p minimald stop_signals_only_the_shim_of_an_in_box_task_run
     <!-- event-driven; a task is a process of its box, so a stop of the box ends it by design. The stop signals the process that started the command first, which ends the command's group, so the task's exit code reaches the asker before the box's other processes end. A process that the command moved out of its group with `setsid` runs on until the box stops -->
-  - IF the task lists a package that the box does not have THEN THE SYSTEM SHALL refuse the run with exit 2 and install nothing. The refusal SHALL name the missing packages, the command that adds them in the box, and the host command that runs the task in a box of its own. IF the project defines a listed package as a build other than the one the box can install THEN the refusal SHALL name that package and the host command, and no command in the box.
+  - IF the task's own table, its type chain, `[defaults]` or `[defaults.<type>]` lists a package that the box does not have THEN THE SYSTEM SHALL refuse the run with exit 2 and install nothing. The refusal SHALL name the missing packages, the command that adds them in the box, and the host command that runs the task in a box of its own. IF the project defines a listed package as a build other than the one the box can install THEN the refusal SHALL name that package and the host command, and no command in the box.
     tier:   T0
     verify: cargo nextest run -p minimald an_in_box_task_with_a_missing_package_is_refused_with_min_add
     verify: cargo nextest run -p minimald a_task_with_a_missing_package_is_refused_with_min_add
+    verify: cargo nextest run -p minimald an_in_box_task_whose_type_lists_a_missing_package_is_refused_with_min_add
     verify: cargo nextest run -p minimald a_task_package_is_held_only_as_the_build_the_project_defines
     verify: cargo nextest run -p minimald a_task_package_is_held_only_with_its_runtime_dependencies
     verify: cargo nextest run -p minimald a_task_with_a_package_the_project_redefined_is_refused_without_min_add
