@@ -1693,7 +1693,7 @@ pub(crate) fn project_file_bytes(project: &camino::Utf8Path) -> anyhow::Result<O
 /// [`project_file_bytes`], with the lines the load has for the person: its
 /// legacy-table hints and unknown-field warnings. It prints nothing. A
 /// refused file's hints come back on a [`FileRefusal`].
-fn project_file_read(
+pub(crate) fn project_file_read(
     project: &camino::Utf8Path,
 ) -> anyhow::Result<(Option<Vec<u8>>, FileDiagnostics)> {
     crate::human_errors::note_project_dir(project.as_std_path());
@@ -5695,6 +5695,14 @@ impl SpecIo {
     pub(crate) fn entrypoint_needs_its_creator(self) -> bool {
         !self.pty_enabled && self.lifetime == mfile::spec::Lifetime::UntilComplete
     }
+
+    /// Whether the box is reached by its name, so the client holds and
+    /// reports that name. Only a box that ends with its creator's run is
+    /// not. A box with no terminal that runs until it is stopped is: it
+    /// can serve ports, and nothing attaches to it to hold its name later.
+    pub(crate) fn reached_by_name(self) -> bool {
+        !self.entrypoint_needs_its_creator()
+    }
 }
 
 /// The [`SpecIo`] that the spec of a box of `entry`, in the project at
@@ -6114,7 +6122,7 @@ pub(crate) fn put_box_entry(
         create.entry_args,
     )?;
     if let Some(checked) = create.entry_io {
-        refuse_changed_entry(request, create.dir, create.entry, checked)?;
+        refuse_changed_entry(request, create.dir, create.entry, checked, io)?;
     }
     if let Some(hooks) = spec_hooks {
         put_spec_hooks(request, hooks)?;
@@ -6129,7 +6137,9 @@ pub(crate) fn put_box_entry(
 
 /// Refuses the create of the declared `entry` whose `minimal.toml` changed
 /// after the caller checked it: the file is gone, it no longer declares the
-/// entry, or the spec on `request` has settings other than `checked`.
+/// entry, or the spec on `request` has settings other than `checked`. The
+/// entry sent leaves variables out by `filtered`, the settings read for it,
+/// so those must be `checked` too.
 /// Called after the spec is built, so a change during the build is seen.
 ///
 /// # Errors
@@ -6140,6 +6150,7 @@ fn refuse_changed_entry(
     dir: &camino::Utf8Path,
     entry: Option<&str>,
     checked: SpecIo,
+    filtered: SpecIo,
 ) -> anyhow::Result<()> {
     let Some(bytes) = project_file_bytes(dir)? else {
         return Err(crate::task::ProjectFileNotFound {
@@ -6154,7 +6165,7 @@ fn refuse_changed_entry(
         .map_err(|error| ProjectFileInvalid { error })?
         .iter()
         .any(|found| entry == Some(found.name.as_str()));
-    if declared && request_spec_io(request)? == checked {
+    if declared && filtered == checked && request_spec_io(request)? == checked {
         return Ok(());
     }
     anyhow::bail!(
@@ -8334,10 +8345,10 @@ pub(crate) async fn activate_box(
                     mode_layer.as_deref(),
                 );
             };
-            // The client holds and reports the name of a box with a
-            // terminal only (see the name hold below), so the create of a
-            // box with none prints no registration, answerer or name line.
-            if !io.pty_enabled {
+            // A box that is not reached by its name takes no name hold (see
+            // below), and its create prints no registration, answerer or
+            // name line.
+            if !io.reached_by_name() {
                 print_notices();
                 return Ok(None);
             }
@@ -8931,14 +8942,15 @@ pub(crate) async fn activate_box(
     // behind it and answers NODATA instead of NXDOMAIN (best-effort, warned within the helper). It
     // is held only now the session is active, so an activation that dies or fails earlier leaves no
     // hold behind, and the destroy releases it ([`release_held_box_name`]).
-    // Only this activate/destroy pair holds on the client's own account. A box with no
-    // terminal, such as the box of `min task run`, takes no hold here, as its name is not meant to be
-    // reached. The re-hold before an attach or exec ([`rehold_held_name_before_attach`]) does not
-    // tell such a box apart: it holds the name of any named host_ip session without a box row that
-    // a client attaches to or execs into. A task run releases such a hold by its session's id once
-    // it removes or destroys its box (`release_task_name_hold`). A box the run keeps holds it until
-    // its reap releases it. A run whose client is killed outright releases nothing, and that hold
-    // is dropped after the VM host daemon's next restart, when nothing re-makes it.
+    // Only this activate/destroy pair holds on the client's own account. A box that ends with its
+    // creator's run, such as the box of `min task run`, takes no hold here, as its name is not
+    // meant to be reached. The re-hold before an attach or exec
+    // ([`rehold_held_name_before_attach`]) does not tell such a box apart: it holds the name of any
+    // named host_ip session without a box row that a client attaches to or execs into. A task run
+    // releases such a hold by its session's id once it removes or destroys its box
+    // (`release_task_name_hold`). A box the run keeps holds it until its reap releases it. A run
+    // whose client is killed outright releases nothing, and that hold is dropped after the VM host
+    // daemon's next restart, when nothing re-makes it.
     // Every hold is made by a client over the host's control socket, as this one and that re-hold
     // are, and the in-VM daemon makes none. After a VM host daemon restart, the hold of a session
     // nobody attaches to or execs into is dropped once the daemon's reconfirm bound passes, and the
@@ -8995,8 +9007,8 @@ pub(crate) async fn destroy_after_failed_finalize(
     best_effort_destroy(client, id, !io.entrypoint_needs_its_creator()).await
 }
 
-/// Holds the name of the created box `id` with the VM host, where the host takes one. A box with
-/// no terminal takes no hold: nobody attaches to it, so it is not reached by its name.
+/// Holds the name of the created box `id` with the VM host, where the host takes one. A box that
+/// is not reached by its name ([`SpecIo::reached_by_name`]) takes no hold.
 pub(crate) async fn hold_created_box_name(
     io: SpecIo,
     kind: paths::HostKind,
@@ -9005,7 +9017,7 @@ pub(crate) async fn hold_created_box_name(
     name: Option<&str>,
     id: boxes::SessionId,
 ) {
-    if io.pty_enabled
+    if io.reached_by_name()
         && holds_name_with_vm_host(kind, network)
         && let Some(name) = name
     {
@@ -9322,6 +9334,56 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// The entry sent leaves variables out by the settings read before the
+    /// spec is built. Settings that differ from the checked ones at that
+    /// read alone are refused too. Two directories stand for the two reads.
+    #[test]
+    fn an_entry_that_changed_only_for_the_variable_filter_is_refused() {
+        const CHECKED: &str = "[boxes.build]\nexec = [\"make\"]\nenv_vars = { OWN = \"mine\" }\n";
+        let filtered_from = tempfile::tempdir().unwrap();
+        let built_from = tempfile::tempdir().unwrap();
+        std::fs::write(
+            filtered_from.path().join(mfile::MFILE_NAME),
+            format!("{CHECKED}pty_enabled = true\n"),
+        )
+        .unwrap();
+        std::fs::write(built_from.path().join(mfile::MFILE_NAME), CHECKED).unwrap();
+        let root = camino::Utf8Path::from_path(filtered_from.path()).unwrap();
+        let dir = camino::Utf8Path::from_path(built_from.path()).unwrap();
+        let checked = entry_spec_io(dir, Some("build")).unwrap();
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        let error = put_box_entry(
+            &mut request,
+            &mut boxes::wire::request::WireContribution::default(),
+            &BoxEntryCreate {
+                dir,
+                project_root: root,
+                entry: Some("build"),
+                entry_io: Some(checked),
+                entry_args: &[],
+                box_name: None,
+                selected: &SelectedLoadouts::default(),
+                global: None,
+            },
+        )
+        .expect_err("the filter read another terminal setting");
+        assert_eq!(
+            request_spec_io(&request).unwrap(),
+            checked,
+            "the spec itself has the checked settings"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Cannot create the box: the entry build in minimal.toml changed while the box was \
+             being created. No box was created. Run the command again."
+        );
     }
 
     /// The stored command of a task is the one its run checked: its strings

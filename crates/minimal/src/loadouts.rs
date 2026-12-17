@@ -605,7 +605,7 @@ pub(crate) fn prepare_activation_inputs_with_config(
         .map_err(|error| refuse(error, &diagnostics))?;
     // The project's hooks reach the daemon inside the uploaded mfile and skip the staging above.
     if hooks == HookPrep::Enforce {
-        check_project_hooks(project, entry)?;
+        check_project_hooks(project, entry).map_err(|error| refuse(error, &diagnostics))?;
     }
     let hook_budget = activate_hook_budget(
         &active,

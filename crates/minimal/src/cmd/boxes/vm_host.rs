@@ -2019,28 +2019,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_created_box_holds_its_name_only_with_a_terminal() {
+    async fn a_created_box_holds_its_name_unless_it_ends_with_its_run() {
+        use boxes::NetworkMode::{HostNet, NoNet};
+        use mfile::spec::Lifetime::{UntilComplete, UntilStopped};
         let dir = tempfile::TempDir::new().unwrap();
         let sock = dir.path().join(minvmd::control::CONTROL_SOCK_FILE);
         let requests =
             fake_vm_host(sock.clone(), r#"{"name":"web","held":true}"#.to_string()).await;
-        for (pty_enabled, holds) in [(false, 0), (true, 1)] {
+        let mut held = 0;
+        for (pty_enabled, lifetime, network, holds) in [
+            (false, UntilComplete, HostNet, false),
+            (false, UntilComplete, NoNet, false),
+            // A service box: nothing attaches to it to hold its name later.
+            (false, UntilStopped, HostNet, true),
+            (false, UntilStopped, NoNet, true),
+            (true, UntilComplete, HostNet, true),
+            (true, UntilStopped, NoNet, true),
+        ] {
             crate::hold_created_box_name(
                 crate::SpecIo {
                     pty_enabled,
-                    lifetime: mfile::spec::Lifetime::UntilComplete,
+                    lifetime,
                 },
                 paths::HostKind::Minvmd,
-                boxes::NetworkMode::HostNet,
+                network,
                 Some(sock.clone()),
                 Some("web"),
                 boxes::SessionId::nil(),
             )
             .await;
+            held += usize::from(holds);
             assert_eq!(
                 requests.lock().unwrap().len(),
-                holds,
-                "pty_enabled = {pty_enabled}"
+                held,
+                "pty_enabled = {pty_enabled}, {lifetime:?}, {network:?}"
             );
         }
     }
