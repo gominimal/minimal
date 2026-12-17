@@ -109,10 +109,15 @@ impl mctx::TaskAttachmentGate for NestedTaskAttachmentGate {
         let Some(first) = mappings.first() else {
             return Ok(());
         };
+        let task_name = task_name.escape_debug();
+        let remedy = if mappings.iter().all(|m| m.declared.starts_with("~/")) {
+            format!("; run it with `min task run {task_name}` instead")
+        } else {
+            String::new()
+        };
         Err(mctx::Error::Other(anyhow::anyhow!(
             "refused task '{task_name}': package `{package}` maps in the {kind} `{entry}`, and a \
-             task run from inside another task may map in nothing",
-            task_name = task_name.escape_debug(),
+             task run from inside another task may map in nothing{remedy}",
             package = first.package.escape_debug(),
             kind = if first.is_file { "file" } else { "directory" },
             entry = first.declared.escape_debug(),
@@ -289,7 +294,8 @@ mod tests {
         assert_eq!(
             err,
             "refused task 'peek': package `codex` maps in the directory `~/.codex`, and a task \
-             run from inside another task may map in nothing"
+             run from inside another task may map in nothing; run it with `min task run peek` \
+             instead"
         );
     }
 }
