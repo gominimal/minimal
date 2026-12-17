@@ -25,13 +25,29 @@ pub(crate) enum ProviderSource<'a> {
     Config(&'a Path),
 }
 
+/// The refusal of the old provider name `local-minimald`. Every command ends with it, including a
+/// command that reads no provider.
+#[derive(Debug)]
+pub struct OldProviderRefusal {
+    /// The refusal, with the change to make where the name was set.
+    pub message: String,
+}
+
+impl std::fmt::Display for OldProviderRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OldProviderRefusal {}
+
 /// Refuses the old provider name `local-minimald` from the refusing release on, with the change
 /// to make where `source` named it. Any other provider, and the old name inside the grace window,
 /// passes.
 ///
 /// # Errors
 ///
-/// An error that names `local` when `provider` is the old name and `release` is past the grace
+/// An [`OldProviderRefusal`] that names `local` when `provider` is the old name and `release` is past the grace
 /// window.
 pub(crate) fn refuse_old_provider(
     provider: Provider,
@@ -54,7 +70,9 @@ pub(crate) fn refuse_old_provider(
         named_in,
         "refused the old provider name"
     );
-    Err(anyhow::anyhow!("{PROVIDER_ALIAS_HINT} {change}"))
+    Err(anyhow::Error::new(OldProviderRefusal {
+        message: format!("{PROVIDER_ALIAS_HINT} {change}"),
+    }))
 }
 
 /// The environment variable a box sets for the processes in it. Its presence

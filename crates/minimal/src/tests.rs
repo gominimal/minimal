@@ -9948,6 +9948,9 @@ fn local_minimald_is_refused_from_0_9() {
         for release in ["0.9.0", "0.9.0-dev.1.gabc", "1.0.0"] {
             let err = refuse_old_provider(provider, source, release).expect_err("refused");
             assert_eq!(err.to_string(), refusal);
+            // `min doctor` reads no provider, and the refusal still ends it.
+            let doctor = Cli::try_parse_from(["min", "doctor"]).unwrap().command;
+            assert!(cmd::provider_error_ends_run(doctor.as_ref(), &err));
         }
         for release in ["0.8.0", "0.8.4"] {
             assert_eq!(

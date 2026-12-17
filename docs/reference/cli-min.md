@@ -171,10 +171,9 @@ command does nothing else.
 
 For example, `min add --session jq` prints
 `min add --session is now --box. Run min add --box jq` and changes nothing.
-The same release refuses the old provider name in `--provider` before any
-command runs, and in
-`MIN_PROVIDER` and `config.toml`, which
-[Old command names](../concepts/domain-model.md#old-command-names) names. The old spellings
+The same release refuses the old provider name `local-minimald` for every
+command, whether `--provider`, `MIN_PROVIDER` or `config.toml` sets it. The
+command does not run. [Old command names](../concepts/domain-model.md#old-command-names) names. The old spellings
 in `minimal.toml` are in
 [the `minimal.toml` reference](./minimal-dot-toml.md#legacy).
 
