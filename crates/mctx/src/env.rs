@@ -1677,7 +1677,7 @@ fn install_min_helpers(rootfs: PathBuf) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-const MIN_SCRIPT: &str = include_str!("min_helper.sh");
+const MIN_SCRIPT: &str = commands::TASK_BOX_HELPER;
 
 /// An [`tokio::io::AsyncWrite`] implementation that writes complete lines
 /// as `msg:` prefixed messages to a [`UnixStream`].

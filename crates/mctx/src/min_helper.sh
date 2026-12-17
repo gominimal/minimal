@@ -1,5 +1,187 @@
 #!/usr/bin/bash
 
+# A help request in a subcommand slot, where `help` cannot be a verb.
+__min_is_help() {
+    case "$1" in
+        -h|--help|help) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# A help request in an argument slot. A bare `help` there is a package
+# name, search term, or task name, so only the flags count.
+__min_is_help_flag() {
+    case "$1" in
+        -h|--help) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# A help flag anywhere in the arguments. Only for commands whose every
+# argument is a valueless flag or a package or object name, none of which
+# can be `-h` or `--help`. `min run` forwards later arguments to the task.
+__min_has_help_flag() {
+    local arg
+    for arg in "$@"; do
+        if __min_is_help_flag "$arg"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Help text for the dispatch level named by $1 (default: top). Help
+# requests print it to stdout and exit 0. Error paths print it to stderr.
+# It never contacts the host. The text of each command that every kind of
+# box offers is the same in the session box's helper.
+__min_usage() {
+    case "${1:-top}" in
+        top)
+            cat <<'EOF'
+Usage: min <command> [args]
+
+The min helper inside a box. Box lifecycle
+commands (start, stop, rm) run on the host.
+
+Packages:
+  add --box <pkg>...       Install packages and record them for this box
+  add --build <pkg>...     Install packages and record them as build packages
+  add --runtime <pkg>...   Install packages and record them as runtime packages
+  add --task <pkg>...      Install packages and record them for this task
+  package search <query>   Find packages in the registry
+  package patched-build <pkg>
+        Rebuild one package against cached dependencies
+
+Project:
+  task run <task> [args]   Run a task from minimal.toml
+  check [--fix] [--packages] [--stacks] [<name>...]
+        Check the packages and stacks
+
+Run 'min <command> --help' for details.
+min pkg, min run and min search are short forms.
+EOF
+            ;;
+        package)
+            cat <<'EOF'
+Usage: min package <command> [args]
+
+Find and install packages. min pkg is the same command.
+
+Commands:
+  add [--box|--build|--runtime|--task] <pkg>...
+        Install packages and record them in minimal.toml
+  search <query>           Find packages in the registry
+  patched-build <pkg>
+        Rebuild one package against cached dependencies
+
+Run 'min package <command> --help' for details.
+
+Example:
+  min package search ripgrep
+EOF
+            ;;
+        add)
+            cat <<'EOF'
+Usage: min add [--box|--build|--runtime|--task] <pkg>...
+
+Install packages into this box and record them in the box's
+minimal.toml. The flag picks where the record goes. With no flag,
+min add is min add --box. min package add is the same command.
+
+Flags:
+  --box        Record the packages in the packages list of
+               [defaults.session]
+  --build      Record the packages in stack.build_packages
+  --runtime    Record the packages in stack.runtime_packages
+  --task       Record the packages on the task that this box runs.
+               Only the box of a running task accepts it.
+  -h, --help   Print this help
+
+--session is the 0.8 name of --box. It prints a hint on stderr.
+0.9 removes it.
+
+A package that sets environment variables prints an export line.
+Run that line to set the variables in your current shell.
+
+Example:
+  min add --box jq
+EOF
+            ;;
+        search)
+            cat <<'EOF'
+Usage: min package search <query>
+
+List up to eight packages whose names are closest to <query>.
+min search is the same command.
+
+Example:
+  min package search ripgrep
+EOF
+            ;;
+        patched-build)
+            cat <<'EOF'
+Usage: min package patched-build <pkg>
+
+Build one package against the cached builds of its dependencies.
+It does not rebuild those dependencies first. Use it to iterate on
+the build of one package. The result goes into the local cache,
+apart from the builds that a normal build or install uses.
+
+Example:
+  min package patched-build my-tool
+EOF
+            ;;
+        task)
+            cat <<'EOF'
+Usage: min task <command> [args]
+
+Run the tasks that minimal.toml declares.
+
+Commands:
+  run <task> [args]   Run a task from minimal.toml
+
+Run 'min task run --help' for details.
+
+Example:
+  min task run test
+EOF
+            ;;
+        run)
+            cat <<'EOF'
+Usage: min task run <task> [args]
+
+Run a task from minimal.toml and pass it the arguments.
+min run is the same command.
+
+Flags:
+  -h, --help   Print this help, when it comes before <task>. After
+               <task>, --help goes to the task.
+
+Example:
+  min task run test --verbose
+EOF
+            ;;
+        check)
+            cat <<'EOF'
+Usage: min check [--fix] [--packages] [--stacks] [<name>...]
+
+Check the packages and stacks of this project. With neither
+--packages nor --stacks, check both. With names, check only the
+packages and stacks whose names match one of them.
+
+Flags:
+  --fix        Try to fix each issue that the check finds
+  --packages   Check the packages
+  --stacks     Check the stacks
+  -h, --help   Print this help
+
+Example:
+  min check --fix
+EOF
+            ;;
+    esac
+}
+
 # Holds back a SIGINT, SIGTERM or SIGHUP while a `run` starts socat and has
 # not recorded its pid yet (#4284): the signal is kept in `__min_pending`,
 # a local of the `__min_rpc` that calls this, and `__min_arm_signals` acts
@@ -131,8 +313,12 @@ __min_rpc() {
 
 min_search() {
     local term="$1"
-    if [[ -z "$term" || -z "$term" ]]; then
-        echo "Usage: min_search <search term>" >&2
+    if __min_is_help_flag "$term"; then
+        __min_usage search
+        return 0
+    fi
+    if [[ -z "$term" ]]; then
+        __min_usage search >&2
         return 1
     fi
 
@@ -141,62 +327,68 @@ min_search() {
 
 min_patched_pkg() {
     local pkg="$1"
-    if [[ "$pkg" == "-h" || "$pkg" == "--help" ]]; then
-        echo "Usage: min package patched-build <package-name>" >&2
+    if __min_is_help_flag "$pkg"; then
+        __min_usage patched-build
         return 0
     fi
     if [[ -z "$pkg" || "$pkg" == -* ]]; then
-        echo "Usage: min package patched-build <package-name>" >&2
+        __min_usage patched-build >&2
         return 1
     fi
 
     __min_rpc "patched-pkg" "$pkg"
 }
 
-__min_add() {
-    local prefix="$1"
-    shift
-    local packages="$@"
-    if [[ -z "$prefix" || -z "$packages" ]]; then
-        echo "Usage: min_add [--session|--build|--runtime|--task <taskname>] <packages>" >&2
-        return 1
-    fi
-
-    __min_rpc "$prefix" "$packages"
-}
-
 min_add() {
     local flag="$1"
 
-    # If no flag provided, or first arg isn't a flag, default to --session
+    if __min_has_help_flag "$@"; then
+        __min_usage add
+        return 0
+    fi
+
+    # With no flag, `min add` is `min add --box`.
     if [[ -z "$flag" || "$flag" != --* ]]; then
-        echo "No --flag provided, defaulting to adding package(s) for this session only"
-        flag="--session"
+        flag="--box"
     else
         shift
     fi
 
     if [[ -z "$1" ]]; then
-        echo "Usage: min add [--session|--build|--runtime|--task] <packages>" >&2
+        __min_usage add >&2
         return 1
     fi
 
+    # The request for --box is named `add-session`. `--session` is the 0.8
+    # spelling of --box.
     local prefix
     case "$flag" in
-        --session)   prefix="add-session"   ;;
+        --box)       prefix="add-session"   ;;
+        --session)
+            echo "min add --session is now --box. min add --box $* does the same. 0.9 removes --session." >&2
+            prefix="add-session"
+            ;;
         --build)     prefix="add-build"     ;;
         --runtime)   prefix="add-runtime"   ;;
         --task)      prefix="add-task"      ;;
         *)
-            echo "error: unknown flag '$flag'. Expected --session, --build, --runtime, or --task" >&2
+            echo "error: unknown flag '$flag'. Expected --box, --build, --runtime or --task." >&2
             return 1
             ;;
     esac
 
-    __min_add "$prefix" "$@"
+    __min_rpc "$prefix" "$@"
 }
 
 min_run() {
+    if __min_is_help_flag "$1"; then
+        __min_usage run
+        return 0
+    fi
+    if [[ $# -eq 0 ]]; then
+        __min_usage run >&2
+        return 1
+    fi
     __min_rpc "run" "$@"
 }
 
@@ -204,12 +396,22 @@ min_task() {
     local subcmd="$1"
     shift
 
+    if __min_is_help "$subcmd"; then
+        __min_usage task
+        return 0
+    fi
+
     case "$subcmd" in
         run)
             min_run "$@"
             ;;
+        "")
+            __min_usage task >&2
+            return 1
+            ;;
         *)
             echo "error: unknown subcommand '$subcmd'. Expected 'run'" >&2
+            __min_usage task >&2
             return 1
             ;;
     esac
@@ -219,12 +421,17 @@ min_package() {
     local subcmd="$1"
     shift
 
+    if __min_is_help "$subcmd"; then
+        __min_usage package
+        return 0
+    fi
+
     case "$subcmd" in
         patched-build)
             min_patched_pkg "$@"
             ;;
         build)
-            echo "error: 'build' subcommand not supported in mip sandbox." >&2
+            echo "error: min package build is not available in the box of a running task. Run it in a box that min box start started." >&2
             return 1
             ;;
         search)
@@ -233,14 +440,23 @@ min_package() {
         add)
             min_add "$@"
             ;;
+        "")
+            __min_usage package >&2
+            return 1
+            ;;
         *)
             echo "error: unknown subcommand '$subcmd'. Expected 'add', 'search', or 'patched-build'" >&2
+            __min_usage package >&2
             return 1
             ;;
     esac
 }
 
 min_check() {
+    if __min_has_help_flag "$@"; then
+        __min_usage check
+        return 0
+    fi
     __min_rpc "check" "$@"
 }
 
@@ -267,14 +483,12 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         check)
             min_check "$@"
             ;;
+        -h|--help|help)
+            __min_usage
+            exit 0
+            ;;
         *)
-            echo "Usage: min <subcommand>" >&2
-            echo "" >&2
-            echo "Add packages: min add [--session|--build|--runtime|--task] <packages>" >&2
-            echo "Run a task: min task run <task name>" >&2
-            echo "Search for packages: min package search <query>" >&2
-            echo "Check minimal configuration (bare, by exception): min check" >&2
-            echo "Try building a package (with potentially-stale dependencies): min package patched-build <package name>" >&2
+            __min_usage >&2
             exit 1
             ;;
     esac

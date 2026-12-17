@@ -3,7 +3,9 @@
 //!
 //! The `min` helper in a box writes `<method>%<data>` to the box's socket.
 //! Every dispatcher reads the method through [`parse`], so a request that a
-//! kind of box serves is one this list offers in that kind.
+//! kind of box serves is one this list offers in that kind. A request that
+//! every kind serves is listed once, with the one `min` command that each
+//! kind's helper accepts.
 
 /// A kind of box that answers in-box `min` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,58 +47,50 @@ pub enum InBoxCommand {
     NetExposePublic,
 }
 
-/// How one kind of box offers an in-box request.
+/// The kinds of box that serve an in-box request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Offer {
-    /// The kind does not serve the request.
-    No,
-    /// The kind serves the request, and no `min` command offers it as a
-    /// working command.
-    Untyped,
-    /// The kind serves the request as this `min` command.
-    Typed(&'static str),
+pub enum Offered {
+    /// Every kind of box serves the request, and its `min` helper accepts the
+    /// same flags and prints the same usage for it.
+    Every,
+    /// Only this kind of box serves the request.
+    Only(BoxKind),
 }
 
-/// Where one in-box request is offered, and how a person asks for it in each
-/// kind of box.
-///
-/// Each kind's `min` helper script has its own usage text and flags, so a
-/// request that both kinds serve is still listed per kind, with the `min`
-/// command that kind's helper accepts.
+/// Where one in-box request is offered, and the `min` command that asks for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InBoxListing {
     /// The request.
     pub command: InBoxCommand,
     /// The method name the helper writes before the first `%`.
     pub method: &'static str,
-    /// How a session box offers it.
-    pub session: Offer,
-    /// How a task's sandbox offers it.
-    pub task: Offer,
+    /// The kinds of box that serve it.
+    pub offered: Offered,
+    /// The `min` command a person types for it, the same in every kind that
+    /// serves it. `None` when no `min` command offers it as a working command.
+    pub typed: Option<&'static str>,
 }
 
 impl InBoxListing {
-    /// How a box of `kind` offers this request.
-    #[must_use]
-    pub const fn offer(&self, kind: BoxKind) -> Offer {
-        match kind {
-            BoxKind::Session => self.session,
-            BoxKind::Task => self.task,
-        }
-    }
-
     /// Whether a box of `kind` serves this request.
     #[must_use]
     pub const fn offered_in(&self, kind: BoxKind) -> bool {
-        !matches!(self.offer(kind), Offer::No)
+        match self.offered {
+            Offered::Every => true,
+            Offered::Only(only) => matches!(
+                (only, kind),
+                (BoxKind::Session, BoxKind::Session) | (BoxKind::Task, BoxKind::Task)
+            ),
+        }
     }
 
     /// The `min` command a person types for this request in a box of `kind`.
     #[must_use]
     pub const fn typed_in(&self, kind: BoxKind) -> Option<&'static str> {
-        match self.offer(kind) {
-            Offer::Typed(typed) => Some(typed),
-            Offer::No | Offer::Untyped => None,
+        if self.offered_in(kind) {
+            self.typed
+        } else {
+            None
         }
     }
 }
@@ -104,98 +98,107 @@ impl InBoxListing {
 const fn listing(
     command: InBoxCommand,
     method: &'static str,
-    session: Offer,
-    task: Offer,
+    offered: Offered,
+    typed: Option<&'static str>,
 ) -> InBoxListing {
     InBoxListing {
         command,
         method,
-        session,
-        task,
+        offered,
+        typed,
     }
 }
+
+const SESSION: Offered = Offered::Only(BoxKind::Session);
+const TASK: Offered = Offered::Only(BoxKind::Task);
 
 /// Every in-box request, in the order a box lists them.
 pub const IN_BOX_COMMANDS: &[InBoxListing] = &[
     listing(
         InBoxCommand::AddSession,
         "add-session",
-        Offer::Typed("min add --box <pkg>"),
-        Offer::Typed("min add --session <pkg>"),
+        Offered::Every,
+        Some("min add --box <pkg>..."),
     ),
     listing(
         InBoxCommand::AddBuild,
         "add-build",
-        Offer::Typed("min add --build <pkg>"),
-        Offer::Typed("min add --build <pkg>"),
+        Offered::Every,
+        Some("min add --build <pkg>..."),
     ),
     listing(
         InBoxCommand::AddRuntime,
         "add-runtime",
-        Offer::Typed("min add --runtime <pkg>"),
-        Offer::Typed("min add --runtime <pkg>"),
+        Offered::Every,
+        Some("min add --runtime <pkg>..."),
     ),
     listing(
         InBoxCommand::AddTask,
         "add-task",
-        Offer::No,
-        Offer::Typed("min add --task <pkg>"),
+        TASK,
+        Some("min add --task <pkg>..."),
     ),
-    listing(
-        InBoxCommand::AddTransient,
-        "add-transient",
-        Offer::Untyped,
-        Offer::No,
-    ),
+    listing(InBoxCommand::AddTransient, "add-transient", SESSION, None),
     listing(
         InBoxCommand::Search,
         "search",
-        Offer::Typed("min package search <query>"),
-        Offer::Typed("min package search <query>"),
+        Offered::Every,
+        Some("min package search <query>"),
     ),
     listing(
         InBoxCommand::Check,
         "check",
-        Offer::Typed("min check [--fix] [--packages] [--stacks] [<name>...]"),
-        Offer::Typed("min check"),
+        Offered::Every,
+        Some("min check [--fix] [--packages] [--stacks] [<name>...]"),
     ),
     listing(
         InBoxCommand::PatchedPkg,
         "patched-pkg",
-        Offer::Typed("min package patched-build <pkg>"),
-        Offer::Typed("min package patched-build <pkg>"),
+        Offered::Every,
+        Some("min package patched-build <pkg>"),
     ),
     listing(
         InBoxCommand::Run,
         "run",
-        Offer::Typed("min task run <task> [args]"),
-        Offer::Typed("min task run <task>"),
+        Offered::Every,
+        Some("min task run <task> [args]"),
     ),
     listing(
         InBoxCommand::Build,
         "build",
-        Offer::Typed("min package build <pkg>"),
-        Offer::No,
+        SESSION,
+        Some("min package build [--rebuild] [--verbose] <pkg>..."),
     ),
     listing(
         InBoxCommand::Materialize,
         "materialize",
-        Offer::Typed("min materialize -o <path> <output>"),
-        Offer::No,
+        SESSION,
+        Some("min materialize -o <path> [--arch <arch>] <output>"),
     ),
     listing(
         InBoxCommand::NetExpose,
         "net-expose",
-        Offer::Typed("min net expose <port>"),
-        Offer::No,
+        SESSION,
+        Some("min net expose <port>"),
     ),
     listing(
         InBoxCommand::NetExposePublic,
         "net-expose-public",
-        Offer::Untyped,
-        Offer::No,
+        SESSION,
+        None,
     ),
 ];
+
+/// The `min` commands that every kind of box offers, in list order.
+pub fn shared() -> impl Iterator<Item = &'static str> {
+    IN_BOX_COMMANDS
+        .iter()
+        .filter(|listing| listing.offered == Offered::Every)
+        .filter_map(|listing| listing.typed)
+}
+
+/// The `min` helper script installed in a task's sandbox.
+pub const TASK_BOX_HELPER: &str = include_str!("min_helper.sh");
 
 impl InBoxCommand {
     /// This request's entry in [`IN_BOX_COMMANDS`].
@@ -276,7 +279,7 @@ mod tests {
 
     /// The methods the task sandbox's helper script writes to the socket.
     fn task_helper_methods() -> Vec<String> {
-        let script = include_str!("min_helper.sh");
+        let script = TASK_BOX_HELPER;
         let mut found = Vec::new();
         for line in script.lines() {
             let line = line.trim();
@@ -328,8 +331,8 @@ mod tests {
         let task = parse("garbage-input", BoxKind::Task).unwrap_err();
         assert!(task.starts_with("error: this box has no min command for 'garbage-input'."));
         assert!(task.contains("min add --task <pkg>"), "{task}");
-        assert!(task.contains("min add --session <pkg>"), "{task}");
-        assert!(!task.contains("--box"), "{task}");
+        assert!(task.contains("min add --box <pkg>"), "{task}");
+        assert!(!task.contains("--session"), "{task}");
         assert!(!task.contains("min net expose"), "{task}");
 
         let session = parse("build%x", BoxKind::Task).unwrap_err();
