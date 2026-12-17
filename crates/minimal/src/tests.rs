@@ -29323,6 +29323,12 @@ fn a_start_refuses_an_entry_whose_run_command_does_not_resolve() {
                  U+E001): echo {reserved}."
             ),
         ),
+        (
+            "[sessions.dev]\nexec = \"echo %{who}\"\nargs.who = \"string\"\n".to_string(),
+            "Entry dev cannot start: it declares `args` with no `default`, and a start passes \
+             no arguments. Set a `default` for each of them in minimal.toml."
+                .to_string(),
+        ),
     ];
     for (file, expected) in cases {
         let project = tempfile::tempdir().expect("a temp project dir");

@@ -352,6 +352,8 @@ enum NoRunCommand {
     Empty,
     /// The task's strings do not evaluate.
     Evaluation(String),
+    /// The entry's `args` need a value that nothing passes.
+    Args,
     /// The task's `env_vars` sets a name its arguments set too.
     ArgVar(String),
 }
@@ -402,6 +404,11 @@ impl std::fmt::Display for TaskCommandRefused {
                     error.trim_end_matches('.')
                 )
             }
+            NoRunCommand::Args => write!(
+                f,
+                "Task {task} declares `args` with no `default`, and {verb} passes them no \
+                 value. Set a `default` for each of them in minimal.toml."
+            ),
             NoRunCommand::ArgVar(name) => write!(
                 f,
                 "Task {task} sets `{name}` in `env_vars`, and {verb} sets `{name}` from the \
@@ -437,6 +444,11 @@ fn fmt_entry_command_refused(
             f,
             "Entry {entry} cannot start: {}.",
             error.trim_end_matches('.')
+        ),
+        NoRunCommand::Args => write!(
+            f,
+            "Entry {entry} cannot start: it declares `args` with no `default`, and a start \
+             passes no arguments. Set a `default` for each of them in minimal.toml."
         ),
         NoRunCommand::ArgVar(name) => write!(
             f,
@@ -575,7 +587,7 @@ pub(crate) fn run_command(
 /// # Errors
 ///
 /// [`TaskCommandRefused`] worded for the entry, when the command does not
-/// resolve, and [`TaskArgsRefused`] for arguments its `args` do not take.
+/// resolve.
 pub(crate) fn entry_run_command(
     entry: &str,
     declared: &mfile::Task,
@@ -598,6 +610,9 @@ fn resolve_run_command(
         entry,
     };
     mctx::task_run_command(declared, verb, task, args).map_err(|error| match error {
+        // The usage text names a command that takes the arguments, and no
+        // command passes arguments to an entry with a terminal.
+        mctx::RunCommandError::Usage { .. } if entry => refused(NoRunCommand::Args).into(),
         mctx::RunCommandError::Usage { plain, ansi } => TaskArgsRefused { plain, ansi }.into(),
         mctx::RunCommandError::Steps => refused(NoRunCommand::Steps).into(),
         mctx::RunCommandError::NoCommand => refused(NoRunCommand::Empty).into(),
