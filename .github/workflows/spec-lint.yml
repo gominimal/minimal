@@ -149,7 +149,7 @@ jobs:
           [ -n "$changed_out" ] && mapfile -t changed <<< "$changed_out"
 
           # A spec directory holds one spec and any number of supporting
-          # documents beside it — `architecture.md` in five of them today.
+          # documents beside it, such as the two beside spec 31.
           # Those are not specs, and linting them reports every required section
           # as missing on a file nobody claimed was a spec. The convention that
           # separates them is the filename: `<slug>/<slug>.md` is the spec.

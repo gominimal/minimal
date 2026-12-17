@@ -159,9 +159,9 @@ A task's `network` can set `mode`, the
 [network mode](../guide/glossary.md#network-mode) of the box. Set
 `mode = "none"` for a task that needs no network. A VM-backed host is
 macOS, or Linux where `/dev/kvm` opens for your user. On a VM-backed host,
-`min` refuses a task whose `mode` is `own_ip`. So check the `mode` before
-you copy the `network` line of a session [entry](../guide/glossary.md#entry)
-into a task. Without a `mode` key, the task shares the network of its host.
+`min task run` refuses a task whose `mode` is `own_ip` unless its box has a
+written name. Run it with `--name <name>`, or set the task's `[box] name`.
+Without a `mode` key, the task shares the network of its host.
 
 ## Import and export files
 
@@ -170,7 +170,7 @@ leaves out every directory named `target` or `node_modules`, at any depth,
 so a task cannot read a file below one. Put an input file in the project,
 outside those directories, before you run the task.
 
-A task table also has a `patches` key, which maps a file or a directory into
+A task table also has a `attachments` key, which maps a file or a directory into
 the box. In `min task run` it copies no file from the host. A `~/` path
 in that key names the home directory of the box, not your home directory on
 the host. The [tasks reference](../reference/tasks.md) describes the key.

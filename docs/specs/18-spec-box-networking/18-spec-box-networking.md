@@ -130,7 +130,7 @@ box that holds it returns to `running`. These terms follow the decision in
 
 - **NET-001** WHEN a request arrives at the hostname proxy for the `<name>.min.internal` name of an active box THE SYSTEM SHALL route it to that box, own-address sessions on the VM host included.
   tier:     T0
-  verify:   cargo nextest run -p minimald proxy_routes_min_internal_for_own_ip_session_on_vm_host
+  verify:   cargo nextest run -p minimald proxy_routes_min_internal_for_own_ip_box_on_vm_host
   <!-- S1a/AC1; prose 1; event-driven -->
   - IF the hostname proxy refuses a request THEN THE SYSTEM SHALL log the refusal with its reason.
     tier:   T0
@@ -283,20 +283,20 @@ box that holds it returns to `running`. These terms follow the decision in
     tier:   T0
     verify: cargo nextest run -p minimal activate_host_line_carries_finish_setup_clause_while_items_missing
     <!-- state-driven; the pointer NET-122 owes an unfinished host, so a session start and `min finalize-install --show` agree on whether anything is left; the host line prints for the pointer alone when it has nothing else to say; a finished host has no pointer -->
-  - WHEN `min ls -o wide` runs THE SYSTEM SHALL state the same naming surface and the same way to open a box as the start's result line and host line, beside its rows for the hostname-proxy port and the DNS service.
+  - WHEN `min ls -o wide` runs THE SYSTEM SHALL state the same naming surface and the same way to open a box as the start's result line and host line, on the box-names line that ends its footer, which gives the address of each port the hostname proxy serves and, where host-OS resolution answers box names, the address of the DNS service.
     tier:   T0
-    verify: cargo nextest run -p minimal ls_name_surface_matches_activate_host_line
-    <!-- event-driven; the listing is per daemon and names no box, so it states the surface for any box name; the two surfaces state one fact, so a reader of either learns the same path; the finish-setup pointer is shared with the host line while any item is missing; a listener failure (NET-020) stays on the hostname-proxy row -->
+    verify: cargo nextest run -p minimal ls_footer_matches_activate_host_line
+    <!-- event-driven; the listing is per daemon and names no box, so it states the surface for any box name; the two surfaces state one fact, so a reader of either learns the same path; the finish-setup pointer is shared with the host line while any item is missing; the footer of `-o wide` is the counts line, then each host's resources on a line of its own, then the box-names line (gominimal/minimal#4258); a listener failure (NET-020) is a warning line above the list, and the box-names line names no proxy that does not serve -->
 
 - **NET-019** WHERE host-OS resolution and published addresses are both deployed on the host THE SYSTEM SHALL keep the hostname proxy serving.
   tier:     T0
   verify:   cargo nextest run -p minimald proxy_keeps_serving_after_supersession
   <!-- S1b-3; prose 12; optional-feature; interview decision; WHERE per design §7.1 v0.5 -->
 
-- **NET-020** IF the host-side hostname listener cannot bind or publish THEN THE SYSTEM SHALL print the reason and the remedy in `min session start`, in place of the host line's statement of how to open the box, with the finish-setup pointer after it when one applies, and in `min ls -o wide` on its hostname-proxy row.
+- **NET-020** IF the host-side hostname listener cannot bind or publish THEN THE SYSTEM SHALL print the reason and the remedy in `min session start`, in place of the host line's statement of how to open the box, with the finish-setup pointer after it when one applies, and in `min ls -o wide` on a warning line above the list.
   tier:     T0
   verify:   cargo nextest run -p minimal listener_failure_reported_with_remedy
-  <!-- S2a/AC1; prose 13; unwanted; the host line stays one line (NET-142): the cause stands in for how to open the box whether that path was the proxy or native DNS, since native DNS answers through the same listener, and the finish-setup pointer is decided on its own; in `min ls` the cause takes the row that names the listener, and the naming-surface statement keeps its wording (NET-142), since the surface is unchanged and only its listener is down ; gominimal/minimal#4211 (Karl's ruling): the default `min ls` prints no host rows, and says in one line above its list when the host's own status says box names will not resolve or open -->
+  <!-- S2a/AC1; prose 13; unwanted; the host line stays one line (NET-142): the cause stands in for how to open the box whether that path was the proxy or native DNS, since native DNS answers through the same listener, and the finish-setup pointer is decided on its own; in `min ls -o wide` the cause is one `!` warning line on stderr above the list, the line the default view prints, and the box-names line keeps stating the surface (NET-142) without the proxy that is down, since the surface is unchanged and only its listener is down (gominimal/minimal#4258); gominimal/minimal#4211 (Karl's ruling): the default `min ls` prints no host rows, and says in one line above its list when the host's own status says box names will not resolve or open -->
 
 - **NET-154** WHEN the hostname proxy serves on a port other than its preferred port THE SYSTEM SHALL log a warning that names the preferred port, the reason it was skipped, and the port in use.
   tier:     T0
@@ -311,7 +311,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-151** THE SYSTEM SHALL report in `min ls -o wide` every port the hostname proxy serves.
   tier:     T0
   verify:   cargo nextest run -p minimal ls_reports_every_proxy_port
-  <!-- S2a/AC2, S2b/AC1; ubiquitous; one port normally, two while NET-150 holds both the substitute and the preferred port; gominimal/minimal#4006 (RC3 output pass): the host rows print with `min ls -o wide` only, since host state is not box state -->
+  <!-- S2a/AC2, S2b/AC1; ubiquitous; one port normally, two while NET-150 holds both the substitute and the preferred port; gominimal/minimal#4006 (RC3 output pass): the host facts print with `min ls -o wide` only, since host state is not box state; the ports are on the box-names line that ends its footer (gominimal/minimal#4258) -->
 
 - **NET-021** IF the host-side hostname listener cannot bind or publish THEN THE SYSTEM SHALL retry with backoff until it succeeds.
   tier:     T0
@@ -341,7 +341,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-026** WHEN `min` connects to a daemon THE SYSTEM SHALL discover the hostname-proxy port in use and print it.
   tier:     T0
   verify:   cargo nextest run -p minimal min_prints_discovered_proxy_port
-  <!-- S2b/AC1; prose 16; event-driven; `min ls` prints the port on its `HOSTNAME PROXY:` row on every host, and that row is where the test reads it; the activate host line (NET-142) carries it only in its proxy form, since on a host with native DNS deployed the line names no port; for a script, the port the daemon reports (the one its boxes dial) is `hostname_proxy_port` in `min host show <host> -o json`, which spec 28 defines under BCLI-048 (gominimal/minimal#3937) -->
+  <!-- S2b/AC1; prose 16; event-driven; `min ls -o wide` gives the port on the box-names line that ends its footer on every host, and that line is where the test reads it; the activate host line (NET-142) carries it only in its proxy form, since on a host with native DNS deployed the line names no port; for a script, the port the daemon reports (the one its boxes dial) is `hostname_proxy_port` in `min host show <host> -o json`, which spec 28 defines under BCLI-048 (gominimal/minimal#3937) -->
 
 - **NET-027** WHILE two daemons run on one machine THE SYSTEM SHALL route both daemons' box hostnames at the same time.
   tier:     T0
@@ -391,7 +391,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-043** WHERE the host is un-enrolled, WHEN `min net expose <port>` is run inside a box THE SYSTEM SHALL send the same request shape to the local daemon and evaluate it against the box's `dynamic_ingress` setting.
   tier:     T0
   verify:   cargo nextest run -p minimald expose_unenrolled_local_rpc_evaluates_dynamic_ingress
-  <!-- S5/AC1; prose 28; feature+event; `dynamic_ingress` is design §7.1's name and supersedes 03-spec R2.3's `dynamic_allowed_ports`, which no crate implements (Design reasoning, field names) -->
+  <!-- S5/AC1; prose 28; feature+event; `dynamic_ingress` is design §7.1's name and supersedes the earlier name `dynamic_allowed_ports`, which no crate implements (Design reasoning, field names) -->
 
 - **NET-044** WHEN a dynamic ingress request is decided `allow` THE SYSTEM SHALL publish the port and show the mapping in `min box show <box> --network`.
   tier:     T0
@@ -478,7 +478,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-057** WHILE two VMs run THE SYSTEM SHALL show the VM per box in `min box list -o wide` and in its machine-readable output.
   tier:     T0
   verify:   cargo nextest run -p minimal ls_shows_vm_per_box
-  <!-- S7b/AC1; prose 37; state-driven; the VM is the box's host, shown in the HOST column of `-o wide` and always as `host` in `-o json`. `min ls` shows the `min box list --all` table, so the same holds there (Karl's ruling on gominimal/minimal#3937, 2026-12-02). `min ls` also names each VM's host rows by that VM -->
+  <!-- S7b/AC1; prose 37; state-driven; the VM is the box's host, shown in the HOST column of `-o wide` and always as `host` in `-o json`. `min ls` shows the `min box list --all` table, so the same holds there (Karl's ruling on gominimal/minimal#3937, 2026-12-02). `min ls -o wide` also names the VM on each VM's box-names line when more than one VM runs -->
 
 - **NET-152** THE SYSTEM SHALL list in `min box list --all` the boxes of every VM the user created, a stopped VM included, and mark each box on a stopped VM as stopped.
   tier:     T0
@@ -677,7 +677,7 @@ box that holds it returns to `running`. These terms follow the decision in
   tier:     T0
   verify:   cargo nextest run -p minimald own_ip_default_deny_all
   verify:   cargo nextest run -p boxes absent_destination_lists_grant_nothing_once_merged
-  <!-- S9a/AC1; prose 47; feature+event; stated per list, not per section: an absent list in the expanded spec grants nothing (the `network` table merges by key between layers, and a later layer's `egress` table replaces an earlier one whole, as gominimal/arch#188 rules, so an absent list is simply absent; a later layer's `mode = "none"` clears the inherited `egress` and `ingress`), so a section that names only `allow_dns_hosts` reaches its names and no address directly, and allow-all is written out (`0.0.0.0/0` and `::/0` in `allow_subnets`), never left to an absent list; the per-list rule is not mode-qualified, as the architecture's default-deny rule is not: a declared section on a host-address box resolves the same, a host that decides per box reads the resolved shape (NET-079) and refuses a narrowing list it cannot enforce, and only the absent-section default is an own-address box's; `allow_protocols` is a filter over the reach the two destination lists grant and grants none itself, so its absence narrows nothing and `allow_subnets = ["0.0.0.0/0"]` alone is allow-all; `::/0` grants nothing until an IPv6 path exists (NET-082) and is written as the forward-compatible spelling; supersedes the shipped 03-spec R2.1 meaning of an absent `allow_subnets` or `allow_dns_hosts` list, allow-all, in a declared section, and with it R2.1's allow-all for an own-address box with no `egress` section; NET-076 binds the announcement window and NET-077 the opt-out -->
+  <!-- S9a/AC1; prose 47; feature+event; stated per list, not per section: an absent list in the expanded spec grants nothing (the `network` table merges by key between layers, and a later layer's `egress` table replaces an earlier one whole, as gominimal/arch#188 rules, so an absent list is simply absent; a later layer's `mode = "none"` clears the inherited `egress` and `ingress`), so a section that names only `allow_dns_hosts` reaches its names and no address directly, and allow-all is written out (`0.0.0.0/0` and `::/0` in `allow_subnets`), never left to an absent list; the per-list rule is not mode-qualified, as the architecture's default-deny rule is not: a declared section on a host-address box resolves the same, a host that decides per box reads the resolved shape (NET-079) and refuses a narrowing list it cannot enforce, and only the absent-section default is an own-address box's; `allow_protocols` is a filter over the reach the two destination lists grant and grants none itself, so its absence narrows nothing and `allow_subnets = ["0.0.0.0/0"]` alone is allow-all; `::/0` grants nothing until an IPv6 path exists (NET-082) and is written as the forward-compatible spelling; supersedes the earlier shipped meaning of an absent `allow_subnets` or `allow_dns_hosts` list, allow-all, in a declared section, and with it the earlier allow-all for an own-address box with no `egress` section; NET-076 binds the announcement window and NET-077 the opt-out -->
   - WHERE the opt-out flag is not set, WHEN the user activates an own-address box with no `egress` section THE SYSTEM SHALL print one line that names the deny-all default and the flags that declare reach.
     tier:   T0
     verify: cargo nextest run -p minimal deny_all_in_force_note_printed
@@ -696,7 +696,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-077** WHERE the deny-all opt-out flag is set THE SYSTEM SHALL keep the shipped allow-all meaning of an absent `egress` section and of an absent allow list in a declared one.
   tier:     T0
   verify:   cargo nextest run -p minimald deny_all_opt_out_keeps_prior_default
-  <!-- S9a/AC2; prose 48; optional-feature; the shipped meaning is 03-spec R2.1's; the opt-out is one flag for the section and its lists, since NET-074 is the one rule it defers -->
+  <!-- S9a/AC2; prose 48; optional-feature; the shipped meaning is the earlier one, where an absent `egress` section and an absent `allow_subnets` or `allow_dns_hosts` list allow all; the opt-out is one flag for the section and its lists, since NET-074 is the one rule it defers -->
 
 - **NET-078** THE SYSTEM SHALL classify node-plane traffic and the host-address cohort separately with distinct source identities.
   tier:     T0
@@ -1050,7 +1050,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-139** WHILE the daemon is VM-hosted THE SYSTEM SHALL accept a vsock connection to its RPC listener only from peer CID 2 (`VMADDR_CID_HOST`), deciding at accept before any request byte is read, and SHALL refuse every other CID with one rate-limited audited line naming the peer CID.
   tier:     T0
   verify:   cargo nextest run -p minimald vsock_rpc_refuses_non_host_cid
-  <!-- S10a/AC3; prose 53; state-driven; the vsock channel into a VM is host→guest only (architecture.md, Deployment Styles, BareMetalVM; spec 01 line 181 already has the READY marker on CID 2 port 7350); local trust rides the host-side helper's UDS authentication, never the transport (lines 1187 and 757); a guest-local peer — loopback CID 1, the VM's own CID, or any sibling — is not the host and is refused whatever the seal's state (NET-137); `Auth::Local` over vsock therefore means "the host-side helper authenticated this peer", nothing more -->
+  <!-- S10a/AC3; prose 53; state-driven; the vsock channel into a VM is host→guest only (architecture.md, Deployment Styles, BareMetalVM; the boot READY marker already works this way: the guest connects to CID 2 port 7350 and writes `READY`); local trust rides the host-side helper's UDS authentication, never the transport (lines 1187 and 757); a guest-local peer — loopback CID 1, the VM's own CID, or any sibling — is not the host and is refused whatever the seal's state (NET-137); `Auth::Local` over vsock therefore means "the host-side helper authenticated this peer", nothing more -->
 
 - **NET-084** IF a frame on the egress relay carries a source address other than the box's lease THEN THE SYSTEM SHALL reject it.
   tier:     T2
@@ -1141,7 +1141,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-120** THE SYSTEM SHALL accept an `egress` section on a host-address box.
   tier:     T0
   verify:   cargo nextest run -p boxes egress_on_host_ip_box_accepted
-  <!-- S9b/AC2; ubiquitous; supersedes the shipped 03-spec R2.1 rule that `egress` on a HostNet PTask is a parse-time error, which the daemon's session RPC still enforces; NET-079 and NET-080 presuppose this; NET-065 keeps the `none` rejection -->
+  <!-- S9b/AC2; ubiquitous; supersedes the earlier shipped rule that `egress` on a HostNet PTask is a parse-time error, which the daemon's session RPC still enforces; NET-079 and NET-080 presuppose this; NET-065 keeps the `none` rejection -->
 
 - **NET-140** WHEN a box is activated with `--deny-all-egress` THE SYSTEM SHALL declare every allow list in its `egress` section present and empty.
   tier:     T0
@@ -1494,8 +1494,8 @@ bind the announcement and the opt-out flag for the deny-all default because
 both are observable; recording the window only in the plan was considered and
 rejected as leaving the opt-out flag unbound. Precedence: before the default is
 in force, and whenever the opt-out flag is set, an absent `egress` section, and
-an absent allow list in a declared one, keep the shipped allow-all meaning of
-03-spec R2.1; once in force without the opt-out, NET-074 and NET-075 apply. The
+an absent allow list in a declared one, keep the earlier shipped allow-all
+meaning; once in force without the opt-out, NET-074 and NET-075 apply. The
 default is now in force, so the announcement window NET-076 bound is over.
 
 **Bounds that were chosen here.** "Local-only" for `*.min.internal` means the
@@ -1555,7 +1555,7 @@ moment nobody asked for it. The caller retries once a human is attached.
 
 **Field names follow the shipped crate, and three shipped rules are
 superseded.** `dynamic_ingress` (NET-043 to NET-047) is [design §7.1][design]'s
-name for the setting the shipped 03-spec R2.3 called `dynamic_allowed_ports`; no
+name for the setting the earlier networking spec called `dynamic_allowed_ports`; no
 crate implements either, so the architecture's name is taken with no
 compatibility clause. Three egress fields are bound in the nested spelling the
 session crate's `EgressPolicy` carries, `egress.allow_subnets`,
@@ -1567,15 +1567,15 @@ is introduced here, in the same spelling, from design §5.3's
 ([box.toml](https://github.com/gominimal/arch/blob/8640f85e193d11b8feb1ae64a0d4db287e67f064/box.toml); design §4.3,
 §5.3, §7.1), and the box-spec schema work
 ([gominimal/inbox#570](https://github.com/gominimal/inbox/issues/570)) owns the
-reconciliation. Three shipped rules are superseded: 03-spec R2.1's parse-time
+reconciliation. Three shipped rules are superseded: the parse-time
 error for `egress` on a HostNet PTask (NET-120), because the two-address
 classifier (NET-078, design §4.1) gives the host-address cohort an enforcement
 identity and the deny-all story for those boxes (NET-079, NET-080) needs the
 declaration, while NET-065 keeps the rejection for `none` boxes, where there is
-nothing to enforce; R2.1's allow-all meaning of an absent `allow_subnets` or
+nothing to enforce; the allow-all meaning of an absent `allow_subnets` or
 `allow_dns_hosts` list in a declared section on any box, and so of an absent
 `egress` section on an own-address box (NET-074, inside the window NET-076 and
-NET-077 bind), `allow_protocols` keeping its meaning as a filter; and R2.3's
+NET-077 bind), `allow_protocols` keeping its meaning as a filter; and the name
 `dynamic_allowed_ports` (NET-043). **Command tree.** This document binds
 `min session start` and `min box show <box> --network`, the architecture's
 command tree's names. BCLI-042 removed the earlier spellings,

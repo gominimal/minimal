@@ -1,20 +1,13 @@
-//! The text a failed run prints for a person, in the `error:` shape of the
-//! style guide (`docs/internal/cli-output.md`, rule 4): one sentence that
-//! says what failed, then at most two `→ <command>  <what it does>` steps.
+//! The text a failed run prints for a person: one `error:` sentence, then at most two
+//! `→ <command>  <what it does>` steps.
 //!
-//! This text is for a terminal or a log a person reads. A machine-output
-//! run (`-o json`, `-o jsonl`, `-o yaml`) never reaches it: its error
-//! object keeps the error's own `Display` as its `message`, so the object
-//! stays byte for byte what it was. That is why a refusal's wording here
-//! can differ from its `Display`.
-//!
-//! [`problem_for`] picks the text for the errors it knows. Any other error
-//! prints as it always did, `error: {e:#}`.
+//! A machine-output run (`-o json`, `-o jsonl`, `-o yaml`) never reaches it. Its error object keeps
+//! the error's own `Display` as its `message`, so a refusal's wording here can differ from its
+//! `Display`. Errors that [`problem_for`] does not know print as `error: {e:#}`.
 
 use crate::human_output::Problem;
 
-/// The person's text for `e`, or `None` when `e` has no text of its own
-/// here and prints as `error: {e:#}`.
+/// The person's text for `e`, or `None` when it prints as `error: {e:#}`.
 #[must_use]
 pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
     if let Some(refusal) = e.downcast_ref::<crate::StartEntryRefusal>() {
@@ -41,6 +34,11 @@ pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
     if let Some(refused) = e.downcast_ref::<crate::DaemonCreateRefusal>() {
         return refused.problem();
     }
+    // gominimal/minimal#4258: a name that breaks a naming rule reads the
+    // same from `min box rename` as from `min session start --name`.
+    if let Some(refused) = e.downcast_ref::<crate::BoxRenameRefusal>() {
+        return crate::cmd::name_rule_problem(refused.message());
+    }
     if let Some(held) = e.downcast_ref::<crate::StartNameHeld>() {
         return Some(held.problem());
     }
@@ -65,16 +63,11 @@ pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
     None
 }
 
-/// The error of `min add` and `min update`: the build context's error as
-/// its text, as before, except a [`NoProjectFile`], which stays itself so
-/// [`problem_for`] finds it, and an `io::Error`, which stays itself so a
-/// closed stdout ends the run with 141. Its `Display` is the same either
-/// way.
+/// The error of `min add` and `min update`. A [`NoProjectFile`] stays itself so [`problem_for`]
+/// finds it, and an `io::Error` stays itself so a closed stdout ends the run with 141.
 #[must_use]
 pub fn from_mctx(e: mctx::Error) -> anyhow::Error {
     match e {
-        // A write to a closed stdout stays an `io::Error`, so the run ends
-        // quietly with 141.
         mctx::Error::Other(inner)
             if inner.is::<NoProjectFile>() || inner.is::<std::io::Error>() =>
         {
@@ -84,10 +77,8 @@ pub fn from_mctx(e: mctx::Error) -> anyhow::Error {
     }
 }
 
-/// A project folder with no `minimal.toml` in it or above it, for a
-/// command that does not end with the not-found exit code. Its `Display`
-/// is the text the command gave before the person's text was written, so
-/// the `-o json` error object keeps it.
+/// A project folder with no `minimal.toml` in it or above it, for a command that does not end with
+/// the not-found exit code. The `-o json` error object keeps its `Display`.
 #[derive(Debug)]
 pub struct NoProjectFile {
     /// The folder the search started from.
@@ -104,30 +95,24 @@ impl std::fmt::Display for NoProjectFile {
 
 impl std::error::Error for NoProjectFile {}
 
-/// The folder a command looked for its `minimal.toml` from, so the text of
-/// a problem with that file names the file by its path. Set where a start
-/// or a task run reads the file.
+/// The folder a command looked for its `minimal.toml` from, so a problem names the file by path.
 static PROJECT_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
-/// Notes the folder this run looks for its `minimal.toml` from.
 pub fn note_project_dir(dir: &std::path::Path) {
     *PROJECT_DIR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir.to_path_buf());
 }
 
-/// The task this run runs, and whether its host is a VM host, for the
-/// text of a refusal that names the task.
+/// The task this run runs and whether its host is a VM host, for a refusal that names the task.
 static TASK_RUN: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 
-/// Notes that this run is `min task run <task>`, on a VM host or not.
 pub fn note_task_run(task: &str, vm_host: bool) {
     *TASK_RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((task.to_owned(), vm_host));
 }
 
-/// The task this run runs on a VM host, when it is a task run there.
 #[must_use]
 pub(crate) fn task_run_on_vm_host() -> Option<String> {
     TASK_RUN
@@ -137,9 +122,8 @@ pub(crate) fn task_run_on_vm_host() -> Option<String> {
         .and_then(|(task, vm_host)| vm_host.then(|| task.clone()))
 }
 
-/// The project's `minimal.toml` as a problem names it: its path, with the
-/// home folder as `~`, or the bare file name when no folder was noted or
-/// no file is found from it.
+/// The project's `minimal.toml` as a problem names it: its path with the home folder as `~`, or
+/// the bare file name when no folder was noted or no file is found from it.
 #[must_use]
 pub fn project_file_shown() -> String {
     let dir = PROJECT_DIR
@@ -149,11 +133,15 @@ pub fn project_file_shown() -> String {
     dir.and_then(|dir| crate::cmd::located_mfile(&dir))
         .map_or_else(
             || mfile::MFILE_NAME.to_owned(),
-            |file| printable(&crate::human_output::shown_path(&file)),
+            |file| shown_project_file(&file),
         )
 }
 
-/// The one text for a folder with no `minimal.toml` in it or above it.
+fn shown_project_file(file: &std::path::Path) -> String {
+    let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    printable(&crate::human_output::shown_path(&file))
+}
+
 #[must_use]
 pub fn no_project_file(dir: &std::path::Path) -> Problem {
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -165,10 +153,8 @@ pub fn no_project_file(dir: &std::path::Path) -> Problem {
     .then("min init", "create one here")
 }
 
-/// The one text for a project `minimal.toml` that the command cannot use.
-/// It opens with the file's path, and the cause names the table and the key
-/// where it knows them. `None` for a refusal that a loadout or a flag
-/// causes: its own text names the loadout or the flag, not the file.
+/// `None` for a refusal that a loadout or a flag causes, because its own text names that instead
+/// of the file.
 #[must_use]
 pub fn invalid_project_file(error: &mfile::Error) -> Option<Problem> {
     if !error.is_in_project_file() {
@@ -177,15 +163,14 @@ pub fn invalid_project_file(error: &mfile::Error) -> Option<Problem> {
     if let Some(problem) = misplaced_setting(error) {
         return Some(problem);
     }
-    // A cause that names the file first is not given the name twice. A
-    // TOML syntax error carries an excerpt and a caret on the lines after
-    // its first: they print as they are, after the `error:` line.
+    // A TOML syntax error carries an excerpt and a caret on the lines after its first. They print
+    // as they are, after the `error:` line.
     let cause = error.to_string();
     let mut lines = cause.lines();
     let first = lines.next().unwrap_or_default().trim_end().to_owned();
     let detail: Vec<String> = lines.map(str::to_owned).collect();
     let file = project_file_shown();
-    // A cause that opens with the file, by any path, names it once.
+    // A cause that opens with the file, by any path, is not given the name twice.
     let named = first
         .split_once(": ")
         .filter(|(head, _)| head.ends_with(mfile::MFILE_NAME) && !head.contains(' '))
@@ -200,13 +185,8 @@ pub fn invalid_project_file(error: &mfile::Error) -> Option<Problem> {
     Some(Problem::new(first).with_detail(detail))
 }
 
-/// The keys of a `[network]` table, which an entry sets under `network`.
 const NETWORK_KEYS: &[&str] = &["mode", "ingress", "egress", "uses"];
 
-/// The person's text for a key of an entry table in the project's
-/// `minimal.toml` that is not a box setting: the file and the table, the
-/// key, and for a key of `[network]` set one level too high, where it
-/// belongs with its value. `None` for any other error.
 fn misplaced_setting(error: &mfile::Error) -> Option<Problem> {
     let mfile::Error::InvalidSpecKey {
         key,
@@ -239,8 +219,6 @@ fn misplaced_setting(error: &mfile::Error) -> Option<Problem> {
     )
 }
 
-/// The value `key` has in `table`, such as `[sessions.default]`, of the
-/// project's `minimal.toml`, as TOML writes it.
 fn written_value(table: &str, key: &str) -> Option<String> {
     let dir = PROJECT_DIR
         .lock()
@@ -259,25 +237,18 @@ fn written_value(table: &str, key: &str) -> Option<String> {
     Some(at.get(key)?.to_string())
 }
 
-/// What a lookup in `minimal.toml` did not find: an entry, a session
-/// entry or a task.
+/// What a lookup in `minimal.toml` did not find: an entry, a session entry or a task.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Lookup {
-    /// The kind, singular: `entry`.
     pub one: &'static str,
-    /// The kind, plural: `entries`.
     pub many: &'static str,
     /// The `min init` flag that adds one, such as `--task`, when the file
     /// declares none.
     pub init_flag: Option<&'static str>,
 }
 
-/// The most names a refusal lists before `…`.
 const LISTED_NAMES: usize = 6;
 
-/// The one text for a name that `minimal.toml` does not declare (an
-/// entry, a session entry or a task): it names the file, and lists what
-/// the file does declare on the line under it.
 pub(crate) fn not_declared(lookup: Lookup, name: &str, declared: &[String]) -> Problem {
     let name = printable(name);
     let file = project_file_shown();
@@ -307,8 +278,8 @@ pub(crate) fn not_declared(lookup: Lookup, name: &str, declared: &[String]) -> P
     .with_detail([format!("  {many}: {}", list.join(", "))])
 }
 
-/// `text` with each control character escaped, so a name from an
-/// untrusted `minimal.toml` cannot move the cursor or fake a line.
+/// `text` with each control character escaped, so a name from an untrusted `minimal.toml` cannot
+/// move the cursor or fake a line.
 pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
@@ -326,8 +297,6 @@ mod tests {
     use super::*;
     use crate::human_output::Style;
 
-    // #4006 review: `min update | head -c0` ends quietly. The closed
-    // stdout's error keeps its type through the build context's error.
     #[test]
     fn human_errors_from_mctx_keeps_a_broken_pipe() {
         let e = from_mctx(mctx::Error::Other(anyhow::Error::new(
@@ -349,8 +318,6 @@ mod tests {
         );
     }
 
-    // #4006 review: a TOML syntax error keeps its excerpt and caret on
-    // lines of their own, under the `error:` line.
     #[test]
     fn human_errors_toml_syntax_error_keeps_its_layout() {
         let error = mfile::File::from_toml_bytes(b"[tasks.t]\necho = \n")
@@ -405,6 +372,46 @@ mod tests {
         assert_eq!(
             not_declared(session, "x\u{1b}", &["default".into()]).render(Style::plain()),
             "error: minimal.toml has no session entry named x\\u{1b}.\n  Session entries: default\n"
+        );
+    }
+
+    /// gominimal/minimal#4258: `min box rename` to a reserved name says it
+    /// in the words `min session start --name` uses.
+    #[test]
+    fn rename_to_a_reserved_name_reads_as_a_start_does() {
+        let refused = anyhow::Error::new(crate::BoxRenameRefusal {
+            message: "Cannot name a box `self`: the name `self` is reserved. Choose another name."
+                .to_owned(),
+            exit_code: crate::BoxRenameRefusal::NAME_RULE_EXIT_CODE,
+        });
+        assert_eq!(
+            super::problem_for(&refused)
+                .expect("a naming-rule refusal has its own text")
+                .render(Style::plain()),
+            "error: self can't be a box name: the name self is reserved.\n"
+        );
+        // The JSON message stays the daemon's text.
+        assert_eq!(
+            refused.to_string(),
+            "Cannot name a box `self`: the name `self` is reserved. Choose another name."
+        );
+    }
+
+    /// gominimal/minimal#4258: one path form for the project file, so the
+    /// unsupported Box Type refusal (BOX-063) names it the same way from
+    /// `min box spec`, which notes the folder as `.`, and from `min box
+    /// start`, which notes it in full.
+    #[test]
+    fn project_file_is_shown_by_its_whole_path() {
+        let cwd = std::env::current_dir().expect("a working folder");
+        let whole = crate::human_output::shown_path(&cwd.join(mfile::MFILE_NAME));
+        assert_eq!(
+            super::shown_project_file(std::path::Path::new("./minimal.toml")),
+            whole
+        );
+        assert_eq!(
+            super::shown_project_file(&cwd.join(mfile::MFILE_NAME)),
+            whole
         );
     }
 }
