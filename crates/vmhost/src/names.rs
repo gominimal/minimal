@@ -205,7 +205,10 @@ pub fn persisted_box_names(state_dir: &Path) -> Vec<PersistedBox> {
         .collect()
 }
 
-fn persisted_creations(state_dir: &Path) -> Vec<Creation> {
+/// Reads the creations of the [`REGISTRY_FILE`] in `state_dir`, read-only. A file that is
+/// missing, unreadable, unparsable or of another version holds none.
+#[must_use]
+pub fn persisted_creations(state_dir: &Path) -> Vec<Creation> {
     #[derive(serde::Deserialize)]
     struct Version {
         version: u32,
