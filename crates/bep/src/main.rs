@@ -36,6 +36,7 @@ use bep::proxy::{self, Admission, AuditWriter, Proxy, StoreAuthorities, SystemRe
 use bep::publish::{Identity, PublishError, certificate_fingerprint};
 use bep::redeemer::{BoxRedeemer, Revocations, StoreRules};
 use bep::revoke;
+use bep::seal;
 use bep::signin::{self, HostKeychain, Keychain, Narrowed, RefreshError, Refreshed, TokenEndpoint};
 use bep::store;
 use clap::{Parser, Subcommand};
@@ -1732,6 +1733,11 @@ impl TokenEndpoint for GitHubTokenEndpoint {
 /// The host of GitHub's REST API, which narrows a token.
 const GITHUB_API_HOST: &str = "api.github.com";
 
+/// The capacity of the buffer [`scoped_body`] writes to. A narrowing comes from
+/// a sealed value of at most [`seal::MAX_SEALED_LEN`] bytes, so the rest is
+/// room for the token and the field names.
+const SCOPED_BODY_CAPACITY: usize = 4 * seal::MAX_SEALED_LEN;
+
 /// The JSON body that asks GitHub to narrow `token` to `narrowing`.
 fn scoped_body(token: &str, narrowing: &Narrowing) -> Result<Zeroizing<String>, RefreshError> {
     #[derive(serde::Serialize)]
@@ -1741,7 +1747,7 @@ fn scoped_body(token: &str, narrowing: &Narrowing) -> Result<Zeroizing<String>, 
         repositories: &'a [String],
         permissions: BTreeMap<&'a str, &'static str>,
     }
-    serde_json::to_string(&Body {
+    let body = Body {
         access_token: token,
         target: &narrowing.owner,
         repositories: &narrowing.repositories,
@@ -1750,9 +1756,17 @@ fn scoped_body(token: &str, narrowing: &Narrowing) -> Result<Zeroizing<String>, 
             .iter()
             .map(|(permission, access)| (permission.as_str(), access.as_str()))
             .collect(),
-    })
-    .map(Zeroizing::new)
-    .map_err(|e| RefreshError::Failed(format!("the narrowing request was not written: {e}")))
+    };
+    let unwritten = |e: &dyn std::fmt::Display| {
+        RefreshError::Failed(format!("the narrowing request was not written: {e}"))
+    };
+    // Reserved up front, so that the token is not left behind in a smaller
+    // buffer when the vector grows.
+    let mut json = Zeroizing::new(Vec::with_capacity(SCOPED_BODY_CAPACITY));
+    serde_json::to_writer(&mut *json, &body).map_err(|e| unwritten(&e))?;
+    String::from_utf8(std::mem::take(&mut *json))
+        .map(Zeroizing::new)
+        .map_err(|e| unwritten(&e))
 }
 
 /// The narrowed token in GitHub's answer `reply` with status `status`. The
@@ -4140,6 +4154,17 @@ mod tests {
                 "permissions": {"contents": "read", "metadata": "read", "workflows": "write"},
             })
         );
+    }
+
+    #[test]
+    fn the_scoped_body_of_the_longest_narrowing_stays_in_its_first_buffer() {
+        let mut narrowing = acme_app();
+        narrowing.repositories = (0..seal::MAX_SEALED_LEN / 100)
+            .map(|n| format!("{n:0>100}"))
+            .collect();
+        let body = scoped_body(&"t".repeat(1024), &narrowing).unwrap();
+        assert!(body.len() > seal::MAX_SEALED_LEN);
+        assert_eq!(body.capacity(), SCOPED_BODY_CAPACITY);
     }
 
     fn reply(owner: &str, selection: &str, permissions: &serde_json::Value) -> Vec<u8> {
