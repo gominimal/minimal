@@ -2771,6 +2771,10 @@ ATO_SEED_DIR="$(hook_mktemp /tmp/mnlato.XXXXXX)"
   printf '\n[sessions.ato]\ntimeout = %s\n' "$ato_secs"
 } > "$ATO_SEED_DIR/minimal.toml"
 mkdir "$ATO_SEED_DIR/.git"
+# The timeout starts when the box's entrypoint starts, which is after this
+# clock reading, so an attach that the timeout ends takes at least the
+# timeout measured from here.
+ato_t0=$(date +%s)
 # shellcheck disable=SC2086
 out="$(cd "$ATO_SEED_DIR" && mnl session start ato --detach --name "$ato_name" ${E2E_ACTIVATE_ARGS:-} 2>"$WORK/ato-start.err")" || {
   echo "::error::'min session start ato --detach --name $ato_name' failed for the attached-timeout proof"
@@ -2782,7 +2786,6 @@ ato_sid="$(printf '%s\n' "$out" | tail -n1 | tr -d '\r')"
 # The shell sleeps longer than the timeout, so only the timeout ends the
 # attach. The driver kills an attach at its own deadline of 240 s, and it
 # exits 0 only when `min box attach` exits 0.
-ato_t0=$(date +%s)
 ato_rc=0
 # shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
 E2E_PTY_COMMANDS="sleep 600" E2E_PTY_EXPECT_EXIT=0 \
@@ -2790,7 +2793,7 @@ E2E_PTY_COMMANDS="sleep 600" E2E_PTY_EXPECT_EXIT=0 \
   >"$WORK/ato.out" 2>"$WORK/ato.err" || ato_rc=$?
 ato_t1=$(date +%s)
 if [ "$((ato_t1 - ato_t0))" -lt "$ato_secs" ]; then
-  echo "::error::the terminal: the attach to $ato_name ended after $((ato_t1 - ato_t0)) s, before the box's timeout of $ato_secs s"
+  echo "::error::the terminal: the attach to $ato_name ended $((ato_t1 - ato_t0)) s after the box was started, before its timeout of $ato_secs s"
   echo "--- transcript ---"; cat "$WORK/ato.out" 2>/dev/null || true
   echo "--- stderr ---"; cat "$WORK/ato.err" 2>/dev/null || true
   ato_fail
@@ -2853,7 +2856,7 @@ fi
 
 mnl box rm --force "$ato_name" </dev/null >/dev/null 2>&1 || true
 rm -rf "$ATO_SEED_DIR"; ATO_SEED_DIR=""
-echo "attached-timeout proof OK (the attach ended after $((ato_t1 - ato_t0)) s with exit 0, listed as exited (timeout))"
+echo "attached-timeout proof OK (the attach ended $((ato_t1 - ato_t0)) s after the start with exit 0, listed as exited (timeout))"
 echo "::endgroup::"
 }
 
