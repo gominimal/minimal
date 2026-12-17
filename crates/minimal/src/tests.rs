@@ -3066,10 +3066,11 @@ fn task_run_provided_hidden_run_removed() {
 /// What the stand-in entrypoint saw of a run: each step, in order.
 type RunLog = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// A stand-in for a box's entrypoint, behind the daemon's exec channel. It acks the run's exec
-/// request as the daemon does, and keeps the run's stdin. When the stdin closes, it writes
-/// `got:<stdin>` on stdout and `diag` on stderr, and ends with `exit`. `minimald`'s mock launcher is
-/// `cfg(test)` inside `minimald`, so a test here cannot start a real entrypoint.
+/// A stand-in for a box's entrypoint, behind the daemon's exec channel. It logs the task variables
+/// the run sends, acks the run's exec request as the daemon does, and keeps the run's stdin. When
+/// the stdin closes, it writes `got:<stdin>` on stdout and `diag` on stderr, and ends with `exit`.
+/// `minimald`'s mock launcher is `cfg(test)` inside `minimald`, so a test here cannot start a real
+/// entrypoint.
 struct StandInEntrypoint {
     exit: u32,
     stdin: Vec<u8>,
@@ -3096,10 +3097,13 @@ impl russh::server::Handler for StandInEntrypoint {
     async fn env_request(
         &mut self,
         channel: russh::ChannelId,
-        _name: &str,
-        _value: &str,
+        name: &str,
+        value: &str,
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if let Some(name) = name.strip_prefix(minimald_rpc::taskenv::TASK_ENV_PREFIX) {
+            self.log.lock().unwrap().push(format!("env {name}={value}"));
+        }
         session.channel_success(channel)
     }
 
@@ -19961,10 +19965,6 @@ fn loadout_refusals_carry_earlier_0_7_hints() {
         "{:#}",
         refusal.error
     );
-}
-
-#[tokio::test]
-async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
 
     // The project's own hook is empty, so its check refuses after a was read.
     std::fs::write(
@@ -19989,6 +19989,10 @@ async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
         "{:#}",
         refusal.error
     );
+}
+
+#[tokio::test]
+async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
     // The grace window's behaviour: past it the legacy spelling is refused
     // at load, as mfile's legacy tests check, and nothing reads it here.
     if mfile::legacy::past_grace(mfile::legacy::this_release()) {
@@ -33576,8 +33580,8 @@ fn a_task_run_sends_no_attachments_on_its_create_request() {
     }
 }
 
-#[test]
-fn a_run_takes_the_variables_and_hooks_of_its_layers() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_takes_the_variables_and_hooks_of_its_layers() {
     let toml = "[defaults]\nenv_vars = { SHARED = \"1\", OWN = \"default\" }\n\n\
                 [defaults.task]\nenv_vars = { TYPED = \"2\" }\n\n\
                 [[defaults.task.lifecycle_hooks]]\n\
@@ -33634,6 +33638,34 @@ fn a_run_takes_the_variables_and_hooks_of_its_layers() {
         Some(1),
         "the stored spec carries the hook"
     );
+
+    // The request that starts the run's command carries the entry's own variable.
+    let (task_env, _) = task::gate_task_env(
+        &GlobalArgs {
+            no_input: true,
+            ..Default::default()
+        },
+        &task::declared_task(root, "build", true).expect("a task"),
+        "build",
+        &boxes::core::source::Source::Project {
+            path: paths::HostPath::try_new(root.to_owned()).unwrap(),
+        },
+        toml::from_str("[vars]\nallow = [\"OWN\"]\n").expect("the policy parses"),
+        std::path::Path::new("user_policy.toml"),
+        |name| std::env::var(name),
+    )
+    .expect("the policy allows OWN");
+    let (_daemon_dir, mut client, log) = stand_in_daemon(0).await;
+    let _channel = task::open_task_box_run(
+        &mut client,
+        boxes::SessionId::mint(),
+        "build",
+        "",
+        &task_env,
+    )
+    .await
+    .expect("the daemon takes the run");
+    assert_eq!(log.lock().unwrap()[..], ["env OWN=mine", "exec"]);
 
     let mut contribution = boxes::wire::request::WireContribution::default();
     crate::put_box_entry(
