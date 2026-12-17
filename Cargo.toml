@@ -43,6 +43,7 @@ members = [
     "crates/stdlib",
     "crates/switch",
     "crates/version",
+    "crates/vmhost",
 ]
 # Local checkout of our ChrisTitusTech/vt100-rust fork (vt100-ctt); built and
 # published standalone.
@@ -305,6 +306,7 @@ sandbox = { path = "crates/sandbox" }
 boxes = { path = "crates/boxes" }
 switch = { path = "crates/switch" }
 version = { path = "crates/version" }
+vmhost = { path = "crates/vmhost" }
 
 stdlib = { path = "crates/stdlib" }
 

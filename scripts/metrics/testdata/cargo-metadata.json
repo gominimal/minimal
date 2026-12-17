@@ -1428,6 +1428,50 @@
    "dependencies": [
     {
      "kind": null,
+     "name": "fd-lock",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "What the min CLI needs to know about a VM without compiling the VM program: its saved state file, its locks and its lifecycle states.",
+   "id": "path+file:///workbench/minimal/crates/vmhost#0.8.0",
+   "manifest_path": "<root>/crates/vmhost/Cargo.toml",
+   "name": "vmhost"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
      "name": "anyhow",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
@@ -2940,6 +2984,12 @@
      "source": null
     },
     {
+     "kind": null,
+     "name": "vmhost",
+     "path": "<root>/crates/vmhost",
+     "source": null
+    },
+    {
      "kind": "dev",
      "name": "camino",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -3512,6 +3562,7 @@
   "path+file:///workbench/minimal/crates/fv-recheck#0.9.0",
   "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
   "path+file:///workbench/minimal/crates/version#0.8.0",
+  "path+file:///workbench/minimal/crates/vmhost#0.8.0",
   "path+file:///workbench/minimal/crates/op#0.0.1",
   "path+file:///workbench/minimal/crates/sandbox#0.0.1",
   "path+file:///workbench/minimal/crates/diagnostics#0.0.1",
