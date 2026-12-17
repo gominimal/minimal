@@ -1,0 +1,44 @@
+[package]
+name = "boxtypes"
+description = "Types that a project file and a box share: the box id, the Box Type names, the network mode and egress section, the checks on a project name, the credential grants and checks, and the service library. Depends on no session-plane crate."
+rust-version.workspace = true
+version = "0.0.1"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+client-config.workspace = true
+serde.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+indoc.workspace = true
+proptest.workspace = true
+serde_json_lenient.workspace = true
+toml.workspace = true
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# `assert!(x.is_empty())` reads as the claim it makes; the lint's rewrite to
+# `assert_eq!(x, "")` or `assert_eq!(x, &[])` says less at the site to gain a
+# value in the failure message. Pedantic as of clippy 1.99; left off here.
+assert_is_empty = "allow"
+# Kept in sync with [workspace.lints.clippy] by hand: this crate cannot inherit
+# the workspace table because it also sets `pedantic` above.
+unchecked_time_subtraction = "warn"
+let_underscore_future = "warn"
+await_holding_lock = "warn"
+await_holding_refcell_ref = "warn"
+unnecessary_safety_doc = "warn"
+float_cmp = "warn"
+float_cmp_const = "warn"
+lossy_float_literal = "warn"
+invalid_upcast_comparisons = "warn"
+rc_mutex = "warn"
+debug_assert_with_mut_call = "warn"
+iter_not_returning_iterator = "warn"
+expl_impl_clone_on_copy = "warn"
+infallible_try_from = "warn"
+dbg_macro = "warn"

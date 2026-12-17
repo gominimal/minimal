@@ -30714,8 +30714,8 @@ fn is_error_code(text: &str) -> bool {
 /// object, read from the product source: the literal each
 /// `MachineModeFailure::new` call passes, each `CODE` constant and `code:`
 /// field, and each literal or string constant a `fn code` returns. The
-/// defined errors of a refused box spec live in the `boxes` crate, so its
-/// `bep.rs` is read too.
+/// defined errors of a refused box spec live in the `boxtypes` crate, so
+/// its `bep.rs` is read too.
 fn emitted_error_codes(manifest_dir: &str) -> std::collections::BTreeSet<String> {
     const NEW_NEEDLE: &str = concat!("MachineModeFailure", "::new(");
     const FN_CODE_NEEDLE: &str = concat!("fn ", "code(");
@@ -30734,7 +30734,7 @@ fn emitted_error_codes(manifest_dir: &str) -> std::collections::BTreeSet<String>
             }
         }
     }
-    files.push(manifest.join("../boxes/src/core/bep.rs"));
+    files.push(manifest.join("../boxtypes/src/core/bep.rs"));
     let sources: Vec<String> = files.iter().map(|path| product_source(path)).collect();
 
     // String constants, so a `fn code` that returns one resolves to its value.
