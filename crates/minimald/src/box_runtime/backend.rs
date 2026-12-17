@@ -199,7 +199,10 @@ impl SandboxBackend {
     /// which reads as an exit the program made. The init's report says it was the signal, so
     /// the account is a signal's and `exit_code` is `None`.
     fn report(&self, s: hakoniwa::ExitStatus) -> ExitReport {
-        let signal = self.init_end.as_deref().and_then(read_init_end_signal);
+        let signal = self
+            .init_end
+            .as_deref()
+            .and_then(sandbox::launch_run::read_init_end_signal);
         ExitReport {
             code: s.code,
             reason: with_init_report(
@@ -226,8 +229,6 @@ pub(super) fn with_init_report(reason: ExitReason, signal: Option<i32>) -> ExitR
         _ => reason,
     }
 }
-
-pub(super) use sandbox::launch_run::read_init_end_signal;
 
 fn signal_name(signal: i32) -> String {
     nix::sys::signal::Signal::try_from(signal)

@@ -953,9 +953,9 @@ pub(crate) struct SandboxLauncher {
     pub(crate) system_cas: Vec<String>,
     pub(crate) spec: LaunchSpec,
     /// Which launcher runs the box's first process: the daemon's choice
-    /// ([`super::chosen_box_launcher`], `MINIMALD_BOX_LAUNCHER`), copied in
+    /// ([`sandbox::config::chosen_box_launcher`], `MINIMALD_BOX_LAUNCHER`), copied in
     /// here so a test can pose either.
-    pub(crate) box_launcher: BoxLauncherChoice,
+    pub(crate) box_launcher: sandbox::config::BoxLauncherChoice,
 }
 
 /// Reaps a freshly spawned sandbox process if the launch is abandoned before the process is
@@ -1664,10 +1664,10 @@ impl BoxLauncher for SandboxLauncher {
         // as the box's three streams and controlling terminal.
         //
         // Past this block is the hakoniwa path, as it is without the switch.
-        if box_launcher == BoxLauncherChoice::Boxlaunch {
+        if box_launcher == sandbox::config::BoxLauncherChoice::Boxlaunch {
             // The box's slot, held from here by the env and then by the
             // launch for as long as the launch lives.
-            let env_args = match super::take_id_slot() {
+            let env_args = match sandbox::config::take_id_slot() {
                 Some(slot) => env_args.with_id_slot(slot),
                 None => env_args,
             };

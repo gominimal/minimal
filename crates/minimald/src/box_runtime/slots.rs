@@ -4,5 +4,3 @@
 //! before its plan until its launch is dropped, and no two live boxes hold
 //! the same one (`boxplan::ids::free_slot`). The slots are the sandbox
 //! layer's, so a run that takes one for itself takes it among the same.
-
-pub(crate) use sandbox::config::take_id_slot;

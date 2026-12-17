@@ -2840,23 +2840,7 @@ impl<C: Channel> Sandbox<C> {
         .await
     }
 
-    /// Runs the invocations in the sandbox, killing the container if `cancel`
-    /// fires.
-    ///
-    /// # Container lifetime (hakoniwa `PR_SET_PDEATHSIG`)
-    ///
-    /// The forked container arms `PR_SET_PDEATHSIG(SIGKILL)`, which Linux
-    /// delivers when the forking *thread* exits, so every container is forked
-    /// on the process-wide fork thread ([`forker::on_fork_thread`]) rather than
-    /// on the caller's. That thread is never retired, so this future may be
-    /// driven from any runtime thread, worker or blocking-pool; see the
-    /// [`forker`] module docs for the failure the fork thread rules out.
-    ///
-    /// `options` is a [`RunOptions`], or only its cancellation token. Every
-    /// invocation starts in [`RunOptions::current_dir`] when it is set. The
-    /// first invocation gets a stdin pipe when [`RunOptions::stdin`] is set,
-    /// and the slot gets that pipe once the process runs. The later
-    /// invocations get no stdin.
+    /// Runs the invocations in the sandbox, killing the container if `cancel` fires.
     ///
     /// A sandbox whose config names the box launcher
     /// ([`config::Config::launcher`]) runs them through

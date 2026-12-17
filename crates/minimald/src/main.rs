@@ -1148,14 +1148,13 @@ async fn async_main(egress: &mut GuestEgress) -> Result<(), MainError> {
     // Which launcher runs a box's first process: hakoniwa unless
     // `MINIMALD_BOX_LAUNCHER=boxlaunch`, read once, here, for the daemon's
     // life. A value that names no launcher stops the start.
-    let box_launcher =
-        minimald::box_runtime::init_box_launcher_from_env().map_err(MainError::Other)?;
+    let box_launcher = sandbox::config::init_box_launcher_from_env().map_err(MainError::Other)?;
     tracing::info!(
         box_launcher = box_launcher.word(),
         "the launcher this daemon runs boxes' first processes with"
     );
     #[cfg(target_os = "linux")]
-    if box_launcher == minimald::box_runtime::BoxLauncherChoice::Boxlaunch
+    if box_launcher == sandbox::config::BoxLauncherChoice::Boxlaunch
         && let Err(unread) = boxlaunch::daemon_ids()
     {
         tracing::warn!(%unread, "the box launcher launches no box");

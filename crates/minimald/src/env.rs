@@ -1660,9 +1660,8 @@ impl BoxChannel {
         let mut ctx = self.task_context(ctx, task_name);
         // Under the switch the run's boxes, one after another, are in a
         // slot of their own beside the session's.
-        if crate::box_runtime::chosen_box_launcher()
-            == crate::box_runtime::BoxLauncherChoice::Boxlaunch
-            && let Some(slot) = crate::box_runtime::take_id_slot()
+        if sandbox::config::chosen_box_launcher() == sandbox::config::BoxLauncherChoice::Boxlaunch
+            && let Some(slot) = sandbox::config::take_id_slot()
         {
             ctx = ctx.with_id_slot(slot);
         }
@@ -1816,8 +1815,8 @@ impl BoxChannel {
             // Under the switch, each invocation's box is the box launcher's,
             // for every task: the same lines, exit and stdin as the run path
             // below, and the same record against the task run.
-            if crate::box_runtime::chosen_box_launcher()
-                == crate::box_runtime::BoxLauncherChoice::Boxlaunch
+            if sandbox::config::chosen_box_launcher()
+                == sandbox::config::BoxLauncherChoice::Boxlaunch
             {
                 relay_task_boxes(
                     invocations.len(),
@@ -3435,7 +3434,7 @@ impl TaskBoxes for PlannedTaskBoxes<'_, '_> {
             planned,
             None,
             self.task_run,
-            crate::box_runtime::Program::Started,
+            sandbox::launch_run::Program::Started,
         )
         .await
         .map_err(|e| match refused_task_box(&e) {

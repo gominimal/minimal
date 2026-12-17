@@ -39,8 +39,7 @@ use boxplan::status::Launch;
 /// not read by then is read at the box's end.
 const PROGRAM_START_GRACE: Duration = Duration::from_millis(250);
 
-pub(crate) use sandbox::config::chosen_box_launcher;
-pub use sandbox::config::{BOX_LAUNCHER_ENV, BoxLauncherChoice, init_box_launcher_from_env};
+use sandbox::config::BOX_LAUNCHER_ENV;
 
 /// A refusal of the sandbox's plan, which names its feature itself, with
 /// the word that the switch is on and what launches the box. An attachment
@@ -86,7 +85,7 @@ pub(crate) fn as_recorded(
 ) -> Option<boxlaunch::FirstExit> {
     sandbox::launch_run::as_its_init_reported(
         first,
-        init_end.and_then(super::backend::read_init_end_signal),
+        init_end.and_then(sandbox::launch_run::read_init_end_signal),
     )
 }
 
@@ -511,7 +510,7 @@ pub(crate) struct Started {
     pub(crate) task_record: Option<TaskContainerRecord>,
 }
 
-pub(crate) use sandbox::launch_run::Program;
+use sandbox::launch_run::Program;
 
 /// Records the box `launching`, held at its gate, against task run `run`,
 /// as a task container is recorded, so a stop of the run's box
@@ -588,6 +587,7 @@ pub(crate) async fn start_box(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sandbox::config::BoxLauncherChoice;
 
     #[test]
     fn the_switch_reads_its_two_words_and_refuses_any_other() {
