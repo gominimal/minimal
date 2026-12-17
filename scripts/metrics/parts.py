@@ -51,6 +51,12 @@ def load_rules(path: Path) -> dict:
         rules = tomllib.load(fh)
     if rules.get("schema") != 1:
         raise SystemExit(f"{path}: unsupported parts schema {rules.get('schema')!r}")
+    if not isinstance(rules.get("root"), str):
+        raise SystemExit(f"{path}: `root` is missing. Set it to the crate root file.")
+    named = rules.get("named", {})
+    for name in rules.get("box_running", {}).get("kept_from", []):
+        if name not in named:
+            raise SystemExit(f"{path}: [box_running].kept_from names {name!r}, which is not in [named]")
     return rules
 
 

@@ -1429,6 +1429,11 @@ EOF
     status=0
     out="$(cd "$tmp" && python3 "$parts" --rules "$root/metrics/parts.toml" --root parts-crate/lib.rs)" || status=$?
     [ "$status" -eq 0 ] && ok "networking that imports no box part exits 0" || bad "clean exit $status: $out"
+    sed 's/^kept_from = .*/kept_from = ["dns"]/' "$root/metrics/parts.toml" > "$tmp/parts-unknown.toml"
+    status=0
+    out="$(cd "$tmp" && python3 "$parts" --rules parts-unknown.toml --root parts-crate/lib.rs 2>&1)" || status=$?
+    [ "$status" -eq 1 ] && grep -qF "parts-unknown.toml: [box_running].kept_from names 'dns', which is not in [named]" <<<"$out" \
+        && ok "an unknown part in kept_from is named with its file" || bad "unknown kept_from exit $status: $out"
 }
 
 nested_inline_modules_are_not_parts() {   # an inline module inside another inline module
