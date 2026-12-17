@@ -4496,7 +4496,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "version",
- "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -5072,7 +5071,6 @@ dependencies = [
  "toml_edit",
  "tracing",
  "url",
- "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -6725,7 +6723,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "walkdir 3.1.1",
 ]
 
 [[package]]
