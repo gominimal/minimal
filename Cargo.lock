@@ -641,6 +641,7 @@ dependencies = [
 name = "boxes"
 version = "0.0.1"
 dependencies = [
+ "boxtypes",
  "camino",
  "client-config",
  "common",
@@ -657,6 +658,20 @@ dependencies = [
  "tracing",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "boxtypes"
+version = "0.0.1"
+dependencies = [
+ "client-config",
+ "indoc",
+ "proptest",
+ "serde",
+ "serde_json_lenient",
+ "toml",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
