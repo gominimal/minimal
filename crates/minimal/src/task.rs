@@ -905,7 +905,7 @@ pub(crate) fn declared_task(
         bail!(untrimmed_task_message(task));
     }
     crate::human_errors::note_project_dir(dir.as_std_path());
-    let file = match mfile::File::from_dir_recursive(dir.as_std_path()) {
+    let file = match crate::project_file(dir) {
         Ok(f) => f,
         Err(mfile::Error::NotFound) => {
             return Err(ProjectFileNotFound {
@@ -1535,6 +1535,10 @@ pub(crate) async fn run_entry_with(
     args: RunEntry,
     proxy: crate::ProxyHost,
 ) -> Result<boxes::SessionId, anyhow::Error> {
+    if !crate::in_one_project_reading() {
+        return crate::with_one_project_reading(Box::pin(run_entry_with(global, args, proxy)))
+            .await;
+    }
     // A network flag typed after the task's first argument would reach the
     // task and leave the box's network unset, so the run refuses it.
     let typed = std::env::args_os()
@@ -1564,7 +1568,7 @@ pub(crate) async fn run_entry_with(
     // creates anything. A lifetime other than `until_complete` from any
     // layer of the entry's expansion is one of them. A broken file is left
     // to `declared_task`, which names it.
-    match mfile::File::from_dir_recursive(utf8_path.as_std_path()) {
+    match crate::project_file(&utf8_path) {
         Ok(file) => {
             // The load prints nothing. Its deprecation hints and
             // unknown-field warnings print here, on stderr, each once.

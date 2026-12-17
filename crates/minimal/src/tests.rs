@@ -34574,3 +34574,96 @@ fn box_help_matches_the_proposal() {
         )
     );
 }
+
+/// The spec, project name and entries a start would read for the project at `root`.
+fn start_settings(root: &camino::Utf8Path) -> (String, Option<String>, Vec<String>) {
+    let mut request = minimald_rpc::CreateSessionRequest::new(
+        String::new(),
+        paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+        boxes::NetworkMode::HostNet,
+        boxes::BoxPolicy::default(),
+    );
+    stamp_session_spec_as(&mut request, root, None, None, None).unwrap();
+    let entries = crate::project_entries(root)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    (
+        request.spec.expect("the start stores a spec").to_string(),
+        request.config.project_name,
+        entries,
+    )
+}
+
+/// An edit of `minimal.toml` while a start runs changes no setting the start reads: each reader
+/// inside the start answers from the start's one reading, and a read outside it sees the edit.
+#[tokio::test]
+async fn an_edit_during_a_start_mixes_no_settings() {
+    let project = tempfile::tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(project.path())
+        .unwrap()
+        .to_path_buf();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[project]\nname = \"web\"\n\n[sessions.default]\nenv_vars = { EDITOR = \"hx\" }\n",
+    )
+    .unwrap();
+    let edit = "[project]\nname = \"api\"\n\n[sessions.default]\nenv_vars = { EDITOR = \"vim\" }\n\n\
+                [sessions.other]\n";
+
+    let (first, during) = crate::with_one_project_reading(async {
+        let first = start_settings(&root);
+        std::fs::write(&file, edit).unwrap();
+        // A step of the start that runs after an await reads the same file.
+        tokio::task::yield_now().await;
+        Ok((first, start_settings(&root)))
+    })
+    .await
+    .unwrap();
+    assert!(first.0.contains("hx"), "{}", first.0);
+    assert_eq!(first.1.as_deref(), Some("web"));
+    assert_eq!(during, first, "the start read the edited file");
+
+    let after = start_settings(&root);
+    assert!(after.0.contains("vim"), "{}", after.0);
+    assert_eq!(after.1.as_deref(), Some("api"));
+    assert_eq!(after.2, ["default", "other"]);
+}
+
+/// A task start reads `minimal.toml` once: the task it runs and the entry checks come from the
+/// file as the start first read it, though the file changes in the middle of the start.
+#[tokio::test]
+async fn a_task_start_reads_the_project_file_once() {
+    let project = tempfile::tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(project.path())
+        .unwrap()
+        .to_path_buf();
+    let file = root.join(mfile::MFILE_NAME);
+    std::fs::write(
+        &file,
+        "[tasks.x]\nexec = [\"true\"]\nstate_key = \"first\"\n",
+    )
+    .unwrap();
+
+    let (state_key, refused) = crate::with_one_project_reading(async {
+        let loaded = crate::project_file(&root).expect("the file loads");
+        std::fs::write(&file, "[tasks.y]\nexec = [\"true\"]\n").unwrap();
+        tokio::task::yield_now().await;
+        let refused =
+            crate::refuse_run_entry_verb(&root, Some(&loaded), "x", "min task run", true).is_err();
+        let declared = task::declared_task(&root, "x", true)?;
+        Ok((declared.state_key, refused))
+    })
+    .await
+    .expect("the start finds the task it first read");
+    assert_eq!(state_key.as_deref(), Some("first"));
+    assert!(!refused, "the task's entry fits a run");
+
+    let error = task::declared_task(&root, "x", true).expect_err("the edited file has no x");
+    assert!(
+        error.downcast_ref::<task::TaskNotFound>().is_some(),
+        "{error:#}"
+    );
+}

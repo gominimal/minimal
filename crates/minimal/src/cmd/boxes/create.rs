@@ -1819,44 +1819,209 @@ pub(crate) fn project_file_bytes(project: &camino::Utf8Path) -> anyhow::Result<O
 
 /// [`project_file_bytes`], with the lines the load has for the person: its
 /// legacy-table hints and unknown-field warnings. It prints nothing. A
-/// refused file's hints come back on a [`FileRefusal`].
+/// refused file's hints come back on a [`FileRefusal`]. Inside a start it
+/// answers from the start's one reading.
 fn project_file_read(
     project: &camino::Utf8Path,
 ) -> anyhow::Result<(Option<Vec<u8>>, FileDiagnostics)> {
+    let reading = project_reading(project)?;
+    let diagnostics = reading
+        .file
+        .as_ref()
+        .map(FileDiagnostics::of)
+        .unwrap_or_default();
+    Ok((reading.bytes, diagnostics))
+}
+
+/// One reading of a project's `minimal.toml`: the loaded file and the bytes it was loaded from.
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectReading {
+    /// The directory the reading started its search from.
+    dir: camino::Utf8PathBuf,
+    /// The loaded file, `None` when the project has none.
+    file: Option<mfile::File>,
+    /// The bytes `file` was loaded from.
+    bytes: Option<Vec<u8>>,
+}
+
+impl ProjectReading {
+    /// The path of the file this reading read, `None` when the project has none.
+    pub(crate) fn path(&self) -> Option<&std::path::Path> {
+        self.file
+            .as_ref()
+            .and_then(mfile::File::file_path)
+            .map(std::path::PathBuf::as_path)
+    }
+
+    /// Whether a search for the project file from `dir` finds the file this reading read: `dir`
+    /// is the directory the reading started from or one of its ancestors, and it is inside the
+    /// project when the reading found a file.
+    fn answers(&self, dir: &camino::Utf8Path) -> bool {
+        if !self.dir.starts_with(dir) {
+            return false;
+        }
+        match self.file.as_ref().and_then(mfile::File::repo_path) {
+            Some(root) => dir.as_std_path().starts_with(root),
+            None => true,
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The project file reading of the start that runs on this task.
+    static START_READING: std::cell::RefCell<Option<ProjectReading>>;
+}
+
+/// Runs `start` with one reading of the project's `minimal.toml`. The first read of the file
+/// inside `start` is kept, and every later read of the same project inside it gets the kept
+/// reading, so an edit of the file while the start runs changes no setting of the box. A start
+/// nested in another start uses the outer start's reading. A start that fails logs the path of
+/// the file it read.
+pub(crate) async fn with_one_project_reading<T>(
+    start: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    if in_one_project_reading() {
+        return start.await;
+    }
+    START_READING
+        .scope(std::cell::RefCell::new(None), async {
+            let result = start.await;
+            if let Err(error) = &result {
+                let path = START_READING.with(|kept| {
+                    kept.borrow()
+                        .as_ref()
+                        .and_then(|r| r.path().map(|p| p.display().to_string()))
+                });
+                tracing::info!(
+                    project_file = path.as_deref().unwrap_or("none"),
+                    error = %format!("{error:#}"),
+                    "the start failed"
+                );
+            }
+            result
+        })
+        .await
+}
+
+/// Whether this runs inside [`with_one_project_reading`].
+pub(crate) fn in_one_project_reading() -> bool {
+    START_READING.try_with(|_| ()).is_ok()
+}
+
+/// The reading of the project's `minimal.toml` for `project`: the start's one reading inside
+/// [`with_one_project_reading`], else a read of the file. It prints nothing.
+///
+/// # Errors
+///
+/// A file that does not load ([`ProjectFileInvalid`]), with its hints on a [`FileRefusal`].
+pub(crate) fn project_reading(project: &camino::Utf8Path) -> anyhow::Result<ProjectReading> {
+    kept_project_reading(project).map_err(|refusal| {
+        let diagnostics = FileDiagnostics::of_refusal(&refusal);
+        let error = ProjectFileInvalid {
+            error: refusal.into_error(),
+        }
+        .into();
+        if diagnostics.lines().is_empty() {
+            error
+        } else {
+            FileRefusal { error, diagnostics }.into()
+        }
+    })
+}
+
+/// The loaded `minimal.toml` for `project`, as [`mfile::File::from_dir_recursive`] loads it, from
+/// [`project_reading`].
+///
+/// # Errors
+///
+/// [`mfile::Error::NotFound`] when the project has none, and the load's error for a file that
+/// does not load. A refused file prints its hints on stderr.
+pub(crate) fn project_file(project: &camino::Utf8Path) -> Result<mfile::File, mfile::Error> {
+    match kept_project_reading(project) {
+        Ok(ProjectReading {
+            file: Some(file), ..
+        }) => Ok(file),
+        Ok(ProjectReading { file: None, .. }) => Err(mfile::Error::NotFound),
+        Err(refusal) => Err(refusal.print_and_into_error()),
+    }
+}
+
+fn kept_project_reading(project: &camino::Utf8Path) -> Result<ProjectReading, mfile::Refusal> {
+    let kept = START_READING
+        .try_with(|kept| {
+            kept.borrow()
+                .as_ref()
+                .map(|reading| reading.answers(project).then(|| reading.clone()))
+        })
+        .ok();
+    match kept {
+        Some(Some(Some(reading))) => Ok(reading),
+        Some(Some(None)) => {
+            tracing::debug!(
+                dir = %project,
+                "a read of a project file outside the project of the start"
+            );
+            read_project_file(project)
+        }
+        Some(None) => {
+            let reading = read_project_file(project)?;
+            tracing::debug!(
+                dir = %project,
+                project_file = ?reading.path(),
+                "read the project file for the start"
+            );
+            START_READING.with(|kept| *kept.borrow_mut() = Some(reading.clone()));
+            Ok(reading)
+        }
+        None => read_project_file(project),
+    }
+}
+
+/// How many times a read of the project file is tried before it takes a file that keeps
+/// changing.
+const PROJECT_FILE_READ_TRIES: usize = 3;
+
+/// Reads the project's `minimal.toml` from disk: the file the search from `project` finds, and its
+/// bytes. The load reads the file once and the bytes are read once more, so the read is tried
+/// again when the bytes do not hash to what the load read.
+fn read_project_file(project: &camino::Utf8Path) -> Result<ProjectReading, mfile::Refusal> {
     crate::human_errors::note_project_dir(project.as_std_path());
-    let file = match mfile::File::from_dir_recursive_quiet(project.as_std_path()) {
-        Ok(file) => file,
-        Err(refusal) if matches!(refusal.error(), mfile::Error::NotFound) => {
-            return Ok((None, FileDiagnostics::default()));
-        }
-        Err(refusal) => {
-            let diagnostics = FileDiagnostics::of_refusal(&refusal);
-            let error = ProjectFileInvalid {
-                error: refusal.into_error(),
+    let none = || ProjectReading {
+        dir: project.to_path_buf(),
+        file: None,
+        bytes: None,
+    };
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let file = match mfile::File::from_dir_recursive_quiet(project.as_std_path()) {
+            Ok(file) => file,
+            Err(refusal) if matches!(refusal.error(), mfile::Error::NotFound) => {
+                return Ok(none());
             }
-            .into();
-            if diagnostics.lines().is_empty() {
-                return Err(error);
-            }
-            return Err(FileRefusal { error, diagnostics }.into());
+            Err(refusal) => return Err(refusal),
+        };
+        let Some(path) = file.file_path().cloned() else {
+            return Ok(none());
+        };
+        let bytes =
+            std::fs::read(&path).map_err(|e| mfile::Error::IO("minimal file", path.clone(), e))?;
+        if file.content_hash() == Some(content_hash(&bytes)) || tries == PROJECT_FILE_READ_TRIES {
+            return Ok(ProjectReading {
+                dir: project.to_path_buf(),
+                file: Some(file),
+                bytes: Some(bytes),
+            });
         }
-    };
-    let diagnostics = FileDiagnostics::of(&file);
-    let Some(root) = file.repo_path() else {
-        return Ok((None, diagnostics));
-    };
-    let Some(path) = [
-        root.join(mfile::MFILE_NAME),
-        root.join(".minimal").join(mfile::MFILE_NAME),
-    ]
-    .into_iter()
-    .find(|path| path.is_file()) else {
-        return Ok((None, diagnostics));
-    };
-    let bytes = std::fs::read(&path).map_err(|e| ProjectFileInvalid {
-        error: mfile::Error::IO("minimal file", path.clone(), e),
-    })?;
-    Ok((Some(bytes), diagnostics))
+    }
+}
+
+/// The hash the load of a `minimal.toml` keeps for the bytes it read.
+fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The entries the project's `minimal.toml` declares. A project with no
@@ -1893,6 +2058,9 @@ pub async fn cmd_box_start(global: &GlobalArgs, args: BoxStartArgs) -> Result<()
 /// cannot start before anything is created, then create the box. The box
 /// attaches unless `--detach`.
 pub async fn start_entry(global: &GlobalArgs, start: StartEntry) -> Result<(), anyhow::Error> {
+    if !in_one_project_reading() {
+        return with_one_project_reading(Box::pin(start_entry(global, start))).await;
+    }
     let project = command_project_dir(global)?;
     let (bytes, diagnostics) = project_file_read(&project).map_err(print_file_refusal)?;
     let entries = match &bytes {
@@ -6014,10 +6182,11 @@ pub(crate) fn no_project_trusted_cas(
 /// name converted to a DNS label. `None` for a directory with no `minimal.toml`, whose box the
 /// daemon names from the directory.
 pub(crate) fn project_name_at(dir: &camino::Utf8Path) -> anyhow::Result<Option<String>> {
-    crate::human_errors::note_project_dir(dir.as_std_path());
-    let file = match mfile::File::from_dir_recursive_quiet(dir.as_std_path()) {
-        Ok(file) => file,
-        Err(refusal) if matches!(refusal.error(), mfile::Error::NotFound) => return Ok(None),
+    let file = match kept_project_reading(dir) {
+        Ok(ProjectReading {
+            file: Some(file), ..
+        }) => file,
+        Ok(ProjectReading { file: None, .. }) => return Ok(None),
         Err(refusal) => {
             return Err(ProjectFileInvalid {
                 error: refusal.into_error(),
@@ -7724,6 +7893,9 @@ pub(crate) async fn activate_box(
     global: &GlobalArgs,
     create: BoxCreate,
 ) -> Result<ActiveBox, anyhow::Error> {
+    if !in_one_project_reading() {
+        return with_one_project_reading(Box::pin(activate_box(global, create))).await;
+    }
     let BoxCreate {
         mut args,
         options,
