@@ -43,9 +43,6 @@ pub(crate) const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// longest ago is evicted, which only leaves that connection to its TCP timeouts at box end.
 const FORWARDED_FLOWS_TRACKED: usize = 4096;
 
-/// The cap in bytes on one switch answer. gvproxy's answers are a status line and a short body.
-const MAX_ANSWER: usize = 64 * 1024;
-
 /// How long the gate listens for a challenge ACK (RFC 5961) after writing the resets. gVisor's
 /// stack answers an in-window reset at the wrong sequence number at once.
 pub(crate) const CHALLENGE_WINDOW: Duration = Duration::from_millis(500);
@@ -380,16 +377,16 @@ pub(crate) async fn unexpose(
 ) -> io::Result<Unexposed> {
     let body =
         serde_json_lenient::to_vec(&UnexposeBody { local, protocol }).map_err(io::Error::other)?;
-    let (status, body) = post_forwarder(switch_sock, "unexpose", &body, bound).await?;
-    let body = String::from_utf8_lossy(&body);
-    if (200..300).contains(&status) {
+    let answer = post_forwarder(switch_sock, "unexpose", &body, bound).await?;
+    let body = answer.body_text();
+    if answer.is_success() {
         Ok(Unexposed::Unbound)
-    } else if status == 500 && body.trim() == NOT_BOUND_BODY {
+    } else if answer.status == 500 && body == NOT_BOUND_BODY {
         Ok(Unexposed::NotBound)
     } else {
         Err(io::Error::other(format!(
-            "the switch answered the unexpose with HTTP {status}: {:?}",
-            body.trim()
+            "the switch answered the unexpose with HTTP {}: {body:?}",
+            answer.status
         )))
     }
 }
@@ -435,16 +432,16 @@ pub(crate) async fn expose(
         protocol,
     })
     .map_err(io::Error::other)?;
-    let (status, body) = post_forwarder(switch_sock, "expose", &body, bound).await?;
-    let body = String::from_utf8_lossy(&body);
-    if (200..300).contains(&status) {
+    let answer = post_forwarder(switch_sock, "expose", &body, bound).await?;
+    let body = answer.body_text();
+    if answer.is_success() {
         Ok(Exposed::Bound)
-    } else if status == 500 && body.trim() == ALREADY_BOUND_BODY {
+    } else if answer.status == 500 && body == ALREADY_BOUND_BODY {
         Ok(Exposed::AlreadyBound)
     } else {
         Err(ExposeError::Refused {
-            status,
-            body: body.trim().to_owned(),
+            status: answer.status,
+            body,
         })
     }
 }
@@ -454,89 +451,9 @@ async fn post_forwarder(
     verb: &str,
     body: &[u8],
     bound: Duration,
-) -> io::Result<(u16, Vec<u8>)> {
-    let mut request = format!(
-        "POST /services/forwarder/{verb} HTTP/1.1\r\nHost: localhost\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    request.extend_from_slice(body);
-    tokio::time::timeout(bound, async {
-        let mut switch = UnixStream::connect(switch_sock).await?;
-        switch.write_all(&request).await?;
-        read_answer(&mut switch).await
-    })
-    .await
-    .map_err(|_elapsed| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("the switch did not answer an {verb} within {bound:?}"),
-        )
-    })?
-}
-
-async fn read_answer(switch: &mut UnixStream) -> io::Result<(u16, Vec<u8>)> {
-    let mut answer = Vec::with_capacity(256);
-    let mut chunk = [0u8; 512];
-    let head_end = loop {
-        if let Some(at) = answer.windows(4).position(|window| window == b"\r\n\r\n") {
-            break Some(at + 4);
-        }
-        if answer.len() >= MAX_ANSWER {
-            return Err(io::Error::other(
-                "the switch's answer exceeded the size cap before its head ended",
-            ));
-        }
-        let n = switch.read(&mut chunk).await?;
-        if n == 0 {
-            break None;
-        }
-        answer.extend_from_slice(chunk.get(..n).unwrap_or_default());
-    };
-    let line = answer
-        .split(|&byte| byte == b'\r' || byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    let status = std::str::from_utf8(line)
-        .ok()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "malformed switch status line: {:?}",
-                String::from_utf8_lossy(line)
-            ))
-        })?;
-    let Some(head_end) = head_end else {
-        return Ok((status, Vec::new()));
-    };
-    let length = content_length(answer.get(..head_end).unwrap_or_default())
-        .unwrap_or(0)
-        .min(MAX_ANSWER);
-    let body_end = head_end + length;
-    while answer.len() < body_end {
-        let n = switch.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        answer.extend_from_slice(chunk.get(..n).unwrap_or_default());
-    }
-    let body = answer
-        .get(head_end..body_end.min(answer.len()))
-        .unwrap_or_default()
-        .to_vec();
-    Ok((status, body))
-}
-
-fn content_length(head: &[u8]) -> Option<usize> {
-    std::str::from_utf8(head).ok()?.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse().ok())
-            .flatten()
-    })
+) -> io::Result<switch::control::Answer> {
+    let path = format!("/services/forwarder/{verb}");
+    switch::control::post(UnixStream::connect(switch_sock), &path, body, bound).await
 }
 
 fn frame_onto(stream: &mut Vec<u8>, frames: &[Vec<u8>]) -> io::Result<()> {
