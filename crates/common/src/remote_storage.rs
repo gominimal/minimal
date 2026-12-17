@@ -121,7 +121,9 @@ impl RemoteStorage {
     where
         Fut: std::future::Future<Output = Result<PathBuf>>,
     {
-        let waits = self.retry_waits.iter().map(|wait| jittered(*wait));
+        // A function, not a closure over `&Duration`: such a closure held across an await makes
+        // the callers' `Send` futures fail to prove "general enough".
+        let waits = self.retry_waits.iter().copied().map(jittered);
         // Boxed so that the futures of the downloads that await this one keep a small layout. A
         // retry loop inlined deep in a build's future can push rustc past its query depth limit.
         let (got, attempts) = Box::pin(attempting(waits, || {
