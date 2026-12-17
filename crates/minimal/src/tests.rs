@@ -430,7 +430,7 @@ fn every_create_session_asserts_the_daemon_build() {
             "task.rs::task_type_entry_run_takes_its_type_network = asserts nothing",
             "tests.rs::a_run_takes_the_variables_and_hooks_of_its_layers = asserts nothing",
             "tests.rs::a_start_refuses_an_entry_whose_run_command_does_not_resolve = asserts nothing",
-            "tests.rs::a_task_run_sends_no_patches_on_its_create_request = asserts nothing",
+            "tests.rs::a_task_run_sends_no_attachments_on_its_create_request = asserts nothing",
             "tests.rs::box_start_detach_then_wait_copies_declared_file_exports = asserts nothing",
             // Not a client path: the two-VM fixture's own create. It asserts
             // like the real ones, so the inventory stays "every site asserts".
@@ -5765,7 +5765,7 @@ fn daemon_refusals_print_without_rpc_names() {
                 "SubmitVerdict",
                 "FinalizeSession",
                 "RenameSession",
-                "WorkspacePatchesTarZst",
+                "WorkspaceAttachmentsTarZst",
             ] {
                 assert!(
                     !line.contains(rpc),
@@ -19362,7 +19362,7 @@ async fn start_from_entry(
         .call::<SubmitVerdict>(&ContributionVerdict {
             session_id: id,
             vars: var_verdicts,
-            patches: Vec::new(),
+            attachments: Vec::new(),
             lifecycle_hooks: hook_verdicts,
         })
         .await
@@ -33192,7 +33192,7 @@ fn typeless_entry_starts_and_runs_by_its_attributes() {
     assert_eq!(stored["box"]["lifetime"], "until_complete", "{stored}");
     let wire = contribution.entry.expect("the run sends its entry");
     assert_eq!(wire.env_vars, None, "the run sends no env_vars");
-    assert_eq!(wire.patches, None, "the run sends no patches");
+    assert_eq!(wire.attachments, None, "the run sends no attachments");
     assert_eq!(
         projected_type(&request),
         ("box".to_owned(), "box".to_owned())
@@ -33495,19 +33495,19 @@ fn held_name_step_keeps_default_for_a_run() {
     }
 }
 
-// The box host mounts the task's own `patch` table for the box's first process, so a task's `~/`
-// file patch is not on the create request. The `patches` spelling is the task table's map, not the
-// box patch list.
+// The box host mounts the task's own `attachment` table for the box's first process, so a task's `~/`
+// file attachment is not on the create request. The `attachments` spelling is the task table's map, not the
+// box attachment list.
 #[test]
-fn a_task_run_sends_no_patches_on_its_create_request() {
-    for key in ["patch", "patches"] {
+fn a_task_run_sends_no_attachments_on_its_create_request() {
+    for key in ["attachments", "attachment", "patches", "patch"] {
         let toml = format!(
-            "[tasks.e2e-p-patch]\n{key}.file.\"~/.e2e-p-patch\" = \"read-only\"\n\
-             bash = \"cat ~/.e2e-p-patch\"\n"
+            "[tasks.e2e-p-attachment]\n{key}.file.\"~/.e2e-p-attachment\" = \"read-only\"\n\
+             bash = \"cat ~/.e2e-p-attachment\"\n"
         );
         let project = task_project(&toml);
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
-        let run = parsed_run(&["min", "task", "run", "e2e-p-patch"]);
+        let run = parsed_run(&["min", "task", "run", "e2e-p-attachment"]);
         let BoxCreate { options, .. } = run.activation(
             boxes::core::policy::UserPolicy::default(),
             ProxyHost::at(None, None),
@@ -33535,7 +33535,10 @@ fn a_task_run_sends_no_patches_on_its_create_request() {
         )
         .unwrap_or_else(|error| panic!("{key}: the spec encodes: {error:#}"));
         let entry = contribution.entry.expect("the run sends its entry");
-        assert_eq!(entry.patches, None, "{key}: no box patch for a task run");
+        assert_eq!(
+            entry.attachments, None,
+            "{key}: no box attachment for a task run"
+        );
     }
 }
 

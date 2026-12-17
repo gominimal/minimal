@@ -23,7 +23,7 @@ ot.workspace = true
 orchestrator.workspace = true
 remote-client.workspace = true
 sandbox.workspace = true
-# The user's `[patches]` policy, which a task run by name has its patches
+# The user's `[patches]` policy, which a task run by name has its attachments
 # judged against (inbox#1128); with the path, walk and TOML crates the gate
 # uses.
 boxes.workspace = true

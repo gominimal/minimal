@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use boxes::client::composer::UserComposer;
 use boxes::core::compose::{ComposeError, ComposeOptions, StoredEnv};
 use boxes::core::loadout::Loadout;
-use boxes::core::policy::{PatchesPolicy, UserPolicy, VarsPolicy};
+use boxes::core::policy::{AttachmentsPolicy, UserPolicy, VarsPolicy};
 use boxes::core::source::Source;
 use boxes::wire::primitives::WireSource;
 use camino::Utf8Path;
@@ -78,14 +78,14 @@ on_activate = {{ type = "inline", value = "echo activated" }}
     assert_eq!(wire.vars[0].var.name, "EDITOR");
     assert_eq!(wire.vars[0].var.value, "hx");
 
-    assert_eq!(wire.patches.len(), 1);
+    assert_eq!(wire.attachments.len(), 1);
     assert_eq!(wire.requested_packages.len(), 1);
     assert_eq!(wire.requested_packages[0].name, "helix");
     assert_eq!(wire.lifecycle_hooks.len(), 1);
 
     let sources = [
         &wire.vars[0].source,
-        &wire.patches[0].source,
+        &wire.attachments[0].source,
         &wire.requested_packages[0].source,
         &wire.lifecycle_hooks[0].source,
     ];
@@ -194,7 +194,7 @@ LANG = { inherit = true, default = "sjn_IV" }
 }
 
 #[test]
-fn tilde_patch_source_expands_against_env_home() {
+fn tilde_attachment_source_expands_against_env_home() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(root, [("dotfiles/helix/config.toml", "theme = 'nord'\n")]);
@@ -215,8 +215,8 @@ source = "~/dotfiles/helix/config.toml"
     let (wire, _) = composer
         .compose(UserPolicy::empty(), ComposeOptions::default())
         .unwrap();
-    assert_eq!(wire.patches.len(), 1);
-    let host_path = wire.patches[0].patch.host_path.as_str();
+    assert_eq!(wire.attachments.len(), 1);
+    let host_path = wire.attachments[0].attachment.host_path.as_str();
 
     // Check the shape first: a canonicalize-driven prefix swap (macOS `/tmp` → `/private/tmp`) would
     // mask a bug in expansion. Both ends are anchored to catch a missing prefix or suffix.
@@ -231,7 +231,7 @@ source = "~/dotfiles/helix/config.toml"
 }
 
 #[test]
-fn multi_file_patch_fans_out() {
+fn multi_file_attachment_fans_out() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(
@@ -259,16 +259,16 @@ source = "{root}/dotfiles/helix/themes/**/*.toml"
         .unwrap();
 
     // `readdir` order is not defined, so sort by destination.
-    wire.patches.sort_by(|a, b| {
-        a.patch
+    wire.attachments.sort_by(|a, b| {
+        a.attachment
             .destination
             .as_str()
-            .cmp(b.patch.destination.as_str())
+            .cmp(b.attachment.destination.as_str())
     });
     let dests: Vec<&str> = wire
-        .patches
+        .attachments
         .iter()
-        .map(|sp| sp.patch.destination.as_str())
+        .map(|sp| sp.attachment.destination.as_str())
         .collect();
     assert_eq!(
         dests,
@@ -306,7 +306,7 @@ _TMP = { inherit = true }
 // `.bak` is considered, and globset's `*` does not cross `/`, so the deny needs `**` to match
 // anywhere in the absolute path.
 #[test]
-fn ignore_filters_user_patch() {
+fn ignore_filters_user_attachment() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(
@@ -327,14 +327,14 @@ source = "{root}/dotfiles/helix/themes/**/*"
     );
     let loadout: Loadout = toml::from_str(&src).unwrap();
 
-    let patch_policy = PatchesPolicy::empty().with_ignore(["/**/*.bak"]);
-    let policy = UserPolicy::empty().with_patches(patch_policy);
+    let attachment_policy = AttachmentsPolicy::empty().with_ignore(["/**/*.bak"]);
+    let policy = UserPolicy::empty().with_attachments(attachment_policy);
     let mut composer = UserComposer::new().with_env(pinned_env(&[]));
     composer.add(loadout).unwrap();
     let (wire, _) = composer.compose(policy, ComposeOptions::default()).unwrap();
 
-    assert_eq!(wire.patches.len(), 1);
-    let host_path = wire.patches[0].patch.host_path.as_str();
+    assert_eq!(wire.attachments.len(), 1);
+    let host_path = wire.attachments[0].attachment.host_path.as_str();
     assert!(
         host_path.starts_with(root.as_str())
             && host_path.ends_with("dotfiles/helix/themes/nord.toml"),
@@ -343,7 +343,7 @@ source = "{root}/dotfiles/helix/themes/**/*"
 }
 
 #[test]
-fn deny_rejects_user_patch() {
+fn deny_rejects_user_attachment() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     fixture_tree(root, [("dotfiles/secrets/id_rsa", "PRIVATE\n")]);
@@ -358,8 +358,8 @@ source = "{root}/dotfiles/secrets/id_rsa"
     );
     let loadout: Loadout = toml::from_str(&src).unwrap();
 
-    let patch_policy = PatchesPolicy::empty().with_deny(["/**/id_rsa"]);
-    let policy = UserPolicy::empty().with_patches(patch_policy);
+    let attachment_policy = AttachmentsPolicy::empty().with_deny(["/**/id_rsa"]);
+    let policy = UserPolicy::empty().with_attachments(attachment_policy);
 
     let mut composer = UserComposer::new().with_env(pinned_env(&[]));
     composer.add(loadout).unwrap();
@@ -446,7 +446,7 @@ on_activate = {{ type = "inline", value = "echo activated" }}
 
     assert_eq!(decoded.vars.len(), 1);
     assert_eq!(decoded.vars[0].var.value, "sjn_IV");
-    assert_eq!(decoded.patches.len(), 1);
+    assert_eq!(decoded.attachments.len(), 1);
     assert_eq!(decoded.lifecycle_hooks.len(), 1);
     assert_eq!(decoded.requested_packages.len(), 1);
 }
@@ -495,12 +495,12 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
         .unwrap();
 
     let mut resolved: Vec<(&str, &str)> = wire
-        .patches
+        .attachments
         .iter()
         .map(|p| {
             (
-                p.patch.host_path.as_str(),
-                p.patch.destination.as_utf8_path().as_str(),
+                p.attachment.host_path.as_str(),
+                p.attachment.destination.as_utf8_path().as_str(),
             )
         })
         .collect();
@@ -526,7 +526,7 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
 
 #[test]
 fn loadout_root_is_the_same_directory_under_both_layouts() {
-    const PATCHES: &str = r#"
+    const ATTACHMENTS: &str = r#"
 [[patches]]
 dest = ".config/helix/config.toml"
 source = "$LOADOUT_ROOT/config.toml"
@@ -540,7 +540,7 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     loadouts_dir_fixture(root);
 
-    std::fs::write(root.join("dev.toml").as_std_path(), PATCHES).unwrap();
+    std::fs::write(root.join("dev.toml").as_std_path(), ATTACHMENTS).unwrap();
     fixture_tree(
         root,
         [
@@ -548,7 +548,7 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
             ("vc/themes/nord.toml", "# nord\n"),
         ],
     );
-    std::fs::write(root.join("vc/loadout.toml").as_std_path(), PATCHES).unwrap();
+    std::fs::write(root.join("vc/loadout.toml").as_std_path(), ATTACHMENTS).unwrap();
 
     let sources_for = |name: &str| -> Vec<String> {
         let loadout_name = boxes::core::loadout::LoadoutName::try_new(name).unwrap();
@@ -563,9 +563,9 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
             .compose(UserPolicy::empty(), ComposeOptions::default())
             .unwrap();
         let mut hosts: Vec<String> = wire
-            .patches
+            .attachments
             .iter()
-            .map(|p| p.patch.host_path.as_str().to_owned())
+            .map(|p| p.attachment.host_path.as_str().to_owned())
             .collect();
         hosts.sort_unstable();
         hosts
@@ -593,7 +593,7 @@ source = "${LOADOUT_ROOT}/themes/**/*.toml"
 }
 
 #[test]
-fn a_loadout_root_var_does_not_redirect_patch_sources() {
+fn a_loadout_root_var_does_not_redirect_attachment_sources() {
     let tmp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(tmp.path()).unwrap();
     loadouts_dir_fixture(root);
@@ -619,9 +619,9 @@ source = "$LOADOUT_ROOT/config.toml"
         .compose(UserPolicy::empty(), ComposeOptions::default())
         .unwrap();
 
-    assert_eq!(wire.patches.len(), 1);
+    assert_eq!(wire.attachments.len(), 1);
     assert_paths_equivalent(
-        wire.patches[0].patch.host_path.as_str(),
+        wire.attachments[0].attachment.host_path.as_str(),
         root.join("dev/config.toml").as_std_path(),
     );
     assert_eq!(wire.vars.len(), 1);

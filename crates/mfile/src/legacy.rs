@@ -833,7 +833,10 @@ mod tests {
         assert_eq!(spec["lifetime"].as_str(), Some("until_stopped"));
         assert_eq!(spec["exec_enabled"].as_bool(), Some(false));
         assert_eq!(spec["packages"].as_array().map(Vec::len), Some(1));
-        assert_eq!(spec["patches"]["/etc/motd"]["inline"].as_str(), Some("hi"));
+        assert_eq!(
+            spec["attachments"]["/etc/motd"]["inline"].as_str(),
+            Some("hi")
+        );
         assert_eq!(spec["env_vars"]["EDITOR"].as_str(), Some("hx"));
         assert_eq!(
             spec["lifecycle_hooks"][0]["on_activate"]["value"].as_str(),

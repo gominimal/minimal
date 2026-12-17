@@ -1,8 +1,4 @@
 //! Typed errors for `minvmd`.
-//!
-//! Library code returns `VmError`; CLI / boundary code wraps in
-//! `anyhow::Result`. `Backend` preserves the original libkrun errno so the
-//! source magnitude survives any wrap-and-rethrow.
 
 use std::io;
 use std::path::PathBuf;
@@ -11,48 +7,38 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VmError {
-    /// A libkrun FFI call returned a negative errno. `op` names the libkrun
-    /// function so the caller can attribute the failure without parsing
-    /// strings; `source` carries the errno as an [`io::Error`] (libkrun
-    /// returns negative errnos; the sign is stripped when constructing it).
+    /// A libkrun FFI call returned a negative errno. `op` names the libkrun function. `source`
+    /// carries the errno as an [`io::Error`] with the sign stripped.
     #[error("libkrun {op} failed: {source}")]
     Backend { op: &'static str, source: io::Error },
 
-    /// A caller-supplied path contained a NUL byte and cannot be passed across
-    /// the C FFI boundary. `what` identifies the parameter for diagnostics.
+    /// A path contained a NUL byte and cannot be passed to C. `what` names the parameter.
     #[error(
         "{what} path contains a NUL byte and cannot cross the FFI boundary: {}",
         path.display()
     )]
     NulInPath { what: &'static str, path: PathBuf },
 
-    /// A caller-supplied string (e.g. an env var or argv entry) contained a
-    /// NUL byte and cannot be passed across the C FFI boundary.
+    /// A string (an env var or argv entry) contained a NUL byte and cannot be passed to C.
     #[error("{what} contains a NUL byte and cannot cross the FFI boundary: {value:?}")]
     NulInString { what: &'static str, value: String },
 
-    /// `krun_start_enter` returned a non-negative value. libkrun's docs state
-    /// the function only returns on error (on success it `exit()`s the host
-    /// process with the guest workload's exit code), so a non-negative
-    /// return is a protocol violation. `ret` is the raw libkrun return.
+    /// `krun_start_enter` returned a non-negative value. On success libkrun exits the host
+    /// process, so it only returns on error. `ret` is the raw return.
     #[error("krun_start_enter returned {ret} but libkrun's docs say it only returns on error")]
     StartEnterReturnedUnexpectedly { ret: i32 },
 
-    /// The `MINVMD_KRUN_LOG` environment variable was set to a value that is
-    /// not a recognised libkrun log level (a name `off`/`error`/`warn`/`info`/
-    /// `debug`/`trace` or the numeric level `0`–`5`). `value` is the offending
-    /// setting.
+    /// `MINVMD_KRUN_LOG` is not a libkrun log level (`off`, `error`, `warn`, `info`, `debug`,
+    /// `trace` or `0` to `5`).
     #[error(
         "MINVMD_KRUN_LOG value {value:?} is not a valid log level \
          (expected off/error/warn/info/debug/trace or 0-5)"
     )]
     InvalidLogLevel { value: String },
 
-    /// The guest images could not be located: no data directory, the user's
-    /// own or a system one, holds every image whose override is unset. `var`
-    /// names the override of the image being resolved; `unset` names every
-    /// override that is unset (so every image the lookup needed); `searched`
-    /// lists each directory looked in, in order, with the files it lacked.
+    /// No data directory holds every guest image whose override is unset. `var` is the override
+    /// of the image being resolved, `unset` every unset override, `searched` each directory
+    /// looked in, in order, with the files it lacked.
     #[error("{}", missing_image_text(unset, searched))]
     MissingImage {
         var: &'static str,
@@ -60,25 +46,18 @@ pub enum VmError {
         searched: Vec<SearchedDir>,
     },
 
-    /// An I/O error outside the libkrun FFI boundary (e.g. creating or
-    /// checking the socket directory, R3.2).
+    /// An I/O error outside the libkrun FFI boundary.
     #[error("I/O error: {source}")]
     Io { source: io::Error },
 
-    /// A VM configuration is not valid for the active deployment model (R2.5):
-    /// `what` names the offending field and `reason` explains why it is rejected.
+    /// A VM configuration is not valid for the active deployment model.
     #[error("invalid VM configuration ({what}): {reason}")]
     Configuration {
         what: &'static str,
         reason: &'static str,
     },
 
-    /// A `vm_egress` `allow_subnets` entry is not a syntactically valid CIDR
-    /// prefix (R2.5). Validated at config time — mirroring the per-`PTask`
-    /// egress check in `boxes::Record::validate_policy` — so a misconfigured
-    /// subnet is named where it can be fixed, rather than surfacing opaquely
-    /// when #553's egress-enforcement layer parses it. `cidr` is the offending
-    /// entry.
+    /// A `vm_egress` `allow_subnets` entry is not a valid CIDR prefix. `cidr` is the entry.
     #[error(
         "invalid VM configuration (vm_egress): allow_subnets entry \
          {cidr:?} is not a valid CIDR prefix"
@@ -86,16 +65,14 @@ pub enum VmError {
     InvalidEgressSubnet { cidr: String },
 }
 
-/// A directory the guest image lookup looked in, and the image files it
-/// lacked there.
+/// A directory the guest image lookup searched and the image files missing from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchedDir {
     pub dir: PathBuf,
     pub missing: Vec<&'static str>,
 }
 
-/// The text of [`VmError::MissingImage`]: where the lookup looked, what each
-/// directory lacked, and what the person can do about it.
+/// The text of [`VmError::MissingImage`].
 fn missing_image_text(unset: &[&'static str], searched: &[SearchedDir]) -> String {
     let looked = if searched.is_empty() {
         "There was no directory to look in: neither XDG_DATA_HOME nor HOME is set, \
@@ -139,7 +116,6 @@ mod tests {
             Some(22),
             "errno magnitude must be preserved"
         );
-        // `source()` exposes the io::Error so the chain is traversable.
         assert!(std::error::Error::source(&err).is_some());
     }
 

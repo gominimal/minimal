@@ -1,6 +1,6 @@
 //! Client-side gating of the daemon's [`ContributionResponse`] against the user's policy.
 //!
-//! Vars are gated first, and the approved ones join the expansion context for patch sources in
+//! Vars are gated first, and the approved ones join the expansion context for attachment sources in
 //! the same response. Lifecycle hooks are gated last, per project root rather than per script,
 //! because a hook is arbitrary code and a project's hooks are approved as a set.
 //!
@@ -8,19 +8,19 @@
 //! end.
 
 use crate::core::compose::{
-    ComposeError, ComposeOptions, HookDomain, PatchAnchors, PendingPatchFile, PendingVar,
-    SessionVar, expand_patch_sources,
+    AttachmentAnchors, ComposeError, ComposeOptions, HookDomain, PendingAttachmentFile, PendingVar,
+    SessionVar, expand_attachment_sources,
 };
 use crate::core::decision::{CheckOutcome, Decision, ItemDecision};
-use crate::core::enumerate::enumerate_patch_files;
+use crate::core::enumerate::enumerate_attachment_files;
 use crate::core::hooks::{PolicyHooks, Unapproved};
 use crate::core::policy::{
-    ExpandedPatchesPolicy, HooksPolicy, PatchesPolicy, UserPolicy, VarsPolicy,
+    AttachmentsPolicy, ExpandedAttachmentsPolicy, HooksPolicy, UserPolicy, VarsPolicy,
 };
-use crate::core::primitives::{Patch, PatchDest};
-use crate::core::source::{Provenanced, ProvenancedPatch, Source};
-use crate::wire::policy::{WireHookVerdict, WirePatchVerdict, WireVarVerdict};
-use crate::wire::primitives::{WirePendingHook, WirePendingPatch, WirePendingVar};
+use crate::core::primitives::{Attachment, AttachmentDest};
+use crate::core::source::{Provenanced, ProvenancedAttachment, Source};
+use crate::wire::policy::{WireAttachmentVerdict, WireHookVerdict, WireVarVerdict};
+use crate::wire::primitives::{WirePendingAttachment, WirePendingHook, WirePendingVar};
 use crate::wire::request::{ContributionResponse, ContributionVerdict};
 
 /// Gate the daemon's pending items against `policy`, prompting via
@@ -28,7 +28,7 @@ use crate::wire::request::{ContributionResponse, ContributionVerdict};
 /// [`ContributionVerdict`] to ship back to the daemon.
 ///
 /// `gated_vars` is the client's already-gated var set from the
-/// loadout phase; pending patch sources may reference both those
+/// loadout phase; pending attachment sources may reference both those
 /// and any vars approved in this response.
 ///
 /// # Errors
@@ -48,16 +48,16 @@ pub fn handle_response(
     env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<(ContributionVerdict, UserPolicy), ComposeError> {
     let session_id = response.session_id;
-    let (vars_policy, patches_policy, hooks_policy) = policy.into_parts();
+    let (vars_policy, attachments_policy, hooks_policy) = policy.into_parts();
 
     let (var_out, vars_policy) = gate_pending_vars(response.vars, vars_policy, hooks, env)?;
 
     let combined_vars: Vec<SessionVar> =
         gated_vars.iter().cloned().chain(var_out.approved).collect();
 
-    let (patch_verdicts, patches_policy) = gate_pending_patches(
-        response.patches,
-        patches_policy,
+    let (attachment_verdicts, attachments_policy) = gate_pending_attachments(
+        response.attachments,
+        attachments_policy,
         hooks,
         options,
         &combined_vars,
@@ -65,7 +65,7 @@ pub fn handle_response(
     )?;
 
     // Hooks gate last so its policy patterns can expand against the
-    // same resolved var set the patch gate used.
+    // same resolved var set the attachment gate used.
     let (hook_verdicts, hooks_policy) = gate_pending_hooks(
         response.lifecycle_hooks,
         hooks_policy,
@@ -76,14 +76,14 @@ pub fn handle_response(
 
     let final_policy = UserPolicy::empty()
         .with_vars(vars_policy)
-        .with_patches(patches_policy)
+        .with_attachments(attachments_policy)
         .with_hooks(hooks_policy);
 
     Ok((
         ContributionVerdict {
             session_id,
             vars: var_out.verdicts,
-            patches: patch_verdicts,
+            attachments: attachment_verdicts,
             lifecycle_hooks: hook_verdicts,
         },
         final_policy,
@@ -212,7 +212,7 @@ impl Provenanced for HookRef {
     }
 }
 
-/// The wire verdict for one pending var, and the [`SessionVar`] to chain into patch expansion
+/// The wire verdict for one pending var, and the [`SessionVar`] to chain into attachment expansion
 /// when it was allowed.
 struct VarOutcome {
     verdict: WireVarVerdict,
@@ -368,14 +368,14 @@ fn classify_var(policy: &VarsPolicy, pending: PendingVar) -> VarClassification {
     }
 }
 
-fn gate_pending_patches(
-    pending: Vec<WirePendingPatch>,
-    policy: PatchesPolicy,
+fn gate_pending_attachments(
+    pending: Vec<WirePendingAttachment>,
+    policy: AttachmentsPolicy,
     hooks: &dyn PolicyHooks,
     options: ComposeOptions,
     combined_vars: &[SessionVar],
     env: &dyn Fn(&str) -> Result<String, std::env::VarError>,
-) -> Result<(Vec<WirePatchVerdict>, PatchesPolicy), ComposeError> {
+) -> Result<(Vec<WireAttachmentVerdict>, AttachmentsPolicy), ComposeError> {
     if pending.is_empty() {
         return Ok((Vec::new(), policy));
     }
@@ -383,12 +383,12 @@ fn gate_pending_patches(
     let home_fallback = home_fallback.as_deref();
     // No loadouts directory: the daemon sends only Package and Project items, so `$LOADOUT_ROOT`
     // is refused rather than anchored somewhere arbitrary.
-    let anchors = PatchAnchors::home(home_fallback);
+    let anchors = AttachmentAnchors::home(home_fallback);
 
     let mut expanded_policy = policy.expand_with(combined_vars, home_fallback)?;
 
     // Unapproved files batch into one queue so the hook prompts once per response.
-    let (mut verdicts, unapproved) = enumerate_and_classify_patches(
+    let (mut verdicts, unapproved) = enumerate_and_classify_attachments(
         pending,
         &expanded_policy,
         combined_vars,
@@ -408,63 +408,68 @@ fn gate_pending_patches(
         })
         .collect();
     let (decisions, policy, policy_updated) =
-        crate::core::compose::prompt_patch_hook(hooks, policy, &view)?;
+        crate::core::compose::prompt_attachment_hook(hooks, policy, &view)?;
     if policy_updated {
         expanded_policy = policy.expand_with(combined_vars, home_fallback)?;
     }
 
     for (pending, decision) in unapproved.into_iter().zip(decisions) {
-        verdicts.push(apply_patch_decision(&expanded_policy, pending, decision)?);
+        verdicts.push(apply_attachment_decision(
+            &expanded_policy,
+            pending,
+            decision,
+        )?);
     }
     Ok((verdicts, policy))
 }
 
-fn enumerate_and_classify_patches(
-    pending: Vec<WirePendingPatch>,
-    policy: &ExpandedPatchesPolicy,
+fn enumerate_and_classify_attachments(
+    pending: Vec<WirePendingAttachment>,
+    policy: &ExpandedAttachmentsPolicy,
     combined_vars: &[SessionVar],
-    anchors: PatchAnchors<'_>,
+    anchors: AttachmentAnchors<'_>,
     follow_symlinks: bool,
-) -> Result<(Vec<WirePatchVerdict>, Vec<PendingPatchFile>), ComposeError> {
-    let mut verdicts: Vec<WirePatchVerdict> = Vec::new();
-    let mut unapproved: Vec<PendingPatchFile> = Vec::new();
+) -> Result<(Vec<WireAttachmentVerdict>, Vec<PendingAttachmentFile>), ComposeError> {
+    let mut verdicts: Vec<WireAttachmentVerdict> = Vec::new();
+    let mut unapproved: Vec<PendingAttachmentFile> = Vec::new();
     for p in pending {
         let id = p.id;
         let provenance: Source = p.source.into();
-        let dest = PatchDest::try_new(p.destination.as_utf8_path().to_path_buf())
-            .map_err(|source| ComposeError::InvalidPendingPatchDest { source })?;
+        let dest = AttachmentDest::try_new(p.destination.as_utf8_path().to_path_buf())
+            .map_err(|source| ComposeError::InvalidPendingAttachmentDest { source })?;
         // Captured before `source_pattern` moves, to name it in the "no host-anchored walk root"
         // error.
         let pattern_display = p.source_pattern.clone();
-        // Only daemon-side patches reach here. `ProvenancedPatch::new` stamps
+        // Only daemon-side attachments reach here. `ProvenancedAttachment::new` stamps
         // `follow_symlinks: None`, which resolves to the compose default at expand time.
-        let pp = ProvenancedPatch::new(Patch::new(p.source_pattern, dest), provenance);
-        let expanded = expand_patch_sources(vec![pp], combined_vars, anchors, follow_symlinks)?;
-        // Captured before `enumerate_patch_files` consumes `expanded`, for the synthetic Ignored
+        let pp = ProvenancedAttachment::new(Attachment::new(p.source_pattern, dest), provenance);
+        let expanded =
+            expand_attachment_sources(vec![pp], combined_vars, anchors, follow_symlinks)?;
+        // Captured before `enumerate_attachment_files` consumes `expanded`, for the synthetic Ignored
         // verdict when the walk yields zero files.
         let synthetic_host_path = expanded
             .first()
             .and_then(|epp| epp.source.walk_root())
             .and_then(|hp| paths::HostAbsPath::try_new(hp.as_utf8_path().to_path_buf()).ok());
-        let files = enumerate_patch_files(expanded)?;
+        let files = enumerate_attachment_files(expanded)?;
         let mut emitted_for_id = false;
         for pf in files {
             emitted_for_id = true;
-            match classify_patch_file(policy, PendingPatchFile::new(id, pf)) {
-                PatchClassification::Decided(verdict) => verdicts.push(verdict),
-                PatchClassification::Pending(p) => unapproved.push(p),
+            match classify_attachment_file(policy, PendingAttachmentFile::new(id, pf)) {
+                AttachmentClassification::Decided(verdict) => verdicts.push(verdict),
+                AttachmentClassification::Pending(p) => unapproved.push(p),
             }
         }
-        // The daemon requires at least one verdict per pending id, so a patch that matched no
+        // The daemon requires at least one verdict per pending id, so an attachment that matched no
         // files gets a synthetic `Ignored` naming the walk root. When the walk root is not a
         // canonical absolute path (pathological patterns like `**/*`), fail here naming the id and
-        // pattern, because the daemon's `verdict missing entry for pending patch` is undebuggable.
+        // pattern, because the daemon's `verdict missing entry for pending attachment` is undebuggable.
         if !emitted_for_id {
             if let Some(host_path) = synthetic_host_path {
-                verdicts.push(WirePatchVerdict::Ignored { id, host_path });
+                verdicts.push(WireAttachmentVerdict::Ignored { id, host_path });
             } else {
                 return Err(ComposeError::InvalidWireItem {
-                    what: "pending patch has no host-anchored walk root",
+                    what: "pending attachment has no host-anchored walk root",
                     context: format!(
                         "pending id {id:?}, source pattern `{pattern_display}` \
                          — the pattern's literal prefix is not an absolute \
@@ -479,37 +484,37 @@ fn enumerate_and_classify_patches(
     Ok((verdicts, unapproved))
 }
 
-fn apply_patch_decision(
-    policy: &ExpandedPatchesPolicy,
-    pending: PendingPatchFile,
+fn apply_attachment_decision(
+    policy: &ExpandedAttachmentsPolicy,
+    pending: PendingAttachmentFile,
     decision: ItemDecision,
-) -> Result<WirePatchVerdict, ComposeError> {
+) -> Result<WireAttachmentVerdict, ComposeError> {
     match decision {
         ItemDecision::AllowOnce => Ok(pending.into_approved_verdict()),
         ItemDecision::IgnoreOnce => {
             let (id, pf) = pending.into_parts();
             let host_path = pf.target_path;
-            Ok(WirePatchVerdict::Ignored { id, host_path })
+            Ok(WireAttachmentVerdict::Ignored { id, host_path })
         }
-        ItemDecision::UseRule => match classify_patch_file(policy, pending) {
-            PatchClassification::Decided(verdict) => Ok(verdict),
-            PatchClassification::Pending(p) => Err(ComposeError::use_rule_undecided(
-                HookDomain::Patch,
+        ItemDecision::UseRule => match classify_attachment_file(policy, pending) {
+            AttachmentClassification::Decided(verdict) => Ok(verdict),
+            AttachmentClassification::Pending(p) => Err(ComposeError::use_rule_undecided(
+                HookDomain::Attachment,
                 format!("path `{}`", p.file().target_path.as_str()),
             )),
         },
     }
 }
 
-enum PatchClassification {
-    Decided(WirePatchVerdict),
-    Pending(PendingPatchFile),
+enum AttachmentClassification {
+    Decided(WireAttachmentVerdict),
+    Pending(PendingAttachmentFile),
 }
 
-fn classify_patch_file(
-    policy: &ExpandedPatchesPolicy,
-    pending: PendingPatchFile,
-) -> PatchClassification {
+fn classify_attachment_file(
+    policy: &ExpandedAttachmentsPolicy,
+    pending: PendingAttachmentFile,
+) -> AttachmentClassification {
     let (id, pf) = pending.into_parts();
     // Saved before `policy.check` consumes the file, because the Ignored arm does not get it back.
     let saved_target = pf.target_path.clone();
@@ -519,20 +524,20 @@ fn classify_patch_file(
         .map(|p| p.as_utf8_path().to_path_buf());
     let target = pf.target_path.as_utf8_path().to_path_buf();
     match policy.check(link.as_deref(), &target, pf) {
-        CheckOutcome::Decided(Decision::Allowed(pf)) => {
-            PatchClassification::Decided(PendingPatchFile::new(id, pf).into_approved_verdict())
-        }
-        CheckOutcome::Decided(Decision::Denied(pf)) => {
-            PatchClassification::Decided(PendingPatchFile::new(id, pf).into_denied_verdict())
-        }
+        CheckOutcome::Decided(Decision::Allowed(pf)) => AttachmentClassification::Decided(
+            PendingAttachmentFile::new(id, pf).into_approved_verdict(),
+        ),
+        CheckOutcome::Decided(Decision::Denied(pf)) => AttachmentClassification::Decided(
+            PendingAttachmentFile::new(id, pf).into_denied_verdict(),
+        ),
         CheckOutcome::Decided(Decision::Ignored) => {
-            PatchClassification::Decided(WirePatchVerdict::Ignored {
+            AttachmentClassification::Decided(WireAttachmentVerdict::Ignored {
                 id,
                 host_path: saved_target,
             })
         }
         CheckOutcome::NeedsApproval(pf) => {
-            PatchClassification::Pending(PendingPatchFile::new(id, pf))
+            AttachmentClassification::Pending(PendingAttachmentFile::new(id, pf))
         }
     }
 }

@@ -139,7 +139,7 @@ fn write_default_loadout(loadouts_dir: &paths::HostAbsPath, enabled: bool) {
 pub(crate) struct ActiveLoadouts {
     pub(crate) loadouts: Vec<boxes::core::loadout::Loadout>,
     /// Travels with the loadouts so everything anchored at a loadout's own directory (hook scripts,
-    /// `$LOADOUT_ROOT` in patch sources) resolves against the directory the files came from.
+    /// `$LOADOUT_ROOT` in attachment sources) resolves against the directory the files came from.
     pub(crate) loadouts_dir: paths::HostAbsPath,
     /// One hint for each 0.7 variable key that a loadout file sets. Each names the file.
     pub(crate) legacy_hints: Vec<String>,
@@ -285,7 +285,7 @@ fn default_loadout_exists(loadouts_dir: &paths::HostAbsPath) -> Result<bool, any
 }
 
 /// UTF-8 is required because the directory anchors a loadout's own files (hook scripts,
-/// `$LOADOUT_ROOT` patch sources), and those anchors travel through UTF-8 path types to the
+/// `$LOADOUT_ROOT` attachment sources), and those anchors travel through UTF-8 path types to the
 /// daemon.
 ///
 /// A relative `--config-dir` is anchored at the working directory rather than refused, because
@@ -470,7 +470,7 @@ pub(crate) fn activate_hook_budget(
 }
 
 /// User-origin items pass the allow step, but the policy's `deny` and `ignore` rules still apply,
-/// so a loadout patch matching a deny rule fails here rather than at the daemon. Returns the policy
+/// so a loadout attachment matching a deny rule fails here rather than at the daemon. Returns the policy
 /// because a hook (interactive prompt) may have appended rules the caller persists.
 pub(crate) fn compose_user_contribution(
     active: ActiveLoadouts,
@@ -741,10 +741,10 @@ impl LoadoutRow {
             name: entry.name.clone(),
             desc: loadout.description().unwrap_or("").to_string(),
             counts: format!(
-                "{} pkg / {} var / {} patch",
+                "{} pkg / {} var / {} attachment",
                 loadout.packages().len(),
                 loadout.vars().len(),
-                loadout.patches().iter().count(),
+                loadout.attachments().iter().count(),
             ),
         }
     }
@@ -766,7 +766,7 @@ mod tests {
         let entry = &entries[0];
         let loadout = entry.loadout.as_ref().expect("loads");
         let row = LoadoutRow::from_entry(entry, loadout, &std::collections::HashSet::new());
-        assert_eq!(row.counts, "0 pkg / 2 var / 0 patch");
+        assert_eq!(row.counts, "0 pkg / 2 var / 0 attachment");
     }
 
     /// The hook check, the hook count and the dropped-hooks refusal read

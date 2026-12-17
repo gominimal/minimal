@@ -1,25 +1,11 @@
-//! State persistence for `minvmd` (R4.1, R4.6).
+//! Persistent daemon state in the VM's state directory ([`paths::host_dir`], or its per-name
+//! subdirectory for a named VM).
 //!
-//! All runtime files live in the VM's state directory — the minvmd
-//! host dir (`<minimal_state_dir>/providers/local-minvmd0/`,
-//! see [`paths::host_dir`]) for the default VM, or its per-name
-//! subdirectory `local-minvmd0/<vm>/` for a named one (see
-//! [`vm_name`], [`host_dir_for`]):
-//!
-//! - `minvmd.toml` — serialised [`State`] (lifecycle, pid, timestamp).
-//! - `lifecycle.lock` — advisory lock guarding concurrent transitions (R4.6).
-//! - `minvmd.lock` — the *alive* lock, held exclusively by the supervisor and
-//!   inherited by its `__krun-vmm` child (see [`AliveLock`]). The kernel
-//!   releases it only when both are gone, so a free lock proves no daemon
-//!   *and no VM* is alive regardless of what `minvmd.toml` claims.
-//!
-//! Writes to `minvmd.toml` are atomic: content is written to a `.tmp` sibling,
-//! `fsync`'d, then renamed over the target (R4.1).
-//!
-//! [`StartingGuard`] is an RAII guard that resets the persisted state to
-//! `Stopped` on drop unless explicitly committed, so a panicking or
-//! short-circuiting transition cannot leave the daemon stuck in `Starting`
-//! (R4.6).
+//! - `minvmd.toml`: serialised [`State`], written atomically (tmp sibling, fsync, rename).
+//! - `lifecycle.lock`: advisory lock guarding concurrent transitions.
+//! - `minvmd.lock`: the alive lock, held by the supervisor and inherited by its `__krun-vmm` child
+//!   (see [`AliveLock`]). A free lock proves that no daemon and no VM is alive, whatever
+//!   `minvmd.toml` claims.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -47,30 +33,21 @@ pub fn set_state_dir_override(dir: DaemonAbsPath) {
     let _ = STATE_DIR_OVERRIDE.set(dir);
 }
 
-/// The active `--minimal-state-dir` override, if any. Used to forward the
-/// flag when re-execing (`run --detach`, `__krun-vmm`).
+/// The active `--minimal-state-dir` override, if any.
 pub fn state_dir_override() -> Option<&'static DaemonAbsPath> {
     STATE_DIR_OVERRIDE.get()
 }
 
-/// Set the `--vm <NAME>` name of the VM this process serves. First
-/// call wins; must be called before any path resolution, so every path the
-/// process derives already names the right VM. A name outside the allowlist
-/// ([`paths::validate_vm_name`]) is rejected here rather than resolved into a
-/// directory outside the host dir.
-///
-/// # Errors
-///
-/// [`paths::Error::InvalidVmName`] when `vm` breaks the naming rule.
+/// Set the `--vm <NAME>` name of the VM this process serves. First call wins and must be called
+/// before any path resolution. A name outside the allowlist ([`paths::validate_vm_name`]) is
+/// rejected rather than resolved into a directory outside the host dir.
 pub fn set_vm_name(vm: &str) -> Result<(), paths::Error> {
     paths::validate_vm_name(vm)?;
     let _ = VM_NAME.set(vm.to_owned());
     Ok(())
 }
 
-/// The name of the VM this process serves: the `--vm` override when set, else
-/// the default VM ([`paths::DEFAULT_VM_NAME`], whose paths are unchanged —
-/// NET-053).
+/// The name of the VM this process serves: the `--vm` override, else [`paths::DEFAULT_VM_NAME`].
 pub fn vm_name() -> &'static str {
     VM_NAME
         .get()
@@ -78,8 +55,6 @@ pub fn vm_name() -> &'static str {
         .unwrap_or(paths::DEFAULT_VM_NAME)
 }
 
-/// The state-dir base every minvmd path derives from: the
-/// `--minimal-state-dir` override when set, else [`paths::minimal_state_dir`].
 pub fn state_base_dir() -> DaemonAbsPath {
     STATE_DIR_OVERRIDE
         .get()
@@ -87,17 +62,13 @@ pub fn state_base_dir() -> DaemonAbsPath {
         .unwrap_or_else(paths::minimal_state_dir)
 }
 
-/// The state directory holding one VM's runtime files,
-/// for an explicit state-dir base and VM name. Pure — no process-global
-/// state — so a named VM's layout is unit-testable:
-/// `<base>/providers/local-minvmd0/<vm>/` for a named VM, the host
-/// dir itself for the default VM.
+/// The state directory for an explicit base and VM name: `<base>/providers/local-minvmd0/<vm>/`
+/// for a named VM, the host dir itself for the default VM. Pure, so the layout is unit-testable.
 ///
 /// # Panics
 ///
-/// Panics when `vm` breaks the naming rule ([`paths::validate_vm_name`]).
-/// The CLI validates the name at parse time ([`set_vm_name`]) before any
-/// path resolution, so this is a caller bug, never user input.
+/// Panics when `vm` breaks the naming rule ([`paths::validate_vm_name`]). The CLI validates the
+/// name in [`set_vm_name`] first, so this is a caller bug.
 pub fn host_dir_for(base: &DaemonAbsPath, vm: &str) -> PathBuf {
     paths::host_dir_named(base, paths::HostKind::Minvmd, 0, vm)
         .expect("VM name is validated at parse time")
@@ -106,17 +77,12 @@ pub fn host_dir_for(base: &DaemonAbsPath, vm: &str) -> PathBuf {
         .to_path_buf()
 }
 
-/// The state directory holding this process's VM's runtime files:
-/// `<minimal_state_dir>/providers/local-minvmd0[/<vm>/]`.
 pub fn host_dir() -> PathBuf {
     host_dir_for(&state_base_dir(), vm_name())
 }
 
-/// The argv a re-exec'd child needs to resolve the same VM's state directory
-/// this process does: `--minimal-state-dir <dir>` when overridden,
-/// `--vm <name>` when the VM is not the default. The default VM forwards
-/// nothing, so a default invocation re-execs byte-for-byte as before.
-/// Pure, so the forwarding is unit-testable.
+/// The argv a re-exec'd child needs to resolve the same state directory: `--minimal-state-dir
+/// <dir>` when overridden, `--vm <name>` when not the default VM. Pure, so it is unit-testable.
 fn reexec_vm_args<'a>(state_dir: Option<&'a DaemonAbsPath>, vm: &'a str) -> Vec<&'a str> {
     let mut args = Vec::new();
     if let Some(dir) = state_dir {
@@ -128,11 +94,8 @@ fn reexec_vm_args<'a>(state_dir: Option<&'a DaemonAbsPath>, vm: &'a str) -> Vec<
     args
 }
 
-/// Forward this process's state-dir override and VM name onto `cmd`, a
-/// re-exec'd child (the detached `run` supervisor, the `__krun-vmm` VMM
-/// child), so the child resolves exactly the per-VM state directory this
-/// process did — and, for a named VM, re-appears in `ps` carrying its name,
-/// which is also what `scripts/reap-vms.sh --vm` matches on.
+/// Forward this process's state-dir override and VM name onto the re-exec'd child `cmd`. A named
+/// VM's child also carries its name in `ps`, which `scripts/reap-vms.sh --vm` matches on.
 pub fn forward_identity(cmd: &mut Command) {
     for arg in reexec_vm_args(STATE_DIR_OVERRIDE.get(), vm_name()) {
         cmd.arg(arg);
@@ -144,22 +107,17 @@ pub fn forward_identity(cmd: &mut Command) {
 /// Serialisable daemon state written to `minvmd.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
-    /// Current lifecycle phase.
     pub lifecycle: Lifecycle,
     /// PID of the vmm child process, if one is running.
     pub vmm_pid: Option<u32>,
     /// Unix timestamp (seconds) when the daemon last entered `Running`.
     pub started_at: Option<u64>,
-    /// vcpu count the *running* VM was actually booted with (#747, R2.6). A
-    /// runtime fact like `vmm_pid` — recorded on entering `Running`, cleared on
-    /// stop — so `status` reports and warns against the live VM's real
-    /// allocation, not the next-boot resolution (which may have since changed
-    /// via `config set`). `#[serde(default)]` keeps pre-#747 state files
-    /// readable.
+    /// vcpu count the running VM was booted with, recorded on entering `Running` and cleared on
+    /// stop. `status` reports it instead of the next-boot resolution, which `config set` may have
+    /// changed since.
     #[serde(default)]
     pub booted_vcpus: Option<u8>,
-    /// Guest RAM in MiB the *running* VM was actually booted with (#747, R2.6).
-    /// See [`State::booted_vcpus`].
+    /// Guest RAM in MiB the running VM was booted with. See [`State::booted_vcpus`].
     #[serde(default)]
     pub booted_ram_mib: Option<u32>,
 }
@@ -191,47 +149,35 @@ impl StateDir {
         Ok(Self { dir })
     }
 
-    /// Bind to `dir` without creating it, for readers that must not change
-    /// what they observe — the diagnostic collector reports on hosts,
-    /// including deleted ones, and [`StateDir::new`] would resurrect the
-    /// directory as a side effect of looking. Every path accessor and the
-    /// read-only liveness probes work unchanged; the lock-taking and
-    /// state-writing methods will fail on a missing directory, which is the
-    /// correct outcome for a caller that has not created one.
+    /// Bind to `dir` without creating it, for readers that must not change what they observe:
+    /// [`StateDir::new`] would recreate the directory of a deleted host. The lock-taking and
+    /// state-writing methods fail on a missing directory.
     #[must_use]
     pub fn open_existing(dir: PathBuf) -> Self {
         Self { dir }
     }
 
-    /// Default path: [`host_dir`].
     pub fn default_path() -> PathBuf {
         host_dir()
     }
 
-    /// The directory this `StateDir` operates on.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// Path to `minvmd.toml`.
     pub fn state_path(&self) -> PathBuf {
         self.dir.join("minvmd.toml")
     }
 
-    /// Path to `lifecycle.lock`.
     pub fn lock_path(&self) -> PathBuf {
         self.dir.join("lifecycle.lock")
     }
 
-    /// Path to `minvmd.lock` (the alive lock).
     pub fn alive_lock_path(&self) -> PathBuf {
         self.dir.join(paths::MINVMD_LOCK_FILE)
     }
 
-    /// Read the current state from `minvmd.toml`.
-    ///
-    /// Returns `State { lifecycle: NotProvisioned, .. }` when the file does
-    /// not yet exist.
+    /// Read `minvmd.toml`. A missing file reads as `NotProvisioned`.
     pub fn read_state(&self) -> io::Result<State> {
         match fs::read_to_string(self.state_path()) {
             Ok(s) => toml::from_str(&s).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -243,16 +189,12 @@ impl StateDir {
         }
     }
 
-    /// Write `state` to `minvmd.toml` atomically (tmp → fsync → rename) (R4.1).
     pub fn write_state(&self, state: &State) -> io::Result<()> {
         atomic_write_toml(&self.state_path(), state)
     }
 
-    /// Read the state, treating a dead daemon's leftovers as `Stopped`.
-    ///
-    /// If the state file claims an active lifecycle but no live daemon holds
-    /// the alive lock, the on-disk state is stale (the daemon died without
-    /// cleanup); it is repaired to `Stopped` and that is returned.
+    /// Read the state. When it claims an active lifecycle but no live daemon holds the alive lock,
+    /// the daemon died without cleanup, so the state is repaired to `Stopped` and returned.
     pub fn effective_state(&self) -> io::Result<State> {
         let state = self.read_state()?;
         if !state.lifecycle.is_active() || self.daemon_alive()? {
@@ -302,22 +244,19 @@ impl StateDir {
         }
     }
 
-    /// Open the `lifecycle.lock` file suitable for wrapping in an
-    /// [`fd_lock::RwLock`].
     pub fn open_lock_file(&self) -> io::Result<File> {
         open_lock_file(&self.lock_path())
     }
 
-    /// An [`fd_lock::RwLock`] over `lifecycle.lock`. Callers take `.write()`
-    /// for the duration of a lifecycle transition (R4.6).
+    /// An [`fd_lock::RwLock`] over `lifecycle.lock`. Callers take `.write()` for the duration of a
+    /// lifecycle transition.
     pub fn lifecycle_lock(&self) -> io::Result<RwLock<File>> {
         Ok(RwLock::new(self.open_lock_file()?))
     }
 }
 
-/// Serialise `value` to TOML and write it to `target` atomically: content is
-/// written to a `.toml.tmp` sibling, `fsync`'d, then renamed over the target
-/// (R4.1). Shared by [`StateDir::write_state`] and
+/// Serialise `value` to TOML and write it to `target` atomically: to a `.toml.tmp` sibling, fsync,
+/// then rename over the target. Shared by [`StateDir::write_state`] and
 /// [`crate::config::ResourceConfig::write`].
 pub(crate) fn atomic_write_toml<T: Serialize>(target: &Path, value: &T) -> io::Result<()> {
     let tmp = target.with_extension("toml.tmp");
@@ -359,11 +298,9 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 
 // ── AliveLock ─────────────────────────────────────────────────────────────────
 
-/// The exclusive alive lock, acquired via raw `flock` — deliberately NOT
-/// `fd_lock`, whose guard unlocks on drop. This lock is tied to the open file
-/// description and released only when every fd on it closes, so the VMM child
-/// that inherits the fd (via [`AliveLock::raw_fd`] + clearing `FD_CLOEXEC`
-/// across exec) keeps it held after the supervisor dies. Drop merely closes
+/// The exclusive alive lock, taken with raw `flock` because the `fd_lock` guard unlocks on drop.
+/// The lock is tied to the open file description and released only when every fd on it closes, so
+/// the VMM child that inherits the fd keeps it held after the supervisor dies. Drop only closes
 /// this process's fd.
 #[must_use = "dropping releases this process's hold on the lock"]
 pub struct AliveLock {
@@ -392,19 +329,15 @@ impl AliveLock {
 
 // ── StartingGuard ─────────────────────────────────────────────────────────────
 
-/// RAII guard that resets persisted state to `Stopped` on drop unless
-/// [`commit`](StartingGuard::commit) is called (R4.6).
-///
-/// Use this when transitioning into `Starting`: if the caller panics or
-/// returns early the guard's `Drop` impl writes `Stopped` so the daemon
-/// cannot be left indefinitely stuck in a `Starting` state.
+/// Resets persisted state to `Stopped` on drop unless [`commit`](StartingGuard::commit) is called,
+/// so a panic or early return while transitioning into `Starting` cannot leave the daemon stuck
+/// there.
 pub struct StartingGuard {
     dir: PathBuf,
     committed: bool,
 }
 
 impl StartingGuard {
-    /// Create a guard scoped to `dir`.
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
@@ -412,8 +345,6 @@ impl StartingGuard {
         }
     }
 
-    /// Mark this transition as successfully completed; the `Drop` impl will
-    /// do nothing.
     pub fn commit(mut self) {
         self.committed = true;
     }
@@ -427,7 +358,7 @@ impl Drop for StartingGuard {
         let state_dir = StateDir {
             dir: self.dir.clone(),
         };
-        // Intentional discard: we are in Drop, there is nowhere to propagate.
+        // Drop cannot propagate the error.
         let _ = state_dir.write_state(&State::stopped());
     }
 }
@@ -486,8 +417,6 @@ mod tests {
 
     #[test]
     fn pre_747_state_file_without_booted_fields_reads_as_none() {
-        // Backward compat: a state file written before #747 has no booted_*
-        // keys; `#[serde(default)]` must accept it with those fields as None.
         let tmp = temp_dir();
         let sd = make_state_dir(&tmp);
         std::fs::write(
@@ -506,7 +435,6 @@ mod tests {
     fn missing_state_file_returns_not_provisioned() {
         let tmp = temp_dir();
         let sd = make_state_dir(&tmp);
-        // No write; file does not exist.
         let s = sd.read_state().expect("read");
         assert_eq!(s.lifecycle, Lifecycle::NotProvisioned);
         assert!(s.vmm_pid.is_none());
@@ -515,9 +443,6 @@ mod tests {
 
     // ── Named VM state directories ───────────────────────
 
-    /// A VM's state directory for an explicit base and name — the per-name
-    /// subdirectory the named VM keeps its own state, socket, and daemon
-    /// under, and the unchanged host dir for the default VM.
     #[test]
     fn host_dir_for_nests_a_named_vm_and_pins_the_default() {
         let base = DaemonAbsPath::try_new("/state/minimal").unwrap();
@@ -525,13 +450,10 @@ mod tests {
             .as_str()
             .to_owned();
 
-        // NET-054: a named VM nests under a per-name subdirectory.
         assert_eq!(
             host_dir_for(&base, "alpha").to_str().unwrap(),
             format!("{default}/alpha"),
         );
-        // NET-053: the default VM's paths are unchanged, with and without the
-        // explicit default name.
         assert_eq!(
             host_dir_for(&base, paths::DEFAULT_VM_NAME)
                 .to_str()
@@ -540,9 +462,6 @@ mod tests {
         );
     }
 
-    /// A re-exec'd child is told which VM it serves: the state-dir override
-    /// and a non-default `--vm` are forwarded, and the default VM forwards
-    /// neither, so a default invocation re-execs unchanged.
     #[test]
     fn reexec_args_forward_state_dir_and_vm_name() {
         let base = DaemonAbsPath::try_new("/state/minimal").unwrap();
@@ -550,9 +469,7 @@ mod tests {
             reexec_vm_args(Some(&base), "alpha"),
             ["--minimal-state-dir", "/state/minimal", "--vm", "alpha"],
         );
-        // The default VM forwards its name nowhere: no args at all.
         assert!(reexec_vm_args(None, paths::DEFAULT_VM_NAME).is_empty());
-        // An override alone still forwards, with no `--vm` pinned on.
         assert_eq!(
             reexec_vm_args(Some(&base), paths::DEFAULT_VM_NAME),
             ["--minimal-state-dir", "/state/minimal"],
@@ -561,7 +478,6 @@ mod tests {
 
     #[test]
     fn atomic_write_uses_tmp_then_renames() {
-        // After a successful write the .toml.tmp sibling must not exist.
         let tmp = temp_dir();
         let sd = make_state_dir(&tmp);
         sd.write_state(&State::stopped()).expect("write");
@@ -584,10 +500,8 @@ mod tests {
         let mut lock = sd.lifecycle_lock().expect("lifecycle_lock");
         {
             let _guard = lock.write().expect("write lock acquired");
-            // Lock is held here.
             assert!(sd.lock_path().exists(), "lock file must exist");
         }
-        // Guard dropped — lock released. A second acquisition must succeed.
         let _guard2 = lock.write().expect("re-acquire after release");
     }
 
@@ -597,11 +511,9 @@ mod tests {
         let sd = make_state_dir(&tmp);
 
         let mut lock1 = sd.lifecycle_lock().expect("lock1");
-        // Open a second fd to the same lock file.
         let mut lock2 = RwLock::new(sd.open_lock_file().expect("lock2 file"));
 
         let _guard1 = lock1.write().expect("first write lock");
-        // A non-blocking attempt on the second fd must fail with WouldBlock.
         let result = lock2.try_write();
         assert!(
             result.is_err(),
@@ -642,7 +554,6 @@ mod tests {
         lock.inherit_into(&mut cmd);
         let mut child = cmd.spawn().expect("spawn sleep");
 
-        // Parent's fd closes; the child's inherited fd keeps the OFD locked.
         drop(lock);
         assert!(
             sd.daemon_alive().unwrap(),
@@ -678,11 +589,9 @@ mod tests {
         })
         .unwrap();
 
-        // No alive-lock holder: Running is a lie left by a dead daemon.
         let s = sd.effective_state().unwrap();
         assert_eq!(s.lifecycle, Lifecycle::Stopped);
         assert!(s.vmm_pid.is_none());
-        // Repair is persisted.
         assert_eq!(sd.read_state().unwrap().lifecycle, Lifecycle::Stopped);
     }
 
@@ -708,7 +617,6 @@ mod tests {
     fn effective_state_passes_through_inactive_state() {
         let tmp = temp_dir();
         let sd = make_state_dir(&tmp);
-        // Missing file → NotProvisioned, untouched.
         let s = sd.effective_state().unwrap();
         assert_eq!(s.lifecycle, Lifecycle::NotProvisioned);
         assert!(!sd.state_path().exists(), "no repair write for inactive");
@@ -721,7 +629,6 @@ mod tests {
         let tmp = temp_dir();
         let sd = make_state_dir(&tmp);
 
-        // Write Starting state.
         sd.write_state(&State {
             lifecycle: Lifecycle::Starting,
             vmm_pid: Some(999),
@@ -732,7 +639,6 @@ mod tests {
 
         {
             let guard = StartingGuard::new(tmp.path().to_path_buf());
-            // Drop without commit.
             drop(guard);
         }
 
@@ -760,7 +666,7 @@ mod tests {
         .expect("write running");
 
         let guard = StartingGuard::new(tmp.path().to_path_buf());
-        guard.commit(); // committed — drop must not reset
+        guard.commit();
 
         let s = sd.read_state().expect("read after commit");
         assert_eq!(

@@ -1,4 +1,4 @@
-//! Merge-time conflict detection for vars, patches and packages.
+//! Merge-time conflict detection for vars, attachments and packages.
 //!
 //! The checks run only on items that already passed the policy gate. Running them earlier would
 //! fire before the user's `ignore` policy could drop the offending contributors.
@@ -29,13 +29,13 @@ pub(crate) fn check_var_mismatches<'a, T: Provenanced + 'a>(
         .map_or(Ok(()), Err)
 }
 
-/// Patch counterpart to [`check_var_mismatches`]. `dest` is the conflict key and `pattern` is the
+/// Attachment counterpart to [`check_var_mismatches`]. `dest` is the conflict key and `pattern` is the
 /// source-side representation that disagreement is checked against.
 ///
 /// # Errors
 ///
-/// [`Conflict::PatchSourceMismatch`] for the first destination whose patches disagree.
-pub(crate) fn check_patch_mismatches<'a, T: Provenanced + 'a>(
+/// [`Conflict::AttachmentSourceMismatch`] for the first destination whose attachments disagree.
+pub(crate) fn check_attachment_mismatches<'a, T: Provenanced + 'a>(
     items: impl IntoIterator<Item = &'a T>,
     dest: impl Fn(&T) -> &paths::SandboxRelPath,
     pattern: impl Fn(&T) -> &str,
@@ -43,21 +43,21 @@ pub(crate) fn check_patch_mismatches<'a, T: Provenanced + 'a>(
     group_by_key(items, &dest)
         .into_iter()
         .find_map(|(d, group)| disagreement(&group, &pattern).then_some((d, group)))
-        .map(|(d, group)| Conflict::PatchSourceMismatch {
+        .map(|(d, group)| Conflict::AttachmentSourceMismatch {
             dest: d.clone(),
             disagreeing_sources: collect_contributions(group, &pattern),
         })
         .map_or(Ok(()), Err)
 }
 
-/// Rejects two patches whose destinations are prefixes of one another on a path-component
-/// boundary, such as `foo` and `foo/bar`. `materialize_patches_into_home` cannot create the
+/// Rejects two attachments whose destinations are prefixes of one another on a path-component
+/// boundary, such as `foo` and `foo/bar`. `materialize_attachments_into_home` cannot create the
 /// shorter as a file and the longer beneath it.
 ///
 /// # Errors
 ///
-/// [`Conflict::PatchDestPrefixCollision`] naming both contributors.
-pub(crate) fn check_patch_prefix_collisions<'a, T: Provenanced + 'a>(
+/// [`Conflict::AttachmentDestPrefixCollision`] naming both contributors.
+pub(crate) fn check_attachment_prefix_collisions<'a, T: Provenanced + 'a>(
     items: impl IntoIterator<Item = &'a T> + Clone,
     dest: impl Fn(&T) -> &paths::SandboxRelPath,
 ) -> Result<(), Conflict> {
@@ -67,7 +67,7 @@ pub(crate) fn check_patch_prefix_collisions<'a, T: Provenanced + 'a>(
         for b in &all[i + 1..] {
             let b_dest = dest(b);
             if a_dest == b_dest {
-                // Same-destination collisions are `check_patch_mismatches`' case.
+                // Same-destination collisions are `check_attachment_mismatches`' case.
                 continue;
             }
             let (shorter, longer, shorter_src, longer_src) =
@@ -78,7 +78,7 @@ pub(crate) fn check_patch_prefix_collisions<'a, T: Provenanced + 'a>(
                 } else {
                     continue;
                 };
-            return Err(Conflict::PatchDestPrefixCollision {
+            return Err(Conflict::AttachmentDestPrefixCollision {
                 shorter: shorter.clone(),
                 longer: longer.clone(),
                 contributors: Box::new([

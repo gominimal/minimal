@@ -270,8 +270,8 @@ pub struct Config {
     /// own-address box created with no `egress` section reaches nothing
     /// outside itself (NET-074) and shows `deny-all (default)` in
     /// `min session policy` (NET-075). A deployment that cannot carry that
-    /// yet opts out, and its boxes keep the earlier allow-all default of
-    /// 03-spec R2.1. Set by `minimald run --egress-deny-all-opt-out`. A box
+    /// yet opts out, and its boxes keep the allow-all default. Set by
+    /// `minimald run --egress-deny-all-opt-out`. A box
     /// that declares its own egress section keeps its declared lists either
     /// way; the opt-out also keeps the earlier allow-all reading of a
     /// destination list the section left absent, which in force resolves to
@@ -608,7 +608,7 @@ impl ServerState {
         // knows today (dirs). Additional flags (offline, stdlib
         // override, num-parallel-builds) will thread through from
         // the CLI as follow-up work; today the defaults hold.
-        let mctx_config = crate::task_patches::config_builder()
+        let mctx_config = crate::task_attachments::config_builder()
             .with_cache_dir(minimal_cache_dir.as_utf8_path())
             .with_state_dir(minimal_state_dir.as_utf8_path())
             .with_daemon_id(daemon_id.clone())

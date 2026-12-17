@@ -674,9 +674,9 @@ struct SpecDoc {
     /// included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     env_vars: Option<StoredExport>,
-    /// The `patches` list of the expanded spec, kept whole.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    patches: Option<StoredExport>,
+    /// The `attachments` list of the expanded spec, kept whole.
+    #[serde(default, alias = "patches", skip_serializing_if = "Option::is_none")]
+    attachments: Option<StoredExport>,
 }
 
 /// Declares the fields of a `Doc*` table that keep a schema key as it was
@@ -1004,7 +1004,7 @@ impl From<BoxSpec> for SpecDoc {
             nesting: kept.remove("nesting"),
             secrets: kept.remove("secrets"),
             env_vars: kept.remove("env_vars"),
-            patches: kept.remove("patches"),
+            attachments: kept.remove("attachments"),
         }
     }
 }
@@ -1025,7 +1025,7 @@ impl From<SpecDoc> for BoxSpec {
         for (key, section) in [
             ("secrets", doc.secrets),
             ("env_vars", doc.env_vars),
-            ("patches", doc.patches),
+            ("attachments", doc.attachments),
         ] {
             if let Some(section) = section {
                 kept.insert(key.to_owned(), section);
@@ -1671,20 +1671,38 @@ mod tests {
         assert!(bad.try_into::<BoxSpec>().is_err());
     }
 
+    /// A spec written before the rename keeps its mounts under `patches`. It reads as
+    /// `attachments`, and the next write uses the new name.
     #[test]
-    fn stored_spec_with_env_vars_and_patches_round_trips() {
+    fn store_reads_old_patches_field() {
+        let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
+        let mut stored = toml::Table::try_from(&spec).unwrap();
+        let rows: toml::Table =
+            toml::from_str(r#"patches = [{ dest = "a", source = "/s" }]"#).unwrap();
+        stored.extend(rows.clone());
+        let read: BoxSpec = stored.try_into().unwrap();
+        assert_eq!(
+            read.kept_keys.get("attachments"),
+            Some(&StoredExport(rows["patches"].clone()))
+        );
+        let written = toml::Table::try_from(&read).unwrap();
+        assert!(written.contains_key("attachments") && !written.contains_key("patches"));
+    }
+
+    #[test]
+    fn stored_spec_with_env_vars_and_attachments_round_trips() {
         let spec = BoxSpec::from_entry(EntrySource::default(), SpecFlags::default());
         let old = toml::Table::try_from(&spec).unwrap();
-        assert!(!old.contains_key("env_vars") && !old.contains_key("patches"));
+        assert!(!old.contains_key("env_vars") && !old.contains_key("attachments"));
         let read: BoxSpec = old.clone().try_into().unwrap();
         assert!(!read.kept_keys.contains_key("env_vars"));
-        assert!(!read.kept_keys.contains_key("patches"));
+        assert!(!read.kept_keys.contains_key("attachments"));
 
         let mut stored = old;
         let extra: toml::Table = toml::from_str(
             r#"
             env_vars = { EDITOR = "hx", HOME_DIR = { inherit = "HOME", default = "/root" } }
-            patches = [{ package = "git", file = "fix.patch" }]
+            attachments = [{ package = "git", file = "fix.patch" }]
             "#,
         )
         .unwrap();
@@ -1695,8 +1713,8 @@ mod tests {
             Some(&StoredExport(extra["env_vars"].clone()))
         );
         assert_eq!(
-            read.kept_keys.get("patches"),
-            Some(&StoredExport(extra["patches"].clone()))
+            read.kept_keys.get("attachments"),
+            Some(&StoredExport(extra["attachments"].clone()))
         );
         let written = toml::Table::try_from(&read).unwrap();
         assert_eq!(written, stored, "a read and a write keep the stored spec");
