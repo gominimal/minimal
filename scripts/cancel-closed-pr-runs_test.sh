@@ -151,7 +151,20 @@ for failing in queued pending; do
     fi
 done
 
-# 7. Usage.
+# 7. A run name cannot add a run id. A fork sets the names of its own runs.
+fresh
+printf '{"workflow_runs":[%s,%s]}\n' \
+    "$(run_json 71 'CI\n99999' fork/app)" "$(run_json 72 'CI\t88888\n77777\tCI' fork/app)" >"$STUB_DIR/runs-queued.json"
+run acme/app fork/app fix/thing
+if [ "$status" -eq 0 ] && [ "$(cancels)" -eq 2 ] &&
+    grep -q 'actions/runs/71/cancel' "$STUB_DIR/calls" &&
+    grep -q 'actions/runs/72/cancel' "$STUB_DIR/calls"; then
+    ok "a newline or a tab in a run name adds no run id"
+else
+    bad "run name with a newline or a tab: status=$status cancels=$(cancels) output=$output"
+fi
+
+# 8. Usage.
 fresh
 run acme/app acme/app
 if [ "$status" -eq 2 ]; then

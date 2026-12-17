@@ -14,7 +14,7 @@
 # same head, because that pull request's runs carry the same branch.
 #
 # Exits 0 when every matching run was cancelled or had already ended, 1 when a
-# cancel request failed, and 2 on a usage error.
+# query or a cancel request failed, and 2 on a usage error.
 
 set -euo pipefail
 
@@ -33,7 +33,9 @@ if [ "$open" -gt 0 ]; then
 fi
 
 # The runs API filters by one status at a time. A failed query ends the script
-# with status 1, so an API error never reads as "no runs".
+# with status 1, so an API error never reads as "no runs". A fork chooses the
+# names of its runs, and @tsv escapes a newline or a tab in a name, so each run
+# stays on one line and its first field is its id.
 runs=""
 for status in queued in_progress waiting requested pending; do
     page="$(gh api -X GET --paginate "repos/$repo/actions/runs" \
@@ -42,7 +44,7 @@ for status in queued in_progress waiting requested pending; do
         exit 1
     }
     found="$(printf '%s' "$page" | jq -r --arg head_repo "$head_repo" \
-        '.workflow_runs[] | select(.head_repository.full_name == $head_repo) | "\(.id)\t\(.name)"')" || {
+        '.workflow_runs[] | select(.head_repository.full_name == $head_repo) | [.id, .name] | @tsv')" || {
         echo "Could not read the $status runs of $head_repo:$head_ref." >&2
         exit 1
     }
