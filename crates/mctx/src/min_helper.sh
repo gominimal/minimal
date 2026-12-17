@@ -154,17 +154,14 @@ Run a task from minimal.toml in a new sandbox and pass it the
 arguments. min run is the same command.
 
 A task gets the values of the variables that it declares with
-{ inherit = true }. A task with inherit_cwd = true starts in the
-current directory. An interactive task cannot run from inside a
-box. Run it on the host.
+{ inherit = true } from this shell. The task reads stdin when stdin
+is a pipe or a file. The command exits with the task's exit code.
+An interactive task cannot run from inside a box. Run it on the
+host.
 
-In a session box, the task gets only those variables, and their
-values come from this shell. The command exits with the task's
-exit code. The task reads stdin when stdin is a pipe or a file. A
-task with inherit_cwd = true starts in /workbench when the current
-directory is not under /workbench.
-
-In a task box, the task does not read stdin.
+A task with inherit_cwd = true starts in the current directory.
+When the task cannot use that directory, it starts in the box's
+working directory.
 
 Flags:
   -h, --help   Print this help, when it comes before <task>. After
@@ -195,11 +192,11 @@ EOF
     esac
 }
 
-# Holds back a SIGINT, SIGTERM or SIGHUP while a `run` starts socat and has
-# not recorded its pid yet (#4284): the signal is kept in `__min_pending`,
-# a local of the `__min_rpc` that calls this, and `__min_arm_signals` acts
-# on it once the pid is known. Ending the command there would leave socat,
-# and the connection, behind.
+# Holds back a SIGINT, SIGTERM or SIGHUP while a `run` starts a process
+# whose pid it has not recorded yet (#4284): the signal is kept in
+# `__min_pending`, a local of the `__min_rpc` that calls this, and
+# `__min_arm_signals` acts on it once the pid is known. Ending the command
+# there would leave that process, and the connection, behind.
 __min_defer_signals() {
     trap '__min_pending=130' INT
     trap '__min_pending=143' TERM
@@ -217,15 +214,16 @@ __min_arm_signals() {
     fi
 }
 
-# Ends an interrupted `run` (#4284): stops socat, which closes the
-# connection to the daemon, then exits with `$1`, 128 + the signal. Reads
-# the locals of the `__min_rpc` that set the trap.
+# Ends an interrupted `run` (#4284): stops the stdin copy and socat, so
+# the connection to the host closes, then exits with `$1`, 128 + the
+# signal. Reads the locals of the `__min_rpc`
+# that set the trap.
 __min_run_interrupted() {
+    if [[ -n "${feeder:-}" ]]; then
+        kill -TERM "$feeder" 2>/dev/null
+    fi
     if [[ -n "${sock_pid:-}" ]]; then
         kill -TERM "$sock_pid" 2>/dev/null
-    fi
-    if [[ -n "${sock_err:-}" ]]; then
-        rm -f -- "$sock_err"
     fi
     exit "$1"
 }
@@ -236,28 +234,51 @@ __min_rpc() {
     local data="$@"
 
     local error="false"
+    local relayed=""
     local env_pairs=()
+    local request="${method}%${data}"
 
     # #4284: a SIGINT, SIGTERM or SIGHUP sent to this command alone, as
     # `kill` or a supervisor sends it, leaves socat running and the
-    # connection open. End socat, which closes the connection, and exit
-    # with 128 + signal, as the shell does. Nothing stops a nested run's
-    # task when its connection closes yet: the task runs on.
-    local sock_out sock_pid="" sock_err="" __min_pending=""
+    # connection open. End socat and the stdin copy, which closes the
+    # connection. The command exits with 128 + signal, as the shell does.
+    # Nothing stops a nested run's task when its connection closes: the
+    # task runs on. Until socat's pid is recorded, a signal is held back.
+    local __min_pending=""
     if [[ "$method" == "run" ]]; then
-        # Made before any trap is set, so a failure here leaves none.
-        sock_err="$(mktemp)" || return 1
-        # Until socat's pid is recorded, a signal is held back.
         __min_defer_signals
-        # socat is the process substitution itself, so `$!` is socat and
-        # the trap can end it. Its stderr is held back: a socat that the
-        # trap ended is not a failure of min, and one that failed on its
-        # own is reported below.
-        exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock 2>"$sock_err" <<<"${method}%${data}")
+    fi
+
+    # A `run` whose stdin is a pipe or a file forwards that stdin to the
+    # task. A last `stdin` group in the request says so. The host answers
+    # with a `stdin:` line when the task starts, and only then does the stdin
+    # follow the request on the connection, up to its EOF. A terminal stays
+    # with this shell. `-t` keeps socat reading the host's answer after
+    # the stdin ends. The host reads and drops what the task leaves
+    # unread until this side closes, so a write here never fails.
+    local forward=0 sock_out sock_in="" sock_pid="" stdin_fd="" feeder=""
+    local sock_status=0
+    if [[ "$method" == "run" && ! -t 0 ]]; then
+        forward=1
+        request+=$'\x1e'stdin
+        coproc __MIN_SOCK { exec socat -t 2000000000 - UNIX-CONNECT:/run/minenv_sock 2>/dev/null; }
+        sock_pid="$__MIN_SOCK_PID"
+        __min_arm_signals
+        exec {sock_out}<&"${__MIN_SOCK[0]}" {sock_in}>&"${__MIN_SOCK[1]}" {stdin_fd}<&0
+        eval "exec ${__MIN_SOCK[0]}<&- ${__MIN_SOCK[1]}>&-"
+        printf '%s\n' "$request" >&"$sock_in"
+    elif [[ "$method" == "run" ]]; then
+        # A `run` reports its own broken stream below, so socat's warning
+        # about a signal that ended it is noise. socat is the process
+        # substitution itself, so `$!` is socat and the trap above can end
+        # it.
+        exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock 2>/dev/null <<<"$request")
         sock_pid=$!
         __min_arm_signals
     else
-        exec {sock_out}< <(exec socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock <<<"${method}%${data}")
+        # Other methods print no line of their own when the connection
+        # fails, so socat's error stays on stderr.
+        exec {sock_out}< <(printf '%s\n' "$request" | socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock)
     fi
 
     # Local, so a `set_env:line:...` writes the shell's `line` and the next
@@ -268,7 +289,12 @@ __min_rpc() {
         local rest="${line#*:}"
         case "$tag" in
             msg)
-                echo "$rest"
+                printf '%s\n' "$rest"
+                ;;
+            err)
+                # A line for stderr: the task's own stderr and min's notes
+                # about the run, so stdout carries only the task's output.
+                printf '%s\n' "$rest" >&2
                 ;;
             set_env)
                 local varname="${rest%%:*}"
@@ -290,28 +316,61 @@ __min_rpc() {
                     env_pairs+=("${varname}=${varval}")
                 fi
                 ;;
+            stdin)
+                # The task starts: copy this command's stdin to it. The
+                # copy's end closes the connection's sending side, so the
+                # task reads EOF. The copy keeps only its stdout as the
+                # sending side, and none of this shell's other copies, so
+                # its exit is the last close socat waits for.
+                if [[ "$forward" -eq 1 && -z "$feeder" ]]; then
+                    __min_defer_signals
+                    cat <&"$stdin_fd" >&"$sock_in" {sock_in}>&- {sock_out}<&- {stdin_fd}<&- &
+                    feeder=$!
+                    __min_arm_signals
+                    exec {sock_in}>&-
+                    sock_in=""
+                fi
+                ;;
             done)
                 break
                 ;;
-            error)
-                echo "error:$rest" >&2
-                error="true"
+            exit)
+                # The task's own exit code, which this command exits with.
+                relayed="$rest"
                 break
+                ;;
+            error)
+                printf 'error:%s\n' "$rest" >&2
+                error="true"
+                # A `run` refusal is followed by the `exit:` line that gives
+                # its exit code. Read on to it.
+                if [[ "$method" != "run" ]]; then
+                    break
+                fi
                 ;;
         esac
     done <&"$sock_out"
-    exec {sock_out}<&-
+
     if [[ "$method" == "run" ]]; then
         trap - INT TERM HUP
-        # A run's daemon closes the connection when the task ends and sends
-        # no end line, so a connection that failed reads the same as a run
-        # that ended. socat's status tells them apart.
-        if ! wait "$sock_pid"; then
-            cat -- "$sock_err" >&2
-            error="true"
-        fi
-        rm -f -- "$sock_err"
     fi
+
+    if [[ "$forward" -eq 1 ]]; then
+        # The run ended: stop the copy of a stdin the task did not read to
+        # its end, and close the connection.
+        if [[ -n "$feeder" ]]; then
+            { kill "$feeder"; wait "$feeder"; } 2>/dev/null
+        fi
+        if [[ -n "$sock_in" ]]; then
+            exec {sock_in}>&-
+        fi
+        exec {stdin_fd}<&- {sock_out}<&-
+        wait "$sock_pid" 2>/dev/null
+        sock_status=$?
+    else
+        exec {sock_out}<&-
+    fi
+
 
     if [[ ${#env_pairs[@]} -gt 0 ]]; then
         echo ""
@@ -319,9 +378,69 @@ __min_rpc() {
         echo "  export ${env_pairs[*]}"
     fi
 
+    if [[ "$relayed" =~ ^[0-9]{1,3}$ ]] && (( 10#$relayed <= 255 )); then
+        return "$((10#$relayed))"
+    fi
+    # A `run` always ends with an `exit:` line. A stream that ends without
+    # one is a failure of min, not of the task, so it exits 125.
+    # SIGINT or SIGTERM that ends socat, as Ctrl-C does, also ends the
+    # stream. That is not a failure of min, so it prints no line, and the
+    # helper exits with 128 + signal, as the shell does. Another signal,
+    # such as SIGKILL or SIGPIPE, is a broken stream like any other.
+    if [[ "$method" == "run" ]]; then
+        if [[ "$forward" -eq 0 && -n "$sock_pid" ]]; then
+            wait "$sock_pid" 2>/dev/null
+            sock_status=$?
+        fi
+        if (( sock_status == 130 || sock_status == 143 )); then
+            return "$sock_status"
+        fi
+        if [[ "$error" != "true" ]]; then
+            echo "error: the connection closed before the task reported its exit status" >&2
+        fi
+        return 125
+    fi
     if [[ "$error" == "true" ]]; then
         return 1
     fi
+}
+
+# Escapes one item of a `run` request into `__min_item`: a backslash, a
+# newline, a carriage return and the two separators each become a backslash
+# pair, so the request stays on one line. The host's `unescape_run_item`
+# reverses it.
+__min_run_item() {
+    local bs='\'
+    local v="$1"
+    v="${v//"$bs"/"$bs$bs"}"
+    v="${v//$'\n'/"${bs}n"}"
+    v="${v//$'\r'/"${bs}c"}"
+    v="${v//$'\x1f'/"${bs}u"}"
+    v="${v//$'\x1e'/"${bs}r"}"
+    __min_item="$v"
+}
+
+# Writes the data of a `run` request: `$PWD`, then the task name and each
+# argument, then each exported variable as NAME=value. A 0x1e byte separates
+# the three groups and a 0x1f byte separates the items in a group.
+__min_run_request() {
+    local us=$'\x1f' rs=$'\x1e'
+    local __min_item out sep="" arg name
+    __min_run_item "$PWD"
+    out="$__min_item$rs"
+    for arg in "$@"; do
+        __min_run_item "$arg"
+        out+="$sep$__min_item"
+        sep="$us"
+    done
+    out+="$rs"
+    sep=""
+    while IFS= read -r name; do
+        __min_run_item "$name=${!name}"
+        out+="$sep$__min_item"
+        sep="$us"
+    done < <(compgen -e 2>/dev/null)
+    printf '%s' "$out"
 }
 
 min_search() {
@@ -402,7 +521,7 @@ min_run() {
         __min_usage run >&2
         return 1
     fi
-    __min_rpc "run" "$@"
+    __min_rpc "run" "$(__min_run_request "$@")"
 }
 
 min_task() {

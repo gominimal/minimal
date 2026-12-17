@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::commands::{self, BoxKind, InBoxCommand};
+use crate::commands::{self, BoxKind, InBoxCommand, TaskRunArgs, TaskRunRequest};
 use crate::{AddDepMode, Context, Error};
 use futures::stream::StreamExt;
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives, TransitivesDep};
@@ -302,11 +302,32 @@ impl EnvChannel<'_> {
         .ok();
     }
 
-    fn run_task(&mut self, stream: &mut UnixStream, _rootfs: &Path, task_name: &str, args: &str) {
+    /// Runs a task from the project for the in-box `min task run`, and ends
+    /// with an `exit:` line that carries its exit code, as every kind of box
+    /// does.
+    fn run_task(&mut self, stream: &mut UnixStream, request: TaskRunRequest) {
+        let task_name = request.task.as_str();
+        let relays = request.relays_exit();
+        // A relaying helper prints `err:` lines on stderr, and an older one
+        // prints only `msg:` lines.
+        let note_tag = if relays { "err" } else { "msg" };
+        let refuse = |stream: &mut UnixStream, e: &Error| {
+            commands::write_error_tagged(e, stream, note_tag);
+            commands::relay_refusal_exit(stream, relays, task_name, commands::refusal_exit_code(e));
+        };
+        let refuse_usage = |stream: &mut UnixStream, line: &str| {
+            writeln!(stream, "{line}").ok();
+            commands::relay_refusal_exit(stream, relays, task_name, commands::EXIT_USAGE);
+        };
+
         let mut build_ctx = match self.ctx.cloned_reinit() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return refuse(stream, &e),
             Ok(ctx) => ctx,
         };
+
+        if relays && request.invalid_arg {
+            return refuse_usage(stream, &commands::invalid_arg_refusal(task_name));
+        }
 
         // An `echo` task carries its whole output in its declaration, so it needs no package
         // graph or sandbox. Only mfile-local tasks are matched here. A stack-provided echo task
@@ -317,81 +338,110 @@ impl EnvChannel<'_> {
             let parsed_args = if task.args.is_empty() {
                 None
             } else {
-                match task.args.parse(args) {
-                    Err(e) => {
-                        for line in format!("{}", e.render().ansi()).lines() {
-                            writeln!(stream, "msg:{}", line).ok();
+                match parse_run_args(&task.args, task_name, &request.args) {
+                    Err(lines) => {
+                        for line in lines {
+                            writeln!(stream, "{note_tag}:{line}").ok();
                         }
-                        writeln!(stream, "error: failed parsing arguments for task").ok();
-                        return;
+                        return refuse_usage(stream, "error: failed parsing arguments for task");
                     }
                     Ok(args) => Some(args),
                 }
             };
             match crate::interpolate_task_strings(&task, parsed_args.as_ref()) {
-                Err(e) => return EnvChannel::write_error(e, stream),
+                Err(e) => refuse(stream, &e),
                 // `msg:` framing matches how task stdout lines reach the client.
-                Ok(t) => writeln!(stream, "msg:{}", t.action.as_echo().unwrap_or_default()).ok(),
-            };
+                Ok(t) => {
+                    writeln!(stream, "msg:{}", t.action.as_echo().unwrap_or_default()).ok();
+                    commands::end_task_run(stream, relays, note_tag, task_name, Ok(true), None);
+                }
+            }
             return;
         }
 
         let graph = match build_ctx.graph_from_all_packages() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return refuse(stream, &e),
             Ok(g) => g,
         };
         let task = match build_ctx.task(graph, task_name) {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return refuse(stream, &e),
             Ok(v) => v,
         };
         let (task, mut graph) = match task {
             None => {
-                writeln!(stream, "error: no such task '{}'", task_name).ok();
-                return;
+                writeln!(stream, "{}", commands::no_such_task(task_name)).ok();
+                return commands::relay_refusal_exit(
+                    stream,
+                    relays,
+                    task_name,
+                    commands::EXIT_NOT_FOUND,
+                );
             }
             Some((t, g)) => (t, g),
         };
         // The same `[patches]` gate `mip run <task>` applies, before the task's attachments reach
         // `make_env`. A nested `run` is another way to run a project task by name, so without
         // the gate it would get past the policy.
-        let task = match crate::gate_task_attachments(&build_ctx, task_name, task) {
-            Err(e) => return EnvChannel::write_error(e, stream),
+        let mut task = match crate::gate_task_attachments(&build_ctx, task_name, task) {
+            Err(e) => return refuse(stream, &e),
             Ok(gated) => {
                 if let Some(notice) = gated.ignored_notice(task_name) {
-                    writeln!(stream, "msg:{notice}").ok();
+                    writeln!(stream, "{note_tag}:{notice}").ok();
                 }
                 gated.task
             }
         };
         let parsed_args = if !task.args.is_empty() {
-            Some(match task.args.parse(args) {
-                Err(e) => {
-                    for line in format!("{}", e.render().ansi()).lines() {
-                        writeln!(stream, "msg:{}", line).ok();
+            Some(match parse_run_args(&task.args, task_name, &request.args) {
+                Err(lines) => {
+                    for line in lines {
+                        writeln!(stream, "{note_tag}:{line}").ok();
                     }
-                    writeln!(stream, "error: failed parsing arguments for task").ok();
-                    return;
+                    return refuse_usage(stream, "error: failed parsing arguments for task");
                 }
                 Ok(args) => args,
             })
         } else {
             None
         };
+        // The caller's own values fill the task's `inherit` variables, as in
+        // every kind of box.
+        if relays
+            && let Err(name) =
+                commands::inherit_from_caller(&mut task.vars, &request.env, &request.invalid_env)
+        {
+            return refuse_usage(stream, &commands::inherit_refusal(task_name, &name));
+        }
+        // Paths in this sandbox are the host's own, so the caller's directory
+        // is one the task can start in.
+        let start_dir = if task.inherit_cwd {
+            request
+                .cwd
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_dir())
+                .or_else(|| std::env::current_dir().ok())
+        } else {
+            None
+        };
+        let forward_stdin = relays && request.stdin;
+        tracing::info!(
+            task = %task_name,
+            stdin_forwarded = forward_stdin,
+            "in-box task run starts",
+        );
+        let started: StartedStdin = std::sync::Arc::new(std::sync::Mutex::new(None));
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        let result: Result<(), Error> = rt.block_on(async {
+        let result: Result<bool, Error> = rt.block_on(async {
             let mut env = build_ctx
                 .make_env(
                     task_name,
                     &mut graph,
-                    if task.inherit_cwd {
-                        Some(std::env::current_dir().unwrap())
-                    } else {
-                        None
-                    },
+                    start_dir,
                     task.state_key.as_ref(),
                     Some(&task.attachment),
                     Some(&task.vars),
@@ -406,24 +456,80 @@ impl EnvChannel<'_> {
             let (interactive, invocations) =
                 env.task_invocations(&task, parsed_args.as_ref()).await?;
             if interactive {
-                return Err(Error::Other(anyhow::anyhow!(
-                    "cannot run interactive tasks from within an environment"
-                )));
+                refuse_usage(
+                    stream,
+                    "error: cannot run interactive tasks from within an environment",
+                );
+                return Ok(false);
             }
 
-            let (stdout_writer, stderr_writer) = StreamWriter::pair(stream);
-            env.run(invocations, Some(stdout_writer), Some(stderr_writer))
-                .await
+            let options = sandbox::RunOptions {
+                stdin: if forward_stdin {
+                    Some(forwarded_stdin_slot(stream, started.clone())?)
+                } else {
+                    None
+                },
+                ..sandbox::RunOptions::default()
+            };
+            let (mut stdout_writer, mut stderr_writer) = StreamWriter::pair_tagged(stream, note_tag);
+            let ran = env
+                .run_with_options(
+                    invocations,
+                    Some(&mut stdout_writer),
+                    Some(&mut stderr_writer),
+                    options,
+                )
+                .await;
+            stdout_writer.finish_line();
+            stderr_writer.finish_line();
+            ran.map(|()| true)
         });
 
-        if let Err(e) = result {
-            EnvChannel::write_error(e, stream)
+        let mut forwarded = match started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            Some(Ok(stdin)) => {
+                // The task ended, so a read of the forwarded stdin that
+                // fails now does not fail the run.
+                stdin.task_ended();
+                Some(stdin)
+            }
+            Some(Err(e)) => {
+                let result = Err(commands::forwarded_stdin_error(&e));
+                return commands::end_task_run(stream, relays, note_tag, task_name, result, None);
+            }
+            None => None,
+        };
+        commands::end_task_run(
+            stream,
+            relays,
+            note_tag,
+            task_name,
+            result,
+            forwarded.as_mut(),
+        );
+        if let Some(forwarded) = forwarded {
+            forwarded.finish(commands::FORWARDED_STDIN_CLOSE_WAIT);
         }
     }
 }
 
 impl sandbox::Channel for EnvChannel<'_> {
     fn handle(&mut self, stream: &mut UnixStream, line: &str, rootfs: &Path) {
+        self.handle_raw(stream, line, None, rootfs);
+    }
+
+    fn handle_lossy(&mut self, stream: &mut UnixStream, line: &str, raw: &[u8], rootfs: &Path) {
+        self.handle_raw(stream, line, Some(raw), rootfs);
+    }
+}
+
+impl EnvChannel<'_> {
+    /// Answers one request line. `raw` is the line as the box sent it, when
+    /// `line` is its lossy decode.
+    fn handle_raw(&mut self, stream: &mut UnixStream, line: &str, raw: Option<&[u8]>, rootfs: &Path) {
         // handle, eg: echo 'add-ephemeral%mermaid-ascii' | socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock
 
         let (command, data) = match commands::parse(line, BoxKind::Task) {
@@ -517,12 +623,11 @@ impl sandbox::Channel for EnvChannel<'_> {
                 None
             }
             InBoxCommand::Run => {
-                let (name, rest) = match data.split_once(" ") {
-                    Some(v) => v,
-                    None => (data, ""),
-                };
-                self.run_task(stream, rootfs, name, rest);
-
+                let mut request = TaskRunRequest::parse(data);
+                if let Some(data) = raw.and_then(|raw| raw.splitn(2, |b| *b == b'%').nth(1)) {
+                    request.mark_invalid_bytes(data);
+                }
+                self.run_task(stream, request);
                 None
             }
             InBoxCommand::AddTransient
@@ -1679,34 +1784,102 @@ fn install_min_helpers(rootfs: PathBuf) -> Result<(), std::io::Error> {
 
 const MIN_SCRIPT: &str = commands::TASK_BOX_HELPER;
 
+/// Where the stdin slot of a run leaves the forwarded stdin it started, or
+/// the error that stopped it.
+type StartedStdin =
+    std::sync::Arc<std::sync::Mutex<Option<std::io::Result<commands::ForwardedStdin>>>>;
+
+/// The stdin slot of a run whose helper forwards its stdin. The slot gets
+/// the first invocation's stdin pipe, starts the copy of the forwarded stdin
+/// to it, and sends the helper `stdin:`. The helper sends its stdin only
+/// after this line, so the request line the channel read is all it read.
+fn forwarded_stdin_slot(
+    stream: &UnixStream,
+    started: StartedStdin,
+) -> Result<sandbox::StdinSlot, Error> {
+    let connection = stream
+        .try_clone()
+        .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
+    Ok(Box::new(move |pipe: std::fs::File| {
+        let result = commands::ForwardedStdin::start(&connection, pipe);
+        let failure = result.as_ref().err().map(ToString::to_string);
+        if result.is_ok() {
+            // The sandbox reads no output of the task before the slot
+            // returns, so no output line comes before this one.
+            writeln!(&connection, "stdin:").ok();
+        }
+        *started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        match failure {
+            Some(e) => Err(std::io::Error::other(e)),
+            None => Ok(()),
+        }
+    }))
+}
+
+/// Parses a `run` request's arguments against the arguments a task declares.
+/// An error comes back as the lines of its report.
+fn parse_run_args(
+    declared: &args::ArgsSpec,
+    task_name: &str,
+    args: &TaskRunArgs,
+) -> Result<args::ArgsSet, Vec<String>> {
+    match args {
+        TaskRunArgs::Line(line) => declared.parse(line),
+        TaskRunArgs::Argv(argv) => {
+            declared.parse_argv_named(&format!("min task run {task_name}"), argv.iter())
+        }
+    }
+    .map_err(|e| format!("{}", e.render().ansi()).lines().map(str::to_string).collect())
+}
+
 /// An [`tokio::io::AsyncWrite`] implementation that writes complete lines
-/// as `msg:` prefixed messages to a [`UnixStream`].
+/// as `<tag>:` prefixed messages to a [`UnixStream`].
 ///
 /// A pair shares one stream behind a mutex, so stdout and stderr lines do not interleave.
 struct StreamWriter {
     stream: std::sync::Arc<std::sync::Mutex<UnixStream>>,
     buf: Vec<u8>,
+    tag: &'static str,
 }
 
 impl StreamWriter {
+    /// A stdout and a stderr writer that both send `msg:` lines.
     fn pair(stream: &UnixStream) -> (Self, Self) {
+        Self::pair_tagged(stream, "msg")
+    }
+
+    /// A stdout writer that sends `msg:` lines, and a stderr writer that
+    /// sends `<err_tag>:` lines.
+    fn pair_tagged(stream: &UnixStream, err_tag: &'static str) -> (Self, Self) {
         let shared = std::sync::Arc::new(std::sync::Mutex::new(stream.try_clone().unwrap()));
         (
             Self {
                 stream: shared.clone(),
                 buf: Vec::new(),
+                tag: "msg",
             },
             Self {
                 stream: shared,
                 buf: Vec::new(),
+                tag: err_tag,
             },
         )
+    }
+
+    /// Sends the text after the last newline as a line of its own.
+    fn finish_line(&mut self) {
+        if !self.buf.is_empty() {
+            self.buf.push(b'\n');
+            self.emit_lines();
+        }
     }
 
     fn emit_lines(&mut self) {
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&self.buf[..pos]);
-            writeln!(self.stream.lock().unwrap(), "msg:{}", line).ok();
+            writeln!(self.stream.lock().unwrap(), "{}:{}", self.tag, line).ok();
             self.buf.drain(..=pos);
         }
     }
@@ -2892,6 +3065,38 @@ mod tests {
         assert!(
             lines.last().is_some_and(|l| l.starts_with("error:")),
             "the channel reports a failure: {lines:?}"
+        );
+    }
+
+    /// A `run` request in the argv form ends with an `exit:` line, as the
+    /// session box's channel sends it: 4 for a task the project does not
+    /// declare.
+    #[test]
+    fn env_channel_run_of_a_missing_task_ends_with_its_exit_code() {
+        let (state_dir, mut ctx) = setup_patchrepo_ctx(test_gate(DENIED, ""));
+        let mut graph = ctx.graph_from_all_packages().unwrap();
+        graph.top_levels = vec![];
+        let mut chan = EnvChannel {
+            graph: &mut graph,
+            ctx: &mut ctx,
+            task_name: "outer".to_string(),
+            state_dir: state_dir.path().to_path_buf(),
+            has_packages: HashSet::new(),
+            ot: None,
+            daemon_id: None,
+        };
+
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let rootfs = tempdir().unwrap();
+        chan.handle(&mut ours, "run%/tmp\u{1e}no-such\u{1e}", rootfs.path());
+        drop(ours);
+
+        assert_eq!(
+            read_lines(&theirs),
+            [
+                commands::no_such_task("no-such"),
+                format!("exit:{}", commands::EXIT_NOT_FOUND)
+            ]
         );
     }
 

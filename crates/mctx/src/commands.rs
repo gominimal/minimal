@@ -7,6 +7,15 @@
 //! every kind serves is listed once, with the one `min` command that each
 //! kind's helper accepts.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write as _};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use mfile::EnvVarValue;
+
+use crate::Error;
+
 /// A kind of box that answers in-box `min` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxKind {
@@ -255,6 +264,465 @@ pub fn unknown_command(line: &str, kind: BoxKind) -> String {
         "error: this box has no min command for '{}'. Commands in this box: {offered}",
         asked.escape_debug()
     )
+}
+
+// The `run` request, which every kind of box serves in the same way.
+
+/// Separates the groups of a `run` request: the caller's directory, the
+/// task with its argv, and the caller's environment. Each `min` helper
+/// (`__min_run_request`) writes it.
+pub const RUN_GROUP_SEP: char = '\u{1e}';
+/// Separates the items inside one group of a `run` request.
+pub const RUN_ITEM_SEP: char = '\u{1f}';
+/// The flag in a `run` request's fourth group that says the helper
+/// forwards its stdin to the task.
+pub const RUN_STDIN_FLAG: &str = "stdin";
+/// How long a run that forwarded its stdin waits, after its last line,
+/// for the helper to close the connection. The channel answers one request
+/// at a time, so a helper that never closes must not hold it.
+pub const FORWARDED_STDIN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The task arguments of a `run` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskRunArgs {
+    /// A helper from before the argv form: the rest of the line after the
+    /// task name, split by shell rules. Such a helper reads no `exit:` line.
+    Line(String),
+    /// The caller's argv after the task name, one item per argument.
+    Argv(Vec<String>),
+}
+
+/// What the in-box `min task run` asks of the channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRunRequest {
+    pub task: String,
+    pub args: TaskRunArgs,
+    /// The caller's `$PWD` inside the box. `None` from an older helper.
+    pub cwd: Option<String>,
+    /// The caller's exported environment.
+    pub env: BTreeMap<String, String>,
+    /// The names in `env` whose value held a byte that is not valid UTF-8.
+    pub invalid_env: BTreeSet<String>,
+    /// Whether an argument after the task name held such a byte.
+    pub invalid_arg: bool,
+    /// Whether the helper forwards its stdin to the task: a fourth group
+    /// that names `stdin`. It sends that stdin on the connection
+    /// after the channel's `stdin:` line, up to its EOF.
+    pub stdin: bool,
+}
+
+impl TaskRunRequest {
+    /// Parses the data after `run%`. A request with no group separator is
+    /// the older `<task> <args>` form.
+    pub fn parse(request: &str) -> Self {
+        let Some((cwd, rest)) = request.split_once(RUN_GROUP_SEP) else {
+            let (task, args) = request.split_once(' ').unwrap_or((request, ""));
+            return Self {
+                task: task.to_string(),
+                args: TaskRunArgs::Line(args.to_string()),
+                cwd: None,
+                env: BTreeMap::new(),
+                invalid_env: BTreeSet::new(),
+                invalid_arg: false,
+                stdin: false,
+            };
+        };
+        let (argv, env) = rest.split_once(RUN_GROUP_SEP).unwrap_or((rest, ""));
+        let (env, flags) = env.split_once(RUN_GROUP_SEP).unwrap_or((env, ""));
+        let stdin = flags.split(RUN_ITEM_SEP).any(|flag| flag == RUN_STDIN_FLAG);
+        let mut argv = argv.split(RUN_ITEM_SEP).map(unescape_run_item);
+        let task = argv.next().unwrap_or_default();
+        let env = env
+            .split(RUN_ITEM_SEP)
+            .filter(|item| !item.is_empty())
+            .filter_map(|item| {
+                let item = unescape_run_item(item);
+                let (name, value) = item.split_once('=')?;
+                Some((name.to_string(), value.to_string()))
+            })
+            .collect();
+        Self {
+            task,
+            args: TaskRunArgs::Argv(argv.collect()),
+            cwd: Some(unescape_run_item(cwd)),
+            env,
+            invalid_env: BTreeSet::new(),
+            invalid_arg: false,
+            stdin,
+        }
+    }
+
+    /// Records which args and env values held a byte that is not valid
+    /// UTF-8. `data` is the raw form of the data [`TaskRunRequest::parse`]
+    /// read. The separators and escapes are ASCII, so an item is invalid
+    /// exactly when its raw bytes are.
+    pub fn mark_invalid_bytes(&mut self, data: &[u8]) {
+        if !self.relays_exit() {
+            return;
+        }
+        let group_sep = RUN_GROUP_SEP as u8;
+        let item_sep = RUN_ITEM_SEP as u8;
+        let mut groups = data.splitn(4, |b| *b == group_sep);
+        let _cwd = groups.next();
+        let argv = groups.next().unwrap_or_default();
+        let env = groups.next().unwrap_or_default();
+        self.invalid_arg = argv
+            .split(|b| *b == item_sep)
+            .skip(1)
+            .any(|item| std::str::from_utf8(item).is_err());
+        for item in env.split(|b| *b == item_sep) {
+            if std::str::from_utf8(item).is_ok() {
+                continue;
+            }
+            let item = unescape_run_item(&String::from_utf8_lossy(item));
+            if let Some((name, _)) = item.split_once('=') {
+                self.invalid_env.insert(name.to_string());
+            }
+        }
+    }
+
+    /// Whether the helper that sent this reads an `exit:` line.
+    pub fn relays_exit(&self) -> bool {
+        matches!(self.args, TaskRunArgs::Argv(_))
+    }
+}
+
+/// The refusal for an `inherit` variable the caller does not set, or sets
+/// to a value that is not valid UTF-8. The laptop's `min task run` prints
+/// the same text for both (`crates/minimal/src/task.rs`).
+pub fn inherit_refusal(task: &str, name: &str) -> String {
+    let task = one_line(task);
+    let name = one_line(name);
+    format!(
+        "error: task '{task}' declares `env_vars.{name} = {{ inherit = true }}`, \
+         but {name} is not set in this shell; export it before running the task"
+    )
+}
+
+/// The refusal for an argument that is not valid UTF-8.
+pub fn invalid_arg_refusal(task: &str) -> String {
+    format!(
+        "error: an argument for task '{}' is not valid UTF-8, so the task did not run",
+        one_line(task)
+    )
+}
+
+/// Reverses the helper's escapes: `\\`, `\n` (newline), `\c` (carriage
+/// return), `\u` and `\r` (the two separators).
+pub fn unescape_run_item(item: &str) -> String {
+    let mut out = String::with_capacity(item.len());
+    let mut chars = item.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('c') => out.push('\r'),
+            Some('u') => out.push(RUN_ITEM_SEP),
+            Some('r') => out.push(RUN_GROUP_SEP),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// `text` with each control character escaped (`\n`, `\r`, `\u{1b}`), for
+/// a name or a path that the channel echoes. A newline in it would start a
+/// protocol line of its own, such as `exit:0`.
+pub fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+/// Gives each `inherit` variable of a task the caller's value. The host's
+/// own environment never fills one. `Err(name)` names the first
+/// `inherit` variable the caller does not set, or sets to a value in
+/// `invalid` (one that held a byte that is not valid UTF-8), as the laptop
+/// refuses both. A name in `invalid` that the task does not declare is
+/// ignored.
+pub fn inherit_from_caller(
+    vars: &mut BTreeMap<String, EnvVarValue>,
+    caller: &BTreeMap<String, String>,
+    invalid: &BTreeSet<String>,
+) -> Result<(), String> {
+    for (name, value) in vars.iter_mut() {
+        if !matches!(value, EnvVarValue::Inherit) {
+            continue;
+        }
+        match caller.get(name) {
+            Some(caller_value) if !invalid.contains(name) => {
+                *value = EnvVarValue::Value(caller_value.clone());
+            }
+            _ => return Err(name.clone()),
+        }
+    }
+    Ok(())
+}
+
+/// The code `min task run` exits with when the task does not exist.
+pub const EXIT_NOT_FOUND: u8 = 4;
+/// The code `min task run` exits with when it refuses the task's arguments
+/// or an interactive task.
+pub const EXIT_USAGE: u8 = 2;
+/// The code `min task run` exits with when `min` itself fails, before or
+/// around the task.
+pub const EXIT_MIN_FAILURE: u8 = 125;
+/// The code `min task run` exits with when the project configuration
+/// (`minimal.toml` or a package file) is not valid.
+pub const EXIT_CONFIG: u8 = 3;
+
+/// The code a refused run exits with for the error that refused it: a
+/// configuration error (a package layer included) is [`EXIT_CONFIG`], a
+/// missing package, profile or stack is [`EXIT_NOT_FOUND`], and any other
+/// error is a failure of `min` itself.
+pub fn refusal_exit_code(e: &Error) -> u8 {
+    match e {
+        Error::Config(_) | Error::Format(_) | Error::MFile(_) => EXIT_CONFIG,
+        Error::Graph(g) => match **g {
+            graph::Error::Decode(_)
+            | graph::Error::ConflictingPackage { .. }
+            | graph::Error::ConflictingProfile { .. }
+            | graph::Error::ConflictingStack { .. }
+            | graph::Error::ConflictingContainer { .. }
+            | graph::Error::UpstreamNotPinned { .. }
+            | graph::Error::LinkRefused { .. }
+            | graph::Error::NoSuchOutput { .. } => EXIT_CONFIG,
+            graph::Error::NoSuchPkg { .. }
+            | graph::Error::NoSuchProfile { .. }
+            | graph::Error::NoSuchStack { .. } => EXIT_NOT_FOUND,
+            graph::Error::Fetch(_) => EXIT_MIN_FAILURE,
+        },
+        _ => EXIT_MIN_FAILURE,
+    }
+}
+
+/// Ends a refused run with `exit:<code>` for a helper that relays exit
+/// codes. An older helper stops at the `error:` line and gets nothing more.
+pub fn relay_refusal_exit(stream: &mut UnixStream, relays: bool, task: &str, code: u8) {
+    if relays {
+        tracing::info!(
+            task = %task,
+            exit_code = code,
+            "relaying a refused task run's exit code to the in-box min helper",
+        );
+        let _ = writeln!(stream, "exit:{code}");
+    }
+}
+
+/// The code `min task run` exits with for a run's result: 0 for a run that
+/// passed, and the failing invocation's code for one that failed. A code
+/// outside 1 to 255 becomes 1. `None` for an error that is not the task's
+/// own exit, which the channel reports as an error.
+pub fn relayed_exit_code(result: &Result<(), Error>) -> Option<u8> {
+    match result {
+        Ok(()) => Some(0),
+        Err(Error::Execution { code, .. }) => {
+            Some(u8::try_from(*code).ok().filter(|c| *c != 0).unwrap_or(1))
+        }
+        Err(_) => None,
+    }
+}
+
+/// The stdin that the in-box `min task run` forwards over its minenv
+/// connection, as it goes to the task's stdin pipe.
+///
+/// A thread copies the connection to the pipe and closes the pipe at the
+/// connection's EOF, so the task reads EOF. When the task closes its stdin
+/// or ends first, the thread reads on and drops the rest until the helper
+/// closes its side. So the helper's writes never fail, and the run's last
+/// lines (its `exit:` line among them) reach it.
+pub struct ForwardedStdin {
+    connection: std::os::unix::net::UnixStream,
+    done: std::sync::mpsc::Receiver<io::Result<()>>,
+    ended: bool,
+    task_ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ForwardedStdin {
+    /// Starts the copy of `connection` to `task_stdin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error when the connection cannot be cloned or the copy's
+    /// thread cannot start.
+    pub fn start(
+        connection: &std::os::unix::net::UnixStream,
+        task_stdin: impl io::Write + Send + 'static,
+    ) -> io::Result<Self> {
+        let reader = connection.try_clone()?;
+        let connection = connection.try_clone()?;
+        let (tx, done) = std::sync::mpsc::channel();
+        let task_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended_flag = task_ended.clone();
+        std::thread::Builder::new()
+            .name("task-stdin".to_string())
+            .spawn(move || {
+                let _ = tx.send(copy_forwarded_stdin(reader, task_stdin, &ended_flag));
+            })?;
+        Ok(Self {
+            connection,
+            done,
+            ended: false,
+            task_ended,
+        })
+    }
+
+    /// Records that the task ended. A read of the connection that fails
+    /// after this is not an error: the task no longer reads its stdin.
+    pub fn task_ended(&self) {
+        self.task_ended
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Waits for the copy to end, and keeps its result for [`Self::failure`].
+    pub fn wait_for_copy_end(&mut self) {
+        let result = self.done.recv().unwrap_or(Ok(()));
+        let (tx, done) = std::sync::mpsc::channel();
+        let _ = tx.send(result);
+        self.done = done;
+    }
+
+    /// The error that stopped the copy while the task still read its
+    /// stdin, if the copy ended with one. Does not wait.
+    pub fn failure(&mut self) -> Option<io::Error> {
+        match self.done.try_recv() {
+            Ok(Err(error)) => {
+                self.ended = true;
+                Some(error)
+            }
+            Ok(Ok(())) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ended = true;
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    /// Waits, up to `wait`, for the helper to close its side once the run
+    /// sent its last line. Past `wait`, the connection's read side closes
+    /// and the copy ends. Blocks, so call it off the runtime.
+    pub fn finish(self, wait: Duration) {
+        if self.ended {
+            return;
+        }
+        if self.done.recv_timeout(wait).is_err() {
+            tracing::warn!(
+                wait_secs = wait.as_secs(),
+                "the in-box min task run did not close its forwarded stdin; closed it"
+            );
+            let _ = self.connection.shutdown(std::net::Shutdown::Read);
+            let _ = self.done.recv();
+        }
+    }
+}
+
+/// Copies `from` to `to` until `from` ends, and closes `to` then. A write
+/// that fails means the task closed its stdin or ended. The copy then
+/// drops the rest of `from` and reads on to its end. Only a read that
+/// fails while the task reads its stdin is an error. A read that fails
+/// once `task_ended` is set is not.
+fn copy_forwarded_stdin(
+    mut from: impl io::Read,
+    to: impl io::Write,
+    task_ended: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    let mut to = Some(to);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if to.is_some() && !task_ended.load(std::sync::atomic::Ordering::SeqCst) => {
+                return Err(e);
+            }
+            Err(_) => return Ok(()),
+        };
+        if let Some(pipe) = to.as_mut()
+            && pipe
+                .write_all(&buf[..n])
+                .and_then(|()| pipe.flush())
+                .is_err()
+        {
+            to = None;
+        }
+    }
+}
+
+/// Writes `e` to an in-box `min` as `<tag>:` lines, then the `error:` line
+/// that ends the request: `err:` for a helper that prints them on stderr.
+pub fn write_error_tagged(e: &Error, stream: &mut UnixStream, tag: &str) {
+    for line in e.to_string().split('\n') {
+        let _ = writeln!(stream, "{tag}:{line}");
+    }
+    let _ = writeln!(stream, "error: sandbox command failed.");
+}
+
+/// Sends the end of a task run: its exit code for a relaying helper,
+/// or the error that ended it. `Ok(false)` is a run whose refusal is
+/// already sent.
+pub fn end_task_run(
+    stream: &mut UnixStream,
+    relays: bool,
+    note_tag: &str,
+    task_name: &str,
+    result: Result<bool, Error>,
+    forwarded: Option<&mut ForwardedStdin>,
+) {
+    if matches!(result, Ok(false)) {
+        return;
+    }
+    let mut result = result.map(|_| ());
+    // A stdin that stopped before its end, while the task read it, fails
+    // a run that passed: the task did not get all of its input. A run
+    // that failed keeps its own error, so the task's exit code stays.
+    if let Some(error) = forwarded.and_then(|f| f.failure()) {
+        tracing::warn!(task = %task_name, %error, "the forwarded stdin stopped before its end");
+        if result.is_ok() {
+            result = Err(forwarded_stdin_error(&error));
+        }
+    }
+    if relays && let Some(code) = relayed_exit_code(&result) {
+        // The helper exits with this code, so a box whose entrypoint is
+        // the run ends with the task's own status.
+        tracing::info!(
+            task = %task_name,
+            exit_code = code,
+            "relaying a task's exit code to the in-box min helper",
+        );
+        let _ = writeln!(stream, "exit:{code}");
+        return;
+    }
+    if let Err(e) = result {
+        write_error_tagged(&e, stream, note_tag);
+        relay_refusal_exit(stream, relays, task_name, refusal_exit_code(&e));
+    }
+}
+
+/// The failure of a run whose stdin could not reach its task.
+pub fn forwarded_stdin_error(e: &std::io::Error) -> Error {
+    Error::Other(anyhow::anyhow!(
+        "min task run could not pass its stdin to the task: {e}"
+    ))
+}
+
+/// The refusal for a task that the project does not declare.
+#[must_use]
+pub fn no_such_task(task: &str) -> String {
+    format!("error: no such task '{}'", one_line(task))
 }
 
 #[cfg(test)]

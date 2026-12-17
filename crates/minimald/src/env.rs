@@ -38,7 +38,12 @@ use std::task::Poll;
 use crate::traced::spawn_blocking;
 use camino::{Utf8Path, Utf8PathBuf};
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives};
-use mctx::commands::{self, BoxKind, InBoxCommand};
+use mctx::commands::{
+    self, BoxKind, EXIT_CONFIG, EXIT_MIN_FAILURE, EXIT_NOT_FOUND, EXIT_USAGE,
+    FORWARDED_STDIN_CLOSE_WAIT, InBoxCommand, RUN_GROUP_SEP,
+    TaskRunArgs, TaskRunRequest, inherit_from_caller, inherit_refusal, invalid_arg_refusal,
+    one_line, refusal_exit_code, relay_refusal_exit,
+};
 use mctx::{AddDepMode, Context, Error};
 use mfile::{EnvAttachments, EnvVarValue};
 use op::Runnable;
@@ -1845,11 +1850,11 @@ impl BoxChannel {
 
         let (mut task, mut graph) = match ctx.task(graph, task_name) {
             Err(e) => {
-                Self::write_error_tagged(&e, stream, note_tag);
+                commands::write_error_tagged(&e, stream, note_tag);
                 return relay_refusal_exit(stream, relays, task_name, refusal_exit_code(&e));
             }
             Ok(None) => {
-                let _ = writeln!(stream, "error: no such task '{}'", one_line(task_name));
+                let _ = writeln!(stream, "{}", commands::no_such_task(task_name));
                 return relay_refusal_exit(stream, relays, task_name, EXIT_NOT_FOUND);
             }
             Ok(Some(v)) => v,
@@ -1929,7 +1934,7 @@ impl BoxChannel {
             stdin_forwarded = forward_stdin,
             "in-box task run starts",
         );
-        let mut forwarded: Option<crate::exec::ForwardedStdin> = None;
+        let mut forwarded: Option<commands::ForwardedStdin> = None;
         // BOX-013: held until the run's exit is sent, so a stop of the box
         // waits for that before it signals the in-box helper.
         let task_run = self.session_id.map(crate::box_runtime::begin_task_run);
@@ -2006,7 +2011,7 @@ impl BoxChannel {
         }
         .await;
 
-        Self::end_task_run(
+        commands::end_task_run(
             stream,
             relays,
             note_tag,
@@ -2047,46 +2052,6 @@ impl BoxChannel {
         ctx
     }
 
-    /// Sends the end of a task run: its exit code for a relaying helper,
-    /// or the error that ended it. `Ok(false)` is a run whose refusal is
-    /// already sent.
-    fn end_task_run(
-        stream: &mut UnixStream,
-        relays: bool,
-        note_tag: &str,
-        task_name: &str,
-        result: Result<bool, Error>,
-        forwarded: Option<&mut crate::exec::ForwardedStdin>,
-    ) {
-        if matches!(result, Ok(false)) {
-            return;
-        }
-        let mut result = result.map(|_| ());
-        // A stdin that stopped before its end, while the task read it, fails
-        // a run that passed: the task did not get all of its input. A run
-        // that failed keeps its own error, so the task's exit code stays.
-        if let Some(error) = forwarded.and_then(|f| f.failure()) {
-            tracing::warn!(task = %task_name, %error, "the forwarded stdin stopped before its end");
-            if result.is_ok() {
-                result = Err(forwarded_stdin_error(&error));
-            }
-        }
-        if relays && let Some(code) = relayed_exit_code(&result) {
-            // BCLI-010 (T62): the helper exits with this code, so a task
-            // box's entrypoint ends with the task's own status.
-            tracing::info!(
-                task = %task_name,
-                exit_code = code,
-                "relaying a task's exit code to the in-box min helper",
-            );
-            let _ = writeln!(stream, "exit:{code}");
-            return;
-        }
-        if let Err(e) = result {
-            Self::write_error_tagged(&e, stream, note_tag);
-            relay_refusal_exit(stream, relays, task_name, refusal_exit_code(&e));
-        }
-    }
 
     /// Implements `min build [--verbose] [--rebuild] pkgs...`: kicks off
     /// a session side-op build and streams its progress back to the client
@@ -2415,16 +2380,7 @@ impl BoxChannel {
     /// Writes an [`mctx::Error`] to the client as `msg:` lines (preserving its
     /// multi-line, richly-formatted report) followed by an `error:` terminator.
     fn write_error(e: &Error, stream: &mut UnixStream) {
-        Self::write_error_tagged(e, stream, "msg");
-    }
-
-    /// [`Self::write_error`] with its report lines sent under `tag`: `err:`
-    /// for a helper that prints them on stderr.
-    fn write_error_tagged(e: &Error, stream: &mut UnixStream, tag: &str) {
-        for line in e.to_string().split('\n') {
-            let _ = writeln!(stream, "{tag}:{line}");
-        }
-        let _ = writeln!(stream, "error: sandbox command failed.");
+        commands::write_error_tagged(e, stream, "msg");
     }
 
     /// Refreshes and returns internals by re-reading the minimal.toml.
@@ -2449,7 +2405,7 @@ impl BoxChannel {
         tag: &str,
     ) -> Result<(Context, Graph, HashSet<BuildSpecRef>), Error> {
         let error = |e: Error, stream: &mut UnixStream| {
-            Self::write_error_tagged(&e, stream, tag);
+            commands::write_error_tagged(&e, stream, tag);
             Err(e)
         };
 
@@ -2735,125 +2691,6 @@ fn canonicalize_utf8(path: &Utf8Path) -> std::io::Result<Utf8PathBuf> {
         .map_err(|p| std::io::Error::other(format!("path is not utf-8: {}", p.display())))
 }
 
-/// Separates the groups of a `run` request: the caller's directory, the
-/// task with its argv, and the caller's environment. `env_min_helper.sh`
-/// (`__min_run_request`) writes it.
-const RUN_GROUP_SEP: char = '\u{1e}';
-/// Separates the items inside one group of a `run` request.
-const RUN_ITEM_SEP: char = '\u{1f}';
-/// The flag in a `run` request's fourth group that says the helper
-/// forwards its stdin to the task (T123).
-const RUN_STDIN_FLAG: &str = "stdin";
-/// How long a run that forwarded its stdin waits, after its last line,
-/// for the helper to close the connection. The channel answers one request
-/// at a time, so a helper that never closes must not hold it.
-const FORWARDED_STDIN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// The task arguments of a `run` request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TaskRunArgs {
-    /// A helper from before the argv form: the rest of the line after the
-    /// task name, split by shell rules. Such a helper reads no `exit:` line.
-    Line(String),
-    /// The caller's argv after the task name, one item per argument.
-    Argv(Vec<String>),
-}
-
-/// What the in-box `min task run` asks of the channel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TaskRunRequest {
-    task: String,
-    args: TaskRunArgs,
-    /// The caller's `$PWD` inside the box. `None` from an older helper.
-    cwd: Option<String>,
-    /// The caller's exported environment.
-    env: BTreeMap<String, String>,
-    /// The names in `env` whose value held a byte that is not valid UTF-8.
-    invalid_env: BTreeSet<String>,
-    /// Whether an argument after the task name held such a byte.
-    invalid_arg: bool,
-    /// Whether the helper forwards its stdin to the task: a fourth group
-    /// that names `stdin` (T123). It sends that stdin on the connection
-    /// after the channel's `stdin:` line, up to its EOF.
-    stdin: bool,
-}
-
-impl TaskRunRequest {
-    /// Parses the data after `run%`. A request with no group separator is
-    /// the older `<task> <args>` form.
-    fn parse(request: &str) -> Self {
-        let Some((cwd, rest)) = request.split_once(RUN_GROUP_SEP) else {
-            let (task, args) = request.split_once(' ').unwrap_or((request, ""));
-            return Self {
-                task: task.to_string(),
-                args: TaskRunArgs::Line(args.to_string()),
-                cwd: None,
-                env: BTreeMap::new(),
-                invalid_env: BTreeSet::new(),
-                invalid_arg: false,
-                stdin: false,
-            };
-        };
-        let (argv, env) = rest.split_once(RUN_GROUP_SEP).unwrap_or((rest, ""));
-        let (env, flags) = env.split_once(RUN_GROUP_SEP).unwrap_or((env, ""));
-        let stdin = flags.split(RUN_ITEM_SEP).any(|flag| flag == RUN_STDIN_FLAG);
-        let mut argv = argv.split(RUN_ITEM_SEP).map(unescape_run_item);
-        let task = argv.next().unwrap_or_default();
-        let env = env
-            .split(RUN_ITEM_SEP)
-            .filter(|item| !item.is_empty())
-            .filter_map(|item| {
-                let item = unescape_run_item(item);
-                let (name, value) = item.split_once('=')?;
-                Some((name.to_string(), value.to_string()))
-            })
-            .collect();
-        Self {
-            task,
-            args: TaskRunArgs::Argv(argv.collect()),
-            cwd: Some(unescape_run_item(cwd)),
-            env,
-            invalid_env: BTreeSet::new(),
-            invalid_arg: false,
-            stdin,
-        }
-    }
-
-    /// Records which args and env values held a byte that is not valid
-    /// UTF-8. `data` is the raw form of the data [`TaskRunRequest::parse`]
-    /// read. The separators and escapes are ASCII, so an item is invalid
-    /// exactly when its raw bytes are.
-    fn mark_invalid_bytes(&mut self, data: &[u8]) {
-        if !self.relays_exit() {
-            return;
-        }
-        let group_sep = RUN_GROUP_SEP as u8;
-        let item_sep = RUN_ITEM_SEP as u8;
-        let mut groups = data.splitn(4, |b| *b == group_sep);
-        let _cwd = groups.next();
-        let argv = groups.next().unwrap_or_default();
-        let env = groups.next().unwrap_or_default();
-        self.invalid_arg = argv
-            .split(|b| *b == item_sep)
-            .skip(1)
-            .any(|item| std::str::from_utf8(item).is_err());
-        for item in env.split(|b| *b == item_sep) {
-            if std::str::from_utf8(item).is_ok() {
-                continue;
-            }
-            let item = unescape_run_item(&String::from_utf8_lossy(item));
-            if let Some((name, _)) = item.split_once('=') {
-                self.invalid_env.insert(name.to_string());
-            }
-        }
-    }
-
-    /// Whether the helper that sent this reads an `exit:` line.
-    fn relays_exit(&self) -> bool {
-        matches!(self.args, TaskRunArgs::Argv(_))
-    }
-}
-
 /// The data after `run%` in a raw request line, past an optional
 /// `traceparent%<id>%` or `otel%<value>%` prefix ([`channel_request_span`]).
 /// `None` when the line is not a `run` request.
@@ -2868,66 +2705,6 @@ fn run_data_bytes(raw: &[u8]) -> Option<&[u8]> {
         (method, rest) = split_pct(rest)?;
     }
     (method == b"run").then_some(rest)
-}
-
-/// The refusal for an `inherit` variable the caller does not set, or sets
-/// to a value that is not valid UTF-8. The laptop's `min task run` prints
-/// the same text for both (`crates/minimal/src/task.rs`).
-fn inherit_refusal(task: &str, name: &str) -> String {
-    let task = one_line(task);
-    let name = one_line(name);
-    format!(
-        "error: task '{task}' declares `env_vars.{name} = {{ inherit = true }}`, \
-         but {name} is not set in this shell; export it before running the task"
-    )
-}
-
-/// The refusal for an argument that is not valid UTF-8.
-fn invalid_arg_refusal(task: &str) -> String {
-    format!(
-        "error: an argument for task '{}' is not valid UTF-8, so the task did not run",
-        one_line(task)
-    )
-}
-
-/// Reverses the helper's escapes: `\\`, `\n` (newline), `\c` (carriage
-/// return), `\u` and `\r` (the two separators).
-fn unescape_run_item(item: &str) -> String {
-    let mut out = String::with_capacity(item.len());
-    let mut chars = item.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('c') => out.push('\r'),
-            Some('u') => out.push(RUN_ITEM_SEP),
-            Some('r') => out.push(RUN_GROUP_SEP),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
-        }
-    }
-    out
-}
-
-/// `text` with each control character escaped (`\n`, `\r`, `\u{1b}`), for
-/// a name or a path that the channel echoes. A newline in it would start a
-/// protocol line of its own, such as `exit:0`.
-pub(crate) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.chars().any(char::is_control) {
-        return text.into();
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if c.is_control() {
-            out.extend(c.escape_debug());
-        } else {
-            out.push(c);
-        }
-    }
-    out.into()
 }
 
 /// Settles an in-box run's task variables: a relaying helper's caller fills
@@ -2971,31 +2748,6 @@ fn run_task_trace(
     for (name, value) in trace {
         vars.insert(name, EnvVarValue::Value(value));
     }
-}
-
-/// Gives each `inherit` variable of a task the caller's value. The daemon's
-/// own environment never fills one (#585). `Err(name)` names the first
-/// `inherit` variable the caller does not set, or sets to a value in
-/// `invalid` (one that held a byte that is not valid UTF-8), as the laptop
-/// refuses both. A name in `invalid` that the task does not declare is
-/// ignored.
-fn inherit_from_caller(
-    vars: &mut BTreeMap<String, EnvVarValue>,
-    caller: &BTreeMap<String, String>,
-    invalid: &BTreeSet<String>,
-) -> Result<(), String> {
-    for (name, value) in vars.iter_mut() {
-        if !matches!(value, EnvVarValue::Inherit) {
-            continue;
-        }
-        match caller.get(name) {
-            Some(caller_value) if !invalid.contains(name) => {
-                *value = EnvVarValue::Value(caller_value.clone());
-            }
-            _ => return Err(name.clone()),
-        }
-    }
-    Ok(())
 }
 
 /// Where an `inherit_cwd` task starts in its sandbox: the caller's `$PWD`
@@ -3046,70 +2798,6 @@ fn start_dir_in_box(
         return Err(notice());
     }
     Ok(Some(format!("{root}/{rel}")))
-}
-
-/// The code `min task run` exits with when the task does not exist.
-pub(crate) const EXIT_NOT_FOUND: u8 = 4;
-/// The code `min task run` exits with when it refuses the task's arguments
-/// or an interactive task.
-pub(crate) const EXIT_USAGE: u8 = 2;
-/// The code `min task run` exits with when `min` itself fails, before or
-/// around the task.
-const EXIT_MIN_FAILURE: u8 = 125;
-/// The code `min task run` exits with when the project configuration
-/// (`minimal.toml` or a package file) is not valid.
-pub(crate) const EXIT_CONFIG: u8 = 3;
-
-/// The code a refused run exits with for the error that refused it: a
-/// configuration error (a package layer included) is [`EXIT_CONFIG`], a
-/// missing package, profile or stack is [`EXIT_NOT_FOUND`], and any other
-/// error is a failure of `min` itself.
-pub(crate) fn refusal_exit_code(e: &Error) -> u8 {
-    match e {
-        Error::Config(_) | Error::Format(_) | Error::MFile(_) => EXIT_CONFIG,
-        Error::Graph(g) => match **g {
-            graph::Error::Decode(_)
-            | graph::Error::ConflictingPackage { .. }
-            | graph::Error::ConflictingProfile { .. }
-            | graph::Error::ConflictingStack { .. }
-            | graph::Error::ConflictingContainer { .. }
-            | graph::Error::UpstreamNotPinned { .. }
-            | graph::Error::LinkRefused { .. }
-            | graph::Error::NoSuchOutput { .. } => EXIT_CONFIG,
-            graph::Error::NoSuchPkg { .. }
-            | graph::Error::NoSuchProfile { .. }
-            | graph::Error::NoSuchStack { .. } => EXIT_NOT_FOUND,
-            graph::Error::Fetch(_) => EXIT_MIN_FAILURE,
-        },
-        _ => EXIT_MIN_FAILURE,
-    }
-}
-
-/// Ends a refused run with `exit:<code>` for a helper that relays exit
-/// codes. An older helper stops at the `error:` line and gets nothing more.
-fn relay_refusal_exit(stream: &mut UnixStream, relays: bool, task: &str, code: u8) {
-    if relays {
-        tracing::info!(
-            task = %task,
-            exit_code = code,
-            "relaying a refused task run's exit code to the in-box min helper",
-        );
-        let _ = writeln!(stream, "exit:{code}");
-    }
-}
-
-/// The code `min task run` exits with for a run's result: 0 for a run that
-/// passed, and the failing invocation's code for one that failed. A code
-/// outside 1 to 255 becomes 1. `None` for an error that is not the task's
-/// own exit, which the channel reports as an error.
-fn relayed_exit_code(result: &Result<(), Error>) -> Option<u8> {
-    match result {
-        Ok(()) => Some(0),
-        Err(Error::Execution { code, .. }) => {
-            Some(u8::try_from(*code).ok().filter(|c| *c != 0).unwrap_or(1))
-        }
-        Err(_) => None,
-    }
 }
 
 /// Runs a task's invocations. [`mctx::Env`] runs them in the box's sandbox.
@@ -3163,7 +2851,7 @@ async fn run_invocations_relayed<R: InvocationRunner>(
     invocations: Vec<sandbox::config::Invocation>,
     start_dir: Option<String>,
     forward_stdin: bool,
-    forwarded: &mut Option<crate::exec::ForwardedStdin>,
+    forwarded: &mut Option<commands::ForwardedStdin>,
     task_run: Option<crate::box_runtime::TaskRunId>,
     hangup_grace: std::time::Duration,
 ) -> Result<bool, Error> {
@@ -3238,7 +2926,7 @@ async fn run_invocations_relayed<R: InvocationRunner>(
             stdin.task_ended();
             *forwarded = Some(stdin);
         }
-        Some(Err(e)) => return Err(forwarded_stdin_error(&e)),
+        Some(Err(e)) => return Err(commands::forwarded_stdin_error(&e)),
         None => {}
     }
     ran?;
@@ -3477,7 +3165,7 @@ fn task_container_hook(run: crate::box_runtime::TaskRunId) -> sandbox::SpawnHook
 
 /// Where the stdin slot of a run leaves the forwarded stdin it started, or
 /// the error that stopped it.
-type StartedStdin = Arc<Mutex<Option<std::io::Result<crate::exec::ForwardedStdin>>>>;
+type StartedStdin = Arc<Mutex<Option<std::io::Result<commands::ForwardedStdin>>>>;
 
 /// The stdin slot of a run whose helper forwards its stdin (T123). The slot
 /// gets the first invocation's stdin pipe, starts the copy of the forwarded
@@ -3493,7 +3181,7 @@ fn forwarded_stdin_slot(
         .try_clone()
         .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
     Ok(Box::new(move |pipe: std::fs::File| {
-        let result = crate::exec::ForwardedStdin::start(&connection, pipe);
+        let result = commands::ForwardedStdin::start(&connection, pipe);
         let failure = result.as_ref().err().map(|e| e.to_string());
         if result.is_ok() {
             // The sandbox reads no output of the task before the slot
@@ -3508,13 +3196,6 @@ fn forwarded_stdin_slot(
             None => Ok(()),
         }
     }))
-}
-
-/// The failure of a run whose stdin could not reach its task.
-fn forwarded_stdin_error(e: &std::io::Error) -> Error {
-    Error::Other(anyhow::anyhow!(
-        "min task run could not pass its stdin to the task: {e}"
-    ))
 }
 
 /// Copies `pipe` to `stream` as one `<tag>:` line per line, until EOF.
@@ -3769,6 +3450,7 @@ fn egress_rules_refuse(box_name: &str, host: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mctx::commands::{RUN_STDIN_FLAG, relayed_exit_code};
 
     /// NET-155: a build whose source download could not connect reports the
     /// package, the host and the reason, in the words of the user-facing
@@ -5016,13 +4698,12 @@ exit $rc
                 asked.push(fixed);
             }
         }
+        let run = |rootfs: &Path, args: &str| {
+            run_min_command(rootfs, args)
+                .unwrap_or_else(|| panic!("the min helper in {} did not start", rootfs.display()))
+        };
         for args in &asked {
-            let (Some(in_session), Some(in_task)) = (
-                run_min_command(session.path(), args),
-                run_min_command(task.path(), args),
-            ) else {
-                return;
-            };
+            let (in_session, in_task) = (run(session.path(), args), run(task.path(), args));
             assert_eq!(
                 in_session, in_task,
                 "`min {args}` answers differently in a session box and a task box"
@@ -5034,12 +4715,7 @@ exit $rc
         }
 
         for args in ["", "--help"] {
-            let (Some(in_session), Some(in_task)) = (
-                run_min_command(session.path(), args),
-                run_min_command(task.path(), args),
-            ) else {
-                return;
-            };
+            let (in_session, in_task) = (run(session.path(), args), run(task.path(), args));
             assert_eq!(in_session.2, in_task.2, "`min {args}`");
             let (session_usage, task_usage) = if args.is_empty() {
                 (in_session.1, in_task.1)
@@ -5059,6 +4735,138 @@ exit $rc
                     "`min {args}` lists `{typed}` differently in a task box: {task_usage}"
                 );
             }
+        }
+    }
+
+    /// The lines a channel sends for a `min task run` that ends with
+    /// `result`, after the task's own output lines in `output`.
+    fn run_reply(output: &str, result: Result<bool, Error>) -> String {
+        use std::io::Read as _;
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        ours.write_all(output.as_bytes()).unwrap();
+        commands::end_task_run(&mut ours, true, "err", "lint", result, None);
+        drop(ours);
+        let mut sent = String::new();
+        theirs.read_to_string(&mut sent).unwrap();
+        sent
+    }
+
+    /// Runs the `min` helper under `rootfs` with a `socat` stand-in that
+    /// answers `reply`, and saves the request it read under `rootfs`.
+    /// Returns stdout, stderr, the exit code and the request.
+    fn run_min_with_reply(rootfs: &Path, args: &[&str], reply: &str) -> (String, String, i32, String) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = rootfs.join("replybin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let reply_file = rootfs.join("reply");
+        std::fs::write(&reply_file, reply).unwrap();
+        let capture = rootfs.join("request");
+        let socat = bin.join("socat");
+        std::fs::write(
+            &socat,
+            format!(
+                "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" > '{}'\ncat '{}'\n",
+                capture.display(),
+                reply_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("bash")
+            .arg(rootfs.join("usr/bin/min"))
+            .args(args)
+            .current_dir(rootfs)
+            .env_remove("TRACEPARENT")
+            .env_remove(minimald_rpc::trace::OTEL_ENV)
+            .env("PWD", rootfs)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .expect("the min helper starts");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code().unwrap_or(-1),
+            std::fs::read_to_string(&capture).unwrap_or_default(),
+        )
+    }
+
+    /// `min task run` prints the same output and exits with the same code in
+    /// a session box and a task box, for a task that fails with its own
+    /// exit code and for a task the project does not declare. Both helpers
+    /// send the same request, and both channels end a run with the same
+    /// lines ([`commands::end_task_run`], [`commands::no_such_task`]).
+    #[test]
+    fn task_run_answers_alike_in_every_box() {
+        let session = tempfile::tempdir().unwrap();
+        install_min_helpers(session.path()).unwrap();
+        let task = tempfile::tempdir().unwrap();
+        let task_bin = task.path().join("usr/bin");
+        std::fs::create_dir_all(&task_bin).unwrap();
+        std::fs::write(task_bin.join("min"), commands::TASK_BOX_HELPER).unwrap();
+
+        let failed = Err(Error::Execution {
+            idx: 0,
+            code: 3,
+            reason: String::new(),
+            stderr: String::new(),
+            stdout: String::new(),
+        });
+        let cases = [
+            (
+                "a task that exits 3",
+                run_reply("msg:task output\nerr:task note\n", failed),
+                3,
+            ),
+            (
+                "a task the project does not declare",
+                format!(
+                    "{}\nexit:{}\n",
+                    commands::no_such_task("lint"),
+                    commands::EXIT_NOT_FOUND
+                ),
+                i32::from(commands::EXIT_NOT_FOUND),
+            ),
+        ];
+        let args = ["task", "run", "lint", "--fix"];
+        for (case, reply, code) in cases {
+            let (out, err, exit, request) = run_min_with_reply(session.path(), &args, &reply);
+            let in_task = run_min_with_reply(task.path(), &args, &reply);
+            assert_eq!(exit, code, "{case} in a session box: {out} {err}");
+            assert_eq!(
+                (&out, &err, exit),
+                (&in_task.0, &in_task.1, in_task.2),
+                "{case}: min task run answers differently in a session box and a task box"
+            );
+            let parsed = |request: &str, rootfs: &Path| {
+                let data = request.trim_end().strip_prefix("run%").unwrap_or_else(|| {
+                    panic!("{case}: the helper sent no run request: {request:?}")
+                });
+                let mut parsed = TaskRunRequest::parse(data);
+                assert_eq!(parsed.cwd.as_deref(), rootfs.to_str(), "{case}");
+                parsed.cwd = None;
+                // Values that name the box's own paths differ, so only the
+                // names of the caller's variables are compared.
+                for value in parsed.env.values_mut() {
+                    value.clear();
+                }
+                parsed
+            };
+            let in_session = parsed(&request, session.path());
+            assert_eq!(in_session.task, "lint");
+            assert_eq!(
+                in_session.args,
+                TaskRunArgs::Argv(vec!["--fix".to_string()])
+            );
+            assert!(in_session.stdin, "{case}: stdin is not a terminal here");
+            assert_eq!(in_session, parsed(&in_task.3, task.path()), "{case}");
         }
     }
 
@@ -5818,7 +5626,7 @@ exit $rc
 
     /// The channel side of a forwarded `run`, built from the pieces the
     /// channel's `run_task` uses: a `stdin:` line, the task's stdin fed by
-    /// [`crate::exec::ForwardedStdin`], its stdout as `msg:` lines and its
+    /// [`commands::ForwardedStdin`], its stdout as `msg:` lines and its
     /// stderr as `err:` lines, then its exit code and the close.
     fn serve_task(script: &'static str) -> impl FnOnce(UnixStream, String) + Send + 'static {
         move |stream, line| {
@@ -5831,7 +5639,7 @@ exit $rc
                 .spawn()
                 .unwrap();
             let mut forwarded =
-                crate::exec::ForwardedStdin::start(&stream, task.stdin.take().unwrap()).unwrap();
+                commands::ForwardedStdin::start(&stream, task.stdin.take().unwrap()).unwrap();
             let shared = Arc::new(Mutex::new(stream.try_clone().unwrap()));
             writeln!(shared.lock().unwrap(), "stdin:").unwrap();
             let (stdout, stderr) = (task.stdout.take().unwrap(), task.stderr.take().unwrap());
@@ -5853,7 +5661,7 @@ exit $rc
                 }),
             };
             let mut stream = stream;
-            BoxChannel::end_task_run(
+            commands::end_task_run(
                 &mut stream,
                 true,
                 "err",
@@ -5913,7 +5721,7 @@ exit $rc
         use std::io::Read as _;
         let (connection, helper) = UnixStream::pair().unwrap();
         let mut forwarded =
-            crate::exec::ForwardedStdin::start(&connection, std::io::sink()).unwrap();
+            commands::ForwardedStdin::start(&connection, std::io::sink()).unwrap();
         if after_task_ended {
             forwarded.task_ended();
         }
@@ -5923,7 +5731,7 @@ exit $rc
         drop(helper);
         forwarded.wait_for_copy_end();
         let (mut ours, mut theirs) = UnixStream::pair().unwrap();
-        BoxChannel::end_task_run(
+        commands::end_task_run(
             &mut ours,
             true,
             "err",
@@ -7209,7 +7017,7 @@ exit $rc
             HELPER_HANGUP_GRACE,
         )
         .await;
-        BoxChannel::end_task_run(&mut ours, true, "err", "fake", result, forwarded.as_mut());
+        commands::end_task_run(&mut ours, true, "err", "fake", result, forwarded.as_mut());
         if let Some(forwarded) = forwarded {
             forwarded.finish(FORWARDED_STDIN_CLOSE_WAIT);
         }
@@ -7534,7 +7342,7 @@ exit $rc
             HELPER_HANGUP_GRACE,
         )
         .await;
-        BoxChannel::end_task_run(&mut ours, true, "err", "greet", result, None);
+        commands::end_task_run(&mut ours, true, "err", "greet", result, None);
         drop(ours);
         let mut raw = String::new();
         std::io::Read::read_to_string(&mut theirs, &mut raw).unwrap();
@@ -7607,7 +7415,7 @@ exit $rc
             Ok(ran) => Ok(*ran),
             Err(e) => Err(Error::Other(anyhow::anyhow!("{e}"))),
         };
-        BoxChannel::end_task_run(&mut ours, true, "err", "greet", result, forwarded.as_mut());
+        commands::end_task_run(&mut ours, true, "err", "greet", result, forwarded.as_mut());
         if let Some(forwarded) = forwarded {
             forwarded.finish(FORWARDED_STDIN_CLOSE_WAIT);
         }
@@ -7711,7 +7519,7 @@ exit $rc
         assert!(matches!(result, Ok(true)), "{result:?}");
         // What `BoxChannel::run_task` does next: the exit line, then the
         // channel drops its end.
-        BoxChannel::end_task_run(&mut ours, true, "err", "greet", result, None);
+        commands::end_task_run(&mut ours, true, "err", "greet", result, None);
         drop(ours);
         helper.join().unwrap().unwrap();
     }
