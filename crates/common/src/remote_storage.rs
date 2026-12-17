@@ -109,7 +109,20 @@ impl RemoteStorage {
         sha256: &str,
         op: &OpTracker,
     ) -> Result<PathBuf> {
-        self.retrying(|| self.download_web_within(CONNECT_TIMEOUT, url, sha256, op))
+        self.download_web_retrying(CONNECT_TIMEOUT, url, sha256, op)
+            .await
+    }
+
+    /// [`Self::download_web_within`], tried again as [`Self::retrying`] says. Each attempt has
+    /// its own `bound`.
+    async fn download_web_retrying(
+        &self,
+        bound: std::time::Duration,
+        url: &str,
+        sha256: &str,
+        op: &OpTracker,
+    ) -> Result<PathBuf> {
+        self.retrying(|| self.download_web_within(bound, url, sha256, op))
             .await
     }
 
@@ -302,10 +315,11 @@ fn connect_failure(e: reqwest::Error, bound: std::time::Duration) -> anyhow::Err
 }
 
 /// Whether a source download that failed with `e` may succeed on another attempt: no answer within
-/// the bound, a failed connect, a connection that broke before or during the body, or a 408, 429
-/// or 5xx status. The first error in the chain that says which decides. A cache error never is: a
-/// hash mismatch, a miss in offline mode, or a local I/O failure. Nor is a TLS certificate
-/// failure, a refused redirect, a bad URL, or any other status.
+/// the bound, a connect or name lookup that failed for the moment, a connection that broke before
+/// or during the body, or a 408, 429 or 5xx status. The first error in the chain that says which
+/// decides. A cache error never is: a hash mismatch, a miss in offline mode, or a local I/O
+/// failure. Nor is a connection the host refused, a name the resolver says does not exist, a TLS
+/// certificate failure, a refused redirect, a bad URL, or any other status.
 fn source_transient(e: &anyhow::Error) -> bool {
     e.chain()
         .find_map(|cause| {
@@ -333,7 +347,43 @@ fn web_transient(e: &reqwest::Error) -> bool {
     if <reqwest::Response as crate::fetchers::FetchResponse>::tls_cert_error(e).is_some() {
         return false;
     }
+    if e.is_connect() && !e.is_timeout() && connect_settled(e) {
+        return false;
+    }
     e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
+}
+
+/// Whether a connect that failed with `e` would fail the same way on every attempt: the host
+/// refused the connection, or the resolver answered that the name does not exist. The build box's
+/// fetch gives up on these too. A lookup that timed out or failed for the moment, and a connect
+/// that got no answer, may do better on another attempt.
+fn connect_settled(e: &reqwest::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(c) = cause {
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::ConnectionRefused
+                || (e.is_dns() && no_such_name(io))
+            {
+                return true;
+            }
+        }
+        cause = c.source();
+    }
+    false
+}
+
+/// The texts `getaddrinfo` gives a name that does not exist (`EAI_NONAME`), from glibc, musl and
+/// macOS. The standard library passes on only the text, and a program that never sets a locale
+/// gets it in English. A lookup that failed for the moment (`EAI_AGAIN`) reads otherwise.
+const NO_SUCH_NAME: &[&str] = &[
+    "Name or service not known",
+    "Name does not resolve",
+    "nodename nor servname provided, or not known",
+];
+
+fn no_such_name(e: &std::io::Error) -> bool {
+    let text = e.to_string();
+    NO_SUCH_NAME.iter().any(|known| text.ends_with(known))
 }
 
 /// The errors the storage client's own retry policy retries on a read, `RetryableErrors`, and
@@ -1480,6 +1530,83 @@ mod connect_tests {
     }
 
     #[tokio::test]
+    async fn a_refused_connect_is_tried_once() {
+        let (_closed, addr) = refusing_addr();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_waiting(tmp.path(), LONG_WAITS).await;
+
+        let started = std::time::Instant::now();
+        let e = storage
+            .download_web_with_verification_and_caching(
+                &format!("http://{addr}/pkg.tar.gz"),
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the port is closed");
+
+        assert!(started.elapsed() < LONG_WAITS[0], "{:?}", started.elapsed());
+        let text = e.to_string();
+        assert!(
+            text.starts_with(&format!("could not connect to {addr}: "))
+                && !text.ends_with("attempts)"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_that_does_not_exist_is_looked_up_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_waiting(tmp.path(), LONG_WAITS).await;
+
+        let started = std::time::Instant::now();
+        // `.invalid` never resolves (RFC 6761), so the resolver answers that the name does not
+        // exist.
+        let e = storage
+            .download_web_with_verification_and_caching(
+                "http://no-such-host.invalid/pkg.tar.gz",
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the name does not exist");
+
+        assert!(started.elapsed() < LONG_WAITS[0], "{:?}", started.elapsed());
+        let text = e.to_string();
+        assert!(
+            text.starts_with("could not connect to no-such-host.invalid:80: ")
+                && !text.ends_with("attempts)"),
+            "{text}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_web_source_that_never_answers_fails_after_four_attempts() {
+        let (addr, _held, _listener) = dropping_port().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_waiting(tmp.path(), NO_WAITS).await;
+        let bound = std::time::Duration::from_millis(200);
+
+        let started = std::time::Instant::now();
+        let e = storage
+            .download_web_retrying(
+                bound,
+                &format!("http://{addr}/pkg.tar.gz"),
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the address drops every packet");
+
+        assert_eq!(
+            e.to_string(),
+            format!("could not connect to {addr}: no answer after 200ms (4 attempts)")
+        );
+        assert!(started.elapsed() >= bound * 4, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
     async fn an_offline_miss_is_not_retried() {
         let (addr, taken) = scripted_server(vec![reply("200 OK", 0, b"")]).await;
         let tmp = tempfile::tempdir().unwrap();
@@ -1629,14 +1756,9 @@ mod span_tests {
         assert_eq!(stripped_url(&url).as_deref(), Some(shown.as_str()));
 
         let tmp = tempfile::tempdir().unwrap();
-        // A closed port is a failed connect, which is tried again after each wait. With no waits it
-        // is tried once.
-        let storage = RemoteStorage {
-            retry_waits: &[],
-            ..RemoteStorage::new(tmp.path().to_path_buf(), false)
-                .await
-                .unwrap()
-        };
+        let storage = RemoteStorage::new(tmp.path().to_path_buf(), false)
+            .await
+            .unwrap();
         let sha = "0".repeat(64);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let _guard =
