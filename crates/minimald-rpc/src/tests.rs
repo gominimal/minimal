@@ -2567,10 +2567,11 @@ struct KeptMessage {
 }
 
 /// The merged spec that changed a message's encoding after release 0.8.0,
-/// and the encoding 0.8.0 gave the same message.
+/// the field it moved, and the encoding 0.8.0 gave the same message.
 #[derive(Deserialize)]
 struct ChangedSince08 {
     spec: String,
+    field: String,
     encoding_0_8: String,
 }
 
@@ -2581,7 +2582,8 @@ struct KeptMessages {
 
 /// Each message decodes from its kept encoding and encodes to the same
 /// bytes, and each message the table lists has a kept encoding. An
-/// encoding that differs from release 0.8.0 names the spec that changed it.
+/// encoding that differs from release 0.8.0 names the spec that changed it
+/// and the field that moved, and today's types refuse the 0.8.0 encoding.
 #[test]
 fn message_encodings_are_unchanged() {
     let kept: KeptMessages =
@@ -2609,6 +2611,18 @@ fn message_encodings_are_unchanged() {
                 changed.encoding_0_8, kept.encoding,
                 "{what}: the 0.8.0 encoding is the same, so the message did not change"
             );
+            let quoted = format!("\"{}\"", changed.field);
+            assert!(
+                kept.encoding.contains(&quoted) && !changed.encoding_0_8.contains(&quoted),
+                "{what}: the field {} is not in the kept encoding only",
+                changed.field
+            );
+            if let Ok(encoded) = reencode(&changed.encoding_0_8) {
+                panic!(
+                    "{what}: the 0.8.0 encoding decodes as {encoded}, so the field {} did not move",
+                    changed.field
+                );
+            }
         }
     }
     for (subsystem, message, _) in &table {

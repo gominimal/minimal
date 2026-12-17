@@ -82,6 +82,7 @@
       "encoding": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"contribution\":{\"env_vars\":[],\"attachments\":[],\"lifecycle_hooks\":[{\"hook\":{\"description\":\"install deps\",\"on_activate\":{\"kind\":\"inline\",\"body\":\"npm ci\",\"timeout_secs\":300}},\"source\":{\"kind\":\"project\",\"path\":\"/home/alice/proj\"}}],\"requested_packages\":[],\"orientation\":{\"loadouts_display\":\"base\"}}}",
       "changed_since_0_8": {
         "spec": "docs/specs/32-spec-cedar-user-policy/32-spec-cedar-user-policy.md",
+        "field": "attachments",
         "encoding_0_8": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"contribution\":{\"env_vars\":[],\"patches\":[],\"lifecycle_hooks\":[{\"hook\":{\"description\":\"install deps\",\"on_activate\":{\"kind\":\"inline\",\"body\":\"npm ci\",\"timeout_secs\":300}},\"source\":{\"kind\":\"project\",\"path\":\"/home/alice/proj\"}}],\"requested_packages\":[],\"orientation\":{\"loadouts_display\":\"base\"}}}"
       }
     },
@@ -96,6 +97,7 @@
       "encoding": "{\"kind\":\"pending\",\"response\":{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"attachments\":[],\"lifecycle_hooks\":[]}}",
       "changed_since_0_8": {
         "spec": "docs/specs/32-spec-cedar-user-policy/32-spec-cedar-user-policy.md",
+        "field": "attachments",
         "encoding_0_8": "{\"kind\":\"pending\",\"response\":{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"patches\":[],\"lifecycle_hooks\":[]}}"
       }
     },
@@ -310,6 +312,7 @@
       "encoding": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"attachments\":[],\"lifecycle_hooks\":[]}",
       "changed_since_0_8": {
         "spec": "docs/specs/32-spec-cedar-user-policy/32-spec-cedar-user-policy.md",
+        "field": "attachments",
         "encoding_0_8": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"patches\":[],\"lifecycle_hooks\":[]}"
       }
     },
