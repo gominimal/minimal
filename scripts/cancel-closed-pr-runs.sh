@@ -32,15 +32,23 @@ if [ "$open" -gt 0 ]; then
     exit 0
 fi
 
-# The runs API filters by one status at a time.
-runs="$(
-    for status in queued in_progress waiting requested pending; do
-        gh api -X GET --paginate "repos/$repo/actions/runs" \
-            -f event=pull_request -f "status=$status" -f "branch=$head_ref" -F per_page=100 |
-            jq -r --arg head_repo "$head_repo" \
-                '.workflow_runs[] | select(.head_repository.full_name == $head_repo) | "\(.id)\t\(.name)"'
-    done | sort -u
-)"
+# The runs API filters by one status at a time. A failed query ends the script
+# with status 1, so an API error never reads as "no runs".
+runs=""
+for status in queued in_progress waiting requested pending; do
+    page="$(gh api -X GET --paginate "repos/$repo/actions/runs" \
+        -f event=pull_request -f "status=$status" -f "branch=$head_ref" -F per_page=100)" || {
+        echo "Could not list $status runs of $head_repo:$head_ref." >&2
+        exit 1
+    }
+    found="$(printf '%s' "$page" | jq -r --arg head_repo "$head_repo" \
+        '.workflow_runs[] | select(.head_repository.full_name == $head_repo) | "\(.id)\t\(.name)"')" || {
+        echo "Could not read the $status runs of $head_repo:$head_ref." >&2
+        exit 1
+    }
+    runs+="$found"$'\n'
+done
+runs="$(printf '%s' "$runs" | sed '/^$/d' | sort -u)"
 
 if [ -z "$runs" ]; then
     echo "$head_repo:$head_ref has no unfinished pull_request runs."

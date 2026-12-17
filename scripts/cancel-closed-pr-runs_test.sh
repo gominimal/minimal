@@ -5,8 +5,8 @@
 # `gh` is stubbed by prepending a temp dir to PATH. The stub answers the open
 # pull request query from $STUB_OPEN, each runs query from
 # $STUB_DIR/runs-<status>.json, and each cancel from $STUB_ENDED and
-# $STUB_DENIED. It logs every call to $STUB_DIR/calls. Run directly or via
-# `just test-shell`.
+# $STUB_DENIED. It fails each runs query whose status is in $STUB_FAIL_RUNS, and
+# logs every call to $STUB_DIR/calls. Run directly or via `just test-shell`.
 
 set -euo pipefail
 
@@ -28,6 +28,7 @@ case "$args" in
 *"/actions/runs "*)
     status="${args##*status=}"
     status="${status%% *}"
+    case " $STUB_FAIL_RUNS " in *" $status "*) echo "gh: Server Error (HTTP 502)" >&2; exit 1 ;; esac
     if [ -f "$STUB_DIR/runs-$status.json" ]; then
         cat "$STUB_DIR/runs-$status.json"
     else
@@ -57,7 +58,7 @@ bad() { fail=$((fail + 1)); printf 'FAIL - %s\n' "$*"; }
 # run_case — a fresh stub directory, with no open pull request and no runs.
 fresh() {
     STUB_DIR="$(mktemp -d "$root/case.XXXXXX")"
-    export STUB_DIR STUB_OPEN='[]' STUB_ENDED='' STUB_DENIED=''
+    export STUB_DIR STUB_OPEN='[]' STUB_ENDED='' STUB_DENIED='' STUB_FAIL_RUNS=''
 }
 
 # run <args...> — run the script, keeping its output and exit status.
@@ -137,7 +138,20 @@ else
     bad "no runs: status=$status output=$output"
 fi
 
-# 6. Usage.
+# 6. A failed runs query exits 1, whichever status it was for, and cancels nothing.
+for failing in queued pending; do
+    fresh
+    printf '{"workflow_runs":[%s]}\n' "$(run_json 61 'CI (macOS)' acme/app)" >"$STUB_DIR/runs-in_progress.json"
+    STUB_FAIL_RUNS="$failing"
+    run acme/app acme/app fix/thing
+    if [ "$status" -eq 1 ] && [ "$(cancels)" -eq 0 ] && [[ "$output" == *"Could not list $failing runs"* ]]; then
+        ok "a failed $failing runs query exits 1 and cancels nothing"
+    else
+        bad "failed $failing query: status=$status cancels=$(cancels) output=$output"
+    fi
+done
+
+# 7. Usage.
 fresh
 run acme/app acme/app
 if [ "$status" -eq 2 ]; then
