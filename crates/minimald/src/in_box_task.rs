@@ -11,6 +11,8 @@
 
 use std::collections::BTreeSet;
 
+use client_config::store_rules::normalize_host;
+
 /// What the calling box provides, from the daemon's own state: the network
 /// its record enforces, and its stored spec.
 #[derive(Debug, Clone, Copy)]
@@ -313,7 +315,6 @@ fn egress_with_services(network: &toml::Table, mode: boxes::NetworkMode) -> Opti
     if admits_every_name || mode == boxes::NetworkMode::NoNet {
         return egress;
     }
-    let normal = |host: &str| host.trim_end_matches('.').to_ascii_lowercase();
     for host in services.flat_map(|service| {
         boxes::core::services::service_host_set(service, bep::module::host_names)
     }) {
@@ -326,7 +327,7 @@ fn egress_with_services(network: &toml::Table, mode: boxes::NetworkMode) -> Opti
         if !hosts
             .iter()
             .filter_map(toml::Value::as_str)
-            .any(|have| normal(have) == normal(&host))
+            .any(|have| normalize_host(have) == normalize_host(&host))
         {
             hosts.push(host.into());
         }
@@ -335,8 +336,9 @@ fn egress_with_services(network: &toml::Table, mode: boxes::NetworkMode) -> Opti
 }
 
 /// Whether the task's `egress` table gives the rules `ours`. Each list is
-/// compared as a set, and a subnet without its host bits. A table with a key
-/// that is not an egress list is equal to nothing.
+/// compared as a set, a subnet without its host bits, and a DNS host name in
+/// lower case with no trailing dot, as the box's DNS gate reads it. A table
+/// with a key that is not an egress list is equal to nothing.
 fn same_egress(declared: Option<&toml::Value>, ours: Option<&boxes::EgressPolicy>) -> bool {
     const LISTS: [&str; 4] = [
         "allow_subnets",
@@ -367,8 +369,11 @@ fn same_egress(declared: Option<&toml::Value>, ours: Option<&boxes::EgressPolicy
                 .collect()
         })
     };
+    let hosts = |list: Option<&Vec<String>>| -> Option<BTreeSet<String>> {
+        list.map(|items| items.iter().map(|host| normalize_host(host)).collect())
+    };
     subnets(theirs.allow_subnets.as_ref()) == subnets(ours.allow_subnets.as_ref())
-        && set(theirs.allow_dns_hosts.as_ref()) == set(ours.allow_dns_hosts.as_ref())
+        && hosts(theirs.allow_dns_hosts.as_ref()) == hosts(ours.allow_dns_hosts.as_ref())
         && set(theirs.allow_protocols.as_ref()) == set(ours.allow_protocols.as_ref())
         && subnets(theirs.deny_subnets.as_ref()) == subnets(ours.deny_subnets.as_ref())
 }
@@ -494,6 +499,41 @@ mod tests {
             ..own_ip(None)
         };
         assert_eq!(check(file, &open, &grant), None);
+    }
+
+    // The box's DNS gate reads a host name in any case and with or without
+    // its trailing dot, so the check does too, also for a service's hosts.
+    #[test]
+    fn a_task_whose_host_names_differ_in_case_or_a_trailing_dot_runs_in_the_box() {
+        let file = r#"
+            [tasks.check]
+            exec = "true"
+            network = { egress = { allow_dns_hosts = ["Example.COM.", "b.example"] } }
+        "#;
+        let network = own_ip(Some(&["example.com", "B.Example."]));
+        assert_eq!(check(file, &network, ""), None);
+        let other = own_ip(Some(&["example.org", "b.example"]));
+        assert!(check(file, &other, "").is_some_and(|text| text.contains("`network.egress`")));
+
+        let uses = r#"
+            [tasks.check]
+            exec = "true"
+            network = { uses = ["anthropic-api-key"], egress = { allow_dns_hosts = ["API.ANTHROPIC.COM."] } }
+        "#;
+        let mut secrets = toml::Table::new();
+        secrets.insert(
+            "secrets".to_owned(),
+            declared(uses.as_bytes(), "check")
+                .expect("the entry expands")
+                .expect("the task is declared")
+                .settings["secrets"]
+                .clone(),
+        );
+        let grant = toml::to_string(&secrets).expect("the grant prints");
+        assert_eq!(
+            check(uses, &own_ip(Some(&["api.anthropic.com"])), &grant),
+            None
+        );
     }
 
     // The box's create masks the host bits of a subnet, and the task's file
