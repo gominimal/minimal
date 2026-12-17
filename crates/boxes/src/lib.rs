@@ -1,5 +1,6 @@
-//! Box record, id, name and networking policy types, plus the modules for the store, wire, daemon
-//! and client sides.
+//! The box record and name, plus the modules for the store, wire, daemon and client sides. The
+//! box id, the network rules and the terminal text escaping are defined in `boxtypes` and
+//! re-exported here under their old paths.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1467,6 +1468,69 @@ mod tests {
         let json = serde_json_lenient::to_string(&id).expect("serializes");
         let back: boxtypes::BoxId = serde_json_lenient::from_str(&json).expect("reads");
         assert_eq!(back, id);
+    }
+
+    /// A record stored with network rules loads through the old paths, keeps every rule, passes
+    /// the launch checks, and refuses a bad rule with the same message.
+    #[test]
+    fn stored_network_rules_still_load() {
+        let json = r#"{
+            "id": "00000000-0000-0000-0000-000000000002",
+            "name": null,
+            "username": null,
+            "project_path": "/p",
+            "network": "own_ip",
+            "policy": {
+                "egress": {
+                    "allow_subnets": ["10.0.0.0/8"],
+                    "allow_dns_hosts": ["github.com"],
+                    "allow_protocols": ["tcp"],
+                    "deny_subnets": ["10.1.0.0/16"]
+                },
+                "ingress": {
+                    "port_mappings": [{"external_port": 8080, "internal_port": 80, "proto": "tcp"}],
+                    "dynamic_allowed_range": [9000, 9100],
+                    "dynamic_ingress": "allow"
+                },
+                "quic443": "allow"
+            },
+            "attrs": {}
+        }"#;
+        let mut record: Record =
+            serde_json_lenient::from_str(json).expect("a stored record with network rules loads");
+        assert_eq!(record.network, NetworkMode::OwnIp);
+        let egress: &EgressPolicy = record.policy.egress.as_ref().expect("egress is kept");
+        assert_eq!(egress.allow_dns_hosts, Some(vec!["github.com".to_string()]));
+        assert_eq!(egress.deny_subnets, Some(vec!["10.1.0.0/16".to_string()]));
+        let ingress: &IngressPolicy = record.policy.ingress.as_ref().expect("ingress is kept");
+        assert_eq!(
+            ingress.port_mappings,
+            [PortMapping {
+                external_port: 8080,
+                internal_port: 80,
+                proto: IpProto::Tcp,
+            }]
+        );
+        assert_eq!(ingress.dynamic_ingress, Some(DynamicIngress::Allow));
+        assert_eq!(record.policy.quic443, Some(core::bep::Quic443::Allow));
+        assert_eq!(record.validate_new_policy(), Ok(()));
+        assert_eq!(
+            terminal::printable("a\u{1b}b"),
+            "a\\u{1b}b",
+            "the terminal module keeps its old path"
+        );
+
+        record.policy.egress = Some(EgressPolicy {
+            allow_subnets: Some(vec!["10.0.0/8".to_string()]),
+            ..EgressPolicy::default()
+        });
+        let refusal = record
+            .validate_policy()
+            .expect_err("a bad subnet is refused");
+        assert_eq!(
+            refusal.to_string(),
+            "egress allow_subnets entry \"10.0.0/8\" is not a valid CIDR prefix"
+        );
     }
 
     #[test]

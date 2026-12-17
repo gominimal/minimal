@@ -206,7 +206,6 @@ pub struct PortMapping {
     pub proto: IpProto,
 }
 
-
 /// How dynamic ingress requests from inside a box are decided.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]

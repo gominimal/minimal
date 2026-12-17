@@ -1,6 +1,6 @@
 [package]
 name = "boxtypes"
-description = "Types that a project file and a box share: the box id, the Box Type names, the network mode and egress section, the checks on a project name, the credential grants and checks, and the service library. Depends on no session-plane crate."
+description = "Types that a project file and a box share: the box id, the Box Type names, the network rules and their checks, the checks on a project name, the credential grants and checks, the service library, and the escaping of text for a terminal. Depends on no session-plane crate."
 rust-version.workspace = true
 version = "0.0.1"
 edition.workspace = true
