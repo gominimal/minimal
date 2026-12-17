@@ -144,7 +144,8 @@ refuses `own_ip` for a task whose box has no written name. See
   A task that names a service runs only in a box that has both.
 - sets `network.ingress`.
 - declares a secret that the box does not hold with the same settings.
-- declares an `attachments.dir` or `attachments.file` entry.
+- declares an `attachments.dir` or `attachments.file` entry, in its own table,
+  its type or `[defaults]`.
 - sets a `state_key` other than the box's. The task's `state_key` can come
   from its type or from `[defaults]`. An empty `state_key` asks for a
   temporary `/state`, so the helper refuses it in a box that keeps its

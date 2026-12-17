@@ -95,12 +95,12 @@ pub(crate) fn declared(file: &[u8], name: &str) -> Result<Option<Declared>, Stri
 ///
 /// `declared` is the task's settings ([`Declared::settings`]), `attachment` and
 /// `state_key` are the task's own, and `packages` names each package the task
-/// lists that the box does not hold. `state_key` is read only with no
-/// `declared`, which holds the key that the task's type gives it as well. The
-/// rules, in the order checked:
+/// lists that the box does not hold. `attachment` and `state_key` are read
+/// only with no `declared`, which holds what the task's type gives it as
+/// well. The rules, in the order checked:
 ///
-/// - Packages: the box has every package the task lists and its runtime
-///   dependencies, as the builds the project now defines.
+/// - Packages: the box has every package the task and its type list and their
+///   runtime dependencies, as the builds the project now defines.
 /// - Network: the task sets no `network` key, or every key it sets has the
 ///   value the box runs with. `mode` and `egress` are compared with the box's
 ///   record, and an unset `egress` is equal only to a box with no egress
@@ -176,15 +176,21 @@ pub(crate) fn refusal(
             ));
         }
     }
-    let dirs = attachment
-        .dir
-        .keys()
-        .map(|entry| ("attachments.dir", entry));
-    let files = attachment
-        .file
-        .keys()
-        .map(|entry| ("attachments.file", entry));
-    if let Some((kind, entry)) = dirs.chain(files).next() {
+    let attached = match declared {
+        Some(spec) => declared_attachment(spec),
+        None => attachment
+            .dir
+            .keys()
+            .map(|entry| ("attachments.dir", entry.as_str()))
+            .chain(
+                attachment
+                    .file
+                    .keys()
+                    .map(|entry| ("attachments.file", entry.as_str())),
+            )
+            .next(),
+    };
+    if let Some((kind, entry)) = attached {
         return Some(refused(
             task,
             &format!(
@@ -219,6 +225,26 @@ pub(crate) fn refusal(
         )),
         _ => None,
     }
+}
+
+/// The first `attachments.dir` or `attachments.file` entry of the task's
+/// settings, with its kind. A list under `attachments` gives files to packages
+/// and mounts nothing.
+fn declared_attachment(spec: &toml::Table) -> Option<(&'static str, &str)> {
+    let table = spec
+        .get(mfile::expand::ATTACHMENTS_KEY)
+        .and_then(toml::Value::as_table)?;
+    [
+        ("attachments.dir", ["dir", "dirs"]),
+        ("attachments.file", ["file", "files"]),
+    ]
+    .into_iter()
+    .flat_map(|(kind, keys)| {
+        keys.into_iter()
+            .filter_map(|key| table.get(key).and_then(toml::Value::as_table))
+            .flat_map(move |entries| entries.keys().map(move |entry| (kind, entry.as_str())))
+    })
+    .next()
 }
 
 /// The refusal line: what was refused, why, what to do in the box when there
@@ -786,6 +812,41 @@ mod tests {
         assert_eq!(check(secret, &network, held), None);
         let other = r#"secrets = { API_KEY = { source = "env", name = "OTHER" } }"#;
         assert!(check(secret, &network, other).is_some());
+    }
+
+    // A task takes the attachments that the defaults of its type set, under
+    // any name of the key.
+    #[test]
+    fn a_task_whose_type_sets_an_attachment_is_refused() {
+        let typed = |attachment: &str| {
+            format!(
+                "[box_types.ci]\nextends = \"task\"\n[defaults.ci]\n{attachment}\n\
+                 [boxes.check]\ntype = \"ci\"\nexec = \"true\"\n"
+            )
+        };
+        let network = own_ip(None);
+        assert_eq!(
+            check(
+                &typed(r#"attachments.file."~/.netrc" = "read-only""#),
+                &network,
+                ""
+            ),
+            Some(format!(
+                "Cannot run check in this box: it declares the `attachments.file` entry `~/.netrc`, \
+                 and this box mounts no host path for a task. {HOST}"
+            ))
+        );
+        assert_eq!(
+            check(
+                &typed(r#"attachment.dir."/data" = "read-write""#),
+                &network,
+                ""
+            ),
+            Some(format!(
+                "Cannot run check in this box: it declares the `attachments.dir` entry `/data`, \
+                 and this box mounts no host path for a task. {HOST}"
+            ))
+        );
     }
 
     #[test]
