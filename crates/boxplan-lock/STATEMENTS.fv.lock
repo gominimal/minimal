@@ -4,7 +4,7 @@ plan e847b5db108686995190e33e0611e61fb2bf05befbd356b97e870ab88ea05355
 ==== the crate's files
 whole d67be97bfb75d2ab27fa48c777e57ea6bd1d52138ffc362eef42a03a441b7ed5 Cargo.toml
 whole f4772633706f0cd155d8ad0b9bf92419f6f2be4941412b8aceb02d711281d83b README.md
-whole 268bbbabee2f0e76861a1004342fbbc56a0eb21113e280bf4bb8ff5d68f5b68e axioms/AXIOMS.md
+whole 842e0d8ebfd372b47f969fca7e888845a5eec58b3f263459b02b33ab60e826e7 axioms/AXIOMS.md
 whole 61fd0f3cb8352025e518561b089458a644e127eaed8342af5e64b4bb700bddfc axioms/proto/launch_proto.c
 whole 208c808edf05356ae611cce5f5205f2f12fcdab46bdfecb5beb66e27ba45bd90 axioms/proto/traces/lifeline-daemon-ends.log
 whole b8f73e0e0734ceb806c7500eab97b4b67f4f3453c4522c311bcc3839f653bce6 axioms/proto/traces/lifeline-exec-fails.log
@@ -57,6 +57,7 @@ source src/status.rs
       | &&&state.gid_is_box
       | &&&!(state.groups is Inherited)
       | &&&!state.capabilities
+      | &&&!state.permitted
       | &&&state.sets_cleared
       | &&&state.bounding_dropped
       | &&&state.no_new_privs
@@ -77,7 +78,9 @@ source src/status.rs
       | &&&(state.execed==>state_fully_dropped(state)&&state_inherits_nothing(state))
       | &&&(state.own_keyring==>state.uid_is_box)
       | &&&(state.under_init==>state.execed)
-      | &&&(state.sets_cleared==>state.undumpable&&!state.capabilities)
+      | &&&(state.sets_cleared==>state.undumpable&&!state.capabilities&&!state.permitted)
+      | &&&(state.capabilities==>state.permitted)
+      | &&&(state.uid_is_box==>state.permitted||state.undumpable)
       | }
 =   pub open spec fn step_refused(state:CredState,step:DropStep)->Option<Violation>{
       | if state.execed{
@@ -109,6 +112,8 @@ source src/status.rs
       | Some(Violation::NeedsCapability(step))
       | }else if!state.gid_is_box{
       | Some(Violation::UidBeforeGid)
+      | }else if!state.keep_capabilities{
+      | Some(Violation::UidWithoutKeptCapabilities)
       | }else{
       | None
       | },
@@ -130,6 +135,7 @@ source src/status.rs
       | None
       | },
       | DropStep::NoNewPrivs
+      | |DropStep::KeepCapabilities
       | |DropStep::ClearDumpable
       | |DropStep::ArmParentDeathSignal
       | |DropStep::SetLimits
@@ -157,8 +163,10 @@ source src/status.rs
       | }else{
       | CredState{uid_is_box:true,capabilities:false,undumpable:false,parent_death_signal:false,..state}
       | },
+      | DropStep::KeepCapabilities=>CredState{keep_capabilities:true,..state},
       | DropStep::ClearDumpable=>CredState{undumpable:true,..state},
       | DropStep::ClearCapabilitySets=>CredState{
+      | permitted:false,
       | capabilities:false,
       | sets_cleared:true,
       | ..state
@@ -208,10 +216,18 @@ source src/status.rs
 =   proof fn lemma_cleared_sets_stay_undumpable(state:CredState,step:DropStep)
       | ensures
       | step_refused(state,step)is None==>((state.sets_cleared==>state.undumpable
-      | &&!state.capabilities)==>(state_after(state,step).sets_cleared==>state_after(
+      | &&!state.capabilities&&!state.permitted)==>(state_after(state,step).sets_cleared
+      | ==>state_after(state,step).undumpable&&!state_after(state,step).capabilities
+      | &&!state_after(state,step).permitted)),
+      | { proof }
+=   proof fn lemma_the_box_uid_stays_closed(state:CredState,step:DropStep)
+      | ensures
+      | step_refused(state,step)is None==>((state.capabilities==>state.permitted)&&(
+      | state.uid_is_box==>state.permitted||state.undumpable)==>(state_after(
       | state,
       | step,
-      | ).undumpable&&!state_after(state,step).capabilities)),
+      | ).capabilities==>state_after(state,step).permitted)&&(state_after(state,step).uid_is_box
+      | ==>state_after(state,step).permitted||state_after(state,step).undumpable)),
       | { proof }
 =   pub proof fn lemma_a_change_of_id_disarms_the_signal(state:CredState,step:DropStep)
       | ensures
@@ -248,6 +264,8 @@ source src/status.rs
       | step is InstallSeccomp&&step_result(state,step)is Ok==>state.no_new_privs
       | ||state.capabilities,
       | step is ClearCapabilitySets&&step_result(state,step)is Ok==>state.undumpable,
+      | step is SetUid&&step_result(state,step)is Ok&&!state.uid_is_box
+      | ==>state.keep_capabilities,
       | { proof }
 =   pub open spec fn run_result(state:CredState,steps:Seq<DropStep>)->Result<CredState,Violation>
       | decreases steps.len(),
@@ -268,6 +286,8 @@ source src/status.rs
       | gid_is_box:false,
       | groups:Groups::Inherited,
       | capabilities:true,
+      | permitted:true,
+      | keep_capabilities:false,
       | sets_cleared:false,
       | bounding_dropped:false,
       | no_new_privs:false,
@@ -289,6 +309,8 @@ source src/status.rs
       | gid_is_box:true,
       | groups:Groups::DaemonsHeld,
       | capabilities:true,
+      | permitted:true,
+      | keep_capabilities:false,
       | sets_cleared:false,
       | bounding_dropped:false,
       | no_new_privs:false,
@@ -318,6 +340,7 @@ source src/status.rs
       | .push(DropStep::EnterWorkingDirectory)
       | .push(DropStep::DropBoundingSet)
       | .push(DropStep::ClearGroups)
+      | .push(DropStep::KeepCapabilities)
       | .push(DropStep::SetGid)
       | .push(DropStep::SetUid)
       | .push(DropStep::ClearDumpable)
@@ -382,6 +405,7 @@ source src/status.rs
     | ClearGroups,
     | SetGid,
     | SetUid,
+    | KeepCapabilities,
     | ClearDumpable,
     | ClearCapabilitySets,
     | ArmParentDeathSignal,
@@ -397,12 +421,13 @@ source src/status.rs
     | ExecUnderInit,
     | }
   impl DropStep
-    pub const ALL:[DropStep;18]=[
+    pub const ALL:[DropStep;19]=[
       | DropStep::NoNewPrivs,
       | DropStep::DropBoundingSet,
       | DropStep::ClearGroups,
       | DropStep::SetGid,
       | DropStep::SetUid,
+      | DropStep::KeepCapabilities,
       | DropStep::ClearDumpable,
       | DropStep::ClearCapabilitySets,
       | DropStep::ArmParentDeathSignal,
@@ -443,6 +468,7 @@ source src/status.rs
     | DropStep::EnterWorkingDirectory,
     | DropStep::DropBoundingSet,
     | DropStep::ClearGroups,
+    | DropStep::KeepCapabilities,
     | DropStep::SetGid,
     | DropStep::SetUid,
     | DropStep::ClearDumpable,
@@ -491,6 +517,8 @@ source src/status.rs
     | pub gid_is_box:bool,
     | pub groups:Groups,
     | pub capabilities:bool,
+    | pub permitted:bool,
+    | pub keep_capabilities:bool,
     | pub sets_cleared:bool,
     | pub bounding_dropped:bool,
     | pub no_new_privs:bool,
@@ -515,6 +543,8 @@ source src/status.rs
       | gid_is_box:false,
       | groups:Groups::Inherited,
       | capabilities:true,
+      | permitted:true,
+      | keep_capabilities:false,
       | sets_cleared:false,
       | bounding_dropped:false,
       | no_new_privs:false,
@@ -536,6 +566,8 @@ source src/status.rs
       | gid_is_box:true,
       | groups:Groups::DaemonsHeld,
       | capabilities:true,
+      | permitted:true,
+      | keep_capabilities:false,
       | sets_cleared:false,
       | bounding_dropped:false,
       | no_new_privs:false,
@@ -571,6 +603,7 @@ source src/status.rs
       | &&self.gid_is_box
       | &&!matches!(self.groups,Groups::Inherited)
       | &&!self.capabilities
+      | &&!self.permitted
       | &&self.sets_cleared
       | &&self.bounding_dropped
       | &&self.no_new_privs
@@ -598,6 +631,7 @@ source src/status.rs
 = pub enum Violation{  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
     | NeedsCapability(DropStep),
     | UidBeforeGid,
+    | UidWithoutKeptCapabilities,
     | SetgroupsDenied,
     | SeccompWithoutNoNewPrivs,
     | ExecBeforeFullyDropped,
@@ -653,6 +687,8 @@ source src/status.rs
     | Some(Violation::NeedsCapability(step))
     | }else if!state.gid_is_box{
     | Some(Violation::UidBeforeGid)
+    | }else if!state.keep_capabilities{
+    | Some(Violation::UidWithoutKeptCapabilities)
     | }else{
     | None
     | }
@@ -681,6 +717,7 @@ source src/status.rs
     | }
     | }
     | DropStep::NoNewPrivs
+    | |DropStep::KeepCapabilities
     | |DropStep::ClearDumpable
     | |DropStep::ArmParentDeathSignal
     | |DropStep::SetLimits
@@ -736,11 +773,16 @@ source src/status.rs
     | }
     | }
     | }
+    | DropStep::KeepCapabilities=>CredState{
+    | keep_capabilities:true,
+    | ..state
+    | },
     | DropStep::ClearDumpable=>CredState{
     | undumpable:true,
     | ..state
     | },
     | DropStep::ClearCapabilitySets=>CredState{
+    | permitted:false,
     | capabilities:false,
     | sets_cleared:true,
     | ..state
@@ -923,6 +965,7 @@ source src/status.rs
     | DropStep::DropBoundingSet,
     | DropStep::ClearGroups,
     | DropStep::ArmParentDeathSignal,
+    | DropStep::KeepCapabilities,
     | DropStep::SetGid,
     | DropStep::SetUid,
     | DropStep::ClearDumpable,
@@ -970,7 +1013,12 @@ source src/status.rs
     | fn a_keyring_made_before_the_id_switch_does_not_count(){
     | let early=run(
     | CredState::initial(StartsAs::NamespaceRoot),
-    | &[DropStep::NewKeyring,DropStep::SetGid,DropStep::SetUid],
+    | &[
+    | DropStep::NewKeyring,
+    | DropStep::KeepCapabilities,
+    | DropStep::SetGid,
+    | DropStep::SetUid,
+    | ],
     | )
     | .unwrap();
     | assert!(early.uid_is_box&&!early.own_keyring);
@@ -1081,7 +1129,12 @@ source src/status.rs
     | }
     | let early=run(
     | CredState::initial(StartsAs::NamespaceRoot),
-    | &[DropStep::ClearDumpable,DropStep::SetGid,DropStep::SetUid],
+    | &[
+    | DropStep::ClearDumpable,
+    | DropStep::KeepCapabilities,
+    | DropStep::SetGid,
+    | DropStep::SetUid,
+    | ],
     | )
     | .unwrap();
     | assert!(!early.undumpable);
@@ -1101,6 +1154,38 @@ source src/status.rs
     | )
     | .unwrap();
     | assert!(own.undumpable);
+    | }
+    | #[test]
+    | fn a_process_with_the_box_uid_holds_its_permitted_set_or_is_not_dumpable(){
+    | let ready=run(
+    | CredState::initial(StartsAs::NamespaceRoot),
+    | &[DropStep::SetGid],
+    | )
+    | .unwrap();
+    | assert_eq!(
+    | apply(ready,DropStep::SetUid),
+    | Err(Violation::UidWithoutKeptCapabilities)
+    | );
+    | let switched=run(ready,&[DropStep::KeepCapabilities,DropStep::SetUid]).unwrap();
+    | assert!(switched.uid_is_box&&!switched.capabilities);
+    | assert!(switched.permitted&&!switched.undumpable);
+    | let cleared=run(
+    | switched,
+    | &[DropStep::ClearDumpable,DropStep::ClearCapabilitySets],
+    | )
+    | .unwrap();
+    | assert!(!cleared.permitted&&cleared.undumpable);
+    | for starts_as in[StartsAs::NamespaceRoot,StartsAs::BoxUser]{
+    | let plan=drop_plan(starts_as);
+    | for done in 0..=plan.len(){
+    | let state=run(CredState::initial(starts_as),&plan[..done]).unwrap();
+    | assert!(
+    | !state.uid_is_box||state.permitted||state.undumpable,
+    | "{starts_as:?} after {:?}",
+    | &plan[..done]
+    | );
+    | }
+    | }
     | }
     | }
   mod kani_proofs{  @ #[cfg(kani)]
@@ -1167,12 +1252,12 @@ source src/status.rs
     | }
     | }
     | #[kani::proof]
-    | #[kani::unwind(20)]
+    | #[kani::unwind(21)]
     | fn no_order_of_steps_execs_before_the_full_drop(){
     | let starts_as=any_starts_as();
     | let mut state=CredState::initial(starts_as);
     | let mut taken=0;
-    | while taken<19{
+    | while taken<20{
     | let step=any_step();
     | let before=state;
     | match apply(state,step){
@@ -1181,6 +1266,8 @@ source src/status.rs
     | assert!(!next.under_init||next.execed);
     | assert!(!next.own_keyring||next.uid_is_box);
     | assert!(!next.sets_cleared||(next.undumpable&&!next.capabilities));
+    | assert!(!next.sets_cleared||!next.permitted);
+    | assert!(!next.uid_is_box||next.permitted||next.undumpable);
     | if next.execed{
     | assert!(before.fully_dropped());
     | assert!(before.inherits_nothing());
@@ -10627,15 +10714,15 @@ whole 229c8784c0308371a7ae36cbc0bdbd8a966509341a35bc81d97cfeb1e2ab0dfc ../boxpla
 whole 99474a378dade166de826daa5b2dd65c1931a7b9bc5cc61633756e24fa38f939 ../boxplan-lock/unnoticed.tsv
 whole 12a10b924453b1a7495d46599370b23c7e9cf50d84f2e804b24e1a5ea8322a2a ../boxplan-model/src/design.rs
 whole 7a94ce5d40ab9b4ee687b78f398a9821f23783042ef091b5e01cf4ce7c694f72 ../boxplan-model/src/explore.rs
-whole 409b3280f1db8b3b22bef589f01de73bf5febfdc7912e0c20740a372f2fd6da5 ../boxplan-model/src/found.rs
-whole e536f261e1091931b4e152abe9830947b222c0e5c105b0480d5204eb249c4ff3 ../boxplan-model/src/launch.rs
+whole 552c3f6ade7dce4c47232caacd3f9a09680170c48f404de0046186c2de2a37b8 ../boxplan-model/src/found.rs
+whole e8d11ad4193814afa718d32255503d9348076693c7525c96164f4bc3198d2d71 ../boxplan-model/src/launch.rs
 whole 979716fa5830ec7735d6256bcbccb5ed48cb5042c5fd54b3f0c64bf01b53699a ../boxplan-model/src/lib.rs
-whole 93fb45ecbd68a4f8f8153c42fde01c8584bc2a432bfce1339625ed491669bf9c ../boxplan-model/src/proofs.rs
+whole cfccad126ae628f5f2c55d351dddc27d83ae4a0b0731ff8b846ac4c4929ca977 ../boxplan-model/src/proofs.rs
 whole 69ff41dff30d3bd92351e92b41c9da7340c2420952712e31285562f082094e10 ../boxplan-model/src/props.rs
 whole 9663942fa35320bc0376e6b4aebf4d37baa9568ccdad717e9012b03632103a84 ../boxplan-model/Cargo.toml
-whole 018d66617df6361ebd4667e40e5a4868144048e97bda0219df416539bc221400 ../boxplan-probe/src/authority.rs
+whole a33a4e5d3a71f539149d4660f3789fd60c6bc96609dd035b2ba864b52c48ecef ../boxplan-probe/src/authority.rs
 whole c9b87301dd2f226bf87f241cb551dd7213785034a7b53b51e1e9e510a75ddea0 ../boxplan-probe/src/authority_sys.rs
-whole 89eeb9f1cd275e9243da08b7bddc2d36b350c4ed3c775e97e482ea6c494c781f ../boxplan-probe/src/credentials.rs
+whole c552bc69c7fbc2f72d45ba179e30326c7d93f09724f988b668483643b8729031 ../boxplan-probe/src/credentials.rs
 whole b67ce6e9083c830e198b23d6a371975e7d443316ce2beac23b97c0a4956c16c2 ../boxplan-probe/src/exec.rs
 whole aaf50b7822ffb10e520fd8f3cacb933c5406830c44c4b723f5b6a18c4a763090 ../boxplan-probe/src/exec_sys.rs
 whole e2811205254f938e68cac78e9486d53cecec78489d393fcc70a3f65a4f7a627f ../boxplan-probe/src/experiments.rs
@@ -10788,4 +10875,4 @@ row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_go
 row ../../scripts/kani-harnesses.txt: boxplan-model-found - found::safety_start
 row ../../scripts/kani-harnesses.txt: boxplan-model-found cover found::safety_step
 whole 58fb44f079ce5ae06d0a1d5845960b1bc4133b654b3576c9150e281a7fb7053a ../../.github/workflows/ci-verus.yml
-whole 26f9aba006cc464dc95d558827f624305d640f60822c6f91bb5fab91c241ee8e ../../scripts/verus.sh
+whole d132bbaf64d5a1ca26521bc0695da35445629a4a8ebc5194d73ea55eab553123 ../../scripts/verus.sh
