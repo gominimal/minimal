@@ -16151,6 +16151,69 @@ async fn a_task_run_of_an_entrypoint_that_ends_at_once_returns_its_output() {
     assert_eq!(String::from_utf8_lossy(&outcome.stderr), "fast-err\n");
 }
 
+// The launch of a task run writes the box's records after it releases
+// the program and before the run takes the streams. On a loaded machine
+// those writes can take longer than the hold that counts from the release.
+// The launch's word that its run comes holds the output until the run
+// takes it, so a fast entrypoint still hands the run its output and its
+// exit code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_launch_writes_slowly_still_returns_the_output() {
+    let log = crate::test_harness::captured_log();
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(
+        &mut client,
+        &["/bin/sh", "-c", "echo slow-out; echo slow-err >&2; exit 3"],
+    )
+    .await;
+    crate::box_actor::run_record_seam::delay(
+        id,
+        crate::box_runtime::FIRST_RELAY_WAIT + Duration::from_secs(2),
+    );
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(
+        outcome.exit_status,
+        Some(3),
+        "{outcome:?}: {}",
+        log.contents()
+    );
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "slow-out\n");
+    assert_eq!(String::from_utf8_lossy(&outcome.stderr), "slow-err\n");
+}
+
+// The actor of a task run's launch, or the host's loop, can run late
+// right after the program's release on a loaded machine, longer than the
+// hold that a release starts. The launch says that its run comes before
+// the release, so a fast entrypoint still hands the run its output and its
+// exit code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_launch_runs_late_after_the_release_still_returns_the_output() {
+    let log = crate::test_harness::captured_log();
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(
+        &mut client,
+        &["/bin/sh", "-c", "echo late-out; echo late-err >&2; exit 3"],
+    )
+    .await;
+    crate::box_actor::after_release_seam::delay(
+        id,
+        crate::box_runtime::FIRST_RELAY_WAIT + Duration::from_secs(2),
+    );
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(
+        outcome.exit_status,
+        Some(3),
+        "{outcome:?}: {}",
+        log.contents()
+    );
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "late-out\n");
+    assert_eq!(String::from_utf8_lossy(&outcome.stderr), "late-err\n");
+}
+
 async fn run_task_box(client: &mut TestClient, id: BoxId) -> crate::test_harness::ExecOutcome {
     tokio::time::timeout(
         Duration::from_secs(30),

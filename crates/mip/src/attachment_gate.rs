@@ -530,15 +530,19 @@ impl Probe<'_> {
         }
         // the directory itself was decided already; a deny's own root is a path to judge
         let min_depth = usize::from(start.real == self.on_disk);
-        for item in walkdir::WalkDir::new(start.real.as_std_path())
+        for item in common::walk::new(start.real.as_std_path())
             .follow_links(false)
             .min_depth(min_depth)
         {
             let item = match item {
                 Ok(item) => item,
                 Err(e) => {
+                    let what = match (e.path(), e.io_error()) {
+                        (Some(path), Some(io)) => format!("`{}`: {io}", path.display()),
+                        _ => common::walk::error_text(&e),
+                    };
                     return Err(ProbeRefusal(format!(
-                        "A part of it cannot be read to check it against `[patches] deny`: {e}. \
+                        "A part of it cannot be read to check it against `[patches] deny`: {what}. \
                          Narrow the entry in the project's minimal.toml to the part you can read."
                     )));
                 }
@@ -1106,6 +1110,30 @@ mod tests {
         let err = judged.unwrap_err().to_string();
         assert!(err.contains("cannot be read to check it"), "{err}");
         assert!(err.contains("locked/.ssh"), "{err}");
+    }
+
+    /// A directory inside a `deny` root that the probe cannot read refuses
+    /// the entry, and the refusal names that directory and why. Skipped when
+    /// the process reads it anyway (it runs as root).
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_inside_the_probe_names_it_and_why() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = Tree::new();
+        let home = t.dir("home");
+        let locked = t.dir("home/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let rules = format!("[patches]\nallow = [\"{home}\"]\ndeny = [\"{home}/**/*.pem\"]\n");
+        let judged = gate(&t, &dir_attachment(&home), &policy(&rules));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            return;
+        }
+        let err = judged.unwrap_err().to_string();
+        assert!(err.contains("cannot be read to check it"), "{err}");
+        assert!(err.contains(&format!("`{locked}`: ")), "{err}");
+        assert!(err.contains("ermission denied"), "{err}");
     }
 
     #[test]
