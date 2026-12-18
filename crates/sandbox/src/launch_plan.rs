@@ -1760,8 +1760,11 @@ fn place_tree_attachments(
         } else {
             format!("{anchored_at}/{below}")
         };
+        // The attachments this one lies in, the closest first.
+        let holders: Vec<usize> =
+            std::iter::successors(inside, |&holder| placed[holder].inside).collect();
         for index in 0..placed.len() {
-            if placed[index].replaced || Some(index) == inside && placed[index].placed != at {
+            if placed[index].replaced || holders.contains(&index) && placed[index].placed != at {
                 continue;
             }
             let earlier = &placed[index].placed;
@@ -2898,6 +2901,27 @@ mod tests {
         assert_eq!(object(&placed[1].1), object_at(&home.join("a/b")));
     }
 
+    /// `~/a`, `~/a/b` and `~/a/b/c`: each is placed in the one that holds
+    /// it, and the outermost is no conflict for the innermost.
+    #[test]
+    fn an_attachment_three_attachments_deep_is_placed_in_the_one_that_holds_it() {
+        let (_dirs, _tmp, sandbox, home) = session(
+            "plan-attachment-nested-thrice",
+            |home| fs::create_dir_all(home.join("a/b/c")).unwrap(),
+            |home| {
+                vec![
+                    mapping(&home.join("a"), "/home/a", false),
+                    mapping(&home.join("a/b"), "/home/a/b", false),
+                    mapping(&home.join("a/b/c"), "/home/a/b/c", false),
+                ]
+            },
+        );
+        let placed = placed(&sandbox).unwrap();
+        let targets: Vec<&str> = placed.iter().map(|(m, _)| m.target.as_str()).collect();
+        assert_eq!(targets, ["/home/a", "/home/a/b", "/home/a/b/c"]);
+        assert_eq!(object(&placed[2].1), object_at(&home.join("a/b/c")));
+    }
+
     /// A mount point missing in an attachment bound read-only is not made: the
     /// box could not make it there either.
     #[test]
@@ -3009,29 +3033,6 @@ mod tests {
         assert_eq!(
             mount(&t, "/opt/outer/inner"),
             Some(&bind(inner.path().to_path_buf(), true, Origin::Attachment))
-        );
-    }
-
-    #[test]
-    fn an_attachment_three_attachments_deep_is_bound_in_the_one_that_holds_it() {
-        let outer = tempfile::TempDir::new().unwrap();
-        let inner = tempfile::TempDir::new().unwrap();
-        let deep = tempfile::TempDir::new().unwrap();
-        fs::create_dir(outer.path().join("inner")).unwrap();
-        fs::create_dir(inner.path().join("deep")).unwrap();
-        let (_dirs, config) = session_config(
-            "plan-attachment-nested-thrice",
-            vec![
-                mapping(outer.path(), "/opt/outer", false),
-                mapping(inner.path(), "/opt/outer/inner", false),
-                mapping(deep.path(), "/opt/outer/inner/deep", false),
-            ],
-        );
-        let (_tmp, sandbox) = make_sandbox(config, |_| {});
-        let t = translate(&sandbox, &NetPlan::none()).unwrap();
-        assert_eq!(
-            mount(&t, "/opt/outer/inner/deep"),
-            Some(&bind(deep.path().to_path_buf(), true, Origin::Attachment))
         );
     }
 

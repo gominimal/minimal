@@ -1431,7 +1431,9 @@ fn a_box_does_not_outlive_its_lifeline() {
     launching.cut_lifeline();
     let deadline = Instant::now() + Duration::from_secs(2);
     assert!(
-        launching.exited_within(Duration::from_secs(2)).unwrap(),
+        launching
+            .exited_within(deadline.saturating_duration_since(Instant::now()))
+            .unwrap(),
         "the supervisor outlived its lifeline by two seconds"
     );
     let left = remaining_after(
