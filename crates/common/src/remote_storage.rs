@@ -157,8 +157,12 @@ impl RemoteStorage {
         sha256: &str,
         op: &OpTracker,
     ) -> Result<PathBuf> {
-        self.retrying(|| self.download_web_within(bound, url, sha256, op))
-            .await
+        self.retrying(|| {
+            // Each attempt starts the download over, so its progress starts over too.
+            op.reset_progress();
+            self.download_web_within(bound, url, sha256, op)
+        })
+        .await
     }
 
     /// Calls `once` until it succeeds, fails in a way [`source_transient`] rejects, or has failed
@@ -263,8 +267,11 @@ impl RemoteStorage {
         sha256: &str,
         op: &OpTracker,
     ) -> Result<PathBuf> {
-        self.retrying(|| self.download_gcs_within(bound, bucket_id.clone(), file, sha256, op))
-            .await
+        self.retrying(|| {
+            op.reset_progress();
+            self.download_gcs_within(bound, bucket_id.clone(), file, sha256, op)
+        })
+        .await
     }
 
     async fn download_gcs_within(
@@ -1578,18 +1585,28 @@ mod connect_tests {
         .await;
         let tmp = tempfile::tempdir().unwrap();
         let storage = storage_waiting(tmp.path(), NO_WAITS).await;
+        let op = OpTracker::new_root();
 
         let fetched = storage
             .download_web_with_verification_and_caching(
                 &format!("http://{addr}/pkg.tar.gz"),
                 &sha256_hex(&body),
-                &OpTracker::new_root(),
+                &op,
             )
             .await
             .expect("the third attempt succeeds");
 
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(std::fs::read(&fetched).unwrap(), body);
+        // The cut-off attempt's three bytes do not count.
+        let length = body.len() as u64;
+        assert_eq!(
+            op.snapshot()[0].progress,
+            Some(ot::Progress {
+                pos: length,
+                len: Some(length),
+            })
+        );
         let beside: Vec<_> = std::fs::read_dir(fetched.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
