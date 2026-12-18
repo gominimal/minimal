@@ -1449,6 +1449,26 @@ mod tests {
         assert_eq!(SandboxMapped::file_copy("/pkg/..".into()), None);
     }
 
+    /// Both launchers give a box's `/dev/pts` the same options.
+    #[test]
+    fn the_devpts_remount_has_the_options_the_launch_kernel_plans() {
+        let number = |text: &str| u32::from_str_radix(text, 8).expect("an octal number");
+        let mut ours: Vec<(&str, u32)> = BOX_DEVPTS_REMOUNT_DATA
+            .to_str()
+            .expect("ASCII options")
+            .split(',')
+            .map(|option| option.split_once('=').expect("an option with a value"))
+            .map(|(name, value)| (name, number(value)))
+            .collect();
+        let mut planned: Vec<(&str, u32)> = boxplan::mounts::DEVICE_PTS_OPTIONS
+            .iter()
+            .map(|(name, value)| (*name, number(value)))
+            .collect();
+        ours.sort_unstable();
+        planned.sort_unstable();
+        assert_eq!(ours, planned);
+    }
+
     #[test]
     fn the_devpts_remount_keeps_the_box_ptmx_open_and_caps_at_box_pty_max() {
         let data = BOX_DEVPTS_REMOUNT_DATA.to_str().expect("ASCII options");
