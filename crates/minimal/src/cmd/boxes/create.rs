@@ -1881,8 +1881,8 @@ tokio::task_local! {
 /// Runs `start` with one reading of the project's `minimal.toml`. The first read of the file
 /// inside `start` is kept, and every later read of the same project inside it gets the kept
 /// reading, so an edit of the file while the start runs changes no setting of the box. A start
-/// nested in another start uses the outer start's reading. A start that fails logs the path of
-/// the file it read.
+/// nested in another start uses the outer start's reading. A start that fails logs, at debug
+/// level, the path of the file it read.
 pub(crate) async fn with_one_project_reading<T>(
     start: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
@@ -1898,7 +1898,7 @@ pub(crate) async fn with_one_project_reading<T>(
                         .as_ref()
                         .and_then(|r| r.path().map(|p| p.display().to_string()))
                 });
-                tracing::warn!(
+                tracing::debug!(
                     project_file = path.as_deref().unwrap_or("none"),
                     error = %format!("{error:#}"),
                     "the start failed"
