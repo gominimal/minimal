@@ -1946,9 +1946,13 @@ mod tests {
     /// script tells it from the task's own exit.
     #[test]
     fn a_task_attachment_refusal_exits_3() {
+        // The entry is in a directory of the test's own, so nothing on the machine that runs it
+        // decides how far the judge gets.
+        let host = tempfile::tempdir().unwrap();
+        let entry = host.path().canonicalize().unwrap().join("build-cache");
         let task = mfile::EnvAttachments {
             dir: [(
-                "/work/build-cache".to_string(),
+                entry.to_str().unwrap().to_string(),
                 mfile::AttachmentSetting::ReadWrite,
             )]
             .into(),

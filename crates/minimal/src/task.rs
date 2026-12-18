@@ -1216,7 +1216,9 @@ fn host_attachment_entries(
             if !std::path::Path::new(entry).is_absolute() {
                 bail!(
                     "task '{task_name}' declares {kind}.\"{entry}\", which is neither under \
-                     `~/` nor an absolute path"
+                     `~/` nor an absolute path. In the project's minimal.toml, write \
+                     `~/{entry}` for a path in the box's home, or an absolute path for one on \
+                     this machine."
                 );
             }
             kept.insert(entry.clone(), setting.clone());
