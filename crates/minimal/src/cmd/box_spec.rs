@@ -354,7 +354,14 @@ async fn box_spec_render(
     if is_entry {
         let entry = super::box_verbs::pick_box_start_entry(&entries, Some(&target))?;
         tracing::info!(verb = "box spec", entry = %entry.name, "rendering an entry's spec");
-        return entry_spec(global, &project, &entry, &args, out);
+        return entry_spec(global, &project, &entry, &args, out).inspect_err(|error| {
+            tracing::info!(
+                verb = "box spec",
+                entry = %entry.name,
+                outcome = "refused",
+                error = %format!("{error:#}"),
+            );
+        });
     }
     if let Some(flag) = given_override_flags(&args, true).first() {
         tracing::info!(verb = "box spec", target = %target, outcome = "refused", flag = %flag);
