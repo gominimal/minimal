@@ -17,7 +17,10 @@ fn main() {
     }
     let target = std::env::var("TARGET").expect("TARGET");
     // The linker that comes with the toolchain first, which needs nothing
-    // of the machine; then the one the build is set to use.
+    // of the machine; then the one the build is set to use. Cargo gives a
+    // build script that one as RUSTC_LINKER, whether it was set in a config
+    // file or by CARGO_TARGET_<TRIPLE>_LINKER, and leaves the variable out
+    // when none is set.
     let own = vec![
         "-Clinker-flavor=ld.lld".to_owned(),
         "-Clinker=rust-lld".to_owned(),

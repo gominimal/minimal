@@ -7395,7 +7395,14 @@ int main(int argc, char **argv) {
         .await
         .expect("the probe reports within 30s")
         .expect("joining the reader");
-        let status = child.wait().expect("waiting for the box");
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || child.wait()),
+        )
+        .await
+        .expect("the box ends within 30s of its report")
+        .expect("joining the wait")
+        .expect("waiting for the box");
 
         let report: std::collections::BTreeMap<&str, &str> = said
             .lines()
