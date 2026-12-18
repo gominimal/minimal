@@ -378,7 +378,16 @@ pub fn init_box_launcher_from_env() -> Result<BoxLauncherChoice, String> {
     if let Some(chosen) = CHOSEN.get() {
         return Ok(*chosen);
     }
-    let value = std::env::var(BOX_LAUNCHER_ENV).ok();
+    let value = match std::env::var(BOX_LAUNCHER_ENV) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            return Err(format!(
+                "{BOX_LAUNCHER_ENV}={value:?} names no box launcher: use \"boxlaunch\", or \
+                 \"hakoniwa\" (the default)"
+            ));
+        }
+    };
     let choice = BoxLauncherChoice::from_env_value(value.as_deref())?;
     Ok(*CHOSEN.get_or_init(|| choice))
 }
@@ -1450,6 +1459,7 @@ mod tests {
     }
 
     /// Both launchers give a box's `/dev/pts` the same options.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_devpts_remount_has_the_options_the_launch_kernel_plans() {
         let number = |text: &str| u32::from_str_radix(text, 8).expect("an octal number");

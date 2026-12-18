@@ -3703,9 +3703,6 @@ fn forwarded_stdin_slot(
 /// One invocation's box of a task run under the box launcher, driven to its
 /// program, with the daemon's ends of its pipes.
 struct TaskBox {
-    /// The plan's sources and staging directory, held until the box is
-    /// reaped.
-    planned_box: Option<sandbox::PlannedBox>,
     launching: boxlaunch::Launching,
     /// What the status pipe said once the launch was driven.
     reading: boxplan::status::Launch,
@@ -3719,6 +3716,9 @@ struct TaskBox {
     ends: boxlaunch::PipeEnds,
     /// The program's name, for the account of the box's end.
     program: String,
+    /// The plan's sources and staging directory, held until the box is
+    /// reaped: behind the launch in drop order.
+    planned_box: Option<sandbox::PlannedBox>,
 }
 
 impl TaskBox {
@@ -3884,7 +3884,7 @@ async fn relay_task_boxes<B: TaskBoxes>(
             },
         };
         let TaskBox {
-            planned_box: _held_for_the_box,
+            planned_box,
             mut launching,
             reading,
             mut telemetry,
@@ -3938,6 +3938,9 @@ async fn relay_task_boxes<B: TaskBoxes>(
             // Reaped: a stop has nothing of this box left to signal.
             drop(task_record);
             drop(pin);
+            // The plan stays with the worker, so a run given up leaves it
+            // until the box is reaped.
+            drop(planned_box);
             (launching, telemetry, status)
         })
         .await;
@@ -3976,6 +3979,10 @@ async fn relay_task_boxes<B: TaskBoxes>(
             });
         }
     }
+    // A box the hang-up's first signal ended may have exited 0.
+    hangup_stop
+        .still_there()
+        .map_err(|e| Error::Other(anyhow::anyhow!("{e}")))?;
     Ok(true)
 }
 
@@ -8342,7 +8349,7 @@ exit $rc
         })
     }
 
-    /// Relays two invocations, each a launcher box that runs `script`, and
+    /// Relays `count` invocations, each a launcher box that runs `script`, and
     /// hangs the helper up once the first box wrote its `ready` line. The
     /// run's result, how many boxes started, and how long the run took after
     /// the hang-up; `None` on a host that starts no launcher box. A run that
@@ -8352,6 +8359,7 @@ exit $rc
     async fn relay_launcher_boxes_then_hang_up(
         test: &str,
         script: &str,
+        count: usize,
         grace: std::time::Duration,
     ) -> Option<(Result<bool, Error>, usize, std::time::Duration)> {
         struct KillOnDrop(Vec<std::os::fd::OwnedFd>);
@@ -8405,7 +8413,7 @@ exit $rc
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             relay_task_boxes(
-                2,
+                count,
                 &mut boxes,
                 &ours,
                 &pinning_host(),
@@ -8446,6 +8454,7 @@ exit $rc
         let Some((result, started, took)) = relay_launcher_boxes_then_hang_up(
             "a_hang_up_stops_a_launcher_task_box_and_starts_no_later_one",
             "trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+            2,
             grace,
         )
         .await
@@ -8464,6 +8473,30 @@ exit $rc
         );
     }
 
+    /// The same of a run of one invocation: its box exits 0 from its trap,
+    /// and the run does not pass.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hang_up_in_the_last_launcher_task_box_does_not_pass_the_run() {
+        let grace = std::time::Duration::from_secs(10);
+        let Some((result, started, _took)) = relay_launcher_boxes_then_hang_up(
+            "a_hang_up_in_the_last_launcher_task_box_does_not_pass_the_run",
+            "trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+            1,
+            grace,
+        )
+        .await
+        else {
+            return;
+        };
+        let refused = result.expect_err("a run whose helper hung up does not pass");
+        assert!(
+            refused.to_string().contains("ended before its task"),
+            "{refused}"
+        );
+        assert_eq!(started, 1);
+    }
+
     /// Under the box launcher switch: a box whose program ignores
     /// SIGTERM gets SIGKILL once the grace period passes, and the run ends
     /// with the box's end.
@@ -8474,6 +8507,7 @@ exit $rc
         let Some((result, started, took)) = relay_launcher_boxes_then_hang_up(
             "a_launcher_task_box_that_ignores_sigterm_is_killed_after_the_grace",
             "trap '' TERM; echo ready; while :; do sleep 0.05; done",
+            2,
             grace,
         )
         .await
