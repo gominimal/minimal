@@ -1274,15 +1274,20 @@ fn expand_entry(
         Some(uses.as_slice()),
         &bep::signin::HostKeychain,
     );
-    // A rule that decides the sign-in for the project decides a
-    // loadout's GitHub grant in the render too. An undecided sign-in renders
-    // as approved, because a start at a terminal asks for it.
+    // The preview can ask where the start in this same terminal can ask, with the same
+    // `--no-input`. A question renders as a yes, because the start asks it.
+    let can_ask = !global.no_input && crate::can_prompt_interactively();
+    // A rule that decides the sign-in for the project decides a loadout's GitHub grant in the
+    // render too. An undecided sign-in is left out where nobody can be asked, as the start
+    // leaves it out.
     let mut approve = |_: &crate::credential_approval::Question| -> anyhow::Result<_> {
         Ok(crate::credential_approval::Answer {
             approve: true,
             remember: false,
         })
     };
+    let ask: Option<crate::credential_approval::Ask<'_>> =
+        if can_ask { Some(&mut approve) } else { None };
     let service_facts = super::box_verbs::loadout_github_grant(
         service_facts,
         global,
@@ -1290,11 +1295,30 @@ fn expand_entry(
         Some(&entry.name),
         &entry_egress.uses,
         &selected,
-        Some(&mut approve),
+        ask,
     )?
     .0;
     let selected = crate::SelectedLoadouts {
         service_facts,
+        ..selected
+    };
+    // An entry with no terminal whose start cannot ask leaves out the grants that nothing
+    // decides, so the preview checks and renders the entry without them.
+    let pty_enabled = super::box_verbs::entry_spec_io(&start_root, Some(&entry.name))?.pty_enabled;
+    let left_out_grants = if !pty_enabled && !can_ask {
+        super::box_verbs::undecided_grants_left_out(
+            global,
+            &start_root,
+            Some(&entry.name),
+            &selected,
+            entry_egress.uses_layer.as_deref(),
+        )?
+        .variables
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let selected = crate::SelectedLoadouts {
+        left_out_grants,
         ..selected
     };
     let loadout_layers = selected.layers()?;
@@ -1329,7 +1353,8 @@ fn expand_entry(
     // The `file` and `keychain` items of `trusted_cas` read from this host,
     // and the client configuration's items join, as the create reads them.
     crate::trusted_cas::set_layers(&mut layers, Some(root.as_std_path()), Some(global))?;
-    let (expansion, read_rules) = expand_with_store_rules(Some(global), entry, &mut layers)?;
+    let (mut expansion, read_rules) = expand_with_store_rules(Some(global), entry, &mut layers)?;
+    super::box_verbs::remove_left_out_grants(&mut expansion.spec, &selected.left_out_grants);
     let store_ids = store_reference_ids(&expansion.spec);
     // One row for each trusted CA, with the layer that named it, beside the
     // spec and never in it.
@@ -1457,7 +1482,7 @@ fn expand_entry(
     // An entry with no terminal runs as `min box run` runs it, which needs a written name for an
     // own-address box on a host that runs boxes in a VM.
     let kind = crate::daemon_host_kind(global);
-    if !super::box_verbs::entry_spec_io(&start_root, Some(&entry.name))?.pty_enabled {
+    if !pty_enabled {
         super::box_verbs::refuse_unnamed_own_ip_run_on_vm_host(
             mode,
             kind,
@@ -1467,8 +1492,9 @@ fn expand_entry(
         )?;
     }
     // The grant and store checks of `min box start`, with the same network, egress and host
-    // facts. A store rule that asks counts as a yes, because a start at a terminal asks it. The
-    // store holds every item, so what this host's store holds does not change the preview.
+    // facts. A store rule that asks counts as a yes where the start can ask, and refuses where it
+    // cannot. The store holds every item, so what this host's store holds does not change the
+    // preview.
     let (start_bep, start_secrets, start_env, _) = &start_grants;
     super::box_verbs::check_box_grants(
         global,
@@ -1477,7 +1503,7 @@ fn expand_entry(
         super::box_verbs::creation_host(kind, &activate),
         egress.as_ref(),
         (start_bep, start_secrets, start_env),
-        true,
+        can_ask,
         &mut |_| Ok(true),
         &super::box_verbs::EveryItemStore,
     )?;

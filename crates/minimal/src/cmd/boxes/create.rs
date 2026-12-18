@@ -4068,16 +4068,7 @@ pub(crate) fn box_entry(
     whole.service_facts = selected.service_facts;
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
-    // A grant that a create that cannot ask leaves out is not in
-    // the box's spec. The service's hosts stay.
-    if !selected.left_out_grants.is_empty()
-        && let Some(toml::Value::Table(secrets)) = full.spec.get_mut("secrets")
-    {
-        secrets.retain(|variable, _| !selected.left_out_grants.contains(variable));
-        if secrets.is_empty() {
-            full.spec.remove("secrets");
-        }
-    }
+    remove_left_out_grants(&mut full.spec, &selected.left_out_grants);
     if !hooks_enabled {
         full.spec.remove("lifecycle_hooks");
     }
@@ -7933,6 +7924,22 @@ pub(crate) struct LeftOutGrants {
     pub(crate) note: Vec<String>,
 }
 
+/// Removes from `spec` each grant of `left_out`, the grants that a create that cannot ask leaves
+/// out, and `secrets` when none is left. The service's hosts stay.
+pub(crate) fn remove_left_out_grants(
+    spec: &mut toml::Table,
+    left_out: &std::collections::BTreeSet<String>,
+) {
+    if !left_out.is_empty()
+        && let Some(toml::Value::Table(secrets)) = spec.get_mut("secrets")
+    {
+        secrets.retain(|variable, _| !left_out.contains(variable));
+        if secrets.is_empty() {
+            spec.remove("secrets");
+        }
+    }
+}
+
 /// The grants of the box of a run that cannot ask that the run leaves out. A credential is left
 /// out when no rule or default decides it for the project and each variable that holds it comes
 /// from a service: one that a selected loadout names, or one of the box's own `network.uses`, which
@@ -7940,7 +7947,7 @@ pub(crate) struct LeftOutGrants {
 /// is not left out, so the approval refuses the run. The service's hosts stay.
 ///
 /// A policy that does not read leaves every grant in, so the approval reports the error.
-fn undecided_grants_left_out(
+pub(crate) fn undecided_grants_left_out(
     global: &GlobalArgs,
     project: &camino::Utf8Path,
     entry: Option<&str>,
