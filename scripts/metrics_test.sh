@@ -1498,6 +1498,87 @@ box_name_messages_have_one_definition() {
         && ok "a second definition of a box-name channel message is reported" || bad "second definition: '$out'"
 }
 
+# Both daemons read an allowed name through boxes::core::dns_name, the one
+# rule that puts a name in its ASCII `xn--` form. In the non-test source of
+# minimald and minvmd, each of these is a second reading of the name and
+# fails the case: a function that copies the rule, a hickory `Name` read as
+# text through to_ascii or to_utf8 (its Display decodes an `xn--` label to
+# Unicode), the idna or punycode crates, and an `"xn--"` literal in code.
+# Each daemon must also call dns_name::list_holds, so the rule decides there.
+allowed_name_rule_owner="crates/boxes/src/core/dns_name.rs"
+allowed_name_rule_daemons=(crates/minimald/src crates/minvmd/src)
+allowed_name_second_readings() {   # prints each second reading as path:line: text
+    python3 - "$1" "$allowed_name_rule_owner" "${allowed_name_rule_daemons[@]}" <<'PY'
+import pathlib, re, sys
+root, owner, daemons = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
+rules = [
+    re.compile(r"\bfn\s+(ascii_form|ascii_form_of|list_holds|punycode)\b"),
+    re.compile(r"\.to_(ascii|utf8)\(\)"),
+    re.compile(r"\b(idna|punycode)::"),
+    re.compile(r'"xn--'),
+]
+owner_text = (root / owner).read_text(errors="replace") if (root / owner).is_file() else ""
+for name in ("ascii_form", "ascii_form_of", "list_holds"):
+    if not re.search(r"\bpub fn " + name + r"\b", owner_text):
+        print(f"{owner}: no definition of {name}")
+
+def source_lines(path):
+    """The lines before the file's test module, with comments removed."""
+    lines = path.read_text(errors="replace").splitlines()
+    for number, line in enumerate(lines, 1):
+        following = lines[number].lstrip() if number < len(lines) else ""
+        if line.startswith("#[cfg(test)]") and re.match(r"(pub(\([^)]*\))?\s+)?mod\b", following):
+            return
+        code = line.split("//", 1)[0] if not line.lstrip().startswith("//") else ""
+        yield number, code, line.strip()
+
+for daemon in daemons:
+    calls = False
+    for path in sorted((root / daemon).rglob("*.rs")):
+        where = path.relative_to(root)
+        if path.name == "tests.rs" or "tests" in where.parts or "target" in where.parts:
+            continue
+        for number, code, text in source_lines(path):
+            if "dns_name::list_holds" in code:
+                calls = True
+            if any(rule.search(code) for rule in rules):
+                print(f"{where}:{number}: {text}")
+    if not calls:
+        print(f"{daemon}: no call of dns_name::list_holds")
+PY
+}
+
+allowed_name_rule_has_one_definition() {
+    local out
+    out="$(allowed_name_second_readings "$root")"
+    [ -z "$out" ] && ok "both daemons read an allowed name only through $allowed_name_rule_owner" \
+        || bad "a second reading of an allowed name, or a daemon that does not call the rule: $out"
+    # A copy of the rule, or a name read as text, in either daemon is reported with its place.
+    local fixture="$tmp/one-rule"
+    mkdir -p "$fixture/crates/boxes/src/core" "$fixture/crates/minimald/src/net" "$fixture/crates/minvmd/src/net"
+    cp "$root/$allowed_name_rule_owner" "$fixture/$allowed_name_rule_owner"
+    printf 'fn admits(list: &[String], host: &str) -> bool {\n    dns_name::list_holds(list, host)\n}\n' \
+        > "$fixture/crates/minimald/src/net/dns_gate.rs"
+    printf 'fn admits(list: &[String], host: &str) -> bool {\n    dns_name::list_holds(list, host)\n}\n' \
+        > "$fixture/crates/minvmd/src/net/dns_pins.rs"
+    out="$(allowed_name_second_readings "$fixture")"
+    [ -z "$out" ] && ok "daemons that call the rule and copy nothing pass" || bad "clean fixture reported: '$out'"
+    printf '\nfn ascii_form_of(name: &str) -> String {\n    name.to_ascii_lowercase()\n}\n' \
+        >> "$fixture/crates/minvmd/src/net/dns_pins.rs"
+    printf '\nfn asked(name: &Name) -> String {\n    name.to_ascii()\n}\n' \
+        >> "$fixture/crates/minimald/src/net/dns_gate.rs"
+    out="$(allowed_name_second_readings "$fixture")"
+    [ "$out" = "crates/minimald/src/net/dns_gate.rs:6: name.to_ascii()
+crates/minvmd/src/net/dns_pins.rs:5: fn ascii_form_of(name: &str) -> String {" ] \
+        && ok "a copy of the rule and a name read as text are reported" || bad "second readings: '$out'"
+    # A daemon that stops calling the rule is reported, and a test module is not read.
+    printf 'fn admits(list: &[String], host: &str) -> bool {\n    list.iter().any(|entry| entry == host)\n}\n\n#[cfg(test)]\nmod tests {\n    const NAME: &str = "xn--bcher-kva.example";\n}\n' \
+        > "$fixture/crates/minvmd/src/net/dns_pins.rs"
+    out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
+    [ "$out" = "crates/minvmd/src: no call of dns_name::list_holds" ] \
+        && ok "a daemon that does not call the rule is reported" || bad "missing call: '$out'"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1551,6 +1632,7 @@ all_cases=(
     networking_imports_no_box_running_part
     nested_inline_modules_are_not_parts
     box_name_messages_have_one_definition
+    allowed_name_rule_has_one_definition
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")
