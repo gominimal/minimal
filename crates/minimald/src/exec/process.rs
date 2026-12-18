@@ -15,6 +15,9 @@ pub struct TaskExec {
     /// The client's invocation directory relative to the uploaded tree. `ExecRequest::parse` has
     /// already refused an absolute path or a `..`. Empty means the root.
     pub cwd: String,
+    /// The box's record in the box store. The run reads the exit code
+    /// there once the entrypoint ends.
+    pub record: crate::store::BoxRecordHandle,
 }
 
 /// Where a task starts inside its session-layout sandbox instead of the default `/workbench`.
@@ -217,7 +220,6 @@ impl Process for TaskProcess {
 
 pub(super) struct TaskEntrypointBox {
     record: boxes::Record,
-    dir: boxes::store::BoxDir,
 }
 
 /// The task box a run of `task` relays, when its entrypoint is the task
@@ -229,9 +231,9 @@ pub(super) async fn task_entrypoint_box(
 ) -> io::Result<Option<TaskEntrypointBox>> {
     let paths = box_handle.paths().await?;
     // A box whose tree is not in a box directory has no stored spec.
-    let Some(dir) = boxes::store::BoxDir::for_tree(&paths.working) else {
+    if boxes::store::BoxDir::for_tree(&paths.working).is_none() {
         return Ok(None);
-    };
+    }
     let record = box_handle.record().await?;
     let spec_file = paths
         .home
@@ -247,7 +249,7 @@ pub(super) async fn task_entrypoint_box(
         Err(error) => return Err(error),
     };
     let spec = crate::box_runtime::stored_spec(&bytes)?;
-    Ok(runs_task_as_entrypoint(&spec, task).then_some(TaskEntrypointBox { record, dir }))
+    Ok(runs_task_as_entrypoint(&spec, task).then_some(TaskEntrypointBox { record }))
 }
 
 /// Whether a box of `spec` runs `task` as its entrypoint: the spec sets
@@ -495,7 +497,7 @@ impl TaskEntrypointBox {
         ];
         Ok(TaskProcess::Entrypoint(Box::new(EntrypointProcess {
             host,
-            record_dir: self.dir.clone(),
+            record: exec.record,
             box_id,
             box_name,
             task: exec.task,
@@ -524,126 +526,6 @@ async fn relay_entrypoint_stream(
     let _ = out.shutdown().await;
 }
 
-/// The stdin that the in-box `min task run` forwards over its minenv connection, as it goes to
-/// the task's stdin pipe.
-///
-/// A thread copies the connection to the pipe and closes the pipe at the connection's EOF. When the
-/// task closes its stdin or ends first, the thread reads on and drops the rest until the helper
-/// closes its side, so the helper's writes never fail and the run's last lines (its `exit:` line
-/// among them) reach it.
-pub(crate) struct ForwardedStdin {
-    connection: std::os::unix::net::UnixStream,
-    done: std::sync::mpsc::Receiver<io::Result<()>>,
-    ended: bool,
-    task_ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl ForwardedStdin {
-    pub(crate) fn start(
-        connection: &std::os::unix::net::UnixStream,
-        task_stdin: impl io::Write + Send + 'static,
-    ) -> io::Result<Self> {
-        let reader = connection.try_clone()?;
-        let connection = connection.try_clone()?;
-        let (tx, done) = std::sync::mpsc::channel();
-        let task_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ended_flag = task_ended.clone();
-        std::thread::Builder::new()
-            .name("task-stdin".to_string())
-            .spawn(move || {
-                let _ = tx.send(copy_forwarded_stdin(reader, task_stdin, &ended_flag));
-            })?;
-        Ok(Self {
-            connection,
-            done,
-            ended: false,
-            task_ended,
-        })
-    }
-
-    /// Records that the task ended. A read of the connection that fails
-    /// after this is not an error: the task no longer reads its stdin.
-    pub(crate) fn task_ended(&self) {
-        self.task_ended
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Waits for the copy to end, and keeps its result for [`Self::failure`].
-    #[cfg(test)]
-    pub(crate) fn wait_for_copy_end(&mut self) {
-        let result = self.done.recv().unwrap_or(Ok(()));
-        let (tx, done) = std::sync::mpsc::channel();
-        let _ = tx.send(result);
-        self.done = done;
-    }
-
-    /// The error that stopped the copy while the task still read its
-    /// stdin, if the copy ended with one. Does not wait.
-    pub(crate) fn failure(&mut self) -> Option<io::Error> {
-        match self.done.try_recv() {
-            Ok(Err(error)) => {
-                self.ended = true;
-                Some(error)
-            }
-            Ok(Ok(())) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.ended = true;
-                None
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-        }
-    }
-
-    /// Waits, up to `wait`, for the helper to close its side once the run
-    /// sent its last line. Past `wait`, the connection's read side closes
-    /// and the copy ends. Blocks, so call it off the runtime.
-    pub(crate) fn finish(self, wait: Duration) {
-        if self.ended {
-            return;
-        }
-        if self.done.recv_timeout(wait).is_err() {
-            tracing::warn!(
-                wait_secs = wait.as_secs(),
-                "the in-box min task run did not close its forwarded stdin; closed it"
-            );
-            let _ = self.connection.shutdown(std::net::Shutdown::Read);
-            let _ = self.done.recv();
-        }
-    }
-}
-
-/// Copies `from` to `to` until `from` ends, and closes `to` then. A write
-/// that fails means the task closed its stdin or ended. The copy then
-/// drops the rest of `from` and reads on to its end. Only a read that
-/// fails while the task reads its stdin is an error. A read that fails
-/// once `task_ended` is set is not.
-fn copy_forwarded_stdin(
-    mut from: impl io::Read,
-    to: impl io::Write,
-    task_ended: &std::sync::atomic::AtomicBool,
-) -> io::Result<()> {
-    let mut to = Some(to);
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = match from.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if to.is_some() && !task_ended.load(std::sync::atomic::Ordering::SeqCst) => {
-                return Err(e);
-            }
-            Err(_) => return Ok(()),
-        };
-        if let Some(pipe) = to.as_mut()
-            && pipe
-                .write_all(&buf[..n])
-                .and_then(|()| pipe.flush())
-                .is_err()
-        {
-            to = None;
-        }
-    }
-}
-
 /// The [`Process`] of a task run whose task is its box's entrypoint. Its stdio is the
 /// entrypoint's pipes, and its exit code is the one the box's record keeps when the entrypoint
 /// returns.
@@ -653,8 +535,9 @@ fn copy_forwarded_stdin(
 pub struct EntrypointProcess {
     host: crate::box_runtime::HostHandle,
     /// Where the box's record is read from once the entrypoint ends: the
-    /// box's actor stops with the box, so its handle answers no more.
-    record_dir: boxes::store::BoxDir,
+    /// box's actor stops with the box, so its handle answers no more. The
+    /// store outlives the actor.
+    record: crate::store::BoxRecordHandle,
     box_id: BoxId,
     box_name: String,
     task: String,
@@ -695,10 +578,7 @@ impl EntrypointProcess {
     async fn recorded_code(&self) -> io::Result<Option<i32>> {
         let deadline = tokio::time::Instant::now() + ENTRYPOINT_RECORD_WAIT;
         loop {
-            let dir = self.record_dir.clone();
-            let record = crate::traced::spawn_blocking(move || dir.record())
-                .await
-                .map_err(io::Error::other)??;
+            let record = self.record.record().await?;
             if let Some(code) = record.state().ok().and_then(entrypoint_end_code) {
                 return Ok(Some(code));
             }
