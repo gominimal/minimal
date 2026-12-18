@@ -29,9 +29,6 @@ pub mod guest_dns;
 // `#[cfg(not(test))]`, because its unit tests run over a stand-in tree.
 pub mod classifier;
 
-#[cfg(feature = "networking-wg")]
-pub mod wg;
-
 use std::collections::VecDeque;
 use std::io;
 use std::net::Ipv4Addr;
