@@ -1085,9 +1085,10 @@ host_dns_servers() {
 # replies, the box network $BOX_NETWORK, the answerer, and the DNS port of
 # each IPv4 server in those ranges that $RESOLV_CONF names when the table
 # is rendered. Loopback is outside both ranges and is never refused here.
+# The caller sets $dns_servers from host_dns_servers once, so the records
+# written after the load name the same servers the table admits.
 render_ruleset() {
     dns_rule=
-    dns_servers="$(host_dns_servers)"
     if [ -n "$dns_servers" ]; then
         dns_rule="
         ip daddr { $dns_servers } meta l4proto { tcp, udp } th dport 53 accept"
@@ -1927,6 +1928,7 @@ if [ "$mode" = print_ruleset ]; then
     require_identities
     require_mask
     compute_cgroup_paths
+    dns_servers="$(host_dns_servers)"
     render_ruleset
     exit 0
 fi
@@ -2181,6 +2183,7 @@ done
 # wrote: `read -d ''` with an empty delimiter reads without a terminator, so
 # every trailing newline survives (a command substitution would strip them and
 # the digest below would then cover different bytes than nft received).
+dns_servers="$(host_dns_servers)"
 IFS= read -r -d '' ruleset < <(render_ruleset) || true
 ruleset_sha256="$(sha256_of "$ruleset")"
 printf '%s' "$ruleset" | nft -f - || die "nft refused the classifier table: the previous table, if any, is untouched and neither the marker nor its ct-mark mask record was written, so minimald reports no per-box verdict until this step succeeds (nft's own error is above)"
@@ -2217,8 +2220,7 @@ version_record="$tree_root/$RULES_VERSION_RECORD_PREFIX$RULES_VERSION"
 mkdir "$version_record" 2>/dev/null ||
     [ -d "$version_record" ] ||
     die "cannot record the table's rules version at $version_record"
-kept_dns_servers="$(host_dns_servers)"
-for dns_server in $(printf '%s' "$kept_dns_servers" | tr ',' ' '); do
+for dns_server in $(printf '%s' "$dns_servers" | tr ',' ' '); do
     dns_record="$tree_root/$DNS_SERVER_RECORD_PREFIX$dns_server"
     mkdir "$dns_record" 2>/dev/null ||
         [ -d "$dns_record" ] ||
@@ -2238,7 +2240,7 @@ if [ "$rehearsal" != 1 ] || [ "$quic443_helper_overridden" = 1 ]; then
 fi
 note "delegated to $owner_uid:$owner_gid per the v2 contract: each directory plus its cgroup.procs, cgroup.threads and cgroup.subtree_control"
 note "loaded the classifier table inet $TABLE_NAME: $deny_path is refused everything but the answerer at $answerer_address:$answerer_port (its DNS-port lookups retargeted there), and the refusal is active, never a silent drop"
-note "every box is refused $REFUSED_IPV4_RANGES outside $BOX_NETWORK, and IPv6 except loopback. DNS stays open to the DNS servers in $RESOLV_CONF that those ranges hold: ${kept_dns_servers:-none}. Run this step again after those servers change."
+note "every box is refused $REFUSED_IPV4_RANGES outside $BOX_NETWORK, and IPv6 except loopback. DNS stays open to the DNS servers in $RESOLV_CONF that those ranges hold: ${dns_servers:-none}. Run this step again after those servers change."
 note "recorded the rules version $RULES_VERSION at $version_record, and each of those DNS servers as $tree_root/$DNS_SERVER_RECORD_PREFIX<address>"
 if [ -n "$cohort_address" ]; then
     note "the boxes cohort leaves as $cohort_address; everything else in the slice as $node_plane_address"

@@ -240,7 +240,10 @@ pub async fn read_fact_and_watch_placement(
     read: impl FnOnce(),
 ) -> Option<tokio::task::JoinHandle<()>> {
     let at_reading = if in_guest { None } else { own_cgroup() };
-    crate::net::classifier::log_installed_rules(&root);
+    // A guest table records no DNS servers, so comparing it with the guest's resolv.conf says nothing.
+    if !in_guest {
+        crate::net::classifier::log_installed_rules(&root);
+    }
     read();
     let at_reading = at_reading?;
     *FACT_CGROUP.lock().await = Some(at_reading);
