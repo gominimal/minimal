@@ -331,6 +331,32 @@ impl StoreHandle {
             None => Ok(None),
         }
     }
+
+    /// Whether the box `id` is still retained: a record names it, its
+    /// `record.json` is on disk and no delete of its directory has begun.
+    /// A check that fails for any reason other than a missing record counts
+    /// as retained, so a follower of the box asks again on its next poll.
+    pub async fn is_retained(&self, id: BoxId) -> bool {
+        let handle = match self.find(RecordPredicate::Id(id)).await {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::debug!(box_id = %id, error = %e, "the retained check could not find the box");
+                return true;
+            }
+        };
+        let object = match handle.object().await {
+            Ok(object) => object,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => {
+                tracing::debug!(box_id = %id, error = %e, "the retained check could not read the box's record");
+                return true;
+            }
+        };
+        crate::traced::spawn_blocking(move || object.is_retained())
+            .await
+            .unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -956,6 +982,37 @@ mod tests {
         assert!(
             found.is_empty(),
             "{bypass} reads records around the store in {found:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn is_retained_reads_through_the_store_and_ends_with_the_delete() {
+        let tmp = TempDir::new().unwrap();
+        let (store, ids) = store_seeded_with(&tmp, [record_named("kept")]).await;
+        let id = ids[0];
+
+        assert!(store.is_retained(id).await, "a stored box is retained");
+        assert!(
+            !store.is_retained(BoxId::mint()).await,
+            "an id no record names is not retained"
+        );
+
+        open(&store, RecordPredicate::Id(id))
+            .await
+            .delete()
+            .await
+            .unwrap();
+        assert!(
+            !store.is_retained(id).await,
+            "a deleted box is not retained"
+        );
+
+        let rpc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rpc.rs");
+        let text = std::fs::read_to_string(rpc).unwrap();
+        let daemon = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(
+            !daemon.contains(".is_retained()"),
+            "rpc.rs checks a box's retained flag around the store"
         );
     }
 }

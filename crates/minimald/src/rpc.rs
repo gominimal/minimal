@@ -2645,7 +2645,7 @@ async fn read_log_stream(
             let offset = reader.as_ref().map_or(0, boxes::store::LogReader::offset);
             return write_log_update(c, &ReadLogUpdate::Done { offset }).await;
         }
-        if !is_box_retained(&dir).await {
+        if !is_box_retained(s, req.id).await {
             // Output written after the read above and before the reap is
             // still sent: the stream ends on the first empty read after the
             // box is gone.
@@ -2696,11 +2696,12 @@ async fn read_log_chunk(
     chunk
 }
 
-/// Whether the box `dir` holds is still retained, checked on the blocking
-/// pool. A failed check counts as retained, so the next poll asks again.
-async fn is_box_retained(dir: &boxes::store::BoxDir) -> bool {
-    let dir = dir.clone();
-    crate::traced::spawn_blocking(move || dir.is_retained())
+/// Whether the box `id` is still retained, read through the box store. A
+/// failed check counts as retained, so the next poll asks again.
+async fn is_box_retained(s: &ServerStateHandle, id: BoxId) -> bool {
+    s.box_manager()
+        .await
+        .is_box_retained(id)
         .await
         .unwrap_or(true)
 }
