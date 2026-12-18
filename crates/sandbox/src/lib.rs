@@ -2136,19 +2136,26 @@ fn execv_in_child(program: &str, args: &[String]) -> std::io::Error {
 }
 
 /// Opens the box's init report in its `/run` for writing, created and
-/// emptied, close-on-exec. `None` when it cannot be opened.
+/// emptied, close-on-exec. `None` when it cannot be opened. A program of
+/// the box can write `/run`: the open does not wait on a FIFO, and anything
+/// but a regular file is no report.
 #[cfg(target_os = "linux")]
 fn open_init_end_report() -> Option<std::os::fd::OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    fs::OpenOptions::new()
+    let report = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(Path::new("/run").join(INIT_END_NAME))
-        .ok()
-        .map(std::os::fd::OwnedFd::from)
+        .ok()?;
+    report
+        .metadata()
+        .ok()?
+        .file_type()
+        .is_file()
+        .then(|| std::os::fd::OwnedFd::from(report))
 }
 
 /// Opens the box's end of its start gate, read-only. Non-blocking for the

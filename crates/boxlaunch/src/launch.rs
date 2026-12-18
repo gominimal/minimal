@@ -1213,6 +1213,14 @@ impl Standing {
 ///
 /// # Errors
 ///
+/// The error of a drive that reads no further.
+fn tap_waits() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "this launch handed over a tap and waits for the daemon to attach to it",
+    )
+}
+
 /// The error of reading `/proc`; `Unsupported` when the `/proc` mounted here
 /// is another pid namespace's, whose numbers are not this process's.
 fn members_of(
@@ -1236,10 +1244,12 @@ fn members_of(
         else {
             continue;
         };
-        // Each step may fail for a process that has just gone.
+        // Each step may fail for a process that has just gone. The name in
+        // the line may hold any bytes.
         let read = || {
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            std::fs::read(format!("/proc/{pid}/stat"))
                 .ok()
+                .map(|line| String::from_utf8_lossy(&line).into_owned())
                 .as_deref()
                 .and_then(Standing::of_stat)
                 .filter(|standing| {
@@ -1451,12 +1461,14 @@ impl Launching {
     /// a launch waits for the daemon to attach, and is driven with
     /// [`Launching::drive_with`].
     pub fn drive(&mut self, sink: &mut dyn EventSink) -> io::Result<Launch> {
-        while !self.held_at_its_gate() && self.step(sink)? {
+        while !self.held_at_its_gate() {
+            // Checked before each read: a launch whose tap waits says
+            // nothing more until the daemon attached.
             if self.tap_ready() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "this launch handed over a tap and waits for the daemon to attach to it",
-                ));
+                return Err(tap_waits());
+            }
+            if !self.step(sink)? {
+                break;
             }
         }
         Ok(self.daemon.reading)
@@ -1480,16 +1492,12 @@ impl Launching {
         if self.failed() {
             self.step(sink)?;
         }
-        while self.course == Course::Open
-            && !self.held_at_its_gate()
-            && readable_within(self.status.as_fd(), within)?
-            && self.step(sink)?
-        {
+        while self.course == Course::Open && !self.held_at_its_gate() {
             if self.tap_ready() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "this launch handed over a tap and waits for the daemon to attach to it",
-                ));
+                return Err(tap_waits());
+            }
+            if !(readable_within(self.status.as_fd(), within)? && self.step(sink)?) {
+                break;
             }
         }
         Ok(self.daemon.reading)
@@ -1511,10 +1519,13 @@ impl Launching {
         sink: &mut dyn EventSink,
         mut attach: impl FnMut(OwnedFd) -> io::Result<()>,
     ) -> io::Result<Launch> {
-        while !self.held_at_its_gate() && self.step(sink)? {
+        while !self.held_at_its_gate() {
             if let Some(tap) = self.take_tap() {
                 attach(tap)?;
                 self.attached(sink);
+            }
+            if !self.step(sink)? {
+                break;
             }
         }
         Ok(self.daemon.reading)
@@ -2015,9 +2026,10 @@ impl Launching {
     /// opens a descriptor for it. End-of-file means the supervisor made none.
     ///
     /// The supervisor is the process's parent and reaps it only as its own
-    /// last act, so the pid it names is that process until then. The check
-    /// that the pid names the first process of a pid namespace covers the
-    /// rest: a supervisor already gone, and the pid given to something else.
+    /// last act, so the pid it names is that process until then. Where the
+    /// supervisor is already gone and the pid was given to something else,
+    /// the check that the pid names the first process of a pid namespace
+    /// refuses every process but another namespace's first.
     /// (Handing over the supervisor's own pidfd needs a socket, which the
     /// control channel becomes with the network stage.)
     fn learn_first(&mut self) {

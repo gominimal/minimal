@@ -34,7 +34,11 @@ impl ChildPlan {
     /// that starts as its namespace's root may still write where the box
     /// user may not.
     ///
-    /// Calls: `open`.
+    /// The path is in the box's `/run`, which a program of the box can
+    /// write: the open does not wait on a FIFO, and anything but a regular
+    /// file is no report.
+    ///
+    /// Calls: `open`, `fstat`, `close`.
     pub(crate) fn open_init_report(&self) -> libc::c_int {
         let Some(init) = self.init else {
             return -1;
@@ -43,13 +47,31 @@ impl ChildPlan {
             return -1;
         }
         // SAFETY: open with a NUL-terminated path built before the clone, of
-        // which this process holds a copy; async-signal-safe.
+        // which this process holds a copy; fstat writes into a stack
+        // variable that outlives the call, and close takes the descriptor
+        // just opened. All three are async-signal-safe.
         unsafe {
-            libc::open(
+            let report = libc::open(
                 init.report,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_TRUNC
+                    | libc::O_CLOEXEC
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK,
                 0o600 as libc::c_uint,
-            )
+            );
+            if report < 0 {
+                return -1;
+            }
+            let mut found = std::mem::MaybeUninit::<libc::stat>::zeroed();
+            if libc::fstat(report, found.as_mut_ptr()) != 0
+                || found.assume_init().st_mode & libc::S_IFMT != libc::S_IFREG
+            {
+                libc::close(report);
+                return -1;
+            }
+            report
         }
     }
 

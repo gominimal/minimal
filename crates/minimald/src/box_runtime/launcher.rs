@@ -392,14 +392,27 @@ fn write_onto_terminal(pty: &Pty, text: &str, what: &str) {
 /// Design §7.1: says, on the box end of the session's terminal, that the box
 /// attached while the hostname proxy was not serving, so it cannot reach it
 /// until it restarts. Best-effort, like the banner notices.
+///
+/// The box's program may already run and nothing reads the master yet, so
+/// the write must not wait on a full terminal: it goes through an open of
+/// the slave of its own, non-blocking, which leaves the box's streams as
+/// they are.
 fn say_hostname_proxy_stranded(fd: OwnedFd) {
     use std::io::Write as _;
-    let written = std::fs::File::from(fd).write_all(
-        b"minimal: the hostname proxy was not serving yet when this session's \
-          box attached, so the box cannot reach it (*.min.internal requests \
-          through HTTP(S)_PROXY will not route); restart the session once the \
-          daemon's hostname proxy serves\r\n",
-    );
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .and_then(|mut slave| {
+            slave.write_all(
+                b"minimal: the hostname proxy was not serving yet when this session's \
+                  box attached, so the box cannot reach it (*.min.internal requests \
+                  through HTTP(S)_PROXY will not route); restart the session once the \
+                  daemon's hostname proxy serves\r\n",
+            )
+        });
     if let Err(e) = written {
         tracing::debug!(
             error = %e,
