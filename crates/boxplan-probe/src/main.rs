@@ -289,6 +289,7 @@ fn run_isolated(probe: fn() -> Verdict) -> (Status, String) {
     // may still hold the pipe, so its close is not waited for.
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut data = Vec::new();
+    let mut timed_out = false;
     loop {
         if sys::readable(read_end, Duration::from_secs(1)) {
             data = sys::read(read_end, 65536);
@@ -296,14 +297,25 @@ fn run_isolated(probe: fn() -> Verdict) -> (Status, String) {
         }
         if Instant::now() >= deadline {
             sys::kill(child, libc::SIGKILL);
+            timed_out = true;
             break;
         }
     }
     sys::close(read_end);
-    sys::wait(child);
+    let ended = sys::wait(child);
     let text = String::from_utf8_lossy(&data).into_owned();
     let Some((word, detail)) = text.split_once('\t') else {
-        return none("the probe ended without a result");
+        let why = if timed_out {
+            "the probe did not answer within 60 s".to_owned()
+        } else if libc::WIFSIGNALED(ended) {
+            format!("the probe was ended by signal {}", libc::WTERMSIG(ended))
+        } else {
+            format!(
+                "the probe exited with {} and no result",
+                libc::WEXITSTATUS(ended)
+            )
+        };
+        return (Status::NoResult, why);
     };
     let status = match word {
         "HOLDS" => Status::Holds,
@@ -330,7 +342,7 @@ fn axioms() -> std::process::ExitCode {
     let mut broken = false;
     for (name, probe) in PROBES {
         let (status, detail) = run_isolated(*probe);
-        broken |= status == Status::Broken;
+        broken |= matches!(status, Status::Broken | Status::NoResult);
         let _ = writeln!(out, "AXIOM {name} {} {detail}", status.word());
         let _ = out.flush();
     }
