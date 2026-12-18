@@ -3202,6 +3202,18 @@ struct HangupState {
     containers: Vec<(u64, crate::box_runtime::TaskContainer)>,
 }
 
+/// The refusal of a run whose helper hung up.
+#[derive(Debug)]
+struct HungUp;
+
+impl std::fmt::Display for HungUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the in-box min task run ended before its task")
+    }
+}
+
+impl std::error::Error for HungUp {}
+
 /// Holds one invocation's container in its run's [`HangupStop`] while the
 /// invocation runs. The sandbox drops it once it reaped the invocation, and
 /// that releases the container's pidfd, so a run of many invocations does
@@ -3250,11 +3262,17 @@ impl HangupStop {
 
     fn refuse_hung_up(state: &HangupState) -> std::io::Result<()> {
         if state.hung_up {
-            return Err(std::io::Error::other(
-                "the in-box min task run ended before its task",
-            ));
+            return Err(std::io::Error::other(HungUp));
         }
         Ok(())
+    }
+
+    /// [`Self::pin`] for a box held at its gate, by its supervisor.
+    fn at_gate(
+        &self,
+    ) -> impl FnOnce(&boxlaunch::Launching) -> std::io::Result<HangupPin> + Send + 'static {
+        let stop = self.clone();
+        move |launching| stop.pin(launching.pid().cast_unsigned())
     }
 
     /// Pins the container `supervisor`, which the run spawned and has not
@@ -3360,6 +3378,9 @@ struct TaskBox {
     net_guard: Option<Box<dyn sandbox::NetGuard>>,
     /// The box's record against its task run, held until the box is reaped.
     task_record: Option<crate::box_runtime::TaskContainerRecord>,
+    /// The box's pin in its run's hang-up stop, for a box pinned at its
+    /// gate, held until the box is reaped.
+    pin: Option<HangupPin>,
     ends: boxlaunch::PipeEnds,
     /// The program's name, for the account of the box's end.
     program: String,
@@ -3377,19 +3398,25 @@ impl TaskBox {
     }
 }
 
-/// What makes each invocation's box for [`relay_task_boxes`]. A test gives
-/// boxes of its own, so the relay is checked without a task's packages.
+/// What makes each invocation's box for [`relay_task_boxes`], for a run that
+/// `stop` ends once its helper hung up. A test gives boxes of its own, so
+/// the relay is checked without a task's packages.
 trait TaskBoxes {
-    fn start(&mut self, idx: usize) -> impl Future<Output = Result<TaskBox, Error>> + Send;
+    fn start(
+        &mut self,
+        idx: usize,
+        stop: &HangupStop,
+    ) -> impl Future<Output = Result<TaskBox, Error>> + Send;
 }
 
 /// A task run's boxes under the box launcher
 /// (`MINIMALD_BOX_LAUNCHER=boxlaunch`): one plan, launch and attach per
-/// invocation. With `task_run`, each invocation's box is held at its gate
-/// until it is recorded against that run of its box, and stays recorded
-/// until it is reaped, so `min box stop` ends it with the box. A
-/// box whose record is refused never runs its program, and the run starts
-/// no later invocation, as on the hakoniwa path ([`task_container_hook`]).
+/// invocation. Each invocation's box is held at its gate until it is pinned
+/// for the run's hang-up and, with `task_run`, recorded against that run of
+/// its box; it stays recorded until it is reaped, so `min box stop` ends it
+/// with the box. A box whose record or pin is refused never runs its
+/// program, and the run starts no later invocation, as on the hakoniwa path
+/// ([`HangupStop::hook`], [`task_container_hook`]).
 struct PlannedTaskBoxes<'a, 'e> {
     env: &'a mut mctx::Env<'e>,
     invocations: &'a [sandbox::config::Invocation],
@@ -3398,7 +3425,7 @@ struct PlannedTaskBoxes<'a, 'e> {
 }
 
 impl TaskBoxes for PlannedTaskBoxes<'_, '_> {
-    async fn start(&mut self, idx: usize) -> Result<TaskBox, Error> {
+    async fn start(&mut self, idx: usize, stop: &HangupStop) -> Result<TaskBox, Error> {
         let io =
             |what: &'static str| move |e: std::io::Error| Error::IO(what, Default::default(), e);
         let invocation = &self.invocations[idx];
@@ -3416,12 +3443,7 @@ impl TaskBoxes for PlannedTaskBoxes<'_, '_> {
         let ends = planned_box.take_pipe_ends().ok_or_else(|| {
             Error::Other(anyhow::anyhow!("the task's box was planned with no pipes"))
         })?;
-        // The gate is held only for the record.
-        let planned_box = if self.task_run.is_some() {
-            planned_box.with_held_gate()
-        } else {
-            planned_box
-        };
+        // The gate is held for the record and the pin.
         let crate::box_runtime::Started {
             planned_box,
             launching,
@@ -3429,17 +3451,22 @@ impl TaskBoxes for PlannedTaskBoxes<'_, '_> {
             telemetry,
             net_guard,
             task_record,
+            at_gate: pin,
+            kept: (),
         } = crate::box_runtime::start_box(
-            planned_box,
+            planned_box.with_held_gate(),
             planned,
             None,
             self.task_run,
+            stop.at_gate(),
+            (),
             sandbox::launch_run::Program::Started,
         )
         .await
         .map_err(|e| match refused_task_box(&e) {
             // In the words the hakoniwa path gives a refused container.
             Some(refused) => Error::Other(anyhow::anyhow!("{refused}")),
+            None if hung_up(&e) => Error::Other(anyhow::anyhow!("{e}")),
             None => io("launching the task's box")(e),
         })?;
         Ok(TaskBox {
@@ -3449,6 +3476,7 @@ impl TaskBoxes for PlannedTaskBoxes<'_, '_> {
             telemetry,
             net_guard,
             task_record,
+            pin,
             ends,
             program,
         })
@@ -3502,14 +3530,18 @@ async fn relay_task_boxes<B: TaskBoxes>(
     for idx in 0..count {
         let ended_before = |e: std::io::Error| Error::Other(anyhow::anyhow!("{e}"));
         hangup_stop.still_there().map_err(ended_before)?;
-        let task_box = boxes.start(idx).await?;
-        // Pinned until it is reaped, so the watch can stop it.
-        let pin = match hangup_stop.pin(task_box.launching.pid().cast_unsigned()) {
-            Ok(pin) => pin,
-            Err(e) => {
-                task_box.end().await;
-                return Err(ended_before(e));
-            }
+        let mut task_box = boxes.start(idx, &hangup_stop).await?;
+        // Pinned until it is reaped, so the watch can stop it. A box that
+        // was not held at its gate is pinned here.
+        let pin = match task_box.pin.take() {
+            Some(pin) => pin,
+            None => match hangup_stop.pin(task_box.launching.pid().cast_unsigned()) {
+                Ok(pin) => pin,
+                Err(e) => {
+                    task_box.end().await;
+                    return Err(ended_before(e));
+                }
+            },
         };
         let TaskBox {
             planned_box: _held_for_the_box,
@@ -3518,6 +3550,7 @@ async fn relay_task_boxes<B: TaskBoxes>(
             mut telemetry,
             net_guard,
             task_record,
+            pin: _,
             ends:
                 boxlaunch::PipeEnds {
                     input,
@@ -3611,6 +3644,12 @@ async fn relay_task_boxes<B: TaskBoxes>(
 fn refused_task_box(e: &std::io::Error) -> Option<&crate::box_runtime::TaskContainerRefused> {
     e.get_ref()?
         .downcast_ref::<crate::box_runtime::TaskContainerRefused>()
+}
+
+/// Whether a [`crate::box_runtime::start_box`] error is the refusal of a run
+/// whose helper hung up.
+fn hung_up(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<HungUp>())
 }
 
 /// The failure of a run whose stdin could not reach its task.
@@ -7596,6 +7635,78 @@ exit $rc
         assert!(!process_runs(started[0]));
     }
 
+    /// The spec of a box of the box launcher that runs `script` in a shell.
+    #[cfg(target_os = "linux")]
+    fn launcher_shell_spec(script: &str) -> boxlaunch::LaunchSpec {
+        use std::ffi::OsStr;
+        // One instruction: allow every system call.
+        let allow = boxlaunch::Instruction {
+            code: 0x06,
+            jt: 0,
+            jf: 0,
+            k: 0x7fff_0000,
+        };
+        boxlaunch::LaunchSpec::new(
+            OsStr::new("/bin/sh"),
+            &[OsStr::new("sh"), OsStr::new("-c"), OsStr::new(script)],
+            &[],
+            1000,
+            1000,
+            boxlaunch::Confinement::new(&[], &[allow]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Under the box launcher switch: a box at its gate is pinned for its
+    /// run's hang-up, and one that reaches its gate after the helper hung up
+    /// is refused there, so its program never runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launcher_box_at_its_gate_is_pinned_or_refused_once_the_helper_hung_up() {
+        use std::io::Read as _;
+        let test = "a_launcher_box_at_its_gate_is_pinned_or_refused_once_the_helper_hung_up";
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            println!("SKIP: {test}: root may not map a box onto its own ids");
+            return;
+        }
+        let spec = launcher_shell_spec("echo started").with_held_gate();
+        let (streams, ends) = boxlaunch::Streams::pipes().unwrap();
+        let mut launching = match boxlaunch::spawn(&spec, streams) {
+            Ok(launching) => launching,
+            Err(e) => {
+                println!("SKIP: {test}: this host starts no box launcher box: {e}");
+                return;
+            }
+        };
+        let mut telemetry = boxlaunch::telemetry::Telemetry::begin(&tracing::Span::none());
+        launching.drive(&mut telemetry).unwrap();
+        assert!(launching.held_at_its_gate());
+
+        let stop = HangupStop::default();
+        let pin = (stop.at_gate())(&launching).expect("a box at its gate is pinned");
+        assert_eq!(stop.state().containers.len(), 1);
+        drop(pin);
+        assert!(stop.state().containers.is_empty());
+
+        stop.signal("slow", libc::SIGTERM);
+        let Err(refused) = (stop.at_gate())(&launching) else {
+            panic!("a box was pinned for a run whose helper hung up");
+        };
+        assert!(hung_up(&refused), "{refused}");
+        assert!(stop.state().containers.is_empty());
+        // What start_box does with a refusal at the gate.
+        drop(launching);
+        let boxlaunch::PipeEnds {
+            input: _input,
+            output,
+            error: _error,
+        } = ends;
+        let mut wrote = Vec::new();
+        std::fs::File::from(output).read_to_end(&mut wrote).unwrap();
+        assert!(wrote.is_empty(), "the program ran: {wrote:?}");
+    }
+
     /// A box of the box launcher that runs `script` in a shell on pipes, driven
     /// to its program, as a task run under the box launcher switch makes one
     /// for an invocation. `None`, with the reason printed, on a host that
@@ -7603,7 +7714,6 @@ exit $rc
     /// namespaces for this user).
     #[cfg(target_os = "linux")]
     fn launcher_task_box(test: &str, script: &str) -> Option<TaskBox> {
-        use std::ffi::OsStr;
         let skip = |why: &dyn std::fmt::Display| {
             println!("SKIP: {test}: this host starts no box launcher box: {why}");
             None
@@ -7612,22 +7722,7 @@ exit $rc
         if unsafe { libc::geteuid() } == 0 {
             return skip(&"root may not map a box onto its own ids");
         }
-        // One instruction: allow every system call.
-        let allow = boxlaunch::Instruction {
-            code: 0x06,
-            jt: 0,
-            jf: 0,
-            k: 0x7fff_0000,
-        };
-        let spec = boxlaunch::LaunchSpec::new(
-            OsStr::new("/bin/sh"),
-            &[OsStr::new("sh"), OsStr::new("-c"), OsStr::new(script)],
-            &[],
-            1000,
-            1000,
-            boxlaunch::Confinement::new(&[], &[allow]).unwrap(),
-        )
-        .unwrap();
+        let spec = launcher_shell_spec(script);
         let (streams, ends) = boxlaunch::Streams::pipes().unwrap();
         let mut launching = match boxlaunch::spawn(&spec, streams) {
             Ok(launching) => launching,
@@ -7650,6 +7745,7 @@ exit $rc
             telemetry,
             net_guard: None,
             task_record: None,
+            pin: None,
             ends,
             program: "sh".to_string(),
         })
@@ -7699,7 +7795,7 @@ exit $rc
             unstartable: bool,
         }
         impl TaskBoxes for &mut LauncherBoxes<'_> {
-            async fn start(&mut self, _idx: usize) -> Result<TaskBox, Error> {
+            async fn start(&mut self, _idx: usize, _stop: &HangupStop) -> Result<TaskBox, Error> {
                 let Some(task_box) = launcher_task_box(self.test, self.script) else {
                     self.unstartable = true;
                     return Err(Error::Other(anyhow::anyhow!("no launcher box")));
@@ -7808,7 +7904,7 @@ exit $rc
         drop(theirs);
         struct NoBoxes(usize);
         impl TaskBoxes for &mut NoBoxes {
-            async fn start(&mut self, _idx: usize) -> Result<TaskBox, Error> {
+            async fn start(&mut self, _idx: usize, _stop: &HangupStop) -> Result<TaskBox, Error> {
                 self.0 += 1;
                 Err(Error::Other(anyhow::anyhow!("no box is asked for")))
             }

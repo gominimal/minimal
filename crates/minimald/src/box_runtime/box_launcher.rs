@@ -421,11 +421,16 @@ pub(super) async fn launch(
         telemetry,
         net_guard,
         task_record: _,
+        at_gate: _,
+        // The box's directories and its leaf outlive it.
+        kept: (env, leaf_guard),
     } = start_box(
         planned_box,
         planned,
         host_address.then_some(session_id),
         None,
+        |_| Ok(()),
+        (env, leaf_guard),
         if held {
             Program::Held
         } else {
@@ -499,7 +504,7 @@ pub(crate) fn plan_error(e: sandbox::PlanError) -> io::Error {
 ///
 /// The fields drop in this order: the box is ended and reaped before what it
 /// was planned with goes.
-pub(crate) struct Started {
+pub(crate) struct Started<R = (), K = ()> {
     pub(crate) launching: boxlaunch::Launching,
     /// The plan's sources and staging directory, held for the box's life.
     pub(crate) planned_box: sandbox::PlannedBox,
@@ -511,6 +516,11 @@ pub(crate) struct Started {
     /// The box's record against its task run, for a box started for one.
     /// Dropping it forgets the box: hold it until the box is reaped.
     pub(crate) task_record: Option<TaskContainerRecord>,
+    /// What the caller's `at_gate` returned, for a box that was held at its
+    /// gate.
+    pub(crate) at_gate: Option<R>,
+    /// What the caller gave the launch to keep for the box's life.
+    pub(crate) kept: K,
 }
 
 use sandbox::launch_run::Program;
@@ -545,13 +555,26 @@ pub(crate) fn record_held_task_box(
 /// task run ([`record_held_task_box`]), so a stop of the run's box reaches
 /// it. A refused record is the error, as a [`TaskContainerRefused`], and
 /// drops the launch, which ends the box before its program runs.
-pub(crate) async fn start_box(
+///
+/// `at_gate`: called for a box held at its gate, after those two. Its error
+/// ends the box the same way.
+///
+/// `kept`: what must outlive the box; dropped only once the box is ended and
+/// reaped, also when the caller dropped this future.
+pub(crate) async fn start_box<R, G, K>(
     planned_box: sandbox::PlannedBox,
     planned: sandbox::PlannedLaunch,
     held_for: Option<boxes::SessionId>,
     task_run: Option<TaskRunId>,
+    at_gate: G,
+    kept: K,
     program: Program,
-) -> io::Result<Started> {
+) -> io::Result<Started<R, K>>
+where
+    G: FnOnce(&boxlaunch::Launching) -> io::Result<R> + Send + 'static,
+    R: Send + 'static,
+    K: Send + 'static,
+{
     let at_gate = move |launching: &boxlaunch::Launching| -> io::Result<_> {
         if let Some(session_id) = held_for {
             // A box the proxy could not attribute does not run.
@@ -565,9 +588,10 @@ pub(crate) async fn start_box(
             )?;
         }
         // BOX-013: a box a stop could not reach does not run.
-        task_run
+        let record = task_run
             .map(|run| record_held_task_box(run, launching).map_err(io::Error::other))
-            .transpose()
+            .transpose()?;
+        Ok((record, at_gate(launching)?))
     };
     let sandbox::launch_run::Started {
         planned_box,
@@ -576,14 +600,19 @@ pub(crate) async fn start_box(
         telemetry,
         net_guard,
         at_gate,
-    } = sandbox::launch_run::start_box(planned_box, planned, at_gate, program).await?;
+        kept,
+    } = sandbox::launch_run::start_box(planned_box, planned, at_gate, kept, program).await?;
+    let (task_record, at_gate) =
+        at_gate.map_or((None, None), |(record, held)| (record, Some(held)));
     Ok(Started {
         planned_box,
         launching,
         reading,
         telemetry,
         net_guard,
-        task_record: at_gate.flatten(),
+        task_record,
+        at_gate,
+        kept,
     })
 }
 

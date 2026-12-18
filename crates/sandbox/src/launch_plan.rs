@@ -5973,10 +5973,25 @@ int main(int argc, char **argv) {
     }
 
     /// A launch given up while its box waits at its gate does not start the
-    /// box's program: the box is ended where it waits.
+    /// box's program: the box is ended where it waits, and what the launch
+    /// was given to keep is dropped only once the box is reaped.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_launch_given_up_at_its_gate_does_not_start_its_program() {
         use std::io::Read as _;
+        use std::sync::atomic::{AtomicI32, Ordering};
+        use std::sync::{Arc, Mutex};
+        /// Notes, when dropped, whether the box's supervisor is still there.
+        struct Kept {
+            supervisor: Arc<AtomicI32>,
+            outlived: Arc<Mutex<Option<bool>>>,
+        }
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                let supervisor = self.supervisor.load(Ordering::SeqCst);
+                *self.outlived.lock().unwrap() =
+                    Some(Path::new(&format!("/proc/{supervisor}")).exists());
+            }
+        }
         let name = "a_launch_given_up_at_its_gate_does_not_start_its_program";
         let Some(Probe {
             base_dir,
@@ -6015,14 +6030,22 @@ int main(int argc, char **argv) {
         } = planned_box.take_pipe_ends().expect("a box with pipes");
         let (at_gate, reached) = tokio::sync::oneshot::channel();
         let (go, waits) = std::sync::mpsc::channel::<()>();
+        let supervisor = Arc::new(AtomicI32::new(0));
+        let outlived = Arc::new(Mutex::new(None));
+        let kept = Kept {
+            supervisor: supervisor.clone(),
+            outlived: outlived.clone(),
+        };
         let launch = tokio::spawn(crate::launch_run::start_box(
             planned_box.with_held_gate(),
             planned,
-            move |_: &boxlaunch::Launching| {
+            move |launching: &boxlaunch::Launching| {
+                supervisor.store(launching.pid(), Ordering::SeqCst);
                 let _unheard = at_gate.send(());
                 let _hung_up = waits.recv();
                 Ok(())
             },
+            kept,
             crate::launch_run::Program::Started,
         ));
         reached.await.expect("the box reaches its gate");
@@ -6044,5 +6067,20 @@ int main(int argc, char **argv) {
         .unwrap()
         .unwrap();
         assert_eq!(said, 0, "the program wrote");
+        let kept_until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let outlived = loop {
+            if let Some(outlived) = *outlived.lock().unwrap() {
+                break outlived;
+            }
+            assert!(
+                std::time::Instant::now() < kept_until,
+                "what the launch kept was never dropped"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(
+            !outlived,
+            "what the launch kept went before its box was reaped"
+        );
     }
 }

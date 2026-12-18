@@ -155,7 +155,7 @@ fn signal_name(signal: i32) -> String {
 ///
 /// The fields drop in this order: the box is ended and reaped before what it
 /// was planned with goes.
-pub struct Started<R> {
+pub struct Started<R, K = ()> {
     pub launching: boxlaunch::Launching,
     /// The plan's sources and staging directory, held for the box's life.
     pub planned_box: PlannedBox,
@@ -167,6 +167,8 @@ pub struct Started<R> {
     /// What the caller's `at_gate` returned, for a box that was held at its
     /// gate.
     pub at_gate: Option<R>,
+    /// What the caller gave the launch to keep for the box's life.
+    pub kept: K,
 }
 
 /// Whether a launch leaves a held box's program at its gate.
@@ -185,12 +187,13 @@ pub enum Program {
 /// box is ended and reaped before its plan and its network's release,
 /// wherever the value is dropped: a worker whose caller went away drops it
 /// whole.
-struct Live {
+struct Live<K> {
     launching: boxlaunch::Launching,
     telemetry: boxlaunch::telemetry::Telemetry,
     planned_box: PlannedBox,
     /// The network's plan, until the provider is attached.
     planned: Option<PlannedLaunch>,
+    kept: K,
 }
 
 fn given_up() -> io::Error {
@@ -244,19 +247,25 @@ where
 /// the launch and its plan together, does not open the gate for a caller
 /// that went away, and drops the launch, which ends the box.
 ///
+/// `kept`: what must outlive the box, a guard of the directory or cgroup
+/// it runs in. It goes with the launch, so it is dropped only once the box
+/// is ended and reaped, also when the caller dropped this future.
+///
 /// # Errors
 ///
 /// The spawn or a step of the launch failed, the provider's attach failed
 /// while the box still ran, or `at_gate` refused.
-pub async fn start_box<R, G>(
+pub async fn start_box<R, G, K>(
     planned_box: PlannedBox,
     planned: PlannedLaunch,
     at_gate: G,
+    kept: K,
     program: Program,
-) -> io::Result<Started<R>>
+) -> io::Result<Started<R, K>>
 where
     G: FnOnce(&boxlaunch::Launching) -> io::Result<R> + Send + 'static,
     R: Send + 'static,
+    K: Send + 'static,
 {
     let own_address = planned.plan().tap().is_some();
     let moved_in = planned_box.tap_is_moved_in();
@@ -270,6 +279,8 @@ where
             otel.status_code = tracing::field::Empty,
         );
         let mut telemetry = boxlaunch::telemetry::Telemetry::begin(&span);
+        // Declared before the launch, so dropped after it.
+        let kept = kept;
         let mut planned_box = planned_box;
         let mut launching = planned_box.spawn().map_err(exec_failed)?;
         let mut tap = None;
@@ -286,6 +297,7 @@ where
             telemetry,
             planned_box,
             planned: Some(planned),
+            kept,
         };
         Ok((live, tap))
     })
@@ -421,6 +433,7 @@ where
         telemetry,
         planned_box,
         planned: _,
+        kept,
     } = live;
     Ok(Started {
         launching,
@@ -429,6 +442,7 @@ where
         telemetry,
         net_guard,
         at_gate,
+        kept,
     })
 }
 
@@ -722,7 +736,8 @@ impl<C: Channel> Sandbox<C> {
             telemetry,
             net_guard,
             at_gate: _,
-        } = start_box(planned_box, planned, |_| Ok(()), Program::Started)
+            kept: (),
+        } = start_box(planned_box, planned, |_| Ok(()), (), Program::Started)
             .await
             .map_err(launch_error)?;
         let waited = spawn_blocking(move || {
@@ -829,7 +844,8 @@ impl<C: Channel> Sandbox<C> {
                 mut telemetry,
                 net_guard,
                 at_gate: _,
-            } = start_box(planned_box, planned, |_| Ok(()), held)
+                kept: (),
+            } = start_box(planned_box, planned, |_| Ok(()), (), held)
                 .await
                 .map_err(launch_error)?;
 
