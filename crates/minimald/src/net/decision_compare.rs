@@ -1,7 +1,8 @@
 //! Runs the relay's egress verdict and the shared kernel's decision on the same frames, and lists
 //! each frame the two answer differently. The frames are generated ones, decided for a set of box
 //! rules, and the connections in `testdata/recorded_frames.json`, each decided for the egress rules
-//! of the session end-to-end box that opens it. The recorded file holds no user's traffic.
+//! of the session end-to-end box that opens it. Those frames are built by hand from the commands
+//! the end-to-end proofs run, not captured from a run, so the file holds no user's traffic.
 //!
 //! Every difference must match an entry of `testdata/expected_differences.json`, which names the
 //! box rules and the connections it covers, both answers and the one requirement that gives the
@@ -316,7 +317,7 @@ fn recorded_cases() -> Vec<Case> {
                 .collect();
             Case {
                 rules: recorded.box_name,
-                source: format!("recorded by the session e2e proof {}", recorded.proof),
+                source: format!("modelled on the session e2e proof {}", recorded.proof),
                 policy: with_egress(recorded.egress),
                 connections,
             }
@@ -575,6 +576,62 @@ fn expected_differences_each_name_one_requirement() {
     }
 }
 
+/// Fails unless the frame parses as the family, destination, protocol and port its words name,
+/// sent from the box's lease. A frame either decision reads as malformed gets the same drop from
+/// both, so without this check a wrong frame would count as agreement.
+fn assert_frame_matches_words(rules: &str, connection: &Connection) {
+    let words = connection.words.as_str();
+    let summary = egress::summarize(&connection.frame);
+    let parsed = (
+        summary.family(),
+        summary.source(),
+        summary.destination(),
+        summary.protocol(),
+        summary.destination_port(),
+    );
+    let lease = Some(lease().octets());
+    let addr = |text: &str| -> Option<[u8; 4]> {
+        Some(
+            text.parse::<Ipv4Addr>()
+                .unwrap_or_else(|err| panic!("{words:?} in {rules:?} names {text:?}: {err}"))
+                .octets(),
+        )
+    };
+    let endpoint = |text: &str| -> (Option<[u8; 4]>, u16) {
+        let (ip, port) = text
+            .split_once(':')
+            .unwrap_or_else(|| panic!("{words:?} in {rules:?} names no port"));
+        let port = port
+            .parse()
+            .unwrap_or_else(|err| panic!("{words:?} in {rules:?} names port {port:?}: {err}"));
+        (addr(ip), port)
+    };
+    let mut parts = words.split(' ');
+    let claimed = match (parts.next(), parts.next()) {
+        (Some("arp"), Some("for")) => {
+            assert_eq!(
+                (parsed.0, parsed.1),
+                (egress::FrameFamily::Arp, lease),
+                "the frame of {words:?} in {rules:?} is not an ARP request from the lease"
+            );
+            return;
+        }
+        (Some("tcp"), Some(dst)) => {
+            let (ip, port) = endpoint(dst);
+            (egress::FrameFamily::Ipv4, lease, ip, Some(PROTO_TCP), port)
+        }
+        (Some("udp"), Some(dst)) => {
+            let (ip, port) = endpoint(dst);
+            (egress::FrameFamily::Ipv4, lease, ip, Some(PROTO_UDP), port)
+        }
+        _ => panic!("{words:?} in {rules:?} names no protocol the comparison reads"),
+    };
+    assert_eq!(
+        parsed, claimed,
+        "the frame of {words:?} in {rules:?} parses as something else"
+    );
+}
+
 #[test]
 fn comparison_covers_recorded_and_generated_connections() {
     let recorded = recorded_cases();
@@ -587,6 +644,7 @@ fn comparison_covers_recorded_and_generated_connections() {
         );
         let mut words = BTreeSet::new();
         for connection in &case.connections {
+            assert_frame_matches_words(&case.rules, connection);
             assert!(
                 words.insert(connection.words.as_str()),
                 "the recorded box {:?} lists {:?} twice",
