@@ -515,7 +515,7 @@ pub(crate) struct Started<R = (), K = ()> {
     pub(crate) net_guard: Option<Box<dyn sandbox::NetGuard>>,
     /// The box's record against its task run, for a box started for one.
     /// Dropping it forgets the box: hold it until the box is reaped.
-    pub(crate) task_record: Option<TaskContainerRecord>,
+    pub(crate) task_record: Option<Box<dyn std::any::Any + Send>>,
     /// What the caller's `at_gate` returned, for a box that was held at its
     /// gate.
     pub(crate) at_gate: Option<R>,
@@ -551,7 +551,7 @@ pub(crate) fn record_held_task_box(
 /// unlike hakoniwa's supervisor, the launcher's stays outside the box's PID
 /// namespace.
 ///
-/// `task_run`: a box held at its gate until it is recorded against this
+/// `task_run`: a box held at its gate until this records it against its
 /// task run ([`record_held_task_box`]), so a stop of the run's box reaches
 /// it. A refused record is the error, as a [`TaskContainerRefused`], and
 /// drops the launch, which ends the box before its program runs.
@@ -565,7 +565,7 @@ pub(crate) async fn start_box<R, G, K>(
     planned_box: sandbox::PlannedBox,
     planned: sandbox::PlannedLaunch,
     held_for: Option<boxes::SessionId>,
-    task_run: Option<TaskRunId>,
+    task_run: Option<crate::env::HeldBoxRecord>,
     at_gate: G,
     kept: K,
     program: Program,
@@ -588,9 +588,7 @@ where
             )?;
         }
         // BOX-013: a box a stop could not reach does not run.
-        let record = task_run
-            .map(|run| record_held_task_box(run, launching).map_err(io::Error::other))
-            .transpose()?;
+        let record = task_run.map(|record| record(launching)).transpose()?;
         Ok((record, at_gate(launching)?))
     };
     let sandbox::launch_run::Started {

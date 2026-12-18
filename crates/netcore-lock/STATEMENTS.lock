@@ -3521,6 +3521,7 @@ whole, comments included:
   //! | RB1 | The check on a DNS answer's address equals its table: never a denied subnet, never link-local, loopback, this-host, multicast or reserved space, never one of the switch's own listed addresses; for a name outside the box zone never an address in 100.64.0.0/10, so, for a plan inside that range, none of the plan's block; for a box-zone name only an address in that range; a private address only when the allowed subnets cover it | [`rebind::rebind`], `rebind::theorem_rb1_refused_ranges`, `rebind::theorem_rb1_ordinary_name_reaches_no_box`, `rebind::theorem_rb1_zone_name_stays_in_the_plane` | Verus, Kani |
   //! | FL1 | The floor refuses the ranges no name may name, the whole of 100.64.0.0/10 and every address of the plan's own block, and reads no rule list; whatever RB1 admits for a name outside the box zone, on a plan inside 100.64.0.0/10, passes it; `floor` keeps exactly the addresses of a list that pass, in order, and leaves a list that already passes as it is | [`rebind::floor`], `rebind::floor_ok`, `rebind::theorem_floored_identity`, `rebind::theorem_floor_is_below_the_check` | Verus |
   //! | V9  | A row that declares no protocol and has no lane is admitted nothing by its table but an ARP packet and a UDP datagram to the resolver at port 53; no lift reaches it, since a lift is tried only for an undeclared subnet and such a row's other frames are refused before that | `row::theorem_v9_no_protocol_admits_only_the_resolver` | Verus |
+  //! | V10 | Of the table of V2: a frame to 169.254.0.0/16, to 127.0.0.0/8, or to 100.64.0.0/10 outside the plan's block is never admitted, whatever the row's rules, unless it goes to the host alias while the alias is open to the row | `row::theorem_always_refused_is_never_admitted` | Verus |
   //! | DQ1, DQ2 | `zone_query` returns for every payload and every apex, and is true exactly when the payload is a standard DNS query (QR clear, opcode 0) with at least one question, every counted question a name of plain labels of 1 to 63 bytes ending in the root inside the payload, at most 255 bytes, with no compression pointer, followed by a type, which is not read, and class IN, whose last labels are the apex's bytes exactly from a label boundary with at least one label before them. Nothing after the questions is read | [`dnsq::zone_query`], `dnsq::spec_zone_query` | Verus; Kani against a second reading written apart from the code, one harness for each shape of payload, for one apex of one label and payloads of at most 30 bytes |
   //! | DQ4, DQ5 | In a payload `zone_query` admits, every counted question's name ends in the apex byte for byte below at least one label, and its class is IN, whatever its type; and one question that fails refuses the payload whatever stands before or after it | `dnsq::theorem_dq4_every_question_is_for_a_zone_name`, `dnsq::theorem_dq5_one_bad_question_refuses` | Verus |
   //! | DA1 to DA4 | `answer_addresses` returns for every payload and equals its specification: a response to a standard query with response code "no error" and one question of class IN, whose answer section is walked once in order with a set of names that starts as the asked name; an address record (type A, class IN, four bytes of data) owned by a name in the set gives its address, an alias record (type CNAME, class IN, data exactly one name) owned by a name in the set adds its target, and every other record is read past. Every address given is such a record's data and every name reached is such a record's target (`dnsa::theorem_da3_addresses_come_from_the_chain`). A name is plain labels with pointers followed only strictly backward, compared as wire bytes with ASCII letters lowered. At most 32 addresses and 8 reached names; more of either is said and not given. Nothing after the answer section is read | [`dnsa::answer_addresses`], `dnsa::spec_answer` | Verus; Kani for a piece of a name, the lowering, the words, the equality of names and the whole reader on written payloads; a name, a record and the opening against a second reading written apart from the code by an exhaustive comparison in the unit checks (every payload of three and four bytes, the edge byte classes at five and six: `dnsa`'s `every_name_of_*`, `every_record_over_edge_bytes_agrees` and `every_opening_*` checks) |
@@ -6498,6 +6499,20 @@ the specifications, the statements of the theorems the index cites (`{ proof }` 
       ensures
           row_spec(plan, rules, alias_open, Dest::V4 { dst, proto, port }) != RowArm::Rules,
   { proof }
+  pub proof fn theorem_always_refused_is_never_admitted(
+      plan: Plan,
+      rules: RowRules,
+      alias_open: bool,
+      dst: u32,
+      proto: u8,
+      port: u16,
+  )
+      requires
+          in_fixed(dst) || (in_plane(dst) && !spec_contains(plan, dst as int)),
+          !(alias_open && dst as int == spec_host_alias(plan)),
+      ensures
+          !admits(row_spec(plan, rules, alias_open, Dest::V4 { dst, proto, port })),
+  { proof }
   pub proof fn theorem_v9_no_protocol_admits_only_the_resolver(plan: Plan, rules: RowRules, alias_open: bool, d: Dest)
       requires
           rules.allow_protocols is Some,
@@ -8226,7 +8241,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   | NM5 | Was about a comparison this crate does not ship |
 
 ==== controls.toml (the runs that count; each control by id: its state, where it must fail, the run that confirmed it, and the sha256 of its canonical text, as `controls.py --digests` gives them)
-  runs ["run-4"]
+  runs ["run-5"]
   7b/fc3  retired  fail_in []  confirmed seeded  f878d98a7008656f372e5f8955464c3fe07ea157e72dfab5b0dc5347e4eea0ed
   7b/gs2  retired  fail_in []  confirmed seeded  efd0dd91f66a45217fb8aac18007d744e07ddff411ac2ca38f6997c1f6b1bea4
   7b3/f1  retired  fail_in []  confirmed seeded  d5fd6183ce4bb00668b4bc26b29aef8dc9d91549c1579d9a2ab19757731dee76
@@ -8346,7 +8361,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   alias:8  live  fail_in ["theorem_ao3","theorem_ao5"]  confirmed run-1  51e877de1a74af04462f4913ea63de688d81606a879f7610f575898cc1fe61ae
   alias:9  live  fail_in ["theorem_ao4","theorem_ao5"]  confirmed run-1  d6bc859388a572323594ef0d0bdcdeb072ae79fe7b1faa8a079e88c529560d33
   answer:Z-1  live  fail_in ["theorem_ta4_no_room_is_quota_or_capacity"]  confirmed run-1  793a6f9e4a563b12f42120eed410b8139fce81b3fb7a62a1c2ee565e40c32ba9
-  answer:Z-2  live  fail_in ["theorem_ta5_a_new_admission_passed_the_check","lemma_passing_from"]  confirmed run-4  1dca67719a6ec943f79bb0b83b139aeedfd17a80ca5cb61a0f49f83e9cd88d8b
+  answer:Z-2  live  fail_in ["theorem_ta5_a_new_admission_passed_the_check","lemma_passing_from"]  confirmed run-5  1dca67719a6ec943f79bb0b83b139aeedfd17a80ca5cb61a0f49f83e9cd88d8b
   cohort:1  live  fail_in ["decide_cohort"]  confirmed run-1  44813ce4999ace467d7ef1aa393887d9fa20a77c78b05c2e09dd118816bc1b6b
   cohort:10  live  fail_in ["theorem_cv3_named"]  confirmed run-1  c4ff5910f8f7bccd89da7bc01ffe6330d052ffcd0b862453d84ef34fb01867a3
   cohort:11  live  fail_in ["theorem_cj2_no_port_opening_admits_a_frame_without_ports","theorem_cv4"]  confirmed run-1  e3cc3df99705c8996565997255f9e97d7530951d68ceb8bd466e7ecc4418a0d2
@@ -8989,12 +9004,14 @@ axioms/REGISTRY.md:| Id | What became of it |
   route:6  live  fail_in ["Sources::holds"]  confirmed run-1  a78ee05c5e37ea12513568de067cf369515c29047563d9754bd31599a8c49634
   route:Z-1  live  fail_in ["theorem_rt2_ports_come_from_a_whole_header","frame_of"]  confirmed run-1  9a46c4a326a80805f81198fe826410a40fc350c931d7817e1e6d6621f31bb81b
   row:1  live  fail_in ["decide_row"]  confirmed run-1  8bd65e7114a2836755713ec880580e6ddb619ba109f1c34ede3861524bfe1bee
-  row:10  live  fail_in ["theorem_cv7_member_is_its_row","theorem_v3"]  confirmed run-1  fc9ac0026bf5b05f6533f2456dee63e3f9740096c2d47ddf899673b798cda47e
+  row:10  live  fail_in ["theorem_always_refused_is_never_admitted","theorem_cv7_member_is_its_row","theorem_v3"]  confirmed run-5  8cb63ba4c4e10d3fb396c5b35bcd7ba068e6d57fd2eadba17b0e1b611d586afe
   row:11  live  fail_in ["theorem_j2_no_port_opening_admits_a_frame_without_ports","theorem_v4","theorem_v4_named"]  confirmed run-1  153356c326154c8807a93a809b73f4ecf295899bbd705d03d36da942867bab10
   row:12  live  fail_in ["theorem_j2_no_port_opening_admits_a_frame_without_ports","theorem_v5"]  confirmed run-1  d7f6367e5fb64243ec59d083a9eb4f435a0b8fed4cae218eda40e2d4742fcc5d
-  row:13  live  fail_in ["theorem_j2_no_port_opening_admits_a_frame_without_ports","theorem_v6"]  confirmed run-1  044b1b4d0a59797215106f1e758ac17528e0f60bb6bea281f7f5ec287db75210
+  row:13  live  fail_in ["theorem_always_refused_is_never_admitted","theorem_j2_no_port_opening_admits_a_frame_without_ports","theorem_v6"]  confirmed run-5  709f0bf8b0db1aeab0058d90502ba0ef70d39d80c883494e68b8a214d560c9f4
   row:14  live  fail_in ["decide_row","theorem_cv7_member_is_its_row","theorem_v7"]  confirmed run-1  63b03b1b2d830ea9993125e96dfd5ea63be27fd4a7d47d4706dab4707edf354b
   row:15  live  fail_in ["theorem_cv7_member_is_its_row","theorem_v8"]  confirmed run-1  d9b81bccca884255db4ea338ad2b688c3a4e63b26940ec1637a614fe32085f88
+  row:16  live  fail_in ["theorem_always_refused_is_never_admitted","theorem_cv7_member_is_its_row"]  confirmed run-5  ea92530e33af9db3c70482a936fd4b312b6dc8e4bc2a62bd3b38880cb682b88e
+  row:17  live  fail_in ["theorem_always_refused_is_never_admitted"]  confirmed run-5  4f052ad1940a2f43190d988ebde053c4fcf6042b8ab5ae72b9383b1448656921
   row:2  live  fail_in ["decide_row"]  confirmed run-1  6e9df509079946745bc286edbc582cacdb89a5fcee7e0a2eb84f788f56ddfe56
   row:3  live  fail_in ["decide_row"]  confirmed run-1  f8de1ec01e543947016e09d2bac19c626f5964d5a679b7db9b2935224d5e3877
   row:4  live  fail_in ["decide_row"]  confirmed run-1  ffd72845f2d6c1fee801e23d58e92c18d6f562cea2951036103f37f2fa19c926
@@ -9200,20 +9217,21 @@ axioms/REGISTRY.md:| Id | What became of it |
   views:V9  retired  fail_in ["Gate::set_members"]  confirmed run-1  070e7b5d31d79818aee971663ce27784cb6ca5b6107245725a30d1a5dfaf1aa0
 
 ==== the verified count CI pins (scripts/verus.sh, or the script `--verus-script` names)
-  expect netcore 716
-  the script, but for the other crates' counts: 8bac4ef9bc4d1cef6d498bf745c88e7c42e89c04301b3fe2578f99ad12c0f48c
+  expect netcore 717
+  the script, but for the other crates' counts: 460353cc9420b0696a9ae1e70f2d050f098312255cd52e1446e880e0b7d712cc
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
-  a7831ae5fd72f100f3530fe4c4ecab087015f2608494983acbd40b4fd7880adf  results/README.md
-  26a50716a440a84d05ddf1f615f1295ef73649772da4fcc7ceb934e383c78911  results/cost.md
+  389396fe44494ce9a6abf14af54f10cf7a96f952e30ea5507bad98c00d708e5f  results/README.md
+  597b32d30ba656dbdb161f719b0f37ee050776f406e606b6442641106697c3b2  results/cost.md
   1a9946bd2398adba104a8a081b6c58e1045db28bde69a8ddfa2783a679001ae5  results/run-1.tsv
   994c538071a8578d7da97b14d3d5013c5fbbe378a2c2a258649ef4c29614c400  results/run-2.tsv
   48b27dc35bf3b91d935432312459c4108703a9cf760b90538d4fc4ae6d5d33cf  results/run-3.tsv
   351d831a2ebad740cc08246986dcb15067cb193046e7cc3a4c006029510b7bc5  results/run-4.tsv
+  6205f3607ce18a425c1ac557475e40b2bea6be1cbf2023eeb378baba5cc24909  results/run-5.tsv
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
   517d6f0e87f872660d9abecedb1d46e567967e39bb570479c226653d502bf347  statements.py
-  11a1db9062cf342fc3547d4acacc1539b82e558b596f484d2162907ee70df4e7  statements_selftest.py
+  44c8bf7e12e9b1638ea918833fe9edfca540ba034a193613b40a9e1e3c19b1f9  statements_selftest.py
   742ea1defee94aabb531786826a9434ef0f3e065e954be1f9265315983ce5393  view.py
   83f10272a80c31209ec5fe9ad261ff443017719700c76a13b35aa6aef341a69e  controls.py
   9da03cf5b93ca2968a522a968aab640dac151b55cea1ce162fdb3e94e166539a  scan.py

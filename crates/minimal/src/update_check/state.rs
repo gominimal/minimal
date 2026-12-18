@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{INSTALL_FILE, INTERVAL, LOCK_STALE, SOURCE_CHANNEL, STATE_FILE};
+use super::{INSTALL_FILE, INTERVAL, LOCK_STALE, SOURCE_CHANNEL};
 
 /// How this binary was installed. `key` is the channel pointer at install time, which the check
 /// compares against. `origin` is where the install command was copied from (`docs`, `gh`, …) and
@@ -153,15 +153,17 @@ pub fn valid_install_id(id: &str) -> bool {
         })
 }
 
-/// Writes through a temp file and a rename, so a reader never sees a
-/// partial file.
+/// Replaces the state file whole, so a reader never sees a partial file.
+///
+/// # Errors
+///
+/// The I/O error when the directory cannot be created or the file cannot be replaced.
 pub fn write_state(path: &Path, state: &State) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".{}.{}", STATE_FILE, std::process::id()));
     let json = serde_json_lenient::to_vec_pretty(state).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    paths::replace::replace_file(path, &json, 0o644)
+        .map_err(paths::replace::ReplaceError::into_io_error)
 }
 
 pub fn now_secs() -> u64 {

@@ -2,19 +2,35 @@
 
 use super::*;
 
-/// The note `min session activate` prints for an own-address box that declares no egress while
+/// The note a create prints for an own-address box that declares no egress while
 /// the deny-all default is in force. `None` under `Announced`, where an absent section still
 /// allows all. The caller checks the daemon's opt-out, which only the create reply carries.
-pub fn deny_all_default_notice(phase: boxes::EgressDefaultPhase) -> Option<&'static str> {
-    match phase {
-        boxes::EgressDefaultPhase::Announced => None,
-        boxes::EgressDefaultPhase::InForce => Some(
-            "This box can reach no external address: a --network own_ip box with no egress \
-             rules gets the deny-all default. To allow outbound traffic, start a new \
-             box with --allow-subnets or --allow-dns-hosts, for example \
-             --allow-dns-hosts github.com.",
-        ),
+pub fn deny_all_default_notice(
+    phase: boxes::EgressDefaultPhase,
+    mode_layer: Option<&str>,
+) -> Option<String> {
+    if phase == boxes::EgressDefaultPhase::Announced {
+        return None;
     }
+    let (why, file_remedy) = match mode_layer {
+        Some(layer) => (
+            format!(
+                "{layer} in {file} sets network.mode = \"own_ip\" and no egress rules, so the \
+                 box gets the deny-all default",
+                file = mfile::MFILE_NAME
+            ),
+            format!(", or set network.egress in {layer}"),
+        ),
+        None => (
+            "a --network own_ip box with no egress rules gets the deny-all default".to_owned(),
+            String::new(),
+        ),
+    };
+    Some(format!(
+        "This box can reach no external address: {why}. To allow outbound traffic, start a \
+         new box with --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts \
+         github.com{file_remedy}."
+    ))
 }
 
 /// Writes the classifier advisory from a create reply verbatim, or nothing when the reply carries
@@ -27,18 +43,6 @@ pub fn write_classifier_advisory(
         writeln!(out, "{advisory}")?;
     }
     Ok(())
-}
-
-/// [`write_classifier_advisory`] for activation, best-effort. The advisory annotates a session the
-/// daemon already created, so a write error (a closed stderr, a broken pipe) is logged at `debug`
-/// and not propagated.
-pub fn print_classifier_advisory(
-    out: &mut impl std::io::Write,
-    created: &minimald_rpc::CreateSessionResponse,
-) {
-    if let Err(error) = write_classifier_advisory(out, created) {
-        tracing::debug!(%error, "the classifier advisory did not print");
-    }
 }
 
 /// The words `min session policy` and `min ls` both print for a box's egress posture. A default
@@ -1503,42 +1507,11 @@ mod tests {
         );
     }
 
-    struct ClosedPipe;
-
-    impl std::io::Write for ClosedPipe {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::BrokenPipe.into())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn classifier_advisory_print_is_best_effort() {
-        let step_missing = create_reply(
-            Some(
-                "note: you asked this box for no network access, but this machine \
-                 can't enforce it yet, so the box can still reach the network.\n  \
-                 Enforce it: min finalize-install   (or start the box with --network \
-                 own_ip, which enforces it now)",
-            ),
-            Some("none"),
-        );
-
-        let mut printed = Vec::new();
-        print_classifier_advisory(&mut printed, &step_missing);
-        let mut rendered = Vec::new();
-        write_classifier_advisory(&mut rendered, &step_missing).unwrap();
-        assert_eq!(
-            printed, rendered,
-            "the print must carry exactly the bytes the render writes"
-        );
-
-        print_classifier_advisory(&mut ClosedPipe, &step_missing);
-    }
-
+    /// The ports a box published at runtime are listed beside the
+    /// declaration — one row a publish, naming the bound address and the
+    /// in-box port — and a box that published nothing prints no live section
+    /// at all, so the declaration stands alone rather than beside an empty
+    /// header.
     #[test]
     fn policy_shows_live_mappings() {
         let live = vec![minimald_rpc::LiveMapping {

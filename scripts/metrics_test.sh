@@ -1498,6 +1498,216 @@ box_name_messages_have_one_definition() {
         && ok "a second definition of a box-name channel message is reported" || bad "second definition: '$out'"
 }
 
+# Both daemons read an allowed name through boxes::core::dns_name, the one
+# rule that puts a name in its ASCII `xn--` form. In the non-test source of
+# minimald and minvmd, each of these is a second reading of the name and
+# fails the case: a function that copies the rule, a hickory `Name` read as
+# text through to_ascii or to_utf8 (its Display decodes an `xn--` label to
+# Unicode), the idna or punycode crates, and an `"xn--"` literal in code.
+# Each daemon must also call dns_name::list_holds, so the rule decides there.
+allowed_name_rule_owner="crates/boxes/src/core/dns_name.rs"
+allowed_name_rule_daemons=(crates/minimald/src crates/minvmd/src)
+allowed_name_second_readings() {   # prints each second reading as path:line: text
+    python3 - "$1" "$allowed_name_rule_owner" "${allowed_name_rule_daemons[@]}" <<'PY'
+import pathlib, re, sys
+root, owner, daemons = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
+rules = [
+    re.compile(r"\bfn\s+(ascii_form|ascii_form_of|list_holds|punycode)\b"),
+    re.compile(r"\.to_(ascii|utf8)\(\)"),
+    re.compile(r"\b(idna|punycode)::"),
+    re.compile(r'"xn--'),
+]
+owner_text = (root / owner).read_text(errors="replace") if (root / owner).is_file() else ""
+for name in ("ascii_form", "ascii_form_of", "list_holds"):
+    if not re.search(r"\bpub fn " + name + r"\b", owner_text):
+        print(f"{owner}: no definition of {name}")
+
+def without_comments(text, blank_strings=False):
+    """The text with each comment blanked to spaces, and each string too when asked. Line breaks are kept."""
+    def literal(chunk):
+        return re.sub(r"[^\n]", " ", chunk) if blank_strings else chunk
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i)); i = j
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j): depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j): depth, j = depth - 1, j + 2
+                else: j += 1
+            out.append(re.sub(r"[^\n]", " ", text[i:j])); i = j
+        elif (m := re.compile(r'b?r(#*)"').match(text, i)) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            end = text.find('"' + m.group(1), m.end())
+            j = n if end < 0 else end + 1 + len(m.group(1))
+            out.append(literal(text[i:j])); i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(literal(text[i:j + 1])); i = j + 1
+        elif c == "'" and (m := re.compile(r"'(\\.[^']*|[^\\'])'").match(text, i)):
+            out.append(literal(m.group(0))); i = m.end()
+        else:
+            out.append(c); i += 1
+    return "".join(out)
+
+attribute = re.compile(r"\s*#\[[^\]]*\]")
+test_attribute = re.compile(r"\s*#\[cfg\(test\)\]")
+
+def source_lines(path, test_mods=None):
+    """The lines outside the file's test items, with comments removed.
+
+    A test item is the item after a #[cfg(test)], with any other attributes
+    between them. Each `mod name;` among them is added to test_mods as a path.
+    """
+    lines = path.read_text(errors="replace").splitlines()
+    code_lines = without_comments("\n".join(lines)).split("\n")
+    bare_lines = without_comments("\n".join(lines), blank_strings=True).split("\n")
+    item_depth, opened, depth, in_test = None, False, 0, False
+    for number, (code, bare, line) in enumerate(zip(code_lines, bare_lines, lines), 1):
+        before = depth
+        depth += bare.count("{") - bare.count("}")
+        rest = code
+        if item_depth is None:
+            while (m := attribute.match(rest)):
+                in_test = in_test or bool(test_attribute.match(rest))
+                rest = rest[m.end():]
+            if not rest.strip():
+                if not in_test:
+                    yield number, code, line.strip()
+                continue
+            if in_test:
+                in_test, item_depth, opened = False, before, False
+                m = re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\s+(\w+)\s*;", rest)
+                if m and test_mods is not None:
+                    test_mods.append(m.group(3))
+        if item_depth is not None:
+            opened = opened or depth > item_depth or "{" in bare
+            if depth <= item_depth and (opened or ";" in bare):
+                item_depth = None
+            continue
+        yield number, code, line.strip()
+
+def test_module_paths(path):
+    """The files and directories of the modules this file declares under #[cfg(test)]."""
+    names = []
+    for _ in source_lines(path, names):
+        pass
+    here = path.parent if path.name in ("mod.rs", "lib.rs", "main.rs") else path.with_suffix("")
+    return [p for name in names for p in (here / (name + ".rs"), here / name)]
+
+for daemon in daemons:
+    calls = False
+    paths = sorted((root / daemon).rglob("*.rs"))
+    test_only = [t for path in paths for t in test_module_paths(path)]
+    for path in paths:
+        where = path.relative_to(root)
+        if path.name == "tests.rs" or "tests" in where.parts or "target" in where.parts:
+            continue
+        if any(path == t or t in path.parents for t in test_only):
+            continue
+        for number, code, text in source_lines(path):
+            if "dns_name::list_holds" in code:
+                calls = True
+            if any(rule.search(code) for rule in rules):
+                print(f"{where}:{number}: {text}")
+    if not calls:
+        print(f"{daemon}: no call of dns_name::list_holds")
+PY
+}
+
+allowed_name_rule_has_one_definition() {
+    local out
+    out="$(allowed_name_second_readings "$root")"
+    [ -z "$out" ] && ok "both daemons read an allowed name only through $allowed_name_rule_owner" \
+        || bad "a second reading of an allowed name, or a daemon that does not call the rule: $out"
+    # A copy of the rule, or a name read as text, in either daemon is reported with its place.
+    local fixture="$tmp/one-rule"
+    mkdir -p "$fixture/crates/boxes/src/core" "$fixture/crates/minimald/src/net" "$fixture/crates/minvmd/src/net"
+    cp "$root/$allowed_name_rule_owner" "$fixture/$allowed_name_rule_owner"
+    printf 'fn admits(list: &[String], host: &str) -> bool {\n    dns_name::list_holds(list, host)\n}\n' \
+        > "$fixture/crates/minimald/src/net/dns_gate.rs"
+    printf 'fn admits(list: &[String], host: &str) -> bool {\n    dns_name::list_holds(list, host)\n}\n' \
+        > "$fixture/crates/minvmd/src/net/dns_pins.rs"
+    out="$(allowed_name_second_readings "$fixture")"
+    [ -z "$out" ] && ok "daemons that call the rule and copy nothing pass" || bad "clean fixture reported: '$out'"
+    printf '\nfn ascii_form_of(name: &str) -> String {\n    name.to_ascii_lowercase()\n}\n' \
+        >> "$fixture/crates/minvmd/src/net/dns_pins.rs"
+    printf '\nfn asked(name: &Name) -> String {\n    name.to_ascii()\n}\n' \
+        >> "$fixture/crates/minimald/src/net/dns_gate.rs"
+    out="$(allowed_name_second_readings "$fixture")"
+    [ "$out" = "crates/minimald/src/net/dns_gate.rs:6: name.to_ascii()
+crates/minvmd/src/net/dns_pins.rs:5: fn ascii_form_of(name: &str) -> String {" ] \
+        && ok "a copy of the rule and a name read as text are reported" || bad "second readings: '$out'"
+    # A daemon that stops calling the rule is reported, and a test module is not read.
+    printf 'fn admits(list: &[String], host: &str) -> bool {\n    list.iter().any(|entry| entry == host)\n}\n\n#[cfg(test)]\nmod tests {\n    const NAME: &str = "xn--bcher-kva.example";\n}\n' \
+        > "$fixture/crates/minvmd/src/net/dns_pins.rs"
+    out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
+    [ "$out" = "crates/minvmd/src: no call of dns_name::list_holds" ] \
+        && ok "a daemon that does not call the rule is reported" || bad "missing call: '$out'"
+    # Code after an early test module, a reading after "//" inside a string, and a block comment.
+    cat > "$fixture/crates/minvmd/src/net/dns_pins.rs" <<'RS'
+#[cfg(test)]
+mod tests {
+    fn brace() -> char { '{' }
+}
+
+fn admits(list: &[String], host: &str) -> bool {
+    dns_name::list_holds(list, host)
+}
+
+fn hidden(host: &str) -> bool {
+    /* a note
+       name.to_ascii() */
+    host.starts_with("https://") && host.contains("xn--")
+}
+RS
+    out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
+    [ "$out" = 'crates/minvmd/src/net/dns_pins.rs:13: host.starts_with("https://") && host.contains("xn--")' ] \
+        && ok "code after a test module and a reading after a string with // are reported" || bad "late readings: '$out'"
+    # Test-only code in every form is not read: a file declared by `mod name;`, a
+    # function or use under #[cfg(test)], and #[cfg(test)] before another attribute.
+    cat > "$fixture/crates/minvmd/src/net/dns_pins.rs" <<'RS'
+#[cfg(test)]
+mod mock;
+#[cfg(test)] mod fake;
+
+#[cfg(test)]
+use hickory_proto::rr::Name;
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn helper(name: &Name) -> String { name.to_ascii() }
+
+#[cfg(test)]
+fn other(name: &Name) -> String {
+    name.to_utf8()
+}
+
+#[derive(Debug)]
+struct Gate;
+
+fn admits(list: &[String], host: &str) -> bool {
+    dns_name::list_holds(list, host)
+}
+
+fn late(name: &Name) -> String {
+    name.to_ascii()
+}
+RS
+    mkdir -p "$fixture/crates/minvmd/src/net/dns_pins/fake"
+    printf 'const NAME: &str = "xn--bcher-kva.example";\n' > "$fixture/crates/minvmd/src/net/dns_pins/mock.rs"
+    printf 'mod inner;\n' > "$fixture/crates/minvmd/src/net/dns_pins/fake/mod.rs"
+    printf 'fn f(n: &Name) -> String { n.to_ascii() }\n' > "$fixture/crates/minvmd/src/net/dns_pins/fake/inner.rs"
+    out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
+    [ "$out" = 'crates/minvmd/src/net/dns_pins.rs:25: name.to_ascii()' ] \
+        && ok "test-only files, functions and attributed items are not read" || bad "test-only readings: '$out'"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1551,6 +1761,7 @@ all_cases=(
     networking_imports_no_box_running_part
     nested_inline_modules_are_not_parts
     box_name_messages_have_one_definition
+    allowed_name_rule_has_one_definition
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")

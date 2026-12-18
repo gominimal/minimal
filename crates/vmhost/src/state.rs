@@ -1,7 +1,7 @@
 //! Persistent daemon state in the VM's state directory ([`paths::host_dir`], or its per-name
 //! subdirectory for a named VM).
 //!
-//! - `minvmd.toml`: serialised [`State`], written atomically (tmp sibling, fsync, rename).
+//! - `minvmd.toml`: serialised [`State`], replaced whole on each write.
 //! - `lifecycle.lock`: advisory lock guarding concurrent transitions.
 //! - `minvmd.lock`: the alive lock, held by the supervisor and inherited by its `__krun-vmm` child
 //!   (see [`AliveLock`]). A free lock proves that no daemon and no VM is alive, whatever
@@ -9,7 +9,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Command,
@@ -255,23 +255,19 @@ impl StateDir {
     }
 }
 
-/// Serialise `value` to TOML and write it to `target` atomically: to a `.toml.tmp` sibling, fsync,
-/// then rename over the target. [`StateDir::write_state`] and the VM's resource configuration
-/// both write through it.
+/// Serialise `value` to TOML and replace `target` with it whole, at mode 0644, so a reader or a
+/// crash sees the old file or the new one. [`StateDir::write_state`] and the VM's resource
+/// configuration both write through it.
 ///
 /// # Errors
 ///
-/// Returns an error when `value` does not serialise to TOML or when a file operation fails.
+/// Returns an error when `value` does not serialise to TOML, or one that names `target` when the
+/// file cannot be replaced.
 pub fn atomic_write_toml<T: Serialize>(target: &Path, value: &T) -> io::Result<()> {
-    let tmp = target.with_extension("toml.tmp");
     let serialised =
         toml::to_string(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(serialised.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, target)
+    paths::replace::replace_file(target, serialised.as_bytes(), 0o644)?;
+    Ok(())
 }
 
 /// Whether some process holds an exclusive advisory lock on `path`.
@@ -511,16 +507,18 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_uses_tmp_then_renames() {
+    fn atomic_write_leaves_no_staging_file() {
         let tmp = temp_dir();
         let sd = make_state_dir(&tmp);
         sd.write_state(&State::stopped()).expect("write");
 
-        let tmp_path = sd.state_path().with_extension("toml.tmp");
-        assert!(
-            !tmp_path.exists(),
-            "tmp file should not exist after atomic rename"
-        );
+        let dir = sd.state_path().parent().expect("a state dir").to_path_buf();
+        let staged: Vec<_> = std::fs::read_dir(&dir)
+            .expect("the state dir reads")
+            .map(|entry| entry.expect("the entry reads").file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(staged.is_empty(), "{staged:?}");
         assert!(sd.state_path().exists(), "minvmd.toml should exist");
     }
 

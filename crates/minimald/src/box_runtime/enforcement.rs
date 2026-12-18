@@ -175,9 +175,14 @@ pub(crate) async fn re_read_classifier_fact(
         // An unplaced native daemon places no box and so refuses none, so its unreadable probe is
         // re-spelled as its placement. The placement is read once, before the probe.
         let unplaced = !guest && crate::net::classifier::daemon_unplaced(&root);
-        let decision = crate::net::classifier::decide(&root, mountinfo.as_deref(), guest, || {
-            classifier_reading(&root, guest)
-        })
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        let decision = crate::net::classifier::decide(
+            &root,
+            mountinfo.as_deref(),
+            guest,
+            &resolv_conf,
+            || classifier_reading(&root, guest),
+        )
         .over_daemon_placement(guest, unplaced);
         set_host_ip_enforcement_fact(&decision);
         (mountinfo, decision)
@@ -240,6 +245,12 @@ pub async fn read_fact_and_watch_placement(
     read: impl FnOnce(),
 ) -> Option<tokio::task::JoinHandle<()>> {
     let at_reading = if in_guest { None } else { own_cgroup() };
+    // A guest table records no DNS servers, so comparing it with the guest's resolv.conf says nothing.
+    // A native table records the host's DNS servers, so it is compared with the host's resolv.conf.
+    if !in_guest {
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        crate::net::classifier::log_installed_rules(&root, &resolv_conf);
+    }
     read();
     let at_reading = at_reading?;
     *FACT_CGROUP.lock().await = Some(at_reading);
@@ -1789,6 +1800,191 @@ mod namespace_tests {
         assert!(
             !host_address_namespaces().by_box.contains_key(&id),
             "no record"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rules_version_tests {
+    use super::refused_unenforced_host_address_box;
+    use crate::net::classifier::{
+        Cause, Decision, InstalledRules, Reading, advisory_text, decide_over, installed_rules,
+    };
+    use boxes::NetworkMode;
+    use sandbox::config::Verdict;
+
+    /// A stand-in cgroup2 mount with the tree's two subtrees delegated, and its mount table line.
+    fn delegated_tree() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let scratch = tempfile::tempdir().expect("a temp dir standing in for the cgroup2 mount");
+        let mountpoint = scratch.path().join("cgroup");
+        let root = mountpoint.join("minimald.slice");
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            let subtree = root
+                .join(sandbox::classifier::BOXES_DIR)
+                .join(verdict.dir_name());
+            std::fs::create_dir_all(&subtree).expect("the step makes the subtree");
+            for file in ["cgroup.procs", "cgroup.threads", "cgroup.subtree_control"] {
+                std::fs::write(subtree.join(file), "").expect("the step delegates the subtree");
+            }
+        }
+        let mountinfo = format!(
+            "35 30 0:26 / {} rw,relatime shared:2 - cgroup2 cgroup2 rw,nsdelegate\n",
+            mountpoint.display()
+        );
+        (scratch, root, mountinfo)
+    }
+
+    fn launch_refusal(
+        decision: &crate::net::classifier::Decision,
+        verdict: Verdict,
+        placed: bool,
+    ) -> Option<String> {
+        refused_unenforced_host_address_box(
+            false,
+            NetworkMode::HostNet,
+            verdict,
+            placed,
+            Some(decision),
+        )
+    }
+
+    #[test]
+    fn host_address_box_starts_where_host_cannot_decide() {
+        let (_scratch, root, mountinfo) = delegated_tree();
+
+        // No table: the host cannot decide per box, and a host-address box of
+        // either verdict starts unplaced, as it did before the table existed.
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Absent);
+        let undecided = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || panic!("a host without the table runs no probe"),
+            || unreachable!("a native host lists no table"),
+        );
+        assert_eq!(undecided.cause(), Some(Cause::StepNotInstalled));
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&undecided, verdict, false),
+                None,
+                "a host that cannot decide per box starts the {verdict:?} box"
+            );
+        }
+
+        // A table installed before the rules carried a version: it still
+        // decides per box, and every box starts as it did over it.
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        assert_eq!(
+            installed_rules(&root, ""),
+            InstalledRules::OutOfDate { recorded: None }
+        );
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        assert!(
+            older.can_decide_per_box(),
+            "an older table decides per box: {older:?}"
+        );
+        assert_eq!(older.cause(), Some(Cause::RulesOutOfDate));
+        for verdict in [Verdict::Deny, Verdict::Allow] {
+            assert_eq!(
+                launch_refusal(&older, verdict, true),
+                None,
+                "an older table starts the placed {verdict:?} box"
+            );
+        }
+
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Current);
+    }
+
+    #[test]
+    fn older_table_is_named_at_box_create() {
+        let _fact_window = crate::box_runtime::PROBE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ClearFact;
+        impl Drop for ClearFact {
+            fn drop(&mut self) {
+                crate::net::clear_host_ip_enforcement_fact();
+            }
+        }
+        let _clear = ClearFact;
+        let (_scratch, root, mountinfo) = delegated_tree();
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            "",
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        crate::net::set_host_ip_enforcement_fact(&older);
+        let fact = crate::net::host_ip_enforcement_fact();
+
+        // The create reply's advisory is built from the fact's cause, and the box still starts
+        // decided per box.
+        assert_eq!(fact.cause, Some(Cause::RulesOutOfDate));
+        assert!(fact.can_decide_per_box());
+        assert_eq!(
+            super::displayed_host_ip_enforcement(
+                false,
+                NetworkMode::HostNet,
+                Verdict::Allow,
+                &fact,
+                None,
+            ),
+            Some(minimald_rpc::HostIpEnforcement::PerBox)
+        );
+        let cause = fact.cause.expect("the fact carries the cause");
+        assert_eq!(
+            cause.install_command().as_deref(),
+            Some("min finalize-install")
+        );
+        let allow = boxes::EgressPolicy {
+            allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
+            ..boxes::EgressPolicy::deny_all()
+        };
+        assert_eq!(
+            advisory_text(cause, &allow),
+            "note: the box network rules on this machine are out of date, so this box can still \
+             reach link-local addresses, such as 169.254.169.254, and 100.64.0.0/10.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(
+            advisory_text(cause, &boxes::EgressPolicy::deny_all()),
+            "note: the box network rules on this machine are out of date.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(launch_refusal(&older, Verdict::Deny, true), None);
+
+        // A table at the current version whose recorded DNS servers no longer match is named
+        // the same way, with its own reason.
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        let moved = Decision::decided()
+            .over_installed_rules(&installed_rules(&root, "nameserver 169.254.169.253\n"));
+        assert!(moved.can_decide_per_box());
+        assert_eq!(moved.cause(), Some(Cause::DnsServersChanged));
+        assert!(
+            advisory_text(Cause::DnsServersChanged, &allow)
+                .contains("Update them: min finalize-install"),
         );
     }
 }

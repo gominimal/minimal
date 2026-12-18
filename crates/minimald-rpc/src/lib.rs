@@ -9,6 +9,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub mod exec;
+pub mod lines;
 pub mod taskenv;
 pub mod trace;
 

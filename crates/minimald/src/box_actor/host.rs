@@ -975,6 +975,11 @@ impl BoxActor {
     /// `phase` cannot say that: an attach and a teardown hook launch are both `Attached`. The
     /// launch-scoped decisions downstream, such as the unenforced-placement advisory, use the flag
     /// to tell a session start from a hook run.
+    ///
+    /// `run_follows` says a task run launched the host and takes the
+    /// entrypoint's streams once the launch returns. The host is told so
+    /// before the program's release, so the release never shortens the hold
+    /// of the output for that run.
     #[expect(
         clippy::too_many_arguments,
         reason = "three call sites, each naming every argument it means"
@@ -988,6 +993,7 @@ impl BoxActor {
         progress: Option<ChannelProgress>,
         phase: LaunchPhase,
         for_hooks: bool,
+        run_follows: bool,
     ) -> Result<(Option<Channel<Msg>>, LaunchedHost), AttachError> {
         // A stop that ended the box's processes but could not set its record to `stopped` leaves
         // the record saying running, so no launch starts new processes before the retried stop. The
@@ -1305,10 +1311,27 @@ impl BoxActor {
         // start. A command on the terminal that an attach starts is released
         // by that attach, once its binding is in place
         // (`Self::release_held_program`).
+        //
+        // A task run that launched the host takes the entrypoint's streams
+        // after this returns and the box's record writes are done. The host
+        // hears that before the release: the mailbox is in order, so the
+        // release can never start a shorter hold first, however late this
+        // actor or the host loop runs on a loaded machine.
+        if run_follows {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a host that is gone answers the run's take as gone"
+            )]
+            let _ = host.hold_output_for_run().await;
+        }
         if releases_at_attach {
             self.program_held_for_attach = true;
         } else {
             let _ = host.release_program().await;
+        }
+        #[cfg(test)]
+        if let Some(delay) = super::after_release_seam::delay_for(self.record.id()) {
+            tokio::time::sleep(delay).await;
         }
         Ok((channel, (host, task)))
     }
@@ -1686,6 +1709,7 @@ impl BoxActor {
                 None,
                 LaunchPhase::Attached,
                 false,
+                entrypoint_run,
             )
             .await;
         let (_, launched) = match launched {
@@ -1700,14 +1724,8 @@ impl BoxActor {
 
         let host = launched.0.clone();
         // The run takes the entrypoint's streams once this returns, after
-        // the record writes below: the host holds its output until then.
-        if entrypoint_run {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a host that is gone answers the run's take as gone"
-            )]
-            let _ = host.hold_output_for_run().await;
-        }
+        // the record writes below. The launch told the host so before it
+        // released the program, so the host holds the output until then.
         let BoxInner::Active { host: slot, .. } = &mut self.inner else {
             unreachable!("ensure_host returns early on a Draft session");
         };
@@ -1715,6 +1733,10 @@ impl BoxActor {
         // A command is about to run in this sandbox, so a later attach must not replace it.
         self.host_origin = HostOrigin::Exec;
         self.publish_host();
+        #[cfg(test)]
+        if let Some(delay) = super::run_record_seam::delay_for(self.record.id()) {
+            tokio::time::sleep(delay).await;
+        }
         // A new host started the box's entrypoint. An ended box is refused above, so no resume
         // reaches this launch.
         self.record_started("exec").await;
@@ -1800,6 +1822,7 @@ impl BoxActor {
                 box_runtime::AttachEnv::default(),
                 None,
                 LaunchPhase::Attached,
+                false,
                 false,
             )
             .await?;
@@ -1996,6 +2019,7 @@ impl BoxActor {
                 Some(progress),
                 LaunchPhase::Attached,
                 false,
+                false,
             )
             .await?;
         let channel = channel.expect("progress hands back the channel it was given");
@@ -2189,6 +2213,7 @@ impl BoxActor {
                 phase,
                 // A hook run, not a session start.
                 true,
+                false,
             )
             .await
             .map_err(|e| {

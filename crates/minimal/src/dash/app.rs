@@ -87,6 +87,9 @@ pub struct CreateForm {
     pub entry_idx: usize,
     /// The path `entries` was read for, or `None` before the first read.
     pub entries_for: Option<String>,
+    /// The network mode of each of `entries`, as `min box start <entry>` gives it with no
+    /// `--network`.
+    pub entry_networks: Vec<NetworkMode>,
     pub net_idx: usize,
     pub field: CreateField,
 }
@@ -111,6 +114,7 @@ impl CreateForm {
             entries: Err(ENTRIES_READING.to_string()),
             entry_idx: 0,
             entries_for: None,
+            entry_networks: Vec::new(),
             net_idx: 0,
             field: CreateField::Name,
         }
@@ -147,16 +151,38 @@ impl CreateForm {
             true => self.entry().map(str::to_string),
             false => None,
         };
-        (self.entries, self.entry_idx) = match choices {
-            Ok((names, picked)) => {
+        let shown = self.entry_with_network();
+        (self.entries, self.entry_networks, self.entry_idx) = match choices {
+            Ok((choices, picked)) => {
+                let (names, networks): (Vec<String>, Vec<NetworkMode>) =
+                    choices.into_iter().unzip();
                 let idx = kept
                     .and_then(|kept| names.iter().position(|name| *name == kept))
                     .unwrap_or(picked);
-                (Ok(names), idx)
+                (Ok(names), networks, idx)
             }
-            Err(reason) => (Err(reason), 0),
+            Err(reason) => (Err(reason), Vec::new(), 0),
         };
         self.entries_for = Some(path.to_string());
+        // A re-read that keeps the same entry with the same mode keeps the mode the person picked.
+        if self.entry_with_network() != shown {
+            self.select_entry_network();
+        }
+    }
+
+    fn entry_with_network(&self) -> Option<(String, NetworkMode)> {
+        let network = *self.entry_networks.get(self.entry_idx)?;
+        Some((self.entry()?.to_string(), network))
+    }
+
+    /// Sets the network field to the picked entry's own mode.
+    fn select_entry_network(&mut self) {
+        let Some(network) = self.entry_networks.get(self.entry_idx) else {
+            return;
+        };
+        if let Some(idx) = NETWORK_MODES.iter().position(|mode| mode == network) {
+            self.net_idx = idx;
+        }
     }
 
     #[must_use]
@@ -177,6 +203,7 @@ impl CreateForm {
             true => (self.entry_idx + 1) % count,
             false => (self.entry_idx + count - 1) % count,
         };
+        self.select_entry_network();
     }
 
     fn input_mut(&mut self) -> Option<&mut String> {
@@ -190,11 +217,11 @@ impl CreateForm {
 
 const ENTRIES_READING: &str = "reading the session entries";
 
-pub type EntryChoices = Result<(Vec<String>, usize), String>;
+pub type EntryChoices = Result<(Vec<(String, NetworkMode)>, usize), String>;
 
-/// The session entries of the project at `dir`, as `min session start` counts them, and the index
-/// of the one a start with no entry picks. [`crate::sole_startable_entry`] comes first and is that
-/// pick when it exists.
+/// The session entries of the project at `dir`, as `min session start` counts them, each with its
+/// own network mode, and the index of the one a start with no entry picks.
+/// [`crate::sole_startable_entry`] comes first and is that pick when it exists.
 fn session_entry_choices(dir: &camino::Utf8Path) -> EntryChoices {
     // An empty path would read the minimal.toml of the dashboard's own
     // working directory, which the form does not show.
@@ -219,14 +246,26 @@ fn session_entry_choices(dir: &camino::Utf8Path) -> EntryChoices {
     if names.is_empty() {
         return Err(format!("the minimal.toml of {dir} declares no session"));
     }
-    if sole.is_some() {
-        return Ok((names, 0));
-    }
-    let picked = crate::pick_session_start_entry(&entries, None)
-        .ok()
-        .and_then(|entry| names.iter().position(|name| *name == entry.name))
-        .unwrap_or(0);
-    Ok((names, picked))
+    let picked = match sole {
+        Some(_) => 0,
+        None => crate::pick_session_start_entry(&entries, None)
+            .ok()
+            .and_then(|entry| names.iter().position(|name| *name == entry.name))
+            .unwrap_or(0),
+    };
+    let choices = names
+        .into_iter()
+        .map(|name| {
+            // An entry whose network settings a start refuses shows the default mode here, and the
+            // create gives the start's refusal.
+            let network = rpc::entry_network_mode(dir, &name).unwrap_or_else(|error| {
+                tracing::debug!(entry = %name, error = %format!("{error:#}"), "the create form shows the default network mode");
+                crate::cli::default_network_mode().into()
+            });
+            (name, network)
+        })
+        .collect();
+    Ok((choices, picked))
 }
 
 pub const NETWORK_MODES: &[NetworkMode] =
@@ -280,7 +319,7 @@ pub enum UploadAnswer {
     Cancel,
 }
 
-enum CreateOutcome {
+pub(crate) enum CreateOutcome {
     Created(rpc::Activated, Vec<String>),
     Cancelled,
 }
@@ -1208,7 +1247,7 @@ fn create_loadout_selection(
     entry: &str,
     loadouts: crate::loadouts::LoadoutSelection,
 ) -> anyhow::Result<(crate::loadouts::LoadoutSelection, Vec<String>)> {
-    let (mode, diagnostics) = crate::session_loadout_mode_and_diagnostics(root, Some(entry), &[])?;
+    let (mode, diagnostics) = crate::box_loadout_mode_and_diagnostics(root, Some(entry), &[])?;
     Ok((
         crate::loadouts::gate_selection(loadouts, mode),
         diagnostics.lines().to_vec(),
@@ -1221,6 +1260,116 @@ struct PreparedCreate {
     picked: rpc::PickedEntry,
     /// Hints and warnings of the project `minimal.toml`, each once, for the status line.
     diagnostics: Vec<String>,
+}
+
+/// What the dashboard's create form asks for.
+pub(crate) struct CreateRequest {
+    pub(crate) sock: PathBuf,
+    pub(crate) name: Option<String>,
+    pub(crate) path: String,
+    pub(crate) entry: String,
+    pub(crate) network: NetworkMode,
+}
+
+/// Creates the box the form asks for. The whole create takes its settings from one reading of the
+/// project's minimal.toml, as `min box create` does. An undeclared non-VCS root asks for its
+/// upload on `tx`.
+pub(crate) async fn create_from_form(
+    request: CreateRequest,
+    global: crate::GlobalArgs,
+    client_config: boxes::client::config::Config,
+    user_policy: boxes::core::policy::UserPolicy,
+    loadouts: crate::loadouts::LoadoutSelection,
+    tx: tokio::sync::mpsc::Sender<Msg>,
+) -> anyhow::Result<CreateOutcome> {
+    let CreateRequest {
+        sock,
+        name,
+        path,
+        entry,
+        network,
+    } = request;
+    crate::with_one_project_reading(Box::pin(async {
+        let canonical = std::fs::canonicalize(&path)
+            .with_context(|| format!("cannot resolve project path '{path}'"))?;
+        let utf8 = camino::Utf8PathBuf::from_path_buf(canonical)
+            .map_err(|_| anyhow::anyhow!("project path is not valid UTF-8"))?;
+        let abs = paths::HostAbsPath::try_new(utf8).context("invalid project path")?;
+        // All of this is blocking filesystem work (config and policy
+        // reads, loadout resolution, hook staging, the resolve walk). Run
+        // it off the async worker: a stalled mount must not stall the
+        // runtime.
+        let (upload_root, _) = rpc::resolve_project_off_worker(abs.as_utf8_path()).await?;
+        let PreparedCreate {
+            inputs,
+            decision,
+            picked,
+            diagnostics,
+        } = {
+            let global_blocking = global.clone();
+            let root = upload_root.clone();
+            crate::spawn_blocking_in_one_project_reading(move || {
+                prepare_create(
+                    &client_config,
+                    &global_blocking,
+                    &root,
+                    entry,
+                    loadouts,
+                    user_policy,
+                )
+            })
+            .await
+            .context("preparing the session create")??
+        };
+        // The undeclared non-VCS root gets the CLI's confirm through the
+        // TUI before the session is created: a form pre-filled with the
+        // home directory must not stream it on three Enters.
+        let decision = if decision == crate::UploadDecision::Confirm {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let _ = tx
+                .send(Msg::CreateUploadConfirm {
+                    token: next_confirm_token(),
+                    root: upload_root.to_string(),
+                    reply: reply_tx,
+                })
+                .await;
+            match reply_rx.await.unwrap_or(UploadAnswer::Cancel) {
+                UploadAnswer::Upload => crate::UploadDecision::Upload,
+                // Declined, not the headless skip, which is what the CLI
+                // refuses over dropped hooks.
+                UploadAnswer::Decline => crate::UploadDecision::Declined,
+                // Nothing reaches the daemon, so no empty box is left.
+                UploadAnswer::Cancel => {
+                    return Ok(CreateOutcome::Cancelled);
+                }
+            }
+        } else {
+            decision
+        };
+        // A `$HOME` skip that would drop the project's
+        // lifecycle hooks refuses here, before the
+        // create and its row registration, rather than
+        // tearing a created box back down.
+        crate::refuse_dropped_hooks_before_create(
+            decision,
+            &upload_root,
+            picked.name.as_deref(),
+            crate::DASH_DROPPED_HOOKS_REMEDY,
+        )?;
+        rpc::activate(
+            &sock,
+            name,
+            abs,
+            upload_root,
+            network,
+            decision,
+            inputs,
+            picked,
+        )
+        .await
+        .map(|activated| CreateOutcome::Created(activated, diagnostics))
+    }))
+    .await
 }
 
 /// Prints nothing, because the TUI owns the terminal. The loads' hints and warnings come back in
@@ -1238,6 +1387,7 @@ fn prepare_create(
         client_config,
         global,
         root,
+        Some(&entry),
         loadouts.clone(),
         crate::loadouts::HookPrep::Enforce,
         Some(user_policy),
@@ -1457,90 +1607,20 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
                             name.as_deref().unwrap_or("session")
                         ));
                         tokio::spawn(async move {
-                            let result = async {
-                                let canonical =
-                                    std::fs::canonicalize(&path).with_context(|| {
-                                        format!("cannot resolve project path '{path}'")
-                                    })?;
-                                let utf8 = camino::Utf8PathBuf::from_path_buf(canonical).map_err(
-                                    |_| anyhow::anyhow!("project path is not valid UTF-8"),
-                                )?;
-                                let abs = paths::HostAbsPath::try_new(utf8)
-                                    .context("invalid project path")?;
-                                // All of this is blocking filesystem work (config and policy
-                                // reads, loadout resolution, hook staging, the resolve walk). Run
-                                // it off the async worker: a stalled mount must not stall the
-                                // runtime.
-                                let (upload_root, _) =
-                                    rpc::resolve_project_off_worker(abs.as_utf8_path()).await?;
-                                let PreparedCreate {
-                                    inputs,
-                                    decision,
-                                    picked,
-                                    diagnostics,
-                                } = {
-                                    let global_blocking = global.clone();
-                                    let root = upload_root.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        prepare_create(
-                                            &client_config,
-                                            &global_blocking,
-                                            &root,
-                                            entry,
-                                            loadouts,
-                                            user_policy,
-                                        )
-                                    })
-                                    .await
-                                    .context("preparing the session create")??
-                                };
-                                // The undeclared non-VCS root gets the CLI's confirm through the
-                                // TUI before the session is created: a form pre-filled with the
-                                // home directory must not stream it on three Enters.
-                                let decision = if decision == crate::UploadDecision::Confirm {
-                                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                                    let _ = tx
-                                        .send(Msg::CreateUploadConfirm {
-                                            token: next_confirm_token(),
-                                            root: upload_root.to_string(),
-                                            reply: reply_tx,
-                                        })
-                                        .await;
-                                    match reply_rx.await.unwrap_or(UploadAnswer::Cancel) {
-                                        UploadAnswer::Upload => crate::UploadDecision::Upload,
-                                        // Declined, not the headless skip, which is what the CLI
-                                        // refuses over dropped hooks.
-                                        UploadAnswer::Decline => crate::UploadDecision::Declined,
-                                        // Nothing reaches the daemon, so no empty box is left.
-                                        UploadAnswer::Cancel => {
-                                            return Ok(CreateOutcome::Cancelled);
-                                        }
-                                    }
-                                } else {
-                                    decision
-                                };
-                                // A `$HOME` skip that would drop the project's
-                                // lifecycle hooks refuses here, before the
-                                // create and its row registration, rather than
-                                // tearing a created box back down.
-                                crate::refuse_dropped_hooks_before_create(
-                                    decision,
-                                    &upload_root,
-                                    crate::DASH_DROPPED_HOOKS_REMEDY,
-                                )?;
-                                rpc::activate(
-                                    &sock,
+                            let result = create_from_form(
+                                CreateRequest {
+                                    sock,
                                     name,
-                                    abs,
-                                    upload_root,
+                                    path,
+                                    entry,
                                     network,
-                                    decision,
-                                    inputs,
-                                    picked,
-                                )
-                                .await
-                                .map(|activated| CreateOutcome::Created(activated, diagnostics))
-                            }
+                                },
+                                global,
+                                client_config,
+                                user_policy,
+                                loadouts,
+                                tx.clone(),
+                            )
                             .await;
                             let msg = match result {
                                 Ok(CreateOutcome::Created(
@@ -2427,14 +2507,21 @@ mod tests {
         update(&mut model, key(KeyCode::Enter)); // name -> path
         update(&mut model, key(KeyCode::Enter)); // path -> entry
         update(&mut model, key(KeyCode::Enter)); // entry -> network
+        let Some(Action::Create(form)) = &model.action else {
+            panic!("the create form closed");
+        };
+        let own = rpc::entry_network_mode(
+            camino::Utf8Path::new(form.path.trim()),
+            form.entry().expect("an entry is picked"),
+        )
+        .unwrap();
         let effects = update(&mut model, key(KeyCode::Enter)); // submit
-        assert!(effects.iter().any(|e| matches!(
-            e,
-            Effect::Create {
-                network: NetworkMode::HostNet,
-                ..
-            }
-        )));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Create { network, .. } if *network == own)),
+            "{effects:?}"
+        );
         assert!(model.action.is_none());
     }
 
@@ -2484,6 +2571,81 @@ mod tests {
         let form = read_form(&path);
         assert_eq!(form.entries, Ok(vec!["default".to_string()]));
         assert_eq!(form.entry(), Some("default"));
+    }
+
+    /// The form opens with the picked entry's own network mode, follows the entry the person
+    /// picks, and keeps a mode the person picked when the entries are read again.
+    #[test]
+    fn dashboard_form_opens_with_the_entrys_network_mode() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(mfile::MFILE_NAME),
+            "[sessions.default.network]\nmode = \"own_ip\"\n\n\
+             [sessions.dev.network]\nmode = \"none\"\n\n[sessions.web]\n",
+        )
+        .unwrap();
+        let path = project.path().display().to_string();
+        let form = read_form(&path);
+        assert_eq!(form.entry(), Some("default"));
+        assert_eq!(NETWORK_MODES[form.net_idx], NetworkMode::OwnIp);
+
+        let mut model = two_hosts();
+        model.action = Some(Action::Create(CreateForm {
+            field: CreateField::Entry,
+            ..form
+        }));
+        let network_of = |model: &Model, name: &str| {
+            let Some(Action::Create(form)) = &model.action else {
+                panic!("the create form closed");
+            };
+            assert_eq!(form.entry(), Some(name));
+            NETWORK_MODES[form.net_idx]
+        };
+        let mut seen = HashMap::new();
+        for _ in 0..3 {
+            update(&mut model, key(KeyCode::Right));
+            let Some(Action::Create(form)) = &model.action else {
+                panic!("the create form closed");
+            };
+            let name = form.entry().unwrap().to_string();
+            seen.insert(name.clone(), network_of(&model, &name));
+        }
+        assert_eq!(seen.get("default"), Some(&NetworkMode::OwnIp));
+        assert_eq!(seen.get("dev"), Some(&NetworkMode::NoNet));
+        assert_eq!(
+            seen.get("web"),
+            Some(&crate::cli::default_network_mode().into())
+        );
+
+        while network_of_current(&model) != NetworkMode::NoNet {
+            update(&mut model, key(KeyCode::Right));
+        }
+        update(&mut model, key(KeyCode::Tab)); // entry -> network
+        update(&mut model, key(KeyCode::Right));
+        assert_eq!(network_of(&model, "dev"), NetworkMode::HostNet);
+        update(&mut model, key(KeyCode::BackTab)); // network -> entry
+        let reads = update(&mut model, key(KeyCode::Tab)); // entry -> network
+        let reads: Vec<Effect> = reads
+            .into_iter()
+            .chain(std::iter::once(Effect::ReadEntries(path.clone())))
+            .collect();
+        run_reads(&mut model, reads);
+        assert_eq!(network_of(&model, "dev"), NetworkMode::HostNet);
+        let effects = update(&mut model, key(KeyCode::Enter));
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::Create { entry, network: NetworkMode::HostNet, .. } if entry == "dev"
+            )),
+            "{effects:?}"
+        );
+    }
+
+    fn network_of_current(model: &Model) -> NetworkMode {
+        let Some(Action::Create(form)) = &model.action else {
+            panic!("the create form closed");
+        };
+        NETWORK_MODES[form.net_idx]
     }
 
     #[test]
