@@ -35059,8 +35059,7 @@ async fn project_and_box_from_0_8_open_in_0_9() {
         assert!(
             rows.iter().any(|row| {
                 let cells: Vec<&str> = row.split_whitespace().collect();
-                cells.get(1..3) == Some(&[name, "stopped"][..])
-                    && row.contains(&project_cell)
+                cells.get(1..3) == Some(&[name, "stopped"][..]) && row.contains(&project_cell)
             }),
             "the 0.8 box record: {name} is not listed as a stopped session of proj:\n{text}"
         );
