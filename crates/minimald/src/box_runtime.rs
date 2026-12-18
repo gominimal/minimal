@@ -1249,6 +1249,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // Opened before the launch so the first byte the entrypoint writes has a log. A box in the
         // store whose log cannot be opened does not start, because its log would not be complete.
         let output_log = BoxOutputLog::open(box_id, &paths)?;
+        // The bindings write `detached` through this path, not through the
+        // box store: the host sits below the box's actor and holds no
+        // handle to the actor or the store. The event reads only the
+        // record's id and parent, which no write changes, and the store
+        // replaces `record.json` by a rename, so the read sees a whole
+        // record.
         let box_dir = boxes::store::BoxDir::for_tree(&paths.working);
         // Kept for `write_connection_env`, which rewrites the per-attach env into the session's
         // home on every reattach.
