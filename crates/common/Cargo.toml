@@ -51,8 +51,11 @@ ot.workspace = true
 
 codespan-reporting.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix.workspace = true
 
 [dev-dependencies]
 serde_json_lenient.workspace = true

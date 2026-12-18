@@ -232,9 +232,9 @@ impl Compression {
 /// `strip_prefix` from entry paths.
 ///
 /// When this returns `Ok`, the extracted files are on stable storage, so a caller may publish
-/// `dest_dir` with a rename and a crash can at worst leave it unpublished. The data is synced once
-/// for the whole archive rather than once per file: a per-file `fsync` made extraction time grow
-/// with the number of files (minutes for a kernel source tree) and stall under concurrent I/O.
+/// `dest_dir` with a rename and a crash can at worst leave it unpublished. Where the platform
+/// allows, the archive is synced with one flush rather than one per file, because the cost of a
+/// per-file `fsync` grows with the number of files and with other I/O on the filesystem.
 pub fn extract_compressed_tar<R: Read>(
     reader: R,
     compression: Compression,
@@ -319,7 +319,7 @@ fn extract_tar_impl<R: Read>(
     strip_prefix: Option<&String>,
 ) -> Result<(), ArchiveError> {
     let mut archive = tar::Archive::new(reader);
-    let mut sync = ExtractSync::default();
+    let mut sync = ExtractSync::new(dest_dir)?;
 
     // Every archive goes through this loop, with or without a prefix to strip, because
     // `Archive::unpack` writes link targets verbatim and the input is untrusted either way.
@@ -386,7 +386,7 @@ fn extract_tar_impl<R: Read>(
             let link_src = dest_dir.join(&rel_src);
             let link_dst = dest_dir.join(&safe_path);
             match std::fs::hard_link(&link_src, &link_dst) {
-                Ok(()) => sync.link_written(link_dst),
+                Ok(()) => sync.name_written(link_dst),
                 Err(e) => {
                     // The target is often not extracted yet or absent from the archive. Like an
                     // escaping link, this is skipped instead of aborting.
@@ -406,9 +406,10 @@ fn extract_tar_impl<R: Read>(
         // symlinks reach it.
         let out_path = dest_dir.join(&safe_path);
         #[expect(clippy::disallowed_methods)]
-        if let tar::Unpacked::File(f) = entry.unpack(&out_path)? {
-            sync.file_written(f, out_path)?;
-        };
+        match entry.unpack(&out_path)? {
+            tar::Unpacked::File(f) => sync.file_written(f, out_path)?,
+            _ => sync.name_written(out_path),
+        }
     }
 
     sync.finish(dest_dir)?;
@@ -417,30 +418,51 @@ fn extract_tar_impl<R: Read>(
 
 /// Makes an extraction durable with one flush for the whole archive instead of one per file.
 ///
-/// - Linux: nothing per file, then one `syncfs(2)` of the filesystem holding the destination.
-///   That writes back the file data and the new directory entries in one journal commit.
-///   `syncfs` flushes the whole filesystem, so an extraction may also wait on other processes'
-///   writeback. That is still far cheaper than a journal commit per file: an 86k-file source tree
-///   took 124 s with per-file `fsync` and 5.9 s with one `syncfs`, and 30 concurrent builds
-///   sharing one filesystem finished in 176 s instead of 256 s. A filesystem that does not
-///   implement `syncfs` (some FUSE and network mounts) gets per-file `fsync` instead, plus the
-///   directories holding the files.
-/// - macOS: `File::sync_all` is `F_FULLFSYNC`, which also flushes the drive's write cache, once
-///   per file. Each file gets a plain `fsync(2)` (data handed to the drive) and the last one gets
-///   `F_FULLFSYNC`, whose cache flush covers the writes before it.
-/// - Elsewhere: `sync_all` per file, as before.
-#[derive(Default)]
+/// - Linux: nothing per file, then one `syncfs(2)` of the filesystem holding the destination,
+///   which writes back the file data and the new directory entries. `syncfs` flushes the whole
+///   filesystem, so an extraction may also wait on other processes' writeback. On a filesystem
+///   that does not implement `syncfs` (some FUSE and network mounts), every extracted name and
+///   the directories holding them are synced one by one instead.
+/// - macOS: `File::sync_all` is `F_FULLFSYNC`, which also flushes the drive's write cache. Each
+///   file gets a plain `fsync(2)` (data handed to the drive) and the last one gets `F_FULLFSYNC`,
+///   whose cache flush covers the writes before it.
+/// - Elsewhere: `sync_all` per file.
 struct ExtractSync {
+    /// `dest_dir`, opened before the first entry is written. Linux tracks write-back errors per
+    /// filesystem and samples that state when a descriptor is opened; `syncfs` on this descriptor
+    /// reports an error recorded since then even if another process's `syncfs` has already
+    /// reported it. A descriptor opened after the writes could miss it.
+    #[cfg(target_os = "linux")]
+    dest: std::fs::File,
+    /// Every extracted name, for the per-file fallback when `syncfs` is unsupported. Paths rather
+    /// than open files, so a large archive does not run out of file descriptors.
+    #[cfg(target_os = "linux")]
+    written: Vec<PathBuf>,
     /// The last file written, kept open for the final cache flush.
     #[cfg(target_os = "macos")]
     last: Option<std::fs::File>,
-    /// Every file written, by path, for the per-file fallback when `syncfs` is unsupported. Paths
-    /// rather than open files, so a large archive does not run out of file descriptors.
-    #[cfg(target_os = "linux")]
-    written: Vec<PathBuf>,
 }
 
 impl ExtractSync {
+    #[cfg(target_os = "linux")]
+    fn new(dest_dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dest_dir)?;
+        Ok(Self {
+            dest: std::fs::File::open(dest_dir)?,
+            written: Vec::new(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn new(_dest_dir: &Path) -> std::io::Result<Self> {
+        Ok(Self { last: None })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn new(_dest_dir: &Path) -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
     #[cfg(target_os = "linux")]
     fn file_written(&mut self, _f: std::fs::File, path: PathBuf) -> std::io::Result<()> {
         self.written.push(path);
@@ -449,11 +471,7 @@ impl ExtractSync {
 
     #[cfg(target_os = "macos")]
     fn file_written(&mut self, f: std::fs::File, _path: PathBuf) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `fsync(2)` on an fd `f` owns and keeps open for the call.
-        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        nix::unistd::fsync(&f)?;
         self.last = Some(f);
         Ok(())
     }
@@ -463,52 +481,47 @@ impl ExtractSync {
         f.sync_all()
     }
 
-    /// Records a hard link. If a later entry replaces the name it links to, the link is the only
-    /// name left for the original inode, so the per-file fallback must sync it by this path.
+    /// Records an extracted name that is not a newly written file: a directory, a symlink, or a
+    /// hard link. The per-file fallback syncs the directory holding it, and a hard link may be the
+    /// only name left for its inode once a later entry replaces the name it linked to.
     #[cfg(target_os = "linux")]
-    fn link_written(&mut self, path: PathBuf) {
+    fn name_written(&mut self, path: PathBuf) {
         self.written.push(path);
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn link_written(&mut self, _path: PathBuf) {}
+    fn name_written(&mut self, _path: PathBuf) {}
 
     #[cfg(target_os = "linux")]
     fn finish(self, dest_dir: &Path) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let dir = std::fs::File::open(dest_dir)?;
-        // SAFETY: `syncfs(2)` on an fd `dir` owns and keeps open for the call. It blocks until the
-        // filesystem's dirty data and metadata are written back, and reports a writeback error.
-        if unsafe { libc::syncfs(dir.as_raw_fd()) } == 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        // An unsupported operation is the filesystem's answer, not a failed write-back: sync each
-        // file as extraction did before `syncfs`. Any other error is a real write-back failure.
-        if !matches!(
-            err.raw_os_error(),
-            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-        ) {
-            return Err(err);
-        }
+        use nix::errno::Errno;
+        // On Linux 5.8 and later, `syncfs` blocks until the filesystem's dirty data and metadata
+        // are written back and reports any write-back error recorded since `self.dest` was opened.
+        // Older kernels write back but report no write-back error.
+        let err = match nix::unistd::syncfs(&self.dest) {
+            Ok(()) => return Ok(()),
+            // An unsupported operation is the filesystem's answer, not a failed write-back.
+            Err(e @ (Errno::ENOSYS | Errno::EINVAL | Errno::EOPNOTSUPP)) => e,
+            Err(e) => return Err(e.into()),
+        };
         tracing::debug!(
             dest = %dest_dir.display(),
             error = %err,
-            "syncfs unsupported here; syncing each extracted file instead"
+            "syncfs unsupported here; syncing each extracted name instead"
         );
-        let mut dirs = std::collections::BTreeSet::new();
-        dirs.insert(dest_dir.to_path_buf());
+        // Every extracted name and every directory from it up to `dest_dir`, so the directory
+        // entries are durable too. A name already in the set has its ancestors in it as well.
+        let mut paths = std::collections::BTreeSet::new();
+        paths.insert(dest_dir.to_path_buf());
         for path in &self.written {
-            sync_by_path(path)?;
-            // Every directory from the file up to `dest_dir`, so the new entries are durable too.
-            for ancestor in path.ancestors().skip(1) {
-                if !ancestor.starts_with(dest_dir) || !dirs.insert(ancestor.to_path_buf()) {
+            for p in path.ancestors() {
+                if !p.starts_with(dest_dir) || !paths.insert(p.to_path_buf()) {
                     break;
                 }
             }
         }
-        for d in dirs {
-            sync_by_path(&d)?;
+        for p in &paths {
+            sync_by_path(p)?;
         }
         Ok(())
     }
@@ -527,11 +540,11 @@ impl ExtractSync {
     }
 }
 
-/// Syncs the regular file or directory at `path` for the Linux per-file fallback. Extraction has
-/// already applied the archive's mode, which may deny the owner read (`0o000`, write-only,
-/// `0o300`). The entry was created by this extraction, so the owner may lend itself read for the
-/// sync and then restore the mode. A name that a later entry replaced with anything else (a
-/// symlink, say) is skipped.
+/// Syncs the regular file or directory at `path` for the Linux per-file fallback; any other kind
+/// of name (a symlink, say) is skipped. Extraction has already applied the archive's mode, which
+/// may deny the owner read (`0o000`, write-only, `0o300`). The entry was created by this
+/// extraction, so the owner may lend itself read to open it. The mode is restored on the open
+/// descriptor before the sync, so the sync also makes the restored mode durable.
 #[cfg(target_os = "linux")]
 fn sync_by_path(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -542,11 +555,19 @@ fn sync_by_path(path: &Path) -> std::io::Result<()> {
     match std::fs::File::open(path) {
         Ok(f) => f.sync_all(),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let mode = meta.permissions().mode() & 0o7777;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o400))?;
-            let synced = std::fs::File::open(path).and_then(|f| f.sync_all());
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-            synced
+            let mode = std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7777);
+            let mut lent = mode.clone();
+            lent.set_mode(mode.mode() | 0o400);
+            std::fs::set_permissions(path, lent)?;
+            let f = match std::fs::File::open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    std::fs::set_permissions(path, mode)?;
+                    return Err(e);
+                }
+            };
+            f.set_permissions(mode)?;
+            f.sync_all()
         }
         Err(e) => Err(e),
     }
