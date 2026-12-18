@@ -35001,3 +35001,86 @@ async fn an_edit_of_a_hook_during_a_dashboard_create_changes_no_hook_of_the_box(
     assert!(hooks.contains("30"), "{stored}");
     assert!(!hooks.contains("90"), "{stored}");
 }
+
+/// A project file and box records that release 0.8.0 wrote open in this release, and each
+/// spelling that 0.8.0 warned about is refused with the spelling to use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_and_box_from_0_8_open_in_0_9() {
+    let kept = include_str!("../../mfile/tests/v0_8/sessions.toml");
+    let mut doc: toml::Table = toml::from_str(kept).expect("the 0.8 project file parses");
+    let legacy = mfile::legacy::canonicalize(&mut doc, "0.9.0")
+        .expect("the 0.8 project file: 0.9.0 refused it");
+    assert!(
+        legacy.is_empty(),
+        "the 0.8 project file: 0.9.0 found old spellings {legacy:?}"
+    );
+    let project = tempfile::tempdir().expect("a temp project dir");
+    std::fs::write(project.path().join("minimal.toml"), kept).expect("minimal.toml writes");
+    mfile::File::from_dir_quiet(project.path())
+        .unwrap_or_else(|refusal| panic!("the 0.8 project file: {}", refusal.error()));
+
+    let fixture: serde_json_lenient::Value = serde_json_lenient::from_str(include_str!(
+        "../../minimald/src/box_manager/testdata/records_0_8.json"
+    ))
+    .expect("the 0.8 box records fixture");
+    let state = tempfile::tempdir().expect("a temp daemon state dir");
+    for (rel, text) in fixture["files"].as_object().expect("the fixture's files") {
+        let path = state.path().join("sessions").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text.as_str().expect("a record's text")).unwrap();
+    }
+    let minimal_dir = tempfile::tempdir().expect("a temp minimal state dir");
+    let (_server, global) = native_box_daemon(minimal_dir.path(), state).await;
+    let hosts = local_hosts(&global).expect("the local hosts");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    typed_list_on_hosts(boxes::SESSION_BOX_TYPE, hosts, None, &mut out, &mut err)
+        .await
+        .expect("the 0.8 box record: the session list failed");
+    assert!(
+        err.is_empty(),
+        "the 0.8 box record: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let text = String::from_utf8(out).unwrap();
+    let rows: Vec<&str> = table_lines(&text).skip(1).collect();
+    for name in ["webapp", "notes"] {
+        assert!(
+            rows.iter().any(|row| {
+                let cells: Vec<&str> = row.split_whitespace().collect();
+                cells.get(1..3) == Some(&[name, "stopped"][..])
+                    && row.contains("session  default  proj (/home/alice/proj)")
+            }),
+            "the 0.8 box record: {name} is not listed as a stopped session of proj:\n{text}"
+        );
+    }
+
+    let err = mfile::legacy::canonicalize(
+        &mut toml::from_str("[session]\npackages = [\"git\"]\n").unwrap(),
+        "0.9.0",
+    )
+    .expect_err("the old spelling: 0.9.0 accepted `[session]`");
+    assert!(
+        err.to_string()
+            .contains("Rename `[session]` to `[defaults.session]`"),
+        "the old spelling: {err}"
+    );
+    let packages = ["ripgrep".to_owned()];
+    assert_eq!(
+        cmd::add_session_flag_at(&packages, "0.9.0"),
+        Err("min add --session is now --box. Run min add --box ripgrep".to_owned()),
+        "the old spelling: min add --session"
+    );
+    let err = clap::Command::new("min")
+        .arg(
+            clap::Arg::new("provider")
+                .long("provider")
+                .value_parser(crate::cli::provider_value_parser_at("0.9.0")),
+        )
+        .try_get_matches_from(["min", "--provider", "local-minimald"])
+        .expect_err("the old spelling: 0.9.0 accepted --provider local-minimald");
+    assert!(
+        err.to_string()
+            .contains("local-minimald is now called local. Use --provider local."),
+        "the old spelling: {err}"
+    );
+}
