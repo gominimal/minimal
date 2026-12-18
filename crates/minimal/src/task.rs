@@ -350,7 +350,8 @@ enum NoRunCommand {
     Steps,
     /// The task's `exec` names no program.
     Empty,
-    /// The task's strings do not evaluate.
+    /// The task's strings do not evaluate, or the entry's `args` need a
+    /// value that a start does not pass.
     Evaluation(String),
     /// The task's `env_vars` sets a name its arguments set too.
     ArgVar(String),
@@ -566,10 +567,11 @@ pub(crate) fn run_command(
     resolve_run_command(verb, task, declared, args, false)
 }
 
-/// The command the box of a start's entry `entry` runs on its terminal:
-/// its run command resolved as [`run_command`] resolves a
-/// task's with no arguments. A start passes its entry no arguments, and the
-/// entry's `args` are not read, so no usage refusal names a command.
+/// The command the box of the entry `entry` runs as its first process,
+/// as the create's spec builder resolves it for any box: its run command
+/// with `args` applied, as [`run_command`] resolves a task's. A run
+/// resolves its command with [`run_command`] first, so its refusals name
+/// the command that was typed. This one's are worded for a start.
 ///
 /// # Errors
 ///
@@ -578,8 +580,9 @@ pub(crate) fn run_command(
 pub(crate) fn entry_run_command(
     entry: &str,
     declared: &mfile::Task,
+    args: &[String],
 ) -> Result<mctx::RunCommand, anyhow::Error> {
-    resolve_run_command("min session start", entry, declared, &[], true)
+    resolve_run_command("min session start", entry, declared, args, true)
 }
 
 fn resolve_run_command(
@@ -596,6 +599,14 @@ fn resolve_run_command(
         entry,
     };
     mctx::task_run_command(declared, verb, task, args).map_err(|error| match error {
+        // The usage text names a command that takes the arguments, and no
+        // command passes arguments to an entry with a terminal.
+        mctx::RunCommandError::Usage { .. } if entry => refused(NoRunCommand::Evaluation(
+            "it declares `args` with no `default`, and a start passes no arguments. Set a \
+             `default` for each of them in minimal.toml"
+                .to_string(),
+        ))
+        .into(),
         mctx::RunCommandError::Usage { plain, ansi } => TaskArgsRefused { plain, ansi }.into(),
         mctx::RunCommandError::Steps => refused(NoRunCommand::Steps).into(),
         mctx::RunCommandError::NoCommand => refused(NoRunCommand::Empty).into(),
@@ -691,20 +702,16 @@ pub(crate) struct RunEntry {
 
 impl RunEntry {
     /// The create of this run's box: the
-    /// run's flags on the activation's, with no attach, and the run that
-    /// the box ends with by running `command`. `task_env` holds the
-    /// variables the run stages for that command, `policy` is the user
-    /// policy they were gated by, and `proxy` the host's proxy facts.
+    /// run's flags on the activation's, and the arguments typed after the
+    /// entry's name. `policy` is the user policy the run gated its
+    /// command's variables by, and `proxy` the host's proxy facts.
     pub(crate) fn activation(
         &self,
-        command: mctx::RunCommand,
-        task_env: &minimald_rpc::taskenv::TaskEnv,
         policy: boxes::core::policy::UserPolicy,
         proxy: crate::ProxyHost,
     ) -> crate::BoxCreate {
         let mut args = crate::ActivateArgs::unflagged();
         args.name.clone_from(&self.box_name);
-        args.attach = false;
         let overrides = &self.overrides;
         args.network = overrides.network;
         args.ingress.clone_from(&overrides.ingress);
@@ -721,15 +728,16 @@ impl RunEntry {
             options: crate::ActivationOptions {
                 offer_scaffold: false,
                 entry: Some(self.entry.clone()),
+                // The settings `refuse_run_entry_verb` lets a run have.
+                entry_io: Some(crate::SpecIo {
+                    pty_enabled: false,
+                    lifetime: mfile::spec::Lifetime::UntilComplete,
+                }),
                 box_name: self.box_name.clone(),
                 quic443: other.quic443,
                 vpn_network_names: other.vpn_network_names.clone(),
+                entry_args: self.args.clone(),
             },
-            run: Some(crate::EntrypointRun {
-                staged_vars: task_env.set.keys().chain(&task_env.drop).cloned().collect(),
-                command,
-                verb: self.verb.command(),
-            }),
             user_policy: Some(policy),
             proxy_host: proxy,
         }
@@ -905,7 +913,7 @@ pub(crate) fn declared_task(
         bail!(untrimmed_task_message(task));
     }
     crate::human_errors::note_project_dir(dir.as_std_path());
-    let file = match mfile::File::from_dir_recursive(dir.as_std_path()) {
+    let file = match crate::project_file(dir) {
         Ok(f) => f,
         Err(mfile::Error::NotFound) => {
             return Err(ProjectFileNotFound {
@@ -942,18 +950,6 @@ pub(crate) fn declared_task(
         }),
     }
     .into())
-}
-
-/// The names of the `env_vars` that an echo `task` declares in its own
-/// table, and none for any other task. An echo task reads no variable
-/// ([`resolve_task_env`]), so the run keeps these names out of the box's
-/// composition: the compose would gate each one, and would fail the run
-/// over an inherited variable that this shell does not set.
-pub(crate) fn echo_unused_vars(task: &mfile::Task) -> impl Iterator<Item = String> + '_ {
-    task.action
-        .as_echo()
-        .into_iter()
-        .flat_map(|_| task.vars.keys().cloned())
 }
 
 /// Resolve a task's declared `env_vars` against the invoking shell, so the
@@ -1535,6 +1531,10 @@ pub(crate) async fn run_entry_with(
     args: RunEntry,
     proxy: crate::ProxyHost,
 ) -> Result<boxes::SessionId, anyhow::Error> {
+    if !crate::in_one_project_reading() {
+        return crate::with_one_project_reading(Box::pin(run_entry_with(global, args, proxy)))
+            .await;
+    }
     // A network flag typed after the task's first argument would reach the
     // task and leave the box's network unset, so the run refuses it.
     let typed = std::env::args_os()
@@ -1564,7 +1564,7 @@ pub(crate) async fn run_entry_with(
     // creates anything. A lifetime other than `until_complete` from any
     // layer of the entry's expansion is one of them. A broken file is left
     // to `declared_task`, which names it.
-    match mfile::File::from_dir_recursive(utf8_path.as_std_path()) {
+    match crate::project_file(&utf8_path) {
         Ok(file) => {
             // The load prints nothing. Its deprecation hints and
             // unknown-field warnings print here, on stderr, each once.
@@ -1633,10 +1633,9 @@ pub(crate) async fn run_entry_with(
     let command = run_command(args.verb.command(), &args.entry, &declared, &args.args)?;
     join_run_command_env(args.verb.command(), &args.entry, &command, &mut task_env)?;
 
-    let mut create = args.activation(command, &task_env, amended_policy, proxy);
-    if let Some(run) = create.run.as_mut() {
-        run.staged_vars.extend(echo_unused_vars(&declared));
-    }
+    // The box is created as every box the command line starts is created.
+    // Its spec has no terminal and ends with its command.
+    let create = args.activation(amended_policy, proxy);
     // A variable the box sets for its proxy or git credential
     // helper is refused here, before any create or approval.
     let vars = crate::run_box_connection_vars(global, &create, &utf8_path)?;
@@ -2175,18 +2174,12 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
-            "[tasks.check]\nexec = [\"true\"]\n",
+            "[tasks.check]\nexec = [\"make\", \"check\", \"--path\", \"prod\"]\n",
         )
         .unwrap();
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
-        let command = mctx::RunCommand {
-            argv: ["/bin/make", "check", "--path", "prod"]
-                .map(String::from)
-                .to_vec(),
-            env: Default::default(),
-        };
-        let spec = crate::plain_run_box_spec(root, "check", &command).expect("the run has a spec");
-        assert!(!spec.pty_enabled, "a run's command runs on pipes");
+        let spec = crate::plain_entry_box_spec(root, "check", &[]).expect("the box has a spec");
+        assert!(!spec.pty_enabled, "a task's command runs on pipes");
         assert_eq!(
             spec.entrypoint,
             mfile::spec::Entrypoint::Exec(
@@ -3104,18 +3097,18 @@ mod tests {
         .expect_err("an egress flag on a none box is refused");
     }
 
-    /// A more specific `mode` spelled `no-net` clears the `ingress` of an
-    /// earlier layer as `none` does, so that ingress does not refuse the
-    /// run. An `ingress` with no such mode still does.
+    /// A more specific `mode = "none"` clears the `ingress` of an earlier
+    /// layer, so that ingress does not refuse the run. An `ingress` with no
+    /// such mode still refuses.
     #[test]
-    fn task_legacy_no_net_mode_clears_inherited_ingress() {
+    fn task_none_mode_clears_inherited_ingress() {
         let (_dir, project) = project_with(
             "[defaults.network]\nmode = \"own_ip\"\ningress = [{ port = 8080 }]\n\n\
-             [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"no-net\"\n\n\
+             [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"none\"\n\n\
              [tasks.online]\nexec = 'true'\n",
         );
         let offline = box_network(&project, "offline", None, &crate::EgressArgs::default())
-            .expect("no-net clears the inherited ingress");
+            .expect("none clears the inherited ingress");
         assert_eq!(offline.mode, boxes::NetworkMode::NoNet);
         assert_eq!(offline.policy.ingress, None);
         let online = box_network(&project, "online", None, &crate::EgressArgs::default())
@@ -3159,18 +3152,16 @@ mod tests {
         assert_eq!(net.mode, boxes::NetworkMode::HostNet);
         assert_eq!(net.mode_layer, None);
 
-        // A legacy spelling in `[defaults.task]` reads as the current mode,
-        // with its hint.
+        // A mode in `[defaults.task]` names that table as its layer.
         let (_dir, defaults) = project_with(
-            "[defaults.task.network]\nmode = \"own-ip\"\n\n[tasks.lint]\nexec = 'true'\n",
+            "[defaults.task.network]\nmode = \"own_ip\"\n\n[tasks.lint]\nexec = 'true'\n",
         );
         let net = box_network(&defaults, "lint", None, &crate::EgressArgs::default()).unwrap();
         assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
         assert_eq!(net.mode_layer.as_deref(), Some("[defaults.task]"));
-        assert_eq!(net.hints.len(), 1, "{:?}", net.hints);
 
-        // On a host that runs boxes in a VM, a run with no written name
-        // refuses the file's own_ip, and names its own command.
+        // On a host that runs boxes in a VM, a box with no terminal and no
+        // written name refuses the file's own_ip.
         let refusal = run_network(
             &project,
             "coder",
@@ -3225,8 +3216,7 @@ mod tests {
                 net.mode,
                 net.policy,
             );
-            let declared = declared_task(&project, "check", true).expect("the entry is a task");
-            let expanded = crate::session_box_expansion(
+            let expanded = crate::box_entry_expansion(
                 &project,
                 Some("check"),
                 true,
@@ -3239,19 +3229,14 @@ mod tests {
                 Some(&["make".to_owned()][..]),
                 "{verb:?}: the type's packages are the box's"
             );
-            crate::stamp_session_spec_with(
+            crate::stamp_box_spec_with(
                 &mut request,
                 &project,
                 Some("check"),
                 None,
                 None,
                 &crate::SelectedLoadouts::default(),
-                Some(&crate::EntrypointRun {
-                    command: run_command(verb.command(), "check", &declared, &[])
-                        .expect("the task resolves"),
-                    staged_vars: std::collections::BTreeSet::new(),
-                    verb: verb.command(),
-                }),
+                &[],
             )
             .expect("the spec encodes");
             let stored: mfile::spec::BoxSpec =
@@ -3289,7 +3274,7 @@ mod tests {
         let (_dir, project) = project_with("[boxes.build]\ntype = \"task\"\nexec = \"make\"\n");
         declared_task(&project, "build", true).expect("a [boxes] task entry is a task");
         assert!(
-            crate::session_box_expansion(
+            crate::box_entry_expansion(
                 &project,
                 Some("build"),
                 true,
@@ -3306,7 +3291,6 @@ mod tests {
             "[tasks.p]\nargs.word = \"string\"\nargs.phrase = \"string\"\n\
              exec = [\"printf\", \"[%s]\\n\", \"%{word}\", \"%{phrase}\"]\n",
         );
-        let declared = declared_task(&project, "p", true).expect("the entry is a task");
         let args = ["--word", "a\tb\r\n", "--phrase", " b  c "].map(str::to_string);
         let net = box_network(&project, "p", None, &crate::EgressArgs::default())
             .expect("the task's network resolves");
@@ -3316,19 +3300,14 @@ mod tests {
             net.mode,
             net.policy,
         );
-        crate::stamp_session_spec_with(
+        crate::stamp_box_spec_with(
             &mut request,
             &project,
             Some("p"),
             None,
             None,
             &crate::SelectedLoadouts::default(),
-            Some(&crate::EntrypointRun {
-                command: run_command("min task run", "p", &declared, &args)
-                    .expect("the task resolves"),
-                staged_vars: std::collections::BTreeSet::new(),
-                verb: "min task run",
-            }),
+            &args,
         )
         .expect("the spec encodes");
         let spec = request.spec.expect("a spec");
@@ -3337,60 +3316,6 @@ mod tests {
             serde_json_lenient::json!(["/bin/printf", "[%s]\n", "a\tb\r\n", " b  c "]),
             "{spec}"
         );
-    }
-
-    // The create checks the lifetime of the spec it sends, not only the
-    // one the run read first.
-    #[test]
-    fn a_run_refuses_the_lifetime_of_the_spec_it_sends() {
-        let (dir, project) = project_with("[tasks.p]\nexec = \"true\"\n");
-        let declared = declared_task(&project, "p", true).expect("the entry is a task");
-        let stamp = |declared: mfile::Task| {
-            let net = box_network(&project, "p", None, &crate::EgressArgs::default())
-                .expect("the task's network resolves");
-            let mut request = minimald_rpc::CreateSessionRequest::new(
-                String::new(),
-                paths::HostAbsPath::try_new(project.clone()).unwrap(),
-                net.mode,
-                net.policy,
-            );
-            let stamped = crate::stamp_session_spec_with(
-                &mut request,
-                &project,
-                Some("p"),
-                None,
-                None,
-                &crate::SelectedLoadouts::default(),
-                Some(&crate::EntrypointRun {
-                    command: run_command("min task run", "p", &declared, &[])
-                        .expect("the task resolves"),
-                    staged_vars: std::collections::BTreeSet::new(),
-                    verb: "min task run",
-                }),
-            );
-            (stamped, request.spec)
-        };
-        let (stamped, spec) = stamp(declared.clone());
-        stamped.expect("an until_complete task passes");
-        assert!(spec.is_some());
-        std::fs::write(
-            dir.path().join(mfile::MFILE_NAME),
-            "[tasks.p]\nexec = \"true\"\nlifetime = \"until_stopped\"\n",
-        )
-        .unwrap();
-        let (stamped, spec) = stamp(declared);
-        let error = stamped.expect_err("the changed lifetime is refused");
-        let refused = error
-            .downcast_ref::<RunLifetimeRefused>()
-            .expect("a lifetime refusal");
-        assert_eq!(RunLifetimeRefused::EXIT_CODE, 2);
-        assert_eq!(
-            refused.to_string(),
-            "Task p has lifetime \"until_stopped\", which [tasks.p] in minimal.toml sets. \
-             min task run runs a task only with lifetime \"until_complete\", which ends the \
-             box when the task's command ends. Set lifetime = \"until_complete\" in [tasks.p]."
-        );
-        assert!(spec.is_none(), "nothing is sent");
     }
 
     #[test]
@@ -3616,10 +3541,8 @@ mod tests {
         );
         assert_eq!(request.config.network, boxes::NetworkMode::OwnIp);
         assert_eq!(request.config.policy.egress.as_ref(), Some(&expected));
-        let declared = declared_task(&project, "build", true).unwrap();
-        let command = run_command("min task run", "build", &declared, &[]).unwrap();
         let spec =
-            crate::run_box_spec(&request, &project, "build", &command).expect("the run has a spec");
+            crate::entry_box_spec(&request, &project, "build", &[]).expect("the run has a spec");
         assert_eq!(spec.network.mode, boxes::NetworkMode::OwnIp);
         assert_eq!(spec.network.policy.egress, Some(expected));
 
@@ -3713,7 +3636,7 @@ mod tests {
             "[defaults.session.network]\nquic443 = \"block\"\n\n\
              [tasks.build]\nexec = 'true'\n\n\
              [tasks.build.network]\nmode = \"own_ip\"\n\
-             egress_allow_dns = [\"build.example\"]\n\n\
+             egress = { allow_dns_hosts = [\"build.example\"] }\n\n\
              [tasks.lint]\nexec = 'true'\n",
         );
         let net = box_network(&applied, "build", None, &crate::EgressArgs::default())

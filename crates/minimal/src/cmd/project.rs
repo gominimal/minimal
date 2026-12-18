@@ -96,8 +96,8 @@ pub(crate) fn resolve_upload_root_quiet(
 fn resolve_upload_root_and_diagnostics(
     dir: &camino::Utf8Path,
 ) -> Result<(camino::Utf8PathBuf, crate::FileDiagnostics), anyhow::Error> {
-    match mfile::File::from_dir_recursive_quiet(dir.as_std_path()) {
-        Ok(f) => {
+    match crate::project_file_quiet(dir) {
+        Ok(Some(f)) => {
             let diagnostics = crate::FileDiagnostics::of(&f);
             let root = match f.repo_path() {
                 Some(root) => camino::Utf8PathBuf::from_path_buf(root.to_path_buf())
@@ -106,9 +106,7 @@ fn resolve_upload_root_and_diagnostics(
             };
             Ok((root, diagnostics))
         }
-        Err(refusal) if matches!(refusal.error(), mfile::Error::NotFound) => {
-            Ok((dir.to_path_buf(), crate::FileDiagnostics::default()))
-        }
+        Ok(None) => Ok((dir.to_path_buf(), crate::FileDiagnostics::default())),
         Err(refusal) => Err(crate::FileRefusal::wrap(
             anyhow::anyhow!(
                 "found a broken {name} while walking up from {dir}: {e}",
@@ -120,20 +118,15 @@ fn resolve_upload_root_and_diagnostics(
     }
 }
 
-/// Counts the lifecycle hooks declared in the project's `[session]` block
-/// at `root`. Zero when there is no mfile there, no `[session]` block, or
-/// the block declares none.
+/// Counts the lifecycle hooks that the project at `root` declares for the
+/// box of `entry` ([`crate::entry_project_hooks`]). Zero when there is no
+/// mfile there, or when the entry takes no hook from it.
 ///
 /// The hooks reach the daemon only inside the uploaded `minimal.toml`, so this is what a skipped
-/// upload would drop. A malformed file was already rejected by [`resolve_upload_root`], so a load
-/// error here maps to zero.
-pub(crate) fn project_lifecycle_hook_count(root: &camino::Utf8Path) -> usize {
-    // Quiet: `min dash` calls this too, and the load before it printed or
-    // returned any hint.
-    match mfile::File::from_dir_quiet(root.as_std_path()) {
-        Ok(file) => file.session.map_or(0, |s| s.lifecycle_hooks.len()),
-        Err(_) => 0,
-    }
+/// upload would drop. A malformed file was already rejected by [`resolve_upload_root`], and an
+/// entry that does not expand refuses the create, so an error here maps to zero.
+pub(crate) fn project_lifecycle_hook_count(root: &camino::Utf8Path, entry: Option<&str>) -> usize {
+    crate::entry_project_hooks(root, entry).map_or(0, |hooks| hooks.len())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,13 +197,14 @@ pub(crate) async fn run_workspace_upload(
     client: &mut client::Client,
     id: boxes::SessionId,
     root: &camino::Utf8Path,
+    entry: Option<&str>,
     decision: UploadDecision,
     ask: impl FnOnce() -> Result<bool, anyhow::Error>,
     progress: UploadProgress,
 ) -> Result<WorkspaceUpload, anyhow::Error> {
     match decision {
         UploadDecision::SkipEmptyOrHome => Ok(WorkspaceUpload::SkippedEmptyOrHome {
-            dropped_hooks: project_lifecycle_hook_count(root),
+            dropped_hooks: project_lifecycle_hook_count(root, entry),
         }),
         UploadDecision::SkipUndeclared => Ok(WorkspaceUpload::SkippedUndeclared),
         UploadDecision::Confirm => {
@@ -315,12 +309,13 @@ pub(crate) fn refuse_dropped_hooks(
 pub(crate) fn refuse_dropped_hooks_before_create(
     decision: UploadDecision,
     root: &camino::Utf8Path,
+    entry: Option<&str>,
     remedy: &str,
 ) -> Result<(), anyhow::Error> {
     if decision != UploadDecision::SkipEmptyOrHome {
         return Ok(());
     }
-    let dropped_hooks = project_lifecycle_hook_count(root);
+    let dropped_hooks = project_lifecycle_hook_count(root, entry);
     if dropped_hooks == 0 {
         return Ok(());
     }
@@ -328,7 +323,7 @@ pub(crate) fn refuse_dropped_hooks_before_create(
 }
 
 pub(crate) const CLI_DROPPED_HOOKS_REMEDY: &str =
-    "Pass `--no-hooks` to start without them deliberately";
+    "Pass `--no-hooks` to start the box without them deliberately";
 
 pub(crate) const DASH_DROPPED_HOOKS_REMEDY: &str =
     "Create the box from a terminal with `min session start --no-hooks` instead";
@@ -341,7 +336,7 @@ pub(crate) fn dropped_hooks_error(
     anyhow::anyhow!(
         "{root} is your home directory, so its file upload is being skipped \
          — but its {name} declares {dropped_hooks} lifecycle hook(s) that \
-         reach the session only through that upload. They would be silently \
+         reach the box only through that upload. They would be silently \
          dropped and never run. {remedy}.",
         name = mfile::MFILE_NAME,
     )
@@ -350,7 +345,6 @@ pub(crate) fn dropped_hooks_error(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DroppedHooksPolicy {
     Refuse,
-    Warn,
     /// The caller already disabled the hooks.
     Ignore,
 }
@@ -374,17 +368,8 @@ pub(crate) fn report_upload_outcome(
     }
     match outcome {
         WorkspaceUpload::Uploaded => Ok(()),
-        WorkspaceUpload::SkippedEmptyOrHome { dropped_hooks } => {
+        WorkspaceUpload::SkippedEmptyOrHome { .. } => {
             let _ = writeln!(err, "Starting with an empty box (nothing here to sync)");
-            if dropped_hooks > 0 && policy == DroppedHooksPolicy::Warn {
-                // Name the hooks so the warning does not read as a healthy start.
-                let _ = writeln!(
-                    err,
-                    "{dropped_hooks} lifecycle hook(s) declared in {} will not run: \
-                     the file upload is skipped.",
-                    root.join(mfile::MFILE_NAME)
-                );
-            }
             Ok(())
         }
         WorkspaceUpload::SkippedUndeclared => {
@@ -412,6 +397,7 @@ pub(crate) async fn cli_workspace_upload(
     id: boxes::SessionId,
     invoked_from: &camino::Utf8Path,
     root: &camino::Utf8Path,
+    entry: Option<&str>,
     decision: UploadDecision,
     policy: DroppedHooksPolicy,
 ) -> Result<(), anyhow::Error> {
@@ -424,6 +410,7 @@ pub(crate) async fn cli_workspace_upload(
         client,
         id,
         root,
+        entry,
         decision,
         || {
             confirm(
@@ -1218,6 +1205,45 @@ pub(crate) fn add_session_renamed_hint(packages: &[String]) -> String {
     )
 }
 
+/// The refusal of `min add --session` from the refusing release on. It names the `--box`
+/// command with the packages filled in.
+pub(crate) fn add_session_refusal(packages: &[String]) -> String {
+    format!(
+        "min add --session is now --box. Run min add --box {}",
+        packages.join(" ")
+    )
+}
+
+/// `min add --session` typed from the refusing release on. It is a usage error, so the run ends
+/// with exit 2 (`main.rs`), as `min add --session` inside a box does.
+#[derive(Debug)]
+pub struct AddSessionRefusal {
+    /// The refusal, with the `min add --box` command to run.
+    pub message: String,
+}
+
+impl AddSessionRefusal {
+    pub const EXIT_CODE: u8 = 2;
+}
+
+impl std::fmt::Display for AddSessionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AddSessionRefusal {}
+
+/// What a typed `min add --session` does at `release`: the hint line to print before the add
+/// inside the grace window, or the refusal from the refusing release on.
+pub(crate) fn add_session_flag_at(packages: &[String], release: &str) -> Result<String, String> {
+    if mfile::legacy::past_grace(release) {
+        Err(add_session_refusal(packages))
+    } else {
+        Ok(add_session_renamed_hint(packages))
+    }
+}
+
 /// The line `min add --box` prints on stderr after it writes the packages
 /// to `minimal.toml`. The host-side add does not install into a running
 /// box. Inside a box, the helper's `min add` with no flag adds to the box
@@ -1245,7 +1271,15 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     if args.kind.in_box && typed_add_session_flag(&typed, &args.packages) {
-        eprintln!("{}", add_session_renamed_hint(&args.packages));
+        match add_session_flag_at(&args.packages, mfile::legacy::this_release()) {
+            Ok(hint) => eprintln!("{hint}"),
+            Err(refusal) => {
+                tracing::info!(spelling = "--session", "refused the old min add flag");
+                return Err(mctx::Error::Other(anyhow::Error::new(AddSessionRefusal {
+                    message: refusal,
+                })));
+            }
+        }
     }
     let config = build_config(global)?;
     let mut ctx = match mctx::Context::new(config) {
@@ -2013,6 +2047,23 @@ mod add_tests {
             add_box_result(crate::human_output::Style::detect(true, |_| None), &added),
             "\x1b[32m✓\x1b[0m Added jq to new session boxes in /srv/ux-proj/minimal.toml"
         );
+    }
+
+    #[test]
+    fn add_session_flag_is_refused_from_0_9() {
+        let packages = ["ripgrep".to_owned(), "jq".to_owned()];
+        for release in ["0.9.0", "0.9.0-dev.1.gabc", "1.0.0"] {
+            assert_eq!(
+                add_session_flag_at(&packages, release),
+                Err("min add --session is now --box. Run min add --box ripgrep jq".to_owned())
+            );
+        }
+        for release in ["0.8.0", "0.8.4"] {
+            assert_eq!(
+                add_session_flag_at(&packages, release),
+                Ok(add_session_renamed_hint(&packages))
+            );
+        }
     }
 
     #[test]

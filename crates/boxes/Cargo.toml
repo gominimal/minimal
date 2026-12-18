@@ -8,8 +8,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+boxtypes.workspace = true
 client-config.workspace = true
-common.workspace = true
 globset.workspace = true
 camino.workspace = true
 nutype.workspace = true

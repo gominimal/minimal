@@ -280,7 +280,7 @@ pub enum UploadAnswer {
     Cancel,
 }
 
-enum CreateOutcome {
+pub(crate) enum CreateOutcome {
     Created(rpc::Activated, Vec<String>),
     Cancelled,
 }
@@ -1208,7 +1208,7 @@ fn create_loadout_selection(
     entry: &str,
     loadouts: crate::loadouts::LoadoutSelection,
 ) -> anyhow::Result<(crate::loadouts::LoadoutSelection, Vec<String>)> {
-    let (mode, diagnostics) = crate::session_loadout_mode_and_diagnostics(root, Some(entry), &[])?;
+    let (mode, diagnostics) = crate::box_loadout_mode_and_diagnostics(root, Some(entry), &[])?;
     Ok((
         crate::loadouts::gate_selection(loadouts, mode),
         diagnostics.lines().to_vec(),
@@ -1221,6 +1221,116 @@ struct PreparedCreate {
     picked: rpc::PickedEntry,
     /// Hints and warnings of the project `minimal.toml`, each once, for the status line.
     diagnostics: Vec<String>,
+}
+
+/// What the dashboard's create form asks for.
+pub(crate) struct CreateRequest {
+    pub(crate) sock: PathBuf,
+    pub(crate) name: Option<String>,
+    pub(crate) path: String,
+    pub(crate) entry: String,
+    pub(crate) network: NetworkMode,
+}
+
+/// Creates the box the form asks for. The whole create takes its settings from one reading of the
+/// project's minimal.toml, as `min box create` does. An undeclared non-VCS root asks for its
+/// upload on `tx`.
+pub(crate) async fn create_from_form(
+    request: CreateRequest,
+    global: crate::GlobalArgs,
+    client_config: boxes::client::config::Config,
+    user_policy: boxes::core::policy::UserPolicy,
+    loadouts: crate::loadouts::LoadoutSelection,
+    tx: tokio::sync::mpsc::Sender<Msg>,
+) -> anyhow::Result<CreateOutcome> {
+    let CreateRequest {
+        sock,
+        name,
+        path,
+        entry,
+        network,
+    } = request;
+    crate::with_one_project_reading(Box::pin(async {
+        let canonical = std::fs::canonicalize(&path)
+            .with_context(|| format!("cannot resolve project path '{path}'"))?;
+        let utf8 = camino::Utf8PathBuf::from_path_buf(canonical)
+            .map_err(|_| anyhow::anyhow!("project path is not valid UTF-8"))?;
+        let abs = paths::HostAbsPath::try_new(utf8).context("invalid project path")?;
+        // All of this is blocking filesystem work (config and policy
+        // reads, loadout resolution, hook staging, the resolve walk). Run
+        // it off the async worker: a stalled mount must not stall the
+        // runtime.
+        let (upload_root, _) = rpc::resolve_project_off_worker(abs.as_utf8_path()).await?;
+        let PreparedCreate {
+            inputs,
+            decision,
+            picked,
+            diagnostics,
+        } = {
+            let global_blocking = global.clone();
+            let root = upload_root.clone();
+            crate::spawn_blocking_in_one_project_reading(move || {
+                prepare_create(
+                    &client_config,
+                    &global_blocking,
+                    &root,
+                    entry,
+                    loadouts,
+                    user_policy,
+                )
+            })
+            .await
+            .context("preparing the session create")??
+        };
+        // The undeclared non-VCS root gets the CLI's confirm through the
+        // TUI before the session is created: a form pre-filled with the
+        // home directory must not stream it on three Enters.
+        let decision = if decision == crate::UploadDecision::Confirm {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let _ = tx
+                .send(Msg::CreateUploadConfirm {
+                    token: next_confirm_token(),
+                    root: upload_root.to_string(),
+                    reply: reply_tx,
+                })
+                .await;
+            match reply_rx.await.unwrap_or(UploadAnswer::Cancel) {
+                UploadAnswer::Upload => crate::UploadDecision::Upload,
+                // Declined, not the headless skip, which is what the CLI
+                // refuses over dropped hooks.
+                UploadAnswer::Decline => crate::UploadDecision::Declined,
+                // Nothing reaches the daemon, so no empty box is left.
+                UploadAnswer::Cancel => {
+                    return Ok(CreateOutcome::Cancelled);
+                }
+            }
+        } else {
+            decision
+        };
+        // A `$HOME` skip that would drop the project's
+        // lifecycle hooks refuses here, before the
+        // create and its row registration, rather than
+        // tearing a created box back down.
+        crate::refuse_dropped_hooks_before_create(
+            decision,
+            &upload_root,
+            picked.name.as_deref(),
+            crate::DASH_DROPPED_HOOKS_REMEDY,
+        )?;
+        rpc::activate(
+            &sock,
+            name,
+            abs,
+            upload_root,
+            network,
+            decision,
+            inputs,
+            picked,
+        )
+        .await
+        .map(|activated| CreateOutcome::Created(activated, diagnostics))
+    }))
+    .await
 }
 
 /// Prints nothing, because the TUI owns the terminal. The loads' hints and warnings come back in
@@ -1238,6 +1348,7 @@ fn prepare_create(
         client_config,
         global,
         root,
+        Some(&entry),
         loadouts.clone(),
         crate::loadouts::HookPrep::Enforce,
         Some(user_policy),
@@ -1457,90 +1568,20 @@ pub async fn run(opts: DashOptions) -> Result<(), anyhow::Error> {
                             name.as_deref().unwrap_or("session")
                         ));
                         tokio::spawn(async move {
-                            let result = async {
-                                let canonical =
-                                    std::fs::canonicalize(&path).with_context(|| {
-                                        format!("cannot resolve project path '{path}'")
-                                    })?;
-                                let utf8 = camino::Utf8PathBuf::from_path_buf(canonical).map_err(
-                                    |_| anyhow::anyhow!("project path is not valid UTF-8"),
-                                )?;
-                                let abs = paths::HostAbsPath::try_new(utf8)
-                                    .context("invalid project path")?;
-                                // All of this is blocking filesystem work (config and policy
-                                // reads, loadout resolution, hook staging, the resolve walk). Run
-                                // it off the async worker: a stalled mount must not stall the
-                                // runtime.
-                                let (upload_root, _) =
-                                    rpc::resolve_project_off_worker(abs.as_utf8_path()).await?;
-                                let PreparedCreate {
-                                    inputs,
-                                    decision,
-                                    picked,
-                                    diagnostics,
-                                } = {
-                                    let global_blocking = global.clone();
-                                    let root = upload_root.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        prepare_create(
-                                            &client_config,
-                                            &global_blocking,
-                                            &root,
-                                            entry,
-                                            loadouts,
-                                            user_policy,
-                                        )
-                                    })
-                                    .await
-                                    .context("preparing the session create")??
-                                };
-                                // The undeclared non-VCS root gets the CLI's confirm through the
-                                // TUI before the session is created: a form pre-filled with the
-                                // home directory must not stream it on three Enters.
-                                let decision = if decision == crate::UploadDecision::Confirm {
-                                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                                    let _ = tx
-                                        .send(Msg::CreateUploadConfirm {
-                                            token: next_confirm_token(),
-                                            root: upload_root.to_string(),
-                                            reply: reply_tx,
-                                        })
-                                        .await;
-                                    match reply_rx.await.unwrap_or(UploadAnswer::Cancel) {
-                                        UploadAnswer::Upload => crate::UploadDecision::Upload,
-                                        // Declined, not the headless skip, which is what the CLI
-                                        // refuses over dropped hooks.
-                                        UploadAnswer::Decline => crate::UploadDecision::Declined,
-                                        // Nothing reaches the daemon, so no empty box is left.
-                                        UploadAnswer::Cancel => {
-                                            return Ok(CreateOutcome::Cancelled);
-                                        }
-                                    }
-                                } else {
-                                    decision
-                                };
-                                // A `$HOME` skip that would drop the project's
-                                // lifecycle hooks refuses here, before the
-                                // create and its row registration, rather than
-                                // tearing a created box back down.
-                                crate::refuse_dropped_hooks_before_create(
-                                    decision,
-                                    &upload_root,
-                                    crate::DASH_DROPPED_HOOKS_REMEDY,
-                                )?;
-                                rpc::activate(
-                                    &sock,
+                            let result = create_from_form(
+                                CreateRequest {
+                                    sock,
                                     name,
-                                    abs,
-                                    upload_root,
+                                    path,
+                                    entry,
                                     network,
-                                    decision,
-                                    inputs,
-                                    picked,
-                                )
-                                .await
-                                .map(|activated| CreateOutcome::Created(activated, diagnostics))
-                            }
+                                },
+                                global,
+                                client_config,
+                                user_policy,
+                                loadouts,
+                                tx.clone(),
+                            )
                             .await;
                             let msg = match result {
                                 Ok(CreateOutcome::Created(
