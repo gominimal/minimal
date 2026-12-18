@@ -175,9 +175,14 @@ pub(crate) async fn re_read_classifier_fact(
         // An unplaced native daemon places no box and so refuses none, so its unreadable probe is
         // re-spelled as its placement. The placement is read once, before the probe.
         let unplaced = !guest && crate::net::classifier::daemon_unplaced(&root);
-        let decision = crate::net::classifier::decide(&root, mountinfo.as_deref(), guest, || {
-            classifier_reading(&root, guest)
-        })
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        let decision = crate::net::classifier::decide(
+            &root,
+            mountinfo.as_deref(),
+            guest,
+            &resolv_conf,
+            || classifier_reading(&root, guest),
+        )
         .over_daemon_placement(guest, unplaced);
         set_host_ip_enforcement_fact(&decision);
         (mountinfo, decision)
@@ -242,7 +247,7 @@ pub async fn read_fact_and_watch_placement(
     let at_reading = if in_guest { None } else { own_cgroup() };
     // A guest table records no DNS servers, so comparing it with the guest's resolv.conf says nothing.
     if !in_guest {
-        crate::net::classifier::log_installed_rules(&root);
+        crate::net::classifier::log_installed_rules(&root, "");
     }
     read();
     let at_reading = at_reading?;
@@ -1552,7 +1557,6 @@ mod rules_version_tests {
     use super::refused_unenforced_host_address_box;
     use crate::net::classifier::{
         Cause, Decision, InstalledRules, Reading, advisory_text, decide_over, installed_rules,
-        installed_rules_over,
     };
     use boxes::NetworkMode;
     use sandbox::config::Verdict;
@@ -1598,11 +1602,12 @@ mod rules_version_tests {
 
         // No table: the host cannot decide per box, and a host-address box of
         // either verdict starts unplaced, as it did before the table existed.
-        assert_eq!(installed_rules(&root), InstalledRules::Absent);
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Absent);
         let undecided = decide_over(
             &root,
             Some(&mountinfo),
             false,
+            "",
             || panic!("a host without the table runs no probe"),
             || unreachable!("a native host lists no table"),
         );
@@ -1620,13 +1625,14 @@ mod rules_version_tests {
         std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
         std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
         assert_eq!(
-            installed_rules(&root),
+            installed_rules(&root, ""),
             InstalledRules::OutOfDate { recorded: None }
         );
         let older = decide_over(
             &root,
             Some(&mountinfo),
             false,
+            "",
             || Reading::Refused(Vec::new()),
             || unreachable!("a native host lists no table"),
         );
@@ -1648,7 +1654,7 @@ mod rules_version_tests {
             crate::net::classifier::RULES_VERSION
         )))
         .expect("the version record");
-        assert_eq!(installed_rules_over(&root, ""), InstalledRules::Current);
+        assert_eq!(installed_rules(&root, ""), InstalledRules::Current);
     }
 
     #[test]
@@ -1670,6 +1676,7 @@ mod rules_version_tests {
             &root,
             Some(&mountinfo),
             false,
+            "",
             || Reading::Refused(Vec::new()),
             || unreachable!("a native host lists no table"),
         );
@@ -1720,7 +1727,7 @@ mod rules_version_tests {
         )))
         .expect("the version record");
         let moved = Decision::decided()
-            .over_installed_rules(&installed_rules_over(&root, "nameserver 169.254.169.253\n"));
+            .over_installed_rules(&installed_rules(&root, "nameserver 169.254.169.253\n"));
         assert!(moved.can_decide_per_box());
         assert_eq!(moved.cause(), Some(Cause::DnsServersChanged));
         assert!(

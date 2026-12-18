@@ -1635,7 +1635,7 @@ async fn create_over_an_older_table_names_the_update() {
     *crate::box_manager::CREATE_CLASSIFIER_TREE_STANDIN
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some((root.clone(), mountinfo.clone()));
-    let decision = classifier::decide(&root, Some(&mountinfo), false, || {
+    let decision = classifier::decide(&root, Some(&mountinfo), false, "", || {
         classifier::Reading::Refused(Vec::new())
     });
     crate::box_runtime::set_host_ip_enforcement_fact(&decision);

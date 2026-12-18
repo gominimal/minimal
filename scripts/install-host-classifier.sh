@@ -942,14 +942,15 @@ install_quic443_helper() {
 # $BOX_NETWORK (100.64.0.0/16). A server anywhere else is never refused by
 # that chain, so it is left out, and the rendered table does not change
 # with it. A missing file, an IPv6 server and a malformed line print
-# nothing.
+# nothing. An octet with a leading zero is malformed, as the daemon and
+# `min finalize-install` parse an address.
 host_dns_servers() {
     [ -r "$RESOLV_CONF" ] || return 0
     awk '
         $1 == "nameserver" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
             n = split($2, octet, ".")
             ok = 1
-            for (i = 1; i <= n; i++) if (octet[i] + 0 > 255) ok = 0
+            for (i = 1; i <= n; i++) if (octet[i] + 0 > 255 || octet[i] ~ /^0[0-9]/) ok = 0
             a = octet[1] + 0
             b = octet[2] + 0
             refused = (a == 169 && b == 254) || (a == 100 && b > 64 && b < 128)
