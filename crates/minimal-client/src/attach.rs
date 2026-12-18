@@ -535,7 +535,7 @@ fn host_control_within(
     ),
     anyhow::Error,
 > {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
 
     use crate::box_registration::HostUnreachable;
     // Every failure short of a reply is the host unreached
@@ -554,16 +554,22 @@ fn host_control_within(
         .set_read_timeout(Some(timeout))
         .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|error| HostUnreachable::over(error, "bounding the control exchange"))?;
-    let mut line = serde_json_lenient::to_string(request).context("serializing the request")?;
-    line.push('\n');
+    let mut line = Vec::new();
+    minimald_rpc::lines::write_json_line(&mut line, request).context("serializing the request")?;
     stream
-        .write_all(line.as_bytes())
+        .write_all(&line)
         .map_err(|error| HostUnreachable::over(error, "writing the control request"))?;
     let mut reader = std::io::BufReader::new(stream);
-    let mut reply = String::new();
-    reader
-        .read_line(&mut reply)
-        .map_err(|error| HostUnreachable::over(error, "reading the control reply"))?;
+    let reply = match minimald_rpc::lines::read_line(
+        &mut reader,
+        minimald_rpc::lines::MAX_REPLY_LINE_BYTES,
+    ) {
+        Ok(reply) => reply.unwrap_or_default(),
+        Err(minimald_rpc::lines::LineError::Io(error)) => {
+            return Err(HostUnreachable::over(error, "reading the control reply"));
+        }
+        Err(error) => return Err(anyhow::Error::new(error).context("reading the control reply")),
+    };
     if reply.trim().is_empty() {
         return Err(HostUnreachable::error(
             "the VM host daemon closed its control socket without answering",
@@ -1005,13 +1011,13 @@ impl HostAsks {
     /// The next subscription line: a held one first, then the socket.
     /// `None` once the subscription ended.
     fn next_line(&mut self) -> Option<String> {
-        use std::io::BufRead as _;
         self.held.pop_front().or_else(|| {
-            let mut line = String::new();
-            match self.subscription.read_line(&mut line) {
-                Ok(0) | Err(_) => None,
-                Ok(_) => Some(line),
-            }
+            minimald_rpc::lines::read_line(
+                &mut self.subscription,
+                minimald_rpc::lines::MAX_REPLY_LINE_BYTES,
+            )
+            .ok()
+            .flatten()
         })
     }
 
@@ -1714,6 +1720,90 @@ mod tests {
             hosts_file.contains(r#"q\"uote"#) && hosts_file.contains(r"back\\slash"),
             "path must reach ssh escaped, got: {hosts_file}"
         );
+    }
+
+    /// The ask subscription's control exchange reads its reply through the shared line reader:
+    /// an early close is the host unreached, a cut or overlong reply is refused, and the line
+    /// after the reply stays for the subscription.
+    #[test]
+    fn ask_registration_reads_lines_through_the_shared_reader() {
+        use std::io::{BufRead as _, Write as _};
+
+        let reply = serde_json_lenient::to_string(&minimald_rpc::BoxControlReply::Error {
+            error: "first".to_string(),
+        })
+        .unwrap();
+        let whole = format!("{reply}\nsecond\n").into_bytes();
+        let overlong = vec![b'x'; minimald_rpc::lines::MAX_REPLY_LINE_BYTES + 1];
+        /// The words of the refusal and whether it is the host unreached.
+        type Refused = Option<(&'static str, bool)>;
+        let cases: [(&[u8], Refused); 4] = [
+            (
+                b"",
+                Some((
+                    "the VM host daemon closed its control socket without answering",
+                    true,
+                )),
+            ),
+            (
+                b"{\"Error\":",
+                Some((
+                    "the connection closed after 9 bytes of a line and before its newline",
+                    false,
+                )),
+            ),
+            (
+                &overlong,
+                Some(("the line passed 1048576 bytes without a newline", false)),
+            ),
+            (&whole, None),
+        ];
+        for (sent, refused) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            let sock = dir.path().join(VM_HOST_CONTROL_SOCK_FILE);
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let sent = sent.to_vec();
+            let daemon = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the client stops reading at the bound and may close first"
+                )]
+                let _ = (&stream).write_all(&sent);
+            });
+            let exchanged = host_control(
+                &sock,
+                &minimald_rpc::BoxControlRequest::ReadRow(minimald_rpc::ReadRowRequest {
+                    name: "dev".to_string(),
+                }),
+            );
+            daemon.join().unwrap();
+            match (exchanged, refused) {
+                (Err(error), Some((said, unreachable))) => {
+                    assert!(format!("{error:#}").contains(said), "{error:#}");
+                    assert_eq!(
+                        error
+                            .downcast_ref::<crate::box_registration::HostUnreachable>()
+                            .is_some(),
+                        unreachable,
+                        "{error:#}"
+                    );
+                }
+                (Ok((reply, mut reader)), None) => {
+                    assert!(
+                        matches!(reply, minimald_rpc::BoxControlReply::Error { error } if error == "first")
+                    );
+                    let next = minimald_rpc::lines::read_line(&mut reader, 64).unwrap();
+                    assert_eq!(next.as_deref(), Some("second"));
+                }
+                (Ok((reply, _)), Some(_)) => panic!("the exchange answered {reply:?}"),
+                (Err(error), None) => panic!("the exchange failed: {error:#}"),
+            }
+        }
     }
 
     #[test]
