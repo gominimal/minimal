@@ -1342,8 +1342,6 @@ fn gate_host_entries(
     ),
     anyhow::Error,
 > {
-    use boxes::core::decision::ItemDecision;
-    use boxes::core::hooks::HookResult;
     use mfile::task_attachment_policy as judge;
 
     let refused = |error: anyhow::Error| attachments_refused(under_vm(in_vm, error));
@@ -1355,11 +1353,18 @@ fn gate_host_entries(
     }
     let home = std::env::home_dir();
     let vars = judge::ProcessEnv::current();
+    let host = HostEntryJudge {
+        task_name,
+        outside: &outside,
+        policy_path,
+        project: project.as_std_path(),
+        home: home.as_deref(),
+        vars: &vars,
+    };
     // An allowed entry inside another one that is read-write is refused
     // before anything is reported, as a denial is.
     let report = |kept: &mfile::EnvAttachments, ignored: &[String]| {
-        judge::refuse_entries_inside_read_write(task_name, kept, home.as_deref())
-            .map_err(refused)?;
+        host.refuse_nested(kept).map_err(refused)?;
         for entry in ignored {
             eprintln!(
                 "task '{task_name}': your policy ignores the attachment `{entry}`; it is not \
@@ -1368,19 +1373,8 @@ fn gate_host_entries(
         }
         Ok::<_, anyhow::Error>(held_attachments(&outside, kept))
     };
-    let judged = |policy: &boxes::core::policy::UserPolicy| {
-        judge::judge_task_attachment_entries(
-            task_name,
-            &outside,
-            policy,
-            policy_path,
-            project.as_std_path(),
-            home.as_deref(),
-            &vars,
-        )
-    };
     if in_vm {
-        let first = judged(&user_policy).map_err(refused)?;
+        let first = host.entries(&user_policy).map_err(refused)?;
         let mounted = outside
             .dir
             .keys()
@@ -1395,39 +1389,155 @@ fn gate_host_entries(
         return Ok((report(&first.kept, &first.ignored)?, user_policy));
     }
     if global.no_input || !crate::can_prompt_interactively() {
-        let (kept, ignored) = judge::judge_task_attachments(
-            task_name,
-            &outside,
-            &user_policy,
-            policy_path,
-            project.as_std_path(),
-            home.as_deref(),
-            &vars,
-        )
-        .map_err(refused)?;
+        let (kept, ignored) = host.decided(&user_policy).map_err(refused)?;
         return Ok((report(&kept, &ignored)?, user_policy));
-    }
-    let first = judged(&user_policy).map_err(refused)?;
-    if first.undecided.is_empty() {
-        return Ok((report(&first.kept, &first.ignored)?, user_policy));
     }
     let source = boxes::core::source::Source::Project {
         path: paths::HostPath::try_new(project.to_owned()).context("Invalid project path")?,
     };
+    let (kept, ignored, after) = ask_host_entries(&host, &user_policy, |asked| {
+        let hooks = crate::prompt::InteractivePrompt::new(policy_path, user_policy.clone());
+        let answer = hooks.on_host_entry_unapproved(&source, asked);
+        (answer, hooks.into_final_policy())
+    })
+    .map_err(refused)?;
+    if after != user_policy {
+        // Print what was not saved, and fail for a write that failed.
+        crate::client_file::finish_after_attach(Ok(()))?;
+    }
+    Ok((report(&kept, &ignored)?, after))
+}
+
+/// What judging task `task_name`'s attachment entries outside `~/`
+/// (`outside`) against the user's `[patches]` policy reads.
+struct HostEntryJudge<'a> {
+    task_name: &'a str,
+    outside: &'a mfile::EnvAttachments,
+    policy_path: &'a std::path::Path,
+    project: &'a std::path::Path,
+    /// What `~/` expands to.
+    home: Option<&'a std::path::Path>,
+    vars: &'a mfile::task_attachment_policy::ProcessEnv,
+}
+
+impl HostEntryJudge<'_> {
+    /// Every entry as `policy` decides it, with the paths no rule decides.
+    fn entries(
+        &self,
+        policy: &boxes::core::policy::UserPolicy,
+    ) -> anyhow::Result<mfile::task_attachment_policy::TaskAttachmentJudgement> {
+        mfile::task_attachment_policy::judge_task_attachment_entries(
+            self.task_name,
+            self.outside,
+            policy,
+            self.policy_path,
+            self.project,
+            self.home,
+            self.vars,
+        )
+    }
+
+    /// The entries `policy` keeps and the declared form of each one it
+    /// ignores. An entry no rule decides is refused with the
+    /// `[patches] allow` lines that would approve it.
+    fn decided(
+        &self,
+        policy: &boxes::core::policy::UserPolicy,
+    ) -> anyhow::Result<(mfile::EnvAttachments, Vec<String>)> {
+        mfile::task_attachment_policy::judge_task_attachments(
+            self.task_name,
+            self.outside,
+            policy,
+            self.policy_path,
+            self.project,
+            self.home,
+            self.vars,
+        )
+    }
+
+    /// Refuses an entry of `entries` inside a read-write directory entry
+    /// among them, or at its path.
+    fn refuse_nested(&self, entries: &mfile::EnvAttachments) -> anyhow::Result<()> {
+        mfile::task_attachment_policy::refuse_entries_inside_read_write(
+            self.task_name,
+            entries,
+            self.home,
+        )
+    }
+
+    /// The entries that could be mounted: every one but those in `ignored`.
+    fn mountable(&self, ignored: &[String]) -> mfile::EnvAttachments {
+        let mut mountable = self.outside.clone();
+        mountable.dir.retain(|path, _| !ignored.contains(path));
+        mountable.file.retain(|path, _| !ignored.contains(path));
+        mountable
+    }
+}
+
+/// The answer of a prompt about a task's attachment entries outside `~/`,
+/// and the policy it left with the rules chosen for good.
+type HostEntryAnswer = (
+    boxes::core::hooks::HookResult<boxes::core::policy::AttachmentsPolicy>,
+    boxes::core::policy::UserPolicy,
+);
+
+/// The lane of [`gate_host_entries`] that can ask, with `ask` standing for
+/// the prompt.
+///
+/// An entry inside a read-write entry, among those that could be mounted
+/// (every entry the policy does not ignore), is refused before anyone is
+/// asked: no approval would let the pair mount. `ask` is given each path no
+/// rule decides, with the setting of the entry that names it, and returns
+/// the answer and the policy the prompt left. That policy is saved when it
+/// differs from `user_policy`, before an abort is reported. A choice made for
+/// this run alone joins a copy of it that is judged once more and never
+/// saved.
+///
+/// Returns the entries kept, the declared form of each entry ignored, and
+/// the policy the prompt left, without the choices made for this run alone.
+///
+/// # Errors
+///
+/// The refusal of a pair of nested entries, of a denied entry, or of an
+/// aborted prompt.
+fn ask_host_entries(
+    judge: &HostEntryJudge<'_>,
+    user_policy: &boxes::core::policy::UserPolicy,
+    ask: impl FnOnce(&[(&camino::Utf8Path, mfile::AttachmentSetting)]) -> HostEntryAnswer,
+) -> Result<
+    (
+        mfile::EnvAttachments,
+        Vec<String>,
+        boxes::core::policy::UserPolicy,
+    ),
+    anyhow::Error,
+> {
+    use boxes::core::decision::ItemDecision;
+    use boxes::core::hooks::HookResult;
+
+    let first = judge.entries(user_policy)?;
+    judge.refuse_nested(&judge.mountable(&first.ignored))?;
+    if first.undecided.is_empty() {
+        return Ok((first.kept, first.ignored, user_policy.clone()));
+    }
     let asked: Vec<(&camino::Utf8Path, mfile::AttachmentSetting)> = first
         .undecided
         .iter()
-        .map(|path| (camino::Utf8Path::new(path), asked_setting(&outside, path)))
+        .map(|path| {
+            (
+                camino::Utf8Path::new(path),
+                asked_setting(judge.outside, path),
+            )
+        })
         .collect();
-    let hooks = crate::prompt::InteractivePrompt::new(policy_path, user_policy.clone());
-    let answer = hooks.on_host_entry_unapproved(&source, &asked);
+    let (answer, after) = ask(&asked);
     // Persist before propagating a refusal, as `gate_task_env` does.
-    let after = hooks.into_final_policy();
-    save_amended_policy(policy_path, &user_policy, &after);
+    save_amended_policy(judge.policy_path, user_policy, &after);
     let HookResult::Decided { decisions, .. } = answer else {
-        return Err(refused(anyhow::anyhow!(
-            "task '{task_name}' was not run: an attachment it declares was not approved"
-        )));
+        return Err(anyhow::anyhow!(
+            "task '{task_name}' was not run: an attachment it declares was not approved",
+            task_name = judge.task_name,
+        ));
     };
     // A choice made for this run alone joins a copy of the policy that is
     // judged once more and never saved.
@@ -1448,19 +1558,8 @@ fn gate_host_entries(
             .with_allow(allow)
             .with_ignore(ignore),
     );
-    let (kept, ignored) = judge::judge_task_attachments(
-        task_name,
-        &outside,
-        &this_run,
-        policy_path,
-        project.as_std_path(),
-        home.as_deref(),
-        &vars,
-    )
-    .map_err(refused)?;
-    // Print what was not saved, and fail for a write that failed.
-    crate::client_file::finish_after_attach(Ok(()))?;
-    Ok((report(&kept, &ignored)?, after))
+    let (kept, ignored) = judge.decided(&this_run)?;
+    Ok((kept, ignored, after))
 }
 
 /// The setting of the entry of `outside` that `asked` names, a path the prompt asks about:
@@ -3586,6 +3685,216 @@ mod tests {
             ReadWrite,
             "a read-write entry names it too"
         );
+    }
+
+    /// What a [`HostEntryJudge`] borrows: a project, a policy file that does
+    /// not exist yet, and the task's directory entries outside `~/`.
+    struct HostEntryFixture {
+        _project_dir: tempfile::TempDir,
+        project: std::path::PathBuf,
+        _config: tempfile::TempDir,
+        policy_path: std::path::PathBuf,
+        outside: mfile::EnvAttachments,
+        home: Option<std::path::PathBuf>,
+        vars: mfile::task_attachment_policy::ProcessEnv,
+    }
+
+    impl HostEntryFixture {
+        fn new(dirs: &[(&str, mfile::AttachmentSetting)]) -> Self {
+            let project_dir = tempfile::tempdir().unwrap();
+            let project = project_dir.path().canonicalize().unwrap();
+            let config = tempfile::tempdir().unwrap();
+            let policy_path = config.path().join("user_policy.toml");
+            let mut outside = mfile::EnvAttachments::default();
+            for (path, setting) in dirs {
+                outside.dir.insert((*path).to_owned(), setting.clone());
+            }
+            Self {
+                _project_dir: project_dir,
+                project,
+                _config: config,
+                policy_path,
+                outside,
+                home: std::env::home_dir(),
+                vars: mfile::task_attachment_policy::ProcessEnv::current(),
+            }
+        }
+
+        fn judge(&self) -> HostEntryJudge<'_> {
+            HostEntryJudge {
+                task_name: "cache",
+                outside: &self.outside,
+                policy_path: &self.policy_path,
+                project: &self.project,
+                home: self.home.as_deref(),
+                vars: &self.vars,
+            }
+        }
+
+        fn saved(&self) -> boxes::core::policy::UserPolicy {
+            boxes::core::policy::read_user_policy_or_default(&self.policy_path).unwrap()
+        }
+    }
+
+    /// A policy whose `[patches]` holds `allow` and `ignore`.
+    fn patches(allow: &[&str], ignore: &[&str]) -> boxes::core::policy::UserPolicy {
+        let literal = |paths: &[&str]| -> Vec<String> {
+            paths
+                .iter()
+                .map(|path| boxes::core::expansion::literal_policy_pattern(path))
+                .collect()
+        };
+        boxes::core::policy::UserPolicy::empty().with_attachments(
+            boxes::core::policy::AttachmentsPolicy::empty()
+                .with_allow(literal(allow))
+                .with_ignore(literal(ignore)),
+        )
+    }
+
+    /// Two fresh directories, `a` and `b`, under a canonical temporary one.
+    fn two_host_dirs() -> (tempfile::TempDir, String, String) {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().canonicalize().unwrap();
+        let [a, b] = ["a", "b"].map(|name| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            dir.to_str().unwrap().to_owned()
+        });
+        (host, a, b)
+    }
+
+    /// Allow once and ignore once decide this run: the entry allowed once is
+    /// kept with its setting, the one ignored once is ignored, and neither
+    /// choice is in the policy returned or saved.
+    #[test]
+    fn a_one_time_choice_decides_this_run_and_is_never_saved() {
+        use boxes::core::decision::ItemDecision;
+        use boxes::core::hooks::HookResult;
+        use mfile::AttachmentSetting::{ReadOnly, ReadWrite};
+        let (_host, a, b) = two_host_dirs();
+        let fixture = HostEntryFixture::new(&[(a.as_str(), ReadWrite), (b.as_str(), ReadOnly)]);
+        let before = boxes::core::policy::UserPolicy::empty();
+        let (kept, ignored, after) = ask_host_entries(&fixture.judge(), &before, |asked| {
+            assert_eq!(
+                asked,
+                [
+                    (camino::Utf8Path::new(&a), ReadWrite),
+                    (camino::Utf8Path::new(&b), ReadOnly),
+                ]
+            );
+            let decisions = asked
+                .iter()
+                .map(|(path, _)| {
+                    if path.as_str() == a {
+                        ItemDecision::AllowOnce
+                    } else {
+                        ItemDecision::IgnoreOnce
+                    }
+                })
+                .collect();
+            (HookResult::decided(decisions), before.clone())
+        })
+        .expect("both entries are decided for this run");
+        assert_eq!(kept.dir.keys().collect::<Vec<_>>(), [&a]);
+        assert_eq!(kept.dir[&a], ReadWrite);
+        assert!(kept.file.is_empty());
+        assert_eq!(ignored, [b.clone()]);
+        assert_eq!(
+            after, before,
+            "a one-time choice is not in the policy returned"
+        );
+        assert!(
+            !fixture.policy_path.exists(),
+            "a one-time choice is not saved"
+        );
+    }
+
+    /// A rule the prompt added for good is saved and returned, and the entry
+    /// it allows is kept.
+    #[test]
+    fn a_rule_chosen_at_the_prompt_is_saved_and_returned() {
+        use boxes::core::decision::ItemDecision;
+        use boxes::core::hooks::HookResult;
+        let (_host, a, _) = two_host_dirs();
+        let fixture = HostEntryFixture::new(&[(a.as_str(), mfile::AttachmentSetting::ReadOnly)]);
+        let before = boxes::core::policy::UserPolicy::empty();
+        let rule = patches(&[a.as_str()], &[]);
+        let (kept, ignored, after) = ask_host_entries(&fixture.judge(), &before, |asked| {
+            assert_eq!(asked.len(), 1);
+            (
+                HookResult::decided(vec![ItemDecision::UseRule]),
+                rule.clone(),
+            )
+        })
+        .expect("the rule allows the entry");
+        assert!(kept.dir.contains_key(&a), "{kept:?}");
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(after, rule);
+        assert_eq!(
+            fixture.saved().attachments().allow(),
+            rule.attachments().allow()
+        );
+    }
+
+    /// An aborted prompt refuses the run, and a rule chosen for good before
+    /// the abort is saved first.
+    #[test]
+    fn an_aborted_prompt_saves_the_rules_chosen_before_it_refuses() {
+        use boxes::core::hooks::HookResult;
+        use mfile::AttachmentSetting::{ReadOnly, ReadWrite};
+        let (_host, a, b) = two_host_dirs();
+        let fixture = HostEntryFixture::new(&[(a.as_str(), ReadWrite), (b.as_str(), ReadOnly)]);
+        let before = boxes::core::policy::UserPolicy::empty();
+        let rule = patches(&[], &[b.as_str()]);
+        let refused = ask_host_entries(&fixture.judge(), &before, |_| {
+            (HookResult::abort(), rule.clone())
+        })
+        .expect_err("an aborted prompt refuses the run")
+        .to_string();
+        assert!(refused.contains("was not approved"), "{refused}");
+        assert_eq!(
+            fixture.saved().attachments().ignore(),
+            rule.attachments().ignore()
+        );
+    }
+
+    /// An entry inside a read-write entry that could be mounted is refused
+    /// before anyone is asked. With the outer entry ignored by the policy,
+    /// the inner one is asked about.
+    #[test]
+    fn a_nested_pair_is_refused_before_anyone_is_asked() {
+        use boxes::core::decision::ItemDecision;
+        use boxes::core::hooks::HookResult;
+        use mfile::AttachmentSetting::{ReadOnly, ReadWrite};
+        let (_host, work, _) = two_host_dirs();
+        let cache = format!("{work}/cache");
+        std::fs::create_dir(&cache).unwrap();
+        let fixture =
+            HostEntryFixture::new(&[(work.as_str(), ReadWrite), (cache.as_str(), ReadOnly)]);
+        let refused = ask_host_entries(
+            &fixture.judge(),
+            &boxes::core::policy::UserPolicy::empty(),
+            |_| panic!("no one is asked about a pair that cannot mount"),
+        )
+        .expect_err("the pair is refused")
+        .to_string();
+        assert!(
+            refused.contains(&format!("\"{cache}\" inside the read-write")),
+            "{refused}"
+        );
+        assert!(!fixture.policy_path.exists());
+
+        let outer_ignored = patches(&[], &[work.as_str()]);
+        let (kept, ignored, _) = ask_host_entries(&fixture.judge(), &outer_ignored, |asked| {
+            assert_eq!(asked, [(camino::Utf8Path::new(&cache), ReadOnly)]);
+            (
+                HookResult::decided(vec![ItemDecision::AllowOnce]),
+                outer_ignored.clone(),
+            )
+        })
+        .expect("an ignored outer entry is not mounted");
+        assert!(kept.dir.contains_key(&cache), "{kept:?}");
+        assert_eq!(ignored, [work.clone()]);
     }
 
     #[test]
