@@ -18610,8 +18610,6 @@ async fn refused_restart_of_a_stopped_box_answers_after_the_eviction() {
 /// has evicted it: a resume sent right after the answer reaches a fresh actor and is refused again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_detached_resume_of_a_stopped_box_answers_after_the_eviction() {
-    use minimald_rpc::{Errorable, ResumeDetached, ResumeDetachedRequest, ResumeDetachedResponse};
-
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let id = create_session_with_spec(
@@ -18625,17 +18623,16 @@ async fn refused_detached_resume_of_a_stopped_box_answers_after_the_eviction() {
     let manager = server.state.box_manager().await;
     let before = manager.running_count().await;
 
+    // Asked of the manager with no connection in between, as the restart above is: a reply that
+    // crosses a connection arrives after the eviction either way.
     for _ in 0..2 {
-        let reply = client
-            .call::<ResumeDetached>(&ResumeDetachedRequest { id })
-            .await;
-        let Errorable::Ok(ResumeDetachedResponse::Refused(refusal)) = reply else {
-            panic!("the detached resume was not refused: {reply:?}");
-        };
-        assert!(
-            refusal.message.contains("runs without a terminal"),
-            "{refusal:?}"
-        );
+        match manager.resume_detached(id).await {
+            Err(super::AttachError::ResumeRefused(error, _)) => assert!(
+                error.to_string().contains("runs without a terminal"),
+                "{error}"
+            ),
+            other => panic!("the detached resume was not refused: {other:?}"),
+        }
         assert_eq!(
             manager.running_count().await,
             before,
