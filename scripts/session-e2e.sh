@@ -9676,9 +9676,13 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     rm -rf "$SP_SEED_DIR"; SP_SEED_DIR=""
   }
   # sp_network <json>: the network mode and egress of a spec, as one sorted
-  # JSON line per setting.
+  # JSON line per setting. A stored spec writes each unset egress list as
+  # null, and a preview leaves the key out because it renders through TOML,
+  # so null keys are dropped before the two are compared.
   sp_network() {
-    jq -c -S '.spec.network | {mode: .mode}, {egress: .egress}' <<<"$1"
+    jq -c -S '.spec.network
+      | {mode: .mode},
+        {egress: (.egress | if . == null then null else del(.. | nulls) end)}' <<<"$1"
   }
   # sp_preview <entry>: the network settings `min box spec` previews.
   sp_preview() {
