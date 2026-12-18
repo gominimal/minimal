@@ -9100,6 +9100,23 @@ pub(crate) async fn activate_box(
         interrupt_guard.withdraw_host_ip_name_as(box_id);
     }
 
+    // The box's build table and the row its builds attach under read nothing of the session's
+    // workspace, so neither waits for the upload or the compose: both start here and are collected
+    // at `PrepareBuildBoxes`. The host's evaluation of the project runs on a thread of its own
+    // beside the upload and the guest's compose rather than after them.
+    let build_table = BuildTableEvaluation::start(
+        global,
+        abs_path.as_utf8_path().as_std_path(),
+        request.config.network,
+    );
+    let build_row = RequesterBuildRow::start(
+        control_sock.clone(),
+        id,
+        request.config.network,
+        request.config.policy.egress.clone(),
+        created.deny_all_opt_out == Some(true),
+    );
+
     // The upload has to run before `ConfigureLoadout`, whose compose reads the mfile (and any local
     // `packages/`, `stacks/`, `profiles/` used by graph resolution) off the session workspace.
     ActivationStep::UploadFiles
@@ -9333,23 +9350,15 @@ pub(crate) async fn activate_box(
     // needs more.
     ActivationStep::PrepareBuildBoxes
         .run(async {
-            let task_addresses = hold_requester_build_row(
-                control_sock.as_deref(),
-                id,
-                request.config.network,
-                request.config.policy.egress.as_ref(),
-                created.deny_all_opt_out == Some(true),
-            )
-            .await;
+            let task_addresses = build_row.task_addresses().await;
             prepare_build_boxes(
                 &mut client,
                 BuildBoxActivation {
-                    global,
                     session_id: id,
-                    project_dir: abs_path.as_utf8_path().as_std_path().to_path_buf(),
                     control_sock: control_sock.clone(),
                     task_addresses,
                     network: request.config.network,
+                    build_table,
                 },
             )
             .await;
