@@ -9250,7 +9250,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   if [ -n "$xn_proven" ]; then
     echo "allowed xn-- name proof OK (a box whose allow list holds $XN_NAME looks it up and connects to it)"
   else
-    echo "allowed xn-- name proof INCOMPLETE (the box starts and shows $XN_NAME in its allow list; the lookup is unverified: example.com did not answer, skipped as weather)"
+    not_run allowed_xn_name_connects "example.com, the control in the allow list, did not answer, so the $XN_NAME lookup did not run"
   fi
   echo "::endgroup::"
   fi
