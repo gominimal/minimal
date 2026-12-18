@@ -416,15 +416,18 @@ impl EnvChannel<'_> {
         {
             return refuse_usage(stream, &commands::inherit_refusal(task_name, &name));
         }
-        // Paths in this sandbox are the host's own, so the caller's directory
-        // is one the task can start in.
         let start_dir = if task.inherit_cwd {
-            request
-                .cwd
-                .as_deref()
-                .map(PathBuf::from)
-                .filter(|dir| dir.is_dir())
-                .or_else(|| std::env::current_dir().ok())
+            let root = std::env::current_dir().ok();
+            match (root, request.cwd.as_deref()) {
+                (Some(root), Some(cwd)) => match start_dir_in_task_box(cwd, &root) {
+                    Ok(dir) => Some(dir),
+                    Err(notice) => {
+                        writeln!(stream, "{note_tag}:{notice}").ok();
+                        Some(root)
+                    }
+                },
+                (root, _) => root,
+            }
         } else {
             None
         };
@@ -1266,6 +1269,32 @@ pub(crate) fn parent_dir_attachment_refusal(declared: &str, by: &str) -> String 
     )
 }
 
+/// The directory a nested task with `inherit_cwd` starts in, when the caller
+/// ran it from `cwd`. Paths in a task box are the host's own, and the start
+/// directory is bound read-write into the nested sandbox. So `cwd` is accepted
+/// only when it resolves to a directory under `root`, the directory this box
+/// runs in. A symlink the box made can point out of `root`, so both paths are
+/// resolved before the check.
+///
+/// # Errors
+///
+/// Returns the notice to print when `cwd` is not a directory under `root`.
+/// The task then starts in `root`.
+fn start_dir_in_task_box(cwd: &str, root: &Path) -> Result<PathBuf, String> {
+    let notice = || {
+        format!(
+            "{} is not a directory under {}, so the task runs in {}.",
+            printable(cwd),
+            printable(&root.to_string_lossy()),
+            printable(&root.to_string_lossy()),
+        )
+    };
+    match (root.canonicalize(), Path::new(cwd).canonicalize()) {
+        (Ok(root_dir), Ok(dir)) if dir.starts_with(&root_dir) && dir.is_dir() => Ok(dir),
+        _ => Err(notice()),
+    }
+}
+
 /// `text` with each control character escaped (`\n`, `\u{1b}`), so a link
 /// target the box chose cannot move the cursor or fake a line in the error.
 fn printable(text: &str) -> std::borrow::Cow<'_, str> {
@@ -1934,6 +1963,37 @@ mod tests {
     use sandbox::Channel;
     use std::io::{BufRead, BufReader};
     use tempfile::tempdir;
+
+    #[test]
+    fn a_task_box_run_starts_only_under_its_own_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let canon = |p: &Path| p.canonicalize().unwrap();
+
+        assert_eq!(
+            start_dir_in_task_box(sub.to_str().unwrap(), &root),
+            Ok(canon(&sub))
+        );
+        assert_eq!(
+            start_dir_in_task_box(root.to_str().unwrap(), &root),
+            Ok(canon(&root))
+        );
+        for refused in [
+            outside.clone(),
+            root.join("link"),
+            sub.join("../../outside"),
+            root.join("missing"),
+            PathBuf::from("/"),
+        ] {
+            let notice = start_dir_in_task_box(refused.to_str().unwrap(), &root).unwrap_err();
+            assert!(notice.contains("so the task runs in"), "{notice}");
+        }
+    }
 
     /// The daemon's ambient home is `/` in the guest, where `~/.claude.json` would land on a
     /// read-only rootfs. A session home expands, and `/` is still refused.
