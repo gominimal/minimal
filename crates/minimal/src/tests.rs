@@ -35652,7 +35652,7 @@ async fn one_project_starts_the_same_from_everywhere() {
                 command => {
                     let mut argv: Vec<&str> = command.split(' ').collect();
                     argv.push(entry);
-                    start_outcome(&global, &argv)
+                    start_outcome(&global, &argv).map_err(|e| e.to_string())
                 }
             };
             match outcome {
