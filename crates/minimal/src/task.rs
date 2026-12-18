@@ -349,12 +349,22 @@ const HOST_ENTRY_IN_A_VM: &str = "This task's box would run in a VM, which mount
      machine outside ~/, so an approval would not let it start there. Drop the entry to run the task \
      in a VM.";
 
-/// `error`, with [`HOST_ENTRY_IN_A_VM`] after it when `in_vm`.
-fn under_vm(in_vm: bool, error: anyhow::Error) -> anyhow::Error {
-    if in_vm {
-        anyhow::anyhow!("{error:#}\n{HOST_ENTRY_IN_A_VM}")
-    } else {
+/// `error`, with [`HOST_ENTRY_IN_A_VM`] after it when `in_vm`. On Linux it
+/// also names the other choice for task `task_name`: the native daemon,
+/// which can mount the path once the policy allows it. On macOS every box
+/// runs in a VM.
+fn under_vm(in_vm: bool, task_name: &str, error: anyhow::Error) -> anyhow::Error {
+    if !in_vm {
         error
+    } else if cfg!(target_os = "linux") {
+        anyhow::anyhow!(
+            "{error:#}\n{HOST_ENTRY_IN_A_VM} To keep the entry, run the task on the native daemon, \
+             which can mount the path once your policy allows it: \
+             `min --provider local task run {task}`.",
+            task = crate::human_errors::printable(task_name),
+        )
+    } else {
+        anyhow::anyhow!("{error:#}\n{HOST_ENTRY_IN_A_VM}")
     }
 }
 
@@ -1344,7 +1354,7 @@ fn gate_host_entries(
 > {
     use mfile::task_attachment_policy as judge;
 
-    let refused = |error: anyhow::Error| attachments_refused(under_vm(in_vm, error));
+    let refused = |error: anyhow::Error| attachments_refused(under_vm(in_vm, task_name, error));
 
     let outside =
         host_attachment_entries(task_name, &declared.attachment).map_err(attachments_refused)?;
@@ -3580,6 +3590,13 @@ mod tests {
             );
             assert!(
                 !in_vm.contains("would require approval") && !in_vm.contains("[patches]"),
+                "{in_vm}"
+            );
+            // On Linux the native daemon is the other choice; on macOS every box runs in a VM.
+            assert_eq!(
+                in_vm.contains("run the task on the native daemon")
+                    && in_vm.contains("`min --provider local task run cache`"),
+                cfg!(target_os = "linux"),
                 "{in_vm}"
             );
         }
