@@ -742,14 +742,11 @@ fn send_host_audit(channel: BoxReportChannel, request: minimald_rpc::BoxControlR
 /// A box with an audit route is named by its switch address, otherwise by `box_id` over the VM host
 /// door of `control`. Nothing is sent on a native host, or when neither key is known.
 pub(crate) fn report_expose_decision(
-    box_name: &str,
+    record: &crate::audit::DecisionRecord,
     box_id: Option<boxes::BoxId>,
     control: Option<&ControlChannel>,
-    port: u16,
-    decision: boxes::DynamicIngress,
-    decided_by: minimald_rpc::ExposeDecidedBy,
-    outcome: minimald_rpc::ExposeDecisionOutcome,
 ) {
+    let box_name = record.box_name.as_str();
     let route = HOST_AUDIT_ROUTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -773,10 +770,26 @@ pub(crate) fn report_expose_decision(
         minimald_rpc::BoxControlRequest::ReportExposeDecision(minimald_rpc::ExposeDecisionReport {
             switch_address,
             box_id,
-            port,
-            decision,
-            decided_by,
-            outcome,
+            port: record.port,
+            decision: record.decision,
+            decided_by: match record.decided_by {
+                crate::audit::DecidedBy::BoxPolicy => minimald_rpc::ExposeDecidedBy::BoxPolicy,
+                crate::audit::DecidedBy::AttachedHuman => {
+                    minimald_rpc::ExposeDecidedBy::AttachedHuman
+                }
+                crate::audit::DecidedBy::Daemon => minimald_rpc::ExposeDecidedBy::Daemon,
+            },
+            outcome: match record.outcome {
+                crate::audit::DecisionOutcome::Published => {
+                    minimald_rpc::ExposeDecisionOutcome::Published
+                }
+                crate::audit::DecisionOutcome::Refused => {
+                    minimald_rpc::ExposeDecisionOutcome::Refused
+                }
+                crate::audit::DecisionOutcome::PublishFailed => {
+                    minimald_rpc::ExposeDecisionOutcome::PublishFailed
+                }
+            },
         }),
     );
 }
@@ -1834,7 +1847,7 @@ impl WatchState {
                                 crate::audit::DecisionOutcome::Published,
                                 None,
                             ),
-                            &crate::audit::HostReportKey::default(),
+                            &crate::audit::HostReportKey::<ControlChannel>::default(),
                         )
                         .await
                         {
@@ -2026,7 +2039,7 @@ impl WatchState {
                                         crate::audit::DecisionOutcome::Published,
                                         None,
                                     ),
-                                    &crate::audit::HostReportKey::default(),
+                                    &crate::audit::HostReportKey::<ControlChannel>::default(),
                                 )
                                 .await
                                 {
@@ -2205,7 +2218,7 @@ impl WatchState {
             &self.listen_record(port, outcome, reason),
             // A watched box reports through the route its watcher registered by switch address, so
             // it needs no box id.
-            &crate::audit::HostReportKey::default(),
+            &crate::audit::HostReportKey::<ControlChannel>::default(),
         )
         .await;
     }
