@@ -15,6 +15,9 @@ pub struct TaskExec {
     /// The client's invocation directory relative to the uploaded tree. `ExecRequest::parse` has
     /// already refused an absolute path or a `..`. Empty means the root.
     pub cwd: String,
+    /// The box's record in the box store. The run reads the exit code
+    /// there once the entrypoint ends.
+    pub record: crate::store::BoxRecordHandle,
 }
 
 /// Where a task starts inside its session-layout sandbox instead of the default `/workbench`.
@@ -217,7 +220,6 @@ impl Process for TaskProcess {
 
 pub(super) struct TaskEntrypointBox {
     record: boxes::Record,
-    dir: boxes::store::BoxDir,
 }
 
 /// The task box a run of `task` relays, when its entrypoint is the task
@@ -229,9 +231,9 @@ pub(super) async fn task_entrypoint_box(
 ) -> io::Result<Option<TaskEntrypointBox>> {
     let paths = box_handle.paths().await?;
     // A box whose tree is not in a box directory has no stored spec.
-    let Some(dir) = boxes::store::BoxDir::for_tree(&paths.working) else {
+    if boxes::store::BoxDir::for_tree(&paths.working).is_none() {
         return Ok(None);
-    };
+    }
     let record = box_handle.record().await?;
     let spec_file = paths
         .home
@@ -247,7 +249,7 @@ pub(super) async fn task_entrypoint_box(
         Err(error) => return Err(error),
     };
     let spec = crate::box_runtime::stored_spec(&bytes)?;
-    Ok(runs_task_as_entrypoint(&spec, task).then_some(TaskEntrypointBox { record, dir }))
+    Ok(runs_task_as_entrypoint(&spec, task).then_some(TaskEntrypointBox { record }))
 }
 
 /// Whether a box of `spec` runs `task` as its entrypoint: the spec sets
@@ -357,7 +359,7 @@ impl TaskEntrypointBox {
     /// and stderr.
     async fn start(self, exec: TaskExec, box_handle: BoxHandle) -> io::Result<TaskProcess> {
         // For the lines below that say how long the launch took.
-        let asked_at = std::time::Instant::now();
+        let requested_at = std::time::Instant::now();
         let box_id = self.record.id;
         let box_name = self
             .record
@@ -461,7 +463,7 @@ impl TaskEntrypointBox {
             crate::box_runtime::EntrypointIoTake::HostGone => {
                 span.in_scope(|| {
                     tracing::warn!(
-                        since_request_secs = asked_at.elapsed().as_secs_f64(),
+                        since_request_secs = requested_at.elapsed().as_secs_f64(),
                         "task box: the box's host ended before the run took the entrypoint's \
                          streams"
                     );
@@ -478,7 +480,7 @@ impl TaskEntrypointBox {
                 drop_env = exec.drop_env.len(),
                 start_dir = ?start_dir,
                 stdin = io.stdin.is_some(),
-                since_request_secs = asked_at.elapsed().as_secs_f64(),
+                since_request_secs = requested_at.elapsed().as_secs_f64(),
                 "task box: the run relays the box's entrypoint"
             );
         });
@@ -500,7 +502,7 @@ impl TaskEntrypointBox {
         ];
         Ok(TaskProcess::Entrypoint(Box::new(EntrypointProcess {
             host,
-            record_dir: self.dir.clone(),
+            record: exec.record,
             box_id,
             box_name,
             task: exec.task,
@@ -658,8 +660,9 @@ fn copy_forwarded_stdin(
 pub struct EntrypointProcess {
     host: crate::box_runtime::HostHandle,
     /// Where the box's record is read from once the entrypoint ends: the
-    /// box's actor stops with the box, so its handle answers no more.
-    record_dir: boxes::store::BoxDir,
+    /// box's actor stops with the box, so its handle answers no more. The
+    /// store outlives the actor.
+    record: crate::store::BoxRecordHandle,
     box_id: BoxId,
     box_name: String,
     task: String,
@@ -700,10 +703,7 @@ impl EntrypointProcess {
     async fn recorded_code(&self) -> io::Result<Option<i32>> {
         let deadline = tokio::time::Instant::now() + ENTRYPOINT_RECORD_WAIT;
         loop {
-            let dir = self.record_dir.clone();
-            let record = crate::traced::spawn_blocking(move || dir.record())
-                .await
-                .map_err(io::Error::other)??;
+            let record = self.record.record().await?;
             if let Some(code) = record.state().ok().and_then(entrypoint_end_code) {
                 return Ok(Some(code));
             }

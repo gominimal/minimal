@@ -617,6 +617,7 @@ pub async fn activate(
     request.must_match_version = minimal_client::version_assertion();
     // A refusal here comes before the daemon sees anything. The grants are minted once the box
     // registers, in [`create_registering`].
+    let entry = picked.name.clone();
     let (request, contribution, grants) = put_picked_entry_off_worker(
         request,
         std::mem::take(&mut inputs.contribution),
@@ -676,6 +677,7 @@ pub async fn activate(
             &mut client,
             id,
             &upload_root,
+            entry.as_deref(),
             decision,
             || Ok(false),
             crate::UploadProgress::Quiet,
@@ -1062,8 +1064,14 @@ fn put_picked_entry_with(
     // not declare as a session is refused, and no entry picks one.
     // The only entry a start admits takes the place of the implicit
     // `default` session, as for a start with no entry name.
-    let entries = crate::project_entries(&dir)?;
-    let bytes = crate::project_file_bytes(&dir)?;
+    // The entries and the settings checked below come from one read, so a
+    // declared entry always has settings for the create to compare.
+    let (bytes, _) = crate::project_file_read(&dir)?;
+    let entries = match &bytes {
+        Some(bytes) => mfile::entry::read_entries(bytes)
+            .map_err(|error| crate::ProjectFileInvalid { error })?,
+        None => Vec::new(),
+    };
     let sole = bytes
         .as_deref()
         .and_then(|bytes| crate::sole_startable_entry(bytes, &entries));
@@ -1079,6 +1087,11 @@ fn put_picked_entry_with(
         mfile::spec::CreateVerb::Start,
         "The dashboard",
     )?;
+    let entry_io = bytes
+        .as_deref()
+        .filter(|_| !picked_entry.implicit)
+        .map(|bytes| crate::picked_spec_io(bytes, &picked_entry))
+        .transpose()?;
     let entry = picked_entry.name;
     // The form's mode acts as `--network`, so it would replace the entry's `network.mode`. An
     // entry whose declared mode differs is refused, and the request gets no spec and no
@@ -1139,18 +1152,19 @@ fn put_picked_entry_with(
         service_facts: checks.service_facts,
         ..picked.selected.clone()
     };
-    crate::put_session_entry(
+    crate::put_box_entry(
         request,
         contribution,
-        &crate::SessionEntryCreate {
+        &crate::BoxEntryCreate {
             dir: &dir,
             project_root: upload_root,
             entry: Some(&entry),
+            entry_io,
             box_name: box_name.as_deref(),
             selected: &selected,
             global: picked.global.as_ref(),
+            entry_args: &[],
         },
-        None,
     )?;
     Ok(BoxGrants {
         github: checks.github_grants,
@@ -2050,18 +2064,19 @@ mod tests {
             let crate::StartPlan::Session { options, .. } =
                 crate::plan_start(&start, &entries, false).unwrap();
             let mut started = blank();
-            crate::put_session_entry(
+            crate::put_box_entry(
                 &mut started,
                 &mut boxes::wire::request::WireContribution::default(),
-                &crate::SessionEntryCreate {
+                &crate::BoxEntryCreate {
                     dir: &root,
                     project_root: &root,
                     entry: options.entry.as_deref(),
+                    entry_io: options.entry_io,
                     box_name: options.box_name.as_deref(),
                     selected: &crate::SelectedLoadouts::default(),
                     global: None,
+                    entry_args: &[],
                 },
-                None,
             )
             .unwrap();
             let start_daemon = minimald::test_harness::TestServer::new().await;
@@ -2312,18 +2327,19 @@ mod tests {
         .expect("min box start dev passes its project checks");
         let mut started = fresh(args.network_mode().into(), checks.policy);
         let mut started_contribution = boxes::wire::request::WireContribution::default();
-        crate::put_session_entry(
+        crate::put_box_entry(
             &mut started,
             &mut started_contribution,
-            &crate::SessionEntryCreate {
+            &crate::BoxEntryCreate {
                 dir: &root,
                 project_root: &root,
                 entry: options.entry.as_deref(),
+                entry_io: options.entry_io,
                 box_name: options.box_name.as_deref(),
                 selected: &crate::SelectedLoadouts::default(),
                 global: Some(&global),
+                entry_args: &[],
             },
-            None,
         )
         .unwrap();
 

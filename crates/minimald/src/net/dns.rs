@@ -3224,12 +3224,6 @@ pub(crate) enum SteeringVerdict {
     Drop,
 }
 
-/// A DNS name lowercased, with no root dot: `github.com` for `GitHub.com.`.
-fn steering_normalized(name: &str) -> String {
-    let lowered = name.to_ascii_lowercase();
-    lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
-}
-
 impl SteeringPlan {
     pub(crate) fn new<'a>(
         box_label: impl Into<String>,
@@ -3240,7 +3234,10 @@ impl SteeringPlan {
     ) -> Self {
         Self {
             box_label: box_label.into(),
-            names: names.into_iter().map(steering_normalized).collect(),
+            names: names
+                .into_iter()
+                .map(boxes::core::dns_name::ascii_form_of)
+                .collect(),
             proxy,
             listener,
             upstream,
@@ -3249,7 +3246,7 @@ impl SteeringPlan {
 
     fn steers(&self, question: &hickory_proto::op::Query) -> bool {
         self.names
-            .contains(&steering_normalized(&question.name().to_string()))
+            .contains(&boxes::core::dns_name::ascii_form(question.name().iter()))
     }
 
     /// The verdict for one datagram from the box, with the same rules as the
@@ -3279,7 +3276,7 @@ impl SteeringPlan {
         let Some(question) = query.queries.iter().find(|q| self.steers(q)).cloned() else {
             return SteeringVerdict::Forward;
         };
-        let name = steering_normalized(&question.name().to_string());
+        let name = boxes::core::dns_name::ascii_form(question.name().iter());
         let reply = |rcode: ResponseCode, answers: Vec<Record>| {
             let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
             reply.metadata = Metadata::response_from_request(&query.metadata);

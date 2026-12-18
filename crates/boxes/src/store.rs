@@ -536,11 +536,13 @@ fn allocated_bytes_under(root: &std::path::Path) -> Result<u64, std::io::Error> 
     let device = std::fs::symlink_metadata(root).map(|meta| file_id(&meta).0)?;
     // The walk does not descend into a mount from another device, but it
     // still yields the mount point, whose metadata is the mounted root's.
-    let walk = walkdir::WalkDir::new(root)
+    let walk = common::walk::new(root)
         .follow_links(false)
         .same_file_system(true);
     for entry in walk {
-        let meta = entry?.metadata()?;
+        let entry = entry.map_err(common::walk::io_error)?;
+        let meta = std::fs::symlink_metadata(entry.path())
+            .map_err(|err| common::walk::metadata_error(entry.path(), err))?;
         if file_id(&meta).0 != device {
             continue;
         }
@@ -2698,6 +2700,53 @@ mod tests {
         loader.delete(&key).unwrap();
         assert!(!record_dir.join(LOG_FILE).exists());
         assert_eq!(BoxDir::find(&root, &key.session_id).unwrap(), None);
+    }
+
+    /// The walk of a box's tree does not follow a link: a link to a large
+    /// file outside the box counts its own blocks, not the file's. A tree
+    /// that cannot be read is an error that names the directory, of the
+    /// failure's kind. The unreadable half is skipped when the process reads
+    /// it anyway (it runs as root).
+    #[cfg(unix)]
+    #[test]
+    fn box_dir_disk_follows_no_link_and_names_an_unreadable_directory() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let tmp = TempDir::new().unwrap();
+        let root = loader_dir(&tmp);
+        let mut loader = DiskLoader::new(root.clone()).unwrap();
+        let key = loader.create(sample_record()).unwrap();
+        let object = loader.get(&key).unwrap();
+        let dir = object.dir();
+        let tree = object.workspace_path();
+        let tree = tree.as_utf8_path().as_std_path();
+        std::fs::create_dir_all(tree).unwrap();
+        let before = dir.disk_bytes().unwrap();
+
+        let outside = tmp.path().join("outside.bin");
+        std::fs::write(&outside, vec![7u8; 256 * 1024]).unwrap();
+        let link = tree.join("link.bin");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let link_bytes = std::fs::symlink_metadata(&link).unwrap().blocks() * 512;
+        assert_eq!(dir.disk_bytes().unwrap(), before + link_bytes);
+        std::fs::remove_file(&link).unwrap();
+
+        let locked = tree.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let measured = dir.disk_bytes();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            return;
+        }
+        let err = measured.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        let text = err.to_string();
+        assert!(
+            text.starts_with(&format!("IO error for operation on {}: ", locked.display())),
+            "{text}"
+        );
     }
 
     #[cfg(unix)]

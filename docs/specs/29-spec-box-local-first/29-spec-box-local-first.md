@@ -915,13 +915,13 @@ After this ships, a developer on a stock install with no identity plane runs ses
 
 - **BOX-240** WHEN a box is created THE SYSTEM SHALL resolve the box's `network.uses` once, after every layer and every egress flag, by adding each host of each named service's host set to the box's `egress.allow_dns_hosts`, after the names already there, unless that list already holds the name in any letter case or with a trailing dot. The user policy decides each added host (spec 32, UPOL-203). A host that the policy ignores stays in the spec with an Ignored verdict and the daemon leaves it out alone, and the other items of the service keep their own decisions (UPOL-205). A service's host set is its own hosts, the host of each authority of its stored secret, and, for a deep module's secret, the module's hosts.
   tier:     T0
-  verify:   cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses task_box_network_resolves_the_services_it_uses session_effective_egress_resolves_the_entry_services
+  verify:   cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses task_box_network_resolves_the_services_it_uses effective_egress_resolves_the_entry_services
   - WHERE the box's network mode is `host_ip` and the box has no `egress`, so that its egress admits every name, THE SYSTEM SHALL leave `egress.allow_dns_hosts` as it is.
     tier:   T0
     verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once
   - WHERE the box's network mode is `none`, or `--deny-all-egress` is on the creating command, THE SYSTEM SHALL leave `egress.allow_dns_hosts` without the hosts of any service.
     tier:   T0
-    verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once session_effective_egress_resolves_the_entry_services
+    verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once effective_egress_resolves_the_entry_services
   - THE SYSTEM SHALL store the box's spec without `network.uses`, so that the projection (BOX-071) reads the resolved hosts from `egress.allow_dns_hosts`.
     tier:   T0
     verify: cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses

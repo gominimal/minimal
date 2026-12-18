@@ -2021,6 +2021,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_created_box_holds_its_name_unless_it_ends_with_its_run() {
+        use boxes::NetworkMode::{HostNet, NoNet};
+        use mfile::spec::Lifetime::{UntilComplete, UntilStopped};
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join(minvmd::control::CONTROL_SOCK_FILE);
+        let requests =
+            fake_vm_host(sock.clone(), r#"{"name":"web","held":true}"#.to_string()).await;
+        let mut held = 0;
+        for (pty_enabled, lifetime, network, holds) in [
+            (false, UntilComplete, HostNet, false),
+            (false, UntilComplete, NoNet, false),
+            // A service box: nothing attaches to it to hold its name later.
+            (false, UntilStopped, HostNet, true),
+            (false, UntilStopped, NoNet, true),
+            (true, UntilComplete, HostNet, true),
+            (true, UntilStopped, NoNet, true),
+        ] {
+            crate::hold_created_box_name(
+                crate::SpecIo {
+                    pty_enabled,
+                    lifetime,
+                },
+                paths::HostKind::Minvmd,
+                network,
+                Some(sock.clone()),
+                Some("web"),
+                boxes::SessionId::nil(),
+            )
+            .await;
+            held += usize::from(holds);
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                held,
+                "pty_enabled = {pty_enabled}, {lifetime:?}, {network:?}"
+            );
+        }
+    }
+
+    /// A finalize can complete although its caller saw an error. The box is
+    /// then kept, unless only its creator could start its entrypoint.
+    #[tokio::test]
+    async fn a_failed_finalize_destroys_a_box_only_its_creator_starts() {
+        use minimal_client::box_registration::CleanupOutcome;
+        let dir = tempfile::TempDir::new().unwrap();
+        let ssh_sock = dir.path().join("ssh.sock");
+        let server = minimald::test_harness::TestServer::new().await;
+        server.listen_on_uds(&ssh_sock).await;
+        let project = tempfile::TempDir::new().unwrap();
+        let mut daemon = server.connect().await;
+        let mut client = crate::client::Client::connect(&ssh_sock)
+            .await
+            .expect("connect");
+        for (name, pty_enabled, expected) in [
+            ("web", true, CleanupOutcome::Kept),
+            ("build", false, CleanupOutcome::Destroyed),
+        ] {
+            let id = minimald::test_harness::create_configured_box(
+                &mut daemon,
+                name,
+                project.path().to_str().unwrap(),
+            )
+            .await;
+            let io = crate::SpecIo {
+                pty_enabled,
+                lifetime: mfile::spec::Lifetime::UntilComplete,
+            };
+            let outcome = crate::destroy_after_failed_finalize(&mut client, id, io).await;
+            assert_eq!(outcome, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_finished_task_run_releases_its_sessions_name_hold() {
         let dir = tempfile::TempDir::new().unwrap();
         let host_dir = dir.path().join("providers").join("local-minvmd0");

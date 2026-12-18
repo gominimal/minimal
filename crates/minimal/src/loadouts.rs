@@ -366,28 +366,17 @@ pub(crate) fn stage_loadout_hook_scripts(
 
 /// Refuses an external script that is missing, not a regular file or reached through a symlink,
 /// and an empty inline script. The daemon would surface these only when the hook ran, which for
-/// `on_destroy` is at teardown. A project with no mfile, or one that does not parse, is left to
-/// the activation's own handling.
+/// `on_destroy` is at teardown. The hooks checked are the ones the box of `entry` runs
+/// ([`crate::entry_project_hooks`]). A project with no mfile has none.
 pub(crate) fn check_project_hooks(
     project_root: &paths::HostAbsPath,
-    diagnostics: &mut crate::FileDiagnostics,
+    entry: Option<&str>,
 ) -> Result<(), anyhow::Error> {
     use boxes::client::hookscripts::{ScriptAnchors, stage_external_scripts};
     use boxes::core::lifecyclehook::{HookScript, HookScriptBody};
     use boxes::core::source::{ProvenancedHook, Source};
 
-    let mfile = match mfile::File::from_dir_quiet(project_root.as_utf8_path().as_std_path()) {
-        Ok(mfile) => mfile,
-        Err(refusal) => {
-            diagnostics.add_refusal(&refusal);
-            return Ok(());
-        }
-    };
-    diagnostics.add(&mfile);
-    let Some(session) = mfile.session.as_ref() else {
-        return Ok(());
-    };
-    let hooks = &session.lifecycle_hooks;
+    let hooks = &crate::entry_project_hooks(project_root.as_utf8_path(), entry)?;
     if hooks.is_empty() {
         return Ok(());
     }
@@ -436,13 +425,14 @@ pub(crate) fn check_project_hooks(
     Ok(())
 }
 
-/// The summed `on_activate` timeouts of the active loadouts' and the project's hooks, so the
-/// `FinalizeSession` deadline can be sized to cover them. The daemon runs setup hooks in sequence
-/// with no aggregate budget, so this sum bounds the call. Zero when hooks are disabled. An
-/// unreadable or session-less project file contributes nothing.
+/// The summed `on_activate` timeouts of the active loadouts' hooks and of the project's hooks that
+/// `entry` takes, so the `FinalizeSession` deadline can be sized to cover them. The daemon runs
+/// setup hooks in sequence with no aggregate budget, so this sum bounds the call. Zero when hooks
+/// are disabled. A file or an entry that does not read contributes nothing.
 pub(crate) fn activate_hook_budget(
     active: &ActiveLoadouts,
     project_root: &camino::Utf8Path,
+    entry: Option<&str>,
     hooks_enabled: bool,
     diagnostics: &mut crate::FileDiagnostics,
 ) -> Duration {
@@ -456,21 +446,26 @@ pub(crate) fn activate_hook_budget(
         .filter_map(|h| h.on_activate())
         .map(|s| s.timeout())
         .sum();
-    let project: Duration = mfile::File::from_dir_quiet(project_root.as_std_path())
-        .map_err(|refusal| diagnostics.add_refusal(&refusal))
-        .ok()
-        .and_then(|f| {
-            diagnostics.add(&f);
-            f.session
-        })
-        .map(|s| {
-            s.lifecycle_hooks
+    let project: Duration = match mfile::File::from_dir_quiet(project_root.as_std_path()) {
+        Ok(file) => {
+            diagnostics.add(&file);
+            crate::entry_project_hooks(project_root, entry)
+                .inspect_err(|error| {
+                    tracing::debug!(
+                        "could not read the entry's hooks to size the finalize: {error:#}"
+                    );
+                })
+                .unwrap_or_default()
                 .iter()
                 .filter_map(|h| h.on_activate())
-                .map(|hs| hs.timeout())
-                .sum::<Duration>()
-        })
-        .unwrap_or(Duration::ZERO);
+                .map(|s| s.timeout())
+                .sum()
+        }
+        Err(refusal) => {
+            diagnostics.add_refusal(&refusal);
+            Duration::ZERO
+        }
+    };
     loadout + project
 }
 
@@ -546,9 +541,6 @@ impl ActivationInputs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookPrep {
     Enforce,
-    /// Stage the loadouts' scripts and size the budget, leaving the project's own hooks unchecked.
-    /// `min task run` has no `--no-hooks` to get past a refusal.
-    StageOnly,
     Disabled,
 }
 
@@ -562,6 +554,7 @@ pub(crate) fn prepare_activation_inputs_with_config(
     cfg: &boxes::client::config::Config,
     global: &GlobalArgs,
     project: &camino::Utf8Path,
+    entry: Option<&str>,
     selection: LoadoutSelection,
     hooks: HookPrep,
     user_policy_override: Option<boxes::core::policy::UserPolicy>,
@@ -612,11 +605,12 @@ pub(crate) fn prepare_activation_inputs_with_config(
         .map_err(|error| refuse(error, &diagnostics))?;
     // The project's hooks reach the daemon inside the uploaded mfile and skip the staging above.
     if hooks == HookPrep::Enforce {
-        check_project_hooks(project, &mut diagnostics)?;
+        check_project_hooks(project, entry).map_err(|error| refuse(error, &diagnostics))?;
     }
     let hook_budget = activate_hook_budget(
         &active,
         project.as_utf8_path(),
+        entry,
         hooks_enabled,
         &mut diagnostics,
     );
@@ -775,8 +769,73 @@ mod tests {
         assert_eq!(row.counts, "0 pkg / 2 var / 0 attachment");
     }
 
+    /// The hook check, the hook count and the dropped-hooks refusal read
+    /// the hooks that the created entry's box runs. A task entry takes no
+    /// hook from the session entries' table, so a broken hook there does
+    /// not refuse it. Its own broken hook does. A session entry is refused
+    /// by the session table's hook, named or picked.
     #[test]
-    fn hook_prep_stage_only_keeps_task_runs_pre_shared_behaviour() {
+    fn the_hook_check_reads_the_hooks_of_the_created_entry() {
+        use crate::{
+            CLI_DROPPED_HOOKS_REMEDY, UploadDecision, project_lifecycle_hook_count,
+            refuse_dropped_hooks_before_create,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[[defaults.session.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"\" }\n\n\
+             [sessions.dev]\n\n\
+             [tasks.build]\nexec = [\"true\"]\n\n\
+             [tasks.own]\nexec = [\"true\"]\n\n\
+             [[tasks.own.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"\" }\n",
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let abs = paths::HostAbsPath::try_new(root.to_path_buf()).unwrap();
+        let dropped = |entry| {
+            refuse_dropped_hooks_before_create(
+                UploadDecision::SkipEmptyOrHome,
+                root,
+                entry,
+                CLI_DROPPED_HOOKS_REMEDY,
+            )
+        };
+
+        check_project_hooks(&abs, Some("build")).expect("the task takes no session hook");
+        assert_eq!(project_lifecycle_hook_count(root, Some("build")), 0);
+        dropped(Some("build")).expect("a skipped upload drops no hook of the task");
+
+        for entry in [Some("own"), Some("dev"), None] {
+            let refusal = check_project_hooks(&abs, entry).expect_err("a broken hook");
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "the project's `on_activate` lifecycle hook has an empty inline script \
+                     (in {root}/minimal.toml)"
+                ),
+                "{entry:?}"
+            );
+            assert_eq!(project_lifecycle_hook_count(root, entry), 1, "{entry:?}");
+            let refusal = dropped(entry).expect_err("the skip drops the entry's hook");
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "{root} is your home directory, so its file upload is being skipped \
+                     — but its minimal.toml declares 1 lifecycle hook(s) that reach the box \
+                     only through that upload. They would be silently dropped and never run. \
+                     Pass `--no-hooks` to start the box without them deliberately."
+                ),
+                "{entry:?}"
+            );
+        }
+    }
+
+    /// The prep refuses a project hook the staging check would reject,
+    /// unless `--no-hooks` disabled the hooks.
+    #[test]
+    fn hook_prep_checks_the_project_hooks_unless_disabled() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(mfile::MFILE_NAME),
@@ -792,6 +851,7 @@ mod tests {
                 &cfg,
                 &global,
                 root,
+                None,
                 LoadoutSelection::None,
                 hooks,
                 Some(boxes::core::policy::UserPolicy::default()),
@@ -802,8 +862,8 @@ mod tests {
             "an empty inline hook is refused where the check runs"
         );
         assert!(
-            prepare(HookPrep::StageOnly).is_ok(),
-            "task run keeps its pre-shared behaviour"
+            prepare(HookPrep::Disabled).is_ok(),
+            "disabled hooks are not checked"
         );
     }
 
@@ -993,14 +1053,33 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
 
         assert_eq!(
-            activate_hook_budget(&active, root, true, &mut Default::default()),
+            activate_hook_budget(&active, root, None, true, &mut Default::default()),
             Duration::from_secs(90),
         );
         assert_eq!(
-            activate_hook_budget(&active, root, false, &mut Default::default()),
+            activate_hook_budget(&active, root, None, false, &mut Default::default()),
             Duration::ZERO,
             "--no-hooks contributes no budget",
         );
+
+        // Only the hooks of the created entry count.
+        std::fs::write(
+            tmp.path().join(mfile::MFILE_NAME),
+            "[[defaults.session.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"true\", timeout = 30 }\n\n\
+             [box_types.ci]\nextends = \"task\"\n\n\
+             [[box_types.ci.defaults.lifecycle_hooks]]\n\
+             on_activate = { type = \"inline\", value = \"true\", timeout = 7 }\n\n\
+             [boxes.build]\ntype = \"ci\"\nexec = \"true\"\n",
+        )
+        .unwrap();
+        for (entry, project) in [(None, 30), (Some("build"), 7)] {
+            assert_eq!(
+                activate_hook_budget(&active, root, entry, true, &mut Default::default()),
+                Duration::from_secs(90 + project),
+                "{entry:?}",
+            );
+        }
     }
 
     fn config_without_write() -> boxes::client::config::Config {

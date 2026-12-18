@@ -21,9 +21,8 @@ common.workspace = true
 paths.workspace = true
 boxes.workspace = true
 # The judge of a task's attachment entries against the user's `[patches]`
-# policy (task_attachment_policy): its paths and the deny probe's walk.
+# policy (task_attachment_policy): its paths.
 camino.workspace = true
-walkdir.workspace = true
 libc.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

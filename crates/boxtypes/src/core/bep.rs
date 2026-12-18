@@ -478,7 +478,7 @@ impl BepTables<'static> {
 /// Whether a box's egress admits every name without listing any: a
 /// `host_ip` box with no `egress` section. That box shares its host's
 /// address, so the absent section stays allow-all in every phase
-/// ([`crate::effective_egress`]). It can also declare no list, because the
+/// (`boxes::effective_egress`). It can also declare no list, because the
 /// classifier decides addresses and refuses a name rule. An
 /// `egress` section of any shape decides by what it lists.
 #[must_use]
@@ -2562,34 +2562,6 @@ mod tests {
                 id: "claude".into()
             }
         );
-    }
-
-    #[test]
-    fn a_store_grant_parses_store_and_id_in_a_saved_record() {
-        let json = r#"{
-            "id": "00000000-0000-0000-0000-000000000001",
-            "name": null,
-            "username": null,
-            "project_path": "/p",
-            "policy": {
-                "egress": null,
-                "credentialed_upstream": {
-                    "secrets": {
-                        "NPM_TOKEN": {"source": "broker", "scopes": ["keychain:npm"]}
-                    }
-                }
-            },
-            "attrs": {}
-        }"#;
-        let record: crate::Record =
-            serde_json_lenient::from_str(json).expect("a saved record with the old spelling loads");
-        let secrets = &record
-            .policy
-            .credentialed_upstream
-            .expect("the lane is kept")
-            .secrets;
-        assert_eq!(secrets["NPM_TOKEN"].source, GrantSource::Broker);
-        assert_eq!(secrets["NPM_TOKEN"].scopes, ["keychain:npm"]);
     }
 
     #[test]

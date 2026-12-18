@@ -4409,7 +4409,9 @@ wait"#;
             "no live entry holds it"
         );
 
-        let answer = crate::rpc::stop_exec_answer(&state_dir, box_id, ended.as_str()).await;
+        let store = crate::store::Store::init(state_dir).await.unwrap();
+        let box_dir = async |id| store.box_dir(id).await;
+        let answer = crate::rpc::stop_exec_answer(box_dir, box_id, ended.as_str()).await;
         assert_eq!(
             answer,
             minimald_rpc::Errorable::Ok(crate::rpc::StopExecResponse {
@@ -4420,13 +4422,13 @@ wait"#;
         );
 
         let unknown = mint_exec_id();
-        let answer = crate::rpc::stop_exec_answer(&state_dir, box_id, unknown.as_str()).await;
+        let answer = crate::rpc::stop_exec_answer(box_dir, box_id, unknown.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
         );
         let answer =
-            crate::rpc::stop_exec_answer(&state_dir, boxes::BoxId::mint(), ended.as_str()).await;
+            crate::rpc::stop_exec_answer(box_dir, boxes::BoxId::mint(), ended.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"
@@ -5243,7 +5245,8 @@ mod end_to_end {
             .expect("the box is live");
         let exec_box = super::super::ExecBox::of(&handle).await.unwrap();
         let events_path = exec_box.dir.join(boxes::events::EVENTS_FILE);
-        let state_dir = server.state.minimal_state_dir().await;
+        let manager = server.state.box_manager().await;
+        let box_dir = async |id| manager.box_dir(id).await;
 
         let box_id_str = box_id.to_string();
         let request = ExecRequest::Exec(ExecSpec {
@@ -5289,7 +5292,7 @@ mod end_to_end {
 
         let answer = tokio::time::timeout(
             crate::nsenter::SHIM_ESCALATION + std::time::Duration::from_secs(10),
-            crate::rpc::stop_exec_answer(&state_dir, box_id, &exec_id),
+            crate::rpc::stop_exec_answer(box_dir, box_id, &exec_id),
         )
         .await
         .expect("the stop ends the exec");
@@ -5304,7 +5307,7 @@ mod end_to_end {
             .expect("the channel reports the end");
 
         let unknown = super::super::mint_exec_id();
-        let answer = crate::rpc::stop_exec_answer(&state_dir, box_id, unknown.as_str()).await;
+        let answer = crate::rpc::stop_exec_answer(box_dir, box_id, unknown.as_str()).await;
         assert!(
             matches!(&answer, minimald_rpc::Errorable::Err { error } if error.contains("has no exec")),
             "{answer:?}"

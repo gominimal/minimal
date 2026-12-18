@@ -460,6 +460,9 @@ enum BoxMessage {
     /// in mailbox order, so a finalize ahead of it ends first.
     DestroyIfUnfinalized(oneshot::Sender<Result<Option<Vec<String>>, std::io::Error>>),
     GetRecord(oneshot::Sender<Record>),
+    /// The actor's handle to its record in the box store. The handle reads
+    /// through the store after the actor stops.
+    GetRecordHandle(oneshot::Sender<BoxRecordHandle>),
     /// The daemon's shared gvproxy switch, reached through the session because
     /// that is the handle the task path holds.
     GetNetSwitch(oneshot::Sender<Arc<Mutex<crate::net::SwitchClient>>>),
@@ -2990,6 +2993,9 @@ impl BoxActor {
             BoxMessage::GetRecord(r) => {
                 let _ = r.send(self.record.record().await.unwrap());
             }
+            BoxMessage::GetRecordHandle(r) => {
+                let _ = r.send(self.record.clone());
+            }
             BoxMessage::GetNetSwitch(r) => {
                 let _ = r.send(Arc::clone(&self.net_switch));
             }
@@ -3390,6 +3396,76 @@ pub(crate) mod launch_record_seam {
     }
 }
 
+/// The test seam for a slow record write after a task run's launch: a test
+/// names a box whose run launch waits `delay` before it writes the box's
+/// `started` event, as a loaded machine's writes can. The run takes the
+/// entrypoint's streams only after that write. Keyed by box id, so tests
+/// running beside each other never slow each other's launches.
+#[cfg(test)]
+pub(crate) mod run_record_seam {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use boxes::BoxId;
+
+    static DELAYED: Mutex<Option<HashMap<BoxId, Duration>>> = Mutex::new(None);
+
+    /// Makes every run launch of box `id` wait `delay` before it writes
+    /// the box's `started` event.
+    pub(crate) fn delay(id: BoxId, delay: Duration) {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(id, delay);
+    }
+
+    /// How long a run launch of box `id` waits, if a test set a delay.
+    pub(super) fn delay_for(id: &BoxId) -> Option<Duration> {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|delayed| delayed.get(id).copied())
+    }
+}
+
+/// The test seam for a launch that runs late right after it released the
+/// program, as an actor or a host loop on a loaded machine can: a test
+/// names a box whose every launch waits `delay` after the release, before
+/// it returns. Keyed by box id, so tests running beside each other never
+/// slow each other's launches.
+#[cfg(test)]
+pub(crate) mod after_release_seam {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use boxes::BoxId;
+
+    static DELAYED: Mutex<Option<HashMap<BoxId, Duration>>> = Mutex::new(None);
+
+    /// Makes every launch of box `id` wait `delay` after the release.
+    pub(crate) fn delay(id: BoxId, delay: Duration) {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(id, delay);
+    }
+
+    /// How long a launch of box `id` waits after the release, if a test set
+    /// a delay.
+    pub(super) fn delay_for(id: &BoxId) -> Option<Duration> {
+        DELAYED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|delayed| delayed.get(id).copied())
+    }
+}
+
 /// The test seam that counts, per session id, the releases the box actor sends a held command's
 /// host ([`BoxActor::release_held_program`]). A test reads how many an attach or an exec sent:
 /// one for a command on the terminal that an attach launched, none for any other host.
@@ -3604,6 +3680,21 @@ pub(crate) mod listen_plan_seam {
 }
 
 impl BoxHandle {
+    /// The box's handle to its record in the box store. It reads the
+    /// record through the store, and keeps working after the actor stops.
+    ///
+    /// # Errors
+    ///
+    /// `NotConnected` when the actor is gone.
+    pub(crate) async fn record_handle(&self) -> Result<BoxRecordHandle, std::io::Error> {
+        let (send, recv) = oneshot::channel();
+        // Ignore send errors - the recv will also fail.
+        let _ = self.0.send(BoxMessage::GetRecordHandle(send)).await;
+        recv.await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "session actor is gone")
+        })
+    }
+
     /// Stops the box and keeps its record: SIGTERM to every
     /// process, `grace` to end, then SIGKILL to the rest, or SIGKILL at once
     /// with `force`. Answers how the box ended. The actor ends with the box.
