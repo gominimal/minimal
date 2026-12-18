@@ -1115,6 +1115,7 @@ dependencies = [
  "libc",
  "lzma-rs",
  "nickel-lang-core",
+ "nix 0.32.0",
  "ot",
  "rand 0.10.4",
  "reqwest",
