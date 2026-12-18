@@ -682,6 +682,12 @@
    "dependencies": [
     {
      "kind": null,
+     "name": "boxtypes",
+     "path": "<root>/crates/boxtypes",
+     "source": null
+    },
+    {
+     "kind": null,
      "name": "camino",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
@@ -773,6 +779,55 @@
    "id": "path+file:///workbench/minimal/crates/boxes#0.0.1",
    "manifest_path": "<root>/crates/boxes/Cargo.toml",
    "name": "boxes"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "client-config",
+     "path": "<root>/crates/client-config",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "uuid",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "indoc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "proptest",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "serde_json_lenient",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "Types that a project file and a box share: the box id, the Box Type names, the network mode and egress section, the checks on a project name, the credential grants and checks, and the service library. Depends on no session-plane crate.",
+   "id": "path+file:///workbench/minimal/crates/boxtypes#0.0.1",
+   "manifest_path": "<root>/crates/boxtypes/Cargo.toml",
+   "name": "boxtypes"
   },
   {
    "dependencies": [
@@ -1423,6 +1478,50 @@
    "id": "path+file:///workbench/minimal/crates/version#0.8.0",
    "manifest_path": "<root>/crates/version/Cargo.toml",
    "name": "version"
+  },
+  {
+   "dependencies": [
+    {
+     "kind": null,
+     "name": "fd-lock",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "libc",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "paths",
+     "path": "<root>/crates/paths",
+     "source": null
+    },
+    {
+     "kind": null,
+     "name": "serde",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "toml",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": null,
+     "name": "tracing",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+     "kind": "dev",
+     "name": "tempfile",
+     "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ],
+   "description": "What the min CLI needs to know about a VM without compiling the VM program: its saved state file, its locks and its lifecycle states.",
+   "id": "path+file:///workbench/minimal/crates/vmhost#0.8.0",
+   "manifest_path": "<root>/crates/vmhost/Cargo.toml",
+   "name": "vmhost"
   },
   {
    "dependencies": [
@@ -2940,6 +3039,12 @@
      "source": null
     },
     {
+     "kind": null,
+     "name": "vmhost",
+     "path": "<root>/crates/vmhost",
+     "source": null
+    },
+    {
      "kind": "dev",
      "name": "camino",
      "source": "registry+https://github.com/rust-lang/crates.io-index"
@@ -3495,6 +3600,7 @@
   "path+file:///workbench/minimal/crates/checkouts#0.0.1",
   "path+file:///workbench/minimal/crates/mfile#0.0.1",
   "path+file:///workbench/minimal/crates/boxes#0.0.1",
+  "path+file:///workbench/minimal/crates/boxtypes#0.0.1",
   "path+file:///workbench/minimal/crates/paths#0.0.1",
   "path+file:///workbench/minimal/crates/decode#0.0.1",
   "path+file:///workbench/minimal/crates/stdlib#0.0.22",
@@ -3512,6 +3618,7 @@
   "path+file:///workbench/minimal/crates/fv-recheck#0.9.0",
   "path+file:///workbench/minimal/crates/fv-boxplan#0.0.1",
   "path+file:///workbench/minimal/crates/version#0.8.0",
+  "path+file:///workbench/minimal/crates/vmhost#0.8.0",
   "path+file:///workbench/minimal/crates/op#0.0.1",
   "path+file:///workbench/minimal/crates/sandbox#0.0.1",
   "path+file:///workbench/minimal/crates/diagnostics#0.0.1",

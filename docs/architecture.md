@@ -20,6 +20,8 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 
 ## Shared
 
+- `boxtypes`: the types a project file and a box share, such as the box id, the network rules and
+  their checks, and the credential and service types.
 - `common`: types used across the workspace, such as `SpecHash`.
 - `mlog`: the JSON log format that `minimald` and `minvmd` write, and the OpenTelemetry export and spool for `min`,
   `minimald` and `minvmd`.
@@ -41,9 +43,11 @@ The domain model lives in [gominimal/arch](https://github.com/gominimal/arch).
 ## Session
 
 - `bep`: the Box Egress Proxy and the host's secret items.
-- `boxes`: box types shared by `min` and `minimald`.
+- `boxes`: the box record, its store, its wire forms and its client and daemon sides, shared by `min`
+  and `minimald`.
 - `minimal-client`: the SSH client that `min` uses to reach `minimald`.
 - `minimald-rpc`: the wire contract between `min` and `minimald`.
+- `vmhost`: a VM's saved state, its locks and its lifecycle states, which `min` and `minvmd` both read.
 
 ## Facade
 

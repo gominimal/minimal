@@ -254,31 +254,85 @@ pub struct Forwarded {
     pub rest: Vec<u8>,
 }
 
-/// Parse one request head from the start of `buf`.
+/// A request head as the client wrote it, read under the grammar and framing rules alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestHead {
+    /// The parsed head, with its headers as received. No `Upgrade: h2c` offer is stripped.
+    pub request: Request,
+    /// The minor version: `1` for HTTP/1.1, `0` for HTTP/1.0.
+    pub minor_version: u8,
+    /// The head bytes as received, its final empty line included.
+    pub bytes: Vec<u8>,
+}
+
+/// Read one request head from the start of `buf`, under the grammar and framing rules alone.
+///
+/// It refuses what [`parse_request`] refuses for the grammar and the framing: the HTTP/2
+/// prior-knowledge preface, a bare CR or LF, a malformed request line or header, two `Host`
+/// fields, and ambiguous body framing. It accepts what only the egress proxy's authority rules
+/// refuse: an HTTP/1.0 request line, a request with no `Host`, and a target whose authority
+/// differs from `Host`. A caller that routes by its own rules reads the head with this function
+/// and forwards [`RequestHead::bytes`].
 ///
 /// # Errors
 ///
 /// Returns the [`CloseReason`] when the proxy must close the connection.
-pub fn parse_request(buf: &[u8]) -> Result<Parse<Request>, CloseReason> {
+pub fn read_request(buf: &[u8]) -> Result<Parse<RequestHead>, CloseReason> {
+    Ok(match read_request_parts(buf)? {
+        Some((request, minor_version, head_len)) => Parse::Complete {
+            head: RequestHead {
+                request,
+                minor_version,
+                bytes: buf[..head_len].to_vec(),
+            },
+            head_len,
+        },
+        None => Parse::Partial,
+    })
+}
+
+/// The request, its minor version and the head length, or `None` while the head is partial.
+fn read_request_parts(buf: &[u8]) -> Result<Option<(Request, u8, usize)>, CloseReason> {
     if is_h2_preface_start(buf) {
         return Err(CloseReason::H2Preface);
     }
     let Some(head_len) = head_end(buf)? else {
-        return Ok(Parse::Partial);
+        return Ok(None);
     };
     let mut lines = head_lines(&buf[..head_len - 4]);
     let first = lines.next().unwrap_or(Ok(&[]))?;
     if first == H2_PREFACE_LINE {
         return Err(CloseReason::H2Preface);
     }
-    let (method, target) = parse_request_line(first)?;
+    let (method, target, minor_version) = parse_request_line(first)?;
     let headers = parse_headers(lines)?;
     // RFC 9112 §3.2: two Host fields leave the authority that the proxy checks open to doubt.
     if headers.iter().filter(|h| h.name == "host").count() > 1 {
         return Err(CloseReason::Malformed("duplicate_host"));
     }
     let body = framing(&headers)?;
-    let Some(host) = values(&headers, "host").next() else {
+    let request = Request {
+        method,
+        target,
+        headers,
+        body,
+    };
+    Ok(Some((request, minor_version, head_len)))
+}
+
+/// Parse one request head from the start of `buf`.
+///
+/// # Errors
+///
+/// Returns the [`CloseReason`] when the proxy must close the connection.
+pub fn parse_request(buf: &[u8]) -> Result<Parse<Request>, CloseReason> {
+    let Some((mut request, minor_version, head_len)) = read_request_parts(buf)? else {
+        return Ok(Parse::Partial);
+    };
+    if minor_version != 1 {
+        return Err(CloseReason::Malformed("http_version"));
+    }
+    let Some(host) = values(&request.headers, "host").next() else {
         return Err(CloseReason::Malformed("missing_host"));
     };
     // RFC 9112 §3.2: a Host value that is not a plain host and port can be read one way here and
@@ -286,30 +340,26 @@ pub fn parse_request(buf: &[u8]) -> Result<Parse<Request>, CloseReason> {
     if !is_host_authority(host) {
         return Err(CloseReason::Malformed("invalid_host"));
     }
+    let target = request.target.as_bytes();
     // An absolute-form target must agree with Host, so the upstream and the policy see one
     // authority.
-    if let Some((scheme, authority)) = absolute_form_authority(target.as_bytes())
+    if let Some((scheme, authority)) = absolute_form_authority(target)
         && !same_authority(scheme, authority, host)
     {
         return Err(CloseReason::Malformed("target_host_mismatch"));
     }
     // RFC 9110 §9.3.6: the tunnel goes to the CONNECT authority, so it must agree with Host.
     // Port 443 equals no port in Host.
-    if method == "CONNECT"
-        && !(is_connect_authority(target.as_bytes())
-            && same_authority("https", target.as_bytes(), host))
+    if request.method == "CONNECT"
+        && !(is_connect_authority(target) && same_authority("https", target, host))
     {
         return Err(CloseReason::Malformed("target_host_mismatch"));
     }
-    if list_elements(values(&headers, "connection")).any(|t| t.eq_ignore_ascii_case(b"host")) {
+    if list_elements(values(&request.headers, "connection"))
+        .any(|t| t.eq_ignore_ascii_case(b"host"))
+    {
         return Err(CloseReason::Malformed("connection_names_host"));
     }
-    let mut request = Request {
-        method,
-        target,
-        headers,
-        body,
-    };
     strip_h2c(&mut request.headers);
     Ok(Parse::Complete {
         head: request,
@@ -647,7 +697,7 @@ fn head_lines(head: &[u8]) -> impl Iterator<Item = Result<&[u8], CloseReason>> {
     })
 }
 
-fn parse_request_line(line: &[u8]) -> Result<(String, String), CloseReason> {
+fn parse_request_line(line: &[u8]) -> Result<(String, String, u8), CloseReason> {
     let mut parts = line.split(|&b| b == b' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -660,13 +710,16 @@ fn parse_request_line(line: &[u8]) -> Result<(String, String), CloseReason> {
     if target.is_empty() || !target.iter().all(|&b| b.is_ascii_graphic()) {
         return Err(CloseReason::Malformed("request_target"));
     }
-    if version != b"HTTP/1.1" {
-        return Err(CloseReason::Malformed("http_version"));
-    }
+    let minor_version = match version {
+        b"HTTP/1.1" => 1,
+        b"HTTP/1.0" => 0,
+        _ => return Err(CloseReason::Malformed("http_version")),
+    };
     // Both parts are ASCII, from the checks above.
     Ok((
         String::from_utf8_lossy(method).into_owned(),
         String::from_utf8_lossy(target).into_owned(),
+        minor_version,
     ))
 }
 
@@ -956,6 +1009,66 @@ mod tests {
             }
             other => panic!("expected a complete head, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_reader_keeps_the_original_bytes() {
+        let head: &[u8] = b"POST http://web.min.internal:8080/p HTTP/1.1\r\nHOST:  other  \r\n\
+              Upgrade: h2c\r\nContent-Length: 4\r\n\r\n";
+        let mut buf = head.to_vec();
+        buf.extend_from_slice(b"ping");
+        let Ok(Parse::Complete {
+            head: read,
+            head_len,
+        }) = read_request(&buf)
+        else {
+            panic!("expected a complete head");
+        };
+        assert_eq!(head_len, head.len());
+        assert_eq!(read.bytes, head);
+        assert_eq!(read.minor_version, 1);
+        assert_eq!(read.request.method, "POST");
+        assert_eq!(read.request.target, "http://web.min.internal:8080/p");
+        assert_eq!(
+            read.request.header_values("host").collect::<Vec<_>>(),
+            [&b"other"[..]]
+        );
+        assert_eq!(
+            read.request.header_values("upgrade").collect::<Vec<_>>(),
+            [&b"h2c"[..]]
+        );
+        assert_eq!(read.request.body, BodyFraming::ContentLength(4));
+        assert!(matches!(
+            parse_request(&buf),
+            Err(CloseReason::Malformed("target_host_mismatch"))
+        ));
+
+        let Ok(Parse::Complete { head: read, .. }) =
+            read_request(b"CONNECT web.min.internal:443 HTTP/1.0\r\n\r\n")
+        else {
+            panic!("a CONNECT with no Host must read");
+        };
+        assert_eq!(read.minor_version, 0);
+        assert_eq!(read.request.target, "web.min.internal:443");
+
+        assert_eq!(
+            read_request(b"GET / HTTP/1.1\r\nHost: a\nX: b\r\n\r\n"),
+            Err(CloseReason::Malformed("bare_cr_or_lf"))
+        );
+        assert_eq!(
+            read_request(b"GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n"),
+            Err(CloseReason::Malformed("duplicate_host"))
+        );
+        assert_eq!(
+            read_request(
+                b"POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"
+            ),
+            Err(CloseReason::FramingAmbiguous(
+                Ambiguity::ContentLengthWithTransferEncoding
+            ))
+        );
+        assert_eq!(read_request(H2_PREFACE), Err(CloseReason::H2Preface));
+        assert_eq!(read_request(b"GET / HTTP/1.1\r\n"), Ok(Parse::Partial));
     }
 
     #[test]

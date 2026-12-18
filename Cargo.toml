@@ -40,9 +40,11 @@ members = [
     "crates/sandbox",
     "crates/boxes",
     "crates/boxplan",
+    "crates/boxtypes",
     "crates/stdlib",
     "crates/switch",
     "crates/version",
+    "crates/vmhost",
 ]
 # Local checkout of our ChrisTitusTech/vt100-rust fork (vt100-ctt); built and
 # published standalone.
@@ -270,7 +272,7 @@ zstd = "0.14"
 memchr = "2"
 moka = { version = "0.12", default-features = false, features = ["sync"] }
 globset = "0.4"
-walkdir = "2.5"
+walkdir = "3"
 
 petgraph = "0.8"
 
@@ -303,8 +305,10 @@ remote-client = { path = "crates/remote-client" }
 boxplan = { path = "crates/boxplan" }
 sandbox = { path = "crates/sandbox" }
 boxes = { path = "crates/boxes" }
+boxtypes = { path = "crates/boxtypes" }
 switch = { path = "crates/switch" }
 version = { path = "crates/version" }
+vmhost = { path = "crates/vmhost" }
 
 stdlib = { path = "crates/stdlib" }
 

@@ -611,14 +611,9 @@ impl EgressRules {
     }
 }
 
-/// An [`IpProto`]'s IPv4 wire number. Exhaustive, so a new variant must name its own number here or
-/// fail to compile instead of landing in an allow list under a wrong one.
+/// An [`IpProto`]'s IPv4 wire number.
 fn wire_number(proto: IpProto) -> u8 {
-    match proto {
-        IpProto::Tcp => 6,
-        IpProto::Udp => IPPROTO_UDP,
-        IpProto::Icmp => 1,
-    }
+    proto.wire_number()
 }
 
 /// The egress verdict for one frame.

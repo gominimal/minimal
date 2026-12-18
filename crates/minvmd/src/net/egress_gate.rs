@@ -7792,6 +7792,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn allowed_xn_name_resolves_and_connects_outside_vm() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_admitted_ports([8080])
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: Some(vec![boxes::IpProto::Tcp]),
+                    allow_subnets: Some(Vec::new()),
+                    allow_dns_hosts: Some(vec!["xn--bcher-kva.example".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        let mut h = gate_over(registry).await;
+
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "XN--Bcher-kva.Example.");
+        send_frame(&mut h.guest, &query).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            query,
+            "the query for the allowed xn-- name reaches the switch, byte for byte"
+        );
+        let answer = Ipv4Addr::new(93, 184, 216, 44);
+        let reply = answer_toward(
+            Ipv4Addr::from(LEASE),
+            40000,
+            "xn--bcher-kva.example.",
+            answer,
+        );
+        send_frame(&mut h.switch, &reply).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            reply,
+            "the reply reaches the box in full"
+        );
+        wait_for_log(&h.log, "filled the box's host-side DNS admission table").await;
+        let logged = h.log.contents();
+        assert!(
+            kernel_admits(&h, LEASE, answer.octets()),
+            "the kernel's DNS table admits the address answered for the xn-- name: {logged}"
+        );
+
+        let connect = ipv4_frame(LEASE, 6, answer.octets(), 443);
+        send_frame(&mut h.guest, &connect).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            connect,
+            "the box's connection to the answered address reaches the switch"
+        );
+
+        let unanswered = ipv4_frame(LEASE, 6, [93, 184, 216, 45], 443);
+        send_frame(&mut h.guest, &unanswered).await;
+        expect_silence(&mut h.switch).await;
+    }
+
+    #[tokio::test]
     async fn a_closed_relay_connection_retires_the_pins_it_filled() {
         let registry = BoxRegistry::new(SUBNET);
         let weather_box =
