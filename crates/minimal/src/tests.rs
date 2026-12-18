@@ -35597,7 +35597,9 @@ async fn one_project_starts_the_same_from_everywhere() {
         );
         for place in places.iter().copied() {
             let outcome = match place {
-                "the dashboard" => dashboard_outcome(&global, entry, None),
+                "the dashboard" => {
+                    dashboard_outcome(&global, entry, None).map_err(anyhow::Error::msg)
+                }
                 command => {
                     let mut argv: Vec<&str> = command.split(' ').collect();
                     argv.push(entry);
