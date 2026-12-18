@@ -160,26 +160,34 @@ path and the link path on their own. The most restrictive outcome wins.
 `mip run` applies this section to the `attachments.dir` and `attachments.file` entries of
 the task it runs, reading the same file (it has no `--config-dir` flag, so the
 default location). The same check applies to a task a `mip run` sandbox runs
-in turn with the in-sandbox `min run <task>` helper. The sandbox mounts each
-entry whole, so `mip` decides an entry as one path: the declared path with
-`~/` expanded, and the path it resolves to through a symlink, must both pass.
+in turn with the in-sandbox `min run <task>` helper. `min task run` and
+`min box run` apply the same check to each entry of the task that is not
+under `~/`, before they create a box (see
+[`attachments`](./tasks.md#attachments---map-in-filesdirectories-from-the-system)).
+Each entry is mounted whole, so the check decides an entry as one path: the
+declared path with `~/` expanded, and the path it resolves to through a
+symlink, must both pass.
 When a `deny` pattern can match inside a directory (`**/*.pem` can match in
-any directory, `~/.ssh/**` only under `~/.ssh`), `mip` checks the part of the
+any directory, `~/.ssh/**` only under `~/.ssh`), the check reads the part of the
 directory it can reach. It refuses the entry when it finds a path the rule
 names, or more than 10,000 entries to check. A `deny` pattern with no glob
 character names one path and covers everything under it, so `~/.ssh`,
 `~/.ssh/` and `~/.ssh/**` refuse the same entries. An entry is checked as
 the path it names, so a repeated or trailing `/` in it changes nothing.
-`mip` also checks a symlink in
+The check also reads a symlink in
 the directory that leads elsewhere in it under the link's name, since the
 sandbox sees it there. With `~/.ssh` a link to `~/dotfiles/ssh`,
-`**/.ssh/**` refuses a home with a key in it. `mip` mounts a directory that
-no `deny` pattern can reach inside without the check. `$NAME` references
-expand against the environment `mip` runs in. `mip` does not prompt. An
-entry that no rule allows refuses the run, and `mip` prints the
-`[patches] allow` snippet that would approve it. `mip` leaves an entry that
-an `ignore` rule matches out of the sandbox, with a warning naming it. This
-check does not cover mappings that packages declare.
+`**/.ssh/**` refuses a home with a key in it. A directory that no `deny`
+pattern can reach inside is mounted without the check. A file entry cannot
+name a directory. `$NAME` references expand against the environment of the
+command that runs the check. An entry that an `ignore` rule matches is left
+out, with a warning naming it. `mip` does not prompt: an entry that no rule
+allows refuses the run, and `mip` prints the `[patches] allow` snippet that
+would approve it. `min task run` and `min box run` ask about such an entry on
+a terminal, and with no terminal to ask on they refuse it with the same snippet. They
+also refuse an entry inside a read-write directory entry of the same task,
+and a box in a VM cannot mount an entry outside `~/` at all. This check does
+not cover mappings that packages declare.
 
 ```toml
 [patches]
@@ -402,7 +410,9 @@ the key. Only the organization configuration keeps `action` in its
 - `min` support bundles include a redacted copy of the file,
   `config/user_policy.toml.redacted`.
 - `min` reads all of `user_policy.toml`. `mip run` reads only its
-  `[patches]` section. `minimald` and `minvmd` do not read the file, so a
-  task the daemon runs may attach only paths under `~/`, the box's own
-  home, and is refused for any other entry (see
+  `[patches]` section. `minimald` and `minvmd` do not read the file. For
+  `min task run` and `min box run`, `min` judges each entry outside `~/`
+  before it creates the box, and the daemon mounts one only as that
+  judgement recorded it. A task run from inside a box may attach only paths
+  under `~/`, the box's own home, and is refused for any other entry (see
   [tasks](./tasks.md#attachments---map-in-filesdirectories-from-the-system)).
