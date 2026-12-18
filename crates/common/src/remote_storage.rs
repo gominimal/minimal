@@ -59,6 +59,35 @@ pub fn stripped_url(url: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+/// `text` with each URL in it stripped as [`stripped_url`] strips one. A URL runs from its
+/// scheme to the next space, quote, bracket or parenthesis. One that does not parse is replaced
+/// whole, so no credential in it stays. reqwest's errors end with the request's URL, query
+/// included, so an error's text passes through this before it is logged or shown.
+pub fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let start = rest[..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |i| i + 1);
+        let end = rest[at..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')'))
+            .map_or(rest.len(), |i| at + i);
+        out.push_str(&rest[..start]);
+        if start == at {
+            out.push_str(&rest[start..end]);
+        } else {
+            match stripped_url(&rest[start..end]) {
+                Some(url) => out.push_str(&url),
+                None => out.push_str("<url>"),
+            }
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteStorage {
     client: Storage,
@@ -713,7 +742,9 @@ where
             Ok(got) => return (Ok(got), attempt),
             Err(FetchAttempt::Transient(e)) => match waits.next() {
                 Some(wait) => {
-                    tracing::warn!(attempt, "a fetch failed, trying again in {wait:?}: {e:#}");
+                    // The error can quote the request's URL, a signed query included.
+                    let why = strip_urls(&format!("{e:#}"));
+                    tracing::warn!(attempt, "a fetch failed, trying again in {wait:?}: {why}");
                     tokio::time::sleep(wait).await;
                 }
                 None => return (Err(e), attempt),
@@ -863,6 +894,26 @@ mod tests {
         assert_eq!(
             gcs_object_url("b", "/with space/100%.tar").unwrap(),
             "https://storage.googleapis.com/b/with%20space/100%25.tar"
+        );
+    }
+
+    #[test]
+    fn strip_urls_strips_each_url_in_a_text() {
+        assert_eq!(
+            strip_urls(
+                "error sending request for url \
+                 (https://user:secret@downloads.example.org/a.tar.gz?token=t0k#f): \
+                 could not connect to downloads.example.org:443: refused"
+            ),
+            "error sending request for url \
+             (https://downloads.example.org/a.tar.gz): \
+             could not connect to downloads.example.org:443: refused"
+        );
+        assert_eq!(strip_urls("no scheme ://here"), "no scheme ://here");
+        assert_eq!(strip_urls("bad http://user:pw@[::1 end"), "bad <url> end");
+        assert_eq!(
+            stripped_url("http://u:p@example.org/x?y=1").as_deref(),
+            Some("http://example.org/x")
         );
     }
 }
@@ -1125,7 +1176,7 @@ mod connect_tests {
 
     /// Answers its `n`th connection with `replies[n]`, or the last reply once they run out.
     /// Returns its address and the count of connections it took.
-    async fn scripted_server(
+    pub(super) async fn scripted_server(
         replies: Vec<Vec<u8>>,
     ) -> (
         std::net::SocketAddr,
@@ -1165,7 +1216,7 @@ mod connect_tests {
     }
 
     /// The head declares `length` bytes of body, which may differ from `body`.
-    fn reply(status: &str, length: usize, body: &[u8]) -> Vec<u8> {
+    pub(super) fn reply(status: &str, length: usize, body: &[u8]) -> Vec<u8> {
         let mut reply =
             format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n")
                 .into_bytes();
@@ -1736,7 +1787,9 @@ mod span_tests {
             values.record(&mut Collect("record", &mut self.0.lock().unwrap()));
         }
         fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn event(&self, _: &tracing::Event<'_>) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut Collect("event", &mut self.0.lock().unwrap()));
+        }
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
     }
@@ -1770,6 +1823,48 @@ mod span_tests {
         let seen = seen.lock().unwrap().join("\n");
         let field = format!("download_web_with_verification_and_caching.url={shown}");
         assert!(seen.contains(&field), "{field} in {seen}");
+        for secret in [
+            "hunter2",
+            "s3cr3ttoken",
+            "X-Goog-Signature",
+            "fragsecret",
+            "user:",
+        ] {
+            assert!(!seen.contains(secret), "{secret} in {seen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retried_fetch_logs_no_signed_query() {
+        use super::connect_tests::{reply, scripted_server};
+        let (addr, taken) = scripted_server(vec![reply("503 Service Unavailable", 0, b"")]).await;
+        let url = format!(
+            "http://user:hunter2@{addr}/pkg.tar.gz?X-Goog-Signature=s3cr3ttoken#fragsecret"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = RemoteStorage {
+            retry_waits: &[std::time::Duration::ZERO],
+            ..RemoteStorage::new(tmp.path().to_path_buf(), false)
+                .await
+                .unwrap()
+        };
+        let sha = "0".repeat(64);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // A dispatcher of this test's own, for this thread only. Creating it rebuilds the
+        // interest of every callsite, so the retry warning is seen even when a test without a
+        // subscriber reached it first.
+        let _guard =
+            tracing::dispatcher::set_default(&tracing::Dispatch::new(Fields(seen.clone())));
+
+        storage
+            .download_web_with_verification_and_caching(&url, &sha, &OpTracker::new_root())
+            .await
+            .expect_err("every attempt answers 503");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let seen = seen.lock().unwrap().join("\n");
+        let warning = "event.message=a fetch failed, trying again in 0ns: ";
+        assert!(seen.contains(warning), "{warning} in {seen}");
+        assert!(seen.contains("503"), "the 503 in {seen}");
         for secret in [
             "hunter2",
             "s3cr3ttoken",
