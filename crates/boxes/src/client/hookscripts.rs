@@ -78,7 +78,7 @@ impl ScriptAnchors {
             // sources share it.
             Source::UserLoadout { .. } => source.loadout_dir(&self.loadouts_dir),
             Source::Project { .. } => Some(self.project_root.clone()),
-            Source::Package { .. } => None,
+            _ => None,
         }
     }
 }

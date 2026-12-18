@@ -1,6 +1,6 @@
 //! The box record and name, plus the modules for the store, wire, daemon and client sides. The
-//! box id, the network rules and the terminal text escaping are defined in `boxtypes` and
-//! re-exported here under their old paths.
+//! box id, the network rules, the terminal text escaping, the composition types and their wire
+//! messages are defined in `boxtypes` and re-exported here under their old paths.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -17,7 +17,7 @@ pub use client_config::credential_rules;
 pub use client_config::keys;
 pub mod events;
 pub mod store;
-pub mod wire;
+pub use boxtypes::wire;
 
 pub use boxtypes::network::{
     BoxPolicy, CredentialedUpstream, DynamicIngress, EGRESS_DEFAULT_PHASE, EffectiveBoxPolicy,

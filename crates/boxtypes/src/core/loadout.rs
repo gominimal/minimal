@@ -30,11 +30,9 @@ pub struct LoadoutName(String);
 /// A loadout file's contents, before its name is resolved.
 ///
 /// A loadout is named after its file, never after anything written inside it:
-/// [`read_loadout_file`] pairs the parsed contents with the filename stem via
+/// `boxes::client::disk::read_loadout_file` pairs the parsed contents with the filename stem via
 /// [`LoadoutFile::into_loadout`]. A `name` key is parsed and exposed through
 /// [`LoadoutFile::declared_name`], and is otherwise discarded.
-///
-/// [`read_loadout_file`]: crate::client::disk::read_loadout_file
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LoadoutFile {
     /// The declared `name`, never the identity.
