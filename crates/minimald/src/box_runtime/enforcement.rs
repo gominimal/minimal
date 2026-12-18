@@ -246,8 +246,10 @@ pub async fn read_fact_and_watch_placement(
 ) -> Option<tokio::task::JoinHandle<()>> {
     let at_reading = if in_guest { None } else { own_cgroup() };
     // A guest table records no DNS servers, so comparing it with the guest's resolv.conf says nothing.
+    // A native table records the host's DNS servers, so it is compared with the host's resolv.conf.
     if !in_guest {
-        crate::net::classifier::log_installed_rules(&root, "");
+        let resolv_conf = crate::net::classifier::host_resolv_conf();
+        crate::net::classifier::log_installed_rules(&root, &resolv_conf);
     }
     read();
     let at_reading = at_reading?;
