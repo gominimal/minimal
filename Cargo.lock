@@ -687,9 +687,11 @@ version = "0.0.1"
 dependencies = [
  "client-config",
  "indoc",
+ "paths",
  "proptest",
  "serde",
  "serde_json_lenient",
+ "thiserror 2.0.21",
  "toml",
  "tracing",
  "uuid",
@@ -4328,6 +4330,7 @@ dependencies = [
  "mfile",
  "minimald-rpc",
  "mlog",
+ "netcore",
  "nix 0.32.0",
  "op",
  "openssl-probe",
@@ -8479,13 +8482,21 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vmhost"
 version = "0.9.0"
 dependencies = [
+ "anyhow",
+ "boxes",
  "fd-lock",
  "libc",
+ "minimald-rpc",
+ "mlog",
  "paths",
+ "russh",
  "serde",
+ "serde_json_lenient",
  "tempfile",
+ "tokio",
  "toml",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

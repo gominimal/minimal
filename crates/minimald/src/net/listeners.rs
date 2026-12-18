@@ -119,16 +119,19 @@ async fn report_round<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-    let mut line = serde_json_lenient::to_string(request)
+    use minimald_rpc::lines::{MAX_REPLY_LINE_BYTES, read_line, write_json_line};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+    let mut line = Vec::new();
+    write_json_line(&mut line, request)
         .map_err(|error| io::Error::other(format!("the port report did not serialize: {error}")))?;
-    line.push('\n');
     let mut stream = stream;
-    stream.write_all(line.as_bytes()).await?;
-    let mut reply = String::new();
-    tokio::io::BufReader::new(&mut stream)
-        .read_line(&mut reply)
+    stream.write_all(&line).await?;
+    // One byte past the bound lets the shared reader tell a long line from a full one.
+    let mut raw = Vec::new();
+    tokio::io::BufReader::new((&mut stream).take(MAX_REPLY_LINE_BYTES as u64 + 1))
+        .read_until(b'\n', &mut raw)
         .await?;
+    let reply = read_line(&mut raw.as_slice(), MAX_REPLY_LINE_BYTES)?.unwrap_or_default();
     if reply.trim().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -742,14 +745,11 @@ fn send_host_audit(channel: BoxReportChannel, request: minimald_rpc::BoxControlR
 /// A box with an audit route is named by its switch address, otherwise by `box_id` over the VM host
 /// door of `control`. Nothing is sent on a native host, or when neither key is known.
 pub(crate) fn report_expose_decision(
-    box_name: &str,
+    record: &crate::audit::DecisionRecord,
     box_id: Option<boxes::BoxId>,
     control: Option<&ControlChannel>,
-    port: u16,
-    decision: boxes::DynamicIngress,
-    decided_by: minimald_rpc::ExposeDecidedBy,
-    outcome: minimald_rpc::ExposeDecisionOutcome,
 ) {
+    let box_name = record.box_name.as_str();
     let route = HOST_AUDIT_ROUTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -773,10 +773,26 @@ pub(crate) fn report_expose_decision(
         minimald_rpc::BoxControlRequest::ReportExposeDecision(minimald_rpc::ExposeDecisionReport {
             switch_address,
             box_id,
-            port,
-            decision,
-            decided_by,
-            outcome,
+            port: record.port,
+            decision: record.decision,
+            decided_by: match record.decided_by {
+                crate::audit::DecidedBy::BoxPolicy => minimald_rpc::ExposeDecidedBy::BoxPolicy,
+                crate::audit::DecidedBy::AttachedHuman => {
+                    minimald_rpc::ExposeDecidedBy::AttachedHuman
+                }
+                crate::audit::DecidedBy::Daemon => minimald_rpc::ExposeDecidedBy::Daemon,
+            },
+            outcome: match record.outcome {
+                crate::audit::DecisionOutcome::Published => {
+                    minimald_rpc::ExposeDecisionOutcome::Published
+                }
+                crate::audit::DecisionOutcome::Refused => {
+                    minimald_rpc::ExposeDecisionOutcome::Refused
+                }
+                crate::audit::DecisionOutcome::PublishFailed => {
+                    minimald_rpc::ExposeDecisionOutcome::PublishFailed
+                }
+            },
         }),
     );
 }
@@ -1834,7 +1850,7 @@ impl WatchState {
                                 crate::audit::DecisionOutcome::Published,
                                 None,
                             ),
-                            &crate::audit::HostReportKey::default(),
+                            &crate::audit::HostReportKey::<ControlChannel>::default(),
                         )
                         .await
                         {
@@ -2026,7 +2042,7 @@ impl WatchState {
                                         crate::audit::DecisionOutcome::Published,
                                         None,
                                     ),
-                                    &crate::audit::HostReportKey::default(),
+                                    &crate::audit::HostReportKey::<ControlChannel>::default(),
                                 )
                                 .await
                                 {
@@ -2205,7 +2221,7 @@ impl WatchState {
             &self.listen_record(port, outcome, reason),
             // A watched box reports through the route its watcher registered by switch address, so
             // it needs no box id.
-            &crate::audit::HostReportKey::default(),
+            &crate::audit::HostReportKey::<ControlChannel>::default(),
         )
         .await;
     }
@@ -5233,6 +5249,89 @@ mod tests {
             }
         });
         (task, seen)
+    }
+
+    /// A port report reads the door's reply through the shared line reader: a door that closes
+    /// first gives the same message as before, and a cut or overlong reply is refused.
+    #[tokio::test]
+    async fn port_watcher_reads_lines_through_the_shared_reader() {
+        use tokio::io::AsyncBufReadExt as _;
+        let recorded =
+            serde_json_lenient::to_string(&minimald_rpc::BoxControlReply::PortRecorded {
+                port: 3000,
+                proto: IpProto::Tcp,
+            })
+            .expect("the reply serialises");
+        let whole = format!("{recorded}\n").into_bytes();
+        let overlong = vec![b'x'; minimald_rpc::lines::MAX_REPLY_LINE_BYTES + 1];
+        /// The error kind and words of a refused reply.
+        type Expected = Result<(), (io::ErrorKind, &'static str)>;
+        let cases: [(&[u8], Expected); 4] = [
+            (&whole, Ok(())),
+            (
+                b"",
+                Err((
+                    io::ErrorKind::UnexpectedEof,
+                    "the VM host daemon closed the connection without answering",
+                )),
+            ),
+            (
+                b"{\"PortRecorded\":",
+                Err((
+                    io::ErrorKind::UnexpectedEof,
+                    "the connection closed after 16 bytes of a line and before its newline",
+                )),
+            ),
+            (
+                &overlong,
+                Err((
+                    io::ErrorKind::InvalidData,
+                    "the line passed 1048576 bytes without a newline",
+                )),
+            ),
+        ];
+        for (sent, expected) in cases {
+            let (client, door) = tokio::io::duplex(4 * 1024 * 1024);
+            let sent = sent.to_vec();
+            let door = crate::traced::spawn(async move {
+                let mut door = tokio::io::BufReader::new(door);
+                let mut line = String::new();
+                door.read_line(&mut line)
+                    .await
+                    .expect("the request line reads");
+                door.get_mut()
+                    .write_all(&sent)
+                    .await
+                    .expect("the reply writes");
+                line
+            });
+            let replied = report_round(
+                client,
+                &minimald_rpc::BoxControlRequest::ReadRow(minimald_rpc::ReadRowRequest {
+                    name: "dev".to_string(),
+                }),
+            )
+            .await;
+            let request = door.await.expect("the door task ends");
+            assert!(
+                request.ends_with('\n') && request.contains("dev"),
+                "{request}"
+            );
+            match (replied, expected) {
+                (Ok(reply), Ok(())) => assert!(
+                    matches!(
+                        reply,
+                        minimald_rpc::BoxControlReply::PortRecorded { port: 3000, .. }
+                    ),
+                    "{reply:?}"
+                ),
+                (Err(error), Err((kind, said))) => {
+                    assert_eq!(error.kind(), kind, "{error}");
+                    assert!(error.to_string().contains(said), "{error}");
+                }
+                (replied, expected) => panic!("got {replied:?}, expected {expected:?}"),
+            }
+        }
     }
 
     /// A door that reads each admit and holds the connection open, as a lost reply on the KVM

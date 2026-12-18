@@ -266,38 +266,10 @@ pub(crate) fn layers_ship_ca_bundle<'a>(layers: impl IntoIterator<Item = &'a Pat
 
 /// Writes `bytes` to `path` as a new file, in place of what `path` held. A
 /// hardlink to the package store, or a link to another file, loses only
-/// its name in this rootfs, and its target stays unchanged.
-///
-/// The new file is written whole under a temporary name in the same
-/// directory and then renamed over `path`, so a process that reads `path`
-/// meanwhile, in a store other processes share, reads the old file or the
-/// new one, never no file or half of one.
+/// its name in this rootfs, and its target stays unchanged. A process that
+/// reads `path` meanwhile reads the old file or the new one.
 fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("a trust-store path names a file"))?;
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(
-        ".minimal-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let temp = path.with_file_name(temp_name);
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&temp)
-        .and_then(|mut file| file.write_all(bytes));
-    let renamed = written.and_then(|()| std::fs::rename(&temp, path));
-    if renamed.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    renamed
+    Ok(paths::replace::replace_file(path, bytes, 0o644)?)
 }
 
 /// The largest file [`read_regular`] reads. A CA bundle is a few hundred
@@ -1039,6 +1011,58 @@ AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
         assert_eq!(
             std::fs::read_to_string(certs.join("minimal-box-cas.pem")).unwrap(),
             ROOT_FIXTURE
+        );
+    }
+
+    #[test]
+    fn trust_store_is_whole_or_untouched() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let certs = rootfs.path().join("etc/ssl/certs");
+        std::fs::create_dir_all(&certs).unwrap();
+        let system_roots = "-----BEGIN CERTIFICATE-----\nU1lTVEVN\n-----END CERTIFICATE-----\n";
+        std::fs::write(certs.join("ca-certificates.crt"), system_roots).unwrap();
+        install_trust_cas(rootfs.path(), &pems(&[ROOT_FIXTURE])).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(certs.join("ca-certificates.crt")).unwrap(),
+            format!("{system_roots}{ROOT_FIXTURE}")
+        );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(certs.join("minimal-box-cas.pem"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o7777, 0o644);
+        assert!(
+            listing(&certs)
+                .iter()
+                .all(|(name, _)| !name.starts_with('.')),
+            "no staging file is left: {:?}",
+            listing(&certs)
+        );
+
+        // A folder at the combined file's name cannot be replaced: the install fails, names the
+        // file, and the bundle keeps the bytes it had.
+        let other = tempfile::tempdir().unwrap();
+        let certs = other.path().join("etc/ssl/certs");
+        let combined = certs.join("minimal-box-cas.pem");
+        std::fs::create_dir_all(combined.join("inside")).unwrap();
+        std::fs::write(certs.join("ca-certificates.crt"), system_roots).unwrap();
+        let error = install_trust_cas(other.path(), &pems(&[ROOT_FIXTURE])).unwrap_err();
+        assert!(
+            error.to_string().contains(&combined.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(certs.join("ca-certificates.crt")).unwrap(),
+            system_roots
+        );
+        assert!(combined.join("inside").is_dir());
+        assert!(
+            listing(&certs)
+                .iter()
+                .all(|(name, _)| !name.starts_with('.')),
+            "{:?}",
+            listing(&certs)
         );
     }
 

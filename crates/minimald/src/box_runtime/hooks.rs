@@ -114,3 +114,44 @@ pub(super) async fn run_hook_plan(plan: HookPlan) {
         }
     }
 }
+
+impl crate::hooks::BoxCommands for crate::hooks::InjectedCommands {
+    async fn command(
+        &self,
+        program: &str,
+        args: &[&str],
+        extra_env: BTreeMap<String, String>,
+    ) -> std::io::Result<std::process::Command> {
+        let mut vars = self.vars.clone();
+        vars.extend(extra_env);
+        let injection = crate::nsenter::Injection::new(self.leader_pid, program, args)
+            .with_cwd(self.cwd.clone())
+            .with_env(vars);
+        let injection = if self.seal_none_box {
+            injection.seal_none_box()
+        } else {
+            injection
+        };
+        placed_injection_command(
+            injection,
+            &self.box_id,
+            self.leaf.as_ref(),
+            self.host_ip_enforced,
+            self.cohort,
+        )
+        .map_err(std::io::Error::other)
+    }
+}
+
+impl crate::hooks::BoxCommands for HostHandle {
+    fn command(
+        &self,
+        program: &str,
+        args: &[&str],
+        extra_env: BTreeMap<String, String>,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::Command>> + Send {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        let program = program.to_string();
+        async move { self.command_in_box_env(program, args, extra_env).await }
+    }
+}

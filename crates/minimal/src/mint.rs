@@ -2,7 +2,7 @@
 //! key, and registers the box and that key with the Box Egress Proxy over its control socket.
 
 use std::fmt;
-use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::io::{self, BufRead as _, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -700,7 +700,7 @@ fn run_key_tool_within(
     stdin: Option<&str>,
     timeout: Duration,
 ) -> Result<std::process::Output, ClientKeyError> {
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
     use std::process::Stdio;
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
@@ -1059,22 +1059,14 @@ impl ControlClient {
         request: &impl serde::Serialize,
         what: &'static str,
     ) -> Result<Reply, MintError> {
-        let mut line = serde_json_lenient::to_string(request).map_err(|error| {
-            MintError::Control(io::Error::new(io::ErrorKind::InvalidData, error))
-        })?;
-        line.push('\n');
-        self.stream
-            .get_mut()
-            .write_all(line.as_bytes())
+        minimald_rpc::lines::write_json_line(self.stream.get_mut(), request)
             .map_err(MintError::Control)?;
-        let mut answer = String::new();
-        let read = self
-            .stream
-            .read_line(&mut answer)
-            .map_err(MintError::Control)?;
-        if read == 0 {
-            return Err(MintError::Control(io::ErrorKind::UnexpectedEof.into()));
-        }
+        let answer = minimald_rpc::lines::read_line(
+            &mut self.stream,
+            minimald_rpc::lines::MAX_REPLY_LINE_BYTES,
+        )
+        .map_err(|error| MintError::Control(error.into()))?
+        .ok_or_else(|| MintError::Control(io::ErrorKind::UnexpectedEof.into()))?;
         let reply: Reply = serde_json_lenient::from_str(&answer).map_err(|error| {
             MintError::Control(io::Error::new(io::ErrorKind::InvalidData, error))
         })?;
@@ -1117,16 +1109,14 @@ impl ControlClient {
     }
 
     fn send_audit(&mut self, subjects: &[String], follow: bool) -> Result<(), MintError> {
-        let mut line = serde_json_lenient::to_string(&bep::control::AuditRequest::ReadAudit {
-            subjects: subjects.to_vec(),
-            follow,
-        })
-        .map_err(|error| MintError::Control(io::Error::new(io::ErrorKind::InvalidData, error)))?;
-        line.push('\n');
-        self.stream
-            .get_mut()
-            .write_all(line.as_bytes())
-            .map_err(MintError::Control)?;
+        minimald_rpc::lines::write_json_line(
+            self.stream.get_mut(),
+            &bep::control::AuditRequest::ReadAudit {
+                subjects: subjects.to_vec(),
+                follow,
+            },
+        )
+        .map_err(MintError::Control)?;
         tracing::debug!(?subjects, follow, path = %self.path.display(), "asked the proxy for the audit records");
         Ok(())
     }
@@ -1880,6 +1870,7 @@ impl Drop for ProxyRegistration {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;
+    use std::io::Write as _;
     use std::sync::Arc;
 
     use bep::boxes::BoxRegistry;
@@ -1989,6 +1980,57 @@ pub(crate) mod tests {
                 held.push(stream);
             }
         });
+    }
+
+    /// The control client reads each reply through the shared line reader: an early close is
+    /// an unexpected end, a cut reply says how many bytes came, and an overlong reply is refused.
+    #[test]
+    fn mint_reads_lines_through_the_shared_reader() {
+        let overlong = vec![b'x'; minimald_rpc::lines::MAX_REPLY_LINE_BYTES + 1];
+        let cases: [(&[u8], io::ErrorKind, &str); 3] = [
+            (b"", io::ErrorKind::UnexpectedEof, ""),
+            (
+                b"{\"ok\":",
+                io::ErrorKind::UnexpectedEof,
+                "the connection closed after 6 bytes of a line and before its newline",
+            ),
+            (
+                &overlong,
+                io::ErrorKind::InvalidData,
+                "the line passed 1048576 bytes without a newline",
+            ),
+        ];
+        for (sent, kind, said) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("control.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let sent = sent.to_vec();
+            let proxy = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the client stops reading at the bound and may close first"
+                )]
+                let _ = (&stream).write_all(&sent);
+            });
+            let mut client = ControlClient::connect(&path).unwrap();
+            let error = client
+                .ask(
+                    &serde_json_lenient::json!({"op": "status"}),
+                    "the status read",
+                )
+                .unwrap_err();
+            proxy.join().unwrap();
+            let MintError::Control(error) = &error else {
+                panic!("the reply is a control failure, got {error:?}");
+            };
+            assert_eq!(error.kind(), kind, "{error}");
+            assert!(error.to_string().contains(said), "{error}");
+        }
     }
 
     #[test]

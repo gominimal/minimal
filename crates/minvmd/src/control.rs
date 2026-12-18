@@ -22,7 +22,7 @@
 //! (`audit/box-admissions.log` in the host dir the sockets live in).
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -40,9 +40,7 @@ use minimald_rpc::{
 use crate::box_registry::{AllocationError, BoxRegistry, BuildRow, ClientBoxSpec};
 use crate::net::answerer::AnswererStatus;
 
-/// The control socket's file name inside the host dir, beside `paths::SSH_SOCK_FILE`. It is not in
-/// the `paths` crate, whose other consumers have no box table.
-pub const CONTROL_SOCK_FILE: &str = "control.sock";
+pub use vmhost::names::CONTROL_SOCK_FILE;
 
 /// The in-VM daemon's control channel's file name, beside the control socket in the host dir.
 pub const GUEST_CONTROL_SOCK_FILE: &str = "guest-control.sock";
@@ -996,7 +994,7 @@ where
 
 /// The in-VM daemon's sessions, as each one's state.
 fn read_guest_listing(guest_rpc_sock: &Path) -> anyhow::Result<minimald_rpc::ListSessionsResponse> {
-    crate::rpc_client::call_oneshot_blocking::<minimald_rpc::ListSessions>(
+    vmhost::stop::call_oneshot_blocking::<minimald_rpc::ListSessions>(
         guest_rpc_sock,
         (),
         GUEST_LIST_CONNECT_TIMEOUT,
@@ -2291,35 +2289,16 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
 /// Read one line (terminated by `\n`) of the box control request. A
 /// connection that closes before sending a line reads as no request; a line
 /// past [`MAX_REQUEST_LINE`] is refused.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "cut at `read`, the byte count `read()` reported, or at `newline`, an index `position` found inside `buf[..read]`"
-)]
+///
+/// A partial line at EOF, from a client that died mid-write, is handed back to be answered with
+/// a parse refusal rather than hanging the slot on a timeout.
 fn read_request_line(stream: &mut UnixStream) -> std::io::Result<Option<String>> {
-    let mut line = Vec::new();
-    let mut buf = [0u8; 1024];
-    loop {
-        let read = stream.read(&mut buf)?;
-        if read == 0 {
-            return if line.is_empty() {
-                Ok(None)
-            } else {
-                // A partial line at EOF, from a client that died mid-write, is handed back to be
-                // answered with a parse refusal rather than hanging the slot on a timeout.
-                Ok(Some(String::from_utf8_lossy(&line).into_owned()))
-            };
+    match minimald_rpc::lines::read_line(&mut std::io::BufReader::new(stream), MAX_REQUEST_LINE) {
+        Ok(line) => Ok(line),
+        Err(minimald_rpc::lines::LineError::Cut { partial }) => {
+            Ok(Some(String::from_utf8_lossy(&partial).into_owned()))
         }
-        if let Some(newline) = buf[..read].iter().position(|byte| *byte == b'\n') {
-            line.extend_from_slice(&buf[..newline]);
-            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
-        }
-        line.extend_from_slice(&buf[..read]);
-        if line.len() > MAX_REQUEST_LINE {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("box control request exceeded {MAX_REQUEST_LINE} bytes without a newline"),
-            ));
-        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -2363,14 +2342,7 @@ fn mirror_collisions_reply(line: &str, boxes: &BoxRegistry) -> Option<MirrorColl
 }
 
 fn write_json_line(stream: &mut UnixStream, reply: &impl serde::Serialize) -> std::io::Result<()> {
-    let mut line = serde_json_lenient::to_string(reply).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("control reply did not serialize: {error}"),
-        )
-    })?;
-    line.push('\n');
-    stream.write_all(line.as_bytes())
+    minimald_rpc::lines::write_json_line(stream, reply)
 }
 
 /// Reads the node's collided mirror ports from the VM host daemon's control socket at
@@ -2379,17 +2351,20 @@ fn write_json_line(stream: &mut UnixStream, reply: &impl serde::Serialize) -> st
 /// `None` when the socket is not there, the exchange fails or passes [`MIRROR_COLLISIONS_TIMEOUT`],
 /// or the daemon answers with a refusal because it predates the verb.
 pub async fn read_mirror_collisions(sock_path: &Path) -> Option<Vec<u16>> {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    use minimald_rpc::lines::{MAX_REPLY_LINE_BYTES, read_line, write_json_line};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
     let exchange = async {
         let mut stream = tokio::net::UnixStream::connect(sock_path).await.ok()?;
-        let mut line = serde_json_lenient::to_string(&HostReadRequest::MirrorCollisions).ok()?;
-        line.push('\n');
-        stream.write_all(line.as_bytes()).await.ok()?;
-        let mut reply = String::new();
-        tokio::io::BufReader::new(&mut stream)
-            .read_line(&mut reply)
+        let mut request = Vec::new();
+        write_json_line(&mut request, &HostReadRequest::MirrorCollisions).ok()?;
+        stream.write_all(&request).await.ok()?;
+        // One byte past the bound lets the shared reader tell a long line from a full one.
+        let mut reply = Vec::new();
+        tokio::io::BufReader::new((&mut stream).take(MAX_REPLY_LINE_BYTES as u64 + 1))
+            .read_until(b'\n', &mut reply)
             .await
             .ok()?;
+        let reply = read_line(&mut reply.as_slice(), MAX_REPLY_LINE_BYTES).ok()??;
         serde_json_lenient::from_str::<MirrorCollisionsReply>(reply.trim())
             .ok()
             .map(|reply| reply.mirror_collisions)
@@ -2745,14 +2720,7 @@ fn release_box_name(
 }
 
 fn write_reply(stream: &mut UnixStream, reply: &BoxControlReply) -> std::io::Result<()> {
-    let mut line = serde_json_lenient::to_string(reply).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("box control reply did not serialize: {error}"),
-        )
-    })?;
-    line.push('\n');
-    stream.write_all(line.as_bytes())
+    minimald_rpc::lines::write_json_line(stream, reply)
 }
 
 /// Serve the in-VM daemon's admit report: record the reported port inside the grant the row's
@@ -4261,6 +4229,58 @@ mod tests {
         if vmm_uid() != Some(stranger) {
             assert!(check_guest_peer_uid(stranger).is_err());
         }
+    }
+
+    #[test]
+    fn control_socket_reads_lines_through_the_shared_reader() {
+        let (mut server, mut client) = TestStream::pair().unwrap();
+        client
+            .write_all(b"{\"verb\":\"mirror_collisions\"}\n")
+            .unwrap();
+        assert_eq!(
+            read_request_line(&mut server).unwrap().as_deref(),
+            Some("{\"verb\":\"mirror_collisions\"}")
+        );
+        client.write_all(b"commit\n").unwrap();
+        assert_eq!(
+            read_request_line(&mut server).unwrap().as_deref(),
+            Some("commit")
+        );
+
+        let reply = BoxControlReply::Error {
+            error: "no such box".to_string(),
+        };
+        write_reply(&mut server, &reply).unwrap();
+        let mut sent = String::new();
+        BufReader::new(&mut client).read_line(&mut sent).unwrap();
+        assert_eq!(
+            sent,
+            format!("{}\n", serde_json_lenient::to_string(&reply).unwrap())
+        );
+
+        client.write_all(b"{\"verb\":").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(
+            read_request_line(&mut server).unwrap().as_deref(),
+            Some("{\"verb\":")
+        );
+        assert!(read_request_line(&mut server).unwrap().is_none());
+
+        let (mut server, mut client) = TestStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let _ = client.write_all(&vec![b'x'; MAX_REQUEST_LINE + 1]);
+        });
+        let error = read_request_line(&mut server).unwrap_err();
+        drop(server);
+        writer.join().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            minimald_rpc::lines::LineError::TooLong {
+                limit: MAX_REQUEST_LINE
+            }
+            .to_string()
+        );
     }
 
     use minimald_rpc::{
