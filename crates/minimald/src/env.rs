@@ -37,11 +37,9 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-const MIN_SCRIPT: &str = include_str!("env_min_helper.sh");
-
-/// [`MIN_SCRIPT`] for `release`, as [`commands::helper_for_release`] fills it in.
+/// The `min` helper of a session box for `release`.
 fn min_script(release: &str) -> String {
-    commands::helper_for_release(MIN_SCRIPT, release)
+    mctx::min_helper(BoxKind::Session, release)
 }
 
 /// Marks a hook file as ours, so a file the rootfs already carries (zsh's global rc) is appended to
@@ -1156,16 +1154,10 @@ enum TaskTrace {
     Parent(Option<String>),
 }
 
-/// The prefix name of a request whose helper opted out of telemetry:
-/// `otel%off%<method>%<data>`. Its one meaningful value is
-/// [`minimald_rpc::trace::OTEL_OFF`]; any other is ignored, as
-/// [`minimald_rpc::trace::opted_out`] ignores it.
-const OTEL_PREFIX: &str = "otel";
-
 /// The span one helper request is handled in, the request with its prefix removed, and what the
 /// request's trace hands a task it runs ([`TaskTrace`]).
 ///
-/// The helper (`env_min_helper.sh`, `__min_rpc`) sends `otel%off%<method>%<data>` when the box has
+/// The helper (`__min_rpc` in [`commands::MIN_HELPER`]) sends `otel%off%<method>%<data>` when the box has
 /// `MINIMAL_OTEL=off`, else `traceparent%<w3c traceparent>%<method>%<data>` when the box has a
 /// `TRACEPARENT`, else the bare `<method>%<data>`. The request gets a root span of its own that
 /// adopts the forwarded context ([`BoxHost::adopt_trace`]), so the mailbox messages sent while
@@ -1187,17 +1179,9 @@ fn channel_request_span<'a>(
     session_id: Option<boxes::SessionId>,
     host: &dyn BoxHost,
 ) -> (tracing::Span, &'a str, TaskTrace) {
-    let (traceparent, opted_out, request) = match line.split_once('%') {
-        Some(("traceparent", rest)) => match rest.split_once('%') {
-            Some((tp, request)) => (Some(tp), false, request),
-            None => (None, false, rest),
-        },
-        Some((OTEL_PREFIX, rest)) => match rest.split_once('%') {
-            Some((value, request)) => (None, value == minimald_rpc::trace::OTEL_OFF, request),
-            None => (None, false, rest),
-        },
-        _ => (None, false, line),
-    };
+    let split = mctx::InBoxRequest::split(line);
+    let (traceparent, request) = (split.traceparent, split.request);
+    let opted_out = split.otel == Some(minimald_rpc::trace::OTEL_OFF);
     let method = channel_method(request);
     let span = tracing::info_span!(
         parent: None,
@@ -1264,7 +1248,11 @@ impl BoxChannel {
             // An opted-out request keeps its command line out of the records,
             // the file log's included.
             if trace != TaskTrace::OptedOut {
-                tracing::trace!("session channel handling: {}", loggable_request(&line));
+                tracing::trace!(
+                    box_kind = "session",
+                    "session channel handling: {}",
+                    loggable_request(&line)
+                );
             }
             // Boxed: the handler's future is large (every subcommand's state in
             // one `async fn`) and it is awaited once per request, not per byte.
@@ -1302,7 +1290,7 @@ impl BoxChannel {
         let add_dep = match command {
             InBoxCommand::AddTransient => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    let _ = writeln!(stream, "error: no such package '{n}'");
+                    let _ = writeln!(stream, "{}", mctx::no_such_package(n));
                     None
                 }
                 Ok(pkgs) => {
@@ -1312,7 +1300,7 @@ impl BoxChannel {
             },
             InBoxCommand::AddBuild => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    let _ = writeln!(stream, "error: no such package '{n}'");
+                    let _ = writeln!(stream, "{}", mctx::no_such_package(n));
                     None
                 }
                 Ok(pkgs) => {
@@ -1322,7 +1310,7 @@ impl BoxChannel {
             },
             InBoxCommand::AddRuntime => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    let _ = writeln!(stream, "error: no such package '{n}'");
+                    let _ = writeln!(stream, "{}", mctx::no_such_package(n));
                     None
                 }
                 Ok(pkgs) => {
@@ -1332,7 +1320,7 @@ impl BoxChannel {
             },
             InBoxCommand::AddSession => match self.parse_pkgs_line(data) {
                 Err(n) => {
-                    let _ = writeln!(stream, "error: no such package '{n}'");
+                    let _ = writeln!(stream, "{}", mctx::no_such_package(n));
                     None
                 }
                 Ok(pkgs) => {
@@ -1605,28 +1593,9 @@ impl BoxChannel {
         }
     }
 
-    /// Implements `min search <term>`.
+    /// Implements `min search <term>`, as every kind of box answers it.
     fn search(&self, term: &str, stream: &mut UnixStream) {
-        for (bsr, m) in self.graph.fuzzy_name_search(term, 8).iter() {
-            let b = self.graph.get(bsr).unwrap();
-            let name = &b.name;
-            if name.ends_with(" (prebuilt)") {
-                continue;
-            }
-
-            let _ = write!(stream, "msg: * {name}");
-            if let Some(v) = b.upstream_version() {
-                let _ = write!(stream, " (version {v})");
-            }
-            if !m.outputs.is_empty() {
-                let _ = write!(
-                    stream,
-                    " [provides {}]",
-                    m.outputs.keys().cloned().collect::<Vec<_>>().join(",")
-                );
-            }
-            let _ = writeln!(stream);
-        }
+        mctx::write_search(&self.graph, term, stream);
     }
 
     /// Implements `min check [--packages] [--stacks] [--profiles] [--fix] [names...]`:
@@ -1637,6 +1606,10 @@ impl BoxChannel {
 
         if !self.host.is_running() {
             let _ = writeln!(stream, "error: session is gone");
+            return;
+        }
+        if let Err(refusal) = mctx::CheckArgs::parse(args) {
+            let _ = writeln!(stream, "error: {refusal}");
             return;
         }
 
@@ -1651,23 +1624,15 @@ impl BoxChannel {
         let mut end = None;
         while let Some(step) = steps.next().await {
             match step {
-                SideOpStep::Lines(lines) => {
-                    for line in lines {
-                        let _ = writeln!(stream, "msg:{line}");
-                    }
-                }
+                SideOpStep::Lines(lines) => mctx::write_msg_lines(stream, lines),
                 SideOpStep::End(e) => end = Some(e),
                 SideOpStep::Build(_) | SideOpStep::Chunk(_) => {}
             }
         }
 
-        // Report the propagated outcome; only a clean run claims success.
+        // Only a clean run claims success.
         let end = end.unwrap_or_else(|| SideOpEnd::unreported("check"));
-        if end.ok {
-            let _ = writeln!(stream, "msg:{}", end.message);
-        } else {
-            let _ = writeln!(stream, "error: {}", end.message);
-        }
+        mctx::write_check_end(stream, end.ok, &end.message);
     }
 
     /// Implements `min patched-pkg <pkgname>`.
@@ -2630,16 +2595,7 @@ fn canonicalize_utf8(path: &Utf8Path) -> std::io::Result<Utf8PathBuf> {
 /// `traceparent%<id>%` or `otel%<value>%` prefix ([`channel_request_span`]).
 /// `None` when the line is not a `run` request.
 fn run_data_bytes(raw: &[u8]) -> Option<&[u8]> {
-    fn split_pct(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-        let at = bytes.iter().position(|b| *b == b'%')?;
-        Some((&bytes[..at], &bytes[at + 1..]))
-    }
-    let (mut method, mut rest) = split_pct(raw)?;
-    if method == b"traceparent" || method == OTEL_PREFIX.as_bytes() {
-        (_, rest) = split_pct(rest)?;
-        (method, rest) = split_pct(rest)?;
-    }
-    (method == b"run").then_some(rest)
+    mctx::request_bytes(raw).strip_prefix(b"run%")
 }
 
 /// Settles an in-box run's task variables: a relaying helper's caller fills
@@ -3599,7 +3555,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(&helper, min_script(mfile::legacy::this_release())).unwrap();
         let sent_line = tmp.path().join("line");
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -3697,7 +3653,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(&helper, min_script(mfile::legacy::this_release())).unwrap();
 
         // The crafted name would `touch` this if bash evaluated the subscript.
         let marker = tmp.path().join("pwned");
@@ -3765,7 +3721,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let helper = tmp.path().join("min_helper.sh");
-        std::fs::write(&helper, MIN_SCRIPT).unwrap();
+        std::fs::write(&helper, min_script(mfile::legacy::this_release())).unwrap();
 
         // Created only if the parenthesised value were expanded.
         let marker = tmp.path().join("ran");
@@ -4520,7 +4476,7 @@ exit $rc
     /// the host, and makes no request.
     #[test]
     fn in_box_add_session_flag_is_refused_from_0_9() {
-        assert!(MIN_SCRIPT.contains(commands::REFUSES_OLD_SPELLINGS_LINE));
+        assert!(commands::MIN_HELPER.contains(commands::REFUSES_OLD_SPELLINGS_LINE));
         assert!(min_script("0.9.0").contains("__min_refuses_old_spellings=1\n"));
         assert!(min_script("0.8.0").contains("__min_refuses_old_spellings=0\n"));
 
@@ -4607,15 +4563,21 @@ exit $rc
     /// Each `min` command that every kind of box offers prints the same
     /// help and the same usage error, with the same exit code, from the
     /// session box's helper and the task box's helper. `min` alone lists
-    /// each of them the same way in both.
-    #[test]
-    fn in_box_commands_answer_alike_in_every_box() {
+    /// each of them the same way in both. The session box answers
+    /// `min check` with the lines the task box sends, so `min check` prints
+    /// the same text and exits with the same code in both.
+    #[tokio::test]
+    async fn in_box_commands_answer_alike_in_every_box() {
         let session = tempfile::tempdir().unwrap();
         install_min_helpers(session.path(), &attach_env_files()).unwrap();
         let task = tempfile::tempdir().unwrap();
         let task_bin = task.path().join("usr/bin");
         std::fs::create_dir_all(&task_bin).unwrap();
-        std::fs::write(task_bin.join("min"), commands::TASK_BOX_HELPER).unwrap();
+        std::fs::write(
+            task_bin.join("min"),
+            mctx::min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
 
         let mut asked = vec!["add --bogus jq".to_string()];
         for typed in commands::shared() {
@@ -4669,6 +4631,41 @@ exit $rc
                     "`min {args}` lists `{typed}` differently in a task box: {task_usage}"
                 );
             }
+        }
+
+        let (_state, _rootfs, _cwd, mut chan) = setup_channel_with(StandInBox::default(), "web");
+        let refused = reply_to(&mut chan, "check%--bogus").await;
+        assert_eq!(
+            refused,
+            [format!(
+                "error: {}",
+                mctx::CheckArgs::parse("--bogus").unwrap_err()
+            )]
+        );
+        let checked = reply_to(&mut chan, "check%lint").await;
+        let mut sent_by_task_box = Vec::new();
+        mctx::write_msg_lines(&mut sent_by_task_box, ["", "checked lint", "lint...pass"]);
+        mctx::write_check_end(&mut sent_by_task_box, true, mctx::CHECK_PASSED);
+        assert_eq!(
+            checked.join("\n") + "\n",
+            String::from_utf8(sent_by_task_box).unwrap(),
+            "the session box answers min check in other lines than the task box"
+        );
+        let failed = vec![format!("error: {}", mctx::CHECK_SOME_FAILED)];
+        for (args, reply, code) in [
+            (["check", "--bogus"], &refused, 1),
+            (["check", "lint"], &checked, 0),
+            (["check", "lint"], &failed, 1),
+        ] {
+            let reply = reply.join("\n") + "\n";
+            let in_session = run_min_with_reply(session.path(), &args, &reply);
+            let in_task = run_min_with_reply(task.path(), &args, &reply);
+            assert_eq!(in_session.2, code, "min {args:?}: {in_session:?}");
+            assert_eq!(
+                (&in_session.0, &in_session.1, in_session.2, &in_session.3),
+                (&in_task.0, &in_task.1, in_task.2, &in_task.3),
+                "`min {args:?}` answers differently in a session box and a task box"
+            );
         }
     }
 
@@ -4748,7 +4745,11 @@ exit $rc
         let task = tempfile::tempdir().unwrap();
         let task_bin = task.path().join("usr/bin");
         std::fs::create_dir_all(&task_bin).unwrap();
-        std::fs::write(task_bin.join("min"), commands::TASK_BOX_HELPER).unwrap();
+        std::fs::write(
+            task_bin.join("min"),
+            mctx::min_helper(BoxKind::Task, mfile::legacy::this_release()),
+        )
+        .unwrap();
 
         let failed = Err(Error::Execution {
             idx: 0,
@@ -7640,13 +7641,15 @@ exit $rc
 
     #[tokio::test]
     async fn session_box_serves_every_listed_command() {
-        for method in commands::methods_sent_by(MIN_SCRIPT) {
+        for method in commands::methods_sent_by(commands::MIN_HELPER) {
             assert!(
-                commands::methods(BoxKind::Session).any(|m| m == method),
-                "the session helper sends '{method}', which the list does not offer in a session box"
+                commands::methods(BoxKind::Session)
+                    .chain(commands::methods(BoxKind::Task))
+                    .any(|m| m == method),
+                "the min helper sends '{method}', which the list offers in no kind of box"
             );
         }
-        assert!(commands::methods_sent_by(MIN_SCRIPT).contains(&"search"));
+        assert!(commands::methods_sent_by(commands::MIN_HELPER).contains(&"search"));
 
         let shared = commands::IN_BOX_COMMANDS
             .iter()
@@ -7658,15 +7661,10 @@ exit $rc
                 .take_while(|word| !word.starts_with(['-', '[', '<']))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let session = usage_block(MIN_SCRIPT, &words);
-            let task = usage_block(commands::TASK_BOX_HELPER, &words);
+            let session = usage_block(commands::MIN_HELPER, &words);
             assert!(
                 !session.is_empty(),
-                "the session helper has no usage for '{words}'"
-            );
-            assert_eq!(
-                session, task,
-                "the two helpers print different usage for '{typed}'"
+                "the min helper has no usage for '{words}'"
             );
             for word in typed.split(' ') {
                 assert!(

@@ -206,8 +206,9 @@ pub fn shared() -> impl Iterator<Item = &'static str> {
         .filter_map(|listing| listing.typed)
 }
 
-/// The `min` helper script installed in a task's sandbox.
-pub const TASK_BOX_HELPER: &str = include_str!("min_helper.sh");
+/// The `min` helper script installed in every kind of box, before the host
+/// fills in its release and its kind of box.
+pub const MIN_HELPER: &str = include_str!("min_helper.sh");
 
 /// The line of each in-box `min` helper that [`helper_for_release`] fills in.
 pub const REFUSES_OLD_SPELLINGS_LINE: &str =
@@ -830,12 +831,14 @@ mod tests {
             );
         }
 
-        let sent = methods_sent_by(TASK_BOX_HELPER);
+        let sent = methods_sent_by(MIN_HELPER);
         assert!(sent.contains(&"search"), "{sent:?}");
         for method in &sent {
             assert!(
-                methods(BoxKind::Task).any(|m| m == *method),
-                "the task helper sends '{method}', which the list does not offer in a task box"
+                methods(BoxKind::Task)
+                    .chain(methods(BoxKind::Session))
+                    .any(|m| m == *method),
+                "the min helper sends '{method}', which the list offers in no kind of box"
             );
         }
     }

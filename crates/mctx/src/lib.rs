@@ -40,8 +40,11 @@ mod project_setup;
 pub use project_setup::ProjectSetup;
 
 pub use env::{
-    AttachmentHome, Env, RunCommand, RunCommandError, WdLayout, interpolate_task_strings,
-    session_attachment_error, session_attachment_mappings, task_arg_env, task_run_command,
+    AttachmentHome, CHECK_NO_PROJECT, CHECK_PASSED, CHECK_SOME_FAILED, CheckArgs, Env,
+    InBoxRequest, RunCommand, RunCommandError, WdLayout, check_failed, check_object_lines,
+    interpolate_task_strings, min_helper, no_such_package, request_bytes, session_attachment_error,
+    session_attachment_mappings, task_arg_env, task_run_command, write_check_end, write_msg_lines,
+    write_search,
 };
 use tokio::sync::Semaphore;
 use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
