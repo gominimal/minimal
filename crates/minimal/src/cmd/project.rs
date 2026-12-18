@@ -96,8 +96,8 @@ pub(crate) fn resolve_upload_root_quiet(
 fn resolve_upload_root_and_diagnostics(
     dir: &camino::Utf8Path,
 ) -> Result<(camino::Utf8PathBuf, crate::FileDiagnostics), anyhow::Error> {
-    match mfile::File::from_dir_recursive_quiet(dir.as_std_path()) {
-        Ok(f) => {
+    match crate::project_file_quiet(dir) {
+        Ok(Some(f)) => {
             let diagnostics = crate::FileDiagnostics::of(&f);
             let root = match f.repo_path() {
                 Some(root) => camino::Utf8PathBuf::from_path_buf(root.to_path_buf())
@@ -106,9 +106,7 @@ fn resolve_upload_root_and_diagnostics(
             };
             Ok((root, diagnostics))
         }
-        Err(refusal) if matches!(refusal.error(), mfile::Error::NotFound) => {
-            Ok((dir.to_path_buf(), crate::FileDiagnostics::default()))
-        }
+        Ok(None) => Ok((dir.to_path_buf(), crate::FileDiagnostics::default())),
         Err(refusal) => Err(crate::FileRefusal::wrap(
             anyhow::anyhow!(
                 "found a broken {name} while walking up from {dir}: {e}",
