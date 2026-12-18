@@ -39,6 +39,13 @@ use crate::net::kernel_config::{
 use netcore::frame::Facts;
 use netcore::ingress::Heard;
 use netcore::split::IngressFor;
+pub use vmhost::names::{
+    BUILD_ROWS_FILE, BuildRow, KEPT_BOXES_FILE, PersistedBox, REGISTRY_FILE, persisted_box_names,
+};
+use vmhost::names::{
+    BUILD_ROWS_FILE_VERSION, BuildRowEntry, BuildRowsFile, Creation, KEPT_BOXES_FILE_VERSION,
+    KeptBoxEntry, KeptBoxesFile, REGISTRY_FILE_VERSION, RegistryFile, parse_kept_boxes,
+};
 
 /// The per-row cap on runtime-admitted ports. An admit that names a new port at the cap is
 /// refused. A re-admit of a held port is answered as recorded, so a retried lost reply never
@@ -86,11 +93,6 @@ const _: () = assert!(
     "NET-138 bounds a detached row's withdrawal at 60 s from its attachment's end"
 );
 
-pub const REGISTRY_FILE: &str = "box-registry.json";
-
-/// A file of any other version is not read, which leaves those boxes rowless.
-const REGISTRY_FILE_VERSION: u32 = 1;
-
 /// The file the registry persists its held box names to ([`BoxRegistry::hold_box_name`]). Separate
 /// from [`REGISTRY_FILE`], because [`RegistryFile`] denies unknown fields, and a bad file here
 /// costs the holds alone, never a creation.
@@ -106,13 +108,6 @@ pub const HOST_IP_IDS_FILE: &str = "box-host-ip-ids.json";
 
 const HOST_IP_IDS_FILE_VERSION: u32 = 1;
 
-/// The file the registry persists the kind of each build row's creation to ([`BuildRow`]), by
-/// box id. Separate so a daemon without build rows still reads the registry file and reads a
-/// build row's creation there as an ordinary box's.
-pub const BUILD_ROWS_FILE: &str = "box-build-rows.json";
-
-const BUILD_ROWS_FILE_VERSION: u32 = 1;
-
 /// The file the registry persists each held `host_ip` box's declared egress policy and
 /// credentialed lane to ([`BoxRegistry::admit_host_ip_box`]), resident or set aside. A restart
 /// reloads them as set-aside rules, so a box the guest reports running gets its egress back
@@ -120,16 +115,6 @@ const BUILD_ROWS_FILE_VERSION: u32 = 1;
 pub const HOST_IP_RULES_FILE: &str = "box-host-ip-rules.json";
 
 const HOST_IP_RULES_FILE_VERSION: u32 = 1;
-
-/// The file the registry persists each box that has no row to, by box id with its name: a
-/// `host_ip` or `none` box ([`BoxRegistry::hold_box_name`]). A hold reloaded after a restart is
-/// dropped when nothing re-makes it, so a hold alone does not record the box. This file keeps the
-/// box from its first hold until its destroy
-/// ([`BoxRegistry::retire_host_ip_box`] with [`minimald_rpc::HostIpBoxEnd::Destroyed`]), so a
-/// stopped VM's listing still has a box that exited before its VM stopped.
-pub const KEPT_BOXES_FILE: &str = "box-kept-boxes.json";
-
-const KEPT_BOXES_FILE_VERSION: u32 = 1;
 
 /// How long a hold reloaded from [`HELD_NAMES_FILE`] stands unconfirmed before it is dropped
 /// ([`BoxRegistry::expire_unconfirmed_holds`]). Only a host client re-makes a hold, with its
@@ -768,55 +753,22 @@ pub struct ClientBoxSpec {
     pub dynamic_allowed_range: Option<(u16, u16)>,
 }
 
-/// What a build row is for. A build row is not a box: no listing shows it, and no detach grace
-/// ends it. The kind persists in [`BUILD_ROWS_FILE`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BuildRow {
-    /// The row a host-address box's own builds attach under. The box's
-    /// retirement withdraws it ([`BoxRegistry::withdraw_build_row`]).
-    Requester,
-    /// The row of one build grant. Its grant lives only in this process, so
-    /// a reload retires the row ([`BoxRegistry::persisting_to`]).
-    Grant,
+/// What the registry makes of a [`Creation`]: its row's box id and declaration.
+trait RegisteredCreation: Sized {
+    fn new(
+        spec: &ClientBoxSpec,
+        switch_address: Ipv4Addr,
+        loopback_address: Ipv4Addr,
+        task_addresses: Vec<Ipv4Addr>,
+        id: BoxId,
+    ) -> Self;
+
+    fn id(&self) -> BoxId;
+
+    fn spec(&self) -> ClientBoxSpec;
 }
 
-/// One client box's creation as the registry keeps it past its row and persists it
-/// ([`BoxRegistry::persisting_to`]): the declaration its creator registered, the addresses and
-/// box id the registration handed back, and whether a row stands for it.
-///
-/// A creation lives from its registration until its creator withdraws the box
-/// ([`BoxRegistry::withdraw_client_box`]) or a new registration takes its name. A row withdrawn at
-/// the end of its detach grace or resume bound leaves the creation dormant (`standing: false`)
-/// for [`BoxRegistry::resume_client_box`]. A new registration under a dormant creation's name
-/// leaves it superseded ([`Creations`]): still resumable by its box id once no live row holds the
-/// name. Until its creator withdraws it, a creation keeps its switch and task addresses out of
-/// the hand-out book and its loopback address as the answerer's link for its name. At most one
-/// creation per box name is the name's own.
-///
-/// The file holds one JSON object per creation in [`RegistryFile::boxes`].
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Creation {
-    name: String,
-    box_id: minimald_rpc::BoxId,
-    switch_address: Ipv4Addr,
-    loopback_address: Ipv4Addr,
-    ingress_ports: Vec<u16>,
-    egress: Option<EgressPolicy>,
-    credentialed_upstream: Option<boxes::CredentialedUpstream>,
-    dynamic_ingress: Option<DynamicIngress>,
-    dynamic_allowed_range: Option<(u16, u16)>,
-    /// Persisted so a reload and a resume restore the box's task rows.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    task_addresses: Vec<Ipv4Addr>,
-    standing: bool,
-    /// Persists in [`BUILD_ROWS_FILE`], never in the registry file.
-    #[serde(skip)]
-    build_row: Option<BuildRow>,
-}
-
-impl Creation {
+impl RegisteredCreation for Creation {
     fn new(
         spec: &ClientBoxSpec,
         switch_address: Ipv4Addr,
@@ -895,13 +847,6 @@ impl std::ops::DerefMut for Creations {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RegistryFile {
-    version: u32,
-    boxes: Vec<Creation>,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct HeldNamesFile {
     version: u32,
     held_names: BTreeMap<String, Option<boxes::SessionId>>,
@@ -913,20 +858,6 @@ struct HostIpIdsFile {
     version: u32,
     ids: Vec<boxes::BoxId>,
     credentialed: Vec<boxes::BoxId>,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BuildRowsFile {
-    version: u32,
-    build_rows: Vec<BuildRowEntry>,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BuildRowEntry {
-    box_id: minimald_rpc::BoxId,
-    kind: BuildRow,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -944,23 +875,6 @@ struct HostIpRulesEntry {
     session: boxes::SessionId,
     declared: Option<EgressPolicy>,
     credentialed_upstream: bool,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeptBoxesFile {
-    version: u32,
-    boxes: Vec<KeptBoxEntry>,
-}
-
-/// `name` is `None` for a box the in-VM daemon minted an id for (`MintBoxId`) that no hold
-/// named.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeptBoxEntry {
-    box_id: boxes::BoxId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
 }
 
 /// Writes `file` to a sibling temporary file created afresh with mode 0600 (it names this user's
@@ -1024,66 +938,6 @@ fn read_registry_file(path: &std::path::Path) -> Option<Vec<Creation>> {
         Ok(file) => Some(file.boxes),
         Err(error) => set_aside_registry_file(path, &error.to_string()),
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersistedBox {
-    /// The box's name, as its creator registered or last held it. `None`
-    /// for a box that holds no name.
-    pub name: Option<String>,
-    pub id: minimald_rpc::BoxId,
-}
-
-/// Reads the boxes a stopped VM's state dir holds, with no daemon running: the registry's
-/// creations ([`REGISTRY_FILE`], live or dormant) and [`KEPT_BOXES_FILE`]'s boxes.
-///
-/// Read-only, unlike [`read_registry_file`]: a file that is missing, unreadable, unparsable or of
-/// another version holds no boxes and is never written, renamed or set aside. Each box id is
-/// listed once: the registry's boxes in file order, then the kept boxes in id order. Build rows
-/// ([`BuildRow`]) are left out, and a build rows file that cannot be used leaves nothing out.
-#[must_use]
-pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
-    let build_rows: std::collections::HashSet<minimald_rpc::BoxId> =
-        std::fs::read(state_dir.join(BUILD_ROWS_FILE))
-            .ok()
-            .and_then(|bytes| serde_json_lenient::from_slice::<BuildRowsFile>(&bytes).ok())
-            .filter(|file| file.version == BUILD_ROWS_FILE_VERSION)
-            .map(|file| file.build_rows.into_iter().map(|row| row.box_id).collect())
-            .unwrap_or_default();
-    let kept = std::fs::read(state_dir.join(KEPT_BOXES_FILE))
-        .ok()
-        .and_then(|bytes| parse_kept_boxes(&bytes).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, name)| PersistedBox { name, id });
-    let mut seen = std::collections::HashSet::new();
-    persisted_creations(state_dir)
-        .into_iter()
-        .filter(|creation| !build_rows.contains(&creation.box_id))
-        .map(|creation| PersistedBox {
-            name: Some(creation.name),
-            id: creation.box_id,
-        })
-        .chain(kept)
-        .filter(|held| seen.insert(held.id))
-        .collect()
-}
-
-fn persisted_creations(state_dir: &std::path::Path) -> Vec<Creation> {
-    #[derive(serde::Deserialize)]
-    struct Version {
-        version: u32,
-    }
-    let Ok(bytes) = std::fs::read(state_dir.join(REGISTRY_FILE)) else {
-        return Vec::new();
-    };
-    match serde_json_lenient::from_slice::<Version>(&bytes) {
-        Ok(Version { version }) if version == REGISTRY_FILE_VERSION => {}
-        _ => return Vec::new(),
-    }
-    serde_json_lenient::from_slice::<RegistryFile>(&bytes)
-        .map(|file| file.boxes)
-        .unwrap_or_default()
 }
 
 /// Renames the unusable registry file at `path` aside to the same name with an
@@ -1178,21 +1032,6 @@ fn read_held_names_file(path: &std::path::Path) -> BTreeMap<String, Option<boxes
         ),
     }
     BTreeMap::new()
-}
-
-fn parse_kept_boxes(bytes: &[u8]) -> Result<BTreeMap<boxes::BoxId, Option<String>>, String> {
-    match serde_json_lenient::from_slice::<KeptBoxesFile>(bytes) {
-        Ok(file) if file.version == KEPT_BOXES_FILE_VERSION => Ok(file
-            .boxes
-            .into_iter()
-            .map(|entry| (entry.box_id, entry.name))
-            .collect()),
-        Ok(file) => Err(format!(
-            "version {}, this build reads {KEPT_BOXES_FILE_VERSION}",
-            file.version
-        )),
-        Err(error) => Err(error.to_string()),
-    }
 }
 
 /// A file that cannot be read, does not parse, or is of another version reloads no box and is
@@ -11143,7 +10982,7 @@ mod tests {
 
         // The row leaves memory before the drainer writes the file.
         wait_until(
-            || matches!(persisted_creations(dir.path()).as_slice(), [web] if !web.standing),
+            || matches!(vmhost::names::persisted_creations(dir.path()).as_slice(), [web] if !web.standing),
             "the dormant creation is persisted",
         );
         let again = persisted_registry(&dir);

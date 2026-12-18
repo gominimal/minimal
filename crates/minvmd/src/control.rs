@@ -40,9 +40,7 @@ use minimald_rpc::{
 use crate::box_registry::{AllocationError, BoxRegistry, BuildRow, ClientBoxSpec};
 use crate::net::answerer::AnswererStatus;
 
-/// The control socket's file name inside the host dir, beside `paths::SSH_SOCK_FILE`. It is not in
-/// the `paths` crate, whose other consumers have no box table.
-pub const CONTROL_SOCK_FILE: &str = "control.sock";
+pub use vmhost::names::CONTROL_SOCK_FILE;
 
 /// The in-VM daemon's control channel's file name, beside the control socket in the host dir.
 pub const GUEST_CONTROL_SOCK_FILE: &str = "guest-control.sock";
@@ -996,7 +994,7 @@ where
 
 /// The in-VM daemon's sessions, as each one's state.
 fn read_guest_listing(guest_rpc_sock: &Path) -> anyhow::Result<minimald_rpc::ListSessionsResponse> {
-    crate::rpc_client::call_oneshot_blocking::<minimald_rpc::ListSessions>(
+    vmhost::stop::call_oneshot_blocking::<minimald_rpc::ListSessions>(
         guest_rpc_sock,
         (),
         GUEST_LIST_CONNECT_TIMEOUT,
