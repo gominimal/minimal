@@ -1150,6 +1150,11 @@ fn expand_entry(
     };
     let root = camino::Utf8PathBuf::from_path_buf(root)
         .map_err(|_| anyhow::anyhow!("Project path is not valid UTF-8"))?;
+    // The start's checks read the project at its absolute path, as the start resolves it.
+    let start_root = std::fs::canonicalize(&root)
+        .ok()
+        .and_then(|path| camino::Utf8PathBuf::from_path_buf(path).ok())
+        .unwrap_or_else(|| root.clone());
     let mut doc: toml::Table =
         toml::from_slice(&bytes).map_err(|e| invalid(mfile::Error::Format(e)))?;
     mfile::legacy::canonicalize(&mut doc, mfile::legacy::this_release()).map_err(invalid)?;
@@ -1291,7 +1296,7 @@ fn expand_entry(
     }
     // The entry's grants as the start reads them, for the start's checks below.
     let start_grants =
-        super::box_verbs::project_bep_and_grants(&root, Some(&entry.name), &selected)?;
+        super::box_verbs::project_bep_and_grants(&start_root, Some(&entry.name), &selected)?;
     let loadouts = Some(
         selected
             .loadouts
@@ -1445,7 +1450,7 @@ fn expand_entry(
     // An entry with no terminal runs as `min box run` runs it, which needs a written name for an
     // own-address box on a host that runs boxes in a VM.
     let kind = crate::daemon_host_kind(global);
-    if !super::box_verbs::entry_spec_io(&root, Some(&entry.name))?.pty_enabled {
+    if !super::box_verbs::entry_spec_io(&start_root, Some(&entry.name))?.pty_enabled {
         super::box_verbs::refuse_unnamed_own_ip_run_on_vm_host(
             mode,
             kind,
@@ -1460,7 +1465,7 @@ fn expand_entry(
     let (start_bep, start_secrets, start_env, _) = &start_grants;
     super::box_verbs::check_box_grants(
         global,
-        &root,
+        &start_root,
         Some(&entry.name),
         super::box_verbs::creation_host(kind, &activate),
         egress.as_ref(),

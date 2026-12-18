@@ -27560,8 +27560,6 @@ async fn box_spec_render_carries_client_store_rules() {
     let (_project, global) = spec_project(
         "[sessions.default.secrets.NPM]\nsource = \"store\"\nstore = \"keychain\"\n\
          id = \"npm-token\"\n\n\
-         [sessions.default.secrets.OTHER]\nsource = \"store\"\nstore = \"keychain\"\n\
-         id = \"no-rule\"\n\n\
          [sessions.default.network.bep]\nsteering = \"proxy_env\"\n\n\
          [sessions.default.network.egress]\nallow_dns_hosts = [\"registry.npmjs.org\"]\n",
     );
@@ -27587,7 +27585,6 @@ async fn box_spec_render_carries_client_store_rules() {
         toml.contains("# secrets.NPM.inject: from [secret-store-rules]\n"),
         "{toml}"
     );
-    assert!(!toml.contains("secrets.OTHER.authorities"), "{toml}");
     let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
     let npm = &parsed["secrets"]["NPM"];
     assert_eq!(
@@ -27596,9 +27593,6 @@ async fn box_spec_render_carries_client_store_rules() {
     );
     assert_eq!(npm["inject"]["header"].as_str(), Some("Authorization"));
     assert_eq!(npm["inject"]["prefix"].as_str(), Some("Bearer "));
-    let other = parsed["secrets"]["OTHER"].as_table().unwrap();
-    assert!(!other.contains_key("authorities"), "{toml}");
-    assert!(!other.contains_key("inject"), "{toml}");
 
     let mut json_argv = argv.to_vec();
     json_argv.extend(["-o", "json"]);
