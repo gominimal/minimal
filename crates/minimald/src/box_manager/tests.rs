@@ -117,6 +117,7 @@ fn sample_config() -> minimald_rpc::BoxConfig {
         ends_with_run: false,
         attrs: Default::default(),
         sealed_deliveries: Vec::new(),
+        host_task_attachments: Vec::new(),
         root_certificate: None,
         host_trusted_cas: Vec::new(),
         creating_verb: minimald_rpc::CreatingVerb::Session,
@@ -2431,6 +2432,57 @@ async fn creation_order_holder_follows_box_id_time_order() {
             .expect("each created box has a record");
         assert_eq!(record.id, *id, "the record is keyed by the box id");
     }
+}
+
+/// The task attachment entries a create request carries ride the box's
+/// stored record, which is where a launch reads them. A create that carries
+/// one that is not an absolute path is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_task_attachments_ride_the_record() {
+    let (_state, _cache, mngr) = manager().await;
+    let held = vec![
+        boxes::HostTaskAttachment {
+            path: "/work/build-cache".to_string(),
+            file: false,
+            decision: boxes::HostTaskAttachmentDecision::ReadWrite,
+        },
+        boxes::HostTaskAttachment {
+            path: "/work/token".to_string(),
+            file: true,
+            decision: boxes::HostTaskAttachmentDecision::Ignored,
+        },
+    ];
+    let config = minimald_rpc::BoxConfig {
+        host_task_attachments: held.clone(),
+        ..sample_config()
+    };
+    let id = mngr.create_session(config, None).await.unwrap();
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the created box has a record");
+    assert_eq!(record.host_task_attachments, held);
+
+    let refused = mngr
+        .create_session(
+            minimald_rpc::BoxConfig {
+                name: Some("relative".to_string()),
+                host_task_attachments: vec![boxes::HostTaskAttachment {
+                    path: "work/build-cache".to_string(),
+                    file: false,
+                    decision: boxes::HostTaskAttachmentDecision::ReadWrite,
+                }],
+                ..sample_config()
+            },
+            None,
+        )
+        .await
+        .expect_err("an entry that is not an absolute path is refused");
+    assert!(
+        refused.to_string().contains("is not an absolute path"),
+        "{refused}"
+    );
 }
 
 /// The sealed values a create request carries ride the box's stored record, and a host launch

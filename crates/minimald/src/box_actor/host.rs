@@ -3037,6 +3037,7 @@ mod quic443_cohort_tests {
             host_row_bound: false,
             bound_ports: std::collections::BTreeSet::new(),
             sealed_deliveries: Vec::new(),
+            host_task_attachments: Vec::new(),
             infrastructure_cas: Vec::new(),
             host_trusted_cas: Vec::new(),
             ends_with_run: false,

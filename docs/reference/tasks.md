@@ -369,7 +369,7 @@ file or directory. A read-only mapping never creates its source: the path must a
 missing read-only source is an error naming the task and the attachment declaration.
 
 A mapped path is absolute or starts with `~/`. `min` expands the `~` to the user's home
-directory. A task the daemon runs takes only `~/` paths (see below).
+directory. An absolute path names a path on your machine, and your policy decides it (see below).
 
 `mip run <task>` checks each entry against the `[patches]` section of your
 [user policy](./user-policy.md) before it builds the sandbox, and so does a `min run <task>` from
@@ -378,14 +378,32 @@ with `policy denied`. An ignored entry is left out, with a warning. An entry tha
 refuses the run and prints the `[patches] allow` snippet that would approve it, since `mip` does not
 prompt.
 
-A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
-attach only paths under `~/`, which expands to the box's home. The daemon reads the task from
-the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
-policy, so it does not mount host paths for a task. The daemon refuses a task that declares any
-other entry, such as an absolute path, with exit 3. Its message names the task and the entry. The
-daemon mounts none of that task's attachments. For `min task run <task>` on the host, the box exists
-first. The daemon refuses when the box starts the task's command, and the box stays, stopped:
-`min box rm <box>` removes it.
+For a task the daemon runs, a `~/` path expands to the box's home. `min task run <task>` and
+`min box run <task>` on your machine judge each entry that is not under `~/` against the
+`[patches]` section of your [user policy](./user-policy.md) before they create a box. An entry
+that an `allow` rule matches, or that you approve at the prompt on a terminal, is mounted by a
+native daemon at the path it names, read-only or read-write as the entry says. It is a live mount,
+not a copy: a task with a read-write entry can change or delete what is there. An entry that an
+`ignore` rule matches is left out, with a warning. The run is refused with exit 3, and no box is
+created, for an entry that a `deny` rule matches, one that no rule decides when there is no
+terminal to ask on, one you do not approve, and one that is neither under `~/` nor an absolute
+path. A file entry cannot name a directory: declare it under `attachments.dir`. An entry inside a
+read-write directory entry of the same task that your policy does not ignore, or at its path, is
+refused before you are asked: drop the inner entry, or make the outer one read-only.
+
+A box in a VM cannot mount a path of your machine. Where the box would run in a VM, the run is
+refused with exit 3, before any box is created, for each such entry that your policy does not
+ignore. On macOS every box runs in a VM. On Linux, `min --provider local task run <task>` runs
+the task on the native daemon instead.
+
+The daemon reads the task from the box's copy of `minimal.toml`, which anything in the box can
+edit. When the box starts the task's command, it mounts an entry outside `~/` only as the run
+approved it when it created the box. An entry that was not approved, or that the box's copy now
+declares with another setting, refuses the task with exit 3. Its message names the task and the
+entry, and the daemon mounts none of that task's attachments. The box stays, stopped:
+`min box rm <box>` removes it. Start a new run from your machine instead. `min task run` and
+`min run` inside a box attach only paths under `~/`: the daemon holds no copy of your policy, so
+it refuses any other entry with exit 3.
 A [loadout](./loadouts.md) copies host files in when the box starts, and your `[patches]` policy
 judges them then. The box gets a copy, not a live mount, so a loadout does not stand in for a
 socket, a read-write host directory or a file that changes later.
@@ -393,8 +411,8 @@ socket, a read-write host directory or a file that changes later.
 Inside a box, the in-sandbox `min run <task>` helper can run a task from a nested task
 sandbox. Such a task cannot declare attachments, because `~/` there names another home than the
 box's. Its refusal suggests `min task run <task>` only when every entry is under `~/`. A
-`min run <task>` from the command of a task that `min task run` started follows the `~/` rule
-above.
+`min run <task>` from the command of a task that `min task run` started attaches only paths under
+`~/`, as above.
 
 The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path
 under `/home` or `/workbench`. It mounts the mapping on top of the box's read-write mounts, so a

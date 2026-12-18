@@ -474,7 +474,8 @@ impl EnvArgs {
     }
 
     /// Mounts the `attachment` table of `task`, the box's first process, with `~/` as the box's home. The
-    /// caller first refuses an entry outside `~/` (`crate::task_attachments::refuse_attachments_outside_home`).
+    /// caller first refuses an entry outside `~/` that the box's record does not hold as approved
+    /// (`crate::task_attachments::launch_attachments`), and one it holds is mounted at the path it names.
     #[must_use]
     pub fn with_attachments(
         mut self,

@@ -1,11 +1,21 @@
 //! The rule the daemon applies to a task's `attachments.dir` and `attachments.file` entries.
 //!
-//! The daemon reads `minimal.toml` from the box's working tree, which anything in the box can
-//! edit, and holds no copy of the user's `[patches]` policy. So it allows only an entry under
-//! `~/`, expanded against the session's home (see [`mctx::AttachmentHome::Session`]), where `mctx`
-//! refuses a link or a `..` on the path. Any other
-//! entry names a path on the daemon's machine, and the task is refused before anything is read
-//! or mounted.
+//! A task's entries come from the project's `minimal.toml`, and the copy the
+//! daemon reads is the one in the box's working tree, which anything in the box
+//! can edit. The daemon holds no copy of the user's `[patches]` policy to judge
+//! them against, so by itself it allows only what stays inside the box: an
+//! entry under `~/`, which the daemon expands against the session's home (see
+//! [`mctx::AttachmentHome::Session`]; `mctx` refuses a link or a `..` on such a
+//! path). Any other entry names a path on the machine the daemon runs on.
+//!
+//! `min task run` judges those entries of the host's file against the policy
+//! before it creates the box, and the create carries each decision
+//! ([`boxes::Record::host_task_attachments`]). A launch mounts an entry outside
+//! `~/` only as the record holds it ([`launch_attachments`]), and refuses the
+//! task for any other before anything is read or mounted. A daemon in a VM
+//! refuses a create that carries one to be mounted
+//! ([`refuse_host_entries_in_a_vm`]). A loadout's attachments, which `min` judges against the policy too, copy host
+//! files into the box at activation; they are not a live mount.
 //!
 //! A nested `run <task>` from a task's sandbox is judged by [`NestedTaskAttachmentGate`]. That path
 //! expands `~/` against the daemon's own home, so it refuses every entry.
@@ -48,6 +58,97 @@ pub(crate) fn refuse_attachments_outside_home(
         kind = kind(is_file),
         entry = entry.escape_debug(),
     ))
+}
+
+/// Refuses a create that carries `held`, task attachment entries outside
+/// `~/`, on a daemon that runs in a VM (`in_microvm`, the daemon's own
+/// [`crate::server::Config::in_microvm`]), when one of them is to be mounted.
+/// Each names a path on the machine `min` runs on, and in a guest the same
+/// path names something else. An entry the policy ignored is left out of the
+/// box ([`launch_attachments`]), so it needs no path of either machine.
+///
+/// # Errors
+///
+/// The refusal text, naming the first entry to be mounted.
+pub(crate) fn refuse_host_entries_in_a_vm(
+    in_microvm: bool,
+    held: &[boxes::HostTaskAttachment],
+) -> Result<(), String> {
+    let mounted = held
+        .iter()
+        .find(|entry| entry.decision != boxes::HostTaskAttachmentDecision::Ignored);
+    match mounted {
+        Some(entry) if in_microvm => Err(format!(
+            "the task's attachment `{entry}` is not under `~/`: it names a path on the machine \
+             `min` runs on, and this box runs in a VM, which does not see that path. Only a box \
+             of a native Linux daemon can attach one. No box was created.",
+            entry = entry.path.escape_debug(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The entries of `attachment`, task `task_name`'s table, that a launch of
+/// the task's box mounts.
+///
+/// An entry under `~/` is one. An entry outside it is one only when
+/// `approved`, the entries the creating client judged against the user's
+/// `[patches]` policy, holds it with the same kind and the setting the task
+/// declares: the box's copy of the file cannot add an entry, or make a
+/// read-only one read-write. An entry `approved` holds as ignored is left
+/// out.
+///
+/// # Errors
+///
+/// The refusal text, naming the task and the first entry outside `~/` that
+/// `approved` does not hold so. Directory entries come first, each kind in
+/// declaration-key order.
+pub(crate) fn launch_attachments(
+    task_name: &str,
+    mut attachment: mfile::EnvAttachments,
+    approved: &[boxes::HostTaskAttachment],
+) -> Result<mfile::EnvAttachments, String> {
+    use boxes::HostTaskAttachmentDecision as Decision;
+    for is_file in [false, true] {
+        let table = if is_file {
+            &mut attachment.file
+        } else {
+            &mut attachment.dir
+        };
+        let mut ignored = Vec::new();
+        for (entry, setting) in table.iter() {
+            if entry.starts_with("~/") {
+                continue;
+            }
+            let declared = match setting {
+                mfile::AttachmentSetting::ReadOnly => Decision::ReadOnly,
+                mfile::AttachmentSetting::ReadWrite => Decision::ReadWrite,
+            };
+            let decided = approved
+                .iter()
+                .find(|held| held.file == is_file && held.path == *entry)
+                .map(|held| held.decision);
+            match decided {
+                Some(Decision::Ignored) => ignored.push(entry.clone()),
+                Some(decision) if decision == declared => {}
+                _ => {
+                    return Err(format!(
+                        "refused task '{task}': its `{kind}` entry `{entry}` is not under `~/`, \
+                         and the entry in the box's minimal.toml does not match what was approved \
+                         when the box was created; start a new run from the host with \
+                         `min task run {task}`",
+                        task = task_name.escape_debug(),
+                        kind = kind(is_file),
+                        entry = entry.escape_debug(),
+                    ));
+                }
+            }
+        }
+        for entry in ignored {
+            table.remove(&entry);
+        }
+    }
+    Ok(attachment)
 }
 
 /// Refuses a nested `run <task>` that declares any attachment entry. The refusal names
@@ -129,6 +230,49 @@ pub(crate) fn fixture_ctx(manifest: &str) -> (tempfile::TempDir, tempfile::TempD
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daemon_in_a_vm_refuses_a_create_that_carries_a_host_entry() {
+        let held = [boxes::HostTaskAttachment {
+            path: "/work/build-cache".to_string(),
+            file: false,
+            decision: boxes::HostTaskAttachmentDecision::ReadWrite,
+        }];
+        let refused = refuse_host_entries_in_a_vm(true, &held).unwrap_err();
+        assert!(
+            refused.contains("`/work/build-cache`") && refused.contains("this box runs in a VM"),
+            "{refused}"
+        );
+        assert!(refuse_host_entries_in_a_vm(false, &held).is_ok());
+        assert!(refuse_host_entries_in_a_vm(true, &[]).is_ok());
+    }
+
+    /// An entry the policy ignored is left out of the box, so a VM's daemon
+    /// admits a create whose every entry outside `~/` is ignored. Beside an
+    /// entry to be mounted, the refusal names that entry.
+    #[test]
+    fn a_daemon_in_a_vm_admits_a_create_whose_host_entries_are_all_ignored() {
+        use boxes::HostTaskAttachmentDecision as Decision;
+        let held = |path: &str, decision: Decision| boxes::HostTaskAttachment {
+            path: path.to_string(),
+            file: false,
+            decision,
+        };
+        let ignored = [held("/work/ignored", Decision::Ignored)];
+        assert!(refuse_host_entries_in_a_vm(true, &ignored).is_ok());
+
+        for decision in [Decision::ReadOnly, Decision::ReadWrite] {
+            let mixed = [
+                held("/work/ignored", Decision::Ignored),
+                held("/work/build-cache", decision),
+            ];
+            let refused = refuse_host_entries_in_a_vm(true, &mixed).unwrap_err();
+            assert!(
+                refused.contains("`/work/build-cache`") && !refused.contains("/work/ignored"),
+                "{decision:?}: {refused}"
+            );
+        }
+    }
 
     fn attachments(dirs: &[&str], files: &[&str]) -> mfile::EnvAttachments {
         let entries = |keys: &[&str]| {
