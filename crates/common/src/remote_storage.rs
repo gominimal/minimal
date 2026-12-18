@@ -10,6 +10,18 @@ use std::path::{Path, PathBuf};
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The waits before the second, third and fourth attempt at a source download that failed in a way
+/// another attempt may not meet. Each wait grows by up to half again at random, so the builds that
+/// failed together do not try again together. With [`CONNECT_TIMEOUT`] on each attempt, a source
+/// that never accepts the connection fails in about 80 s. A web source that accepts and then
+/// sends nothing ends each attempt after [`FETCH_READ_TIMEOUT`] of silence, so it fails in a little
+/// over four minutes.
+const SOURCE_RETRY_WAITS: &[std::time::Duration] = &[
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(10),
+];
+
 /// [`Storage`] with a bound on the wait for the first answer to a read. The client has no connect
 /// bound, and rules that drop packets leave each attempt waiting minutes for the kernel's retry
 /// limit. The bound ends with the first answer, so it does not limit a long download.
@@ -24,8 +36,14 @@ impl FetchBackend for BoundedStorage<'_> {
     type Request = <Storage as FetchBackend>::Request;
     type Response = <Storage as FetchBackend>::Response;
 
+    /// The read never retries inside the client: [`RemoteStorage::retrying`] owns the retries.
+    /// The client's own loop would retry a refused connect until the bound ended it, and hide
+    /// that cause behind a timeout.
     fn get(&self, url: GcsUrl) -> Result<Self::Request, google_cloud_storage::Error> {
-        self.storage.get(url)
+        Ok(self
+            .storage
+            .get(url)?
+            .with_retry_policy(google_cloud_gax::retry_policy::NeverRetry))
     }
 
     async fn execute(
@@ -49,10 +67,43 @@ pub fn stripped_url(url: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+/// `text` with each URL in it stripped as [`stripped_url`] strips one. A URL runs from its
+/// scheme to the next space, quote, bracket or parenthesis. One that does not parse is replaced
+/// whole, so no credential in it stays. reqwest's errors end with the request's URL, query
+/// included, so an error's text passes through this before it is logged or shown.
+pub fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let start = rest[..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |i| i + 1);
+        let end = rest[at..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')'))
+            .map_or(rest.len(), |i| at + i);
+        out.push_str(&rest[..start]);
+        if start == at {
+            out.push_str(&rest[start..end]);
+        } else {
+            match stripped_url(&rest[start..end]) {
+                Some(url) => out.push_str(&url),
+                None => out.push_str("<url>"),
+            }
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteStorage {
     client: Storage,
     cache: file_cache::FileCache,
+    /// The waits between attempts at a source download: [`SOURCE_RETRY_WAITS`].
+    retry_waits: &'static [std::time::Duration],
+    /// The longest a web source download waits for its next bytes: [`FETCH_READ_TIMEOUT`].
+    read_timeout: std::time::Duration,
 }
 
 impl RemoteStorage {
@@ -79,11 +130,17 @@ impl RemoteStorage {
                 .build()
                 .await?
         };
-        Ok(Self { client, cache })
+        Ok(Self {
+            client,
+            cache,
+            retry_waits: SOURCE_RETRY_WAITS,
+            read_timeout: FETCH_READ_TIMEOUT,
+        })
     }
 
     /// Returns the cached copy of `url`, or downloads it, after the sha256
-    /// check.
+    /// check. A download that fails in a way another attempt may not meet, such as no answer or a
+    /// 503, is tried again after a short wait, up to four attempts in all.
     // Signed and authenticated URLs keep their secrets out of the trace.
     #[tracing::instrument(skip(url), fields(url = stripped_url(url)))]
     pub async fn download_web_with_verification_and_caching(
@@ -92,8 +149,60 @@ impl RemoteStorage {
         sha256: &str,
         op: &OpTracker,
     ) -> Result<PathBuf> {
-        self.download_web_within(CONNECT_TIMEOUT, url, sha256, op)
+        self.download_web_retrying(CONNECT_TIMEOUT, url, sha256, op)
             .await
+    }
+
+    /// [`Self::download_web_within`], tried again as [`Self::retrying`] says. Each attempt has
+    /// its own `bound`.
+    async fn download_web_retrying(
+        &self,
+        bound: std::time::Duration,
+        url: &str,
+        sha256: &str,
+        op: &OpTracker,
+    ) -> Result<PathBuf> {
+        self.retrying(|| {
+            // Each attempt starts the download over, so its progress starts over too.
+            op.reset_progress();
+            self.download_web_within(bound, url, sha256, op)
+        })
+        .await
+    }
+
+    /// Calls `once` until it succeeds, fails in a way [`source_transient`] rejects, or has failed
+    /// after the last of `retry_waits`. Each attempt starts from nothing: a failed one left
+    /// no file in the cache. A failure after more than one attempt is the last attempt's error,
+    /// with the count of attempts.
+    async fn retrying<Fut>(&self, mut once: impl FnMut() -> Fut) -> Result<PathBuf>
+    where
+        Fut: std::future::Future<Output = Result<PathBuf>>,
+    {
+        // A function, not a closure over `&Duration`: such a closure held across an await makes
+        // the callers' `Send` futures fail to prove "general enough".
+        let waits = self.retry_waits.iter().copied().map(jittered);
+        // Boxed so that the futures of the downloads that await this one keep a small layout. A
+        // retry loop inlined deep in a build's future can push rustc past its query depth limit.
+        let (got, attempts) = Box::pin(attempting(waits, || {
+            let attempt = once();
+            async move {
+                attempt.await.map_err(|e| {
+                    if source_transient(&e) {
+                        FetchAttempt::Transient(e)
+                    } else {
+                        FetchAttempt::Final(e)
+                    }
+                })
+            }
+        }))
+        .await;
+        got.map_err(|last| {
+            if attempts > 1 {
+                anyhow::Error::new(GaveUp { attempts, last })
+            } else {
+                last
+            }
+        })
     }
 
     async fn download_web_within(
@@ -107,9 +216,12 @@ impl RemoteStorage {
         // address. reqwest wraps the whole connect in `bound`, and also passes it to hyper-util's
         // connector, which divides it evenly across the addresses and carries no unused time
         // forward.
+        // A server that accepts and then sends nothing ends the attempt after `read_timeout` of
+        // silence, a failure another attempt may not meet.
         // The client sends a `User-Agent` because ftp.gnu.org answers 403 without one.
         let client = crate::fetchers::web_client_builder()
             .connect_timeout(bound)
+            .read_timeout(self.read_timeout)
             .build()?;
         let backend = (&client, &self.cache);
         backend
@@ -149,8 +261,25 @@ impl RemoteStorage {
         sha256: &str,
         op: &OpTracker,
     ) -> Result<PathBuf> {
-        self.download_gcs_within(CONNECT_TIMEOUT, bucket_id, file, sha256, op)
+        self.download_gcs_retrying(CONNECT_TIMEOUT, bucket_id, file, sha256, op)
             .await
+    }
+
+    /// [`Self::download_gcs_within`], tried again as [`Self::retrying`] says. Each attempt has
+    /// its own `bound`.
+    async fn download_gcs_retrying(
+        &self,
+        bound: std::time::Duration,
+        bucket_id: String,
+        file: &str,
+        sha256: &str,
+        op: &OpTracker,
+    ) -> Result<PathBuf> {
+        self.retrying(|| {
+            op.reset_progress();
+            self.download_gcs_within(bound, bucket_id.clone(), file, sha256, op)
+        })
+        .await
     }
 
     async fn download_gcs_within(
@@ -199,7 +328,8 @@ impl RemoteStorage {
 }
 
 /// Names the host and the bound when [`BoundedStorage`] ended the wait. The storage client's own
-/// timeouts carry a different source and keep their own text.
+/// timeouts carry a different source and keep their own text. A connect that failed for another
+/// reason, such as a refusal, names the host it tried and why.
 fn gcs_failure(e: google_cloud_storage::Error, bound: std::time::Duration) -> anyhow::Error {
     let unanswered = std::error::Error::source(&e)
         .is_some_and(|source| source.is::<tokio::time::error::Elapsed>());
@@ -207,6 +337,11 @@ fn gcs_failure(e: google_cloud_storage::Error, bound: std::time::Duration) -> an
         anyhow::Error::from(e).context(format!(
             "could not connect to {GCS_HOST}:443: no answer after {bound:?}"
         ))
+    } else if let Some(context) = web_cause(&e)
+        .filter(|web| !web.is_timeout())
+        .and_then(|web| connect_context(web, bound))
+    {
+        anyhow::Error::from(e).context(context)
     } else {
         anyhow::Error::from(e)
     }
@@ -215,23 +350,145 @@ fn gcs_failure(e: google_cloud_storage::Error, bound: std::time::Duration) -> an
 /// Names the host a web download could not connect to. The URL on the error is the request's
 /// last, so after a redirect it names the redirect target.
 fn connect_failure(e: reqwest::Error, bound: std::time::Duration) -> anyhow::Error {
-    let target = e
-        .url()
-        .and_then(|url| Some((url.host_str()?.to_string(), url.port_or_known_default()?)));
-    match target {
-        Some((host, port)) if e.is_connect() => {
-            let why = if e.is_timeout() {
-                format!("no answer after {bound:?}")
-            } else {
-                let mut cause: &dyn std::error::Error = &e;
-                while let Some(next) = cause.source() {
-                    cause = next;
-                }
-                cause.to_string()
-            };
-            anyhow::Error::from(e).context(format!("could not connect to {host}:{port}: {why}"))
+    match connect_context(&e, bound) {
+        Some(context) => anyhow::Error::from(e).context(context),
+        None => anyhow::Error::from(e),
+    }
+}
+
+/// "could not connect to" the host and port of `e`, and why, when `e` is a failed connect.
+fn connect_context(e: &reqwest::Error, bound: std::time::Duration) -> Option<String> {
+    if !e.is_connect() {
+        return None;
+    }
+    let url = e.url()?;
+    let (host, port) = (url.host_str()?, url.port_or_known_default()?);
+    let why = if e.is_timeout() {
+        format!("no answer after {bound:?}")
+    } else {
+        let mut cause: &dyn std::error::Error = e;
+        while let Some(next) = cause.source() {
+            cause = next;
         }
-        _ => anyhow::Error::from(e),
+        cause.to_string()
+    };
+    Some(format!("could not connect to {host}:{port}: {why}"))
+}
+
+/// The first `reqwest::Error` in the causes of `e`. The storage client's transport errors carry
+/// one.
+fn web_cause<'e>(e: &'e (dyn std::error::Error + 'static)) -> Option<&'e reqwest::Error> {
+    std::iter::successors(Some(e), |c| c.source()).find_map(|c| c.downcast_ref::<reqwest::Error>())
+}
+
+/// Whether a source download that failed with `e` may succeed on another attempt: no answer within
+/// the bound, a connect or name lookup that failed for the moment, a connection that broke before
+/// or during the body, or a 408, 429 or 5xx status. The first error in the chain that says which
+/// decides. A cache error never is: a hash mismatch, a miss in offline mode, or a local I/O
+/// failure. Nor is a connection the host refused, a name the resolver says does not exist, a TLS
+/// certificate failure, a refused redirect, a bad URL, or any other status.
+fn source_transient(e: &anyhow::Error) -> bool {
+    e.chain()
+        .find_map(|cause| {
+            if cause.is::<file_cache::FileCacheError>() {
+                Some(false)
+            } else if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
+                Some(web_transient(e))
+            } else {
+                cause
+                    .downcast_ref::<google_cloud_storage::Error>()
+                    .map(gcs_transient)
+            }
+        })
+        .unwrap_or(false)
+}
+
+fn transient_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500..=599)
+}
+
+fn web_transient(e: &reqwest::Error) -> bool {
+    if let Some(status) = e.status() {
+        return transient_status(status.as_u16());
+    }
+    if <reqwest::Response as crate::fetchers::FetchResponse>::tls_cert_error(e).is_some() {
+        return false;
+    }
+    if e.is_connect() && !e.is_timeout() && connect_settled(e) {
+        return false;
+    }
+    e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
+}
+
+/// Whether a connect that failed with `e` would fail the same way on every attempt: the host
+/// refused the connection, or the resolver answered that the name does not exist. The build box's
+/// fetch gives up on these too. A lookup that timed out or failed for the moment, and a connect
+/// that got no answer, may do better on another attempt.
+fn connect_settled(e: &reqwest::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(c) = cause {
+        if let Some(io) = c.downcast_ref::<std::io::Error>()
+            && (io.kind() == std::io::ErrorKind::ConnectionRefused
+                || (e.is_dns() && no_such_name(io)))
+        {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
+}
+
+/// The texts `getaddrinfo` gives a name that does not exist (`EAI_NONAME`), from glibc, musl and
+/// macOS. The standard library passes on only the text, and a program that never sets a locale
+/// gets it in English. A lookup that failed for the moment (`EAI_AGAIN`) reads otherwise.
+const NO_SUCH_NAME: &[&str] = &[
+    "Name or service not known",
+    "Name does not resolve",
+    "nodename nor servname provided, or not known",
+];
+
+fn no_such_name(e: &std::io::Error) -> bool {
+    let text = e.to_string();
+    NO_SUCH_NAME.iter().any(|known| text.ends_with(known))
+}
+
+/// The errors the storage client's own retry policy retries on a read, `RetryableErrors`, and
+/// the end of [`BoundedStorage`]'s wait, less a connect that [`connect_settled`] says would fail
+/// the same way again.
+fn gcs_transient(e: &google_cloud_storage::Error) -> bool {
+    if web_cause(e).is_some_and(|web| web.is_connect() && !web.is_timeout() && connect_settled(web))
+    {
+        return false;
+    }
+    match e.http_status_code() {
+        Some(code) => transient_status(code),
+        None => e.is_timeout() || e.is_transient_and_before_rpc() || e.is_io() || e.is_transport(),
+    }
+}
+
+/// `wait`, grown by up to half again at random.
+fn jittered(wait: std::time::Duration) -> std::time::Duration {
+    use rand::RngExt as _;
+    wait.mul_f64(1.0 + rand::rng().random_range(0.0..0.5))
+}
+
+/// The last error of a download tried more than once. It reads as that error with the count of
+/// attempts after it, and its causes are that error's.
+#[derive(Debug)]
+struct GaveUp {
+    attempts: u32,
+    last: anyhow::Error,
+}
+
+impl std::fmt::Display for GaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({} attempts)", self.last, self.attempts)
+    }
+}
+
+impl std::error::Error for GaveUp {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.last.source()
     }
 }
 
@@ -499,20 +756,43 @@ enum FetchAttempt {
 async fn retrying_transient<Fut>(
     retries: u32,
     backoff: std::time::Duration,
-    mut once: impl FnMut() -> Fut,
+    once: impl FnMut() -> Fut,
 ) -> Result<()>
 where
     Fut: std::future::Future<Output = Result<(), FetchAttempt>>,
 {
+    attempting((0..retries).map(|n| backoff * 2u32.pow(n)), once)
+        .await
+        .0
+}
+
+/// Calls `once` until it succeeds, fails with [`FetchAttempt::Final`], or fails with
+/// [`FetchAttempt::Transient`] after the last of `waits`, sleeping the next of `waits` after
+/// each transient failure. Returns the outcome, the last attempt's error on failure, with the
+/// count of attempts.
+async fn attempting<T, Fut>(
+    waits: impl IntoIterator<Item = std::time::Duration>,
+    mut once: impl FnMut() -> Fut,
+) -> (Result<T>, u32)
+where
+    Fut: std::future::Future<Output = Result<T, FetchAttempt>>,
+{
+    let mut waits = waits.into_iter();
     let mut attempt = 0u32;
     loop {
         attempt += 1;
         match once().await {
-            Ok(()) => return Ok(()),
-            Err(FetchAttempt::Transient(_)) if attempt <= retries => {
-                tokio::time::sleep(backoff * 2u32.pow(attempt - 1)).await;
-            }
-            Err(FetchAttempt::Transient(e) | FetchAttempt::Final(e)) => return Err(e),
+            Ok(got) => return (Ok(got), attempt),
+            Err(FetchAttempt::Transient(e)) => match waits.next() {
+                Some(wait) => {
+                    // The error can quote the request's URL, a signed query included.
+                    let why = strip_urls(&format!("{e:#}"));
+                    tracing::warn!(attempt, "a fetch failed, trying again in {wait:?}: {why}");
+                    tokio::time::sleep(wait).await;
+                }
+                None => return (Err(e), attempt),
+            },
+            Err(FetchAttempt::Final(e)) => return (Err(e), attempt),
         }
     }
 }
@@ -659,6 +939,26 @@ mod tests {
             "https://storage.googleapis.com/b/with%20space/100%25.tar"
         );
     }
+
+    #[test]
+    fn strip_urls_strips_each_url_in_a_text() {
+        assert_eq!(
+            strip_urls(
+                "error sending request for url \
+                 (https://user:secret@downloads.example.org/a.tar.gz?token=t0k#f): \
+                 could not connect to downloads.example.org:443: refused"
+            ),
+            "error sending request for url \
+             (https://downloads.example.org/a.tar.gz): \
+             could not connect to downloads.example.org:443: refused"
+        );
+        assert_eq!(strip_urls("no scheme ://here"), "no scheme ://here");
+        assert_eq!(strip_urls("bad http://user:pw@[::1 end"), "bad <url> end");
+        assert_eq!(
+            stripped_url("http://u:p@example.org/x?y=1").as_deref(),
+            Some("http://example.org/x")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -683,9 +983,7 @@ mod connect_tests {
     async fn a_failed_connect_names_the_host() {
         let (_closed, addr) = refusing_addr();
         let tmp = tempfile::tempdir().unwrap();
-        let storage = RemoteStorage::new(tmp.path().to_path_buf(), false)
-            .await
-            .unwrap();
+        let storage = storage_waiting(tmp.path(), NO_WAITS).await;
 
         let e = storage
             .download_web_with_verification_and_caching(
@@ -921,7 +1219,7 @@ mod connect_tests {
 
     /// Answers its `n`th connection with `replies[n]`, or the last reply once they run out.
     /// Returns its address and the count of connections it took.
-    async fn scripted_server(
+    pub(super) async fn scripted_server(
         replies: Vec<Vec<u8>>,
     ) -> (
         std::net::SocketAddr,
@@ -961,7 +1259,7 @@ mod connect_tests {
     }
 
     /// The head declares `length` bytes of body, which may differ from `body`.
-    fn reply(status: &str, length: usize, body: &[u8]) -> Vec<u8> {
+    pub(super) fn reply(status: &str, length: usize, body: &[u8]) -> Vec<u8> {
         let mut reply =
             format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n")
                 .into_bytes();
@@ -1105,6 +1403,40 @@ mod connect_tests {
         );
     }
 
+    /// Waits of nothing, so four attempts take no longer than one each.
+    const NO_WAITS: &[std::time::Duration] = &[std::time::Duration::ZERO; 3];
+
+    /// Waits longer than any test here takes, so a test that retried would be seen to.
+    const LONG_WAITS: &[std::time::Duration] = &[std::time::Duration::from_secs(30); 3];
+
+    /// A [`RemoteStorage`] caching under `dir` that waits `waits` between attempts.
+    async fn storage_waiting(dir: &Path, waits: &'static [std::time::Duration]) -> RemoteStorage {
+        RemoteStorage {
+            retry_waits: waits,
+            ..RemoteStorage::new(dir.to_path_buf(), false).await.unwrap()
+        }
+    }
+
+    /// A [`RemoteStorage`] that reads buckets from `addr`, anonymously, and waits `waits`
+    /// between attempts.
+    async fn gcs_storage_at(
+        addr: std::net::SocketAddr,
+        dir: &Path,
+        waits: &'static [std::time::Duration],
+    ) -> RemoteStorage {
+        RemoteStorage {
+            client: Storage::builder()
+                .with_endpoint(format!("http://{addr}"))
+                .with_credentials(google_cloud_auth::credentials::anonymous::Builder::new().build())
+                .build()
+                .await
+                .unwrap(),
+            cache: file_cache::FileCache::new_with_offline(dir.to_path_buf(), false).unwrap(),
+            retry_waits: waits,
+            read_timeout: FETCH_READ_TIMEOUT,
+        }
+    }
+
     #[tokio::test]
     async fn a_gs_source_fails_when_no_answer_comes() {
         let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -1112,16 +1444,7 @@ mod connect_tests {
             .unwrap();
         let addr = silent.local_addr().unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let storage = RemoteStorage {
-            client: Storage::builder()
-                .with_endpoint(format!("http://{addr}"))
-                .with_credentials(google_cloud_auth::credentials::anonymous::Builder::new().build())
-                .build()
-                .await
-                .unwrap(),
-            cache: file_cache::FileCache::new_with_offline(tmp.path().to_path_buf(), false)
-                .unwrap(),
-        };
+        let storage = gcs_storage_at(addr, tmp.path(), NO_WAITS).await;
 
         let bound = std::time::Duration::from_millis(200);
         let e = storage
@@ -1156,6 +1479,350 @@ mod connect_tests {
         let clients = google_cloud_storage::Error::timeout("the client's own deadline");
         let text = clients.to_string();
         assert_eq!(gcs_failure(clients, bound).to_string(), text);
+    }
+
+    #[tokio::test]
+    async fn a_gs_source_that_never_answers_fails_after_four_attempts() {
+        let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = silent.local_addr().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = gcs_storage_at(addr, tmp.path(), NO_WAITS).await;
+        let bound = std::time::Duration::from_millis(200);
+
+        let started = std::time::Instant::now();
+        let e = storage
+            .download_gcs_retrying(
+                bound,
+                "bucket".to_string(),
+                "pkg.tar.gz",
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("no answer comes");
+
+        assert_eq!(
+            e.to_string(),
+            "could not connect to storage.googleapis.com:443: no answer after 200ms (4 attempts)"
+        );
+        assert!(started.elapsed() >= bound * 4, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_gs_object_the_bucket_does_not_have_is_asked_for_once() {
+        let (addr, taken) = scripted_server(vec![reply("404 Not Found", 0, b"")]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = gcs_storage_at(addr, tmp.path(), LONG_WAITS).await;
+
+        let e = storage
+            .download_with_verification_and_caching(
+                "bucket".to_string(),
+                "pkg.tar.gz",
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the object is missing");
+
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!e.to_string().ends_with("attempts)"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_gs_source_whose_host_refuses_is_tried_once() {
+        let (_closed, addr) = refusing_addr();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = gcs_storage_at(addr, tmp.path(), LONG_WAITS).await;
+
+        let started = std::time::Instant::now();
+        let e = storage
+            .download_with_verification_and_caching(
+                "bucket".to_string(),
+                "pkg.tar.gz",
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the port is closed");
+
+        // The storage client's own retries would take until the bound, 15 s, to end.
+        assert!(
+            started.elapsed() < CONNECT_TIMEOUT,
+            "{:?}",
+            started.elapsed()
+        );
+        let text = e.to_string();
+        assert!(
+            text.starts_with(&format!("could not connect to {addr}: "))
+                && !text.ends_with("attempts)"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gs_source_that_keeps_failing_is_asked_once_per_attempt() {
+        let (addr, taken) = scripted_server(vec![reply("503 Service Unavailable", 0, b"")]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = gcs_storage_at(addr, tmp.path(), NO_WAITS).await;
+
+        let e = storage
+            .download_with_verification_and_caching(
+                "bucket".to_string(),
+                "pkg.tar.gz",
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("every attempt answers 503");
+
+        // The storage client's own retries would ask again within each attempt.
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(e.to_string().ends_with(" (4 attempts)"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_source_that_fails_for_a_while_is_fetched_on_a_later_attempt() {
+        let body = b"the source".to_vec();
+        let (addr, taken) = scripted_server(vec![
+            reply("503 Service Unavailable", 0, b""),
+            // The body is cut off after three bytes.
+            reply("200 OK", body.len(), &body[..3]),
+            reply("200 OK", body.len(), &body),
+        ])
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_waiting(tmp.path(), NO_WAITS).await;
+        let op = OpTracker::new_root();
+
+        let fetched = storage
+            .download_web_with_verification_and_caching(
+                &format!("http://{addr}/pkg.tar.gz"),
+                &sha256_hex(&body),
+                &op,
+            )
+            .await
+            .expect("the third attempt succeeds");
+
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(std::fs::read(&fetched).unwrap(), body);
+        // The cut-off attempt's three bytes do not count.
+        let length = body.len() as u64;
+        assert_eq!(
+            op.snapshot()[0].progress,
+            Some(ot::Progress {
+                pos: length,
+                len: Some(length),
+            })
+        );
+        let beside: Vec<_> = std::fs::read_dir(fetched.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            beside,
+            [fetched.file_name().unwrap()],
+            "the cut-off attempt left a file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_that_keeps_failing_reports_the_last_error() {
+        let (addr, taken) = scripted_server(vec![
+            reply("500 Internal Server Error", 0, b""),
+            reply("502 Bad Gateway", 0, b""),
+            reply("429 Too Many Requests", 0, b""),
+            reply("503 Service Unavailable", 0, b""),
+        ])
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_waiting(tmp.path(), NO_WAITS).await;
+
+        let e = storage
+            .download_web_with_verification_and_caching(
+                &format!("http://{addr}/pkg.tar.gz"),
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("every attempt fails");
+
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let text = e.to_string();
+        assert!(
+            text.contains("503 Service Unavailable") && text.ends_with(" (4 attempts)"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_source_or_a_hash_mismatch_is_fetched_once() {
+        for (status, body) in [
+            ("404 Not Found", &b""[..]),
+            ("403 Forbidden", &b""[..]),
+            ("200 OK", &b"other bytes"[..]),
+        ] {
+            let (addr, taken) = scripted_server(vec![reply(status, body.len(), body)]).await;
+            let tmp = tempfile::tempdir().unwrap();
+            let storage = storage_waiting(tmp.path(), LONG_WAITS).await;
+
+            let e = storage
+                .download_web_with_verification_and_caching(
+                    &format!("http://{addr}/pkg.tar.gz"),
+                    SHA,
+                    &OpTracker::new_root(),
+                )
+                .await
+                .expect_err("the attempt fails");
+
+            assert_eq!(
+                taken.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{status}"
+            );
+            assert!(!e.to_string().ends_with("attempts)"), "{status}: {e:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_connect_is_tried_once() {
+        let (_closed, addr) = refusing_addr();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_waiting(tmp.path(), LONG_WAITS).await;
+
+        let started = std::time::Instant::now();
+        let e = storage
+            .download_web_with_verification_and_caching(
+                &format!("http://{addr}/pkg.tar.gz"),
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the port is closed");
+
+        assert!(started.elapsed() < LONG_WAITS[0], "{:?}", started.elapsed());
+        let text = e.to_string();
+        assert!(
+            text.starts_with(&format!("could not connect to {addr}: "))
+                && !text.ends_with("attempts)"),
+            "{text}"
+        );
+    }
+
+    /// The texts are those the standard library gives a failed `getaddrinfo`, so each platform's
+    /// is checked on every platform without a lookup, whose answer depends on the machine.
+    #[test]
+    fn only_a_name_that_does_not_exist_is_settled() {
+        let lookup = |text: &str| {
+            std::io::Error::other(format!("failed to lookup address information: {text}"))
+        };
+        for text in NO_SUCH_NAME.iter().copied() {
+            assert!(no_such_name(&lookup(text)), "{text}");
+        }
+        // `EAI_AGAIN` from glibc, musl and macOS: a lookup that failed for the moment.
+        for text in [
+            "Temporary failure in name resolution",
+            "Try again",
+            "temporary failure in name resolution",
+        ] {
+            assert!(!no_such_name(&lookup(text)), "{text}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_web_source_that_never_answers_fails_after_four_attempts() {
+        let (addr, _held, _listener) = dropping_port().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = storage_waiting(tmp.path(), NO_WAITS).await;
+        let bound = std::time::Duration::from_millis(200);
+
+        let started = std::time::Instant::now();
+        let e = storage
+            .download_web_retrying(
+                bound,
+                &format!("http://{addr}/pkg.tar.gz"),
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the address drops every packet");
+
+        assert_eq!(
+            e.to_string(),
+            format!("could not connect to {addr}: no answer after 200ms (4 attempts)")
+        );
+        assert!(started.elapsed() >= bound * 4, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_web_source_that_accepts_and_stays_silent_fails_after_four_attempts() {
+        let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = silent.local_addr().unwrap();
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = taken.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let read_timeout = std::time::Duration::from_millis(200);
+        let storage = RemoteStorage {
+            read_timeout,
+            ..storage_waiting(tmp.path(), NO_WAITS).await
+        };
+
+        let started = std::time::Instant::now();
+        let e = storage
+            .download_web_with_verification_and_caching(
+                &format!("http://{addr}/pkg.tar.gz"),
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the server never answers");
+        let took = started.elapsed();
+
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(e.to_string().ends_with(" (4 attempts)"), "{e:#}");
+        assert!(took >= read_timeout * 4, "took {took:?}");
+        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+    }
+
+    #[tokio::test]
+    async fn an_offline_miss_is_not_retried() {
+        let (addr, taken) = scripted_server(vec![reply("200 OK", 0, b"")]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = RemoteStorage {
+            retry_waits: LONG_WAITS,
+            ..RemoteStorage::new_with_offline(tmp.path().to_path_buf(), false, true)
+                .await
+                .unwrap()
+        };
+
+        let e = storage
+            .download_web_with_verification_and_caching(
+                &format!("http://{addr}/pkg.tar.gz"),
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the cache is offline and empty");
+
+        assert!(
+            matches!(
+                e.downcast_ref::<file_cache::FileCacheError>(),
+                Some(file_cache::FileCacheError::OfflineCacheMiss { .. })
+            ),
+            "{e:#}"
+        );
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// A loopback port whose accept queue is full, so the kernel drops every new SYN to it.
@@ -1259,7 +1926,9 @@ mod span_tests {
             values.record(&mut Collect("record", &mut self.0.lock().unwrap()));
         }
         fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn event(&self, _: &tracing::Event<'_>) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut Collect("event", &mut self.0.lock().unwrap()));
+        }
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
     }
@@ -1293,6 +1962,48 @@ mod span_tests {
         let seen = seen.lock().unwrap().join("\n");
         let field = format!("download_web_with_verification_and_caching.url={shown}");
         assert!(seen.contains(&field), "{field} in {seen}");
+        for secret in [
+            "hunter2",
+            "s3cr3ttoken",
+            "X-Goog-Signature",
+            "fragsecret",
+            "user:",
+        ] {
+            assert!(!seen.contains(secret), "{secret} in {seen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retried_fetch_logs_no_signed_query() {
+        use super::connect_tests::{reply, scripted_server};
+        let (addr, taken) = scripted_server(vec![reply("503 Service Unavailable", 0, b"")]).await;
+        let url = format!(
+            "http://user:hunter2@{addr}/pkg.tar.gz?X-Goog-Signature=s3cr3ttoken#fragsecret"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = RemoteStorage {
+            retry_waits: &[std::time::Duration::ZERO],
+            ..RemoteStorage::new(tmp.path().to_path_buf(), false)
+                .await
+                .unwrap()
+        };
+        let sha = "0".repeat(64);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // A dispatcher of this test's own, for this thread only. Creating it rebuilds the
+        // interest of every callsite, so the retry warning is seen even when a test without a
+        // subscriber reached it first.
+        let _guard =
+            tracing::dispatcher::set_default(&tracing::Dispatch::new(Fields(seen.clone())));
+
+        storage
+            .download_web_with_verification_and_caching(&url, &sha, &OpTracker::new_root())
+            .await
+            .expect_err("every attempt answers 503");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let seen = seen.lock().unwrap().join("\n");
+        let warning = "event.message=a fetch failed, trying again in 0ns: ";
+        assert!(seen.contains(warning), "{warning} in {seen}");
+        assert!(seen.contains("503"), "the 503 in {seen}");
         for secret in [
             "hunter2",
             "s3cr3ttoken",

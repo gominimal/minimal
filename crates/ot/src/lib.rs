@@ -273,6 +273,14 @@ impl OpTracker {
     pub fn increment(&self, amt: u64) {
         self.inner.lock().unwrap().increment(amt);
     }
+    /// Forgets the position and length, as before the first [`set_length`](Self::set_length) or
+    /// [`increment`](Self::increment). A transfer that starts over calls it, so the bytes of an
+    /// attempt that failed do not count.
+    pub fn reset_progress(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.progress = None;
+        inner.shared.bump();
+    }
 
     /// Registers `hook` to run on every [`set_op`](Self::set_op), and so every
     /// [`with_op`](Self::with_op), anywhere in this node's tree, until the returned
