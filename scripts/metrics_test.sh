@@ -1555,35 +1555,60 @@ def without_comments(text, blank_strings=False):
             out.append(c); i += 1
     return "".join(out)
 
-def source_lines(path):
-    """The lines outside the file's test modules, with comments removed."""
+attribute = re.compile(r"\s*#\[[^\]]*\]")
+test_attribute = re.compile(r"\s*#\[cfg\(test\)\]")
+
+def source_lines(path, test_mods=None):
+    """The lines outside the file's test items, with comments removed.
+
+    A test item is the item after a #[cfg(test)], with any other attributes
+    between them. Each `mod name;` among them is added to test_mods as a path.
+    """
     lines = path.read_text(errors="replace").splitlines()
     code_lines = without_comments("\n".join(lines)).split("\n")
     bare_lines = without_comments("\n".join(lines), blank_strings=True).split("\n")
-    skip_depth, depth, in_test = None, 0, False
+    item_depth, opened, depth, in_test = None, False, 0, False
     for number, (code, bare, line) in enumerate(zip(code_lines, bare_lines, lines), 1):
         before = depth
         depth += bare.count("{") - bare.count("}")
-        if skip_depth is not None:
-            if depth <= skip_depth:
-                skip_depth = None
-            continue
-        if in_test:
-            in_test = False
-            if re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\b", code):
-                if depth > before:
-                    skip_depth = before
+        rest = code
+        if item_depth is None:
+            while (m := attribute.match(rest)):
+                in_test = in_test or bool(test_attribute.match(rest))
+                rest = rest[m.end():]
+            if not rest.strip():
+                if not in_test:
+                    yield number, code, line.strip()
                 continue
-        if code.strip().startswith("#[cfg(test)]"):
-            in_test = True
+            if in_test:
+                in_test, item_depth, opened = False, before, False
+                m = re.match(r"\s*(pub(\([^)]*\))?\s+)?mod\s+(\w+)\s*;", rest)
+                if m and test_mods is not None:
+                    test_mods.append(m.group(3))
+        if item_depth is not None:
+            opened = opened or depth > item_depth or "{" in bare
+            if depth <= item_depth and (opened or ";" in bare):
+                item_depth = None
             continue
         yield number, code, line.strip()
 
+def test_module_paths(path):
+    """The files and directories of the modules this file declares under #[cfg(test)]."""
+    names = []
+    for _ in source_lines(path, names):
+        pass
+    here = path.parent if path.name in ("mod.rs", "lib.rs", "main.rs") else path.with_suffix("")
+    return [p for name in names for p in (here / (name + ".rs"), here / name)]
+
 for daemon in daemons:
     calls = False
-    for path in sorted((root / daemon).rglob("*.rs")):
+    paths = sorted((root / daemon).rglob("*.rs"))
+    test_only = [t for path in paths for t in test_module_paths(path)]
+    for path in paths:
         where = path.relative_to(root)
         if path.name == "tests.rs" or "tests" in where.parts or "target" in where.parts:
+            continue
+        if any(path == t or t in path.parents for t in test_only):
             continue
         for number, code, text in source_lines(path):
             if "dns_name::list_holds" in code:
@@ -1644,6 +1669,43 @@ RS
     out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
     [ "$out" = 'crates/minvmd/src/net/dns_pins.rs:13: host.starts_with("https://") && host.contains("xn--")' ] \
         && ok "code after a test module and a reading after a string with // are reported" || bad "late readings: '$out'"
+    # Test-only code in every form is not read: a file declared by `mod name;`, a
+    # function or use under #[cfg(test)], and #[cfg(test)] before another attribute.
+    cat > "$fixture/crates/minvmd/src/net/dns_pins.rs" <<'RS'
+#[cfg(test)]
+mod mock;
+#[cfg(test)] mod fake;
+
+#[cfg(test)]
+use hickory_proto::rr::Name;
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn helper(name: &Name) -> String { name.to_ascii() }
+
+#[cfg(test)]
+fn other(name: &Name) -> String {
+    name.to_utf8()
+}
+
+#[derive(Debug)]
+struct Gate;
+
+fn admits(list: &[String], host: &str) -> bool {
+    dns_name::list_holds(list, host)
+}
+
+fn late(name: &Name) -> String {
+    name.to_ascii()
+}
+RS
+    mkdir -p "$fixture/crates/minvmd/src/net/dns_pins/fake"
+    printf 'const NAME: &str = "xn--bcher-kva.example";\n' > "$fixture/crates/minvmd/src/net/dns_pins/mock.rs"
+    printf 'mod inner;\n' > "$fixture/crates/minvmd/src/net/dns_pins/fake/mod.rs"
+    printf 'fn f(n: &Name) -> String { n.to_ascii() }\n' > "$fixture/crates/minvmd/src/net/dns_pins/fake/inner.rs"
+    out="$(allowed_name_second_readings "$fixture" | grep -v '^crates/minimald/')"
+    [ "$out" = 'crates/minvmd/src/net/dns_pins.rs:25: name.to_ascii()' ] \
+        && ok "test-only files, functions and attributed items are not read" || bad "test-only readings: '$out'"
 }
 
 # -------------------------------------------------------------------- run
