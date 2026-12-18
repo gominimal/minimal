@@ -644,6 +644,7 @@ dependencies = [
  "boxtypes",
  "camino",
  "client-config",
+ "common",
  "globset",
  "indoc",
  "nutype",
