@@ -2660,6 +2660,272 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
     }
 }
 
+impl From<(String, BTreeMap<String, String>)> for BoxEnvironment {
+    fn from((cwd, vars): (String, BTreeMap<String, String>)) -> Self {
+        Self { cwd, vars }
+    }
+}
+
+/// The running box behind `handle`, or the refusal of a box that is gone.
+fn running_box(
+    handle: &crate::box_actor::WeakBoxHandle,
+) -> io::Result<crate::box_actor::BoxHandle> {
+    handle
+        .upgrade()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "session is gone"))
+}
+
+/// The steps of a side operation whose updates arrive on `updates`. `step` turns each update into
+/// the step the helper shows, or keeps it as the operation's outcome. The last outcome becomes the
+/// [`SideOpStep::End`](crate::env::SideOpStep::End) once the updates stop. Updates that stop with
+/// no outcome have no end.
+fn side_op_steps<U, O>(
+    updates: mpsc::Receiver<U>,
+    step: fn(U, &mut Option<O>) -> Option<crate::env::SideOpStep>,
+    end: fn(O) -> crate::env::SideOpEnd,
+) -> crate::env::SideOpSteps
+where
+    U: Send + 'static,
+    O: Send + 'static,
+{
+    use futures::StreamExt as _;
+    futures::stream::unfold(Some((updates, None)), move |state| async move {
+        let (mut updates, mut outcome) = state?;
+        loop {
+            match updates.recv().await {
+                Some(update) => {
+                    if let Some(shown) = step(update, &mut outcome) {
+                        return Some((shown, Some((updates, outcome))));
+                    }
+                }
+                None => {
+                    return outcome.map(|o| (crate::env::SideOpStep::End(end(o)), None));
+                }
+            }
+        }
+    })
+    .boxed()
+}
+
+/// The in-box helper's channel keeps the box's weak handle, so the channel does not keep a stopped
+/// box's actor alive.
+impl crate::env::BoxHost for crate::box_actor::WeakBoxHandle {
+    fn is_running(&self) -> bool {
+        self.upgrade().is_some()
+    }
+
+    fn record(&self) -> crate::env::HostFuture<'_, io::Result<boxes::Record>> {
+        Box::pin(async move { running_box(self)?.record().await })
+    }
+
+    fn task_network(
+        &self,
+        leaf: Option<sandbox::config::ClassifierLeaf>,
+    ) -> crate::env::HostFuture<'_, io::Result<Arc<dyn sandbox::Network>>> {
+        Box::pin(async move {
+            let handle = running_box(self)?;
+            let record = handle.record().await?;
+            let switch = handle.net_switch().await?;
+            let opt_out = handle.deny_all_opt_out().await?;
+            Ok(crate::exec::task_network_in_box_leaf(
+                &record,
+                &switch,
+                boxes::EGRESS_DEFAULT_PHASE,
+                opt_out,
+                leaf.as_ref(),
+            ))
+        })
+    }
+
+    fn expose(
+        &self,
+        port: u16,
+    ) -> crate::env::HostFuture<
+        '_,
+        Result<minimald_rpc::LiveMapping, crate::net::policy::ExposeFailure>,
+    > {
+        Box::pin(async move {
+            match self.upgrade() {
+                Some(handle) => handle.expose_dynamic(port).await,
+                None => Err(crate::net::policy::ExposeFailure::ActorGone { port }),
+            }
+        })
+    }
+
+    fn start_check(
+        &self,
+        args: String,
+    ) -> crate::env::HostFuture<'_, Result<crate::env::SideOpSteps, String>> {
+        use crate::box_ops::{CheckOpts, CheckOutcome, CheckUpdate};
+        use crate::env::{SideOpEnd, SideOpStep};
+
+        Box::pin(async move {
+            let handle = running_box(self).map_err(|e| e.to_string())?;
+            let opts = CheckOpts::from_args(&args)?;
+            let updates = handle.start_check(opts).await.map_err(|e| e.to_string())?;
+            Ok(side_op_steps(
+                updates,
+                |update: CheckUpdate, outcome: &mut Option<CheckOutcome>| {
+                    let lines = update.render();
+                    if let CheckUpdate::Finished(o) = update {
+                        *outcome = Some(o);
+                    }
+                    (!lines.is_empty()).then_some(SideOpStep::Lines(lines))
+                },
+                |outcome| {
+                    let (status, message) = CheckOutcome::summarize(Some(&outcome));
+                    SideOpEnd {
+                        ok: status == 0,
+                        message,
+                        mode: None,
+                    }
+                },
+            ))
+        })
+    }
+
+    fn start_build(
+        &self,
+        rebuild: bool,
+        pkgs: Vec<String>,
+    ) -> crate::env::HostFuture<'_, Result<crate::env::SideOpSteps, String>> {
+        use crate::box_ops::{BuildOutcome, BuildUpdate};
+        use crate::env::{SideOpEnd, SideOpStep};
+
+        Box::pin(async move {
+            let handle = running_box(self).map_err(|e| e.to_string())?;
+            let updates = handle
+                .start_build(rebuild, pkgs)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(side_op_steps(
+                updates,
+                |update: BuildUpdate, outcome: &mut Option<BuildOutcome>| match update {
+                    BuildUpdate::Event(event) => Some(SideOpStep::Build(event)),
+                    BuildUpdate::Finished(o) => {
+                        *outcome = Some(o);
+                        None
+                    }
+                },
+                |outcome| {
+                    let (ok, message) = match outcome {
+                        BuildOutcome::Success => (true, "build finished".to_string()),
+                        BuildOutcome::Failed(e) => (false, format!("build failed: {e}")),
+                        BuildOutcome::Cancelled => (false, "build cancelled".to_string()),
+                    };
+                    SideOpEnd {
+                        ok,
+                        message,
+                        mode: None,
+                    }
+                },
+            ))
+        })
+    }
+
+    fn start_materialize(
+        &self,
+        output_name: String,
+        arch: Option<String>,
+    ) -> crate::env::HostFuture<'_, Result<crate::env::SideOpSteps, String>> {
+        use crate::box_ops::{MaterializeOpts, MaterializeOutcome, MaterializeUpdate};
+        use crate::env::{SideOpEnd, SideOpStep};
+
+        Box::pin(async move {
+            let handle = running_box(self).map_err(|e| e.to_string())?;
+            let updates = handle
+                .start_materialize(MaterializeOpts { output_name, arch })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(side_op_steps(
+                updates,
+                |update: MaterializeUpdate, outcome: &mut Option<MaterializeOutcome>| match update {
+                    MaterializeUpdate::Chunk(bytes) => Some(SideOpStep::Chunk(bytes)),
+                    MaterializeUpdate::Finished(o) => {
+                        *outcome = Some(o);
+                        None
+                    }
+                    MaterializeUpdate::Event(_) => Some(SideOpStep::Lines(update.render())),
+                },
+                |outcome| {
+                    let (status, message) = MaterializeOutcome::summarize(Some(&outcome));
+                    let mode = match outcome {
+                        MaterializeOutcome::Completed { mode, .. } => mode,
+                        MaterializeOutcome::Failed(_) | MaterializeOutcome::Cancelled => None,
+                    };
+                    SideOpEnd {
+                        ok: status == 0,
+                        message,
+                        mode,
+                    }
+                },
+            ))
+        })
+    }
+
+    fn begin_task_run(&self, box_id: boxes::SessionId) -> crate::env::TaskRunHold {
+        let run = begin_task_run(box_id);
+        let id = run.id();
+        crate::env::TaskRunHold {
+            hold: Box::new(run),
+            hook: Box::new(move |supervisor| {
+                record_task_container(id, supervisor)
+                    .map(|record| Box::new(record) as Box<dyn std::any::Any + Send>)
+                    .map_err(io::Error::other)
+            }),
+        }
+    }
+
+    fn pin_task_container(&self, supervisor: u32) -> io::Result<crate::env::PinnedContainer> {
+        let container = pin_task_container(supervisor)
+            .map_err(|e| io::Error::other(TaskContainerRefused::Unpinned(e)))?;
+        Ok(Box::new(move |signal| container.signal(signal)))
+    }
+
+    fn adopt_opt_out(&self, span: &tracing::Span) {
+        crate::exec::adopt_opt_out(span);
+    }
+
+    fn adopt_trace(
+        &self,
+        span: &tracing::Span,
+        client: Option<minimald_rpc::trace::TraceContext>,
+    ) -> Option<String> {
+        crate::exec::box_traceparent(&crate::exec::adopt_trace(span, client))
+    }
+
+    fn layer_trust_env(
+        &self,
+        vars: &mut BTreeMap<String, String>,
+        any_ca: bool,
+        layers: &[&std::path::Path],
+    ) -> bool {
+        let bundle = any_ca && crate::trust_store::layers_ship_ca_bundle(layers.iter().copied());
+        layer_trust_env(vars, any_ca, bundle);
+        bundle
+    }
+
+    fn install_trust_cas(
+        &self,
+        rootfs: &std::path::Path,
+        pems: &[String],
+    ) -> io::Result<crate::env::TrustedCas> {
+        let installed = crate::trust_store::install_trust_cas(rootfs, pems)?;
+        Ok(crate::env::TrustedCas {
+            links: installed.links,
+            bundle: installed.bundle,
+        })
+    }
+
+    fn attach_env_files(&self) -> crate::env::AttachEnvFiles {
+        crate::env::AttachEnvFiles {
+            sh: ATTACH_ENV_SH,
+            fish: ATTACH_ENV_FISH,
+            json: ATTACH_ENV_JSON,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
