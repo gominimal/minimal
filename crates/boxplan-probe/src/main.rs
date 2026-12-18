@@ -7,13 +7,14 @@
 //! child process of its own and prints one line:
 //!
 //! ```text
-//! AXIOM <id> HOLDS|BROKEN|UNSUPPORTED|SKIP <detail>
+//! AXIOM <id> HOLDS|BROKEN|UNSUPPORTED|SKIP|NORESULT <detail>
 //! ```
 //!
 //! Nothing here changes a system setting: files under `/proc/sys` are opened
 //! and closed, never written, with one exception. Probe A21 writes the IPv6
 //! setting of a network namespace it has just made for itself, which ends
-//! with the probe. The exit status is 1 when any axiom is `BROKEN`, else 0.
+//! with the probe. The exit status is 1 when any axiom is `BROKEN` or
+//! `NORESULT`, else 0.
 //!
 //! No probe takes the process's uid as the sign of what it may do. Each
 //! reads what a daemon reads: the capabilities it holds, the extents of its
@@ -302,20 +303,10 @@ fn run_isolated(probe: fn() -> Verdict) -> (Status, String) {
         }
     }
     sys::close(read_end);
-    let ended = sys::wait(child);
+    let ended = sys::wait_status(child);
     let text = String::from_utf8_lossy(&data).into_owned();
     let Some((word, detail)) = text.split_once('\t') else {
-        let why = if timed_out {
-            "the probe did not answer within 60 s".to_owned()
-        } else if libc::WIFSIGNALED(ended) {
-            format!("the probe was ended by signal {}", libc::WTERMSIG(ended))
-        } else {
-            format!(
-                "the probe exited with {} and no result",
-                libc::WEXITSTATUS(ended)
-            )
-        };
-        return (Status::NoResult, why);
+        return (Status::NoResult, no_result(timed_out, ended));
     };
     let status = match word {
         "HOLDS" => Status::Holds,
@@ -324,6 +315,26 @@ fn run_isolated(probe: fn() -> Verdict) -> (Status, String) {
         _ => Status::Skip,
     };
     (status, detail.to_owned())
+}
+
+/// Why a probe gave no result: it was ended at the deadline, or how it ended,
+/// or that how it ended could not be read.
+fn no_result(timed_out: bool, ended: sys::Answer<i32>) -> String {
+    if timed_out {
+        return "the probe did not answer within 60 s".to_owned();
+    }
+    match ended {
+        Err(why) => {
+            format!("the probe gave no result and its exit status could not be read: {why}")
+        }
+        Ok(status) if libc::WIFSIGNALED(status) => {
+            format!("the probe was ended by signal {}", libc::WTERMSIG(status))
+        }
+        Ok(status) => format!(
+            "the probe exited with {} and no result",
+            libc::WEXITSTATUS(status)
+        ),
+    }
 }
 
 /// Every probe, a line for each.
@@ -383,4 +394,48 @@ fn main() -> std::process::ExitCode {
         let _ = writeln!(std::io::stderr(), "{USAGE}");
         std::process::ExitCode::from(2)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{no_result, sys};
+
+    #[test]
+    fn a_probe_with_no_result_says_how_it_ended() {
+        assert_eq!(
+            no_result(false, Ok(3 << 8)),
+            "the probe exited with 3 and no result"
+        );
+        assert_eq!(
+            no_result(false, Ok(libc::SIGKILL)),
+            "the probe was ended by signal 9"
+        );
+        assert_eq!(
+            no_result(true, Ok(libc::SIGKILL)),
+            "the probe did not answer within 60 s"
+        );
+    }
+
+    /// A status that could not be read is said to be unread: it is not
+    /// decoded as an exit code or a signal.
+    #[test]
+    fn an_unread_exit_status_is_not_decoded() {
+        let said = no_result(false, Err(sys::Errno(libc::ECHILD)));
+        assert!(
+            said.starts_with(
+                "the probe gave no result and its exit status could not be read: errno"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("signal"), "{said}");
+        assert!(!said.contains("exited with"), "{said}");
+    }
+
+    /// A wait that the kernel refuses, here because there is no child to
+    /// wait for, is an error and not a status.
+    #[test]
+    fn a_refused_wait_is_an_error_not_a_status() {
+        assert_eq!(sys::wait_status(-1), Err(sys::Errno(libc::ECHILD)));
+        assert_eq!(sys::wait(-1), -1);
+    }
 }
