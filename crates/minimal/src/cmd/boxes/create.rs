@@ -3217,6 +3217,15 @@ fn declares_network(file: &toml::Table, entries: &[mfile::entry::BoxEntry]) -> b
 /// picked it, so no default is picked here. With no `entry`, or with a name
 /// that only the implicit default entry answers, the pick applies.
 fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<ProjectEgress> {
+    project_egress_from_at(bytes, entry, mfile::legacy::this_release())
+}
+
+/// [`project_egress_from`] read as `release` reads a legacy network spelling.
+fn project_egress_from_at(
+    bytes: &[u8],
+    entry: Option<&str>,
+    release: &str,
+) -> anyhow::Result<ProjectEgress> {
     let file: toml::Table = toml::from_slice(bytes).map_err(|e| ProjectFileInvalid {
         error: mfile::Error::Format(e),
     })?;
@@ -3237,7 +3246,7 @@ fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<Proj
     if entry.sets_run_command() {
         refuse_type_run_mounts(&file, &entry)?;
     }
-    entry_egress(&file, entry)
+    entry_egress_at(&file, entry, release)
 }
 
 /// A mount table of a run command, `attachment` or its alias `attachments`, in a
@@ -3514,6 +3523,15 @@ pub(crate) fn entry_egress(
     file: &toml::Table,
     entry: mfile::entry::BoxEntry,
 ) -> anyhow::Result<ProjectEgress> {
+    entry_egress_at(file, entry, mfile::legacy::this_release())
+}
+
+/// [`entry_egress`] read as `release` reads a legacy network spelling.
+fn entry_egress_at(
+    file: &toml::Table,
+    entry: mfile::entry::BoxEntry,
+    release: &str,
+) -> anyhow::Result<ProjectEgress> {
     let network_of = |table: &toml::Table| -> toml::Table {
         table
             .get("network")
@@ -3569,7 +3587,7 @@ pub(crate) fn entry_egress(
         mfile::expand::expand(&entry, &layers).map_err(|error| ProjectFileInvalid { error })?;
     // The network module's own read: a malformed egress table refuses the
     // start with exit 3, as every invalid `minimal.toml` does.
-    let hints = mfile::network::canonicalize(&mut expansion.spec)
+    let hints = mfile::network::canonicalize_at(&mut expansion.spec, release)
         .map_err(|error| network_key_invalid(&expansion.spec, error))?;
     // The merge keeps each key below `network` from the layer that set it,
     // so each key names its own table.
@@ -4202,6 +4220,11 @@ fn network_key_invalid(
             _ => "another kind of value",
         }
     };
+    if let NetworkError::Legacy(legacy) = error {
+        return ProjectFileInvalid {
+            error: mfile::Error::LegacyTable { path: None, legacy },
+        };
+    }
     if let NetworkError::UnknownService(name) = error {
         return ProjectFileInvalid {
             error: mfile::Error::InvalidSpecKey {
@@ -4230,7 +4253,9 @@ fn network_key_invalid(
         NetworkError::ModeNoneWithEgress { key } => {
             (key, "no value while `network.mode` is \"none\"", "a value")
         }
-        NetworkError::UnknownService(_) => unreachable!("returned above"),
+        NetworkError::UnknownService(_) | NetworkError::Legacy(_) => {
+            unreachable!("returned above")
+        }
     };
     ProjectFileInvalid {
         error: mfile::Error::InvalidSpecKey {
@@ -14369,6 +14394,34 @@ mod tests {
         );
     }
 
+    /// A legacy `mode` spelling reads as its current mode, with one hint,
+    /// inside the grace window: `no-net` clears an inherited `ingress` as
+    /// `none` does. From the refusing release, the spelling is refused.
+    #[test]
+    fn project_egress_legacy_mode_reads_in_grace_and_is_refused_after() {
+        let file = b"[defaults.network]\nmode = \"own_ip\"\ningress = [{ port = 8080 }]\n\n\
+              [defaults.task.network]\nmode = \"own-ip\"\n\n\
+              [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"no-net\"\n\n\
+              [tasks.lint]\nexec = 'true'\n";
+        let offline = project_egress_from_at(file, Some("offline"), "0.8.0")
+            .expect("no-net clears the inherited ingress");
+        assert_eq!(offline.mode, Some(boxes::NetworkMode::NoNet));
+        assert_eq!(offline.ingress, None);
+        let lint = project_egress_from_at(file, Some("lint"), "0.8.0").expect("own-ip reads");
+        assert_eq!(lint.mode, Some(boxes::NetworkMode::OwnIp));
+        assert_eq!(lint.mode_layer.as_deref(), Some("[defaults.task]"));
+        assert_eq!(lint.hints.len(), 1, "{:?}", lint.hints);
+
+        for (entry, legacy) in [("offline", "no-net"), ("lint", "own-ip")] {
+            let err = project_egress_from_at(file, Some(entry), "0.9.0")
+                .expect_err("the legacy spelling is refused");
+            assert!(
+                err.to_string().contains(&format!("`mode = \"{legacy}\"`")),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn project_egress_table_reaches_box_policy() {
         let dir = tempfile::tempdir().unwrap();
@@ -14415,12 +14468,21 @@ mod tests {
         let spec = mfile::spec::BoxSpec::from_entry(mfile::spec::EntrySource::default(), flags);
         assert_eq!(spec.network.policy.egress, Some(expected));
 
-        let layered = project_egress_from(
-            b"[defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n\n\
-              [sessions.default.network]\negress_allow_dns = [\"b.example\"]\n",
-            None,
-        )
-        .expect("the file loads");
+        let layered = |release| {
+            project_egress_from_at(
+                b"[defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n\n\
+                  [sessions.default.network]\negress_allow_dns = [\"b.example\"]\n",
+                None,
+                release,
+            )
+        };
+        let err = layered("0.9.0").expect_err("the flat legacy key is refused");
+        assert!(
+            err.to_string()
+                .contains("this release no longer reads `egress_allow_dns` under [network]"),
+            "{err}"
+        );
+        let layered = layered("0.8.0").expect("the file loads");
         assert_eq!(
             layered.hints.len(),
             1,
