@@ -29,7 +29,6 @@ sandbox.workspace = true
 boxes.workspace = true
 camino.workspace = true
 toml.workspace = true
-walkdir.workspace = true
 # The installer's data prefix, for the AppArmor loader path the
 # user-namespace preflight names.
 paths.workspace = true
