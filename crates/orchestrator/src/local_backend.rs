@@ -13,7 +13,8 @@ use lcache::{Cache, CacheErr, DirCacheEntry, EntryMeta, LocalDir, MetaInner, Pen
 use op::{Runnable, SourceFetcher};
 use ot::OpTracker;
 use rcache::RemoteCache;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tracing::Instrument as _;
 
 use crate::Error;
 
@@ -126,6 +127,34 @@ impl Drop for SinkWriter {
     }
 }
 
+/// Waits for `permits` of the backend's build slots, in a `build.slot_wait`
+/// span (fields `permits`, and `available`: the free slots when the wait
+/// began), and records the wait in milliseconds as `slot_wait_ms` on the
+/// current span, the deliverable's `build` span.
+///
+/// The wait runs inside the `build` span but before the build's first phase
+/// (`build.inputs.hydrate`), so without its own span it shows in a trace as
+/// an unlabelled gap at the start of the build; with a busy backend it is
+/// most of the span.
+async fn acquire_build_slot(sema: &Semaphore, permits: u32) -> SemaphorePermit<'_> {
+    let start = std::time::Instant::now();
+    let span = tracing::info_span!(
+        "build.slot_wait",
+        permits,
+        available = sema.available_permits(),
+    );
+    let permit = sema
+        .acquire_many(permits)
+        .instrument(span)
+        .await
+        .expect("the build semaphore is never closed");
+    tracing::Span::current().record(
+        "slot_wait_ms",
+        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+    );
+    permit
+}
+
 /// A type which implements [Backend] by building everything locally.
 #[derive(Debug)]
 pub struct LocalBackend<SF: SourceFetcher + 'static> {
@@ -193,12 +222,11 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
         let shared_hnd2 = shared_hnd.clone();
         let artifact = async move {
             let shared = shared_hnd2.inner().read().await;
-            let permit = shared
-                .backend
-                .build_semaphore
-                .acquire_many(cost.min(shared.backend.num_concurrent_builds) as u32)
-                .await
-                .unwrap();
+            let permit = acquire_build_slot(
+                &shared.backend.build_semaphore,
+                cost.min(shared.backend.num_concurrent_builds) as u32,
+            )
+            .await;
             let log_sink = shared.backend.log_sink.clone();
             let name = shared.graph.get(&bsr).unwrap().name.clone();
             log_sink.as_ref().iter().for_each(|s| {
@@ -490,5 +518,169 @@ impl<SF: SourceFetcher> LocalBackend<SF> {
                 .collect(),
             result,
         )
+    }
+}
+
+#[cfg(test)]
+mod slot_wait_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing_subscriber::layer::{Context, SubscriberExt as _};
+    use tracing_subscriber::registry::LookupSpan;
+
+    #[derive(Debug, Clone)]
+    struct Seen {
+        name: &'static str,
+        parent: Option<u64>,
+        fields: HashMap<&'static str, String>,
+        opened: Instant,
+        closed: Option<Instant>,
+    }
+
+    impl Seen {
+        fn life(&self) -> Duration {
+            self.closed
+                .expect("span closed")
+                .duration_since(self.opened)
+        }
+
+        fn ms(&self, field: &str) -> u64 {
+            self.fields
+                .get(field)
+                .unwrap_or_else(|| panic!("{field} missing: {self:?}"))
+                .parse()
+                .unwrap()
+        }
+    }
+
+    struct FieldsOf<'a>(&'a mut HashMap<&'static str, String>);
+
+    impl Visit for FieldsOf<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+    }
+
+    /// Every span's name, parent, fields, and creation and close times.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<HashMap<u64, Seen>>>);
+
+    impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> tracing_subscriber::Layer<S> for Recorder {
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+            let mut fields = HashMap::new();
+            attrs.record(&mut FieldsOf(&mut fields));
+            let seen = Seen {
+                name: attrs.metadata().name(),
+                parent: ctx
+                    .span(id)
+                    .and_then(|s| s.parent())
+                    .map(|p| p.id().into_u64()),
+                fields,
+                opened: Instant::now(),
+                closed: None,
+            };
+            self.0.lock().unwrap().insert(id.into_u64(), seen);
+        }
+        fn on_record(&self, id: &Id, values: &Record<'_>, _: Context<'_, S>) {
+            if let Some(seen) = self.0.lock().unwrap().get_mut(&id.into_u64()) {
+                values.record(&mut FieldsOf(&mut seen.fields));
+            }
+        }
+        fn on_close(&self, id: Id, _: Context<'_, S>) {
+            if let Some(seen) = self.0.lock().unwrap().get_mut(&id.into_u64()) {
+                seen.closed = Some(Instant::now());
+            }
+        }
+    }
+
+    impl Recorder {
+        /// The one span named `name` whose parent is `parent`.
+        fn child(&self, parent: u64, name: &str) -> Seen {
+            let spans = self.0.lock().unwrap();
+            let found: Vec<_> = spans
+                .values()
+                .filter(|s| s.name == name && s.parent == Some(parent))
+                .cloned()
+                .collect();
+            assert_eq!(found.len(), 1, "one {name} under {parent}: {spans:#?}");
+            found[0].clone()
+        }
+
+        fn get(&self, id: u64) -> Seen {
+            self.0.lock().unwrap()[&id].clone()
+        }
+    }
+
+    /// The span the orchestrator runs a local build in, as `deliverable_span` makes it.
+    fn build_span(package: &str) -> tracing::Span {
+        tracing::info_span!(
+            "build",
+            package,
+            spec_hash = "ab12",
+            kind = "build",
+            slot_wait_ms = tracing::field::Empty,
+        )
+    }
+
+    /// A build that waits for slots another build holds shows the wait as a
+    /// `build.slot_wait` span under its `build` span, lasting until the slots
+    /// are freed, and records it as `slot_wait_ms`; a build that finds its
+    /// slots free has a short wait of its own.
+    #[tokio::test]
+    async fn a_build_waiting_for_a_slot_shows_the_wait_in_its_span() {
+        // This test's own dispatcher, and interest rebuilt under it, so a
+        // parallel test that registered these callsites first cannot leave
+        // them disabled here.
+        let recorder = Recorder::default();
+        let _default =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(recorder.clone()));
+        tracing::callsite::rebuild_interest_cache();
+
+        let hold = Duration::from_millis(150);
+        let sema = Semaphore::new(4);
+
+        // Uncontended: all four slots free.
+        let free = build_span("free");
+        let permit = acquire_build_slot(&sema, 2).instrument(free.clone()).await;
+        drop(permit);
+        let free = free.id().unwrap().into_u64();
+
+        // Contended: another build holds three of the four slots for `hold`,
+        // and this one needs two.
+        let held = sema.acquire_many(3).await.unwrap();
+        let waiter = build_span("waiter");
+        let wait = acquire_build_slot(&sema, 2).instrument(waiter.clone());
+        let release = async {
+            tokio::time::sleep(hold).await;
+            drop(held);
+        };
+        let (permit, ()) = tokio::join!(wait, release);
+        assert_eq!(sema.available_permits(), 2, "the waiter holds two slots");
+        drop(permit);
+        let waiter_id = waiter.id().unwrap().into_u64();
+        drop(waiter);
+
+        let wait = recorder.child(waiter_id, "build.slot_wait");
+        assert_eq!(wait.fields["permits"], "2");
+        assert_eq!(wait.fields["available"], "1");
+        assert!(wait.life() >= hold, "the span lasts the wait: {wait:?}");
+        let waited = recorder.get(waiter_id).ms("slot_wait_ms");
+        assert!(
+            waited >= hold.as_millis() as u64 && waited <= wait.life().as_millis() as u64 + 1,
+            "slot_wait_ms {waited} against the span's {:?}",
+            wait.life()
+        );
+
+        let free_wait = recorder.child(free, "build.slot_wait");
+        assert_eq!(free_wait.fields["available"], "4");
+        let free_ms = recorder.get(free).ms("slot_wait_ms");
+        assert!(
+            free_ms < waited,
+            "an uncontended wait ({free_ms} ms) is shorter than a contended one ({waited} ms)"
+        );
     }
 }
