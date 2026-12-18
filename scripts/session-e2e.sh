@@ -130,6 +130,10 @@
 #                                    defaults.network: example.com reached,
 #                                    example.org refused at resolution
 #                                    (N176, gominimal/minimal#3990)
+#   allowed_xn_name_connects         a box whose allow list holds a name in
+#                                    its xn-- form looks it up and connects
+#                                    to it; example.com in the same list
+#                                    tells weather from a refusal
 #   box_start_attaches_a_box_entry   an attached min box start of a
 #                                    [boxes.*] entry, plain and with exec,
 #                                    reaches the box's shell
@@ -551,6 +555,8 @@ TASK_SEED_DIR="" # seeded by the `min task run` proof below; removed on teardown
 TN_SEED_DIR="" # seeded by the task-network proof below; removed on teardown
 PT_SEED_DIR="" # seeded by the project-Box-Type network proof below; removed on teardown
 PT_SIDS="" # the boxes the project-Box-Type network proof started; removed on teardown
+XN_SEED_DIR="" # seeded by the allowed xn-- name proof below; removed on teardown
+XN_SID="" # the box the allowed xn-- name proof started; removed on teardown
 PK_SEED_DIR="" # seeded by the project task Box Type proof below; removed on teardown
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
@@ -1420,6 +1426,8 @@ teardown() {
   [ -n "$TN_SEED_DIR" ] && rm -rf "$TN_SEED_DIR"
   for pt_sid in $PT_SIDS; do mnl box rm --force "$pt_sid" >/dev/null 2>&1 || true; done
   [ -n "$PT_SEED_DIR" ] && rm -rf "$PT_SEED_DIR"
+  [ -n "$XN_SID" ] && mnl box rm --force "$XN_SID" >/dev/null 2>&1 || true
+  [ -n "$XN_SEED_DIR" ] && rm -rf "$XN_SEED_DIR"
   if [ -n "$PK_SEED_DIR" ]; then
     for pk_box in e2e-pk-run e2e-pk-start; do mnl box rm --force "$pk_box" </dev/null >/dev/null 2>&1 || true; done
     rm -rf "$PK_SEED_DIR"
@@ -9131,6 +9139,118 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "project Box Type network proof OK (min session start and min box start start an entry of a type that extends session; its box takes the type's defaults.network, and the box enforces it)"
   else
     echo "project Box Type network proof INCOMPLETE (both verbs start the entry and its policy names the type's egress; enforcement unverified: example.com did not answer, skipped as weather)"
+  fi
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# A box whose allow list holds a name in its xn-- form looks that name up and
+# connects to it, on native Linux and in a VM. xn--mnchen-3ya.de is the xn--
+# form of a real host that answers HTTPS. example.com sits in the same list as
+# the control: when it answers and the xn-- name does not, the network is up
+# and the box's rules refused the name, so the case fails and prints the
+# daemon log lines that name it.
+XN_NAME="xn--mnchen-3ya.de"
+xn_cleanup() {
+  [ -n "$XN_SID" ] && { mnl box rm --force "$XN_SID" >/dev/null 2>&1 || true; }
+  XN_SID=""
+  rm -rf "$XN_SEED_DIR"; XN_SEED_DIR=""
+}
+# The daemon log lines that name the xn-- name: minvmd's log on a VM lane,
+# minimald's file log on a native one.
+xn_log_lines() {
+  if [ -n "$E2E_VM" ]; then
+    minvmd_log_lines "$XN_NAME" | tail -n 20
+  else
+    find "$XDG_STATE_HOME/minimal/logs" -name 'minimald.log.*' -type f \
+      -exec grep -h -- "$XN_NAME" {} + 2>/dev/null | tail -n 20
+  fi
+}
+# curl from the box to https://$2 with three tries, where a resolve failure
+# (6) or a timeout (28) is retried. Leaves the last exit code in xn_rc.
+xn_curl() {
+  local try
+  for try in 1 2 3; do
+    mnl box exec "$XN_SID" -- curl -sS --max-time 30 -o /dev/null "https://$2" \
+      >/dev/null 2>"$WORK/xn-$1.err"
+    xn_rc=$?
+    echo "exec: min box exec $XN_SID -- curl https://$2 (attempt $try) -> exit $xn_rc"
+    [ "$xn_rc" -eq 0 ] && return 0
+    [ "$xn_rc" -ne 6 ] && [ "$xn_rc" -ne 28 ] && return 1
+    [ "$try" -lt 3 ] && sleep "$((try * 3))"
+  done
+  return 1
+}
+proof_allowed_xn_name_connects() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if [ -z "${MINVMD_GVPROXY_BIN:-}" ] && [ -z "$E2E_NATIVE_SWITCH" ]; then
+    not_run allowed_xn_name_connects "no switch staged: neither MINVMD_GVPROXY_BIN (VM) nor E2E_NATIVE_SWITCH (native) is set"
+  else
+  echo "::group::allowed xn-- name proof"
+  native_switch_daemon
+  XN_SEED_DIR="$(hook_mktemp /tmp/mnlxn.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[box_types.xnsess]\nextends = "session"\n'
+    printf '\n[box_types.xnsess.defaults.network]\nmode = "own_ip"\negress = { allow_dns_hosts = ["example.com", "%s"] }\n' "$XN_NAME"
+    printf '\n[boxes.e2e-xn]\ntype = "xnsess"\n'
+  } > "$XN_SEED_DIR/minimal.toml"
+  mkdir "$XN_SEED_DIR/.git"
+
+  XN_SID="$(cd "$XN_SEED_DIR" && mnl box start e2e-xn --detach --no-input --name e2e-xn \
+    2>"$WORK/xn-start.err")" || {
+    echo "::error::'min box start e2e-xn' did not start a box whose allow list holds $XN_NAME"
+    echo "--- stderr ---"; cat "$WORK/xn-start.err" 2>/dev/null || true
+    XN_SID=""
+    xn_cleanup
+    fail
+  }
+  XN_SID="$(printf '%s\n' "$XN_SID" | tail -n1 | tr -d '\r')"
+  echo "min box start e2e-xn: box $XN_SID"
+  xn_policy="$(mnl box show "$XN_SID" --network 2>&1)" || true
+  printf '%s\n' "$xn_policy" | sed 's/^/  /'
+  if ! grep -qF "$XN_NAME" <<<"$xn_policy"; then
+    echo "::error::'min box show $XN_SID --network' does not show $XN_NAME, which the box's type lists in allow_dns_hosts"
+    xn_cleanup
+    fail
+  fi
+
+  if ! mnl box exec "$XN_SID" -- sh -c 'command -v curl' >"$WORK/xn-curl.out" 2>"$WORK/xn-curl.err"; then
+    echo "::error::'min box exec $XN_SID -- sh -c \"command -v curl\"' failed: the box cannot run a command, or has no curl"
+    cat "$WORK/xn-curl.err" 2>/dev/null || true
+    xn_cleanup
+    fail
+  fi
+
+  xn_proven=""
+  if ! xn_curl control example.com; then
+    if [ "$xn_rc" -ne 6 ] && [ "$xn_rc" -ne 28 ]; then
+      echo "::error::the box exited $xn_rc on https://example.com, which its allow list holds: not a resolve failure (6) or a timeout (28), so not weather"
+      cat "$WORK/xn-control.err" 2>/dev/null || true
+      xn_cleanup
+      fail
+    fi
+    echo "::warning::the box could not reach https://example.com, the control in its allow list, in 3 attempts (last exit $xn_rc); the $XN_NAME check is skipped as weather"
+  elif xn_curl name "$XN_NAME"; then
+    echo "the box looked up $XN_NAME and connected to it"
+    xn_proven=1
+  else
+    echo "::error::the box reached https://example.com but exited $xn_rc on https://$XN_NAME, and its allow list holds both names: the name in its xn-- form was refused"
+    echo "--- curl stderr ---"; cat "$WORK/xn-name.err" 2>/dev/null || true
+    echo "--- daemon log lines that name $XN_NAME ---"
+    xn_log_lines || true
+    xn_cleanup
+    fail
+  fi
+  echo "--- daemon log lines that name $XN_NAME ---"
+  xn_log_lines || true
+  xn_cleanup
+  if [ -n "$xn_proven" ]; then
+    echo "allowed xn-- name proof OK (a box whose allow list holds $XN_NAME looks it up and connects to it)"
+  else
+    echo "allowed xn-- name proof INCOMPLETE (the box starts and shows $XN_NAME in its allow list; the lookup is unverified: example.com did not answer, skipped as weather)"
   fi
   echo "::endgroup::"
   fi
@@ -35549,6 +35669,7 @@ case "${1:-}" in
     proof_box_stop_while_creating_is_refused
     proof_task_network_inherits_session
     proof_project_box_type_network
+    proof_allowed_xn_name_connects
     proof_box_start_attaches_a_box_entry
     proof_box_exit_names_the_exit
     proof_project_task_box_type
@@ -35677,7 +35798,7 @@ case "${1:-}" in
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
-    | project_box_type_network | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+    | project_box_type_network | allowed_xn_name_connects | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
     | shell_exit_keeps_unpushed_commits \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
@@ -35762,7 +35883,7 @@ case "${1:-}" in
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
-    echo "         project_box_type_network box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "         project_box_type_network allowed_xn_name_connects box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
     echo "         shell_exit_keeps_unpushed_commits"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
