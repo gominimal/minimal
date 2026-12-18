@@ -231,10 +231,12 @@ impl Compression {
 /// Extracts the given compressed tarball to the given destination directory, stripping
 /// `strip_prefix` from entry paths.
 ///
-/// When this returns `Ok`, the extracted files are on stable storage, so a caller may publish
-/// `dest_dir` with a rename and a crash can at worst leave it unpublished. Where the platform
-/// allows, the archive is synced with one flush rather than one per file, because the cost of a
-/// per-file `fsync` grows with the number of files and with other I/O on the filesystem.
+/// On Linux, when this returns `Ok`, the extracted entries are on stable storage, so a caller may
+/// publish `dest_dir` with a rename and a crash can at worst leave it unpublished. The archive is
+/// synced with one flush rather than one per file, because the cost of a per-file `fsync` grows
+/// with the number of files and with other I/O on the filesystem. On other platforms only regular
+/// files are synced: directory entries are not, so after a crash a published `dest_dir` can be
+/// missing names.
 pub fn extract_compressed_tar<R: Read>(
     reader: R,
     compression: Compression,
