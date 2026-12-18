@@ -622,6 +622,14 @@ fn assert_frame_matches_words(rules: &str, connection: &Connection) {
         }
         (Some("udp"), Some(dst)) => {
             let (ip, port) = endpoint(dst);
+            let rest: Vec<&str> = parts.by_ref().collect();
+            match rest.as_slice() {
+                [] => {}
+                ["asks", query_type, name] => {
+                    assert_question_matches(rules, words, &connection.frame, query_type, name);
+                }
+                _ => panic!("{words:?} in {rules:?} ends in words the comparison does not read"),
+            }
             (egress::FrameFamily::Ipv4, lease, ip, Some(PROTO_UDP), port)
         }
         _ => panic!("{words:?} in {rules:?} names no protocol the comparison reads"),
@@ -629,6 +637,44 @@ fn assert_frame_matches_words(rules: &str, connection: &Connection) {
     assert_eq!(
         parsed, claimed,
         "the frame of {words:?} in {rules:?} parses as something else"
+    );
+}
+
+/// Fails unless the UDP payload of an Ethernet IPv4 frame is a DNS query with exactly one
+/// question, for the type and name the words name. The shared decision answers a lookup by its
+/// name, so a frame that asks for another name would be decided as a different connection.
+fn assert_question_matches(rules: &str, words: &str, frame: &[u8], query_type: &str, name: &str) {
+    use hickory_proto::op::{Message, MessageType};
+
+    let ihl = frame
+        .get(14)
+        .map(|b| usize::from(b & 0x0f) * 4)
+        .unwrap_or_else(|| panic!("the frame of {words:?} in {rules:?} has no IPv4 header"));
+    let payload = frame
+        .get(14 + ihl + 8..)
+        .unwrap_or_else(|| panic!("the frame of {words:?} in {rules:?} has no UDP payload"));
+    let message = Message::from_vec(payload).unwrap_or_else(|err| {
+        panic!("the frame of {words:?} in {rules:?} carries no DNS message: {err}")
+    });
+    assert_eq!(
+        message.metadata.message_type,
+        MessageType::Query,
+        "the frame of {words:?} in {rules:?} carries a DNS response, not a query"
+    );
+    let asked: Vec<(String, String)> = message
+        .queries
+        .iter()
+        .map(|q| {
+            (
+                q.query_type().to_string(),
+                boxes::core::dns_name::ascii_form(q.name().iter()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        asked,
+        [(query_type.to_owned(), name.to_owned())],
+        "the frame of {words:?} in {rules:?} asks another question"
     );
 }
 
