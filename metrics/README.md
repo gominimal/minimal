@@ -16,6 +16,8 @@ edits: the thresholds and the layer table. The code is under
   one only after review.
 - `layers.toml`: every crate's layer, the directions a layer may depend in,
   and the edges the tree still carries as dated exceptions.
+- `parts.toml`: the named parts of the daemon (`crates/minimald`), and the
+  parts that create, run or end boxes. `scripts/metrics/parts.py` reads it.
 
 ## Running it
 
@@ -178,6 +180,39 @@ method using the type. Edges touching the crate root (which re-exports its
 children while they `use crate::`) or a test module are structure, not
 findings. A module is an orphan only when every target of its crate orphans
 it, so a binary-only module is not an orphan of the library.
+
+### Daemon parts
+
+`python3 scripts/metrics/parts.py` checks the imports between the parts of
+the daemon. A part is a top-level module of `crates/minimald/src/lib.rs`. The
+script reads every `crate::`, `super::` and `self::` path outside
+`#[cfg(test)]` code and builds the graph of imports between parts. It exits
+`2` when it finds one of these, `0` when it finds none, and `1` when it cannot
+read its inputs. `--json` prints the whole graph.
+
+- A part named in `[named]` is in the daemon's largest import cycle. The
+  report names the part and lists the other parts of that cycle. Below it, one
+  line per import between the part and another member of the cycle gives the
+  first file and line of that import, and how many more there are:
+
+  ```text
+  parts: `net` (networking) is in the daemon's largest import cycle, with 3 parts: `audit`, `net`, `server`
+    crates/minimald/src/net/listeners.rs:1830: `net` imports `audit` (and 17 more)
+  ```
+
+  Remove the imports on one side of those lines until the part leaves the
+  cycle.
+- A part named in `[box_running].kept_from` imports a part in
+  `[box_running].parts`. The report names both parts, and lists the file and
+  line of every such import:
+
+  ```text
+  parts: `net` (networking) imports `box_runtime`, a part that creates, runs or ends boxes
+    crates/minimald/src/net/dns.rs:2580: `net` imports `box_runtime`
+  ```
+
+- A module that `parts.toml` names is not a part of the crate. Rename it in
+  `parts.toml` when the module moved.
 
 ### Hotspots
 

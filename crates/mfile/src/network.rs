@@ -9,8 +9,13 @@
 //!
 //! The `--network` flag of `min` takes its hint from [`legacy_mode_hint`],
 //! so the flag and the table print the same line for the same spelling.
+//!
+//! From [`crate::legacy::REFUSING_RELEASE`] on, [`canonicalize_at`] refuses each legacy mode
+//! spelling and each flat egress key with an error that names the spelling to use.
 
 use std::fmt;
+
+use crate::legacy::LegacyTable;
 
 /// The `[network] mode` values, in their current spelling.
 pub const MODES: [&str; 3] = ["none", "host_ip", "own_ip"];
@@ -65,6 +70,16 @@ pub fn flat_egress_hint(flat: &str) -> Option<String> {
     ))
 }
 
+/// The refusal of a legacy `--network` spelling from
+/// [`crate::legacy::REFUSING_RELEASE`] on. `None` for a current spelling.
+#[must_use]
+pub fn legacy_mode_refusal(raw: &str) -> Option<String> {
+    let (legacy, current) = LEGACY_MODES.iter().find(|(legacy, _)| *legacy == raw)?;
+    Some(format!(
+        "{legacy} is now called {current}. Use --network {current}."
+    ))
+}
+
 /// A `[network]` section that the spec cannot carry. Each one exits 3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkError {
@@ -81,6 +96,9 @@ pub enum NetworkError {
     /// `uses` names a service the Service Library does not hold.
     /// Carries the name as written.
     UnknownService(String),
+    /// A legacy mode spelling or a flat egress key, which the release
+    /// refuses.
+    Legacy(LegacyTable),
 }
 
 impl NetworkError {
@@ -119,23 +137,42 @@ impl fmt::Display for NetworkError {
                  Its services are {}. Fix the name, or remove it from uses.",
                 boxes::core::services::service_names().join(", ")
             ),
+            NetworkError::Legacy(legacy) => write!(
+                f,
+                "this release no longer reads {}. {}",
+                legacy.what(),
+                legacy.change()
+            ),
         }
     }
 }
 
 impl std::error::Error for NetworkError {}
 
+/// [`canonicalize_at`] for the release this build reports.
+///
+/// # Errors
+///
+/// The errors of [`canonicalize_at`].
+pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError> {
+    canonicalize_at(spec, crate::legacy::this_release())
+}
+
 /// Rewrites the `network` table of an expanded `spec` to its canonical
 /// form, and checks it. Returns one hint for each legacy spelling that it
 /// rewrote, in the order it found them: the mode first, then the flat
 /// egress keys in the order of [`FLAT_EGRESS_KEYS`]. A spec with no
-/// `network` table is left as it is.
+/// `network` table is left as it is. From
+/// [`crate::legacy::REFUSING_RELEASE`] on, `release` refuses each legacy
+/// spelling instead.
 ///
 /// # Errors
 ///
 /// A [`NetworkError`] for a mode that is not a mode, a value of the wrong
-/// shape, or `mode = "none"` with an egress key.
-pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError> {
+/// shape, `mode = "none"` with an egress key, or a legacy spelling when
+/// `release` is past the grace window.
+pub fn canonicalize_at(spec: &mut toml::Table, release: &str) -> Result<Vec<String>, NetworkError> {
+    let refuse = crate::legacy::past_grace(release);
     let mut hints = Vec::new();
     let Some(toml::Value::Table(network)) = spec.get_mut("network") else {
         return Ok(hints);
@@ -146,14 +183,26 @@ pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError>
         let raw = value.as_str().ok_or(NetworkError::ModeNotString)?;
         let current =
             canonical_mode(raw).ok_or_else(|| NetworkError::UnknownMode(raw.to_owned()))?;
-        if let Some(hint) = legacy_mode_hint(raw) {
-            hints.push(hint);
+        if let Some((legacy, _)) = LEGACY_MODES.iter().find(|(legacy, _)| *legacy == raw) {
+            if refuse {
+                return Err(NetworkError::Legacy(LegacyTable::NetworkMode {
+                    legacy,
+                    current,
+                }));
+            }
+            hints.extend(legacy_mode_hint(raw));
             *value = toml::Value::String(current.to_owned());
         }
         mode = Some(current);
     }
 
     for (flat, nested) in FLAT_EGRESS_KEYS {
+        if refuse && network.contains_key(flat) {
+            return Err(NetworkError::Legacy(LegacyTable::FlatEgressKey {
+                flat,
+                nested,
+            }));
+        }
         let Some(value) = network.remove(flat) else {
             continue;
         };
@@ -247,10 +296,88 @@ mod tests {
     use super::*;
     use crate::entry::read_entries;
     use crate::expand::{Expansion, Layers, expand};
+    use crate::legacy::releases::{IN_GRACE, READING, REFUSING};
+
+    #[test]
+    fn legacy_network_spellings_are_refused_after_grace_release() {
+        for release in REFUSING {
+            for (legacy, current) in LEGACY_MODES {
+                let file = format!("[sessions.dev]\nnetwork = {{ mode = \"{legacy}\" }}\n");
+                let (_, err) = expand_network_at(&file, "dev", release);
+                let err = err.expect_err("a legacy mode is refused");
+                assert_eq!(
+                    err,
+                    NetworkError::Legacy(LegacyTable::NetworkMode { legacy, current })
+                );
+                assert_eq!(err.exit_code(), 3);
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "this release no longer reads `mode = \"{legacy}\"` under [network]. \
+                         Set `mode = \"{current}\"` under [network] in minimal.toml."
+                    )
+                );
+                assert_eq!(
+                    legacy_mode_refusal(legacy).expect("a legacy spelling is refused"),
+                    format!("{legacy} is now called {current}. Use --network {current}.")
+                );
+            }
+            for (flat, nested) in FLAT_EGRESS_KEYS {
+                let file = format!(
+                    "[sessions.dev.network]\nmode = \"own_ip\"\n{flat} = [\"10.0.0.0/8\"]\n"
+                );
+                let (_, err) = expand_network_at(&file, "dev", release);
+                let err = err.expect_err("a flat egress key is refused");
+                assert_eq!(
+                    err,
+                    NetworkError::Legacy(LegacyTable::FlatEgressKey { flat, nested })
+                );
+                assert_eq!(err.exit_code(), 3);
+                let text = err.to_string();
+                assert!(
+                    text.contains(flat)
+                        && text.contains(nested)
+                        && text.contains("[network.egress]"),
+                    "{text}"
+                );
+            }
+            let (_, ok) = expand_network_at(
+                "[sessions.dev.network]\nmode = \"own_ip\"\n\
+                 [sessions.dev.network.egress]\nallow_subnets = [\"10.0.0.0/8\"]\n",
+                "dev",
+                release,
+            );
+            assert_eq!(
+                ok,
+                Ok(Vec::new()),
+                "the current spellings read at {release}"
+            );
+        }
+        for release in READING {
+            let (_, hints) = expand_network_at(
+                "[sessions.dev.network]\nmode = \"own-ip\"\negress_allow_dns = [\"a.example\"]\n",
+                "dev",
+                release,
+            );
+            assert_eq!(hints.expect("read with hints").len(), 2, "{release}");
+        }
+        for current in MODES {
+            assert_eq!(legacy_mode_refusal(current), None);
+        }
+    }
 
     /// Expands the entry `name` of `file` with no other layers, then
     /// canonicalizes its network table.
     fn expand_network(file: &str, name: &str) -> (Expansion, Result<Vec<String>, NetworkError>) {
+        expand_network_at(file, name, IN_GRACE)
+    }
+
+    /// [`expand_network`] at `release`.
+    fn expand_network_at(
+        file: &str,
+        name: &str,
+        release: &str,
+    ) -> (Expansion, Result<Vec<String>, NetworkError>) {
         let entries = read_entries(file.as_bytes()).expect("entries read");
         let entry = entries
             .iter()
@@ -262,7 +389,7 @@ mod tests {
             &BTreeSet::new(),
         );
         let mut expansion = expand(entry, &layers).expect("the entry expands");
-        let result = canonicalize(&mut expansion.spec);
+        let result = canonicalize_at(&mut expansion.spec, release);
         (expansion, result)
     }
 

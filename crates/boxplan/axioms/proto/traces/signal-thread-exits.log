@@ -1,0 +1,6 @@
+# launch_proto signal thread-exits on Linux 7.3.0-4-cachyos, as an ordinary user
+read 1 0
+thread
+maps
+closed
+# box exit: signal 9

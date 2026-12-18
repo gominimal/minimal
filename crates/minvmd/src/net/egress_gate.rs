@@ -166,13 +166,23 @@ impl QueueDirection {
     }
 }
 
+/// The name the shared table of refusal reasons gives `rule`, the name the daemon logs for the same
+/// refusal. Every caller is a `const` item, so a rule number past the table fails the build.
+const fn shared_name(rule: u8) -> &'static str {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "evaluated only in `const` items, where an index past the table is a build error"
+    )]
+    netcore::report::NAMES[rule as usize]
+}
+
 /// A frame whose source no published namespace holds and which is outside the plan's lease block.
 /// An in-plan source takes [`UNREGISTERED_SOURCE_RULE`].
-const UNKNOWN_SOURCE_RULE: &str = "egress-unknown-source";
+const UNKNOWN_SOURCE_RULE: &str = shared_name(netcore::report::UNKNOWN_SOURCE);
 
 /// A frame from the in-VM daemon's address toward an address no baseline entry pinned, or toward a
 /// pinned address at another protocol or port.
-const NODE_PLANE_UNPINNED_RULE: &str = "egress-node-plane-unpinned";
+const NODE_PLANE_UNPINNED_RULE: &str = shared_name(netcore::report::NODE_PLANE_UNPINNED);
 
 // The baseline set opens the host alias at the port the kernel lifts the node
 // plane's pinned fetches at, over TCP, and at nothing else.
@@ -185,16 +195,16 @@ const _: () = assert!(
 /// A non-resolver frame to the switch's own address, the plan's gateway. TCP or UDP to
 /// [`RESOLVER_PORT`] is the only carve-out, and nothing else at the gateway answers a box. Refused
 /// before any row or phase is consulted.
-const SWITCH_CONTROL_RULE: &str = "egress-switch-control-surface";
+const SWITCH_CONTROL_RULE: &str = shared_name(netcore::report::SWITCH_CONTROL);
 
 /// An inbound flow refused at a box's reply-flow cap. The opening frame is never delivered to the
 /// box, while flows already recorded keep refreshing and keep their replies admitted.
-const INBOUND_FLOW_CAP_RULE: &str = "egress-inbound-flow-cap";
+const INBOUND_FLOW_CAP_RULE: &str = shared_name(netcore::report::INBOUND_FLOW_CAP);
 
 /// A DNS datagram to the resolver dropped host-side from a row or the cohort that declares no
 /// subnet and no DNS host: anything but a whole standard query for a name below the box zone's
 /// apex.
-const DENY_ALL_DNS_RULE: &str = "egress-deny-all-dns-query";
+const DENY_ALL_DNS_RULE: &str = shared_name(netcore::report::DENY_ALL_DNS);
 
 /// A DNS frame to the resolver dropped for a row with `egress.allow_dns_hosts`: a UDP question
 /// outside class IN, naming anything the list does not match other than a box-zone name, or not a
@@ -211,11 +221,11 @@ const RESOLVER_PORT: u16 = 53;
 /// A frame into the infrastructure deny set: link-local, loopback, the plane outside the switch's
 /// own block, and RFC 1918 space the row's `allow_subnets` does not cover. Decided for every row,
 /// before its own rules and before any DNS pin.
-const INFRASTRUCTURE_RULE: &str = "egress-infrastructure-destination";
+const INFRASTRUCTURE_RULE: &str = shared_name(netcore::report::INFRASTRUCTURE);
 
 /// A frame to the host alias, `host.min.internal`, at a port no opening of the source's row covers.
 /// The drop line names the row ([`AliasRow`]) and the port.
-const HOST_ALIAS_RULE: &str = "host-alias";
+const HOST_ALIAS_RULE: &str = shared_name(netcore::report::HOST_ALIAS);
 
 /// The rule name for a frame the gate could not decide on the
 /// configuration it asked ([`InternalCause`]).
@@ -246,29 +256,29 @@ impl AliasRow {
 /// `allow_subnets` leaves undeclared, from a box whose
 /// `egress.allow_dns_hosts` names boxes but not that one. The
 /// drop line names the source box and the target box beside it.
-const BOX_NAME_RULE: &str = "box-name";
+const BOX_NAME_RULE: &str = shared_name(netcore::report::BOX_NAME);
 
 /// A frame to the Box Egress Proxy's address that the lane does not admit. Only a row that declared
 /// a credentialed upstream is admitted, and only at TCP to [`switch::bep_host::PROXY_PORT`]
 /// ([`GateAdmit::ProxyLane`]). Every other source is refused, a deny-all row, an unregistered
 /// source and the node plane included, and so is any other port or protocol from the lane's source.
-const PROXY_LANE_RULE: &str = "egress-uncredentialed-proxy-destination";
+const PROXY_LANE_RULE: &str = shared_name(netcore::report::PROXY_LANE);
 
 /// An opening TCP packet (SYN set, ACK clear) from the proxy's address toward a box's published
 /// inside port. The proxy only answers a box's dial and never opens toward one. Its answers
 /// (SYN-ACK, ACK, data, FIN, RST) are never dropped under this rule.
-const PROXY_OPENING_RULE: &str = "egress-proxy-opening-toward-box";
+const PROXY_OPENING_RULE: &str = shared_name(netcore::report::PROXY_OPENING);
 
 /// A frame whose source is an in-plan address, one the plan could lease, that no row holds. It is
 /// separate from [`UNKNOWN_SOURCE_RULE`] because an in-plan source is a lease the guest daemon's
 /// allocator could have minted, whose row only the creator-side registration publishes.
-const UNREGISTERED_SOURCE_RULE: &str = "egress-unregistered-source";
+const UNREGISTERED_SOURCE_RULE: &str = shared_name(netcore::report::UNREGISTERED);
 
 /// A frame from a lease the gate's ledger ([`PublishedForwards`]) holds an applied publish for
 /// while no row names the box: a namespace in the VM is serving through it, so the box predates
 /// host registration and the line says to restart it. The publish informs the line only, and the
 /// frame drops as under the generic rule.
-const UNREGISTERED_LIVE_LEASE_RULE: &str = "egress-unregistered-live-lease";
+const UNREGISTERED_LIVE_LEASE_RULE: &str = shared_name(netcore::report::LIVE_LEASE);
 
 /// A request head refused before anything of it is written on: a target outside the allow-list
 /// (`/tunnel` among them), a control head whose body cannot be framed (chunked, or disagreeing
@@ -295,14 +305,14 @@ const REVOKING_ADDRESS_RULE: &str = "egress-publish-at-revoking-address";
 
 /// A publish refused because the publish ledger is at its bound ([`PUBLISHED_FORWARDS_TRACKED`]).
 /// A forward the ledger cannot hold could never be unbound at its box's end.
-const PUBLISH_LEDGER_FULL_RULE: &str = "egress-publish-ledger-full";
+const PUBLISH_LEDGER_FULL_RULE: &str = shared_name(netcore::report::LEDGER_FULL);
 
 /// A publish held back because the ledger attributes its listener to another box's address. The
 /// switch binds one forwarder per listener, and a publish relayed between the holder's unbind and
 /// the ledger's update would be attributed to nobody. A declared port's publish is kept as its
 /// row's waiting forward ([`PublishedForwards`]). The guest is answered as the switch answers a
 /// held listener.
-const LISTENER_HELD_RULE: &str = "egress-publish-listener-held";
+const LISTENER_HELD_RULE: &str = shared_name(netcore::report::LISTENER_HELD);
 
 /// A retraction applied by nothing: a listener no applied publish names, or one the row at its
 /// attributed address never published at runtime, such as a declared port's forward, which the
@@ -4157,7 +4167,7 @@ enum GateAdmit {
 /// The rule a box-marked frame from the node address drops under when no
 /// resident `host_ip` box's rules admit it, or when no `host_ip` box is
 /// resident: the rate-limit key and the drop line's `rule_matched`.
-pub(crate) const HOST_IP_BOXES_RULE: &str = "egress-host-ip-boxes";
+pub(crate) const HOST_IP_BOXES_RULE: &str = shared_name(netcore::report::HOST_IP_BOXES);
 
 /// Sources one relay keeps a first-opening-drop latch for ([`FirstOpeningDrops`]). Past the bound
 /// no new source is named, and the rate-limited drop line still covers it.
@@ -7782,6 +7792,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn allowed_xn_name_resolves_and_connects_outside_vm() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_admitted_ports([8080])
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: Some(vec![boxes::IpProto::Tcp]),
+                    allow_subnets: Some(Vec::new()),
+                    allow_dns_hosts: Some(vec!["xn--bcher-kva.example".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        let mut h = gate_over(registry).await;
+
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "XN--Bcher-kva.Example.");
+        send_frame(&mut h.guest, &query).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            query,
+            "the query for the allowed xn-- name reaches the switch, byte for byte"
+        );
+        let answer = Ipv4Addr::new(93, 184, 216, 44);
+        let reply = answer_toward(
+            Ipv4Addr::from(LEASE),
+            40000,
+            "xn--bcher-kva.example.",
+            answer,
+        );
+        send_frame(&mut h.switch, &reply).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            reply,
+            "the reply reaches the box in full"
+        );
+        wait_for_log(&h.log, "filled the box's host-side DNS admission table").await;
+        let logged = h.log.contents();
+        assert!(
+            kernel_admits(&h, LEASE, answer.octets()),
+            "the kernel's DNS table admits the address answered for the xn-- name: {logged}"
+        );
+
+        let connect = ipv4_frame(LEASE, 6, answer.octets(), 443);
+        send_frame(&mut h.guest, &connect).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            connect,
+            "the box's connection to the answered address reaches the switch"
+        );
+
+        let unanswered = ipv4_frame(LEASE, 6, [93, 184, 216, 45], 443);
+        send_frame(&mut h.guest, &unanswered).await;
+        expect_silence(&mut h.switch).await;
+    }
+
+    #[tokio::test]
     async fn a_closed_relay_connection_retires_the_pins_it_filled() {
         let registry = BoxRegistry::new(SUBNET);
         let weather_box =
@@ -9595,6 +9660,61 @@ mod tests {
 
     static TWO_QUICK_RETRIES: [Duration; 2] =
         [Duration::from_millis(10), Duration::from_millis(10)];
+
+    #[tokio::test]
+    async fn withdrawn_port_uses_the_shared_switch_client() {
+        let dir = tempfile::TempDir::new().expect("a tempdir");
+        let sock = dir.path().join("switch.sock");
+        static ANSWERS: [(&str, &str); 1] = [("200 OK", "")];
+        let (server, mut asked) = forwarder_answering(&sock, &ANSWERS);
+        let (registry, forwards, withdrawal) = withdrawn_with_one_forward();
+
+        let kept = super::revoke_box_forwards(
+            sock,
+            Arc::clone(&forwards),
+            crate::box_registry::KernelPorts::unattached(),
+            withdrawal,
+            &TWO_QUICK_RETRIES,
+        )
+        .await;
+        server.abort();
+
+        assert!(kept.is_none(), "the withdrawal unbound the forward");
+        let requests = asked_so_far(&mut asked);
+        let expected = switch::control::request_bytes(
+            "/services/forwarder/unexpose",
+            UNEXPOSE_SHARED.as_bytes(),
+        );
+        assert_eq!(
+            requests,
+            vec![String::from_utf8(expected).expect("the request is text")],
+            "the unexpose is spelled by the switch crate's client"
+        );
+        assert!(forwards.published_at(LEASE).is_empty());
+        assert!(!registry.table().revocation_pending(LEASE));
+
+        let stalled_sock = dir.path().join("stalled.sock");
+        let stalled = UnixListener::bind(&stalled_sock).expect("binding the stalled switch");
+        let holder = tokio::spawn(async move {
+            let held = stalled.accept().await;
+            std::future::pending::<()>().await;
+            drop(held);
+        });
+        let error = super::forward_revoke::unexpose(
+            &stalled_sock,
+            "127.0.0.1:8080",
+            "tcp",
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a stalled switch fails the unexpose");
+        holder.abort();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            error.to_string(),
+            "the switch did not answer POST /services/forwarder/unexpose within 50ms"
+        );
+    }
 
     #[tokio::test]
     async fn a_failed_unbind_is_retried_and_holds_the_address_until_it_succeeds() {
@@ -22497,6 +22617,360 @@ mod tests {
             .kernel_for_tests()
             .with_tables_at(src, |t| t.pins.admitted_live(u32::from(addr), now))
             .unwrap_or(false)
+    }
+}
+
+/// Frames a box sends when the check inside the VM never ran, written straight to the gate's guest
+/// socket. The boxes are registered from their rules alone.
+#[cfg(test)]
+mod outside_vm_tests {
+    use std::net::Ipv4Addr;
+
+    use boxes::EgressPolicy;
+    use boxes::core::egress::DropReason;
+    use netcore::report;
+    use switch::SwitchSubnet;
+
+    use super::UNREGISTERED_SOURCE_PHASE;
+    use super::test_support::{
+        GateHarness, NC7_EXPOSURE, box_cohort_frame, expect_frame, expect_silence, gate_decides,
+        gate_over_shipped, gate_over_with_node_baseline, send_frame, wait_for_log,
+    };
+    use crate::box_registry::{BoxRegistration, BoxRegistry};
+    use crate::net::baseline::NodePlaneBaseline;
+    use crate::net::kernel_config::unchecked::{
+        TCP, UDP, a_query, allow_everything, always_refused, connection, ipv6_connection, register,
+        table_name,
+    };
+
+    const SUBNET: SwitchSubnet = switch::DEFAULT_SUBNET;
+    /// A box whose allow list names every address.
+    const OPEN: [u8; 4] = [100, 64, 0, 9];
+    /// A box that may reach `10.0.0.0/8` over TCP and nothing else.
+    const TCP_LAN: [u8; 4] = [100, 64, 0, 10];
+    /// A box that may reach `10.0.0.0/8` except `10.1.0.0/16`.
+    const LAN_MINUS: [u8; 4] = [100, 64, 0, 11];
+    /// A box declared deny-all.
+    const DENY_ALL: [u8; 4] = [100, 64, 0, 12];
+    const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+
+    fn strings(list: &[&str]) -> Option<Vec<String>> {
+        Some(list.iter().map(ToString::to_string).collect())
+    }
+
+    /// One registry holding the four boxes the refusal cases come from.
+    fn four_boxes() -> BoxRegistry {
+        let registry = BoxRegistry::new(SUBNET);
+        register(&registry, "open", OPEN, allow_everything());
+        register(
+            &registry,
+            "tcp-lan",
+            TCP_LAN,
+            EgressPolicy {
+                allow_protocols: Some(vec![boxes::IpProto::Tcp]),
+                allow_subnets: strings(&["10.0.0.0/8"]),
+                allow_dns_hosts: None,
+                deny_subnets: None,
+            },
+        );
+        register(
+            &registry,
+            "lan-minus",
+            LAN_MINUS,
+            EgressPolicy {
+                allow_protocols: None,
+                allow_subnets: strings(&["10.0.0.0/8"]),
+                allow_dns_hosts: None,
+                deny_subnets: strings(&["10.1.0.0/16"]),
+            },
+        );
+        register(&registry, "deny-all", DENY_ALL, EgressPolicy::deny_all());
+        registry
+    }
+
+    /// One frame for each reason a box's rules refuse a connection, with the rule the shared
+    /// table reports it under.
+    fn refusals() -> Vec<(&'static str, Vec<u8>, u8)> {
+        let gateway = SUBNET.gateway().octets();
+        let proxy = SUBNET.box_egress_proxy_address().octets();
+        let alias = SUBNET.host_alias().octets();
+        vec![
+            (
+                "link-local from an allow-everything box",
+                connection(OPEN, TCP, [169, 254, 169, 254], 80, &[]),
+                report::INFRASTRUCTURE,
+            ),
+            (
+                "IPv6 from an allow-everything box",
+                ipv6_connection(Ipv6Dst::DOCUMENTATION, 443),
+                report::IPV6,
+            ),
+            (
+                "UDP from a TCP-only box",
+                connection(TCP_LAN, UDP, [10, 2, 3, 4], 123, &[0; 4]),
+                report::UNDECLARED_PROTOCOL,
+            ),
+            (
+                "a public address outside the allow list",
+                connection(TCP_LAN, TCP, PUBLIC, 443, &[]),
+                report::UNDECLARED_SUBNET,
+            ),
+            (
+                "a denied subnet inside the allow list",
+                connection(LAN_MINUS, TCP, [10, 1, 2, 3], 443, &[]),
+                report::DENIED_SUBNET,
+            ),
+            (
+                "the credential proxy from a box with no upstream",
+                connection(OPEN, TCP, proxy, switch::bep_host::PROXY_PORT, &[]),
+                report::PROXY_LANE,
+            ),
+            (
+                "a host port nothing exposes",
+                connection(OPEN, TCP, alias, 5432, &[]),
+                report::HOST_ALIAS,
+            ),
+            (
+                "the gateway off the DNS port",
+                connection(OPEN, TCP, gateway, 443, &[]),
+                report::SWITCH_CONTROL,
+            ),
+            (
+                "a DNS query from a deny-all box",
+                connection(DENY_ALL, UDP, gateway, 53, &a_query("example.org")),
+                report::DENY_ALL_DNS,
+            ),
+        ]
+    }
+
+    /// IPv6 destinations the tests send to.
+    struct Ipv6Dst;
+
+    impl Ipv6Dst {
+        const DOCUMENTATION: [u8; 16] =
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        const ALL: [[u8; 16]; 5] = [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            [
+                0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54,
+            ],
+            Self::DOCUMENTATION,
+            [
+                0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+            ],
+        ];
+    }
+
+    /// A connection the allow-everything box's rules admit, sent after the refused frames: once it
+    /// arrives, the gate has decided every frame before it.
+    fn marker() -> Vec<u8> {
+        connection(OPEN, TCP, PUBLIC, 443, &[])
+    }
+
+    /// Sends every frame in `refused`, then [`marker`], and asserts the marker is the one frame
+    /// that reached the switch.
+    async fn only_the_marker_passes(h: &mut GateHarness, refused: &[Vec<u8>], what: &str) {
+        for frame in refused {
+            send_frame(&mut h.guest, frame).await;
+        }
+        let marker = marker();
+        send_frame(&mut h.guest, &marker).await;
+        assert_eq!(expect_frame(&mut h.switch).await, marker, "{what}");
+        expect_silence(&mut h.switch).await;
+    }
+
+    #[tokio::test]
+    async fn own_address_box_never_reaches_always_refused_ranges_outside_vm() {
+        let decider = four_boxes();
+        let mut refused = Vec::new();
+        for dst in always_refused(SUBNET) {
+            for (proto, port, payload) in
+                [(TCP, 443, &[][..]), (UDP, 53, &a_query("example.org")[..])]
+            {
+                let frame = connection(OPEN, proto, dst, port, payload);
+                assert_eq!(
+                    gate_decides(&decider, &frame),
+                    Err(table_name(report::INFRASTRUCTURE)),
+                    "{} protocol {proto} port {port}: refused whatever the allow list says",
+                    Ipv4Addr::from(dst)
+                );
+                refused.push(box_cohort_frame(frame.clone()));
+                refused.push(frame);
+            }
+        }
+        let mut h = gate_over_shipped(four_boxes()).await;
+        only_the_marker_passes(
+            &mut h,
+            &refused,
+            "no frame to link-local, loopback or the shared range outside the box network passed",
+        )
+        .await;
+        wait_for_log(
+            &h.log,
+            &format!("rule_matched=\"{}\"", table_name(report::INFRASTRUCTURE)),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn own_address_box_sends_no_ipv6_outside_vm() {
+        let decider = four_boxes();
+        let refused: Vec<Vec<u8>> = Ipv6Dst::ALL
+            .iter()
+            .map(|dst| ipv6_connection(*dst, 443))
+            .collect();
+        for frame in &refused {
+            assert_eq!(
+                gate_decides(&decider, frame),
+                Err(table_name(report::IPV6)),
+                "an IPv6 frame is refused even when the allow list holds ::/0"
+            );
+        }
+        let mut h = gate_over_shipped(four_boxes()).await;
+        only_the_marker_passes(&mut h, &refused, "no IPv6 frame passed").await;
+        wait_for_log(
+            &h.log,
+            &format!("rule_matched=\"{}\"", table_name(report::IPV6)),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn declared_openings_stay_reachable_outside_vm() {
+        let laned = [100, 64, 0, 20];
+        let names_host = [100, 64, 0, 21];
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("laned", Ipv4Addr::from(laned), Ipv4Addr::LOCALHOST)
+                .with_credentialed_upstream(boxes::CredentialedUpstream::default())
+                .with_egress_policy(EgressPolicy::deny_all()),
+        );
+        register(
+            &registry,
+            "names-host",
+            names_host,
+            EgressPolicy {
+                allow_protocols: None,
+                allow_subnets: Some(vec![]),
+                allow_dns_hosts: strings(&["host.min.internal"]),
+                deny_subnets: None,
+            },
+        );
+        let gateway = SUBNET.gateway().octets();
+        let proxy = SUBNET.box_egress_proxy_address().octets();
+        let alias = SUBNET.host_alias().octets();
+        let openings = [
+            (
+                "the credential proxy, for a deny-all box that declares an upstream",
+                connection(laned, TCP, proxy, switch::bep_host::PROXY_PORT, &[]),
+            ),
+            (
+                "the DNS resolver, for a box that names only the host",
+                connection(names_host, UDP, gateway, 53, &a_query("host.min.internal")),
+            ),
+            (
+                "the host port the host exposes, for a box that names only the host",
+                connection(names_host, TCP, alias, NC7_EXPOSURE.port, &[]),
+            ),
+        ];
+        let baseline = NodePlaneBaseline::built_in(SUBNET).with_host_exposure(vec![NC7_EXPOSURE]);
+        let mut h =
+            gate_over_with_node_baseline(registry, UNREGISTERED_SOURCE_PHASE, baseline).await;
+        for (what, frame) in openings {
+            send_frame(&mut h.guest, &frame).await;
+            assert_eq!(expect_frame(&mut h.switch).await, frame, "{what}");
+        }
+        expect_silence(&mut h.switch).await;
+    }
+
+    #[tokio::test]
+    async fn refusal_reason_names_match_the_table_outside_vm() {
+        let shared = [
+            (DropReason::Ipv6, report::IPV6),
+            (DropReason::Truncated, report::TRUNCATED_IPV4),
+            (
+                DropReason::UndeclaredFamily(0x88cc),
+                report::UNDECLARED_ETHERTYPE,
+            ),
+            (
+                DropReason::UndeclaredProtocol { proto: UDP },
+                report::UNDECLARED_PROTOCOL,
+            ),
+            (
+                DropReason::DeniedSubnet {
+                    dst: PUBLIC,
+                    proto: TCP,
+                },
+                report::DENIED_SUBNET,
+            ),
+            (
+                DropReason::UndeclaredSubnet {
+                    dst: PUBLIC,
+                    proto: TCP,
+                },
+                report::UNDECLARED_SUBNET,
+            ),
+            (
+                DropReason::UncredentialedProxyDestination {
+                    dst: PUBLIC,
+                    proto: TCP,
+                },
+                report::PROXY_LANE,
+            ),
+            (
+                DropReason::InfrastructureDestination {
+                    dst: PUBLIC,
+                    proto: TCP,
+                },
+                report::INFRASTRUCTURE,
+            ),
+        ];
+        for (reason, rule) in shared {
+            assert_eq!(
+                reason.rule(),
+                table_name(rule),
+                "the daemon logs {reason:?} under the table's name"
+            );
+        }
+        let decider = four_boxes();
+        for (what, frame, rule) in refusals() {
+            assert_eq!(
+                gate_decides(&decider, &frame),
+                Err(table_name(rule)),
+                "{what}"
+            );
+        }
+        let mut h = gate_over_shipped(four_boxes()).await;
+        let frames: Vec<Vec<u8>> = refusals().into_iter().map(|(_, frame, _)| frame).collect();
+        only_the_marker_passes(&mut h, &frames, "every refused frame stayed refused").await;
+        for (_, _, rule) in refusals() {
+            wait_for_log(&h.log, &format!("rule_matched=\"{}\"", table_name(rule))).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_outside_vm_does_not_need_the_inner_check() {
+        let mut refused = Vec::new();
+        for (_, frame, _) in refusals() {
+            refused.push(box_cohort_frame(frame.clone()));
+            refused.push(frame.clone());
+            refused.push(frame);
+        }
+        let mut h = gate_over_shipped(four_boxes()).await;
+        only_the_marker_passes(
+            &mut h,
+            &refused,
+            "the gate refused each frame from the boxes' rules alone, sent once, sent again and \
+             sent with the box mark set",
+        )
+        .await;
+        only_the_marker_passes(
+            &mut h,
+            &refused,
+            "an admitted connection from the same box opens nothing for the refused ones",
+        )
+        .await;
     }
 }
 

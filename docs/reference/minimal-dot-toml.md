@@ -676,9 +676,11 @@ The `network` table merges by key across the places that set it. A place
 that sets a key under `network`, such as `mode`, `egress`, `ingress`, `uses`
 or `bep`, replaces the value of that key. Each key that it does not set keeps
 the value of a less specific place. Inside a key nothing merges, so an
-entry's `egress` replaces the `egress` of `[defaults]`. The flat keys
-`egress_allow_dns`, `egress_allow_subnets` and `egress_deny_subnets` count
-as `egress` here. A place that sets any of them replaces all of `egress`.
+entry's `egress` replaces the `egress` of `[defaults]`. In release 0.8 the
+flat keys `egress_allow_dns`, `egress_allow_subnets` and
+`egress_deny_subnets` count as `egress` here, and a place that sets any of
+them replaces all of `egress`. Release 0.9.0 and later refuse them. See
+[Legacy tables](#legacy).
 
 A place that sets `mode = "none"` clears the `egress` and `ingress` that it
 inherits, because a box with no network cannot use them. An `egress` with
@@ -734,10 +736,12 @@ the table that lists it in `uses`.
 A task entry takes `uses` as a session entry does. Its box gets the hosts
 of each service and the secret of each service that holds one. At a
 terminal, `min task run` asks you to approve that secret for the project,
-as `min session start` does. A run that cannot ask, with no terminal or with
-`--no-input`, leaves out a service's secret that no rule allows or denies
-for the project, and prints a note. It keeps the service's hosts. A rule
-that denies the secret fails the run. The start flag
+as `min session start` does. A task's box has `pty_enabled = false`. With
+no terminal, or with `--no-input`, the creation of such a box cannot ask.
+When the [credential rules](./user-policy.md#how-the-tables-decide) decide
+`ask` for a secret that only a service gives, the creation then leaves the
+secret out and prints a note. It keeps the service's hosts. A decision of
+`deny` fails the run. The start flag
 `--allow-service <NAME>` adds the hosts of one service to a single box,
 as `--allow-dns-hosts` would with each host written out. It adds no secret.
 
@@ -1054,6 +1058,12 @@ and exits with code 1.
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
+| `mode = "no-net"` under `network` | [`mode = "none"`](#network) |
+| `mode = "host-net"` under `network` | `mode = "host_ip"` |
+| `mode = "own-ip"` under `network` | `mode = "own_ip"` |
+| `egress_allow_dns` under `network` | `allow_dns_hosts` under `network.egress` |
+| `egress_allow_subnets` under `network` | `allow_subnets` under `network.egress` |
+| `egress_deny_subnets` under `network` | `deny_subnets` under `network.egress` |
 
 The error for `vars` or `vars_lenient` names the table, such as
 `[sessions.dev]`. Minimal refuses `vars` and `vars_lenient` in a loadout

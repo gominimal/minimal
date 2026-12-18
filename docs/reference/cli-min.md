@@ -155,6 +155,29 @@ A VM that fails to start under this default gives an error with one more
 line. That line says `min` used the VM because `/dev/kvm` can run VMs for you, and that
 `MIN_PROVIDER=local` keeps the native provider.
 
+## Old spellings
+
+Release 0.8 reads each of these old spellings as the one to use, and prints
+a hint that names the change. Release 0.9.0 and later refuse each one with
+exit code 2. The refusal names the old spelling and the one to use, and the
+command does nothing else.
+
+| Old spelling | Use instead |
+|---|---|
+| `--network no-net` | `--network none` |
+| `--network host-net` | `--network host_ip` |
+| `--network own-ip` | `--network own_ip` |
+| `min add --session <PACKAGES>`, on the host or inside a box | `min add --box <PACKAGES>` |
+
+For example, `min add --session jq` prints
+`min add --session is now --box. Run min add --box jq` and changes nothing.
+The same release refuses the old provider name for every command, whether
+`--provider`, `MIN_PROVIDER` or `config.toml` sets it. The command does not
+run. [Old command names](../concepts/domain-model.md#old-command-names) gives
+the old provider name and the one to use. The old spellings
+in `minimal.toml` are in
+[the `minimal.toml` reference](./minimal-dot-toml.md#legacy).
+
 ## Errors in JSON output
 
 A command that runs with `-o json` or `-o jsonl` and fails writes one JSON
@@ -315,7 +338,7 @@ extends `session`. The box of a `[box_types]` type takes that type's
 | `ENTRY` | The session entry to start. Optional |
 | `--name <NAME>` | Name the box. This replaces the `[box] name` in `minimal.toml` |
 | `--detach` | Create the box, print its id and return. This terminal is not attached to the box |
-| `--network <none\|host_ip\|own_ip>` | Override of the entry's `network.mode`: the box gets this network mode. Without the flag, the box takes the entry's `network.mode`, else `host_ip`. The hyphenated spellings `no-net`, `host-net` and `own-ip` work too, and each prints a one-line hint that names the current spelling |
+| `--network <none\|host_ip\|own_ip>` | Override of the entry's `network.mode`: the box gets this network mode. Without the flag, the box takes the entry's `network.mode`, else `host_ip`. Release 0.9.0 and later refuse the old spellings `no-net`, `host-net` and `own-ip`. See [Old spellings](#old-spellings) |
 | `--ingress <EXT:INT[/PROTO]>` | Override of the entry's `network.ingress`: each use adds one port mapping, `EXT:INT[/PROTO]` (PROTO = tcp or udp, default tcp). Requires `--network own_ip` |
 | `--allow-subnets <CIDR>` | Destination subnet the box may reach, in CIDR form (e.g. `10.0.0.0/8`). Repeatable. Adds to the `allow_subnets` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy: write allow-all out as `0.0.0.0/0` and `::/0`. Boxes have no IPv6 path, so `::/0` grants nothing. On a host with the opt-out below, an unset flag allows all. An own-address (`--network own_ip`) or host-address (`--network host_ip`) box accepts the rule flags. Every host enforces them on an own-address box. On a VM-backed host, the VM host enforces the rules of all running host-address boxes together, so a host-address box can also reach what another one allows. On Linux without KVM, a host with the classifier that `min finalize-install` installs refuses to create a host-address box that carries them, with exit code 3. A host without it runs that box with the rules unenforced. A `--network none` box rejects the whole egress declaration |
 | `--allow-dns-hosts <HOST>` | Destination DNS hostname the box may resolve and reach (e.g. `github.com`). Repeatable. Adds to the `allow_dns_hosts` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy. On a host with the opt-out below, an unset flag allows all |
@@ -420,7 +443,9 @@ table does not apply to it. It reaches host services directly. Where the host's
 classifier is installed, the box's own egress rules bound that reach, and a
 deny-all box reaches only the box-zone resolver. Where the classifier is not
 installed, nothing bounds it. When an own-address box gets the deny-all
-default, `min session start` prints one line that says so:
+default, the command that creates it prints one line that says so. When a
+table of `minimal.toml` set the `own_ip` mode, the line names that table in
+place of the flag, and adds that the table can set `network.egress`:
 
 ```
 This box can reach no external address: a --network own_ip box with no egress rules gets the deny-all default. To allow outbound traffic, start a new box with --allow-subnets or --allow-dns-hosts, for example --allow-dns-hosts github.com.
@@ -574,7 +599,7 @@ lines, with the same steps as a [`box start`](#box-start) result.
 |------|-------------|
 | `--name <NAME>` | Name the box. This replaces the `[box] name` in minimal.toml |
 | `--detach` | Start the box, print its id on stdout and its result line on stderr, as `session start --detach` does, and return. The task gets no input |
-| `--network <none\|host_ip\|own_ip>` | The box's network mode. Without the flag, the task's `network.mode`, else `host_ip`. The hyphenated spellings `no-net`, `host-net` and `own-ip` work too, and each prints a one-line hint that names the current spelling |
+| `--network <none\|host_ip\|own_ip>` | The box's network mode. Without the flag, the task's `network.mode`, else `host_ip`. Release 0.9.0 and later refuse the old spellings `no-net`, `host-net` and `own-ip`. See [Old spellings](#old-spellings) |
 
 The command also takes `--ingress`, the egress flags, `--loadout`,
 `--dynamic-ingress`, `--dynamic-range`, `--credentialed-upstream`,
@@ -588,7 +613,7 @@ mode for a box with no written name. The mode can come from
 `--network own_ip` or from `network.mode` in `minimal.toml`. On macOS, every
 host runs boxes in a VM. The host can add `-<n>` to a name that it derives.
 The command registers the box's address under the name before it creates
-the box. The refusal names `min task run <TASK> --name <name>` and
+the box. The refusal names `min box run <TASK> --name <name>` and
 the entry's `[box] name`.
 
 ### `task list`, `task logs`, `task stop` and `task rm`
@@ -2288,8 +2313,9 @@ them to `runtime_packages` and `--build` to `build_packages`, both in the
 which must already exist in `minimal.toml`. On the host, `min add` does not
 install into a box that exists. After `--box`, it says so on stderr and
 names `min add <PACKAGES>`, which you run inside a running box to add the
-packages there. `--session` is a hidden alias of `--box`. Typed on the host,
-it prints a hint that names `--box` and then runs as `--box`. With the
+packages there. `--session` is the old spelling of `--box`. Release 0.9.0
+and later refuse it, on the host and inside a box. See
+[Old spellings](#old-spellings). With the
 `local` provider, `min add` downloads the packages at once. With the
 `local-minvmd` provider, the next box you start downloads them.
 

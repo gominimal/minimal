@@ -1,6 +1,6 @@
 ---
 title: Linux host setup
-description: "Preparing a Linux host to run minimald: the unprivileged user namespace the box sandbox needs, the sysctls and AppArmor profile that grant it on Ubuntu 24.04+, and the open-file limit a box needs."
+description: "Preparing a Linux host to run minimald: the unprivileged user namespace the box sandbox needs, the sysctls and AppArmor profile that grant it on Ubuntu 24.04+, the open-file limit a box needs, and the network rules for boxes that share the host's address."
 ---
 
 # Linux host setup
@@ -146,3 +146,38 @@ For a daemon that a service unit starts, set `LimitNOFILE=1048576` in that
 unit. Then reload the unit files and restart the service, so the new daemon
 starts with the limit: `systemctl daemon-reload`, then `systemctl restart`
 with the name of the unit.
+
+## Box network rules
+
+`min finalize-install` also installs the network rules for boxes that
+share this machine's address (`--network host_ip`). The rules apply to
+every such box, whatever its allow list says:
+
+- A connection to an IPv4 link-local address in `169.254.0.0/16` is
+  refused. Cloud metadata services listen at `169.254.169.254`.
+- A connection to an address in `100.64.0.0/10` is refused, except in
+  `100.64.0.0/16`, the network Minimal gives its boxes.
+- Every IPv6 connection is refused, except to loopback. The rules name
+  the IPv6 link-local range `fe80::/10` and the metadata addresses
+  `fd00:ec2::254`, `fd20:ce::254` and `fd00:c1::a9fe:a9fe`.
+- A DNS query on port 53 to an IPv4 server in `/etc/resolv.conf` is
+  admitted, even when that server is in a refused range. A box with
+  `--deny-all-egress` still reaches only Minimal's own DNS service.
+- Loopback addresses are not refused.
+
+A refused connection fails at once. It is counted in
+`nft list counter inet minimal_class refused`, and the kernel log
+carries a line that starts with `minimal-classifier: refused`.
+
+The rules read the DNS servers in `/etc/resolv.conf` when they are
+installed. Run `min finalize-install` again after those servers change.
+Run it again after you upgrade Minimal too. `min finalize-install --show`
+names rules from an older version as missing their current version. It
+also names rules whose DNS servers in a refused range are not the ones
+`/etc/resolv.conf` names now.
+
+While the rules are out of date, boxes still start. A box that shares
+this machine's address is not refused link-local addresses and
+`100.64.0.0/10` by rules from an older version. The create of each such
+box prints a note that the rules are out of date, with
+`min finalize-install` as the command that updates them.

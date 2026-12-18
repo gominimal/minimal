@@ -3,7 +3,7 @@
 //! One row per published namespace: its name, the address an A lookup may be told, and whether it
 //! is running. The rows come from the same view lookups answer from, so a dump and a lookup
 //! agree. The dump is this daemon's own table. It is written at start and on every table
-//! change, atomically through a temp file and rename.
+//! change, and each write replaces the file whole.
 
 use std::io;
 use std::path::PathBuf;
@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::box_registry::BoxRegistry;
 
-/// The zone table's file name inside this daemon's state dir.
-pub const ZONE_TABLE_FILE: &str = "zone.json";
+pub use vmhost::names::ZONE_TABLE_FILE;
 
 /// This daemon's zone-table dump path.
 #[must_use]
@@ -60,8 +59,7 @@ fn dump_loop(registry: BoxRegistry) {
     }
 }
 
-/// Writes through a temp file in the same directory and renames it over the dump, so a reader
-/// never sees a torn table.
+/// Replaces the dump whole, so a reader never sees a torn table.
 fn write_table(registry: &BoxRegistry) -> io::Result<()> {
     let rows: Vec<ZoneRowDump> = crate::net::answerer::own_zone_view(registry)
         .rows()
@@ -78,12 +76,11 @@ fn write_table(registry: &BoxRegistry) -> io::Result<()> {
         )
     })?;
     let path = zone_table_path();
-    let staging = path.with_extension("tmp");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&staging, json)?;
-    std::fs::rename(&staging, &path)
+    paths::replace::replace_file(&path, &json, 0o644)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -2121,7 +2121,6 @@ impl RangeVerdict {
 #[derive(Debug)]
 pub struct LoopbackLeaseBook {
     record: camino::Utf8PathBuf,
-    staging: camino::Utf8PathBuf,
     /// Read-only, because `flock` needs no write access and a write-open
     /// descriptor on the state volume at unmount defeats the journal's
     /// clean-replay check and wedges the volume read-only on the next boot.
@@ -2160,7 +2159,6 @@ impl LoopbackLeaseBook {
             .sub_path_unchecked(LEASE_RECORD_FILE)
             .as_utf8_path()
             .to_path_buf();
-        let staging = camino::Utf8PathBuf::from(format!("{record}.tmp"));
         let lock_path = state_root
             .sub_path_unchecked(LEASE_LOCK_FILE)
             .as_utf8_path()
@@ -2176,7 +2174,6 @@ impl LoopbackLeaseBook {
         let (verdict_landing, _) = tokio::sync::watch::channel(verdict);
         Ok(Self {
             record,
-            staging,
             lock: std::sync::Mutex::new(Some(lock)),
             verdict: std::sync::atomic::AtomicU8::new(verdict.key()),
             verdict_landing,
@@ -2482,17 +2479,11 @@ impl LoopbackLeaseBook {
         }
     }
 
-    /// Writes the record to the staging file and renames it, so a crash
-    /// mid-write leaves the last complete record.
+    /// Replaces the record whole, so a crash mid-write leaves the last
+    /// complete record.
     fn write(&self, entries: &[LeaseEntry]) -> std::io::Result<()> {
-        let file = std::fs::File::create(&self.staging)?;
-        serde_json_lenient::to_writer(&file, &entries)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(self.staging.as_std_path(), self.record.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&self.staging, &self.record)?;
+        let bytes = serde_json_lenient::to_vec(&entries)?;
+        paths::replace::replace_file(self.record.as_std_path(), &bytes, 0o644)?;
         Ok(())
     }
 }
@@ -2570,15 +2561,11 @@ pub enum ConnectingOwner {
 ///
 /// A holder in no classifier leaf is put to its PID namespace, because a host
 /// without the classifier places no box in a leaf
-/// ([`crate::box_runtime::host_address_box_in_namespace`]). A holder whose
+/// ([`super::box_in_namespace`]). A holder whose
 /// namespace cannot be read makes the owner unknown.
 #[must_use]
 pub fn connecting_box(peer: SocketAddrV4, local: SocketAddrV4) -> ConnectingOwner {
-    connecting_box_with(
-        peer,
-        local,
-        crate::box_runtime::host_address_box_in_namespace,
-    )
+    connecting_box_with(peer, local, super::box_in_namespace)
 }
 
 /// [`connecting_box`], with the box that runs in a PID namespace named by
@@ -2605,7 +2592,7 @@ pub(crate) fn connecting_box_with(
         // so it counts as unreadable.
         owner_of_holders(holders.into_iter().map(|pid| {
             let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-            let namespaces = crate::box_runtime::pid_namespaces_of(pid);
+            let namespaces = super::pid_namespaces_of(pid);
             if !holds_socket(pid, inode) {
                 return None;
             }
@@ -2624,7 +2611,7 @@ pub(crate) fn connecting_box_with(
 /// not grow with the number of pairs.
 #[must_use]
 pub fn connecting_boxes(pairs: &[(SocketAddrV4, SocketAddrV4)]) -> Vec<ConnectingOwner> {
-    connecting_boxes_with(pairs, crate::box_runtime::host_address_box_in_namespace)
+    connecting_boxes_with(pairs, super::box_in_namespace)
 }
 
 /// [`connecting_boxes`], with the box that runs in a PID namespace named by
@@ -2743,7 +2730,7 @@ fn socket_holders_of(wanted: &BTreeSet<u64>) -> Option<BTreeMap<u32, Holder>> {
                 return None;
             }
             let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
-            let namespaces = crate::box_runtime::pid_namespaces_of(pid);
+            let namespaces = super::pid_namespaces_of(pid);
             let still = held_by(pid);
             Some((
                 pid,
@@ -3228,12 +3215,6 @@ pub(crate) enum SteeringVerdict {
     Drop,
 }
 
-/// A DNS name lowercased, with no root dot: `github.com` for `GitHub.com.`.
-fn steering_normalized(name: &str) -> String {
-    let lowered = name.to_ascii_lowercase();
-    lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
-}
-
 impl SteeringPlan {
     pub(crate) fn new<'a>(
         box_label: impl Into<String>,
@@ -3244,7 +3225,10 @@ impl SteeringPlan {
     ) -> Self {
         Self {
             box_label: box_label.into(),
-            names: names.into_iter().map(steering_normalized).collect(),
+            names: names
+                .into_iter()
+                .map(boxes::core::dns_name::ascii_form_of)
+                .collect(),
             proxy,
             listener,
             upstream,
@@ -3253,7 +3237,7 @@ impl SteeringPlan {
 
     fn steers(&self, question: &hickory_proto::op::Query) -> bool {
         self.names
-            .contains(&steering_normalized(&question.name().to_string()))
+            .contains(&boxes::core::dns_name::ascii_form(question.name().iter()))
     }
 
     /// The verdict for one datagram from the box, with the same rules as the
@@ -3283,7 +3267,7 @@ impl SteeringPlan {
         let Some(question) = query.queries.iter().find(|q| self.steers(q)).cloned() else {
             return SteeringVerdict::Forward;
         };
-        let name = steering_normalized(&question.name().to_string());
+        let name = boxes::core::dns_name::ascii_form(question.name().iter());
         let reply = |rcode: ResponseCode, answers: Vec<Record>| {
             let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
             reply.metadata = Metadata::response_from_request(&query.metadata);
@@ -4097,7 +4081,7 @@ mod tests {
             let own = crate::box_runtime::pid_namespace_of(std::process::id())
                 .expect("this process's namespace is readable");
             assert_eq!(
-                crate::box_runtime::pid_namespaces_of(std::process::id())
+                crate::net::pid_namespaces_of(std::process::id())
                     .expect("this process's namespaces are readable")
                     .first(),
                 Some(&own),
