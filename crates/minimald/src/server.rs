@@ -888,7 +888,7 @@ impl ServerStateHandle {
     }
 
     /// Answers the `GetMeshStatus` RPC. The daemon runs no mesh between hosts, so the answer
-    /// is always `configured = false`. The RPC stays so that an older command line gets a reply.
+    /// is always `configured = false`. `min mesh status` sends this request, so it stays.
     #[allow(clippy::unused_async)]
     pub async fn mesh_status(&self) -> minimald_rpc::MeshStatus {
         minimald_rpc::MeshStatus::unconfigured()
