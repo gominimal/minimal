@@ -2505,14 +2505,29 @@ struct LaneListener {
 }
 
 impl LaneListener {
+    /// The time python3 has to bind both ports and print `ready`. Under a
+    /// loaded runner, sudo and the interpreter's start alone can take seconds.
+    const READY_WITHIN: Duration = Duration::from_secs(60);
+
     fn spawn(ports: [u16; 2]) -> Self {
+        Self::start(quic443_privileged("python3"), ports)
+            .unwrap_or_else(|failure| panic!("{failure}"))
+    }
+
+    /// Runs the listener through `python3`, and returns once it has bound both
+    /// ports. When it exits or stays silent first, the error carries what
+    /// python3 wrote to stderr, which names the port and the bind errno.
+    fn start(mut python3: Command, ports: [u16; 2]) -> Result<Self, String> {
         let script = format!(
-            "import socket, select\n\
+            "import socket, select, sys\n\
              ls = []\n\
              for port in ({}, {}):\n    \
                  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    \
                  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n    \
-                 s.bind(('{LANE_ADDRESS}', port))\n    \
+                 try:\n        \
+                     s.bind(('{LANE_ADDRESS}', port))\n    \
+                 except OSError as e:\n        \
+                     sys.exit(f'binding {LANE_ADDRESS}:{{port}}: errno {{e.errno}} ({{e.strerror}})')\n    \
                  s.listen(16)\n    \
                  ls.append(s)\n\
              print('ready', flush=True)\n\
@@ -2521,13 +2536,14 @@ impl LaneListener {
                      s.accept()[0].close()\n",
             ports[0], ports[1]
         );
-        let mut child = quic443_privileged("python3")
+        let mut child = python3
             .args(["-u", "-c", &script])
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::piped())
             .spawn()
-            .expect("spawning the root-bound TCP listener (python3)");
+            .map_err(|e| format!("spawning the root-bound TCP listener (python3): {e}"))?;
         let mut stdout = child.stdout.take().expect("the listener's stdout");
+        let mut stderr = child.stderr.take().expect("the listener's stderr");
         let (send, ready) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             use std::io::Read as _;
@@ -2536,15 +2552,30 @@ impl LaneListener {
             // Hold the pipe open, so the listener's prints never fail.
             let _ = std::io::copy(&mut stdout, &mut std::io::sink());
         });
-        assert!(
-            matches!(
-                ready.recv_timeout(Duration::from_secs(10)),
-                Ok(Ok(line)) if &line == b"ready\n"
-            ),
-            "the TCP listener binds {LANE_ADDRESS} at ports {ports:?} (is something \
-             already bound there?)"
-        );
-        Self { child }
+        let errors = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        // A python3 that exits before `ready` closes stdout, so the read
+        // ends at once and this wait is never the full bound.
+        let outcome = ready.recv_timeout(Self::READY_WITHIN);
+        let mut listener = Self { child };
+        if matches!(outcome, Ok(Ok(line)) if &line == b"ready\n") {
+            return Ok(listener);
+        }
+        let status = match listener.child.try_wait() {
+            Ok(Some(status)) => status.to_string(),
+            _ => format!("no ready line within {:?}", Self::READY_WITHIN),
+        };
+        drop(listener);
+        let errors = errors.join().unwrap_or_default();
+        Err(format!(
+            "the TCP listener did not bind {LANE_ADDRESS} at ports {ports:?} ({status}). \
+             python3 stderr: {}",
+            errors.trim()
+        ))
     }
 }
 
@@ -2554,6 +2585,9 @@ impl Drop for LaneListener {
         let Ok(pid) = libc::pid_t::try_from(self.child.id()) else {
             return;
         };
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         // SAFETY: `kill(2)` addresses this proof's own child.
         unsafe { libc::kill(pid, libc::SIGTERM) };
         for _ in 0..50 {
@@ -2575,6 +2609,29 @@ fn lane_connect(port: u16) -> Option<i32> {
     std::net::TcpStream::connect_timeout(&to, Duration::from_secs(5))
         .err()
         .map(|e| e.raw_os_error().unwrap_or(-1))
+}
+
+/// A port on the stand-in proxy address that another socket already holds
+/// makes the lane listener fail with python3's own bind error, which names
+/// the address, the port and the errno.
+#[test]
+fn lane_listener_reports_the_bind_error() {
+    let held = std::net::TcpListener::bind((LANE_ADDRESS, 0))
+        .expect("binding a listener on the stand-in proxy address");
+    let port = held
+        .local_addr()
+        .expect("the held listener's address")
+        .port();
+    let Err(failure) = LaneListener::start(Command::new("python3"), [port, port]) else {
+        panic!("the lane listener bound {LANE_ADDRESS}:{port}, which another socket holds");
+    };
+    assert!(
+        failure.contains(&format!(
+            "binding {LANE_ADDRESS}:{port}: errno {}",
+            libc::EADDRINUSE
+        )),
+        "the failure names the port and the bind errno: {failure}"
+    );
 }
 
 /// Against the installer's table rendered with `--proxy-lane`, of two host-address members in

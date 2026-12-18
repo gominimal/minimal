@@ -9645,6 +9645,154 @@ fi
 }
 
 # ---------------------------------------------------------------------------
+# A started box has the network settings that `min box spec` previewed for
+# its entry. The seed declares a session entry with own_ip and one allowed
+# name, and a task entry with no network. Each entry is previewed with
+# `min box spec <entry> -o json`, then started from every command that
+# starts it: `min session start` and `min box start` for the session entry,
+# `min task run` and `min box run` for the task entry. The stored spec of
+# each box must have the preview's network mode and egress. The session
+# entry needs a switch for its own address, so without one only the task
+# entry runs.
+proof_started_box_matches_its_preview() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  echo "::group::started box matches its preview"
+  sp_switch=""
+  if [ -n "${MINVMD_GVPROXY_BIN:-}" ] || [ -n "$E2E_NATIVE_SWITCH" ]; then
+    sp_switch=1
+    native_switch_daemon
+  fi
+  SP_SEED_DIR="$(hook_mktemp /tmp/mnlsp.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[sessions.e2e-sp-web.network]\nmode = "own_ip"\negress = { allow_dns_hosts = ["example.com"] }\n'
+    printf '\n[tasks.e2e-sp-build]\necho = "SP_TASK_OK"\nnetwork = { mode = "none" }\n'
+  } > "$SP_SEED_DIR/minimal.toml"
+  mkdir "$SP_SEED_DIR/.git"
+  SP_SIDS=""
+  sp_cleanup() {
+    for sp_sid in $SP_SIDS; do mnl box rm --force "$sp_sid" </dev/null >/dev/null 2>&1 || true; done
+    SP_SIDS=""
+    rm -rf "$SP_SEED_DIR"; SP_SEED_DIR=""
+  }
+  # sp_network <json>: the network mode and egress of a spec, as one sorted
+  # JSON line per setting. A stored spec writes each unset egress list as
+  # null, and a preview leaves the key out because it renders through TOML,
+  # so null keys are dropped before the two are compared.
+  sp_network() {
+    jq -c -S '.spec.network
+      | {mode: .mode},
+        {egress: (.egress | if . == null then null else del(.. | nulls) end)}' <<<"$1"
+  }
+  # sp_preview <entry>: the network settings `min box spec` previews. It runs
+  # inside a command substitution, where `fail` would end only the subshell,
+  # so it reports on stderr and returns 1, and the caller calls `fail`.
+  sp_preview() {
+    local sp_text sp_lines
+    sp_text="$(cd "$SP_SEED_DIR" && mnl box spec "$1" -o json </dev/null 2>"$WORK/sp-preview.err")" || {
+      echo "::error::'min box spec $1 -o json' failed for the entry $1" >&2
+      cat "$WORK/sp-preview.err" >&2 2>/dev/null || true
+      return 1
+    }
+    sp_lines="$(sp_network "$sp_text")" && [ -n "$sp_lines" ] || {
+      echo "::error::'min box spec $1 -o json' printed no network settings for the entry $1" >&2
+      printf '%s\n' "$sp_text" >&2
+      return 1
+    }
+    printf '%s\n' "$sp_lines"
+  }
+  # sp_check <entry> <command> <box> <preview>: the stored spec of the box
+  # that <command> started has the preview's settings. A difference names
+  # each setting, its previewed value and its started value.
+  sp_check() {
+    local sp_stored sp_started sp_line sp_key sp_differ=""
+    if [ -z "$4" ]; then
+      echo "::error::entry $1, started from '$2': the preview is empty, so there is nothing to compare"
+      sp_cleanup
+      fail
+    fi
+    sp_stored="$(mnl box spec "$3" -o json </dev/null 2>"$WORK/sp-stored.err")" || {
+      echo "::error::'min box spec $3 -o json' failed for the box that '$2 $1' started"
+      cat "$WORK/sp-stored.err" 2>/dev/null || true
+      sp_cleanup
+      fail
+    }
+    sp_started="$(sp_network "$sp_stored")"
+    while IFS= read -r sp_line; do
+      sp_key="$(jq -r 'keys[0]' <<<"$sp_line")"
+      if ! grep -qxF "$sp_line" <<<"$sp_started"; then
+        echo "::error::entry $1, started from '$2': network.$sp_key differs from its preview"
+        echo "  preview: $sp_line"
+        echo "  started: $(grep -F "\"$sp_key\"" <<<"$sp_started" || echo '(absent)')"
+        sp_differ=1
+      fi
+    done <<<"$4"
+    if [ -n "$sp_differ" ]; then
+      echo "--- stored spec of box $3 ---"; printf '%s\n' "$sp_stored"
+      sp_cleanup
+      fail
+    fi
+    echo "$2 $1: box $3 has the previewed settings $(tr '\n' ' ' <<<"$4")"
+  }
+
+  if [ -n "$sp_switch" ]; then
+    sp_web="$(sp_preview e2e-sp-web)" || { sp_cleanup; fail; }
+    for sp_noun in session box; do
+      sp_sid="$(cd "$SP_SEED_DIR" && mnl "$sp_noun" start e2e-sp-web --detach --no-input \
+        --name "e2e-sp-$sp_noun" 2>"$WORK/sp-$sp_noun.err")" || {
+        echo "::error::'min $sp_noun start e2e-sp-web' did not start the entry"
+        echo "--- stderr ---"; cat "$WORK/sp-$sp_noun.err" 2>/dev/null || true
+        sp_cleanup
+        fail
+      }
+      sp_sid="$(printf '%s\n' "$sp_sid" | tail -n1 | tr -d '\r')"
+      SP_SIDS="$SP_SIDS $sp_sid"
+      sp_check e2e-sp-web "min $sp_noun start" "$sp_sid" "$sp_web"
+    done
+  else
+    not_run started_box_matches_its_preview_own_ip "no switch staged: neither MINVMD_GVPROXY_BIN (VM) nor E2E_NATIVE_SWITCH (native) is set, so the own_ip session entry is not started"
+  fi
+
+  sp_build="$(sp_preview e2e-sp-build)" || { sp_cleanup; fail; }
+  sp_out="$(cd "$SP_SEED_DIR" && mnl task run --name e2e-sp-task e2e-sp-build \
+    </dev/null 2>"$WORK/sp-task.err")" || {
+    echo "::error::'min task run e2e-sp-build' did not run the entry"
+    echo "--- stderr ---"; cat "$WORK/sp-task.err" 2>/dev/null || true
+    sp_cleanup
+    fail
+  }
+  SP_SIDS="$SP_SIDS e2e-sp-task"
+  if [[ "$sp_out" != *SP_TASK_OK* ]]; then
+    echo "::error::'min task run e2e-sp-build' printed no SP_TASK_OK"
+    printf '%s\n' "$sp_out"
+    sp_cleanup
+    fail
+  fi
+  sp_check e2e-sp-build "min task run" e2e-sp-task "$sp_build"
+
+  sp_id="$(cd "$SP_SEED_DIR" && mnl box run --detach --name e2e-sp-run e2e-sp-build \
+    </dev/null 2>"$WORK/sp-run.err")" || {
+    echo "::error::'min box run --detach e2e-sp-build' did not run the entry"
+    echo "--- stderr ---"; cat "$WORK/sp-run.err" 2>/dev/null || true
+    sp_cleanup
+    fail
+  }
+  sp_id="$(printf '%s\n' "$sp_id" | tail -n1 | tr -d '\r')"
+  SP_SIDS="$SP_SIDS $sp_id"
+  if ! mnl box wait "$sp_id" </dev/null >/dev/null 2>"$WORK/sp-wait.err"; then
+    echo "::error::'min box wait $sp_id' did not end 0 for the task box of e2e-sp-build"
+    cat "$WORK/sp-wait.err" 2>/dev/null || true
+    sp_cleanup
+    fail
+  fi
+  sp_check e2e-sp-build "min box run" "$sp_id" "$sp_build"
+  sp_cleanup
+  echo "started box matches its preview OK (each box a start command created has the network mode and egress that 'min box spec' previewed for its entry)"
+  echo "::endgroup::"
+fi
+}
+
+# ---------------------------------------------------------------------------
 # Lifecycle-hooks proofs. These are the only coverage of hook execution that
 # goes through the real nsenter injection: the unit tests substitute a
 # host-side command builder for it, so a break in the injection, in the
@@ -35777,6 +35925,7 @@ case "${1:-}" in
     proof_box_start_attaches_a_box_entry
     proof_box_exit_names_the_exit
     proof_project_task_box_type
+    proof_started_box_matches_its_preview
     proof_hooks
     proof_skip_scaffold
     proof_tty_relay
@@ -35903,6 +36052,7 @@ case "${1:-}" in
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | attached_box_runs_past_its_timeout | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
     | project_box_type_network | allowed_xn_name_connects | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+    | started_box_matches_its_preview \
     | shell_exit_keeps_unpushed_commits \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
@@ -35988,6 +36138,7 @@ case "${1:-}" in
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop attached_box_runs_past_its_timeout session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
     echo "         project_box_type_network allowed_xn_name_connects box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "         started_box_matches_its_preview"
     echo "         shell_exit_keeps_unpushed_commits"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
