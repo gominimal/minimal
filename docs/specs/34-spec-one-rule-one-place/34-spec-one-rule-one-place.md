@@ -44,13 +44,13 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
 
 ### The same network rules on every host
 
-- **ORP-001** WHILE a box runs with an address of its own, IF a connection that leaves the box goes to an IPv4 link-local address, to an IPv4 loopback address, or to an address in `100.64.0.0/10` outside its box network THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
+- **ORP-001** WHILE a box runs with an address of its own, IF a connection that leaves the box goes to an IPv4 link-local address, to an IPv4 loopback address, to an address in `100.64.0.0/10` outside its box network, or to the node address of its box network THEN THE SYSTEM SHALL refuse the connection, whatever the box's allow list says, except at the openings of ORP-003.
   tier:     T3
   verify:   cargo nextest run -p minimald own_address_box_never_reaches_always_refused_ranges
   verify:   cargo nextest run -p minvmd own_address_box_never_reaches_always_refused_ranges_outside_vm
-  property: for every box rule set and every IPv4 destination in the always-refused ranges that is not one of the openings of ORP-003, the decision is to refuse
+  property: for every box rule set and every IPv4 destination in the always-refused ranges or equal to the node address of the box network, that is not one of the openings of ORP-003, the decision is to refuse
   proof:    crates/netcore/src/row.rs#theorem_always_refused_is_never_admitted
-  <!-- S1/AC1; unwanted; the same ranges as NET-067, applied to a connection opened by address; link-local and loopback are proved today, and the theorem adds the shared range; a connection to the box's own localhost never leaves the box -->
+  <!-- S1/AC1; unwanted; the same ranges as NET-067, applied to a connection opened by address; link-local and loopback are proved today, and the theorem adds the shared range and the node address, a switch address of the box network that the shared decision had no arm for; a connection to the box's own localhost never leaves the box -->
   - WHILE a box runs with an address of its own, IF an IPv6 packet leaves the box THEN THE SYSTEM SHALL refuse it, whatever its destination.
     tier:   T0
     verify: cargo nextest run -p minimald own_address_box_sends_no_ipv6
