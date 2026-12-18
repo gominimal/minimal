@@ -1547,7 +1547,10 @@ mod namespace_tests {
 #[cfg(test)]
 mod rules_version_tests {
     use super::refused_unenforced_host_address_box;
-    use crate::net::classifier::{Cause, InstalledRules, Reading, decide_over, installed_rules};
+    use crate::net::classifier::{
+        Cause, Decision, InstalledRules, Reading, advisory_text, decide_over, installed_rules,
+        installed_rules_over,
+    };
     use boxes::NetworkMode;
     use sandbox::config::Verdict;
 
@@ -1628,6 +1631,7 @@ mod rules_version_tests {
             older.can_decide_per_box(),
             "an older table decides per box: {older:?}"
         );
+        assert_eq!(older.cause(), Some(Cause::RulesOutOfDate));
         for verdict in [Verdict::Deny, Verdict::Allow] {
             assert_eq!(
                 launch_refusal(&older, verdict, true),
@@ -1641,6 +1645,84 @@ mod rules_version_tests {
             crate::net::classifier::RULES_VERSION
         )))
         .expect("the version record");
-        assert_eq!(installed_rules(&root), InstalledRules::Current);
+        assert_eq!(installed_rules_over(&root, ""), InstalledRules::Current);
+    }
+
+    #[test]
+    fn older_table_is_named_at_box_create() {
+        let _fact_window = crate::box_runtime::PROBE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ClearFact;
+        impl Drop for ClearFact {
+            fn drop(&mut self) {
+                crate::net::clear_host_ip_enforcement_fact();
+            }
+        }
+        let _clear = ClearFact;
+        let (_scratch, root, mountinfo) = delegated_tree();
+        std::fs::create_dir(root.join(sandbox::classifier::TABLE_MARKER)).expect("the marker");
+        std::fs::create_dir(root.join("ct-mark-mask-0x30000000")).expect("the mask record");
+        let older = decide_over(
+            &root,
+            Some(&mountinfo),
+            false,
+            || Reading::Refused(Vec::new()),
+            || unreachable!("a native host lists no table"),
+        );
+        crate::net::set_host_ip_enforcement_fact(&older);
+        let fact = crate::net::host_ip_enforcement_fact();
+
+        // The create reply's advisory is built from the fact's cause, and the box still starts
+        // decided per box.
+        assert_eq!(fact.cause, Some(Cause::RulesOutOfDate));
+        assert!(fact.can_decide_per_box());
+        assert_eq!(
+            super::displayed_host_ip_enforcement(
+                false,
+                NetworkMode::HostNet,
+                Verdict::Allow,
+                &fact,
+                None,
+            ),
+            Some(minimald_rpc::HostIpEnforcement::PerBox)
+        );
+        let cause = fact.cause.expect("the fact carries the cause");
+        assert_eq!(
+            cause.install_command().as_deref(),
+            Some("min finalize-install")
+        );
+        let allow = boxes::EgressPolicy {
+            allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
+            ..boxes::EgressPolicy::deny_all()
+        };
+        assert_eq!(
+            advisory_text(cause, &allow),
+            "note: the box network rules on this machine are out of date, so this box can still \
+             reach link-local addresses, such as 169.254.169.254, and 100.64.0.0/10.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(
+            advisory_text(cause, &boxes::EgressPolicy::deny_all()),
+            "note: the box network rules on this machine are out of date.\n  \
+             Update them: min finalize-install"
+        );
+        assert_eq!(launch_refusal(&older, Verdict::Deny, true), None);
+
+        // A table at the current version whose recorded DNS servers no longer match is named
+        // the same way, with its own reason.
+        std::fs::create_dir(root.join(format!(
+            "rules-version-{}",
+            crate::net::classifier::RULES_VERSION
+        )))
+        .expect("the version record");
+        let moved = Decision::decided()
+            .over_installed_rules(&installed_rules_over(&root, "nameserver 169.254.169.253\n"));
+        assert!(moved.can_decide_per_box());
+        assert_eq!(moved.cause(), Some(Cause::DnsServersChanged));
+        assert!(
+            advisory_text(Cause::DnsServersChanged, &allow)
+                .contains("Update them: min finalize-install"),
+        );
     }
 }

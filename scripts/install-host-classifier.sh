@@ -158,6 +158,11 @@ readonly CARVE_OUT_RECORD_PREFIX=carve-out-
 # or an older one, is out of date.
 readonly RULES_VERSION=0.9
 readonly RULES_VERSION_RECORD_PREFIX=rules-version-
+# Each DNS server the table admits on the DNS port inside a refused range,
+# recorded beside the marker as "$DNS_SERVER_RECORD_PREFIX<address>". The
+# daemon and `min finalize-install` compare them with the servers
+# $RESOLV_CONF names now, and a table whose servers differ is out of date.
+readonly DNS_SERVER_RECORD_PREFIX=dns-server-
 # The IPv4 ranges a box in the boxes subtree is refused, whatever its allow
 # list says: link-local, where cloud metadata services listen, and the
 # shared address space.
@@ -1964,7 +1969,7 @@ if [ "$mode" = uninstall ]; then
     # The mask records go with the marker they were written beside, read
     # back by prefix so whatever mask an install chose comes away with its
     # install, never a record left vouching for a table that is gone.
-    for record in "$tree_root"/"$MASK_RECORD_PREFIX"* "$tree_root"/"$CARVE_OUT_RECORD_PREFIX"* "$tree_root"/"$RULES_VERSION_RECORD_PREFIX"*; do
+    for record in "$tree_root"/"$MASK_RECORD_PREFIX"* "$tree_root"/"$CARVE_OUT_RECORD_PREFIX"* "$tree_root"/"$RULES_VERSION_RECORD_PREFIX"* "$tree_root"/"$DNS_SERVER_RECORD_PREFIX"*; do
         [ -d "$record" ] || continue
         rmdir "$record" 2>/dev/null || true
     done
@@ -2166,7 +2171,7 @@ fi
 # loaded table classifies with reads the step as not installed — so a
 # re-install that cannot remove the records it is about to replace dies
 # before touching the table, exactly as it does for the marker.
-for stale_record in "$tree_root"/"$MASK_RECORD_PREFIX"* "$tree_root"/"$CARVE_OUT_RECORD_PREFIX"* "$tree_root"/"$RULES_VERSION_RECORD_PREFIX"*; do
+for stale_record in "$tree_root"/"$MASK_RECORD_PREFIX"* "$tree_root"/"$CARVE_OUT_RECORD_PREFIX"* "$tree_root"/"$RULES_VERSION_RECORD_PREFIX"* "$tree_root"/"$DNS_SERVER_RECORD_PREFIX"*; do
     [ -d "$stale_record" ] || continue
     rmdir "$stale_record" 2>/dev/null ||
         die "cannot remove the previous record at $stale_record: a re-install must leave no record beside a table it did not load"
@@ -2212,6 +2217,13 @@ version_record="$tree_root/$RULES_VERSION_RECORD_PREFIX$RULES_VERSION"
 mkdir "$version_record" 2>/dev/null ||
     [ -d "$version_record" ] ||
     die "cannot record the table's rules version at $version_record"
+kept_dns_servers="$(host_dns_servers)"
+for dns_server in $(printf '%s' "$kept_dns_servers" | tr ',' ' '); do
+    dns_record="$tree_root/$DNS_SERVER_RECORD_PREFIX$dns_server"
+    mkdir "$dns_record" 2>/dev/null ||
+        [ -d "$dns_record" ] ||
+        die "cannot record the DNS server the table admits at $dns_record"
+done
 mkdir "$tree_root/$TABLE_MARKER" 2>/dev/null ||
     [ -d "$tree_root/$TABLE_MARKER" ] ||
     die "cannot create the table's presence marker at $tree_root/$TABLE_MARKER"
@@ -2226,9 +2238,8 @@ if [ "$rehearsal" != 1 ] || [ "$quic443_helper_overridden" = 1 ]; then
 fi
 note "delegated to $owner_uid:$owner_gid per the v2 contract: each directory plus its cgroup.procs, cgroup.threads and cgroup.subtree_control"
 note "loaded the classifier table inet $TABLE_NAME: $deny_path is refused everything but the answerer at $answerer_address:$answerer_port (its DNS-port lookups retargeted there), and the refusal is active, never a silent drop"
-kept_dns_servers="$(host_dns_servers)"
 note "every box is refused $REFUSED_IPV4_RANGES outside $BOX_NETWORK, and IPv6 except loopback. DNS stays open to the DNS servers in $RESOLV_CONF that those ranges hold: ${kept_dns_servers:-none}. Run this step again after those servers change."
-note "recorded the rules version $RULES_VERSION at $version_record"
+note "recorded the rules version $RULES_VERSION at $version_record, and each of those DNS servers as $tree_root/$DNS_SERVER_RECORD_PREFIX<address>"
 if [ -n "$cohort_address" ]; then
     note "the boxes cohort leaves as $cohort_address; everything else in the slice as $node_plane_address"
 else

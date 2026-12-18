@@ -195,6 +195,12 @@ pub enum Cause {
     /// [`Decision::over_daemon_placement`]. `min finalize-install` reinstalls the placement unit. Native only: a guest
     /// daemon outside its tree refuses every host-address box.
     DaemonNotPlaced,
+    /// The host decides per box, but its table was rendered by an older step, so it lacks the refusal of link-local
+    /// addresses and `100.64.0.0/10` to every box. `min finalize-install` loads the current rules.
+    RulesOutOfDate,
+    /// The host decides per box, but the DNS servers in the host's resolv.conf that the box network rules refuse are
+    /// not the ones the table admits on the DNS port. `min finalize-install` renders the table again over them.
+    DnsServersChanged,
 }
 
 impl Cause {
@@ -228,6 +234,15 @@ impl Cause {
                 "this daemon is not in its classifier leaf, so it cannot place a \
                  host-address box in one"
             }
+            Self::RulesOutOfDate => {
+                "the box network rules installed on this host are out of date, so a \
+                 box that shares the host's address is not refused link-local \
+                 addresses and 100.64.0.0/10"
+            }
+            Self::DnsServersChanged => {
+                "the DNS servers in /etc/resolv.conf changed after the box network \
+                 rules were installed, so the rules admit DNS to the old servers"
+            }
         }
     }
 
@@ -248,6 +263,9 @@ impl Cause {
                     "its deny-all host-address boxes are refused and its other \
                      host-address boxes run unenforced"
                 }
+                Self::RulesOutOfDate | Self::DnsServersChanged => {
+                    "its host-address boxes run over the box network rules it loaded"
+                }
             };
         }
         match self {
@@ -259,6 +277,9 @@ impl Cause {
                 "its deny-all host-address boxes are refused and its other \
                  host-address boxes run unenforced"
             }
+            Self::RulesOutOfDate | Self::DnsServersChanged => {
+                "its host-address boxes run over the box network rules it installed"
+            }
         }
     }
 
@@ -267,9 +288,10 @@ impl Cause {
     /// then a no-op, not a reload.
     pub fn install_command(self) -> Option<String> {
         match self {
-            Self::StepNotInstalled | Self::DaemonNotPlaced => {
-                Some(sandbox::classifier::install_hint())
-            }
+            Self::StepNotInstalled
+            | Self::DaemonNotPlaced
+            | Self::RulesOutOfDate
+            | Self::DnsServersChanged => Some(sandbox::classifier::install_hint()),
             Self::CannotConfine
             | Self::GuestTableNotLoaded
             | Self::TableNotEffective
@@ -284,6 +306,9 @@ impl Cause {
 /// its install refuses an unenforceable declaration ([`refuses_unenforceable_declaration`]).
 pub fn advisory_text(cause: Cause, declaration: &boxes::EgressPolicy) -> String {
     let verdict = verdict_of(Some(declaration));
+    if let Some(text) = out_of_date_rules_advisory(cause, verdict) {
+        return text;
+    }
     let unenforceable = !unenforceable_rules(Some(declaration)).is_empty();
     let asked = if verdict == sandbox::config::Verdict::Deny {
         "you asked this box for no network access"
@@ -319,6 +344,28 @@ pub fn advisory_text(cause: Cause, declaration: &boxes::EgressPolicy) -> String 
         }
     };
     format!("note: {asked}, but this machine can't enforce it yet, {outcome}.\n  {enforce}")
+}
+
+/// The advisory for a host that decides per box over out-of-date box network rules, or `None` for any other cause.
+/// A deny-all box is refused everything but its resolver by the deny chain of any table, so its note names no gap.
+fn out_of_date_rules_advisory(cause: Cause, verdict: sandbox::config::Verdict) -> Option<String> {
+    let install = sandbox::classifier::install_hint();
+    let deny_all = verdict == sandbox::config::Verdict::Deny;
+    let situation = match cause {
+        Cause::RulesOutOfDate if deny_all => {
+            "the box network rules on this machine are out of date".to_string()
+        }
+        Cause::RulesOutOfDate => {
+            "the box network rules on this machine are out of date, so this box \
+             can still reach link-local addresses, such as 169.254.169.254, and 100.64.0.0/10"
+                .to_string()
+        }
+        Cause::DnsServersChanged => "the DNS servers in /etc/resolv.conf changed after the box \
+             network rules were installed, so the rules admit DNS to the old servers"
+            .to_string(),
+        _ => return None,
+    };
+    Some(format!("note: {situation}.\n  Update them: {install}"))
 }
 
 /// Whether this host can decide a host-address box's egress verdict per box, and why not when it cannot.
@@ -381,7 +428,22 @@ impl Decision {
         self.decided
     }
 
-    /// Why this host cannot decide per box, when it cannot.
+    /// This decision over the box network rules the table carries: a host that decides per box over rules that are
+    /// not current keeps deciding, and carries [`Cause::RulesOutOfDate`] or [`Cause::DnsServersChanged`].
+    #[must_use]
+    pub fn over_installed_rules(mut self, rules: &InstalledRules) -> Self {
+        if self.decided {
+            self.cause = match rules {
+                InstalledRules::OutOfDate { .. } => Some(Cause::RulesOutOfDate),
+                InstalledRules::DnsServersChanged { .. } => Some(Cause::DnsServersChanged),
+                InstalledRules::Current | InstalledRules::Absent => None,
+            };
+        }
+        self
+    }
+
+    /// Why this host cannot decide per box, when it cannot. On a host that decides, why its table lacks the current
+    /// box network rules, when it does.
     pub fn cause(&self) -> Option<Cause> {
         self.cause
     }
@@ -2806,7 +2868,9 @@ pub(crate) fn decide_over(
         // A native table's carve-out is read with the verdict, so the launch compares the target this table admits with
         // the live answerer bind. A guest's table carries none.
         Reading::Refused(_) if guest => Decision::decided(),
-        Reading::Refused(_) => Decision::decided().with_carve_out(recorded_carve_out(root)),
+        Reading::Refused(_) => Decision::decided()
+            .with_carve_out(recorded_carve_out(root))
+            .over_installed_rules(&installed_rules(root)),
         Reading::NotRefused { .. } => Decision::undecidable(Cause::TableNotEffective),
         Reading::Inconclusive { because } => {
             tracing::info!(
@@ -3097,40 +3161,97 @@ pub(crate) const RULES_VERSION: &str = "0.9";
 /// Must match `RULES_VERSION_RECORD_PREFIX` in scripts/install-host-classifier.sh.
 const RULES_VERSION_RECORD_PREFIX: &str = "rules-version-";
 
+/// Must match `DNS_SERVER_RECORD_PREFIX` in scripts/install-host-classifier.sh.
+const DNS_SERVER_RECORD_PREFIX: &str = "dns-server-";
+
+/// The file the host's DNS servers are read from, as the installer reads it.
+const HOST_RESOLV_CONF: &str = "/etc/resolv.conf";
+
 /// Which rules the loaded table carries, as the records beside its marker say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstalledRules {
-    /// The table records [`RULES_VERSION`].
+    /// The table records [`RULES_VERSION`] and the host's DNS servers it admits are the ones resolv.conf names.
     Current,
     /// The table records another version, or none: an install from before the version was recorded.
     OutOfDate {
         /// The version the table records, if any.
         recorded: Option<String>,
     },
+    /// The table records [`RULES_VERSION`], but the DNS servers it admits in the refused ranges are not the ones the
+    /// host's resolv.conf names there now.
+    DnsServersChanged {
+        /// The servers the table admits, sorted.
+        recorded: Vec<Ipv4Addr>,
+        /// The servers resolv.conf names in the refused ranges, sorted.
+        host: Vec<Ipv4Addr>,
+    },
     /// No table is marked loaded.
     Absent,
 }
 
-/// Reads which rules the table under `root` carries. A marker with no ct-mark mask record is an unfinished install
-/// and reads as [`InstalledRules::Absent`], as [`table_marker_present`] reads it.
+/// Reads which rules the table under `root` carries, against the DNS servers in `/etc/resolv.conf`. A missing or
+/// unreadable resolv.conf names no server, as the installer reads it.
 pub fn installed_rules(root: &Path) -> InstalledRules {
+    installed_rules_over(
+        root,
+        &std::fs::read_to_string(HOST_RESOLV_CONF).unwrap_or_default(),
+    )
+}
+
+/// [`installed_rules`] against the resolv.conf text `resolv_conf`. A marker with no ct-mark mask record is an
+/// unfinished install and reads as [`InstalledRules::Absent`], as [`table_marker_present`] reads it.
+pub(crate) fn installed_rules_over(root: &Path, resolv_conf: &str) -> InstalledRules {
     if !table_marker_present(root) {
         return InstalledRules::Absent;
     }
-    let recorded = std::fs::read_dir(root).ok().and_then(|entries| {
-        entries.flatten().find_map(|entry| {
-            entry
-                .file_name()
-                .to_str()?
-                .strip_prefix(RULES_VERSION_RECORD_PREFIX)
-                .map(str::to_string)
-        })
-    });
-    if recorded.as_deref() == Some(RULES_VERSION) {
+    let mut version = None;
+    let mut recorded = Vec::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(value) = name.strip_prefix(RULES_VERSION_RECORD_PREFIX) {
+            version = Some(value.to_string());
+        } else if let Some(address) = name
+            .strip_prefix(DNS_SERVER_RECORD_PREFIX)
+            .and_then(|value| value.parse::<Ipv4Addr>().ok())
+        {
+            recorded.push(address);
+        }
+    }
+    if version.as_deref() != Some(RULES_VERSION) {
+        return InstalledRules::OutOfDate { recorded: version };
+    }
+    recorded.sort_unstable();
+    recorded.dedup();
+    let mut host = refused_range_dns_servers(resolv_conf);
+    host.sort_unstable();
+    if recorded == host {
         InstalledRules::Current
     } else {
-        InstalledRules::OutOfDate { recorded }
+        InstalledRules::DnsServersChanged { recorded, host }
     }
+}
+
+/// The IPv4 DNS servers `resolv_conf` names that the box network rules refuse a box: those in `169.254.0.0/16`, and
+/// those in `100.64.0.0/10` outside the box network `100.64.0.0/16`. Each once, in file order. Must match
+/// `host_dns_servers` in scripts/install-host-classifier.sh.
+pub(crate) fn refused_range_dns_servers(resolv_conf: &str) -> Vec<Ipv4Addr> {
+    let mut servers = Vec::new();
+    for line in resolv_conf.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(address) = words.next().and_then(|word| word.parse::<Ipv4Addr>().ok()) else {
+            continue;
+        };
+        let [a, b, ..] = address.octets();
+        let refused = (a == 169 && b == 254) || (a == 100 && b > 64 && b < 128);
+        if refused && !servers.contains(&address) {
+            servers.push(address);
+        }
+    }
+    servers
 }
 
 /// Logs which rules the table under `root` carries. The daemon calls it once, at start.
@@ -3147,6 +3268,14 @@ pub fn log_installed_rules(root: &Path) {
             recorded = recorded.as_deref().unwrap_or("none"),
             "the installed box network rules are out of date: boxes start, and a box that shares the host's \
              address is not refused link-local and shared addresses until the rules are installed again"
+        ),
+        InstalledRules::DnsServersChanged { recorded, host } => tracing::warn!(
+            root = %root.display(),
+            recorded = ?recorded,
+            host = ?host,
+            "the DNS servers in /etc/resolv.conf changed after the box network rules were installed: a box \
+             that shares the host's address is refused DNS to a new server in a refused range until the rules \
+             are installed again"
         ),
         InstalledRules::Absent => tracing::info!(
             root = %root.display(),
@@ -8628,6 +8757,94 @@ mod tests {
             ),
             "every other non-loopback IPv6 connection is still refused: {ipv6_out:?}"
         );
+    }
+
+    #[test]
+    fn changed_dns_server_reads_as_out_of_date() {
+        assert_eq!(
+            refused_range_dns_servers(
+                "# comment\nnameserver 169.254.169.253\nnameserver 100.100.100.100\n\
+                 nameserver 100.64.0.1\nnameserver 8.8.8.8\nnameserver fe80::1\n\
+                 nameserver 169.254.169.253\n"
+            ),
+            [
+                Ipv4Addr::new(169, 254, 169, 253),
+                Ipv4Addr::new(100, 100, 100, 100)
+            ],
+            "only servers in a refused range outside the box network, each once"
+        );
+
+        let mount = standin_mount();
+        let resolv_conf = mount.mountinfo.with_file_name("resolv.conf");
+        let installed_over = "nameserver 169.254.169.253\nnameserver 1.1.1.1\n";
+        std::fs::write(&resolv_conf, installed_over).expect("the stand-in resolv.conf");
+        let stub = tempfile::tempdir().expect("a dir for the recording nft");
+        recording_nft(stub.path(), &[]);
+        let mut step = step_command(&mount, &GUEST_RESOLVER_FLAGS, Some(stub.path()));
+        let (uid, gid) = delegated_owner();
+        let installed = step
+            .env("SUDO_UID", uid.to_string())
+            .env("SUDO_GID", gid.to_string())
+            .env("MINIMAL_OVERRIDE_RESOLV_CONF", &resolv_conf)
+            .output()
+            .expect("running the install over the stand-in mount");
+        assert!(
+            installed.status.success(),
+            "the install succeeds: {}{}",
+            String::from_utf8_lossy(&installed.stdout),
+            String::from_utf8_lossy(&installed.stderr),
+        );
+        assert!(
+            mount.root.join("dns-server-169.254.169.253").is_dir(),
+            "the install records the DNS server its table admits"
+        );
+
+        assert_eq!(
+            installed_rules_over(&mount.root, installed_over),
+            InstalledRules::Current
+        );
+        assert_eq!(
+            installed_rules_over(
+                &mount.root,
+                "nameserver 1.1.1.1\nnameserver 169.254.169.253\n"
+            ),
+            InstalledRules::Current,
+            "a server outside the refused ranges, and the order, change nothing"
+        );
+        let moved = "nameserver 169.254.0.2\n";
+        assert_eq!(
+            installed_rules_over(&mount.root, moved),
+            InstalledRules::DnsServersChanged {
+                recorded: vec![Ipv4Addr::new(169, 254, 169, 253)],
+                host: vec![Ipv4Addr::new(169, 254, 0, 2)],
+            }
+        );
+        assert_eq!(
+            Decision::decided()
+                .over_installed_rules(&installed_rules_over(&mount.root, moved))
+                .cause(),
+            Some(Cause::DnsServersChanged)
+        );
+
+        // A second install over the moved resolver replaces the record.
+        std::fs::write(&resolv_conf, moved).expect("the moved resolv.conf");
+        let mut again = step_command(&mount, &GUEST_RESOLVER_FLAGS, Some(stub.path()));
+        let reinstalled = again
+            .env("SUDO_UID", uid.to_string())
+            .env("SUDO_GID", gid.to_string())
+            .env("MINIMAL_OVERRIDE_RESOLV_CONF", &resolv_conf)
+            .output()
+            .expect("running the install again");
+        assert!(
+            reinstalled.status.success(),
+            "the second install succeeds: {}",
+            String::from_utf8_lossy(&reinstalled.stderr),
+        );
+        assert_eq!(
+            installed_rules_over(&mount.root, moved),
+            InstalledRules::Current
+        );
+        assert!(!mount.root.join("dns-server-169.254.169.253").exists());
     }
 
     #[test]
