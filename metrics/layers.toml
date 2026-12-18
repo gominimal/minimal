@@ -101,10 +101,3 @@ to = "minvmd"
 reason = "autospawn embeds the VM host daemon; the libkrun feature is the opt-out"
 since = "2026-10-14"
 issue = "unassigned"
-
-[[exception]]
-from = "minzoned"
-to = "minvmd"
-reason = "the box-name answerer reuses minvmd's networking module (see `just zoned-link-check`)"
-since = "2026-10-14"
-issue = "unassigned"
