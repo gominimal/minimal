@@ -1048,10 +1048,13 @@ fn misplaced_top_level_key(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Hash the raw bytes of an mfile so warning dedup can key on the content
-/// that actually produced the parsed `File`, rather than re-reading the path
-/// (which may have been replaced between parse and validate).
-fn hash_bytes(bytes: &[u8]) -> u64 {
+/// Hashes the raw bytes of a `minimal.toml` the way a load does.
+///
+/// [`File::content_hash`] holds this hash of the bytes the load parsed, so a
+/// caller that reads the file again can tell whether the bytes it read are the
+/// ones the load used. Warning dedup also keys on it.
+#[must_use]
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
