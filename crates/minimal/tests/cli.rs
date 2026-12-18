@@ -2804,7 +2804,7 @@ async fn deny_all_in_force_note_printed() {
     );
 
     assert!(
-        deny_all_default_notice(boxes::EgressDefaultPhase::Announced).is_none(),
+        deny_all_default_notice(boxes::EgressDefaultPhase::Announced, None).is_none(),
         "the retired announcement must not print"
     );
 }
