@@ -1460,9 +1460,9 @@ const REJECT_SET: [libc::c_int; 3] = [libc::EHOSTUNREACH, libc::EACCES, libc::EP
 /// retransmit (initial RTO, 1 s). Three seconds outlasts that.
 const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 
-/// The transport one probe leg reaches its endpoint with. The reading at daemon start uses the stream leg, which pays
-/// the SYN retransmit described at [`PROBE_DEADLINE`] on a refusing table. Per-launch readings use the datagram leg,
-/// whose `send()` the filter's drop fails at once.
+/// The transport one probe leg reaches its endpoint with. A native daemon's reading at its start uses the stream leg,
+/// which pays the SYN retransmit described at [`PROBE_DEADLINE`] on a refusing table. Per-launch readings, and a
+/// guest's reading at its start, use the datagram leg, whose `send()` the filter's drop fails at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Leg {
     Stream,
@@ -2640,8 +2640,7 @@ pub(crate) fn read_held_filter(root: &Path) -> Reading {
 }
 
 /// [`read_held_filter`] with the leg named: the stream leg reads the held
-/// listeners (the daemon-start reading), the datagram leg the held
-/// datagram endpoints.
+/// listeners, the datagram leg the held datagram endpoints.
 fn read_held_filter_with(root: &Path, leg: Leg) -> Reading {
     let held = match leg {
         Leg::Stream => &HELD_PROBE_ENDPOINTS,
@@ -2686,7 +2685,8 @@ fn read_over(root: &Path, endpoints: &[(Family, SocketAddr)], guest: bool, leg: 
 ///
 /// The one probe surface outside the crate: the native lane's root harness proves the loaded table's effect with the
 /// daemon's own probe over a scratch tree the installer laid out. It reads with the datagram leg so a launch never
-/// waits the SYN retransmit a refused TCP connect pays. The daemon-start reading keeps the TCP leg ([`decide_now`]).
+/// waits the SYN retransmit a refused TCP connect pays. A native daemon's start-up reading keeps the TCP leg
+/// ([`start_reading`]).
 pub fn read_filter(root: &Path) -> Reading {
     let sockets = match bind_datagram_endpoints() {
         Ok(sockets) => sockets,
@@ -2705,7 +2705,7 @@ pub fn read_filter(root: &Path) -> Reading {
     read_over(root, &endpoints, false, Leg::Datagram)
 }
 
-/// The daemon-start reading: [`read_filter`]'s stream twin, with a TCP
+/// A native daemon's start-up reading: [`read_filter`]'s stream twin, with a TCP
 /// listener of its own held for the probe's duration.
 fn read_filter_at_start(root: &Path) -> Reading {
     let listeners = match bind_probe_listeners() {
@@ -2811,16 +2811,23 @@ pub(crate) fn decide_over(
 }
 
 /// [`decide`] with its probes attached, over the tree, mount table and host kind the caller names. A native host
-/// binds a listener per reading, held for the probe's duration. The guest connects to the listener its boot holds,
+/// binds a listener per reading, held for the probe's duration. The guest reads over the endpoints its boot holds,
 /// because its reading is per launch. The probe connects and waits, so an async caller runs it on the blocking pool.
 pub fn decide_now(root: &Path, mountinfo: Option<&str>, guest: bool) -> Decision {
-    decide(root, mountinfo, guest, || {
-        if guest {
-            read_held_filter_with(root, Leg::Stream)
-        } else {
-            read_filter_at_start(root)
-        }
-    })
+    decide(root, mountinfo, guest, || start_reading(root, guest))
+}
+
+/// The reading a daemon takes at its start. A guest takes the one each of its host-address launches takes, over the
+/// datagram endpoints its boot holds, because the stream leg would hold its READY for a SYN retransmit (about a second)
+/// on every refusing table. The start-up reading only seeds the fact a create answers with: every host-address launch
+/// reads the table again over the datagram leg before it decides, and that reading replaces the fact. A native daemon
+/// starts once per host, not once per VM, and keeps the stream leg.
+fn start_reading(root: &Path, guest: bool) -> Reading {
+    if guest {
+        read_held_filter(root)
+    } else {
+        read_filter_at_start(root)
+    }
 }
 
 /// The leaf the daemon's own fetches leave from, or `None` where this daemon is not in one.
@@ -6891,6 +6898,56 @@ mod tests {
         });
         assert!(decided.can_decide_per_box());
         assert_eq!(decided.cause(), None, "a decided guest names no cause");
+        clear_probe_listeners();
+    }
+
+    /// A guest's start-up reading is the one its launches take, over the datagram endpoints its boot holds, so its
+    /// READY never waits a refused SYN's retransmit. The held datagram endpoint is pointed at a port nobody holds while
+    /// the held listener stays live, so the legs show which endpoint and transport the reading used.
+    #[test]
+    #[serial_test::serial]
+    fn a_guest_reads_at_its_start_over_the_datagram_leg() {
+        let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
+        let root = tree.path();
+        installed_cohort(root);
+        clear_probe_listeners();
+        let listener = TcpListener::bind(SocketAddr::new(Family::V4.loopback(), 0))
+            .expect("a loopback listener the stream leg would reach");
+        let live = listener.local_addr().expect("the live listener's address");
+        let dead = {
+            let socket = UdpSocket::bind(SocketAddr::new(Family::V4.loopback(), 0))
+                .expect("a loopback datagram endpoint to point the probe at");
+            socket.local_addr().expect("the dead endpoint's address")
+        };
+        *HELD_PROBE_ENDPOINTS
+            .lock()
+            .expect("the probe's listeners are only held by this daemon") =
+            vec![(Family::V4, live)];
+        *HELD_DATAGRAM_ENDPOINTS
+            .lock()
+            .expect("the probe's datagram endpoints are only held by this daemon") =
+            vec![(Family::V4, dead)];
+
+        let at_start = start_reading(root, true);
+        assert_eq!(
+            at_start.legs(),
+            [(Family::V4, Observed::Refused(libc::ECONNREFUSED))],
+            "the guest's start-up reading sends to the held datagram endpoint: {}",
+            at_start.record()
+        );
+        assert_eq!(
+            at_start.legs(),
+            read_held_filter(root).legs(),
+            "the start-up reading reads what each launch's reading reads"
+        );
+        let stream = read_held_filter_with(root, Leg::Stream);
+        assert_eq!(
+            stream.legs(),
+            [(Family::V4, Observed::Connected)],
+            "the held listener was live, so a stream reading would have connected: {}",
+            stream.record()
+        );
+        drop(listener);
         clear_probe_listeners();
     }
 
