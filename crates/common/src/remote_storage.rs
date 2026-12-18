@@ -34,8 +34,14 @@ impl FetchBackend for BoundedStorage<'_> {
     type Request = <Storage as FetchBackend>::Request;
     type Response = <Storage as FetchBackend>::Response;
 
+    /// The read never retries inside the client: [`RemoteStorage::retrying`] owns the retries.
+    /// The client's own loop would retry a refused connect until the bound ended it, and hide
+    /// that cause behind a timeout.
     fn get(&self, url: GcsUrl) -> Result<Self::Request, google_cloud_storage::Error> {
-        self.storage.get(url)
+        Ok(self
+            .storage
+            .get(url)?
+            .with_retry_policy(google_cloud_gax::retry_policy::NeverRetry))
     }
 
     async fn execute(
@@ -307,7 +313,8 @@ impl RemoteStorage {
 }
 
 /// Names the host and the bound when [`BoundedStorage`] ended the wait. The storage client's own
-/// timeouts carry a different source and keep their own text.
+/// timeouts carry a different source and keep their own text. A connect that failed for another
+/// reason, such as a refusal, names the host it tried and why.
 fn gcs_failure(e: google_cloud_storage::Error, bound: std::time::Duration) -> anyhow::Error {
     let unanswered = std::error::Error::source(&e)
         .is_some_and(|source| source.is::<tokio::time::error::Elapsed>());
@@ -315,6 +322,11 @@ fn gcs_failure(e: google_cloud_storage::Error, bound: std::time::Duration) -> an
         anyhow::Error::from(e).context(format!(
             "could not connect to {GCS_HOST}:443: no answer after {bound:?}"
         ))
+    } else if let Some(context) = web_cause(&e)
+        .filter(|web| !web.is_timeout())
+        .and_then(|web| connect_context(web, bound))
+    {
+        anyhow::Error::from(e).context(context)
     } else {
         anyhow::Error::from(e)
     }
@@ -323,24 +335,35 @@ fn gcs_failure(e: google_cloud_storage::Error, bound: std::time::Duration) -> an
 /// Names the host a web download could not connect to. The URL on the error is the request's
 /// last, so after a redirect it names the redirect target.
 fn connect_failure(e: reqwest::Error, bound: std::time::Duration) -> anyhow::Error {
-    let target = e
-        .url()
-        .and_then(|url| Some((url.host_str()?.to_string(), url.port_or_known_default()?)));
-    match target {
-        Some((host, port)) if e.is_connect() => {
-            let why = if e.is_timeout() {
-                format!("no answer after {bound:?}")
-            } else {
-                let mut cause: &dyn std::error::Error = &e;
-                while let Some(next) = cause.source() {
-                    cause = next;
-                }
-                cause.to_string()
-            };
-            anyhow::Error::from(e).context(format!("could not connect to {host}:{port}: {why}"))
-        }
-        _ => anyhow::Error::from(e),
+    match connect_context(&e, bound) {
+        Some(context) => anyhow::Error::from(e).context(context),
+        None => anyhow::Error::from(e),
     }
+}
+
+/// "could not connect to" the host and port of `e`, and why, when `e` is a failed connect.
+fn connect_context(e: &reqwest::Error, bound: std::time::Duration) -> Option<String> {
+    if !e.is_connect() {
+        return None;
+    }
+    let url = e.url()?;
+    let (host, port) = (url.host_str()?, url.port_or_known_default()?);
+    let why = if e.is_timeout() {
+        format!("no answer after {bound:?}")
+    } else {
+        let mut cause: &dyn std::error::Error = e;
+        while let Some(next) = cause.source() {
+            cause = next;
+        }
+        cause.to_string()
+    };
+    Some(format!("could not connect to {host}:{port}: {why}"))
+}
+
+/// The first `reqwest::Error` in the causes of `e`. The storage client's transport errors carry
+/// one.
+fn web_cause<'e>(e: &'e (dyn std::error::Error + 'static)) -> Option<&'e reqwest::Error> {
+    std::iter::successors(Some(e), |c| c.source()).find_map(|c| c.downcast_ref::<reqwest::Error>())
 }
 
 /// Whether a source download that failed with `e` may succeed on another attempt: no answer within
@@ -415,8 +438,13 @@ fn no_such_name(e: &std::io::Error) -> bool {
 }
 
 /// The errors the storage client's own retry policy retries on a read, `RetryableErrors`, and
-/// the end of [`BoundedStorage`]'s wait.
+/// the end of [`BoundedStorage`]'s wait, less a connect that [`connect_settled`] says would fail
+/// the same way again.
 fn gcs_transient(e: &google_cloud_storage::Error) -> bool {
+    if web_cause(e).is_some_and(|web| web.is_connect() && !web.is_timeout() && connect_settled(web))
+    {
+        return false;
+    }
     match e.http_status_code() {
         Some(code) => transient_status(code),
         None => e.is_timeout() || e.is_transient_and_before_rpc() || e.is_io() || e.is_transport(),
@@ -1484,6 +1512,58 @@ mod connect_tests {
 
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!e.to_string().ends_with("attempts)"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_gs_source_whose_host_refuses_is_tried_once() {
+        let (_closed, addr) = refusing_addr();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = gcs_storage_at(addr, tmp.path(), LONG_WAITS).await;
+
+        let started = std::time::Instant::now();
+        let e = storage
+            .download_with_verification_and_caching(
+                "bucket".to_string(),
+                "pkg.tar.gz",
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the port is closed");
+
+        // The storage client's own retries would take until the bound, 15 s, to end.
+        assert!(
+            started.elapsed() < CONNECT_TIMEOUT,
+            "{:?}",
+            started.elapsed()
+        );
+        let text = e.to_string();
+        assert!(
+            text.starts_with(&format!("could not connect to {addr}: "))
+                && !text.ends_with("attempts)"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gs_source_that_keeps_failing_is_asked_once_per_attempt() {
+        let (addr, taken) = scripted_server(vec![reply("503 Service Unavailable", 0, b"")]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = gcs_storage_at(addr, tmp.path(), NO_WAITS).await;
+
+        let e = storage
+            .download_with_verification_and_caching(
+                "bucket".to_string(),
+                "pkg.tar.gz",
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("every attempt answers 503");
+
+        // The storage client's own retries would ask again within each attempt.
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(e.to_string().ends_with(" (4 attempts)"), "{e:#}");
     }
 
     #[tokio::test]

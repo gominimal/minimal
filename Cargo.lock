@@ -1092,6 +1092,7 @@ dependencies = [
  "futures",
  "globset",
  "google-cloud-auth",
+ "google-cloud-gax",
  "google-cloud-storage",
  "hex",
  "jaq-all",
