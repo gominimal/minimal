@@ -290,7 +290,9 @@ impl From<sandbox::Error> for Error {
                 #[cfg(target_os = "linux")]
                 sandbox::error::ExecutionError::LaunchRefused(_)
                 | sandbox::error::ExecutionError::NoInit(_) => {
-                    Self::Other(anyhow::anyhow!(e.to_string()))
+                    // The error itself, not its text: it prints the same and a caller can
+                    // still find it by type.
+                    Self::Other(anyhow::Error::new(e))
                 }
             },
             sandbox::Error::Output(e) => Self::Other(e.into()),
