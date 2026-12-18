@@ -382,6 +382,17 @@ fn decide_entry(
         (Some(r), Some(Verdict::Denied)) if own != Verdict::Denied => Some(r.to_string()),
         _ => None,
     };
+    // A file entry is bound as one file and nothing looks inside it, so it cannot name a
+    // directory: the bind would show what the directory holds, unprobed.
+    if is_file
+        && matches!(verdict, Verdict::Allowed | Verdict::NeedsApproval)
+        && resolved.as_deref().unwrap_or(at).as_std_path().is_dir()
+    {
+        return Err(anyhow!(
+            "The path is a directory, and the entry declares a file. Declare it under \
+             `attachments.dir`, so that what it holds is checked."
+        ));
+    }
     // An ignored entry is dropped from the sandbox and exposes nothing, so only an entry that
     // would be mounted is probed.
     if matches!(verdict, Verdict::Allowed | Verdict::NeedsApproval)
@@ -1384,7 +1395,10 @@ mod tests {
             e.file.insert(path, AttachmentSetting::ReadOnly);
             e
         };
-        for deny in ["~/.ssh/**", "~/.ssh", "~/.ssh/"] {
+        // The last form is the plain rule written with a repeated slash, which a rule's
+        // expansion removes.
+        let doubled = format!("{home}//.ssh");
+        for deny in ["~/.ssh/**", "~/.ssh", "~/.ssh/", doubled.as_str()] {
             let pol = policy(&format!(
                 "[patches]\nallow = [\"~/**\"]\ndeny = [\"{deny}\"]\n"
             ));
@@ -1415,6 +1429,51 @@ mod tests {
                 assert_eq!(gate(&t, &entry, &pol).unwrap(), entry, "{deny}");
             }
         }
+    }
+
+    /// A directory declared as a file entry is refused when the policy would mount it: a file
+    /// entry is bound as it is and not looked inside, so a `deny` that reaches into the
+    /// directory would never be asked. A file is kept, and an ignored directory is dropped.
+    #[test]
+    fn a_directory_declared_as_a_file_entry_is_refused() {
+        let t = Tree::new();
+        let home = t.dir("home");
+        let key = t.file("home/.ssh/id_ed25519");
+        let conf = t.file("home/conf.toml");
+        let file_at = |path: &Utf8Path| {
+            let mut e = EnvAttachments::default();
+            e.file.insert(path.to_string(), AttachmentSetting::ReadOnly);
+            e
+        };
+        let rules = format!(
+            "[patches]\nallow = [\"{home}\", \"{home}/**\"]\ndeny = [\"{home}/.ssh/**\"]\n"
+        );
+        let pol = policy(&rules);
+        for dir in [home.clone(), home.join(".ssh")] {
+            let err = gate(&t, &file_at(&dir), &pol).unwrap_err().to_string();
+            assert!(
+                err.contains("is a directory, and the entry declares a file")
+                    || err.contains("policy denied"),
+                "{dir}: {err}"
+            );
+        }
+        let err = gate(&t, &file_at(&home), &pol).unwrap_err().to_string();
+        assert!(
+            err.contains("is a directory, and the entry declares a file"),
+            "{err}"
+        );
+        assert!(
+            gate(&t, &file_at(&key), &pol)
+                .unwrap_err()
+                .to_string()
+                .contains("policy denied")
+        );
+        assert_eq!(gate(&t, &file_at(&conf), &pol).unwrap(), file_at(&conf));
+
+        let ignoring = policy(&format!("[patches]\nignore = [\"{home}\"]\n"));
+        let (kept, ignored) = judge(&t, &file_at(&home), &ignoring).unwrap();
+        assert_eq!(kept, EnvAttachments::default());
+        assert_eq!(ignored, [home.to_string()]);
     }
 
     #[test]
