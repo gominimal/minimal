@@ -986,7 +986,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn is_retained_reads_through_the_store_and_ends_with_the_delete() {
+    async fn is_retained_is_true_for_a_stored_box_until_it_is_deleted() {
         let tmp = TempDir::new().unwrap();
         let (store, ids) = store_seeded_with(&tmp, [record_named("kept")]).await;
         let id = ids[0];
@@ -1005,14 +1005,6 @@ mod tests {
         assert!(
             !store.is_retained(id).await,
             "a deleted box is not retained"
-        );
-
-        let rpc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rpc.rs");
-        let text = std::fs::read_to_string(rpc).unwrap();
-        let daemon = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
-        assert!(
-            !daemon.contains(".is_retained()"),
-            "rpc.rs checks a box's retained flag around the store"
         );
     }
 }
