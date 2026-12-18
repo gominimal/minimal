@@ -1,5 +1,7 @@
-//! Runs the relay's egress verdict and the shared kernel's decision on the same generated frames,
-//! for a set of box rules, and lists each frame the two answer differently.
+//! Runs the relay's egress verdict and the shared kernel's decision on the same frames, and lists
+//! each frame the two answer differently. The frames are generated ones, decided for a set of box
+//! rules, and the connections in `testdata/recorded_frames.json`, each decided for the egress rules
+//! of the session end-to-end box that opens it. The recorded file holds no user's traffic.
 //!
 //! Every difference must match an entry of `testdata/expected_differences.json`, which names the
 //! box rules and the connections it covers, both answers and the one requirement that gives the
@@ -19,6 +21,8 @@ use super::shared_decision::{SharedRules, shared_verdict};
 use super::switch::compiled_egress;
 
 const EXPECTED: &str = include_str!("testdata/expected_differences.json");
+
+const RECORDED: &str = include_str!("testdata/recorded_frames.json");
 
 /// The spec whose requirements the entries name.
 const SPEC: &str =
@@ -121,7 +125,7 @@ fn box_rules() -> Vec<BoxRules> {
     ]
 }
 
-/// One generated frame and the words a person reads for it.
+/// One frame and the words a person reads for it.
 struct Connection {
     words: String,
     frame: Vec<u8>,
@@ -262,10 +266,87 @@ fn connections() -> Vec<Connection> {
     out
 }
 
+/// One recorded connection: the words a person reads for it and the Ethernet frame, in hex.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedConnection {
+    connection: String,
+    frame: String,
+}
+
+/// One box an end-to-end proof starts, its egress rules and the connections it opens.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedBox {
+    proof: String,
+    #[serde(rename = "box")]
+    box_name: String,
+    egress: EgressPolicy,
+    connections: Vec<RecordedConnection>,
+}
+
+/// Box rules, where they come from, and the connections the comparison decides for them.
+struct Case {
+    rules: String,
+    source: String,
+    policy: Option<boxes::BoxPolicy>,
+    connections: Vec<Connection>,
+}
+
+fn recorded() -> Vec<RecordedBox> {
+    serde_json_lenient::from_str(RECORDED).expect("the recorded connections read as JSON")
+}
+
+fn recorded_cases() -> Vec<Case> {
+    recorded()
+        .into_iter()
+        .map(|recorded| {
+            let connections = recorded
+                .connections
+                .into_iter()
+                .map(|c| {
+                    let frame = hex::decode(&c.frame).unwrap_or_else(|err| {
+                        panic!("the recorded frame of {:?} is not hex: {err}", c.connection)
+                    });
+                    Connection {
+                        words: c.connection,
+                        frame,
+                    }
+                })
+                .collect();
+            Case {
+                rules: recorded.box_name,
+                source: format!("recorded by the session e2e proof {}", recorded.proof),
+                policy: with_egress(recorded.egress),
+                connections,
+            }
+        })
+        .collect()
+}
+
+fn generated_cases() -> Vec<Case> {
+    box_rules()
+        .into_iter()
+        .map(|rules| Case {
+            rules: rules.name.to_owned(),
+            source: "generated".to_owned(),
+            policy: rules.policy,
+            connections: connections(),
+        })
+        .collect()
+}
+
+fn cases() -> Vec<Case> {
+    let mut cases = generated_cases();
+    cases.extend(recorded_cases());
+    cases
+}
+
 /// A frame the two decisions answer differently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Difference {
-    rules: &'static str,
+    rules: String,
+    source: String,
     policy: String,
     connection: String,
     today: String,
@@ -276,8 +357,8 @@ impl fmt::Display for Difference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "box rules \"{}\" ({})\n  connection: {}\n  today:  {}\n  shared: {}",
-            self.rules, self.policy, self.connection, self.today, self.shared
+            "box rules \"{}\" ({}, {})\n  connection: {}\n  today:  {}\n  shared: {}",
+            self.rules, self.source, self.policy, self.connection, self.today, self.shared
         )
     }
 }
@@ -289,14 +370,13 @@ fn answer(verdict: FrameVerdict) -> String {
     }
 }
 
-fn differences() -> Vec<Difference> {
+fn differences(cases: &[Case]) -> Vec<Difference> {
     let mut out = Vec::new();
-    let connections = connections();
-    for rules in box_rules() {
-        let today = compiled_egress(rules.policy.as_ref(), SUBNET, lease(), None);
-        let shared = SharedRules::new(rules.policy.as_ref(), SUBNET, lease(), false)
+    for case in cases {
+        let today = compiled_egress(case.policy.as_ref(), SUBNET, lease(), None);
+        let shared = SharedRules::new(case.policy.as_ref(), SUBNET, lease(), false)
             .expect("the default subnet holds the switch's addresses");
-        for connection in &connections {
+        for connection in &case.connections {
             let today = answer(egress::verdict(
                 &egress::summarize(&connection.frame),
                 &today,
@@ -304,8 +384,9 @@ fn differences() -> Vec<Difference> {
             let shared = answer(shared_verdict(&shared, &connection.frame));
             if today != shared {
                 out.push(Difference {
-                    rules: rules.name,
-                    policy: format!("{:?}", rules.policy),
+                    rules: case.rules.clone(),
+                    source: case.source.clone(),
+                    policy: format!("{:?}", case.policy),
                     connection: connection.words.clone(),
                     today,
                     shared,
@@ -330,7 +411,7 @@ struct Expected {
 
 impl Expected {
     fn covers(&self, difference: &Difference) -> bool {
-        self.rules.iter().any(|rules| rules == difference.rules)
+        self.rules.contains(&difference.rules)
             && self.connections.contains(&difference.connection)
             && self.today == difference.today
             && self.shared == difference.shared
@@ -405,7 +486,7 @@ fn report(unnamed: &[&Difference], stale: &[StalePair<'_>]) -> String {
 
 #[test]
 fn decision_comparison_lists_each_difference() {
-    let found = differences();
+    let found = differences(&cases());
     for difference in &found {
         println!("{difference}");
     }
@@ -420,7 +501,7 @@ fn decision_comparison_lists_each_difference() {
 
 #[test]
 fn decision_comparison_fails_on_an_unnamed_difference() {
-    let found = differences();
+    let found = differences(&cases());
     let mut expected = expected();
     let unnamed_before: Vec<Difference> =
         unnamed(&found, &expected).0.into_iter().cloned().collect();
@@ -440,7 +521,8 @@ fn decision_comparison_fails_on_an_unnamed_difference() {
     let text = report(&unnamed, &[]);
     let first = unnamed.first().expect("checked not empty");
     for part in [
-        first.rules,
+        &first.rules,
+        &first.source,
         &first.policy,
         &first.connection,
         &first.today,
@@ -456,8 +538,12 @@ fn decision_comparison_fails_on_an_unnamed_difference() {
 #[test]
 fn expected_differences_each_name_one_requirement() {
     let expected = expected();
-    let rule_names: BTreeSet<&str> = box_rules().iter().map(|rules| rules.name).collect();
-    let connection_words: BTreeSet<String> = connections().into_iter().map(|c| c.words).collect();
+    let cases = cases();
+    let rule_names: BTreeSet<&str> = cases.iter().map(|case| case.rules.as_str()).collect();
+    let connection_words: BTreeSet<&str> = cases
+        .iter()
+        .flat_map(|case| case.connections.iter().map(|c| c.words.as_str()))
+        .collect();
     for entry in &expected {
         assert!(
             !entry.rules.is_empty() && !entry.connections.is_empty(),
@@ -471,7 +557,7 @@ fn expected_differences_each_name_one_requirement() {
         }
         for connection in &entry.connections {
             assert!(
-                connection_words.contains(connection),
+                connection_words.contains(connection.as_str()),
                 "{entry:?} names an unknown connection {connection:?}"
             );
         }
@@ -485,6 +571,72 @@ fn expected_differences_each_name_one_requirement() {
         assert!(
             SPEC.contains(&format!("**{id}**")),
             "{entry:?} names {id:?}, which the spec does not state"
+        );
+    }
+}
+
+#[test]
+fn comparison_covers_recorded_and_generated_connections() {
+    let recorded = recorded_cases();
+    assert!(!recorded.is_empty(), "the recorded file holds no box");
+    for case in &recorded {
+        assert!(
+            !case.connections.is_empty(),
+            "the recorded box {:?} opens no connection",
+            case.rules
+        );
+        let mut words = BTreeSet::new();
+        for connection in &case.connections {
+            assert!(
+                words.insert(connection.words.as_str()),
+                "the recorded box {:?} lists {:?} twice",
+                case.rules,
+                connection.words
+            );
+        }
+    }
+
+    let mut cases = generated_cases();
+    let generated = cases.len();
+    cases.extend(recorded);
+    let found = differences(&cases);
+    let expected = expected();
+    let (missing, stale) = unnamed(&found, &expected);
+    assert!(
+        missing.is_empty() && stale.is_empty(),
+        "{}",
+        report(&missing, &stale)
+    );
+
+    // A recorded box whose traffic gains a connection the two decisions answer differently must
+    // fail the comparison, and the report must name the recorded box, its proof, the connection
+    // and both answers.
+    let changed = cases
+        .get_mut(generated)
+        .expect("checked that the recorded file holds a box");
+    let words = "tcp 169.254.169.254:80";
+    changed.connections.push(Connection {
+        words: words.to_owned(),
+        frame: ipv4_frame(lease(), Ipv4Addr::new(169, 254, 169, 254), PROTO_TCP, 80),
+    });
+    let rules = changed.rules.clone();
+    let source = changed.source.clone();
+    let found = differences(&cases);
+    let (unnamed, _) = unnamed(&found, &expected);
+    let Some(first) = unnamed.first() else {
+        panic!(
+            "a connection to 169.254.169.254:80 from the recorded box {rules:?} left every difference named"
+        );
+    };
+    assert_eq!(
+        (first.rules.as_str(), first.connection.as_str()),
+        (rules.as_str(), words)
+    );
+    let text = report(&unnamed, &[]);
+    for part in [&rules, &source, words, &first.today, &first.shared] {
+        assert!(
+            text.contains(part),
+            "the report leaves out {part:?}:\n{text}"
         );
     }
 }
