@@ -496,10 +496,13 @@ pub(crate) fn plan_error(e: sandbox::PlanError) -> io::Error {
 
 /// A box the launcher started: its launch, driven to its program or to the
 /// end it met first, and what it holds.
+///
+/// The fields drop in this order: the box is ended and reaped before what it
+/// was planned with goes.
 pub(crate) struct Started {
+    pub(crate) launching: boxlaunch::Launching,
     /// The plan's sources and staging directory, held for the box's life.
     pub(crate) planned_box: sandbox::PlannedBox,
-    pub(crate) launching: boxlaunch::Launching,
     /// What the status pipe said once the launch was driven.
     pub(crate) reading: Launch,
     pub(crate) telemetry: boxlaunch::telemetry::Telemetry,

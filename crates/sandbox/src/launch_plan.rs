@@ -5971,4 +5971,78 @@ int main(int argc, char **argv) {
             "{result:?}"
         );
     }
+
+    /// A launch given up while its box waits at its gate does not start the
+    /// box's program: the box is ended where it waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_given_up_at_its_gate_does_not_start_its_program() {
+        use std::io::Read as _;
+        let name = "a_launch_given_up_at_its_gate_does_not_start_its_program";
+        let Some(Probe {
+            base_dir,
+            build: _build,
+            rootfs,
+        }) = probe(name)
+        else {
+            return;
+        };
+        let home = tempfile::tempdir_in(&base_dir).unwrap();
+        let mut sandbox = launchable("launch-given-up")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(NetPlan::none())
+            .build(home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        if sandbox.config.id_slot.is_none() {
+            sandbox.config.id_slot = crate::config::take_id_slot();
+        }
+        let planned = sandbox.plan_launch().await.expect("planning the launch");
+        let mut planned_box = sandbox
+            .boxlaunch_spec_attaching(
+                &planned,
+                "probe",
+                ["flood"],
+                std::collections::HashMap::<String, String>::new(),
+                None,
+                BoxStreams::Pipes,
+            )
+            .expect("planning the box");
+        let boxlaunch::PipeEnds {
+            input: _input,
+            output,
+            error: _error,
+        } = planned_box.take_pipe_ends().expect("a box with pipes");
+        let (at_gate, reached) = tokio::sync::oneshot::channel();
+        let (go, waits) = std::sync::mpsc::channel::<()>();
+        let launch = tokio::spawn(crate::launch_run::start_box(
+            planned_box.with_held_gate(),
+            planned,
+            move |_: &boxlaunch::Launching| {
+                let _unheard = at_gate.send(());
+                let _hung_up = waits.recv();
+                Ok(())
+            },
+            crate::launch_run::Program::Started,
+        ));
+        reached.await.expect("the box reaches its gate");
+        launch.abort();
+        assert!(launch.await.is_err_and(|e| e.is_cancelled()));
+        drop(go);
+        // The box's output closes with nothing written: its program never ran.
+        let said = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            tokio::task::spawn_blocking(move || {
+                let mut said = Vec::new();
+                std::fs::File::from(output)
+                    .read_to_end(&mut said)
+                    .map(|_| said.len())
+            }),
+        )
+        .await
+        .expect("the box ends")
+        .unwrap()
+        .unwrap();
+        assert_eq!(said, 0, "the program wrote");
+    }
 }

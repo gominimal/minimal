@@ -152,10 +152,13 @@ fn signal_name(signal: i32) -> String {
 
 /// A box the launcher started: its launch, driven to its program or to the
 /// end it met first, and what it holds.
+///
+/// The fields drop in this order: the box is ended and reaped before what it
+/// was planned with goes.
 pub struct Started<R> {
+    pub launching: boxlaunch::Launching,
     /// The plan's sources and staging directory, held for the box's life.
     pub planned_box: PlannedBox,
-    pub launching: boxlaunch::Launching,
     /// What the status pipe said once the launch was driven.
     pub reading: Launch,
     pub telemetry: boxlaunch::telemetry::Telemetry,
@@ -176,6 +179,22 @@ pub enum Program {
     /// holds it says when its program starts
     /// ([`boxlaunch::Launching::release`]).
     Held,
+}
+
+/// A launch as its workers hold it. The fields drop in this order, so the
+/// box is ended and reaped before its plan and its network's release,
+/// wherever the value is dropped: a worker whose caller went away drops it
+/// whole.
+struct Live {
+    launching: boxlaunch::Launching,
+    telemetry: boxlaunch::telemetry::Telemetry,
+    planned_box: PlannedBox,
+    /// The network's plan, until the provider is attached.
+    planned: Option<PlannedLaunch>,
+}
+
+fn given_up() -> io::Error {
+    io::Error::other("box launcher: the launch was given up before its program started")
 }
 
 /// `tokio::task::spawn_blocking`, with the caller's current span entered
@@ -221,6 +240,10 @@ where
 /// [`Program::Started`] it is released after that. So its program never
 /// runs before its interface is in its namespace, as on the hakoniwa path.
 ///
+/// A caller that drops this future leaves no box behind: a worker holds
+/// the launch and its plan together, does not open the gate for a caller
+/// that went away, and drops the launch, which ends the box.
+///
 /// # Errors
 ///
 /// The spawn or a step of the launch failed, the provider's attach failed
@@ -238,7 +261,9 @@ where
     let own_address = planned.plan().tap().is_some();
     let moved_in = planned_box.tap_is_moved_in();
     let exec_failed = |e: io::Error| io::Error::other(format!("exec failed: box launcher: {e}"));
-    let (planned_box, launching, telemetry, tap) = spawn_blocking(move || -> io::Result<_> {
+    // Gone once this future is: a worker reads it before it opens the gate.
+    let caller = std::sync::Arc::new(());
+    let (mut live, tap) = spawn_blocking(move || -> io::Result<_> {
         let span = tracing::info_span!(
             "box.launch",
             box.launcher = "boxlaunch",
@@ -256,7 +281,13 @@ where
                 }
             }
         }
-        Ok((planned_box, launching, telemetry, tap))
+        let live = Live {
+            launching,
+            telemetry,
+            planned_box,
+            planned: Some(planned),
+        };
+        Ok((live, tap))
     })
     .await
     .map_err(io::Error::other)??;
@@ -271,44 +302,52 @@ where
             .unwrap_or_else(|| launching.pid())
             .cast_unsigned()
     };
-    let mut planned = Some(planned);
     let handed_a_tap = tap.is_some();
     let mut net_guard = None;
     if let Some(tap) = tap {
-        let spawned = Spawned::new(netns_pid(&launching)).with_tap_fd(tap);
-        let plan_owner = planned.take().expect("taken once, here");
+        let spawned = Spawned::new(netns_pid(&live.launching)).with_tap_fd(tap);
+        let plan_owner = live.planned.take().expect("taken once, here");
         net_guard = Some(plan_owner.attach(spawned).await.map_err(io::Error::other)?);
     }
 
+    let waited_for = std::sync::Arc::downgrade(&caller);
     let driven = spawn_blocking(move || -> io::Result<_> {
-        let mut launching = launching;
-        let mut telemetry = telemetry;
+        let mut live = live;
         if handed_a_tap {
-            launching.attached(&mut telemetry);
+            live.launching.attached(&mut live.telemetry);
         }
-        let mut reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
+        let mut reading = live
+            .launching
+            .drive(&mut live.telemetry)
+            .map_err(exec_failed)?;
         let mut held = None;
-        if launching.held_at_its_gate() {
+        if live.launching.held_at_its_gate() {
             // The box exists and its program has not started. An error
             // here drops the launch, which ends the box.
-            held = Some(at_gate(&launching)?);
+            held = Some(at_gate(&live.launching)?);
             // A box whose tap is moved in waits for it below.
             if program == Program::Started && !moved_in {
-                launching.release(&mut telemetry);
-                reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
+                if waited_for.strong_count() == 0 {
+                    return Err(given_up());
+                }
+                live.launching.release(&mut live.telemetry);
+                reading = live
+                    .launching
+                    .drive(&mut live.telemetry)
+                    .map_err(exec_failed)?;
             }
         }
         if reading == Launch::Started
-            && let Some(pid) = launching.first_pid()
+            && let Some(pid) = live.launching.first_pid()
         {
-            telemetry.confirm(pid);
+            live.telemetry.confirm(pid);
         }
-        Ok((launching, reading, telemetry, held))
+        Ok((live, reading, held))
     })
     .await
     .map_err(io::Error::other)
     .and_then(|driven| driven);
-    let (mut launching, mut reading, mut telemetry, at_gate) = match driven {
+    let (mut live, mut reading, at_gate) = match driven {
         Ok(driven) => driven,
         Err(e) => {
             // The launch went with the thread, which ended the box.
@@ -322,14 +361,22 @@ where
     // Every other box's provider is attached here, after the program runs:
     // a none or host-address box's wires nothing. An own-address box that
     // handed no tap is not attached at all.
-    if !own_address && let Some(plan_owner) = planned.take() {
-        match plan_owner.attach(Spawned::new(netns_pid(&launching))).await {
+    if !own_address && let Some(plan_owner) = live.planned.take() {
+        match plan_owner
+            .attach(Spawned::new(netns_pid(&live.launching)))
+            .await
+        {
             Ok(guard) => net_guard = Some(guard),
             // A short program can end before its attach does, and its
             // namespace with it: nothing is left to wire, and its own exit
             // is the result (`PlannedLaunch::attach_child` on the hakoniwa
             // path). The plan's release runs as it drops.
-            Err(e) if launching.exited_within(Duration::ZERO).unwrap_or(false) => {
+            Err(e)
+                if live
+                    .launching
+                    .exited_within(Duration::ZERO)
+                    .unwrap_or(false) =>
+            {
                 tracing::debug!(error = %e, "the box ended before its network attach did");
             }
             Err(e) => return Err(io::Error::other(e)),
@@ -337,21 +384,29 @@ where
     }
 
     // A box whose tap was moved in has it now, and its program starts.
-    if moved_in && program == Program::Started && launching.held_at_its_gate() {
+    if moved_in && program == Program::Started && live.launching.held_at_its_gate() {
+        let waited_for = std::sync::Arc::downgrade(&caller);
         let released = spawn_blocking(move || -> io::Result<_> {
-            launching.release(&mut telemetry);
-            let reading = launching.drive(&mut telemetry).map_err(exec_failed)?;
-            if reading == Launch::Started
-                && let Some(pid) = launching.first_pid()
-            {
-                telemetry.confirm(pid);
+            let mut live = live;
+            if waited_for.strong_count() == 0 {
+                return Err(given_up());
             }
-            Ok((launching, reading, telemetry))
+            live.launching.release(&mut live.telemetry);
+            let reading = live
+                .launching
+                .drive(&mut live.telemetry)
+                .map_err(exec_failed)?;
+            if reading == Launch::Started
+                && let Some(pid) = live.launching.first_pid()
+            {
+                live.telemetry.confirm(pid);
+            }
+            Ok((live, reading))
         })
         .await
         .map_err(io::Error::other)
         .and_then(|released| released);
-        (launching, reading, telemetry) = match released {
+        (live, reading) = match released {
             Ok(released) => released,
             Err(e) => {
                 if let Some(guard) = net_guard {
@@ -361,9 +416,15 @@ where
             }
         };
     }
-    Ok(Started {
-        planned_box,
+    let Live {
         launching,
+        telemetry,
+        planned_box,
+        planned: _,
+    } = live;
+    Ok(Started {
+        launching,
+        planned_box,
         reading,
         telemetry,
         net_guard,
