@@ -122,6 +122,12 @@ pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
     }
 }
 
+/// Whether a provider that did not resolve ends the run: for a command that reads a provider, and
+/// for every command when the old provider name was refused.
+pub(crate) fn provider_error_ends_run(command: Option<&Command>, error: &anyhow::Error) -> bool {
+    error.is::<hosts::OldProviderRefusal>() || needs_provider(command)
+}
+
 /// Whether `command` needs the provider: it talks to a host, or reports
 /// the host the provider selects (`provider list`, `version`). The rest
 /// run when the default provider does not resolve, so a bad `MIN_PROVIDER`
@@ -135,12 +141,6 @@ pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
 ///
 /// `proxy --socket` does not: ssh starts it without the parent's flags,
 /// and it connects to the socket it is given.
-/// Whether a provider that did not resolve ends the run: for a command that reads a provider, and
-/// for every command when the old provider name was refused.
-pub(crate) fn provider_error_ends_run(command: Option<&Command>, error: &anyhow::Error) -> bool {
-    error.is::<hosts::OldProviderRefusal>() || needs_provider(command)
-}
-
 fn needs_provider(command: Option<&Command>) -> bool {
     !matches!(
         command,
