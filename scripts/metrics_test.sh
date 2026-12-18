@@ -1708,6 +1708,58 @@ RS
         && ok "test-only files, functions and attributed items are not read" || bad "test-only readings: '$out'"
 }
 
+# Prints each line of the Kani list <list> whose crate, under <root>/crates, holds no file for the
+# harness's module path that names the harness, as `<line number>: <line>`. A name is enough, not
+# a `fn`, because a macro defines some harnesses. A list name that is not a crate
+# (boxplan-model-found) names the crate its longest `-` prefix names.
+misplaced_proofs() {
+    python3 - "$1" "$2" <<'PY'
+import os, re, sys
+listing, root = sys.argv[1], sys.argv[2]
+for number, line in enumerate(open(listing), 1):
+    fields = line.split()
+    if line.startswith("#") or len(fields) != 3:
+        continue
+    name, path = fields[0], fields[2]
+    parts = name.split("-")
+    crate = next((d for d in ("-".join(parts[:n]) for n in range(len(parts), 0, -1))
+                  if os.path.isdir(os.path.join(root, "crates", d, "src"))), None)
+    segments = path.split("::")
+    harness = segments[-1]
+    holds = False
+    if crate is not None:
+        src = os.path.join(root, "crates", crate, "src")
+        for n in range(len(segments) - 1, -1, -1):
+            module = segments[:n]
+            candidates = ([os.path.join(src, *module) + ".rs", os.path.join(src, *module, "mod.rs")]
+                          if module else [os.path.join(src, "lib.rs"), os.path.join(src, "main.rs")])
+            found = next((c for c in candidates if os.path.isfile(c)), None)
+            if found:
+                holds = re.search(r"\b" + re.escape(harness) + r"\b", open(found).read()) is not None
+                break
+    if not holds:
+        print(f"{number}: {line.rstrip()}")
+PY
+}
+
+proof_list_names_the_crate_that_holds_each_proof() {
+    local out
+    out="$(misplaced_proofs "$root/scripts/kani-harnesses.txt" "$root")"
+    [ -z "$out" ] && ok "every proof in scripts/kani-harnesses.txt is in the crate its line names" \
+        || bad "proofs listed under a crate that does not hold them: $out"
+    # The attachment policy's proofs listed under the crate they left.
+    sed 's/^boxtypes /boxes /' "$root/scripts/kani-harnesses.txt" > "$tmp/kani-moved.txt"
+    out="$(misplaced_proofs "$tmp/kani-moved.txt" "$root")"
+    grep -q ': boxes - core::policy::kani_proofs::combine_is_associative$' <<<"$out" \
+        && ok "a proof listed under a crate that does not hold it is named" || bad "wrong crate not named: '$out'"
+    [ "$(grep -c . <<<"$out")" -eq "$(grep -c '^boxtypes ' "$root/scripts/kani-harnesses.txt")" ] \
+        && ok "only the misplaced lines are named" || bad "misplaced lines: '$out'"
+    printf 'boxes - core::policy::kani_proofs::no_such_proof\n' > "$tmp/kani-missing.txt"
+    out="$(misplaced_proofs "$tmp/kani-missing.txt" "$root")"
+    [ "$out" = '1: boxes - core::policy::kani_proofs::no_such_proof' ] \
+        && ok "a proof that no file defines is named" || bad "missing proof: '$out'"
+}
+
 # -------------------------------------------------------------------- run
 
 # The hotspot cases share a tiny layers file.
@@ -1762,6 +1814,7 @@ all_cases=(
     nested_inline_modules_are_not_parts
     box_name_messages_have_one_definition
     allowed_name_rule_has_one_definition
+    proof_list_names_the_crate_that_holds_each_proof
 )
 cases=("${all_cases[@]}")
 [ "$#" -gt 0 ] && cases=("$@")

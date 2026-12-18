@@ -1349,7 +1349,7 @@ mod tests {
 /// precedence, which is exactly why [`PathDecision`] derives no `Ord`
 /// and why these proofs exist.
 ///
-/// Run: `cargo kani -p boxes` (or `just kani`). Kani pinned at
+/// Run: `cargo kani -p boxtypes` (or `just kani`). Kani pinned at
 /// 0.68.0 in CI.
 #[cfg(kani)]
 mod kani_proofs {
