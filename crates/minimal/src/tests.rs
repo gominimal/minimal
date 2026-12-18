@@ -452,6 +452,7 @@ fn every_create_session_asserts_the_daemon_build() {
             "tests.rs::create_verbs_name_flag_overrides_box_name = asserts nothing",
             "tests.rs::create_verbs_name_flag_overrides_box_name = asserts nothing",
             "tests.rs::created_box_name_is_the_request_name_else_derived = asserts nothing",
+            "tests.rs::dashboard_outcome = asserts nothing",
             "tests.rs::entry_name_registers_and_creates_under_one_cleaned_name = asserts nothing",
             "tests.rs::init_scaffolds_entry_shape_loads_and_starts_with_its_packages = asserts nothing",
             // A request sent only to the in-process test daemon, which is this build.
