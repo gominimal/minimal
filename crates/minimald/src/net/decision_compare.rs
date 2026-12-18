@@ -335,38 +335,69 @@ impl Expected {
             && self.today == difference.today
             && self.shared == difference.shared
     }
+
+    /// Whether `difference` is the one this entry states for the box rules `rules` and the
+    /// connection `connection`.
+    fn covers_pair(&self, rules: &str, connection: &str, difference: &Difference) -> bool {
+        difference.rules == rules
+            && difference.connection == connection
+            && self.today == difference.today
+            && self.shared == difference.shared
+    }
+}
+
+/// One pairing of box rules and a connection that an entry states, and that no difference shows.
+struct StalePair<'a> {
+    entry: &'a Expected,
+    rules: &'a str,
+    connection: &'a str,
 }
 
 fn expected() -> Vec<Expected> {
     serde_json_lenient::from_str(EXPECTED).expect("the list of expected differences reads as JSON")
 }
 
-/// The differences no entry covers, and the entries that cover no difference.
+/// The differences no entry covers, and each pairing of box rules and a connection that an entry
+/// states and no difference shows.
 fn unnamed<'a>(
     found: &'a [Difference],
     expected: &'a [Expected],
-) -> (Vec<&'a Difference>, Vec<&'a Expected>) {
+) -> (Vec<&'a Difference>, Vec<StalePair<'a>>) {
     let unnamed = found
         .iter()
         .filter(|difference| !expected.iter().any(|entry| entry.covers(difference)))
         .collect();
-    let stale = expected
-        .iter()
-        .filter(|entry| !found.iter().any(|difference| entry.covers(difference)))
-        .collect();
+    let mut stale = Vec::new();
+    for entry in expected {
+        for rules in &entry.rules {
+            for connection in &entry.connections {
+                let shown = found
+                    .iter()
+                    .any(|difference| entry.covers_pair(rules, connection, difference));
+                if !shown {
+                    stale.push(StalePair {
+                        entry,
+                        rules,
+                        connection,
+                    });
+                }
+            }
+        }
+    }
     (unnamed, stale)
 }
 
-fn report(unnamed: &[&Difference], stale: &[&Expected]) -> String {
+fn report(unnamed: &[&Difference], stale: &[StalePair<'_>]) -> String {
     let mut text = String::new();
     for difference in unnamed {
         text.push_str(&format!(
             "a difference no expected entry names:\n{difference}\n"
         ));
     }
-    for entry in stale {
+    for pair in stale {
         text.push_str(&format!(
-            "an expected entry that matches no difference: {entry:?}\n"
+            "an expected entry states {:?} with {:?}, and no difference shows it: {:?}\n",
+            pair.rules, pair.connection, pair.entry
         ));
     }
     text
