@@ -586,8 +586,8 @@ mod tests {
         let (started, has_started) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let evaluation = BuildTableEvaluation::start_with(boxes::NetworkMode::HostNet, move || {
-            drop(started.send(()));
-            drop(released.recv());
+            let _ = started.send(());
+            let _ = released.recv();
             table
         });
         (evaluation, has_started, release)
@@ -622,7 +622,7 @@ mod tests {
         tokio::time::sleep(bound + std::time::Duration::from_millis(500)).await;
         let late = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            drop(release.send(()));
+            let _ = release.send(());
         });
         let (table, outcome) = evaluation.table(bound).await;
         late.join().unwrap();
@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(outcome, TableOutcome::TimedOut);
         assert!(table.is_empty(), "{table:?}");
         // The evaluation runs to its end on its own thread, and its table goes nowhere.
-        drop(release.send(()));
+        let _ = release.send(());
     }
 
     #[tokio::test]
@@ -979,7 +979,7 @@ mod tests {
         // and an empty table, so the box's builds follow its own rules.
         let (release, released) = std::sync::mpsc::channel::<()>();
         let held = BuildTableEvaluation::start_with(boxes::NetworkMode::HostNet, move || {
-            drop(released.recv());
+            let _ = released.recv();
             Ok(one_grant())
         });
         let sent = std::sync::Mutex::new(Vec::new());
@@ -991,7 +991,7 @@ mod tests {
             },
         )
         .await;
-        drop(release.send(()));
+        let _ = release.send(());
         let sent = sent.lock().unwrap();
         let [request] = sent.as_slice() else {
             panic!("one request: {sent:?}");
