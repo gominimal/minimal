@@ -25,6 +25,7 @@ pub use config::{
     Config, ConfigBuilder, ConfigError, DEFAULT_REMOTE_CACHE_BUCKET, TaskAttachmentPolicy,
 };
 mod attachment_hook;
+pub mod commands;
 mod env;
 pub use attachment_hook::{GatedTask, PackageMapping, TaskAttachmentGate, gate_task_attachments};
 use graph::Error as GraphError;

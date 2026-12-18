@@ -8,6 +8,10 @@ pub mod dns;
 pub mod listeners;
 pub mod loopback;
 pub mod policy;
+pub mod shared_decision;
+
+#[cfg(test)]
+mod decision_compare;
 pub mod proxy;
 pub mod switch;
 

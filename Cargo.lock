@@ -4334,6 +4334,7 @@ dependencies = [
  "mfile",
  "minimald-rpc",
  "mlog",
+ "netcore",
  "nix 0.32.0",
  "op",
  "openssl-probe",
