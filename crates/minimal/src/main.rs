@@ -357,6 +357,9 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::NetworkFlagRefusal>().is_some() {
         return minimal::NetworkFlagRefusal::EXIT_CODE;
     }
+    if e.downcast_ref::<minimal::FileIngressRefusal>().is_some() {
+        return minimal::FileIngressRefusal::EXIT_CODE;
+    }
     if e.downcast_ref::<minimal::AddSessionRefusal>().is_some() {
         return minimal::AddSessionRefusal::EXIT_CODE;
     }
