@@ -508,7 +508,7 @@ impl ExtractSync {
             }
         }
         for d in dirs {
-            std::fs::File::open(d)?.sync_all()?;
+            sync_by_path(&d)?;
         }
         Ok(())
     }
@@ -527,15 +527,16 @@ impl ExtractSync {
     }
 }
 
-/// Syncs the regular file at `path` for the Linux per-file fallback. Extraction has already
-/// applied the archive's mode, which may deny the owner read (`0o000`, write-only). The file was
-/// created by this extraction, so the owner may lend itself read for the sync and then restore the
-/// mode. A name that a later entry replaced with something other than a regular file is skipped.
+/// Syncs the regular file or directory at `path` for the Linux per-file fallback. Extraction has
+/// already applied the archive's mode, which may deny the owner read (`0o000`, write-only,
+/// `0o300`). The entry was created by this extraction, so the owner may lend itself read for the
+/// sync and then restore the mode. A name that a later entry replaced with anything else (a
+/// symlink, say) is skipped.
 #[cfg(target_os = "linux")]
 fn sync_by_path(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_file() {
+    if !meta.is_file() && !meta.is_dir() {
         return Ok(());
     }
     match std::fs::File::open(path) {
