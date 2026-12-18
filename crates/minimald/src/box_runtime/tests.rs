@@ -3472,6 +3472,7 @@ async fn unenforcing_native_host_runs_host_ip_box_unenforced() {
         &root,
         Some(&mountinfo),
         false,
+        "",
         // A refusal the probe never read. The facts gate the probe, so this decides nothing here.
         || crate::net::classifier::Reading::Refused(Vec::new()),
     );
