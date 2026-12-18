@@ -134,9 +134,9 @@ pub(crate) fn launch_attachments(
                 _ => {
                     return Err(format!(
                         "refused task '{task}': its `{kind}` entry `{entry}` is not under `~/`, \
-                         the session's home, and no `min task run` on the host approved it for \
-                         this box; a loadout copies host files in at activation, not as a live \
-                         mount",
+                         and the entry in the box's minimal.toml does not match what was approved \
+                         when the box was created; start a new run from the host with \
+                         `min task run {task}`",
                         task = task_name.escape_debug(),
                         kind = kind(is_file),
                         entry = entry.escape_debug(),

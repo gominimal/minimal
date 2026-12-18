@@ -10187,9 +10187,9 @@ fn a_task_launch_mounts_its_tasks_own_attachment_table() {
     assert!(TaskAttachmentRefused::of(&refused).is_some());
     assert_eq!(
         refused.to_string(),
-        "refused task 'peek': its `attachments.file` entry `/etc/hosts` is not under `~/`, the \
-         session's home, and no `min task run` on the host approved it for this box; a loadout \
-         copies host files in at activation, not as a live mount"
+        "refused task 'peek': its `attachments.file` entry `/etc/hosts` is not under `~/`, and \
+         the entry in the box's minimal.toml does not match what was approved when the box was \
+         created; start a new run from the host with `min task run peek`"
     );
 }
 
