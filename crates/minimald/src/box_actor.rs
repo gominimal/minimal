@@ -666,12 +666,50 @@ enum BoxMessage {
     HoldUntil(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
 
+<<<<<<< HEAD
 /// Manages one session, from the moment its record is allocated: the create
 /// flow (compose → `Draft` → verdict → `Active`) runs as the
 /// [`BoxInner`] state machine, and the actor owns its record's writes
 /// and deletion, its PTask hostname, its held composition, and its host.
 ///
 /// Follows the actor pattern.
+=======
+/// How a stop of the box ended, as its caller is answered.
+type StopResult = Result<boxes::core::record::StopEnding, std::io::Error>;
+
+/// The answer to the message that ended the actor, with the channel it goes back on.
+#[derive(Debug)]
+enum EndingReply {
+    Stop(oneshot::Sender<StopResult>, StopResult),
+    Restart(
+        oneshot::Sender<Result<bool, RestartError>>,
+        Result<bool, RestartError>,
+    ),
+    Resume(
+        oneshot::Sender<Result<bool, AttachError>>,
+        Result<bool, AttachError>,
+    ),
+}
+
+impl EndingReply {
+    fn send(self) {
+        match self {
+            Self::Stop(reply, stopped) => {
+                let _ = reply.send(stopped);
+            }
+            Self::Restart(reply, restarted) => {
+                let _ = reply.send(restarted);
+            }
+            Self::Resume(reply, resumed) => {
+                let _ = reply.send(resumed);
+            }
+        }
+    }
+}
+
+/// Manages one box from the moment its record is allocated. It owns its record's writes and
+/// deletion, its PTask hostname, its held composition, and its host.
+>>>>>>> 7a4506f (fix(minimald): answer a stop once the manager is told its actor is gone (#4546))
 #[derive(Debug)]
 pub struct BoxActor {
     receiver: crate::traced::Receiver<BoxMessage>,
@@ -867,6 +905,9 @@ pub struct BoxActor {
     /// nothing: a launch could run an `until_complete` entrypoint a second
     /// time (BOX-038).
     exit_unsettled: bool,
+    /// The answer to the stop, restart or resume that ends this actor, sent once the manager has
+    /// been told to evict it.
+    ending_reply: Option<EndingReply>,
     /// Set by [`Self::end_on_failed_start`] once it set the record to
     /// `stopped`, for the `EnsureHost` arm to end the actor.
     start_failed_recorded: bool,
@@ -1004,6 +1045,7 @@ impl BoxActor {
             // No launch yet, so no loop to watch.
             entrypoint_watch: None,
             exit_unsettled: false,
+            ending_reply: None,
             start_failed_recorded: false,
             resume_in_flight: false,
             resume_attach_minted: false,
@@ -2538,10 +2580,16 @@ impl BoxActor {
         if matches!(teardown, Teardown::SelfInitiated) {
             let session_id = *self.record.id();
             let manager = self.manager.clone();
+            let ending_reply = self.ending_reply.take();
             // Close the mailbox first (see above), then notify the manager.
             drop(self);
             if let Some(manager) = manager.upgrade() {
                 manager.evict(session_id).await;
+            }
+            // After the eviction: the request the caller sends next is not given the handle of this
+            // actor.
+            if let Some(reply) = ending_reply {
+                reply.send();
             }
         }
     }
@@ -2989,8 +3037,13 @@ impl BoxActor {
                 if stopped.is_err() && kept_exit && self.unrecorded_exit.is_none() {
                     // The stop wrote the kept timeout ending (BOX-037). The
                     // box is `exited`, and the manager answers from its
+<<<<<<< HEAD
                     // record. No actor hosts an ended box (#2393).
                     let _ = reply.send(stopped);
+=======
+                    // record. No actor hosts an ended box.
+                    self.ending_reply = Some(EndingReply::Stop(reply, stopped));
+>>>>>>> 7a4506f (fix(minimald): answer a stop once the manager is told its actor is gone (#4546))
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
                 if stopped.is_err() {
@@ -2999,7 +3052,7 @@ impl BoxActor {
                     let _ = reply.send(stopped);
                     return ControlFlow::Continue(());
                 }
-                let _ = reply.send(stopped);
+                self.ending_reply = Some(EndingReply::Stop(reply, stopped));
                 // The actor ends with the box, and evicts itself: no actor
                 // hosts a stopped box (#2393).
                 return ControlFlow::Break(Teardown::SelfInitiated);
@@ -3023,10 +3076,12 @@ impl BoxActor {
                         | boxes::core::record::RecordState::Exited(_)))
                 ) && self.unrecorded_stop.is_none()
                     && !self.has_live_host();
-                let _ = reply.send(restarted);
                 if ended {
+                    // Answered by the teardown, after the eviction, as a stop is.
+                    self.ending_reply = Some(EndingReply::Restart(reply, restarted));
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
+                let _ = reply.send(restarted);
             }
             BoxMessage::ResumeDetached {
                 session_hnd,
@@ -3045,10 +3100,12 @@ impl BoxActor {
                         | boxes::core::record::RecordState::Exited(_)))
                 ) && self.unrecorded_stop.is_none()
                     && !self.has_live_host();
-                let _ = reply.send(resumed);
                 if ended {
+                    // Answered by the teardown, after the eviction, as a stop is.
+                    self.ending_reply = Some(EndingReply::Resume(reply, resumed));
                     return ControlFlow::Break(Teardown::SelfInitiated);
                 }
+                let _ = reply.send(resumed);
             }
             BoxMessage::RunDetachHooks(r) => {
                 self.run_hooks_headless(crate::hooks::HookEvent::Detach)
