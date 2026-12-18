@@ -34580,25 +34580,30 @@ fn box_help_matches_the_proposal() {
     );
 }
 
-/// The spec, project name and entries a start would read for the project at `root`.
-fn start_settings(root: &camino::Utf8Path) -> (String, Option<String>, Vec<String>) {
-    let mut request = minimald_rpc::CreateSessionRequest::new(
-        String::new(),
-        paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
-        boxes::NetworkMode::HostNet,
-        boxes::BoxPolicy::default(),
-    );
-    stamp_box_spec_as(&mut request, root, None, None, None).unwrap();
+/// The spec, project name and entries a start would read for the project at `root`, and the spec
+/// of a start of its task `show`.
+fn start_settings(root: &camino::Utf8Path) -> (String, Option<String>, Vec<String>, String) {
+    let spec = |entry: Option<&str>| {
+        let mut request = minimald_rpc::CreateSessionRequest::new(
+            String::new(),
+            paths::HostAbsPath::try_new(root.to_path_buf()).unwrap(),
+            boxes::NetworkMode::HostNet,
+            boxes::BoxPolicy::default(),
+        );
+        stamp_box_spec_as(&mut request, root, entry, None, None).unwrap();
+        (
+            request.spec.expect("the start stores a spec").to_string(),
+            request.config.project_name,
+        )
+    };
+    let (default_spec, project_name) = spec(None);
+    let (task_spec, _) = spec(Some("show"));
     let entries = crate::project_entries(root)
         .unwrap()
         .into_iter()
         .map(|entry| entry.name)
         .collect();
-    (
-        request.spec.expect("the start stores a spec").to_string(),
-        request.config.project_name,
-        entries,
-    )
+    (default_spec, project_name, entries, task_spec)
 }
 
 /// An edit of `minimal.toml` while a start runs changes no setting the start reads: each reader
@@ -34612,11 +34617,15 @@ async fn an_edit_during_a_start_mixes_no_settings() {
     let file = root.join(mfile::MFILE_NAME);
     std::fs::write(
         &file,
-        "[project]\nname = \"web\"\n\n[sessions.default]\nenv_vars = { EDITOR = \"hx\" }\n",
+        "[project]\nname = \"web\"\n\n[sessions.default]\nenv_vars = { EDITOR = \"hx\" }\n\n\
+         [args.who]\ntype = \"string\"\ndefault = \"first-who\"\n\n\
+         [tasks.show]\nexec = [\"echo\", \"%{who}\"]\n",
     )
     .unwrap();
     let edit = "[project]\nname = \"api\"\n\n[sessions.default]\nenv_vars = { EDITOR = \"vim\" }\n\n\
-                [sessions.other]\n";
+                [sessions.other]\n\n\
+                [args.who]\ntype = \"string\"\ndefault = \"second-who\"\n\n\
+                [tasks.show]\nexec = [\"echo\", \"%{who}\"]\n";
 
     let (first, during) = crate::with_one_project_reading(async {
         let first = start_settings(&root);
@@ -34629,12 +34638,14 @@ async fn an_edit_during_a_start_mixes_no_settings() {
     .unwrap();
     assert!(first.0.contains("hx"), "{}", first.0);
     assert_eq!(first.1.as_deref(), Some("web"));
+    assert!(first.3.contains("first-who"), "{}", first.3);
     assert_eq!(during, first, "the start read the edited file");
 
     let after = start_settings(&root);
     assert!(after.0.contains("vim"), "{}", after.0);
     assert_eq!(after.1.as_deref(), Some("api"));
-    assert_eq!(after.2, ["default", "other"]);
+    assert_eq!(after.2, ["default", "other", "show"]);
+    assert!(after.3.contains("second-who"), "{}", after.3);
 }
 
 /// An edit of a lifecycle hook in `minimal.toml` while a start runs changes no hook of the box

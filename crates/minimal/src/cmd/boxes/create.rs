@@ -6212,11 +6212,11 @@ fn entry_command(
     }
     // A task's strings can read its `packages` and the file's `[args]`,
     // so its command resolves from the whole task, as the run checked it.
-    let task = mfile::File::from_dir_recursive_quiet(dir.as_std_path())
+    let task = project_file_quiet(dir)
         .map_err(|refusal| ProjectFileInvalid {
             error: refusal.into_error(),
         })?
-        .task(name);
+        .and_then(|file| file.task(name));
     let declared = match task {
         Some(task) => task,
         // An entry with a terminal is no task. Only its action keys and
