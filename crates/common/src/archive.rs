@@ -509,21 +509,7 @@ impl ExtractSync {
             error = %err,
             "syncfs unsupported here; syncing each extracted name instead"
         );
-        // Every extracted name and every directory from it up to `dest_dir`, so the directory
-        // entries are durable too. A name already in the set has its ancestors in it as well.
-        let mut paths = std::collections::BTreeSet::new();
-        paths.insert(dest_dir.to_path_buf());
-        for path in &self.written {
-            for p in path.ancestors() {
-                if !p.starts_with(dest_dir) || !paths.insert(p.to_path_buf()) {
-                    break;
-                }
-            }
-        }
-        for p in &paths {
-            sync_by_path(p)?;
-        }
-        Ok(())
+        sync_each_name(dest_dir, &self.written)
     }
 
     #[cfg(target_os = "macos")]
@@ -538,6 +524,69 @@ impl ExtractSync {
     fn finish(self, _dest_dir: &Path) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// The Linux fallback when `syncfs` is unsupported: syncs every extracted name and every directory
+/// from it up to `dest_dir`, so the directory entries are durable too.
+///
+/// Extraction has already applied each directory's archive mode, and a directory listed after its
+/// contents may deny the owner search (`0o000`, `0o600`), so its contents can no longer be
+/// opened by path. Every directory on the walk is lent owner read and search first, parents before
+/// children so each change can resolve its path. Names are then synced deepest first, so a
+/// directory gets its own mode back only once everything beneath it is synced. On an error, the
+/// modes still lent are restored.
+#[cfg(target_os = "linux")]
+fn sync_each_name(dest_dir: &Path, written: &[PathBuf]) -> std::io::Result<()> {
+    // `Path` orders by component, so a directory sorts before everything beneath it. A name
+    // already in the set has its ancestors in it as well.
+    let mut paths = std::collections::BTreeSet::new();
+    paths.insert(dest_dir.to_path_buf());
+    for path in written {
+        for p in path.ancestors() {
+            if !p.starts_with(dest_dir) || !paths.insert(p.to_path_buf()) {
+                break;
+            }
+        }
+    }
+    let mut lent = Vec::new();
+    let result = lend_and_sync(&paths, &mut lent);
+    for (p, mode) in lent.into_iter().rev() {
+        if let Err(e) = std::fs::set_permissions(p, mode) {
+            tracing::warn!(path = %p.display(), error = %e, "could not restore directory mode");
+        }
+    }
+    result
+}
+
+/// Lends owner read and search to each directory in `paths` that lacks them, recording its mode in
+/// `lent`, then syncs `paths` in reverse order. A lent directory's mode is restored on its open
+/// descriptor before its sync and its entry removed from `lent`.
+#[cfg(target_os = "linux")]
+fn lend_and_sync<'a>(
+    paths: &'a std::collections::BTreeSet<PathBuf>,
+    lent: &mut Vec<(&'a Path, std::fs::Permissions)>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for p in paths {
+        let meta = std::fs::symlink_metadata(p)?;
+        let mode = meta.permissions().mode() & 0o7777;
+        if meta.is_dir() && mode & 0o500 != 0o500 {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode | 0o500))?;
+            lent.push((p.as_path(), std::fs::Permissions::from_mode(mode)));
+        }
+    }
+    for p in paths.iter().rev() {
+        match lent.last() {
+            Some((l, mode)) if *l == p.as_path() => {
+                let f = std::fs::File::open(p)?;
+                f.set_permissions(mode.clone())?;
+                lent.pop();
+                f.sync_all()?;
+            }
+            _ => sync_by_path(p)?,
+        }
+    }
+    Ok(())
 }
 
 /// Syncs the regular file or directory at `path` for the Linux per-file fallback; any other kind
@@ -1057,6 +1106,38 @@ mod tests {
             "file 0"
         );
         Ok(())
+    }
+
+    /// The per-name fallback reaches a file inside a directory whose mode, applied after the file
+    /// was written, denies the owner search, and leaves both modes as extraction set them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sync_each_name_reaches_files_under_unsearchable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = tempfile::tempdir().unwrap();
+        let dir = dest.path().join("a");
+        let file = dir.join("f");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = sync_each_name(dest.path(), &[file.clone(), dir.clone()]);
+
+        let dir_mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file_mode = std::fs::symlink_metadata(&file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        result.unwrap();
+        assert_eq!(dir_mode, 0o000);
+        assert_eq!(file_mode, 0o000);
     }
 
     /// An archive with no regular files (only directories) has nothing to flush per file and
