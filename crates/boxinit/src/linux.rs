@@ -113,11 +113,17 @@ impl std::fmt::Display for Unavailable {
     }
 }
 
-impl std::error::Error for Unavailable {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
+impl Unavailable {
+    /// The kernel's error for the step that failed.
+    #[must_use]
+    pub const fn error(&self) -> &std::io::Error {
+        &self.error
     }
 }
+
+/// No source: the message already ends with the kernel's error, and a report
+/// that prints the chain would say it twice. [`Unavailable::error`] gives it.
+impl std::error::Error for Unavailable {}
 
 /// The image, made once for the process and run once to see that this
 /// machine runs it. A machine that refuses to run a program held in memory
