@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::commands::{self, BoxKind, InBoxCommand, TaskRunArgs, TaskRunRequest};
 use crate::{AddDepMode, Context, Error};
 use futures::stream::StreamExt;
 use graph::{BuildSpecRef, Graph, SetupForPackages, Transitives, TransitivesDep};
@@ -301,9 +302,26 @@ impl EnvChannel<'_> {
         .ok();
     }
 
-    fn run_task(&mut self, stream: &mut UnixStream, _rootfs: &Path, task_name: &str, args: &str) {
+    /// Runs a task from the project for the in-box `min task run`, and ends
+    /// with an `exit:` line that carries its exit code, as every kind of box
+    /// does.
+    fn run_task(&mut self, stream: &mut UnixStream, request: TaskRunRequest) {
+        let task_name = request.task.as_str();
+        let relays = request.relays_exit();
+        // A relaying helper prints `err:` lines on stderr, and an older one
+        // prints only `msg:` lines.
+        let note_tag = if relays { "err" } else { "msg" };
+        let refuse = |stream: &mut UnixStream, e: &Error| {
+            commands::write_error_tagged(e, stream, note_tag);
+            commands::relay_refusal_exit(stream, relays, task_name, commands::refusal_exit_code(e));
+        };
+        let refuse_usage = |stream: &mut UnixStream, line: &str| {
+            writeln!(stream, "{line}").ok();
+            commands::relay_refusal_exit(stream, relays, task_name, commands::EXIT_USAGE);
+        };
+
         let mut build_ctx = match self.ctx.cloned_reinit() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return refuse(stream, &e),
             Ok(ctx) => ctx,
         };
 
@@ -313,84 +331,124 @@ impl EnvChannel<'_> {
         if let Some(task) = build_ctx.minimal_file().task(task_name)
             && task.action.as_echo().is_some()
         {
+            if relays && request.invalid_arg {
+                return refuse_usage(stream, &commands::invalid_arg_refusal(task_name));
+            }
             let parsed_args = if task.args.is_empty() {
                 None
             } else {
-                match task.args.parse(args) {
-                    Err(e) => {
-                        for line in format!("{}", e.render().ansi()).lines() {
-                            writeln!(stream, "msg:{}", line).ok();
+                match parse_run_args(&task.args, task_name, &request.args) {
+                    Err(lines) => {
+                        for line in lines {
+                            writeln!(stream, "{note_tag}:{line}").ok();
                         }
-                        writeln!(stream, "error: failed parsing arguments for task").ok();
-                        return;
+                        return refuse_usage(stream, "error: failed parsing arguments for task");
                     }
                     Ok(args) => Some(args),
                 }
             };
             match crate::interpolate_task_strings(&task, parsed_args.as_ref()) {
-                Err(e) => return EnvChannel::write_error(e, stream),
+                Err(e) => refuse(stream, &e),
                 // `msg:` framing matches how task stdout lines reach the client.
-                Ok(t) => writeln!(stream, "msg:{}", t.action.as_echo().unwrap_or_default()).ok(),
-            };
+                Ok(t) => {
+                    writeln!(stream, "msg:{}", t.action.as_echo().unwrap_or_default()).ok();
+                    commands::end_task_run(stream, relays, note_tag, task_name, Ok(true), None);
+                }
+            }
             return;
         }
 
         let graph = match build_ctx.graph_from_all_packages() {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return refuse(stream, &e),
             Ok(g) => g,
         };
         let task = match build_ctx.task(graph, task_name) {
-            Err(e) => return EnvChannel::write_error(e, stream),
+            Err(e) => return refuse(stream, &e),
             Ok(v) => v,
         };
         let (task, mut graph) = match task {
             None => {
-                writeln!(stream, "error: no such task '{}'", task_name).ok();
-                return;
+                writeln!(stream, "{}", commands::no_such_task(task_name)).ok();
+                return commands::relay_refusal_exit(
+                    stream,
+                    relays,
+                    task_name,
+                    commands::EXIT_NOT_FOUND,
+                );
             }
             Some((t, g)) => (t, g),
         };
         // The same `[patches]` gate `mip run <task>` applies, before the task's attachments reach
         // `make_env`. A nested `run` is another way to run a project task by name, so without
         // the gate it would get past the policy.
-        let task = match crate::gate_task_attachments(&build_ctx, task_name, task) {
-            Err(e) => return EnvChannel::write_error(e, stream),
+        let mut task = match crate::gate_task_attachments(&build_ctx, task_name, task) {
+            Err(e) => return refuse(stream, &e),
             Ok(gated) => {
                 if let Some(notice) = gated.ignored_notice(task_name) {
-                    writeln!(stream, "msg:{notice}").ok();
+                    writeln!(stream, "{note_tag}:{notice}").ok();
                 }
                 gated.task
             }
         };
+        // Checked once the task is found, so a missing task is refused as
+        // missing whatever its arguments hold.
+        if relays && request.invalid_arg {
+            return refuse_usage(stream, &commands::invalid_arg_refusal(task_name));
+        }
         let parsed_args = if !task.args.is_empty() {
-            Some(match task.args.parse(args) {
-                Err(e) => {
-                    for line in format!("{}", e.render().ansi()).lines() {
-                        writeln!(stream, "msg:{}", line).ok();
+            Some(match parse_run_args(&task.args, task_name, &request.args) {
+                Err(lines) => {
+                    for line in lines {
+                        writeln!(stream, "{note_tag}:{line}").ok();
                     }
-                    writeln!(stream, "error: failed parsing arguments for task").ok();
-                    return;
+                    return refuse_usage(stream, "error: failed parsing arguments for task");
                 }
                 Ok(args) => args,
             })
         } else {
             None
         };
+        // The caller's own values fill the task's `inherit` variables, as in
+        // every kind of box.
+        if relays
+            && let Err(name) =
+                commands::inherit_from_caller(&mut task.vars, &request.env, &request.invalid_env)
+        {
+            return refuse_usage(stream, &commands::inherit_refusal(task_name, &name));
+        }
+        let start_dir = if task.inherit_cwd {
+            let root = std::env::current_dir().ok();
+            match (root, request.cwd.as_deref()) {
+                (Some(root), Some(cwd)) => match start_dir_in_task_box(cwd, &root) {
+                    Ok(dir) => Some(dir),
+                    Err(notice) => {
+                        writeln!(stream, "{note_tag}:{notice}").ok();
+                        Some(root)
+                    }
+                },
+                (root, _) => root,
+            }
+        } else {
+            None
+        };
+        let forward_stdin = relays && request.stdin;
+        tracing::info!(
+            task = %task_name,
+            stdin_forwarded = forward_stdin,
+            "in-box task run starts",
+        );
+        let started: StartedStdin = std::sync::Arc::new(std::sync::Mutex::new(None));
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        let result: Result<(), Error> = rt.block_on(async {
+        let result: Result<bool, Error> = rt.block_on(async {
             let mut env = build_ctx
                 .make_env(
                     task_name,
                     &mut graph,
-                    if task.inherit_cwd {
-                        Some(std::env::current_dir().unwrap())
-                    } else {
-                        None
-                    },
+                    start_dir,
                     task.state_key.as_ref(),
                     Some(&task.attachment),
                     Some(&task.vars),
@@ -405,38 +463,108 @@ impl EnvChannel<'_> {
             let (interactive, invocations) =
                 env.task_invocations(&task, parsed_args.as_ref()).await?;
             if interactive {
-                return Err(Error::Other(anyhow::anyhow!(
-                    "cannot run interactive tasks from within an environment"
-                )));
+                refuse_usage(
+                    stream,
+                    "error: cannot run interactive tasks from within an environment",
+                );
+                return Ok(false);
             }
 
-            let (stdout_writer, stderr_writer) = StreamWriter::pair(stream);
-            env.run(invocations, Some(stdout_writer), Some(stderr_writer))
-                .await
+            let options = sandbox::RunOptions {
+                stdin: if forward_stdin {
+                    Some(forwarded_stdin_slot(stream, started.clone())?)
+                } else {
+                    None
+                },
+                ..sandbox::RunOptions::default()
+            };
+            let (mut stdout_writer, mut stderr_writer) =
+                StreamWriter::pair_tagged(stream, note_tag);
+            let ran = env
+                .run_with_options(
+                    invocations,
+                    Some(&mut stdout_writer),
+                    Some(&mut stderr_writer),
+                    options,
+                )
+                .await;
+            stdout_writer.finish_line();
+            stderr_writer.finish_line();
+            ran.map(|()| true)
         });
 
-        if let Err(e) = result {
-            EnvChannel::write_error(e, stream)
+        let mut forwarded = match started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            Some(Ok(stdin)) => {
+                // The task ended, so a read of the forwarded stdin that
+                // fails now does not fail the run.
+                stdin.task_ended();
+                Some(stdin)
+            }
+            Some(Err(e)) => {
+                let result = Err(commands::forwarded_stdin_error(&e));
+                return commands::end_task_run(stream, relays, note_tag, task_name, result, None);
+            }
+            None => None,
+        };
+        commands::end_task_run(
+            stream,
+            relays,
+            note_tag,
+            task_name,
+            result,
+            forwarded.as_mut(),
+        );
+        if let Some(forwarded) = forwarded {
+            forwarded.finish(commands::FORWARDED_STDIN_CLOSE_WAIT);
         }
     }
 }
 
 impl sandbox::Channel for EnvChannel<'_> {
     fn handle(&mut self, stream: &mut UnixStream, line: &str, rootfs: &Path) {
+        self.handle_raw(stream, line, None, rootfs);
+    }
+
+    fn handle_lossy(&mut self, stream: &mut UnixStream, line: &str, raw: &[u8], rootfs: &Path) {
+        self.handle_raw(stream, line, Some(raw), rootfs);
+    }
+}
+
+impl EnvChannel<'_> {
+    /// Answers one request line. `raw` is the line as the box sent it, when
+    /// `line` is its lossy decode.
+    fn handle_raw(
+        &mut self,
+        stream: &mut UnixStream,
+        line: &str,
+        raw: Option<&[u8]>,
+        rootfs: &Path,
+    ) {
         // handle, eg: echo 'add-ephemeral%mermaid-ascii' | socat -,ignoreeof UNIX-CONNECT:/run/minenv_sock
 
-        let add_dep = match line.split_once("%") {
-            Some(("add-session", pkgs)) => match self.parse_pkgs_line(pkgs) {
+        let (command, data) = match commands::parse(line, BoxKind::Task) {
+            Ok(request) => request,
+            Err(refusal) => {
+                writeln!(stream, "{refusal}").ok();
+                return;
+            }
+        };
+        let add_dep = match command {
+            InBoxCommand::AddSession => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     writeln!(stream, "error: no such package '{}'", n).ok();
                     None
                 }
                 Ok(pkgs) => {
                     self.install(&pkgs, stream, rootfs);
-                    None
+                    Some((AddDepMode::SessionPackages, pkgs))
                 }
             },
-            Some(("add-build", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddBuild => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     writeln!(stream, "error: no such package '{}'", n).ok();
                     None
@@ -446,7 +574,7 @@ impl sandbox::Channel for EnvChannel<'_> {
                     Some((AddDepMode::BuildPackages, pkgs))
                 }
             },
-            Some(("add-runtime", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddRuntime => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     writeln!(stream, "error: no such package '{}'", n).ok();
                     None
@@ -456,7 +584,7 @@ impl sandbox::Channel for EnvChannel<'_> {
                     Some((AddDepMode::RuntimePackages, pkgs))
                 }
             },
-            Some(("add-task", pkgs)) => match self.parse_pkgs_line(pkgs) {
+            InBoxCommand::AddTask => match self.parse_pkgs_line(data) {
                 Err(n) => {
                     writeln!(stream, "error: no such package '{}'", n).ok();
                     None
@@ -471,9 +599,9 @@ impl sandbox::Channel for EnvChannel<'_> {
                     ))
                 }
             },
-            Some(("search", term)) => {
+            InBoxCommand::Search => {
                 self.graph
-                    .fuzzy_name_search(term, 8)
+                    .fuzzy_name_search(data, 8)
                     .iter()
                     .for_each(|(bsr, m)| {
                         let b = self.graph.get(bsr).unwrap();
@@ -498,27 +626,30 @@ impl sandbox::Channel for EnvChannel<'_> {
                     });
                 None
             }
-            Some(("check", args)) => {
-                self.run_check(stream, rootfs, args);
+            InBoxCommand::Check => {
+                self.run_check(stream, rootfs, data);
 
                 None
             }
-            Some(("patched-pkg", name)) => {
-                self.run_patched_pkg(stream, rootfs, name);
+            InBoxCommand::PatchedPkg => {
+                self.run_patched_pkg(stream, rootfs, data);
 
                 None
             }
-            Some(("run", args)) => {
-                let (name, rest) = match args.split_once(" ") {
-                    Some(v) => v,
-                    None => (args, ""),
-                };
-                self.run_task(stream, rootfs, name, rest);
-
+            InBoxCommand::Run => {
+                let mut request = TaskRunRequest::parse(data);
+                if let Some(data) = raw.and_then(|raw| raw.splitn(2, |b| *b == b'%').nth(1)) {
+                    request.mark_invalid_bytes(data);
+                }
+                self.run_task(stream, request);
                 None
             }
-            _ => {
-                writeln!(stream, "error: unhandled input '{}'", line).ok();
+            InBoxCommand::AddTransient
+            | InBoxCommand::Build
+            | InBoxCommand::Materialize
+            | InBoxCommand::NetExpose
+            | InBoxCommand::NetExposePublic => {
+                writeln!(stream, "{}", commands::unknown_command(line, BoxKind::Task)).ok();
                 None
             }
         };
@@ -1145,6 +1276,32 @@ pub(crate) fn parent_dir_attachment_refusal(declared: &str, by: &str) -> String 
     )
 }
 
+/// The directory a nested task with `inherit_cwd` starts in, when the caller
+/// ran it from `cwd`. Paths in a task box are the host's own, and the start
+/// directory is bound read-write into the nested sandbox. So `cwd` is accepted
+/// only when it resolves to a directory under `root`, the directory this box
+/// runs in. A symlink the box made can point out of `root`, so both paths are
+/// resolved before the check.
+///
+/// # Errors
+///
+/// Returns the notice to print when `cwd` is not a directory under `root`.
+/// The task then starts in `root`.
+fn start_dir_in_task_box(cwd: &str, root: &Path) -> Result<PathBuf, String> {
+    let notice = || {
+        format!(
+            "{} is not a directory under {}, so the task runs in {}.",
+            printable(cwd),
+            printable(&root.to_string_lossy()),
+            printable(&root.to_string_lossy()),
+        )
+    };
+    match (root.canonicalize(), Path::new(cwd).canonicalize()) {
+        (Ok(root_dir), Ok(dir)) if dir.starts_with(&root_dir) && dir.is_dir() => Ok(dir),
+        _ => Err(notice()),
+    }
+}
+
 /// `text` with each control character escaped (`\n`, `\u{1b}`), so a link
 /// target the box chose cannot move the cursor or fake a line in the error.
 fn printable(text: &str) -> std::borrow::Cow<'_, str> {
@@ -1660,7 +1817,10 @@ fn install_min_helpers(rootfs: PathBuf) -> Result<(), std::io::Error> {
     let usr_bin = rootfs.join("usr").join("bin");
     std::fs::create_dir_all(&usr_bin)?;
 
-    std::fs::write(usr_bin.join("min"), MIN_SCRIPT)?;
+    std::fs::write(
+        usr_bin.join("min"),
+        commands::helper_for_release(MIN_SCRIPT, mfile::legacy::this_release()),
+    )?;
     std::fs::set_permissions(
         rootfs.join("usr").join("bin").join("min"),
         Permissions::from_mode(0o0755),
@@ -1672,36 +1832,109 @@ fn install_min_helpers(rootfs: PathBuf) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-const MIN_SCRIPT: &str = include_str!("min_helper.sh");
+const MIN_SCRIPT: &str = commands::TASK_BOX_HELPER;
+
+/// Where the stdin slot of a run leaves the forwarded stdin it started, or
+/// the error that stopped it.
+type StartedStdin =
+    std::sync::Arc<std::sync::Mutex<Option<std::io::Result<commands::ForwardedStdin>>>>;
+
+/// The stdin slot of a run whose helper forwards its stdin. The slot gets
+/// the first invocation's stdin pipe, starts the copy of the forwarded stdin
+/// to it, and sends the helper `stdin:`. The helper sends its stdin only
+/// after this line, so the request line the channel read is all it read.
+fn forwarded_stdin_slot(
+    stream: &UnixStream,
+    started: StartedStdin,
+) -> Result<sandbox::StdinSlot, Error> {
+    let connection = stream
+        .try_clone()
+        .map_err(|e| Error::IO("creating writers", Default::default(), e))?;
+    Ok(Box::new(move |pipe: std::fs::File| {
+        let result = commands::ForwardedStdin::start(&connection, pipe);
+        let failure = result.as_ref().err().map(ToString::to_string);
+        if result.is_ok() {
+            // The sandbox reads no output of the task before the slot
+            // returns, so no output line comes before this one.
+            writeln!(&connection, "stdin:").ok();
+        }
+        *started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        match failure {
+            Some(e) => Err(std::io::Error::other(e)),
+            None => Ok(()),
+        }
+    }))
+}
+
+/// Parses a `run` request's arguments against the arguments a task declares.
+/// An error comes back as the lines of its report.
+fn parse_run_args(
+    declared: &args::ArgsSpec,
+    task_name: &str,
+    args: &TaskRunArgs,
+) -> Result<args::ArgsSet, Vec<String>> {
+    match args {
+        TaskRunArgs::Line(line) => declared.parse(line),
+        TaskRunArgs::Argv(argv) => {
+            declared.parse_argv_named(&format!("min task run {task_name}"), argv.iter())
+        }
+    }
+    .map_err(|e| {
+        format!("{}", e.render().ansi())
+            .lines()
+            .map(str::to_string)
+            .collect()
+    })
+}
 
 /// An [`tokio::io::AsyncWrite`] implementation that writes complete lines
-/// as `msg:` prefixed messages to a [`UnixStream`].
+/// as `<tag>:` prefixed messages to a [`UnixStream`].
 ///
 /// A pair shares one stream behind a mutex, so stdout and stderr lines do not interleave.
 struct StreamWriter {
     stream: std::sync::Arc<std::sync::Mutex<UnixStream>>,
     buf: Vec<u8>,
+    tag: &'static str,
 }
 
 impl StreamWriter {
+    /// A stdout and a stderr writer that both send `msg:` lines.
     fn pair(stream: &UnixStream) -> (Self, Self) {
+        Self::pair_tagged(stream, "msg")
+    }
+
+    /// A stdout writer that sends `msg:` lines, and a stderr writer that
+    /// sends `<err_tag>:` lines.
+    fn pair_tagged(stream: &UnixStream, err_tag: &'static str) -> (Self, Self) {
         let shared = std::sync::Arc::new(std::sync::Mutex::new(stream.try_clone().unwrap()));
         (
             Self {
                 stream: shared.clone(),
                 buf: Vec::new(),
+                tag: "msg",
             },
             Self {
                 stream: shared,
                 buf: Vec::new(),
+                tag: err_tag,
             },
         )
+    }
+
+    /// Sends the text after the last newline as a line of its own.
+    fn finish_line(&mut self) {
+        if !self.buf.is_empty() {
+            self.buf.push(b'\n');
+            self.emit_lines();
+        }
     }
 
     fn emit_lines(&mut self) {
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&self.buf[..pos]);
-            writeln!(self.stream.lock().unwrap(), "msg:{}", line).ok();
+            writeln!(self.stream.lock().unwrap(), "{}:{}", self.tag, line).ok();
             self.buf.drain(..=pos);
         }
     }
@@ -1740,6 +1973,37 @@ mod tests {
     use sandbox::Channel;
     use std::io::{BufRead, BufReader};
     use tempfile::tempdir;
+
+    #[test]
+    fn a_task_box_run_starts_only_under_its_own_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("project");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let canon = |p: &Path| p.canonicalize().unwrap();
+
+        assert_eq!(
+            start_dir_in_task_box(sub.to_str().unwrap(), &root),
+            Ok(canon(&sub))
+        );
+        assert_eq!(
+            start_dir_in_task_box(root.to_str().unwrap(), &root),
+            Ok(canon(&root))
+        );
+        for refused in [
+            outside.clone(),
+            root.join("link"),
+            sub.join("../../outside"),
+            root.join("missing"),
+            PathBuf::from("/"),
+        ] {
+            let notice = start_dir_in_task_box(refused.to_str().unwrap(), &root).unwrap_err();
+            assert!(notice.contains("so the task runs in"), "{notice}");
+        }
+    }
 
     /// The daemon's ambient home is `/` in the guest, where `~/.claude.json` would land on a
     /// read-only rootfs. A session home expands, and `/` is still refused.
@@ -2763,6 +3027,35 @@ mod tests {
         (state, ctx, graph)
     }
 
+    /// A context whose project file is a copy in a temporary directory, for a
+    /// request that records packages in it.
+    fn setup_writable_ctx_and_graph() -> (TempDir, TempDir, Context, Graph) {
+        let state = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let manifest_dir =
+            std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).to_path_buf();
+        std::fs::write(
+            project.path().join("minimal.toml"),
+            format!(
+                "[upstream]\ndir = \"{}\"\n",
+                manifest_dir.join("testdata").join("fakepkgs").display()
+            ),
+        )
+        .unwrap();
+        let config = ConfigBuilder::new()
+            .with_state_dir(state.path().to_path_buf())
+            .with_repo_dir(project.path().to_path_buf())
+            .with_stdlib_dir(manifest_dir.join("../stdlib/minimal-ncl"))
+            .with_no_fetch(true)
+            .build()
+            .unwrap();
+
+        let mut ctx = Context::new(config).unwrap();
+        let mut graph = ctx.graph_from_all_packages().unwrap();
+        graph.top_levels = vec![];
+        (state, project, ctx, graph)
+    }
+
     fn read_lines(stream: &std::os::unix::net::UnixStream) -> Vec<String> {
         stream
             .set_nonblocking(true)
@@ -2861,6 +3154,54 @@ mod tests {
         );
     }
 
+    /// A `run` request in the argv form ends with an `exit:` line, as the
+    /// session box's channel sends it: 4 for a task the project does not
+    /// declare.
+    #[test]
+    fn env_channel_run_of_a_missing_task_ends_with_its_exit_code() {
+        let (state_dir, mut ctx) = setup_patchrepo_ctx(test_gate(DENIED, ""));
+        let mut graph = ctx.graph_from_all_packages().unwrap();
+        graph.top_levels = vec![];
+        let mut chan = EnvChannel {
+            graph: &mut graph,
+            ctx: &mut ctx,
+            task_name: "outer".to_string(),
+            state_dir: state_dir.path().to_path_buf(),
+            has_packages: HashSet::new(),
+            ot: None,
+            daemon_id: None,
+        };
+
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let rootfs = tempdir().unwrap();
+        chan.handle(&mut ours, "run%/tmp\u{1e}no-such\u{1e}", rootfs.path());
+        drop(ours);
+
+        assert_eq!(
+            read_lines(&theirs),
+            [
+                commands::no_such_task("no-such"),
+                format!("exit:{}", commands::EXIT_NOT_FOUND)
+            ]
+        );
+
+        // An argument that is not valid UTF-8 does not change the refusal
+        // of a missing task, as in a session box.
+        let raw = b"run%/tmp\x1eno-such\x1fbad\xff\x1e";
+        let line = String::from_utf8_lossy(raw).into_owned();
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        chan.handle_raw(&mut ours, &line, Some(raw), rootfs.path());
+        drop(ours);
+
+        assert_eq!(
+            read_lines(&theirs),
+            [
+                commands::no_such_task("no-such"),
+                format!("exit:{}", commands::EXIT_NOT_FOUND)
+            ]
+        );
+    }
+
     #[test]
     fn the_task_attachment_gate_follows_the_context_policy() {
         for (policy, refused) in [
@@ -2918,7 +3259,7 @@ mod tests {
         let lines = read_lines(&theirs);
         assert_eq!(lines.len(), 1);
         assert!(
-            lines[0].contains("error: unhandled input 'garbage-input'"),
+            lines[0].starts_with("error: this box has no min command for 'garbage-input'."),
             "unexpected output: {:?}",
             lines
         );
@@ -2980,7 +3321,7 @@ mod tests {
 
     #[test]
     fn env_channel_add_session() {
-        let (state_dir, mut ctx, mut graph) = setup_ctx_and_graph();
+        let (state_dir, project, mut ctx, mut graph) = setup_writable_ctx_and_graph();
         let rootfs = ctx.daemon.cache.temp_dir().unwrap();
         let mut chan = EnvChannel {
             graph: &mut graph,
@@ -3010,6 +3351,92 @@ mod tests {
             HashSet::from_iter([*chan.graph.by_name("uroot").unwrap()])
         );
         assert!(std::fs::exists(rootfs.path().join("bin")).unwrap());
+        let recorded = std::fs::read_to_string(project.path().join("minimal.toml")).unwrap();
+        assert!(
+            recorded.contains("[defaults.session]\npackages = [\"uroot\"]"),
+            "{recorded}"
+        );
+    }
+
+    #[test]
+    fn task_box_serves_every_listed_command() {
+        let (state_dir, _project, mut ctx, mut graph) = setup_writable_ctx_and_graph();
+        let mut chan = EnvChannel {
+            graph: &mut graph,
+            ctx: &mut ctx,
+            task_name: "test-task".to_string(),
+            state_dir: state_dir.path().to_path_buf(),
+            has_packages: HashSet::new(),
+            ot: None,
+            daemon_id: None,
+        };
+        let rootfs = tempdir().unwrap();
+
+        let mut served = 0;
+        for method in commands::methods(BoxKind::Task) {
+            let line = format!("{method}%");
+            let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            chan.handle(&mut ours, &line, rootfs.path());
+            drop(ours);
+            let reply = read_lines(&theirs);
+            assert!(
+                !reply.iter().any(|l| l.contains("has no min command")),
+                "the task box refused '{line}', which the list offers it: {reply:?}"
+            );
+            served += 1;
+        }
+        assert!(served > 0);
+
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        chan.handle(&mut ours, "net-expose%8080", rootfs.path());
+        drop(ours);
+        assert_eq!(
+            read_lines(&theirs),
+            [commands::unknown_command("net-expose%8080", BoxKind::Task)]
+        );
+    }
+
+    /// From release 0.9.0 the task box's `min add --session` prints the `min add --box` command
+    /// to run, exits 2, and sends no request, as the session box's helper does.
+    #[cfg(unix)]
+    #[test]
+    fn task_box_refuses_add_session_from_0_9() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempdir().unwrap();
+        let helper = tmp.path().join("min_helper.sh");
+        std::fs::write(&helper, commands::helper_for_release(MIN_SCRIPT, "0.9.0")).unwrap();
+        let sent = tmp.path().join("sent");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let socat = bin.join("socat");
+        std::fs::write(
+            &socat,
+            format!("#!/bin/sh\ncat > '{}'\nprintf 'done:\\n'\n", sent.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let out = std::process::Command::new("bash")
+            .arg(&helper)
+            .args(["add", "--session", "jq", "ripgrep"])
+            .env("PATH", &path)
+            .output();
+        let Ok(out) = out else {
+            eprintln!("no bash to run the min helper with — skipping");
+            return;
+        };
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "min add --session is now --box. Run min add --box jq ripgrep\n"
+        );
+        assert!(!sent.exists(), "the helper sent a request");
     }
 
     /// A `set_env:` variable name began as package metadata. Bash evaluates the name of a
@@ -3367,9 +3794,9 @@ mod tests {
         }
     }
 
-    /// A nested `min task run` whose connection fails says so and exits
-    /// non-zero. The daemon sends no end line for a run, so socat's own
-    /// status is the only sign. A run that ends well prints nothing extra.
+    /// A nested `min task run` whose connection fails before the `exit:`
+    /// line says so and exits 125, as in a session box. A run that ends with
+    /// its `exit:` line prints nothing extra.
     #[test]
     fn min_helper_run_reports_a_failed_connection() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3389,12 +3816,12 @@ mod tests {
         for (stand_in, want_code, want_stdout, want_stderr) in [
             (
                 "#!/bin/sh\necho 'socat[1] E connect(5, AF=1 \"/run/minenv_sock\", 18): No such file or directory' >&2\nexit 1\n",
-                1,
+                125,
                 "",
-                "No such file or directory",
+                "error: the connection closed before the task reported its exit status",
             ),
             (
-                "#!/bin/sh\nIFS= read -r line\necho 'msg:task output'\n",
+                "#!/bin/sh\nIFS= read -r line\necho 'msg:task output'\necho 'exit:0'\n",
                 0,
                 "task output\n",
                 "",

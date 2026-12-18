@@ -226,7 +226,7 @@ impl DiskBox {
         sub_path!(self.root_path(), "spec.json")
     }
 
-    /// Writes the box's spec beside its record, atomically (tmp + rename). The bytes are stored as
+    /// Writes the box's spec beside its record, atomically (staging file + rename). The bytes are stored as
     /// given.
     ///
     /// # Errors
@@ -238,33 +238,9 @@ impl DiskBox {
         create_owner_only_dir_all(dir)?;
         let dest = self.spec_path();
         let dest = dest.as_utf8_path();
-        let tmp = dir.join("spec.json.tmp");
         // The spec holds every env_vars value as written, so it is owner-only whatever the umask,
         // as the record files are.
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        // A temporary file left by a crash keeps its old mode on open, so
-        // set the mode on the handle too.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::io::Write::write_all(&mut file, spec)?;
-        file.sync_all()?;
-        drop(file);
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp.as_std_path(), dest.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp, dest)?;
-
+        paths::replace::replace_file(dest.as_std_path(), spec, 0o600)?;
         Ok(())
     }
 
@@ -536,11 +512,13 @@ fn allocated_bytes_under(root: &std::path::Path) -> Result<u64, std::io::Error> 
     let device = std::fs::symlink_metadata(root).map(|meta| file_id(&meta).0)?;
     // The walk does not descend into a mount from another device, but it
     // still yields the mount point, whose metadata is the mounted root's.
-    let walk = walkdir::WalkDir::new(root)
+    let walk = common::walk::new(root)
         .follow_links(false)
         .same_file_system(true);
     for entry in walk {
-        let meta = entry?.metadata()?;
+        let entry = entry.map_err(common::walk::io_error)?;
+        let meta = std::fs::symlink_metadata(entry.path())
+            .map_err(|err| common::walk::metadata_error(entry.path(), err))?;
         if file_id(&meta).0 != device {
             continue;
         }
@@ -1754,18 +1732,8 @@ impl DiskLoader {
     fn flush_index(&self) -> Result<(), std::io::Error> {
         let sessions_dir = self.minimal_dir.as_utf8_path().join("sessions");
         let index_file = sessions_dir.join("index.json");
-        let tmp_file = sessions_dir.join("index.json.tmp");
-
-        let file = std::fs::File::create(&tmp_file)?;
-        serde_json_lenient::to_writer(&file, &self.index)?;
-        file.sync_all()?;
-        drop(file);
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp_file.as_std_path(), index_file.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp_file, &index_file)?;
-
+        let json = serde_json_lenient::to_vec(&self.index)?;
+        paths::replace::replace_file(index_file.as_std_path(), &json, 0o600)?;
         Ok(())
     }
 
@@ -1775,18 +1743,8 @@ impl DiskLoader {
         let session_dir = self.minimal_dir.as_utf8_path().join("sessions").join(short);
         create_owner_only_dir_all(&session_dir)?;
         let record_file = session_dir.join("record.json");
-        let tmp_file = session_dir.join("record.json.tmp");
-
-        let file = std::fs::File::create(&tmp_file)?;
-        serde_json_lenient::to_writer(&file, &record)?;
-        file.sync_all()?;
-        drop(file);
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp_file.as_std_path(), record_file.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp_file, &record_file)?;
-
+        let json = serde_json_lenient::to_vec(&record)?;
+        paths::replace::replace_file(record_file.as_std_path(), &json, 0o600)?;
         Ok(())
     }
 
@@ -2294,18 +2252,10 @@ impl Loader for DiskLoader {
             .join(&short);
         create_owner_only_dir_all(&session_dir)?;
         let dest = session_dir.join("composition.json");
-        let tmp = session_dir.join("composition.json.tmp");
-
         let wire = crate::wire::request::WireComposition::from(composition);
         let json = serde_json_lenient::to_vec_pretty(&wire)
             .map_err(|e| std::io::Error::other(format!("serializing composition snapshot: {e}")))?;
-        std::fs::write(&tmp, &json)?;
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp.as_std_path(), dest.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp, dest)?;
-
+        paths::replace::replace_file(dest.as_std_path(), &json, 0o600)?;
         Ok(())
     }
 
@@ -2333,15 +2283,7 @@ impl Loader for DiskLoader {
             .join(&short);
         create_owner_only_dir_all(&session_dir)?;
         let dest = session_dir.join("delta-baseline.json");
-        let tmp = session_dir.join("delta-baseline.json.tmp");
-
-        std::fs::write(&tmp, payload)?;
-
-        #[cfg(target_os = "linux")]
-        common::renameat2::renameat2_cwd(tmp.as_std_path(), dest.as_std_path(), 0)?;
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(&tmp, dest)?;
-
+        paths::replace::replace_file(dest.as_std_path(), payload, 0o600)?;
         Ok(())
     }
 }
@@ -2591,15 +2533,60 @@ mod tests {
             let key = loader.create(sample_record()).unwrap();
             let object = loader.get(&key).unwrap();
             object.store_spec(br#"{"box":{"type":"session"}}"#).unwrap();
-            // A rewrite over a wide temporary file left by a crash is
-            // owner-only too.
-            let tmp_spec = object.root_path().as_utf8_path().join("spec.json.tmp");
-            std::fs::write(&tmp_spec, b"{}").unwrap();
-            std::fs::set_permissions(&tmp_spec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            // A rewrite over a wide spec file is owner-only too.
+            std::fs::set_permissions(
+                object.spec_path().as_utf8_path(),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
             object.store_spec(br#"{"box":{"type":"task"}}"#).unwrap();
             object.spec_path()
         });
         assert_eq!(mode_of(spec_path.as_utf8_path().as_std_path()), 0o600);
+    }
+
+    /// A saved record is the whole new record, and a save that fails leaves the whole old one.
+    #[cfg(unix)]
+    #[test]
+    fn box_record_is_whole_or_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new().unwrap();
+        let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+        let key = loader.create(sample_record()).unwrap();
+        let box_dir = loader.get(&key).unwrap().root_path();
+        let box_dir = box_dir.as_utf8_path().as_std_path();
+        let record_file = box_dir.join("record.json");
+        let read = || -> Record {
+            serde_json_lenient::from_slice(&std::fs::read(&record_file).unwrap()).unwrap()
+        };
+
+        let mut renamed = loader.get(&key).unwrap().record().clone();
+        renamed.name = Some("renamed".to_string());
+        loader.save(&key, &renamed).unwrap();
+        assert_eq!(read(), renamed);
+        assert_eq!(mode_of(&record_file), 0o600);
+        let names: Vec<_> = std::fs::read_dir(box_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["record.json"], "no staging file stays");
+
+        // A directory the daemon cannot write to refuses the save. Root writes
+        // there anyway, so the refusal is checked only where the probe fails.
+        std::fs::set_permissions(box_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let writable = std::fs::write(box_dir.join("probe"), b"").is_ok();
+        let mut again = renamed.clone();
+        again.name = Some("again".to_string());
+        let saved = loader.save(&key, &again);
+        std::fs::set_permissions(box_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !writable {
+            let err = saved.unwrap_err();
+            assert!(
+                err.to_string().contains(record_file.to_str().unwrap()),
+                "the error names the record: {err}"
+            );
+            assert_eq!(read(), renamed);
+        }
     }
 
     /// Under a permissive umask the sessions directory and each box directory are created
@@ -2697,6 +2684,53 @@ mod tests {
         loader.delete(&key).unwrap();
         assert!(!record_dir.join(LOG_FILE).exists());
         assert_eq!(BoxDir::find(&root, &key.session_id).unwrap(), None);
+    }
+
+    /// The walk of a box's tree does not follow a link: a link to a large
+    /// file outside the box counts its own blocks, not the file's. A tree
+    /// that cannot be read is an error that names the directory, of the
+    /// failure's kind. The unreadable half is skipped when the process reads
+    /// it anyway (it runs as root).
+    #[cfg(unix)]
+    #[test]
+    fn box_dir_disk_follows_no_link_and_names_an_unreadable_directory() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let tmp = TempDir::new().unwrap();
+        let root = loader_dir(&tmp);
+        let mut loader = DiskLoader::new(root.clone()).unwrap();
+        let key = loader.create(sample_record()).unwrap();
+        let object = loader.get(&key).unwrap();
+        let dir = object.dir();
+        let tree = object.workspace_path();
+        let tree = tree.as_utf8_path().as_std_path();
+        std::fs::create_dir_all(tree).unwrap();
+        let before = dir.disk_bytes().unwrap();
+
+        let outside = tmp.path().join("outside.bin");
+        std::fs::write(&outside, vec![7u8; 256 * 1024]).unwrap();
+        let link = tree.join("link.bin");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let link_bytes = std::fs::symlink_metadata(&link).unwrap().blocks() * 512;
+        assert_eq!(dir.disk_bytes().unwrap(), before + link_bytes);
+        std::fs::remove_file(&link).unwrap();
+
+        let locked = tree.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let measured = dir.disk_bytes();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            return;
+        }
+        let err = measured.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        let text = err.to_string();
+        assert!(
+            text.starts_with(&format!("IO error for operation on {}: ", locked.display())),
+            "{text}"
+        );
     }
 
     #[cfg(unix)]
