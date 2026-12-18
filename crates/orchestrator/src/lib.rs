@@ -338,7 +338,8 @@ impl DeliverableKind {
 
 /// The span a deliverable's task runs in, so its downloads, materializes and sandbox spans nest
 /// under it. A subset is named by the package it is cut from. `full_build` is recorded for builds
-/// only (false: a cycle-breaker build).
+/// only (false: a cycle-breaker build). A local build records `slot_wait_ms`, its wait for a
+/// build slot, once it has one.
 fn deliverable_span(
     parent: &tracing::Span,
     kind: DeliverableKind,
@@ -356,6 +357,7 @@ fn deliverable_span(
         target = build.map_or("", |b| b.target.as_ref()),
         kind = kind.as_str(),
         full_build = tracing::field::Empty,
+        slot_wait_ms = tracing::field::Empty,
     );
     if let Some(full) = full_build {
         span.record("full_build", full);
