@@ -3817,7 +3817,7 @@ mod tests {
         assert_eq!(kept.dir.keys().collect::<Vec<_>>(), [&a]);
         assert_eq!(kept.dir[&a], ReadWrite);
         assert!(kept.file.is_empty());
-        assert_eq!(ignored, [b.clone()]);
+        assert_eq!(ignored.as_slice(), std::slice::from_ref(&b));
         assert_eq!(
             after, before,
             "a one-time choice is not in the policy returned"
@@ -3913,7 +3913,7 @@ mod tests {
         })
         .expect("an ignored outer entry is not mounted");
         assert!(kept.dir.contains_key(&cache), "{kept:?}");
-        assert_eq!(ignored, [work.clone()]);
+        assert_eq!(ignored.as_slice(), std::slice::from_ref(&work));
     }
 
     #[test]
