@@ -1177,8 +1177,12 @@ fn a_signal_ends_a_program_under_an_init_and_the_report_names_it() {
             return;
         };
         let (exit, said) = run_to_its_end(&mut first);
-        assert_eq!(exit.code(), Some(7), "{word} with no init: {exit:?}");
-        assert_eq!(said, Some(FirstExit::Code(7)), "{word} with no init");
+        // A shell given a command may catch INT itself and exit on it (dash
+        // does), so only the other two say what the kernel did.
+        if signal != libc::SIGINT {
+            assert_eq!(exit.code(), Some(7), "{word} with no init: {exit:?}");
+            assert_eq!(said, Some(FirstExit::Code(7)), "{word} with no init");
+        }
 
         let report = reports.join(word);
         let spec = shell_spec(&script)
