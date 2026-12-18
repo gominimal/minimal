@@ -66,6 +66,8 @@ tracing.workspace = true
 tracing-appender.workspace = true
 mlog.workspace = true
 tracing-subscriber.workspace = true
+# The shared network decision kernel, asked beside the relay's own verdict.
+netcore.workspace = true
 
 # WireGuard mesh peer (Unit 4, R4.1/R4.7): compiled only under `networking-wg`.
 base64 = { workspace = true, optional = true }
