@@ -2405,7 +2405,13 @@ pub struct GlobalArgs {
     )]
     pub config_dir: Option<PathBuf>,
     /// One of: local, local-minvmd
-    #[arg(long, global = true, value_name = "NAME", hide_possible_values = true)]
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        hide_possible_values = true,
+        value_parser = provider_value_parser()
+    )]
     pub provider: Option<Provider>,
     /// Use this named minvmd VM
     #[arg(long, global = true, value_name = "NAME")]
@@ -2652,7 +2658,8 @@ pub enum Provider {
     /// /dev/kvm opens).
     LocalMinvmd,
     /// The old name of `local`.
-    // Read as `local`, with a hint on stderr after the command ends.
+    // Read as `local` with a hint on stderr after the command ends. From 0.9.0 the `--provider`
+    // parser refuses it.
     #[value(hide = true)]
     LocalMinimald,
 }
@@ -2690,24 +2697,12 @@ macro_rules! network_help {
 
 pub(crate) const NETWORK_HELP: &str = network_help!();
 
-pub(crate) const NETWORK_LONG_HELP: &str = concat!(
-    network_help!(),
-    ".\n\n",
-    "The hyphenated spellings `no-net`, `host-net`, and `own-ip` are still accepted, but each \
-     prints a one-line hint naming the current spelling."
-);
+pub(crate) const NETWORK_LONG_HELP: &str = concat!(network_help!(), ".");
 
 /// A literal so that the long helps can open with it with `concat!`.
 macro_rules! box_network_help {
     () => {
         "Choose the box's network: none, host_ip or own_ip"
-    };
-}
-
-macro_rules! network_spellings_help {
-    () => {
-        "min still accepts the old spellings no-net, host-net and own-ip. Each one prints a \
-         one-line hint with the new spelling."
     };
 }
 
@@ -2723,8 +2718,7 @@ pub(crate) const BOX_NETWORK_LONG_HELP: &str = concat!(
     "The flag replaces the network.mode of the entry. Without the flag, the box takes the \
      network.mode that minimal.toml declares for the entry, else host_ip.\n\n",
     "On a host that runs boxes in a VM, min task run and min box run take own_ip only with \
-     --name or the entry's [box] name.\n\n",
-    network_spellings_help!()
+     --name or the entry's [box] name."
 );
 
 /// The parser of `--allow-service`: a name the Service Library holds.
@@ -2754,19 +2748,45 @@ pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
     )
 }
 
-/// Parses the `--network <none|host_ip|own_ip>` value. The hyphenated spellings `no-net`,
-/// `host-net` and `own-ip` still parse to the same modes, each printing a one-line hint naming
-/// the current spelling.
+/// The parser of `--provider`. It keeps the names that `Provider` offers, and from the refusing
+/// release on it refuses `local-minimald` as a usage error that names `local`, whatever command
+/// follows the flag.
+pub(crate) fn provider_value_parser() -> impl clap::builder::TypedValueParser<Value = Provider> {
+    provider_value_parser_at(mfile::legacy::this_release())
+}
+
+/// [`provider_value_parser`] at `release`.
+pub(crate) fn provider_value_parser_at(
+    release: &'static str,
+) -> impl clap::builder::TypedValueParser<Value = Provider> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::EnumValueParser::<Provider>::new().try_map(move |provider| {
+        crate::hosts::refuse_old_provider(provider, crate::hosts::ProviderSource::Flag, release)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Parses the `--network <none|host_ip|own_ip>` value at the release this build reports.
 pub(crate) fn parse_network_mode(raw: &str) -> Result<CliNetworkMode, String> {
+    parse_network_mode_at(raw, mfile::legacy::this_release())
+}
+
+/// Parses the `--network <none|host_ip|own_ip>` value at `release`. Inside the grace window the
+/// hyphenated spellings `no-net`, `host-net` and `own-ip` parse to the same modes, each printing a
+/// one-line hint naming the current spelling. From the refusing release on, each one is a usage
+/// error that names the current spelling.
+pub(crate) fn parse_network_mode_at(raw: &str, release: &str) -> Result<CliNetworkMode, String> {
+    if mfile::legacy::past_grace(release)
+        && let Some(refusal) = mfile::network::legacy_mode_refusal(raw)
+    {
+        tracing::info!(spelling = raw, "refused the old --network spelling");
+        return Err(refusal);
+    }
     let mode = match raw {
         "none" | "no-net" => CliNetworkMode::NoNet,
         "host_ip" | "host-net" => CliNetworkMode::HostNet,
         "own_ip" | "own-ip" => CliNetworkMode::OwnIp,
-        _ => {
-            return Err("expected one of none, host_ip, own_ip (the hyphenated \
-                 no-net, host-net, own-ip are accepted as legacy spellings)"
-                .to_owned());
-        }
+        _ => return Err("expected one of none, host_ip, own_ip".to_owned()),
     };
     if let Some(hint) = legacy_network_hint(raw) {
         eprintln!("{hint}");
@@ -2783,7 +2803,24 @@ pub(crate) fn legacy_network_hint(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod network_hint_tests {
-    use super::legacy_network_hint;
+    use super::{CliNetworkMode, legacy_network_hint, parse_network_mode_at};
+
+    #[test]
+    fn network_flag_old_spellings_are_refused_from_0_9() {
+        for (legacy, current) in mfile::network::LEGACY_MODES {
+            assert_eq!(
+                parse_network_mode_at(legacy, "0.9.0"),
+                Err(format!(
+                    "{legacy} is now called {current}. Use --network {current}."
+                ))
+            );
+            assert!(parse_network_mode_at(legacy, "0.8.0").is_ok(), "{legacy}");
+        }
+        assert_eq!(
+            parse_network_mode_at("own_ip", "0.9.0"),
+            Ok(CliNetworkMode::OwnIp)
+        );
+    }
 
     #[test]
     fn network_flag_and_table_share_one_hint() {
@@ -2792,7 +2829,8 @@ mod network_hint_tests {
             let mut spec: toml::Table =
                 toml::from_str(&format!("[network]\nmode = \"{legacy}\"\n"))
                     .expect("test TOML parses");
-            let table = mfile::network::canonicalize(&mut spec).expect("the table is accepted");
+            let table =
+                mfile::network::canonicalize_at(&mut spec, "0.8.0").expect("the table is accepted");
             assert_eq!(
                 table,
                 std::slice::from_ref(&flag),

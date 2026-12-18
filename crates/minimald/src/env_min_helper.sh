@@ -1,5 +1,9 @@
 #!/usr/bin/bash
 
+# 1 when this release refuses the old spellings of min's flags. The daemon
+# writes the value when it installs this script.
+__min_refuses_old_spellings=__MIN_REFUSES_OLD_SPELLINGS__
+
 # Columns of the terminal stdout writes to, for clipping a progress line so
 # it does not wrap. A wrapped line breaks the in-place redraw. Measured
 # through fd 3, which the caller points at stdout: inside `$(...)` stdout is
@@ -133,8 +137,8 @@ Flags:
                Only the box of a running task accepts it.
   -h, --help   Print this help
 
---session is the 0.8 name of --box. It prints a hint on stderr.
-0.9 removes it.
+--session is the 0.8 name of --box. Before release 0.9.0 it prints
+a hint on stderr. Release 0.9.0 and later refuse it.
 
 A package that sets environment variables prints an export line.
 Run that line to set the variables in your current shell.
@@ -678,6 +682,10 @@ min_add() {
     case "$flag" in
         --box)       prefix="add-session"   ;;
         --session)
+            if [[ "$__min_refuses_old_spellings" == 1 ]]; then
+                echo "min add --session is now --box. Run min add --box $*" >&2
+                return 2
+            fi
             echo "min add --session is now --box. min add --box $* does the same. 0.9 removes --session." >&2
             prefix="add-session"
             ;;

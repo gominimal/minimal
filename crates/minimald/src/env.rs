@@ -39,6 +39,21 @@ use tokio::task::JoinHandle;
 
 const MIN_SCRIPT: &str = include_str!("env_min_helper.sh");
 
+/// The line of [`MIN_SCRIPT`] that [`min_script`] fills in.
+const REFUSES_OLD_SPELLINGS_LINE: &str =
+    "__min_refuses_old_spellings=__MIN_REFUSES_OLD_SPELLINGS__\n";
+
+/// [`MIN_SCRIPT`] for `release`: from the release that refuses the old spellings on, the
+/// helper refuses `min add --session` with the `min add --box` command to run.
+fn min_script(release: &str) -> String {
+    let refuses = u8::from(mfile::legacy::past_grace(release));
+    MIN_SCRIPT.replacen(
+        REFUSES_OLD_SPELLINGS_LINE,
+        &format!("__min_refuses_old_spellings={refuses}\n"),
+        1,
+    )
+}
+
 /// Marks a hook file as ours, so a file the rootfs already carries (zsh's global rc) is appended to
 /// once.
 const ATTACH_ENV_HOOK_MARKER: &str = "minimal: per-attach environment";
@@ -979,9 +994,18 @@ fn sandbox_err_to_io(e: sandbox::Error) -> std::io::Error {
 }
 
 fn install_min_helpers(rootfs: &Path, files: &AttachEnvFiles) -> std::io::Result<()> {
+    install_min_helpers_at(rootfs, files, mfile::legacy::this_release())
+}
+
+/// [`install_min_helpers`] with the helper script of `release`.
+fn install_min_helpers_at(
+    rootfs: &Path,
+    files: &AttachEnvFiles,
+    release: &str,
+) -> std::io::Result<()> {
     let usr_bin = rootfs.join("usr").join("bin");
     std::fs::create_dir_all(&usr_bin)?;
-    std::fs::write(usr_bin.join("min"), MIN_SCRIPT)?;
+    std::fs::write(usr_bin.join("min"), min_script(release))?;
     std::fs::set_permissions(usr_bin.join("min"), Permissions::from_mode(0o0755))?;
     std::fs::create_dir_all(rootfs.join("etc"))?;
     install_attach_env_hooks(rootfs, files)?;
@@ -4481,7 +4505,7 @@ exit $rc
     fn min_add_session_still_works_and_prints_hint() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path();
-        install_min_helpers(rootfs, &attach_env_files()).unwrap();
+        install_min_helpers_at(rootfs, &attach_env_files(), "0.8.0").unwrap();
 
         let Some((stdout, stderr, code, request)) = run_min_against(
             rootfs,
@@ -4499,6 +4523,44 @@ exit $rc
             "min add --session is now --box. min add --box jq ripgrep does the same. \
              0.9 removes --session.\n"
         );
+    }
+
+    /// From release 0.9.0, `min add --session` in a box prints the
+    /// `min add --box` command to run, exits 2 as a usage error does on
+    /// the host, and makes no request.
+    #[test]
+    fn in_box_add_session_flag_is_refused_from_0_9() {
+        assert!(MIN_SCRIPT.contains(REFUSES_OLD_SPELLINGS_LINE));
+        assert!(min_script("0.9.0").contains("__min_refuses_old_spellings=1\n"));
+        assert!(min_script("0.8.0").contains("__min_refuses_old_spellings=0\n"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers_at(rootfs, &attach_env_files(), "0.9.0").unwrap();
+
+        let Some((stdout, stderr, code, request)) = run_min_against(
+            rootfs,
+            rootfs,
+            &["add", "--session", "jq", "ripgrep"],
+            &[],
+            "done:\n",
+        ) else {
+            return;
+        };
+        assert_eq!(code, 2, "{stdout} {stderr}");
+        assert_eq!(
+            stderr,
+            "min add --session is now --box. Run min add --box jq ripgrep\n"
+        );
+        assert!(request.is_empty(), "sent: {request}");
+
+        let Some((stdout, stderr, code, request)) =
+            run_min_against(rootfs, rootfs, &["add", "--box", "jq"], &[], "done:\n")
+        else {
+            return;
+        };
+        assert_eq!(code, 0, "{stdout} {stderr}");
+        assert_eq!(request, "add-session%jq\n");
     }
 
     /// An unknown `min add` flag names the four flags and makes no

@@ -3,6 +3,10 @@
 //!
 //! Releases before [`REFUSING_RELEASE`] read each one as its new spelling and return a hint. From
 //! [`REFUSING_RELEASE`] on, each one fails with [`Error::LegacyTable`], which exits 3.
+//!
+//! [`past_grace`] is the one release test for every legacy spelling: these tables, the
+//! `[network]` spellings that [`crate::network::canonicalize_at`] refuses, and the old spellings
+//! that `min` refuses on its command line.
 
 use std::fmt;
 use std::path::Path;
@@ -11,7 +15,7 @@ use boxes::core::loadout::{LegacyVarKey, Loadout};
 
 use crate::{Error, File, Session};
 
-/// The first release that refuses the legacy tables.
+/// The first release that refuses the legacy tables and the other legacy spellings.
 pub const REFUSING_RELEASE: (u64, u64, u64) = (0, 9, 0);
 
 /// The release this build reports.
@@ -34,6 +38,16 @@ pub enum LegacyTable {
         table: Option<String>,
         file: String,
     },
+    /// A legacy `mode` spelling under `[network]`, and its current spelling.
+    NetworkMode {
+        legacy: &'static str,
+        current: &'static str,
+    },
+    /// A flat egress key under `[network]`, and its key under `[network.egress]`.
+    FlatEgressKey {
+        flat: &'static str,
+        nested: &'static str,
+    },
 }
 
 impl LegacyTable {
@@ -51,6 +65,10 @@ impl LegacyTable {
             LegacyTable::VarKey {
                 key, table: None, ..
             } => format!("`{}`", key.key()),
+            LegacyTable::NetworkMode { legacy, .. } => {
+                format!("`mode = \"{legacy}\"` under [network]")
+            }
+            LegacyTable::FlatEgressKey { flat, .. } => format!("`{flat}` under [network]"),
         }
     }
 
@@ -81,6 +99,12 @@ impl LegacyTable {
                 "Rename `[session]` to `[defaults.session]` in minimal.toml.".to_owned()
             }
             LegacyTable::Params => "Rename `[params]` to `[args]` in minimal.toml.".to_owned(),
+            LegacyTable::NetworkMode { current, .. } => {
+                format!("Set `mode = \"{current}\"` under [network] in minimal.toml.")
+            }
+            LegacyTable::FlatEgressKey { flat, nested } => format!(
+                "Move the list of `{flat}` to `{nested}` under [network.egress] in minimal.toml."
+            ),
             LegacyTable::VarKey { key, table, file } => {
                 let place = match table {
                     Some(table) => format!("{table} in {file}"),
@@ -106,6 +130,8 @@ impl LegacyTable {
             LegacyTable::Session => "[session]",
             LegacyTable::Params => "[params]",
             LegacyTable::VarKey { key, .. } => key.key(),
+            LegacyTable::NetworkMode { legacy, .. } => legacy,
+            LegacyTable::FlatEgressKey { flat, .. } => flat,
         };
         format!(
             "{} Release {major}.{minor}.{patch} and later refuse `{old}`.",
@@ -699,15 +725,34 @@ impl Session {
     }
 }
 
+/// The releases that the tests of each legacy spelling run at.
+#[cfg(test)]
+pub(crate) mod releases {
+    /// A release inside the grace window, which reads a legacy spelling with a hint.
+    pub(crate) const IN_GRACE: &str = "0.8.0-dev.412.gd9915d40";
+
+    /// Releases that refuse a legacy spelling.
+    pub(crate) const REFUSING: [&str; 4] = ["0.9.0", "0.9.0-dev.1.gabc", "0.10.3", "1.0.0"];
+
+    /// Releases that read a legacy spelling with a hint.
+    pub(crate) const READING: [&str; 6] = [
+        "0.8.0",
+        "0.8.0-dev.3.gabc",
+        "0.8.4",
+        "0.7.2",
+        "0.0.1",
+        "unknown",
+    ];
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
+    use super::releases::{IN_GRACE, READING, REFUSING};
     use super::*;
     use crate::entry::read_entries;
     use crate::expand::{Layers, expand};
-
-    const IN_GRACE: &str = "0.8.0-dev.412.gd9915d40";
 
     #[test]
     fn an_invalid_name_is_reported_against_the_key_that_set_it() {
@@ -945,7 +990,7 @@ mod tests {
                 LegacyTable::Params,
             ),
         ];
-        for release in ["0.9.0", "0.9.0-dev.1.gabc", "0.10.3", "1.0.0"] {
+        for release in REFUSING {
             assert!(past_grace(release), "{release}");
             for (src, legacy) in &cases {
                 let refused = format!("hint: {}", legacy.change());
@@ -959,14 +1004,7 @@ mod tests {
                 assert!(err.to_string().contains(&legacy.what()), "{err}");
             }
         }
-        for release in [
-            "0.8.0",
-            "0.8.0-dev.3.gabc",
-            "0.8.4",
-            "0.7.2",
-            "0.0.1",
-            "unknown",
-        ] {
+        for release in READING {
             assert!(!past_grace(release), "{release}");
             for (src, _) in &cases {
                 canonicalize(&mut doc(src), release).expect("inside grace");
@@ -979,6 +1017,19 @@ mod tests {
             err.to_string(),
             "minimal.toml: this release no longer reads the `[session]` table.\n\
              hint: Rename `[session]` to `[defaults.session]` in minimal.toml."
+        );
+        let err = Error::LegacyTable {
+            path: None,
+            legacy: LegacyTable::NetworkMode {
+                legacy: "own-ip",
+                current: "own_ip",
+            },
+        };
+        assert_eq!(err.exit_code(), Some(3));
+        assert_eq!(
+            err.to_string(),
+            "minimal.toml: this release no longer reads `mode = \"own-ip\"` under [network].\n\
+             hint: Set `mode = \"own_ip\"` under [network] in minimal.toml."
         );
         let new = "[defaults]\nstate_key = \"dev\"\n\
                    [defaults.session]\npackages = [\"git\"]\n\
