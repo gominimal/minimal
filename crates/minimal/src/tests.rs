@@ -2383,9 +2383,11 @@ fn provider_local_minvmd_selects_the_vm_backend() {
 
 #[test]
 fn provider_local_minimald_is_the_host_backend() {
-    use clap::Parser as _;
-    let cli = Cli::try_parse_from(["min", "--provider", "local-minimald", "ls"]).unwrap();
-    assert!(!cli.global_args.use_minvmd());
+    let global = GlobalArgs {
+        provider: Some(Provider::LocalMinimald),
+        ..GlobalArgs::default()
+    };
+    assert!(!global.use_minvmd());
 }
 
 #[test]
@@ -5898,9 +5900,7 @@ fn task_run_help_describes_the_task_box_network() {
                  takes the network.mode that minimal.toml declares for the entry, else \
                  host_ip.\n\n\
                  On a host that runs boxes in a VM, min task run and min box run take own_ip \
-                 only with --name or the entry's [box] name.\n\n\
-                 min still accepts the old spellings no-net, host-net and own-ip. Each one \
-                 prints a one-line hint with the new spelling."
+                 only with --name or the entry's [box] name."
             )),
         );
 
@@ -6075,12 +6075,16 @@ fn legacy_network_spellings_parse_with_hint() {
         ("host-net", "host_ip", CliNetworkMode::HostNet),
         ("own-ip", "own_ip", CliNetworkMode::OwnIp),
     ] {
+        let err = parse_network_mode_at(legacy, "0.9.0").expect_err("refused from 0.9.0");
+        assert!(
+            err.contains(&format!("{legacy} is now called {current}")),
+            "{err}"
+        );
         let hint = legacy_network_hint(legacy).expect("a legacy spelling carries a hint");
-        let (stderr, args) =
-            capture_stderr(|| activate_args(&["min", "session", "activate", "--network", legacy]));
+        let (stderr, parsed) = capture_stderr(|| parse_network_mode_at(legacy, "0.8.0"));
         assert_eq!(
-            args.network,
-            Some(mode),
+            parsed,
+            Ok(mode),
             "--network {legacy} must parse to {current}'s mode"
         );
         assert_eq!(
@@ -9871,14 +9875,81 @@ fn local_provider_and_host_names() {
 }
 
 #[test]
+fn local_minimald_is_refused_from_0_9() {
+    use clap::Parser as _;
+    use cmd::hosts::{ProviderSource, refuse_old_provider};
+    // The flag is parsed before any command runs, so a command that reads no provider is
+    // refused too.
+    let parse_at = |release| {
+        clap::Command::new("min")
+            .arg(
+                clap::Arg::new("provider")
+                    .long("provider")
+                    .value_parser(crate::cli::provider_value_parser_at(release)),
+            )
+            .subcommand(clap::Command::new("doctor"))
+            .try_get_matches_from(["min", "--provider", "local-minimald", "doctor"])
+    };
+    let err = parse_at("0.9.0").expect_err("the old name is refused");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.to_string()
+            .contains("local-minimald is now called local. Use --provider local."),
+        "{err}"
+    );
+    assert!(parse_at("0.8.0").is_ok());
+    assert!(Cli::try_parse_from(["min", "--provider", "local", "doctor"]).is_ok());
+    let provider = Provider::LocalMinimald;
+    let path = std::path::Path::new("/c/config.toml");
+    for (source, refusal) in [
+        (
+            ProviderSource::Flag,
+            "local-minimald is now called local. Use --provider local.",
+        ),
+        (
+            ProviderSource::Env,
+            "local-minimald is now called local. Set MIN_PROVIDER=local.",
+        ),
+        (
+            ProviderSource::Config(path),
+            "local-minimald is now called local. Set provider = \"local\" in /c/config.toml.",
+        ),
+    ] {
+        for release in ["0.9.0", "0.9.0-dev.1.gabc", "1.0.0"] {
+            let err = refuse_old_provider(provider, source, release).expect_err("refused");
+            assert_eq!(err.to_string(), refusal);
+            // `min doctor` reads no provider, and the refusal still ends it.
+            let doctor = Cli::try_parse_from(["min", "doctor"]).unwrap().command;
+            assert!(cmd::provider_error_ends_run(doctor.as_ref(), &err));
+        }
+        for release in ["0.8.0", "0.8.4"] {
+            assert_eq!(
+                refuse_old_provider(provider, source, release).unwrap(),
+                Provider::LocalMinimald
+            );
+        }
+        for current in [Provider::Local, Provider::LocalMinvmd] {
+            assert_eq!(
+                refuse_old_provider(current, source, "0.9.0").unwrap(),
+                current
+            );
+        }
+    }
+}
+
+#[test]
 fn local_minimald_alias_reads_as_local() {
     use clap::Parser as _;
     use clap::ValueEnum as _;
-    let mut cli = Cli::try_parse_from(["min", "--provider", "local-minimald", "ls"]).unwrap();
-    let hint = cmd::hosts::read_provider_alias(&mut cli.global_args);
+    let mut global = GlobalArgs {
+        provider: Some(Provider::LocalMinimald),
+        ..GlobalArgs::default()
+    };
+    let hint = cmd::hosts::read_provider_alias(&mut global);
     assert_eq!(hint, Some("local-minimald is now called local."));
-    assert_eq!(cli.global_args.provider, Some(Provider::Local));
-    assert!(!cli.global_args.use_minvmd());
+    assert_eq!(global.provider, Some(Provider::Local));
+    assert!(!global.use_minvmd());
 
     for provider in ["local", "local-minvmd"] {
         let mut cli = Cli::try_parse_from(["min", "--provider", provider, "ls"]).unwrap();
