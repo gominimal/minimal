@@ -122,9 +122,9 @@ impl RemoteStorage {
     }
 
     /// The cached copy of `filename` with this hash, or `None`. In offline mode a miss is an
-    /// error.
-    pub fn cached(&self, filename: &str, sha256: &str) -> Result<Option<PathBuf>> {
-        let cached = self.cache.read_cached(filename, sha256)?;
+    /// error. The hash check runs on tokio's blocking pool.
+    pub async fn cached(&self, filename: &str, sha256: &str) -> Result<Option<PathBuf>> {
+        let cached = self.cache.read_cached_async(filename, sha256).await?;
         if cached.is_none() && self.cache.is_offline() {
             return Err(file_cache::FileCacheError::OfflineCacheMiss {
                 sha256: sha256.to_string(),
@@ -136,9 +136,10 @@ impl RemoteStorage {
     }
 
     /// Moves the file at `from` into the cache under `filename`, after the sha256 check. A build
-    /// box fetched the file, so this check is the one the daemon relies on.
-    pub fn adopt(&self, filename: &str, sha256: &str, from: &Path) -> Result<PathBuf> {
-        Ok(self.cache.adopt(filename, sha256, from)?)
+    /// box fetched the file, so this check is the one the daemon relies on. The copy and the check
+    /// run on tokio's blocking pool.
+    pub async fn adopt(&self, filename: &str, sha256: &str, from: &Path) -> Result<PathBuf> {
+        Ok(self.cache.adopt_async(filename, sha256, from).await?)
     }
 
     #[tracing::instrument]
