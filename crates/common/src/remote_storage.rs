@@ -13,7 +13,9 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The waits before the second, third and fourth attempt at a source download that failed in a way
 /// another attempt may not meet. Each wait grows by up to half again at random, so the builds that
 /// failed together do not try again together. With [`CONNECT_TIMEOUT`] on each attempt, a source
-/// that never answers fails in about 80 s.
+/// that never accepts the connection fails in about 80 s. A web source that accepts and then
+/// sends nothing ends each attempt after [`FETCH_READ_TIMEOUT`] of silence, so it fails in a little
+/// over four minutes.
 const SOURCE_RETRY_WAITS: &[std::time::Duration] = &[
     std::time::Duration::from_secs(1),
     std::time::Duration::from_secs(4),
@@ -100,6 +102,8 @@ pub struct RemoteStorage {
     cache: file_cache::FileCache,
     /// The waits between attempts at a source download: [`SOURCE_RETRY_WAITS`].
     retry_waits: &'static [std::time::Duration],
+    /// The longest a web source download waits for its next bytes: [`FETCH_READ_TIMEOUT`].
+    read_timeout: std::time::Duration,
 }
 
 impl RemoteStorage {
@@ -130,6 +134,7 @@ impl RemoteStorage {
             client,
             cache,
             retry_waits: SOURCE_RETRY_WAITS,
+            read_timeout: FETCH_READ_TIMEOUT,
         })
     }
 
@@ -211,9 +216,12 @@ impl RemoteStorage {
         // address. reqwest wraps the whole connect in `bound`, and also passes it to hyper-util's
         // connector, which divides it evenly across the addresses and carries no unused time
         // forward.
+        // A server that accepts and then sends nothing ends the attempt after `read_timeout` of
+        // silence, a failure another attempt may not meet.
         // The client sends a `User-Agent` because ftp.gnu.org answers 403 without one.
         let client = crate::fetchers::web_client_builder()
             .connect_timeout(bound)
+            .read_timeout(self.read_timeout)
             .build()?;
         let backend = (&client, &self.cache);
         backend
@@ -1425,6 +1433,7 @@ mod connect_tests {
                 .unwrap(),
             cache: file_cache::FileCache::new_with_offline(dir.to_path_buf(), false).unwrap(),
             retry_waits: waits,
+            read_timeout: FETCH_READ_TIMEOUT,
         }
     }
 
@@ -1745,6 +1754,45 @@ mod connect_tests {
             format!("could not connect to {addr}: no answer after 200ms (4 attempts)")
         );
         assert!(started.elapsed() >= bound * 4, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_web_source_that_accepts_and_stays_silent_fails_after_four_attempts() {
+        let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = silent.local_addr().unwrap();
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = taken.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let read_timeout = std::time::Duration::from_millis(200);
+        let storage = RemoteStorage {
+            read_timeout,
+            ..storage_waiting(tmp.path(), NO_WAITS).await
+        };
+
+        let started = std::time::Instant::now();
+        let e = storage
+            .download_web_with_verification_and_caching(
+                &format!("http://{addr}/pkg.tar.gz"),
+                SHA,
+                &OpTracker::new_root(),
+            )
+            .await
+            .expect_err("the server never answers");
+        let took = started.elapsed();
+
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(e.to_string().ends_with(" (4 attempts)"), "{e:#}");
+        assert!(took >= read_timeout * 4, "took {took:?}");
+        assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
     }
 
     #[tokio::test]
