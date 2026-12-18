@@ -1228,7 +1228,9 @@ fn host_attachment_entries(
                     "task '{task_name}' declares {kind}.\"{entry}\", which is neither under \
                      `~/` nor an absolute path. In the project's minimal.toml, write \
                      `~/{entry}` for a path in the box's home, or an absolute path for one on \
-                     this machine."
+                     this machine. A box mounts an absolute path only once the `[patches]` \
+                     section of your user policy allows it, by an `allow` rule or at the \
+                     prompt, and a box in a VM cannot mount one."
                 );
             }
             kept.insert(entry.clone(), setting.clone());
@@ -3957,7 +3959,9 @@ mod tests {
         );
         let refused = refused.to_string();
         assert!(
-            refused.contains("neither under `~/` nor an absolute path"),
+            refused.contains("neither under `~/` nor an absolute path")
+                && refused.contains("`[patches]`")
+                && refused.contains("a box in a VM cannot mount one"),
             "{refused}"
         );
     }
