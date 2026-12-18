@@ -35054,18 +35054,18 @@ async fn an_edit_of_a_hook_during_a_dashboard_create_changes_no_hook_of_the_box(
 }
 
 /// The network mode and policy the start of `argv` sends when every check passes, or the
-/// refusal it gives before it creates a box, as the command prints it. `min box start` and `min session start` go
+/// refusal it gives before it creates a box. `min box start` and `min session start` go
 /// through the checks `activate_box` runs, and `min box run` and `min task run` through the
 /// checks of the box their run creates.
 fn start_outcome(
     global: &GlobalArgs,
     argv: &[&str],
-) -> Result<(boxes::NetworkMode, boxes::BoxPolicy), String> {
+) -> anyhow::Result<(boxes::NetworkMode, boxes::BoxPolicy)> {
     let root = camino::Utf8PathBuf::from_path_buf(global.repo_dir.clone().unwrap()).unwrap();
     if argv[2] == "run" {
         return match run_network(&root, &parsed_run(argv), crate::daemon_host_kind(global)) {
             Ok(network) => Ok((network.mode, network.policy)),
-            Err(error) => Err(format!("{error:#}")),
+            Err(error) => Err(error),
         };
     }
     let start = parsed_start(argv);
@@ -35094,15 +35094,13 @@ fn start_outcome(
     });
     match checked {
         Ok(checks) => Ok((args.network_mode().into(), checks.policy)),
-        Err(error) => Err(format!(
-            "{:#}",
-            crate::start_refusal(error, start.verb, &entry)
-        )),
+        Err(error) => Err(crate::start_refusal(error, start.verb, &entry)),
     }
 }
 
 /// An entry that cannot start because of its settings gets one refusal: `min box spec` prints
-/// the words the command that starts the entry prints.
+/// the words the command that starts the entry prints. A `network.ingress` in the file on a box
+/// that is not `own_ip` ends both commands with exit 3.
 #[tokio::test]
 async fn unstartable_entry_gets_one_refusal_message() {
     let cases: [(&str, &str, &[&str]); 7] = [
@@ -35165,10 +35163,11 @@ async fn unstartable_entry_gets_one_refusal_message() {
             "start"
         };
         let start_argv: Vec<&str> = ["min", "box", verb].iter().chain(words).copied().collect();
-        let start = match start_outcome(&global, &start_argv) {
+        let start_error = match start_outcome(&global, &start_argv) {
             Ok(settings) => panic!("{kind}: the start accepts {settings:?}"),
             Err(refusal) => refusal,
         };
+        let start = format!("{start_error:#}");
         let spec_argv: Vec<&str> = ["min", "box", "spec"]
             .iter()
             .chain(words)
@@ -35176,8 +35175,16 @@ async fn unstartable_entry_gets_one_refusal_message() {
             .collect();
         let spec = match box_spec_text(&global, &spec_argv).await {
             Ok(text) => panic!("{kind}: min box spec shows the entry\n{text}\nthe start: {start}"),
-            Err(error) => format!("{error:#}"),
+            Err(error) => error,
         };
+        let file_ingress = kind.starts_with("file ingress");
+        for (command, error) in [(verb, &start_error), ("spec", &spec)] {
+            let code = error
+                .downcast_ref::<FileIngressRefusal>()
+                .map(|_| FileIngressRefusal::EXIT_CODE);
+            assert_eq!(code, file_ingress.then_some(3), "{kind}: min box {command}");
+        }
+        let spec = format!("{spec:#}");
         assert_eq!(spec, start, "{kind}");
     }
 }
@@ -35242,7 +35249,7 @@ async fn preview_and_start_build_one_spec() {
         let start_argv: Vec<&str> = ["min", "box", verb].iter().chain(words).copied().collect();
         let (mode, policy) = match start_outcome(&global, &start_argv) {
             Ok(settings) => settings,
-            Err(refusal) => panic!("{kind}: the start refuses: {refusal}"),
+            Err(refusal) => panic!("{kind}: the start refuses: {refusal:#}"),
         };
         let spec_argv: Vec<&str> = ["min", "box", "spec"]
             .iter()

@@ -104,19 +104,40 @@ fn refuse_file_ingress_off_own_ip(
     let layer = layer.unwrap_or("[network]");
     let mode_layer = mode_layer.unwrap_or(layer);
     let file = mfile::MFILE_NAME;
-    if network_flagged {
-        anyhow::bail!(
+    let message = if network_flagged {
+        format!(
             "{layer} in {file} sets network.ingress, but --network {mode} gives the box no \
              own IP address, so it cannot publish ports. Run the command again with \
              --network own_ip."
-        );
-    }
-    anyhow::bail!(
-        "{layer} in {file} sets network.ingress, but the box is {mode}, so it cannot publish \
-         ports. Set network.mode = \"own_ip\" in {mode_layer}, or run the command again with \
-         --network own_ip."
-    )
+        )
+    } else {
+        format!(
+            "{layer} in {file} sets network.ingress, but the box is {mode}, so it cannot publish \
+             ports. Set network.mode = \"own_ip\" in {mode_layer}, or run the command again with \
+             --network own_ip."
+        )
+    };
+    Err(FileIngressRefusal { message }.into())
 }
+
+/// A `network.ingress` in `minimal.toml` on a box that is not `own_ip`. The configuration is
+/// invalid, so the run ends with exit 3 (`main.rs`).
+#[derive(Debug)]
+pub struct FileIngressRefusal {
+    pub message: String,
+}
+
+impl FileIngressRefusal {
+    pub const EXIT_CODE: u8 = 3;
+}
+
+impl std::fmt::Display for FileIngressRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FileIngressRefusal {}
 
 /// The network mode and the static port mappings of a session box. `--network` replaces the
 /// entry's `network.mode`. Each `--ingress` (`flag_mappings`) adds a mapping to its
