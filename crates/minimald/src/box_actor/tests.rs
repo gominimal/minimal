@@ -15079,6 +15079,44 @@ fn a_task_run_begun_during_a_stop_records_no_container_after_it() {
     drop(begun);
 }
 
+/// Makes each box directory of `server` read-only, and gives their paths.
+/// A record write then cannot create its staging file, and record reads
+/// still work. Root ignores the mode, so where a probe write still succeeds
+/// this restores the directories and gives `None`, and the caller skips.
+async fn make_box_dirs_read_only(server: &TestServer) -> Option<Vec<std::path::PathBuf>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sessions = server
+        .state
+        .minimal_state_dir()
+        .await
+        .as_utf8_path()
+        .join("sessions");
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(&sessions).unwrap() {
+        let dir = entry.unwrap().path();
+        if dir.is_dir() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let probe = dir.join("probe");
+            dirs.push(dir);
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                restore_box_dirs(&dirs);
+                return None;
+            }
+        }
+    }
+    Some(dirs)
+}
+
+/// Gives each directory that [`make_box_dirs_read_only`] changed its owner's
+/// write permission back.
+fn restore_box_dirs(dirs: &[std::path::PathBuf]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in dirs {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
     use boxes::core::record::RecordState;
@@ -15097,24 +15135,11 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
         .await
         .expect("an Active session should be able to launch a headless host");
 
-    // A directory where the record's staging file belongs: every record
-    // write fails, and record reads still work.
-    let sessions = server
-        .state
-        .minimal_state_dir()
-        .await
-        .as_utf8_path()
-        .join("sessions");
-    let mut staged = Vec::new();
-    for entry in std::fs::read_dir(&sessions).unwrap() {
-        let dir = entry.unwrap().path();
-        if dir.is_dir() {
-            let tmp = dir.join("record.json.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::create_dir(&tmp).unwrap();
-            staged.push(tmp);
-        }
-    }
+    // A box directory that takes no new file: every record write fails,
+    // and record reads still work.
+    let Some(staged) = make_box_dirs_read_only(&server).await else {
+        return;
+    };
     assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
@@ -15134,9 +15159,7 @@ async fn stop_with_an_unwritable_record_refuses_launches_until_retried() {
         "the refusal says why: {refused}"
     );
 
-    for tmp in &staged {
-        std::fs::remove_dir(tmp).unwrap();
-    }
+    restore_box_dirs(&staged);
     let ending = handle
         .stop_box(false, Duration::from_secs(5))
         .await
@@ -15182,25 +15205,12 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         .unwrap()
         .expect("the box resolves while it runs");
 
-    // A directory where the record's staging file belongs: every record
-    // write fails, and record reads still work.
-    let sessions = server
-        .state
-        .minimal_state_dir()
-        .await
-        .as_utf8_path()
-        .join("sessions");
-    let mut staged = 0;
-    for entry in std::fs::read_dir(&sessions).unwrap() {
-        let dir = entry.unwrap().path();
-        if dir.is_dir() {
-            let tmp = dir.join("record.json.tmp");
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::create_dir(&tmp).unwrap();
-            staged += 1;
-        }
-    }
-    assert_eq!(staged, 1, "the server holds one box");
+    // A box directory that takes no new file: every record write fails,
+    // and record reads still work.
+    let Some(staged) = make_box_dirs_read_only(&server).await else {
+        return;
+    };
+    assert_eq!(staged.len(), 1, "the server holds one box");
 
     handle
         .stop_box(false, Duration::from_secs(5))
@@ -15227,6 +15237,7 @@ async fn stop_box_with_an_unwritable_record_still_marks_name_stopped() {
         None,
         "the proxy does not forward a box whose stop could not write its record"
     );
+    restore_box_dirs(&staged);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16802,6 +16813,69 @@ async fn a_task_run_of_an_entrypoint_that_ends_at_once_returns_its_output() {
     );
     assert_eq!(String::from_utf8_lossy(&outcome.stdout), "fast-out\n");
     assert_eq!(String::from_utf8_lossy(&outcome.stderr), "fast-err\n");
+}
+
+// The launch of a task run writes the box's records after it releases
+// the program and before the run takes the streams. On a loaded machine
+// those writes can take longer than the hold that counts from the release.
+// The launch's word that its run comes holds the output until the run
+// takes it, so a fast entrypoint still hands the run its output and its
+// exit code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_launch_writes_slowly_still_returns_the_output() {
+    let log = crate::test_harness::captured_log();
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(
+        &mut client,
+        &["/bin/sh", "-c", "echo slow-out; echo slow-err >&2; exit 3"],
+    )
+    .await;
+    crate::box_actor::run_record_seam::delay(
+        id,
+        crate::box_runtime::FIRST_RELAY_WAIT + Duration::from_secs(2),
+    );
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(
+        outcome.exit_status,
+        Some(3),
+        "{outcome:?}: {}",
+        log.contents()
+    );
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "slow-out\n");
+    assert_eq!(String::from_utf8_lossy(&outcome.stderr), "slow-err\n");
+}
+
+// The actor of a task run's launch, or the host's loop, can run late
+// right after the program's release on a loaded machine, longer than the
+// hold that a release starts. The launch says that its run comes before
+// the release, so a fast entrypoint still hands the run its output and its
+// exit code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_run_whose_launch_runs_late_after_the_release_still_returns_the_output() {
+    let log = crate::test_harness::captured_log();
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_task_box(
+        &mut client,
+        &["/bin/sh", "-c", "echo late-out; echo late-err >&2; exit 3"],
+    )
+    .await;
+    crate::box_actor::after_release_seam::delay(
+        id,
+        crate::box_runtime::FIRST_RELAY_WAIT + Duration::from_secs(2),
+    );
+
+    let outcome = run_task_box(&mut client, id).await;
+    assert_eq!(
+        outcome.exit_status,
+        Some(3),
+        "{outcome:?}: {}",
+        log.contents()
+    );
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "late-out\n");
+    assert_eq!(String::from_utf8_lossy(&outcome.stderr), "late-err\n");
 }
 
 async fn run_task_box(client: &mut TestClient, id: BoxId) -> crate::test_harness::ExecOutcome {
@@ -19224,6 +19298,74 @@ async fn restart_refuses_box_not_until_stopped_keeps_state() {
         read_record(&server, bare).await.state().unwrap(),
         RecordState::Running
     );
+}
+
+/// A refused restart of a stopped box ends its actor, and the answer comes once the manager has
+/// evicted it: a restart sent right after the answer reaches a fresh actor and is refused again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_restart_of_a_stopped_box_answers_after_the_eviction() {
+    use minimald_rpc::RestartRefusalKind;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_session_with_spec(
+        &mut client,
+        Some("restart-evicted"),
+        "/uwu",
+        Some(resume_spec(true)),
+    )
+    .await;
+    stop_through_daemon(&server, id).await;
+    let manager = server.state.box_manager().await;
+    let before = manager.running_count().await;
+
+    for _ in 0..2 {
+        let refusal = match restart_box_in(&server, id).await {
+            Err(super::RestartError::Refused(refusal)) => refusal,
+            other => panic!("the restart was not refused: {other:?}"),
+        };
+        assert_eq!(refusal.kind, RestartRefusalKind::Lifetime);
+        assert_eq!(
+            manager.running_count().await,
+            before,
+            "the restart was answered before its actor was evicted"
+        );
+    }
+}
+
+/// A refused detached resume of a stopped box ends its actor, and the answer comes once the manager
+/// has evicted it: a resume sent right after the answer reaches a fresh actor and is refused again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_detached_resume_of_a_stopped_box_answers_after_the_eviction() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let id = create_session_with_spec(
+        &mut client,
+        Some("resume-evicted"),
+        "/uwu",
+        Some(resume_spec(false)),
+    )
+    .await;
+    stop_through_daemon(&server, id).await;
+    let manager = server.state.box_manager().await;
+    let before = manager.running_count().await;
+
+    // Asked of the manager with no connection in between, as the restart above is: a reply that
+    // crosses a connection arrives after the eviction either way.
+    for _ in 0..2 {
+        match manager.resume_detached(id).await {
+            Err(super::AttachError::ResumeRefused(error, _)) => assert!(
+                error.to_string().contains("runs without a terminal"),
+                "{error}"
+            ),
+            other => panic!("the detached resume was not refused: {other:?}"),
+        }
+        assert_eq!(
+            manager.running_count().await,
+            before,
+            "the resume was answered before its actor was evicted"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

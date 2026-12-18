@@ -1,0 +1,493 @@
+{
+  "about": "Each message min and minimald exchange, as this build encodes it. An entry whose encoding differs from the encoding of release 0.8.0 names the spec and the requirement in it that accept the change, and keeps the 0.8.0 encoding.",
+  "messages": [
+    {
+      "subsystem": "minimald-v1-GetVersion",
+      "message": "request",
+      "encoding": "null"
+    },
+    {
+      "subsystem": "minimald-v1-GetVersion",
+      "message": "response",
+      "encoding": "{\"version\":\"0.9.0\",\"long_version\":\"0.9.0 (abc1234 2026-12-01)\",\"stdlib_version\":\"2026.11\",\"expander_version\":\"3\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ListSessions",
+      "message": "request",
+      "encoding": "null"
+    },
+    {
+      "subsystem": "minimald-v1-ListSessions",
+      "message": "response",
+      "encoding": "{\"resource_pool\":{\"cpu_cores\":8,\"memory_bytes\":17179869184},\"sessions\":[{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"name\":\"webapp\",\"project_path\":\"/home/alice/proj\",\"status\":\"active\",\"git\":{\"branch\":\"main\",\"repo_root\":\"/home/alice/proj\",\"is_worktree\":false},\"attrs\":{\"last_stdout\":\"2026-11-02T09:30:00Z\",\"last_stdin\":\"2026-11-02T09:30:00Z\",\"title\":{\"value\":\"vim\",\"updated_at\":\"2026-11-02T09:30:00Z\"},\"audible_bell\":{\"count\":1,\"last\":\"2026-11-02T09:30:00Z\"},\"visual_bell\":null},\"host_ip_enforcement\":\"per_box\",\"shared_port_collisions\":[{\"port\":3000,\"held_by\":\"notes\"}]}],\"daemon_version\":\"0.9.0\",\"daemon_epoch\":\"e1\",\"hostname_routing_unavailable\":\"port 80 is in use\",\"hostname_proxy_port\":8080,\"zone_answerer_port\":5353,\"answerer_bound\":true,\"box_networks\":{\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\":{\"loopback_address\":\"127.0.64.0\",\"egress_posture\":\"declared_rules\",\"at_fallback\":false}}}"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionRecord",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionRecord",
+      "message": "request",
+      "encoding": "{\"name\":\"webapp\"}"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionRecord",
+      "message": "response",
+      "encoding": "{\"record\":{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0002\",\"name\":\"notes\",\"username\":\"alice\",\"project_path\":\"/home/alice/proj\",\"network\":\"host_net\",\"policy\":{\"egress\":null,\"ingress\":null},\"status\":\"stopped\",\"reason\":\"stopped\",\"signal\":15,\"hooks_enabled\":true,\"box_addresses\":{\"switch_address\":\"100.64.0.2\",\"loopback_address\":\"127.0.64.0\"},\"host_row_bound\":true,\"box_type\":\"session\",\"parent\":null,\"project_root\":\"/home/alice/proj\",\"project_name\":\"proj\",\"entry\":\"default\",\"name_origin\":\"written\",\"attrs\":{}},\"daemon_version\":\"0.9.0\"}"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionScreen",
+      "message": "request",
+      "encoding": "\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\""
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionScreen",
+      "message": "response",
+      "encoding": "{\"rows\":24,\"cols\":80,\"cursor_row\":1,\"cursor_col\":2,\"lines\":[{\"cells\":[{\"ch\":\"$\",\"fg\":\"red\",\"bg\":null,\"bold\":true,\"italic\":false,\"underline\":false,\"reverse\":false}]}]}"
+    },
+    {
+      "subsystem": "minimald-v1-CreateSession",
+      "message": "request",
+      "encoding": "{\"config\":{\"name\":\"webapp\",\"project_path\":\"/home/alice/proj\",\"network\":\"own_ip\",\"policy\":{\"egress\":{\"allow_subnets\":[\"10.0.0.0/8\"],\"allow_dns_hosts\":[\"example.com\"],\"allow_protocols\":null,\"deny_subnets\":[\"192.168.0.0/16\"]},\"ingress\":null},\"box_addresses\":{\"switch_address\":\"100.64.0.2\",\"loopback_address\":\"127.0.64.0\"},\"task_addresses\":[\"100.64.0.9\"],\"hooks_enabled\":true,\"ends_with_run\":true,\"attrs\":{\"color\":\"blue\"},\"root_certificate\":\"-----BEGIN CERTIFICATE-----\",\"host_trusted_cas\":[\"corp-ca\"],\"creating_verb\":\"task\",\"project_root\":\"/home/alice/proj\",\"project_name\":\"proj\",\"host_ip_registration\":\"webapp\"},\"must_match_version\":\"0.9.0\",\"spec\":{\"entry\":\"default\"},\"fresh_instance\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-CreateSession",
+      "message": "response",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"daemon_version\":\"0.9.0\",\"hostname_routing_unavailable\":\"port 80 is in use\",\"hostname_proxy_port\":8080,\"zone_answerer_port\":5353,\"interim_loopback\":true,\"deny_all_opt_out\":false,\"answerer_bound\":true,\"classifier_advisory\":\"advice\",\"host_ip_enforcement\":\"per_box\",\"name\":\"webapp\"}"
+    },
+    {
+      "subsystem": "minimald-v1-CreateSession",
+      "message": "response",
+      "encoding": "{\"error\":\"the name webapp is taken\",\"code\":\"name_taken\",\"exit_code\":3,\"hint\":\"min ls\"}"
+    },
+    {
+      "subsystem": "minimald-v1-PrepareBuildBoxes",
+      "message": "request",
+      "encoding": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"task_addresses\":[\"100.64.0.9\"]}"
+    },
+    {
+      "subsystem": "minimald-v1-PrepareBuildBoxes",
+      "message": "response",
+      "encoding": "{}"
+    },
+    {
+      "subsystem": "minimald-v1-PrepareBuildBoxes",
+      "message": "response",
+      "encoding": "{\"error\":\"no such box\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ConfigureLoadout",
+      "message": "request",
+      "encoding": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"contribution\":{\"env_vars\":[],\"attachments\":[],\"lifecycle_hooks\":[{\"hook\":{\"description\":\"install deps\",\"on_activate\":{\"kind\":\"inline\",\"body\":\"npm ci\",\"timeout_secs\":300}},\"source\":{\"kind\":\"project\",\"path\":\"/home/alice/proj\"}}],\"requested_packages\":[],\"orientation\":{\"loadouts_display\":\"base\"}}}",
+      "changed_since_0_8": {
+        "spec": "docs/specs/34-spec-one-rule-one-place/34-spec-one-rule-one-place.md",
+        "requirement": "ORP-037",
+        "field": "attachments",
+        "encoding_0_8": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"contribution\":{\"env_vars\":[],\"patches\":[],\"lifecycle_hooks\":[{\"hook\":{\"description\":\"install deps\",\"on_activate\":{\"kind\":\"inline\",\"body\":\"npm ci\",\"timeout_secs\":300}},\"source\":{\"kind\":\"project\",\"path\":\"/home/alice/proj\"}}],\"requested_packages\":[],\"orientation\":{\"loadouts_display\":\"base\"}}}"
+      }
+    },
+    {
+      "subsystem": "minimald-v1-ConfigureLoadout",
+      "message": "response",
+      "encoding": "{\"kind\":\"materialized\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ConfigureLoadout",
+      "message": "response",
+      "encoding": "{\"kind\":\"pending\",\"response\":{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"attachments\":[],\"lifecycle_hooks\":[]}}",
+      "changed_since_0_8": {
+        "spec": "docs/specs/34-spec-one-rule-one-place/34-spec-one-rule-one-place.md",
+        "requirement": "ORP-037",
+        "field": "attachments",
+        "encoding_0_8": "{\"kind\":\"pending\",\"response\":{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"patches\":[],\"lifecycle_hooks\":[]}}"
+      }
+    },
+    {
+      "subsystem": "minimald-v1-FinalizeSession",
+      "message": "request",
+      "encoding": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"report_shared_port_collisions\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-FinalizeSession",
+      "message": "response",
+      "encoding": "{\"activate_hooks\":[{\"declared_by\":\"project\",\"description\":\"install deps\",\"output\":\"ok\\n\"}],\"package_check_skipped\":true,\"shared_port_collisions\":[{\"port\":3000,\"held_by\":\"notes\"}]}"
+    },
+    {
+      "subsystem": "minimald-v1-RenameSession",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"new_name\":\"webapp2\"}"
+    },
+    {
+      "subsystem": "minimald-v1-RenameSession",
+      "message": "response",
+      "encoding": "null"
+    },
+    {
+      "subsystem": "minimald-v1-StopBox",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"force\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-StopBox",
+      "message": "response",
+      "encoding": "{\"exit_code\":null,\"signal\":15,\"already_exited\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-StopBox",
+      "message": "response",
+      "encoding": "{\"error\":\"the daemon is shutting down\"}"
+    },
+    {
+      "subsystem": "minimald-v1-RestartBox",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-RestartBox",
+      "message": "response",
+      "encoding": "{\"outcome\":\"restarted\",\"was_running\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-RestartBox",
+      "message": "response",
+      "encoding": "{\"outcome\":\"refused\",\"kind\":\"lifetime\",\"exit_code\":2,\"message\":\"no\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ResumeDetached",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ResumeDetached",
+      "message": "response",
+      "encoding": "{\"outcome\":\"resumed\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ResumeDetached",
+      "message": "response",
+      "encoding": "{\"outcome\":\"already_running\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ResumeDetached",
+      "message": "response",
+      "encoding": "{\"outcome\":\"refused\",\"exit_code\":2,\"message\":\"no\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ListBoxes",
+      "message": "request",
+      "encoding": "{\"project_root\":\"/home/alice/proj\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ListBoxes",
+      "message": "response",
+      "encoding": "{\"boxes\":[{\"box_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"name\":\"webapp\",\"box_type\":\"session\",\"parent\":null,\"project_root\":\"/home/alice/proj\",\"project_name\":\"proj\",\"entry\":\"default\",\"name_origin\":\"written\",\"state\":\"exited\",\"reason\":\"exit\",\"exit_code\":2,\"pty_enabled\":true,\"lifetime\":\"until_stopped\",\"build_boxes\":[{\"package\":\"curl\",\"egress\":null,\"granted\":true,\"no_network\":true}]},{\"box_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0002\",\"name\":\"notes\",\"box_type\":\"session\",\"parent\":null,\"project_root\":\"/home/alice/proj\",\"name_origin\":\"written\",\"state\":\"stopped\",\"reason\":\"stopped\",\"signal\":15,\"pty_enabled\":true}]}"
+    },
+    {
+      "subsystem": "minimald-v1-ShowBox",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ShowBox",
+      "message": "response",
+      "encoding": "{\"record\":{\"box_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"name\":\"webapp\",\"box_type\":\"session\",\"parent\":null,\"project_root\":\"/home/alice/proj\",\"project_name\":\"proj\",\"entry\":\"default\",\"name_origin\":\"written\",\"state\":\"exited\",\"reason\":\"exit\",\"exit_code\":2,\"pty_enabled\":true,\"lifetime\":\"until_stopped\",\"build_boxes\":[{\"package\":\"curl\",\"egress\":null,\"granted\":true,\"no_network\":true}]},\"identity\":{\"kind\":\"none\"},\"live_execs\":[{\"id\":\"x1\",\"argv\":[\"make\",\"test\"],\"mode\":\"detached\"}],\"disk_bytes\":4096,\"missing_build_row\":true,\"created_before_0_8\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-GetBoxSpec",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-GetBoxSpec",
+      "message": "response",
+      "encoding": "{\"spec\":{\"entry\":\"default\"}}"
+    },
+    {
+      "subsystem": "minimald-v1-ClaimExports",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"paths\":[\"out/a.txt\"]}"
+    },
+    {
+      "subsystem": "minimald-v1-ClaimExports",
+      "message": "response",
+      "encoding": "{\"end\":42,\"granted\":[\"out/a.txt\"],\"refused\":[\"../etc\"]}"
+    },
+    {
+      "subsystem": "minimald-v1-ReportExport",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"end\":42,\"path\":\"out/a.txt\",\"copied\":true,\"files\":[{\"path\":\"out/a.txt\",\"size\":3,\"sha256\":\"ab\"}]}"
+    },
+    {
+      "subsystem": "minimald-v1-ReportExport",
+      "message": "response",
+      "encoding": "{\"ts\":1700000000}"
+    },
+    {
+      "subsystem": "minimald-v1-ReapBox",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"force\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-ReapBox",
+      "message": "response",
+      "encoding": "{\"reaped\":{\"box_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0002\",\"name\":\"notes\",\"box_type\":\"session\",\"parent\":null,\"project_root\":\"/home/alice/proj\",\"name_origin\":\"written\",\"state\":\"stopped\",\"reason\":\"stopped\",\"signal\":15,\"pty_enabled\":true},\"hook_failures\":[\"on_destroy failed\"]}"
+    },
+    {
+      "subsystem": "minimald-v1-PruneBoxes",
+      "message": "request",
+      "encoding": "{\"older_than_secs\":3600,\"parent\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0002\",\"force\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-PruneBoxes",
+      "message": "response",
+      "encoding": "{\"reaped\":[{\"box_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0002\",\"name\":\"notes\",\"box_type\":\"session\",\"parent\":null,\"project_root\":\"/home/alice/proj\",\"name_origin\":\"written\",\"state\":\"stopped\",\"reason\":\"stopped\",\"signal\":15,\"pty_enabled\":true}],\"failed\":[{\"box_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"error\":\"busy\"}],\"kept\":[{\"record\":{\"box_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"name\":\"webapp\",\"box_type\":\"session\",\"parent\":null,\"project_root\":\"/home/alice/proj\",\"project_name\":\"proj\",\"entry\":\"default\",\"name_origin\":\"written\",\"state\":\"exited\",\"reason\":\"exit\",\"exit_code\":2,\"pty_enabled\":true,\"lifetime\":\"until_stopped\",\"build_boxes\":[{\"package\":\"curl\",\"egress\":null,\"granted\":true,\"no_network\":true}]},\"at_risk\":{\"kind\":\"vcs\",\"uncommitted\":[\"a.txt\"],\"unpushed_commits\":1,\"commits\":[\"abc fix\"]},\"out_of_time\":true}]}"
+    },
+    {
+      "subsystem": "minimald-v1-PreviewPrune",
+      "message": "request",
+      "encoding": "{\"older_than_secs\":3600}"
+    },
+    {
+      "subsystem": "minimald-v1-PreviewPrune",
+      "message": "response",
+      "encoding": "{\"matched\":[{\"record\":{\"box_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0002\",\"name\":\"notes\",\"box_type\":\"session\",\"parent\":null,\"project_root\":\"/home/alice/proj\",\"name_origin\":\"written\",\"state\":\"stopped\",\"reason\":\"stopped\",\"signal\":15,\"pty_enabled\":true},\"disk_bytes\":4096}],\"kept\":[{\"record\":{\"box_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"name\":\"webapp\",\"box_type\":\"session\",\"parent\":null,\"project_root\":\"/home/alice/proj\",\"project_name\":\"proj\",\"entry\":\"default\",\"name_origin\":\"written\",\"state\":\"exited\",\"reason\":\"exit\",\"exit_code\":2,\"pty_enabled\":true,\"lifetime\":\"until_stopped\",\"build_boxes\":[{\"package\":\"curl\",\"egress\":null,\"granted\":true,\"no_network\":true}]},\"at_risk\":{\"kind\":\"unavailable\"}}]}"
+    },
+    {
+      "subsystem": "minimald-v1-DestroySession",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"only_if_unfinalized\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-DestroySession",
+      "message": "response",
+      "encoding": "{\"hook_failures\":[\"on_destroy failed\"],\"kept\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-SessionDelta",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-SessionDelta",
+      "message": "response",
+      "encoding": "{\"kind\":\"vcs\",\"uncommitted\":[\"a.txt\"],\"unpushed_commits\":1,\"commits\":[\"abc fix\"]}"
+    },
+    {
+      "subsystem": "minimald-v1-SessionDelta",
+      "message": "response",
+      "encoding": "{\"kind\":\"changed_since_activation\",\"rows\":[\"M a.txt\"]}"
+    },
+    {
+      "subsystem": "minimald-v1-SessionDelta",
+      "message": "response",
+      "encoding": "{\"kind\":\"changed_with_commits\",\"rows\":[\"M a.txt\"],\"unpushed_commits\":1,\"commits\":[\"abc fix\"]}"
+    },
+    {
+      "subsystem": "minimald-v1-SessionDelta",
+      "message": "response",
+      "encoding": "{\"kind\":\"unchecked\",\"path\":\"/home/alice/proj\",\"error\":\"not a repository\"}"
+    },
+    {
+      "subsystem": "minimald-v1-SessionDelta",
+      "message": "response",
+      "encoding": "{\"kind\":\"unavailable\"}"
+    },
+    {
+      "subsystem": "minimald-v1-Shutdown",
+      "message": "request",
+      "encoding": "{\"force\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-Shutdown",
+      "message": "response",
+      "encoding": "{\"kind\":\"shutting_down\"}"
+    },
+    {
+      "subsystem": "minimald-v1-Shutdown",
+      "message": "response",
+      "encoding": "{\"kind\":\"sessions_live\"}"
+    },
+    {
+      "subsystem": "minimald-v1-SubmitVerdict",
+      "message": "request",
+      "encoding": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"attachments\":[],\"lifecycle_hooks\":[]}",
+      "changed_since_0_8": {
+        "spec": "docs/specs/34-spec-one-rule-one-place/34-spec-one-rule-one-place.md",
+        "requirement": "ORP-037",
+        "field": "attachments",
+        "encoding_0_8": "{\"session_id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"vars\":[],\"patches\":[],\"lifecycle_hooks\":[]}"
+      }
+    },
+    {
+      "subsystem": "minimald-v1-SubmitVerdict",
+      "message": "response",
+      "encoding": "{\"kind\":\"materialized\",\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-SubmitVerdict",
+      "message": "response",
+      "encoding": "{\"kind\":\"fault\",\"error\":{\"kind\":\"wrong_state\",\"what\":\"active\"}}"
+    },
+    {
+      "subsystem": "minimald-v1-AbortSession",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-AbortSession",
+      "message": "response",
+      "encoding": "null"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionPolicy",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionPolicy",
+      "message": "response",
+      "encoding": "{\"egress\":{\"allow_subnets\":[\"10.0.0.0/8\"],\"allow_dns_hosts\":[\"example.com\"],\"allow_protocols\":null,\"deny_subnets\":[\"192.168.0.0/16\"]},\"ingress\":null}"
+    },
+    {
+      "subsystem": "minimald-v1-GetEffectiveSessionPolicy",
+      "message": "request",
+      "encoding": "{\"name\":\"webapp\"}"
+    },
+    {
+      "subsystem": "minimald-v1-GetEffectiveSessionPolicy",
+      "message": "response",
+      "encoding": "{\"egress\":\"deny_all\",\"ingress\":null}"
+    },
+    {
+      "subsystem": "minimald-v1-GetEffectiveSessionPolicy",
+      "message": "response",
+      "encoding": "{\"egress\":{\"declared\":{\"allow_subnets\":[\"10.0.0.0/8\"],\"allow_dns_hosts\":[\"example.com\"],\"allow_protocols\":null,\"deny_subnets\":[\"192.168.0.0/16\"]}},\"ingress\":null}"
+    },
+    {
+      "subsystem": "minimald-v1-GetLiveIngress",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-GetLiveIngress",
+      "message": "response",
+      "encoding": "[{\"local\":\"127.0.64.0:3000\",\"internal_port\":3000,\"proto\":\"tcp\",\"pending\":true}]"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionRuntimeFacts",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionRuntimeFacts",
+      "message": "response",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"host_ip_enforcement\":\"per_box\",\"unaudited_listen_ports\":[8080],\"audit_log\":\"/var/log/a\",\"shared_port_collisions\":[{\"port\":3000,\"held_by\":\"notes\"}],\"refused_names\":[{\"name\":\"evil.example\",\"query_type\":\"A\",\"count\":2,\"first_refused\":1,\"last_refused\":2}],\"refused_names_not_kept\":3}"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionHooks",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\"}"
+    },
+    {
+      "subsystem": "minimald-v1-GetSessionHooks",
+      "message": "response",
+      "encoding": "[{\"hook\":{\"description\":\"install deps\",\"on_activate\":{\"kind\":\"inline\",\"body\":\"npm ci\",\"timeout_secs\":300}},\"source\":{\"kind\":\"project\",\"path\":\"/home/alice/proj\"}}]"
+    },
+    {
+      "subsystem": "minimald-v1-DynamicPortMap",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"external_port\":8080,\"internal_port\":80,\"proto\":\"tcp\"}"
+    },
+    {
+      "subsystem": "minimald-v1-DynamicPortMap",
+      "message": "response",
+      "encoding": "null"
+    },
+    {
+      "subsystem": "minimald-v1-GetMeshStatus",
+      "message": "request",
+      "encoding": "null"
+    },
+    {
+      "subsystem": "minimald-v1-GetMeshStatus",
+      "message": "response",
+      "encoding": "{\"configured\":true,\"own_public_key\":\"pk\",\"advertised_subnets\":[\"10.1.0.0/16\"],\"peers\":[{\"name\":\"peer1\",\"public_key\":\"pk2\",\"endpoint\":\"1.2.3.4:51820\",\"last_handshake_secs\":5}]}"
+    },
+    {
+      "subsystem": "minimald-v1-DiagBundleTarZst",
+      "message": "request",
+      "encoding": "{\"log_tail_bytes\":65536,\"include_state_listing\":false}"
+    },
+    {
+      "subsystem": "minimald-v1-CleanCache",
+      "message": "request",
+      "encoding": "{\"older_than_secs\":86400}"
+    },
+    {
+      "subsystem": "minimald-v1-CleanCache",
+      "message": "update",
+      "encoding": "{\"kind\":\"removed\",\"detail\":\"3 entries\"}"
+    },
+    {
+      "subsystem": "minimald-v1-CleanCache",
+      "message": "update",
+      "encoding": "{\"kind\":\"done\",\"entries\":3,\"dirs\":1}"
+    },
+    {
+      "subsystem": "minimald-v1-CleanCache",
+      "message": "update",
+      "encoding": "{\"kind\":\"failed\",\"error\":\"disk full\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadEvents",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"follow\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadEvents",
+      "message": "update",
+      "encoding": "{\"kind\":\"event\",\"event\":{\"box\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"parent\":null,\"ts\":1700000000,\"type\":\"exited\",\"data\":{}}}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadEvents",
+      "message": "update",
+      "encoding": "{\"kind\":\"done\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadEvents",
+      "message": "update",
+      "encoding": "{\"kind\":\"reaped\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadEvents",
+      "message": "update",
+      "encoding": "{\"kind\":\"failed\",\"error\":\"gone\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadLog",
+      "message": "request",
+      "encoding": "{\"id\":\"0b8e1f52-5d1a-4c3e-9a77-2f1c0e8a0001\",\"offset\":10,\"follow\":true}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadLog",
+      "message": "update",
+      "encoding": "{\"kind\":\"output\",\"offset\":10,\"data\":\"68690a\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadLog",
+      "message": "update",
+      "encoding": "{\"kind\":\"done\",\"offset\":13}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadLog",
+      "message": "update",
+      "encoding": "{\"kind\":\"reaped\"}"
+    },
+    {
+      "subsystem": "minimald-v1-ReadLog",
+      "message": "update",
+      "encoding": "{\"kind\":\"failed\",\"error\":\"gone\"}"
+    }
+  ]
+}

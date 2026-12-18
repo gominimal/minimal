@@ -1484,7 +1484,10 @@ fn read_host_ip_enforcement_fact(tree_root: &std::path::Path) {
              start when that unit is missing or out of date."
         );
     }
-    match classifier_decision.cause() {
+    match classifier_decision
+        .cause()
+        .filter(|_| !classifier_decision.can_decide_per_box())
+    {
         Some(cause) => tracing::info!(
             tree = sandbox::classifier::TREE_ROOT,
             daemon_placed = placed,
