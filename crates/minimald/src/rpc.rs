@@ -4100,6 +4100,73 @@ mod read_log_tests {
         assert!(updates.is_empty(), "{updates:?}");
         assert!(err.contains(minimald_rpc::UNKNOWN_SESSION_ID_LEAD), "{err}");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn followed_read_ends_with_reaped_after_the_box_is_reaped() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let id = crate::test_harness::create_configured_box(&mut client, "followed", "/tmp").await;
+        let manager = server.state.box_manager().await;
+        let dir = manager.box_dir(id).await.unwrap().unwrap();
+        let mut log = BoxOutputLog::open(id, &box_paths(&dir)).unwrap();
+        log.write(b"before the reap\r\n");
+
+        let mut channel = client
+            .open_subsystem(minimald_rpc::READ_LOG_SUBSYSTEM, &[])
+            .await;
+        let req = ReadLogRequest {
+            id,
+            offset: 0,
+            follow: true,
+        };
+        let mut writer = channel.make_writer();
+        writer
+            .write_all(&serde_json_lenient::to_vec(&req).unwrap())
+            .await
+            .unwrap();
+        drop(writer);
+        channel.eof().await.unwrap();
+
+        let mut out = Vec::new();
+        let mut updates = Vec::<ReadLogUpdate>::new();
+        let mut deleted = false;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    russh::ChannelMsg::Close | russh::ChannelMsg::Eof => break,
+                    _ => continue,
+                }
+                while let Some(end) = out.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = out.drain(..=end).collect();
+                    updates.push(serde_json_lenient::from_slice(&line).unwrap());
+                }
+                if !deleted && !updates.is_empty() {
+                    manager.delete_box(id).await.unwrap();
+                    deleted = true;
+                }
+                if updates.last() == Some(&ReadLogUpdate::Reaped) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the followed read ends in time");
+
+        assert_eq!(
+            updates,
+            [
+                ReadLogUpdate::Output {
+                    offset: 0,
+                    data: b"before the reap\r\n".to_vec()
+                },
+                ReadLogUpdate::Reaped,
+            ],
+            "the follower gets the output, then the reap"
+        );
+    }
 }
 
 #[cfg(test)]
