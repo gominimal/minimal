@@ -331,7 +331,7 @@ pub(crate) fn entrypoint_launch_exit(error: &crate::box_actor::AttachError) -> i
         crate::box_actor::AttachError::SpawnFailed(err)
             if crate::box_runtime::TaskAttachmentRefused::of(err).is_some() =>
         {
-            i32::from(crate::env::EXIT_CONFIG)
+            i32::from(mctx::commands::EXIT_CONFIG)
         }
         _ => RUN_START_FAILED_EXIT,
     }
