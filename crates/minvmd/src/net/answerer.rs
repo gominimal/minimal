@@ -1,5 +1,5 @@
 //! The VM host daemon's zone answerer for `*.min.internal`, served on the host loopback from the
-//! host-authored table in [`crate::box_registry`].
+//! rows a node hands it as an [`OwnRows`].
 //!
 //! Answer decisions come from [`boxes::core::zone_answer`]. This module owns the DNS wire, the
 //! loopback listener, the channel protocol and the choice of which process holds the answerer port.
@@ -37,14 +37,36 @@ use hickory_proto::op::{Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use minimald_rpc::ZoneAnswererStatus;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use boxes::core::zone_answer::{self, ZoneRow, ZoneView};
+use boxes::core::zone_answer::{
+    self, AllocateRequest, DAEMON_HOLDER, Hello, NodeLine, PublishRequest, RefusedRow,
+    RegisteredRow, RegistrationReply, ReleaseAddressRequest, SERVICE_HOLDER, ZoneRow, ZoneView,
+};
 use switch::loopback::RangeProbe;
 
-use crate::box_registry::{BoxRegistry, canonical_box_name, is_host_answerable};
+use crate::box_registry::{canonical_box_name, is_host_answerable};
 
-const COMPONENT: &str = "zone-answerer";
+pub(crate) const COMPONENT: &str = "zone-answerer";
+
+/// The rows a node's own table hands the name service. The service reads them again at every
+/// lookup and publish, so a change to the table is answered without a restart.
+pub trait OwnRows: Send + Sync {
+    /// The view this node's own answers come from.
+    fn answer_view(&self) -> ZoneView;
+
+    /// The rows this node publishes to the name service that holds the port, without the node's
+    /// shared name, which the holder answers itself.
+    fn published_rows(&self) -> Vec<RegisteredRow>;
+
+    /// A receiver that gets one `()` for each change to the rows.
+    fn subscribe_changes(&self) -> std::sync::mpsc::Receiver<()>;
+}
+
+/// The view `rows` gives this node's own answers.
+pub(crate) fn own_zone_view(rows: &dyn OwnRows) -> ZoneView {
+    rows.answer_view()
+}
 
 /// Mirrors `ANSWERER_PORT` in minimald's `net/answerer.rs`, which `minvmd` does not depend on.
 /// The e2e lane names it in the resolver command it builds. A daemon that finds the port held registers with the holder at it, so it is never probed away
@@ -224,134 +246,28 @@ pub fn node_id() -> String {
     )
 }
 
+/// Where a node looks for the name service: the installed service's channel and install marker,
+/// and the operator's interim channel.
 #[derive(Debug, Clone)]
-struct ChannelPaths {
+pub struct ChannelPaths {
     global: PathBuf,
     interim: PathBuf,
     marker: PathBuf,
     release_window: Duration,
 }
 
-/// The holder re-applies the address gate as it folds a row in, so no registration can put an
-/// address in the zone the host may not be told.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RegisteredRow {
-    name: String,
-    address: Option<Ipv4Addr>,
-    live: bool,
-    /// A dormant creation's row, whose box is away and may resume at the address. It answers
-    /// nothing and never takes a name from another node's row. Absent on the wire when false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    address_only: bool,
-    /// A running host-address box's name, which answers at the node's own address that every such
-    /// box on the node shares. Such a row claims nothing in the book, so one box's end never frees
-    /// the node's address. Absent on the wire when false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    node_address: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Hello {
-    node: String,
-    version: u32,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PublishRequest {
-    rows: Vec<RegisteredRow>,
-}
-
-/// The answerer picks the lowest free address of the box range, so co-resident nodes never
-/// self-assign. Asking again for the same box returns the same address.
-#[derive(Debug, Serialize, Deserialize)]
-struct AllocateRequest {
-    allocate: String,
-    /// The address the box was created at, when a resume asks. The book returns it while no other
-    /// box holds it, without reading the range, so a resume never moves the box
-    /// ([`AddressBook::allocate_keeping_at`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    keep: Option<Ipv4Addr>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ReleaseAddressRequest {
-    release: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum NodeLine {
-    Publish(PublishRequest),
-    Allocate(AllocateRequest),
-    Release(ReleaseAddressRequest),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RefusedRow {
-    name: String,
-    reason: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct RegistrationReply {
-    ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    refused: Vec<RefusedRow>,
-    /// `service` (the installed host service) or `daemon` (the interim holder). Present only on a
-    /// hello's reply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    holder: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    address: Option<Ipv4Addr>,
-}
-
-impl RegistrationReply {
-    fn hello(holder: impl Into<String>) -> Self {
+impl ChannelPaths {
+    /// The paths this host's nodes use.
+    #[must_use]
+    pub fn on_this_host() -> Self {
         Self {
-            ok: true,
-            error: None,
-            refused: Vec::new(),
-            holder: Some(holder.into()),
-            address: None,
-        }
-    }
-
-    fn published(refused: Vec<RefusedRow>) -> Self {
-        Self {
-            ok: true,
-            error: None,
-            refused,
-            holder: None,
-            address: None,
-        }
-    }
-
-    fn allocated(address: Ipv4Addr) -> Self {
-        Self {
-            ok: true,
-            error: None,
-            refused: Vec::new(),
-            holder: None,
-            address: Some(address),
-        }
-    }
-
-    fn refused(reason: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            error: Some(reason.into()),
-            refused: Vec::new(),
-            holder: None,
-            address: None,
+            global: resolve_channel_sock(),
+            interim: interim_channel_sock(),
+            marker: resolve_install_marker(),
+            release_window: RELEASE_WINDOW,
         }
     }
 }
-
-const DAEMON_HOLDER: &str = "daemon";
-
-pub(crate) const SERVICE_HOLDER: &str = "service";
 
 #[derive(Debug)]
 struct NodeRows {
@@ -398,7 +314,7 @@ const NODE_ADDRESS_HOLDER: &str = "host_ip boxes";
 /// The positive answer TTL, the longest a host resolver may keep answering the old name.
 const REUSE_QUARANTINE: Duration = Duration::from_secs(zone_answer::ANSWER_TTL_SECS as u64);
 
-fn in_box_range(address: Ipv4Addr) -> bool {
+pub(crate) fn in_box_range(address: Ipv4Addr) -> bool {
     let (first, last) = switch::box_loopback_interior();
     first <= address && address <= last
 }
@@ -909,8 +825,8 @@ impl RegisteredTables {
 }
 
 struct HostAnswerer {
-    /// Empty for the installed service, which answers only what nodes publish.
-    own: BoxRegistry,
+    /// `None` for the installed service, which answers only what nodes publish.
+    own: Option<Arc<dyn OwnRows>>,
     registered: Arc<RegisteredTables>,
     soa: Record,
     /// The installed service holds the node's shared name itself, because every node excludes it
@@ -921,9 +837,9 @@ struct HostAnswerer {
 }
 
 impl HostAnswerer {
-    fn new(own: BoxRegistry, registered: Arc<RegisteredTables>) -> Self {
+    fn new(own: Arc<dyn OwnRows>, registered: Arc<RegisteredTables>) -> Self {
         Self {
-            own,
+            own: Some(own),
             registered,
             soa: zone_soa(),
             holds_node_row: false,
@@ -931,9 +847,9 @@ impl HostAnswerer {
         }
     }
 
-    fn for_service(registered: Arc<RegisteredTables>) -> Self {
+    fn for_service(own: Option<Arc<dyn OwnRows>>, registered: Arc<RegisteredTables>) -> Self {
         Self {
-            own: BoxRegistry::new(switch::DEFAULT_SUBNET),
+            own,
             registered,
             soa: zone_soa(),
             holds_node_row: true,
@@ -1061,7 +977,10 @@ impl HostAnswerer {
     /// which suits rows a builder owns but not rows from daemons this one does not control. Each
     /// refusal is logged once per clash at warn, naming both sources.
     fn zone_view(&self) -> ZoneView {
-        let mut view = own_zone_view(&self.own);
+        let mut view = self
+            .own
+            .as_deref()
+            .map_or_else(ZoneView::new, own_zone_view);
         // The source each folded name came from, for the clash warn.
         let mut held: BTreeMap<String, String> = view
             .rows()
@@ -1183,7 +1102,7 @@ fn registration(connection: u64) -> String {
 
 /// Lower-case with no root dot, as the shared decision normalizes, so no registrant can slip a case
 /// variant of a held name past the clash rule.
-fn canonical(name: &str) -> String {
+pub(crate) fn canonical(name: &str) -> String {
     let lowered = name.to_ascii_lowercase();
     lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
 }
@@ -1410,10 +1329,10 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 
 /// The host's own name and the node's shared one, and for the interim holder every name its own
 /// table holds. Computed per publish, so a table that changed between publishes is honoured.
-fn reserved_names(own: Option<&Arc<BoxRegistry>>) -> Vec<String> {
+fn reserved_names(own: Option<&Arc<dyn OwnRows>>) -> Vec<String> {
     let mut reserved = vec![HOST_NAME.to_string(), crate::box_registry::node_zone_name()];
     if let Some(own) = own {
-        reserved.extend(own.zone_view().rows().map(|(name, _)| name.to_string()));
+        reserved.extend(own.answer_view().rows().map(|(name, _)| name.to_string()));
     }
     reserved
 }
@@ -1425,7 +1344,7 @@ fn reserved_names(own: Option<&Arc<BoxRegistry>>) -> Vec<String> {
 fn hold_channel(
     sock: &Path,
     registered: Arc<RegisteredTables>,
-    own: Option<Arc<BoxRegistry>>,
+    own: Option<Arc<dyn OwnRows>>,
     expected_uid: u32,
 ) -> io::Result<Arc<AtomicBool>> {
     crate::sock::check_uds_path_len(sock)?;
@@ -1457,7 +1376,7 @@ fn serve_channel(
     listener: UnixListener,
     registered: Arc<RegisteredTables>,
     expected_uid: u32,
-    own: Option<Arc<BoxRegistry>>,
+    own: Option<Arc<dyn OwnRows>>,
     holder: &'static str,
     stop: Arc<AtomicBool>,
 ) {
@@ -1577,7 +1496,7 @@ fn serve_registration(
     connection: u64,
     mut stream: UnixStream,
     registered: Arc<RegisteredTables>,
-    own: Option<Arc<BoxRegistry>>,
+    own: Option<Arc<dyn OwnRows>>,
     holder: &'static str,
     stop: Arc<AtomicBool>,
 ) {
@@ -1709,7 +1628,7 @@ fn accept_publish(
     node: &str,
     line: &str,
     registered: &RegisteredTables,
-    own: Option<&Arc<BoxRegistry>>,
+    own: Option<&Arc<dyn OwnRows>>,
 ) -> bool {
     let publish = match parse_node_line(line) {
         Ok(NodeLine::Publish(publish)) => Ok(publish),
@@ -2005,176 +1924,6 @@ fn connect_and_publish(sock: &Path, node: &str, rows: Vec<RegisteredRow>) -> io:
         holder,
         refused,
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostAddressAnswer {
-    /// The box is running and the node's binds are mirrored at `0`.
-    Address(Ipv4Addr),
-    /// No attachment on the host holds the box as running.
-    NotRunning,
-    /// The node's binds are not mirrored at its reserved-range address.
-    NotMirrored,
-}
-
-impl HostAddressAnswer {
-    fn describe(self) -> String {
-        match self {
-            Self::Address(address) => format!("A {address}"),
-            Self::NotRunning => {
-                "NODATA: no attachment on the host holds the box as running".to_string()
-            }
-            Self::NotMirrored => {
-                "NODATA: the node's binds are not mirrored at its reserved-range address"
-                    .to_string()
-            }
-        }
-    }
-}
-
-/// Keyed by canonical zone name. A held name a row also publishes is the row's, so it is not
-/// here. A held name answers the node's address while the session the hold is for is a resident
-/// `host_ip` box that the host's end of the attachment holds running
-/// ([`BoxRegistry::admit_host_ip_box`]) and the node's binds are mirrored there
-/// ([`crate::box_registry::NodeMirror::mirrored_address`]). Otherwise it answers NODATA, which
-/// includes a hold that names no session.
-fn host_address_answers(registry: &BoxRegistry) -> BTreeMap<String, HostAddressAnswer> {
-    let running: BTreeSet<boxes::SessionId> = registry
-        .table()
-        .host_ip_boxes()
-        .iter()
-        .map(|rules| rules.session_id())
-        .collect();
-    let mirrored = registry.node_mirror().mirrored_address();
-    let answers: BTreeMap<String, HostAddressAnswer> = registry
-        .held_name_owners()
-        .into_iter()
-        .filter(|(name, _)| registry.row_by_name(name).is_none())
-        .map(|(name, owner)| {
-            let answer = match (
-                owner.is_some_and(|owner| running.contains(&owner)),
-                mirrored,
-            ) {
-                (false, _) => HostAddressAnswer::NotRunning,
-                (true, None) => HostAddressAnswer::NotMirrored,
-                (true, Some(address)) => HostAddressAnswer::Address(address),
-            };
-            (
-                canonical(&format!("{name}.{}", zone_answer::ZONE_APEX)),
-                answer,
-            )
-        })
-        .collect();
-    log_host_address_answer_changes(&answers);
-    answers
-}
-
-/// The view is rebuilt for every lookup and publish, so a line per rebuild would bury the change.
-/// Process-wide because a process runs one VM host daemon and so one node.
-static HOST_ADDRESS_ANSWERS: std::sync::LazyLock<Mutex<BTreeMap<String, HostAddressAnswer>>> =
-    std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
-fn log_host_address_answer_changes(answers: &BTreeMap<String, HostAddressAnswer>) {
-    let mut last = HOST_ADDRESS_ANSWERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (name, answer) in answers {
-        if last.get(name) != Some(answer) {
-            tracing::debug!(
-                component = COMPONENT,
-                name = %name,
-                answer = %answer.describe(),
-                "a host-address box's name answers anew"
-            );
-        }
-    }
-    for name in last.keys().filter(|name| !answers.contains_key(*name)) {
-        tracing::debug!(
-            component = COMPONENT,
-            name = %name,
-            "a host-address box's name is no longer held; it answers nothing"
-        );
-    }
-    last.clone_from(answers);
-}
-
-/// `registry`'s zone view with each running host-address box's held name answering its node's
-/// address.
-pub(crate) fn own_zone_view(registry: &BoxRegistry) -> ZoneView {
-    own_zone_view_with(registry, &host_address_answers(registry))
-}
-
-fn own_zone_view_with(
-    registry: &BoxRegistry,
-    host_address: &BTreeMap<String, HostAddressAnswer>,
-) -> ZoneView {
-    let mut view = registry.zone_view();
-    for (name, answer) in host_address {
-        if let HostAddressAnswer::Address(address) = answer {
-            view.hold(
-                name.clone(),
-                ZoneRow {
-                    address: Some(*address),
-                    live: true,
-                },
-            );
-        }
-    }
-    view
-}
-
-/// The view the holder's own answers come from, encoded for the publish wire, minus the node
-/// namespace's row. Every VM host daemon's table holds that name (`minimald.min.internal`) and the
-/// answerer answers it itself, so a second VM's publish of it would only be refused as a clash.
-/// The host's own name is in no table's view.
-///
-/// The host's dormant creations (boxes whose rows were withdrawn but whose creations kept their
-/// addresses, [`BoxRegistry::dormant_creation_rows`]) travel as address-only rows. Such a row
-/// holds no name, so it never wins a name from another node's live box. Its address must stay
-/// claimed in the holder's book, or a fresh book hands it to a new box and the dormant box can
-/// never resume.
-fn zone_rows(registry: &BoxRegistry) -> Vec<RegisteredRow> {
-    let node = crate::box_registry::node_zone_name();
-    let host_address = host_address_answers(registry);
-    let mut rows: Vec<_> = own_zone_view_with(registry, &host_address)
-        .rows()
-        .filter(|(name, _)| **name != node)
-        .map(|(name, row)| RegisteredRow {
-            name: name.to_string(),
-            address: row.address,
-            live: row.live,
-            address_only: false,
-            node_address: matches!(
-                host_address.get(&canonical(name)),
-                Some(HostAddressAnswer::Address(_))
-            ),
-        })
-        .collect();
-    for (name, address) in registry.dormant_creation_rows() {
-        if !in_box_range(address) {
-            continue;
-        }
-        let row_name = canonical(&name);
-        // A row that carries this address holds it already: a second claim
-        // at it would put two boxes on one loopback address. A row of the
-        // same name that carries an address holds the name's book entry.
-        // A name hold with no address claims nothing, so it does not stop
-        // the dormant creation's claim.
-        if rows.iter().any(|row| {
-            row.address == Some(address)
-                || (row.address.is_some() && canonical(&row.name) == row_name)
-        }) {
-            continue;
-        }
-        rows.push(RegisteredRow {
-            name,
-            address: Some(address),
-            live: false,
-            address_only: true,
-            node_address: false,
-        });
-    }
-    rows
 }
 
 /// The answerer's state as the control socket's status read serves it, written by the acquisition
@@ -2829,32 +2578,23 @@ impl AnswererStatus {
     }
 }
 
-/// Starts the host answerer thread for the daemon's lifetime. It publishes this table's zone rows
-/// to the answerer that holds the port, and hosts one itself only when no channel socket exists
-/// and the port is free. Each pass writes its resulting state to `status`.
+/// Starts the host answerer thread for the daemon's lifetime. It publishes `own` to the answerer
+/// that holds the port, and hosts one itself only when no channel at `paths` answers and the port
+/// is free. Each pass writes its resulting state to `status`.
 ///
 /// # Errors
 ///
 /// Returns the OS error when the thread cannot be spawned. An answerer held by someone else is the
 /// normal multi-VM case and is not an error.
 pub fn spawn(
-    registry: BoxRegistry,
+    own: Arc<dyn OwnRows>,
+    paths: ChannelPaths,
     port: u16,
     status: AnswererStatus,
 ) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("minvmd-zone-answerer".to_string())
-        .spawn(move || acquire_loop(registry, port, status))
-}
-
-fn acquire_loop(registry: BoxRegistry, port: u16, status: AnswererStatus) {
-    let paths = ChannelPaths {
-        global: resolve_channel_sock(),
-        interim: interim_channel_sock(),
-        marker: resolve_install_marker(),
-        release_window: RELEASE_WINDOW,
-    };
-    acquire(registry, port, &paths, &node_id(), &status);
+        .spawn(move || acquire(own, port, &paths, &node_id(), &status))
 }
 
 /// Makes the directory of a test's interim channel mode 0700, as [`prepare_interim_dir`] requires.
@@ -2867,7 +2607,12 @@ fn private_test_dir(sock: &Path) {
 }
 
 #[cfg(test)]
-fn acquire_loop_at(registry: BoxRegistry, port: u16, channel: PathBuf, status: AnswererStatus) {
+fn acquire_loop_at(
+    own: impl OwnRows + 'static,
+    port: u16,
+    channel: PathBuf,
+    status: AnswererStatus,
+) {
     private_test_dir(&channel);
     let paths = ChannelPaths {
         global: channel.with_file_name("no-global-channel.sock"),
@@ -2875,12 +2620,18 @@ fn acquire_loop_at(registry: BoxRegistry, port: u16, channel: PathBuf, status: A
         interim: channel,
         release_window: RELEASE_WINDOW,
     };
-    acquire(registry, port, &paths, crate::state::vm_name(), &status);
+    acquire(
+        Arc::new(own),
+        port,
+        &paths,
+        crate::state::vm_name(),
+        &status,
+    );
 }
 
 #[cfg(test)]
 fn acquire_loop_as(
-    registry: BoxRegistry,
+    own: impl OwnRows + 'static,
     port: u16,
     channel: PathBuf,
     node: &str,
@@ -2893,7 +2644,7 @@ fn acquire_loop_as(
         interim: channel,
         release_window: RELEASE_WINDOW,
     };
-    acquire(registry, port, &paths, node, &status);
+    acquire(Arc::new(own), port, &paths, node, &status);
 }
 
 enum Wake {
@@ -3044,7 +2795,7 @@ fn warn_refused(node: &str, refused: Vec<RefusedRow>) {
 /// After a publish lands, the loop re-publishes the whole table on every change ping and on the
 /// [`PORT_RECHECK`] cadence, and reconnects with backoff when the answerer's end closes.
 fn acquire(
-    registry: BoxRegistry,
+    own: Arc<dyn OwnRows>,
     port: u16,
     paths: &ChannelPaths,
     node: &str,
@@ -3052,7 +2803,7 @@ fn acquire(
 ) {
     // Subscribed before the first connect, so no change goes unpinged before the answerer is
     // decided.
-    let mut pings = registry.subscribe_table_pings();
+    let mut pings = own.subscribe_changes();
     let commands = Commands::new(status.attach_commands());
     status.begin_acquiring();
     let mut held: Option<Registration> = None;
@@ -3070,7 +2821,7 @@ fn acquire(
         // Held connection: re-publish the whole table. A failed send ends the connection, and the
         // next pass reconnects at once because a restarted answerer is most likely back.
         if let Some(mut registration) = held.take() {
-            match registration.send(zone_rows(&registry)) {
+            match registration.send(own.published_rows()) {
                 Ok(refused) => {
                     erroring = false;
                     status.set(held_status.clone());
@@ -3113,7 +2864,7 @@ fn acquire(
             }
             &paths.interim
         };
-        match connect_and_publish(channel, node, zone_rows(&registry)) {
+        match connect_and_publish(channel, node, own.published_rows()) {
             Ok(published) => {
                 retry = CHANNEL_RETRY;
                 erroring = false;
@@ -3187,7 +2938,7 @@ fn acquire(
         match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
             Ok(socket) => {
                 if let Some(published) =
-                    host_interim(&registry, port, paths, node, status, &commands, socket)
+                    host_interim(&own, port, paths, node, status, &commands, socket)
                 {
                     // A release handed the port to the service and the publish landed there, so
                     // this daemon is now a channel client. Pings filed while it hosted are moot
@@ -3218,7 +2969,7 @@ fn acquire(
             // and register into it first.
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                 match await_holder_channel(
-                    &registry,
+                    &own,
                     &paths.interim,
                     node,
                     &mut pings,
@@ -3314,7 +3065,7 @@ fn acquire(
 /// publish or with the last attempt's error for the caller to serve. A handover request is a no-op
 /// here, since this node hosts nothing.
 fn await_holder_channel(
-    registry: &BoxRegistry,
+    own: &Arc<dyn OwnRows>,
     channel: &Path,
     node: &str,
     pings: &mut std::sync::mpsc::Receiver<()>,
@@ -3334,7 +3085,7 @@ fn await_holder_channel(
         // The publish carries the whole table as it stands now, so a
         // change pinged before it is in it.
         while pings.try_recv().is_ok() {}
-        let error = match connect_and_publish(channel, node, zone_rows(registry)) {
+        let error = match connect_and_publish(channel, node, own.published_rows()) {
             Ok(published) => return Ok((published, queued)),
             Err(error) => error,
         };
@@ -3394,7 +3145,7 @@ enum WindowEnd {
 /// into it whatever their state dir. A release stops both, removes the channel's socket file, and
 /// answers once the port is free.
 fn host_interim(
-    registry: &BoxRegistry,
+    own: &Arc<dyn OwnRows>,
     port: u16,
     paths: &ChannelPaths,
     node: &str,
@@ -3427,12 +3178,12 @@ fn host_interim(
         let registered = Arc::new(RegisteredTables::new());
         // This node's own boxes keep their addresses: the interim's book starts with them, so no
         // co-resident node is handed one.
-        registered.claim_own(node, &zone_rows(registry));
-        let answerer = HostAnswerer::new(registry.clone(), Arc::clone(&registered));
+        registered.claim_own(node, &own.published_rows());
+        let answerer = HostAnswerer::new(Arc::clone(own), Arc::clone(&registered));
         let channel_stop = match hold_channel(
             &paths.interim,
             Arc::clone(&registered),
-            Some(Arc::new(registry.clone())),
+            Some(Arc::clone(own)),
             // SAFETY: geteuid only reads the process's own uid.
             unsafe { libc::geteuid() },
         ) {
@@ -3530,7 +3281,8 @@ fn host_interim(
                 Err(_) => {}
             }
             if paths.marker.exists()
-                && let Ok(published) = connect_and_publish(&paths.global, node, zone_rows(registry))
+                && let Ok(published) =
+                    connect_and_publish(&paths.global, node, own.published_rows())
             {
                 break WindowEnd::Switched(published);
             }
@@ -3641,17 +3393,19 @@ fn serve_with_stop(socket: UdpSocket, answerer: HostAnswerer, stop: Option<Arc<A
 }
 
 /// Serves the answerer as the installed host service on the inherited listener and channel
-/// socket. Rows live only while their node's connection is up, so a service restart holds nothing
-/// until the nodes reconnect and re-publish. A peer whose uid is not the service's own is refused
+/// socket. It answers `own` first, then the rows nodes publish. Published rows live only while
+/// their node's connection is up, so a service restart holds nothing until the nodes reconnect and
+/// re-publish. A peer whose uid is not the service's own is refused
 /// before a byte of its payload is read ([`serve_channel`]).
 pub(crate) fn serve_service(
     listener: UdpSocket,
     channel: UnixListener,
     expected_uid: u32,
+    own: Option<Arc<dyn OwnRows>>,
     stop: Arc<AtomicBool>,
 ) {
     let registered = Arc::new(RegisteredTables::new());
-    let answerer = HostAnswerer::for_service(Arc::clone(&registered));
+    let answerer = HostAnswerer::for_service(own.clone(), Arc::clone(&registered));
     // The answers run on their own thread so a slow DNS exchange never delays a publish. The
     // channel is served on the calling thread, so a service manager's journal reads the per-node
     // connect and disconnect lines from one thread.
@@ -3660,14 +3414,7 @@ pub(crate) fn serve_service(
         .name("minvmd-zone-answers".to_string())
         .spawn(move || serve_with_stop(listener, answerer, Some(answer_stop)))
         .expect("the answerer's answers thread should spawn");
-    serve_channel(
-        channel,
-        registered,
-        expected_uid,
-        None,
-        SERVICE_HOLDER,
-        stop,
-    );
+    serve_channel(channel, registered, expected_uid, own, SERVICE_HOLDER, stop);
 }
 
 #[cfg(test)]
@@ -3677,7 +3424,7 @@ mod tests {
     use hickory_proto::op::Query;
     use tracing_subscriber::fmt::MakeWriter;
 
-    use crate::box_registry::BoxRegistration;
+    use crate::box_registry::{BoxRegistration, BoxRegistry};
 
     use super::*;
 
@@ -3751,7 +3498,7 @@ mod tests {
     fn answerer_over(own: BoxRegistry, install: impl FnOnce(&RegisteredTables)) -> HostAnswerer {
         let registered = Arc::new(RegisteredTables::new());
         install(&registered);
-        HostAnswerer::new(own, registered)
+        HostAnswerer::new(Arc::new(own), registered)
     }
 
     fn answerer(own: BoxRegistry) -> HostAnswerer {
@@ -3914,7 +3661,7 @@ mod tests {
             .spawn(move || {
                 // SAFETY: geteuid only reads the process's own uid.
                 let expected_uid = unsafe { libc::geteuid() };
-                serve_service(listener, channel, expected_uid, service_stop);
+                serve_service(listener, channel, expected_uid, None, service_stop);
             })
             .expect("the service's thread spawns");
         (stop, handle)
@@ -4347,7 +4094,7 @@ mod tests {
             Ipv4Addr::new(100, 64, 0, 11),
             second_web,
         ));
-        let rows = zone_rows(&second);
+        let rows = second.published_rows();
         assert_eq!(
             rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
             ["peer.min.internal"],
@@ -4485,7 +4232,7 @@ mod tests {
         assert!(registry.withdraw(web.switch_addr()).is_some());
         assert!(registry.row_by_name("web").is_none(), "the row is gone");
 
-        let rows = zone_rows(&registry);
+        let rows = registry.published_rows();
         assert!(rows.contains(&RegisteredRow {
             name: box_zone_name("web"),
             address: Some(web.loopback_addr()),
@@ -4533,14 +4280,14 @@ mod tests {
             node_address: false,
         };
         assert!(
-            zone_rows(&registry).contains(&dormant),
+            registry.published_rows().contains(&dormant),
             "a name hold with no address does not stop the dormant claim"
         );
 
         registry
             .register_client_box_at(spec("peer"), web.loopback_addr())
             .expect("a fresh box takes the dormant creation's address");
-        let rows = zone_rows(&registry);
+        let rows = registry.published_rows();
         assert!(
             !rows.contains(&dormant),
             "a row that carries the address keeps it alone: {rows:?}"
@@ -4585,7 +4332,7 @@ mod tests {
             "the live box keeps its name; the dormant address is not handed on"
         );
 
-        let answerer = HostAnswerer::new(BoxRegistry::new(SUBNET), Arc::new(registered));
+        let answerer = HostAnswerer::new(Arc::new(BoxRegistry::new(SUBNET)), Arc::new(registered));
         let view = answerer.zone_view();
         let held: Vec<_> = view
             .rows()
@@ -4616,7 +4363,7 @@ mod tests {
             .book()
             .claim("a-node", &box_zone_name("web"), web.loopback_addr())
             .expect("the allocation handed the box its address");
-        let first = registered.install_validated(1, "a-node", zone_rows(&registry), &[]);
+        let first = registered.install_validated(1, "a-node", registry.published_rows(), &[]);
         assert!(first.refused.is_empty(), "{:?}", first.refused);
 
         registry
@@ -4627,10 +4374,10 @@ mod tests {
                 web.box_id(),
             )
             .expect("the creator's rename moves the row");
-        let second = registered.install_validated(1, "a-node", zone_rows(&registry), &[]);
+        let second = registered.install_validated(1, "a-node", registry.published_rows(), &[]);
         assert!(second.refused.is_empty(), "{:?}", second.refused);
 
-        let service = HostAnswerer::for_service(Arc::clone(&registered));
+        let service = HostAnswerer::for_service(None, Arc::clone(&registered));
         assert_eq!(a_answer(&ask_a(&service, "front")), web.loopback_addr());
         assert_eq!(
             ask_a(&service, "web").metadata.response_code,
@@ -5340,7 +5087,7 @@ mod tests {
         };
         std::thread::Builder::new()
             .name("test-zone-newer-daemon".to_string())
-            .spawn(move || acquire(registry, port, &paths, "vm-new", &daemon_status))
+            .spawn(move || acquire(Arc::new(registry), port, &paths, "vm-new", &daemon_status))
             .expect("the daemon's thread spawns");
 
         assert_eq!(
@@ -5925,7 +5672,7 @@ mod tests {
         let node = node.to_string();
         std::thread::Builder::new()
             .name("test-zone-daemon".to_string())
-            .spawn(move || acquire(registry, port, &paths, &node, &status))
+            .spawn(move || acquire(Arc::new(registry), port, &paths, &node, &status))
             .expect("the daemon's thread spawns");
         probe
     }
@@ -6938,7 +6685,7 @@ mod tests {
             .name("test-zone-daemon".to_string())
             .spawn(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
-                    acquire(registry, port, &daemon_paths, "node-a", &status);
+                    acquire(Arc::new(registry), port, &daemon_paths, "node-a", &status);
                 });
             })
             .expect("the daemon's thread spawns");
@@ -7035,7 +6782,7 @@ mod tests {
             "a running host-address box answers its node's address"
         );
 
-        let rows = zone_rows(&registry);
+        let rows = registry.published_rows();
         let row = rows
             .iter()
             .find(|row| row.name == "web.min.internal")
@@ -7084,7 +6831,7 @@ mod tests {
             &ask_a(&answerer, "web"),
             "the node's last running host-address box ended, so its name answers NODATA",
         );
-        let rows = zone_rows(&registry);
+        let rows = registry.published_rows();
         let row = rows
             .iter()
             .find(|row| row.name == "web.min.internal")
@@ -7113,9 +6860,9 @@ mod tests {
             .book()
             .claim("a-node", NODE_ADDRESS_HOLDER, node)
             .expect("the node's address is the node's");
-        let outcome = registered.install_validated(1, "a-node", zone_rows(&registry), &[]);
+        let outcome = registered.install_validated(1, "a-node", registry.published_rows(), &[]);
         assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
-        let service = HostAnswerer::for_service(Arc::clone(&registered));
+        let service = HostAnswerer::for_service(None, Arc::clone(&registered));
         assert_eq!(a_answer(&ask_a(&service, "web")), node);
         assert_eq!(a_answer(&ask_a(&service, "api")), node);
         assert_eq!(
@@ -7274,7 +7021,7 @@ mod tests {
     /// from an earlier release accepts any hello that carries its own
     /// number, so it would misread the changed line and report nothing.
     #[test]
-    fn channel_wire_matches_the_snapshot_for_its_protocol_version() {
+    fn box_name_messages_match_the_kept_bytes_outside_vm() {
         let document = wire_document();
         let mut actual =
             serde_json_lenient::to_string_pretty(&document).expect("the wire document renders");
@@ -7282,7 +7029,8 @@ mod tests {
         if actual != WIRE_SNAPSHOT {
             let pinned: serde_json_lenient::Value =
                 serde_json_lenient::from_str(WIRE_SNAPSHOT).expect("the snapshot is JSON");
-            let refresh = "ANSWERER_WIRE_BLESS=1 just test-one channel_wire_matches_the_snapshot";
+            let refresh =
+                "ANSWERER_WIRE_BLESS=1 just test-one box_name_messages_match_the_kept_bytes";
             if pinned["version"] == CHANNEL_PROTOCOL_VERSION {
                 panic!(
                     "The answerer channel's wire types changed and CHANNEL_PROTOCOL_VERSION is \
@@ -7342,5 +7090,93 @@ mod tests {
             node_line("ReleaseAddressRequest", "full"),
             NodeLine::Release(_)
         ));
+    }
+
+    /// Rows handed to the name service as a fixed value, with no box table behind them.
+    struct GivenRows(ZoneView);
+
+    impl OwnRows for GivenRows {
+        fn answer_view(&self) -> ZoneView {
+            self.0.clone()
+        }
+
+        fn published_rows(&self) -> Vec<RegisteredRow> {
+            self.0
+                .rows()
+                .map(|(name, row)| RegisteredRow {
+                    name: name.to_string(),
+                    address: row.address,
+                    live: row.live,
+                    address_only: false,
+                    node_address: false,
+                })
+                .collect()
+        }
+
+        fn subscribe_changes(&self) -> std::sync::mpsc::Receiver<()> {
+            std::sync::mpsc::channel().1
+        }
+    }
+
+    #[test]
+    fn name_service_answers_the_rows_it_is_given() {
+        let web = Ipv4Addr::new(127, 0, 64, 9);
+        let mut view = ZoneView::new();
+        view.hold(
+            "web.min.internal",
+            ZoneRow {
+                address: Some(web),
+                live: true,
+            },
+        );
+        let answerer =
+            HostAnswerer::new(Arc::new(GivenRows(view)), Arc::new(RegisteredTables::new()));
+
+        assert_eq!(a_answer(&ask_a(&answerer, "web")), web);
+        assert_eq!(
+            a_answer(&ask_a(&answerer, "host")),
+            Ipv4Addr::LOCALHOST,
+            "the host's own name answers beside the given rows"
+        );
+        assert_eq!(
+            ask_a(&answerer, "api").metadata.response_code,
+            ResponseCode::NXDomain,
+            "a name the given rows do not hold answers nothing"
+        );
+    }
+
+    #[test]
+    fn installed_name_service_starts_with_no_rows() {
+        let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
+        let (port, channel, listener, channel_listener) = service_sockets(&dir);
+        let (stop, _handle) = start_service(listener, channel_listener);
+
+        let host = await_answer(
+            || query(port, "host.min.internal.", RecordType::A),
+            "the service never answered the host's own name",
+        );
+        assert_eq!(a_answer(&host), Ipv4Addr::LOCALHOST);
+        let before = await_answer(
+            || query(port, "web.min.internal.", RecordType::A),
+            "the service never answered a box name",
+        );
+        assert_eq!(
+            before.metadata.response_code,
+            ResponseCode::NXDomain,
+            "the service holds no box name until a node publishes one"
+        );
+
+        let web = Ipv4Addr::new(127, 0, 64, 9);
+        let published = connect_and_publish(&channel, "vm-a", vec![published_row("web", web)])
+            .expect("the service accepts the node");
+        assert!(published.refused.is_empty(), "{:?}", published.refused);
+        let after = await_answer(
+            || query(port, "web.min.internal.", RecordType::A),
+            "the service never answered the published name",
+        );
+        assert_eq!(a_answer(&after), web, "a published name answers");
+
+        drop(published);
+        stop.store(true, Ordering::SeqCst);
     }
 }

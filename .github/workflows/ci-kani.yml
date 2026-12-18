@@ -65,7 +65,7 @@ jobs:
                         - "crates/boxes/**"
                         # The rule: this filter lists every crate that
                         # scripts/kani-harnesses.txt names (boxes, rcache,
-                        # mlog, minvmd, bep today). A crate that gains a
+                        # mlog, minvmd, bep, boxplan, boxplan-model today). A crate that gains a
                         # harness gets a path here in the same change, or a PR
                         # touching only that crate merges with its proofs
                         # unrun, as mlog and minvmd once did (#3117).
@@ -83,6 +83,8 @@ jobs:
                         - "crates/common/src/spec_hash.rs"
                         # minvmd's harnesses build against the network kernel.
                         - "crates/netcore/**"
+                        - "crates/boxplan/**"
+                        - "crates/boxplan-model/**"
                         - ".github/workflows/ci-kani.yml"
                         - ".github/actions/setup-kani/**"
                         - "justfile"

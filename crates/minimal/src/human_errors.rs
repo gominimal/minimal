@@ -64,12 +64,15 @@ pub fn problem_for(e: &anyhow::Error) -> Option<Problem> {
 }
 
 /// The error of `min add` and `min update`. A [`NoProjectFile`] stays itself so [`problem_for`]
-/// finds it, and an `io::Error` stays itself so a closed stdout ends the run with 141.
+/// finds it, an `io::Error` stays itself so a closed stdout ends the run with 141, and an
+/// [`crate::AddSessionRefusal`] stays itself so the run ends with the usage-error code.
 #[must_use]
 pub fn from_mctx(e: mctx::Error) -> anyhow::Error {
     match e {
         mctx::Error::Other(inner)
-            if inner.is::<NoProjectFile>() || inner.is::<std::io::Error>() =>
+            if inner.is::<NoProjectFile>()
+                || inner.is::<std::io::Error>()
+                || inner.is::<crate::AddSessionRefusal>() =>
         {
             inner
         }

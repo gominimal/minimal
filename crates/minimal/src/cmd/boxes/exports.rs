@@ -2,7 +2,7 @@
 //! same `<path>` under the project root, after the command that waited for the box to end.
 //! Exports are claimed from the box's host first, and only the granted ones are copied and
 //! reported. A folder export creates every folder, empty ones too, and deletes nothing. Each file
-//! is renamed into place from a temporary name.
+//! replaces the one at its path whole.
 
 use super::*;
 
@@ -471,76 +471,26 @@ async fn read_tree<S: ExportSource>(
     Ok(tree)
 }
 
-struct HashingWriter<'a> {
-    inner: &'a mut std::fs::File,
-    hasher: sha2::Sha256,
-    bytes: u64,
-}
-
-impl std::io::Write for HashingWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        let written = buf.get(..n).unwrap_or_default();
-        sha2::Digest::update(&mut self.hasher, written);
-        self.bytes += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-/// A failed copy leaves `dest` as it was and removes the temporary file.
+/// A failed copy leaves `dest` as it was.
 async fn write_file_atomically<S: ExportSource>(
     source: &mut S,
     src: &str,
     dest: &std::path::Path,
 ) -> Result<(u64, String), String> {
-    let dir = match dest.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => std::path::Path::new("."),
-    };
-    let name = dest
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let prefix = format!(".{name}.min-export-");
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(&prefix);
-    // The file gets the permission bits of the box's file, so an exported
-    // executable stays executable. When the box does not say, the file
-    // gets the default mode and not the 0600 of a temporary file. The
-    // umask applies to either mode, as it does to `cp`.
-    let mode = source.mode(src).await.map_or(0o666, |mode| mode & 0o777);
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(mode));
-    #[cfg(not(unix))]
-    let _ = mode;
-    let (mut file, partial) = builder
-        .tempfile_in(dir)
-        .map_err(|e| format!("could not write {}: {e}", dest.display()))?
-        .into_parts();
-    let mut out = HashingWriter {
-        inner: &mut file,
-        hasher: <sha2::Sha256 as sha2::Digest>::new(),
-        bytes: 0,
-    };
-    match source.read_into(src, &mut out).await {
+    // The file gets the permission bits of the box's file, so an exported executable stays
+    // executable. Group and other never get write. When the box does not say, the file is 0644.
+    let mode = source.mode(src).await.map_or(0o644, |mode| mode & 0o755);
+    let mut bytes = Vec::new();
+    match source.read_into(src, &mut bytes).await {
         Ok(_) => {}
         Err(ExportReadError::NotFound) => {
             return Err(format!("{src} is no longer in the box"));
         }
         Err(ExportReadError::Failed(reason)) => return Err(reason),
     }
-    std::io::Write::flush(&mut out)
-        .map_err(|e| format!("could not write {}: {e}", dest.display()))?;
-    let bytes = out.bytes;
-    let sha256 = hex::encode(sha2::Digest::finalize(out.hasher));
-    drop(file);
-    partial
-        .persist(dest)
-        .map_err(|e| format!("could not write {}: {}", dest.display(), e.error))?;
-    Ok((bytes, sha256))
+    paths::replace::replace_file(dest, &bytes, mode).map_err(|e| e.to_string())?;
+    let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    Ok((bytes.len() as u64, sha256))
 }
 
 pub(crate) trait ExportReporter {

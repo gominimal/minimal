@@ -57,7 +57,7 @@ pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
             tracing::debug!(%error, "no provider resolved: no completions");
             return Ok(());
         }
-        if needs_provider(cli.command.as_ref()) {
+        if provider_error_ends_run(cli.command.as_ref(), &error) {
             return Err(error);
         }
         tracing::debug!(%error, "no provider resolved: the command reads none");
@@ -120,6 +120,12 @@ pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
         None => Ok(()),
         Some(handoff) => Err(handoff.finish()),
     }
+}
+
+/// Whether a provider that did not resolve ends the run: for a command that reads a provider, and
+/// for every command when the old provider name was refused.
+pub(crate) fn provider_error_ends_run(command: Option<&Command>, error: &anyhow::Error) -> bool {
+    error.is::<hosts::OldProviderRefusal>() || needs_provider(command)
 }
 
 /// Whether `command` needs the provider: it talks to a host, or reports

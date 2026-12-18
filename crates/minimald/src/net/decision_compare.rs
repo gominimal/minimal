@@ -1,0 +1,490 @@
+//! Runs the relay's egress verdict and the shared kernel's decision on the same generated frames,
+//! for a set of box rules, and lists each frame the two answer differently.
+//!
+//! Every difference must match an entry of `testdata/expected_differences.json`, which names the
+//! box rules and the connections it covers, both answers and the one requirement that gives the
+//! shared kernel's answer. Every entry must match at least one difference, so the list holds no
+//! entry the decisions no longer disagree on.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::net::Ipv4Addr;
+
+use boxes::core::egress::{self, FrameVerdict};
+use boxes::{CredentialedUpstream, EgressPolicy, IpProto};
+use serde::Deserialize;
+
+use super::SwitchSubnet;
+use super::shared_decision::{SharedRules, shared_verdict};
+use super::switch::compiled_egress;
+
+const EXPECTED: &str = include_str!("testdata/expected_differences.json");
+
+/// The spec whose requirements the entries name.
+const SPEC: &str =
+    include_str!("../../../../docs/specs/34-spec-one-rule-one-place/34-spec-one-rule-one-place.md");
+
+const SUBNET: SwitchSubnet = super::DEFAULT_SUBNET;
+
+fn lease() -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(SUBNET.network()) + 10)
+}
+
+fn foreign() -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(SUBNET.network()) + 11)
+}
+
+/// A named set of box rules the comparison decides frames for.
+struct BoxRules {
+    name: &'static str,
+    policy: Option<boxes::BoxPolicy>,
+}
+
+fn egress_policy(
+    allow: Option<&[&str]>,
+    deny: Option<&[&str]>,
+    protocols: Option<&[IpProto]>,
+) -> EgressPolicy {
+    let strings = |list: &[&str]| list.iter().map(|entry| (*entry).to_owned()).collect();
+    EgressPolicy {
+        allow_subnets: allow.map(strings),
+        allow_dns_hosts: None,
+        allow_protocols: protocols.map(<[IpProto]>::to_vec),
+        deny_subnets: deny.map(strings),
+    }
+}
+
+fn with_egress(policy: EgressPolicy) -> Option<boxes::BoxPolicy> {
+    Some(boxes::BoxPolicy::new(Some(policy), None))
+}
+
+fn box_rules() -> Vec<BoxRules> {
+    let laned = {
+        let mut policy =
+            boxes::BoxPolicy::new(Some(egress_policy(Some(&["0.0.0.0/0"]), None, None)), None);
+        policy.credentialed_upstream = Some(CredentialedUpstream::default());
+        Some(policy)
+    };
+    vec![
+        BoxRules {
+            name: "no policy",
+            policy: None,
+        },
+        BoxRules {
+            name: "no egress section",
+            policy: Some(boxes::BoxPolicy::new(None, None)),
+        },
+        BoxRules {
+            name: "allow all",
+            policy: with_egress(egress_policy(Some(&["0.0.0.0/0"]), None, None)),
+        },
+        BoxRules {
+            name: "allow nothing",
+            policy: with_egress(egress_policy(Some(&[]), None, None)),
+        },
+        BoxRules {
+            name: "public web over tcp",
+            policy: with_egress(egress_policy(
+                Some(&["203.0.113.0/24"]),
+                None,
+                Some(&[IpProto::Tcp]),
+            )),
+        },
+        BoxRules {
+            name: "private lan with a denied block",
+            policy: with_egress(egress_policy(
+                Some(&["10.0.0.0/8", "192.168.0.0/16"]),
+                Some(&["10.9.0.0/16"]),
+                None,
+            )),
+        },
+        BoxRules {
+            name: "deny only",
+            policy: with_egress(egress_policy(None, Some(&["203.0.113.0/24"]), None)),
+        },
+        BoxRules {
+            name: "icmp only",
+            policy: with_egress(egress_policy(
+                Some(&["0.0.0.0/0"]),
+                None,
+                Some(&[IpProto::Icmp]),
+            )),
+        },
+        BoxRules {
+            name: "the switch block",
+            policy: with_egress(egress_policy(Some(&["100.64.0.0/10"]), None, None)),
+        },
+        BoxRules {
+            name: "credentialed upstream",
+            policy: laned,
+        },
+    ]
+}
+
+/// One generated frame and the words a person reads for it.
+struct Connection {
+    words: String,
+    frame: Vec<u8>,
+}
+
+const PROTO_ICMP: u8 = 1;
+const PROTO_TCP: u8 = 6;
+const PROTO_UDP: u8 = 17;
+
+/// An Ethernet frame holding a whole IPv4 datagram with a whole transport header and no payload.
+fn ipv4_frame(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, port: u16) -> Vec<u8> {
+    let l4: Vec<u8> = match proto {
+        PROTO_TCP => {
+            let mut tcp = vec![0u8; 20];
+            tcp.splice(0..4, [0xc0, 0x00, (port >> 8) as u8, port as u8]);
+            tcp.splice(12..14, [0x50, 0x02]);
+            tcp
+        }
+        PROTO_UDP => {
+            let mut udp = vec![0u8; 8];
+            udp.splice(0..6, [0xc0, 0x00, (port >> 8) as u8, port as u8, 0, 8]);
+            udp
+        }
+        _ => vec![8, 0, 0, 0, 0, 0, 0, 0],
+    };
+    let total = u16::try_from(20 + l4.len()).expect("a short datagram");
+    let mut frame = vec![0x02, 0, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2, 0x08, 0x00];
+    frame.extend_from_slice(&[
+        0x45,
+        0,
+        (total >> 8) as u8,
+        total as u8,
+        0,
+        0,
+        0,
+        0,
+        64,
+        proto,
+        0,
+        0,
+    ]);
+    frame.extend_from_slice(&src.octets());
+    frame.extend_from_slice(&dst.octets());
+    frame.extend_from_slice(&l4);
+    frame
+}
+
+fn arp_frame(sender: Ipv4Addr, target: Ipv4Addr) -> Vec<u8> {
+    let mut frame = vec![
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0, 0, 0, 0, 2, 0x08, 0x06,
+    ];
+    frame.extend_from_slice(&[0, 1, 0x08, 0x00, 6, 4, 0, 1, 0x02, 0, 0, 0, 0, 2]);
+    frame.extend_from_slice(&sender.octets());
+    frame.extend_from_slice(&[0; 6]);
+    frame.extend_from_slice(&target.octets());
+    frame
+}
+
+fn connections() -> Vec<Connection> {
+    let base = u32::from(SUBNET.network());
+    let destinations = [
+        SUBNET.gateway(),
+        SUBNET.host_alias(),
+        SUBNET.daemon_ip(),
+        SUBNET.box_egress_proxy_address(),
+        Ipv4Addr::from(base + 20),
+        Ipv4Addr::new(100, 100, 0, 1),
+        Ipv4Addr::new(169, 254, 169, 254),
+        Ipv4Addr::new(127, 0, 0, 1),
+        Ipv4Addr::new(10, 1, 2, 3),
+        Ipv4Addr::new(10, 9, 0, 1),
+        Ipv4Addr::new(172, 16, 0, 1),
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(203, 0, 113, 7),
+        Ipv4Addr::new(198, 51, 100, 7),
+        Ipv4Addr::new(224, 0, 0, 251),
+        Ipv4Addr::new(255, 255, 255, 255),
+    ];
+    let services = [
+        (PROTO_TCP, 80),
+        (PROTO_TCP, 443),
+        (PROTO_TCP, 8118),
+        (PROTO_TCP, 53),
+        (PROTO_UDP, 53),
+        (PROTO_UDP, 123),
+        (PROTO_ICMP, 0),
+    ];
+    let mut out = Vec::new();
+    for dst in destinations {
+        for (proto, port) in services {
+            let words = match proto {
+                PROTO_TCP => format!("tcp {dst}:{port}"),
+                PROTO_UDP => format!("udp {dst}:{port}"),
+                _ => format!("icmp {dst}"),
+            };
+            out.push(Connection {
+                words,
+                frame: ipv4_frame(lease(), dst, proto, port),
+            });
+        }
+    }
+    let public = Ipv4Addr::new(203, 0, 113, 7);
+    out.push(Connection {
+        words: format!("tcp {public}:443 from {}", foreign()),
+        frame: ipv4_frame(foreign(), public, PROTO_TCP, 443),
+    });
+    out.push(Connection {
+        words: format!("arp for {}", SUBNET.gateway()),
+        frame: arp_frame(lease(), SUBNET.gateway()),
+    });
+    out.push(Connection {
+        words: format!("arp for {} from {}", SUBNET.gateway(), foreign()),
+        frame: arp_frame(foreign(), SUBNET.gateway()),
+    });
+    let mut ipv6 = vec![0x02, 0, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2, 0x86, 0xdd];
+    ipv6.extend_from_slice(&[0x60; 40]);
+    out.push(Connection {
+        words: "ipv6".to_owned(),
+        frame: ipv6,
+    });
+    let mut vlan = vec![
+        0x02, 0, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2, 0x81, 0x00, 0, 1, 0x08, 0x00,
+    ];
+    vlan.extend_from_slice(
+        ipv4_frame(lease(), public, PROTO_TCP, 443)
+            .get(14..)
+            .expect("a whole frame"),
+    );
+    out.push(Connection {
+        words: "vlan-tagged tcp 203.0.113.7:443".to_owned(),
+        frame: vlan,
+    });
+    let short = ipv4_frame(lease(), public, PROTO_TCP, 443);
+    out.push(Connection {
+        words: "ipv4 cut before its addresses".to_owned(),
+        frame: short.get(..24).expect("a whole frame").to_vec(),
+    });
+    out
+}
+
+/// A frame the two decisions answer differently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Difference {
+    rules: &'static str,
+    policy: String,
+    connection: String,
+    today: String,
+    shared: String,
+}
+
+impl fmt::Display for Difference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "box rules \"{}\" ({})\n  connection: {}\n  today:  {}\n  shared: {}",
+            self.rules, self.policy, self.connection, self.today, self.shared
+        )
+    }
+}
+
+fn answer(verdict: FrameVerdict) -> String {
+    match verdict {
+        FrameVerdict::Admit => "admit".to_owned(),
+        FrameVerdict::Drop(reason) => format!("drop {}", reason.rule()),
+    }
+}
+
+fn differences() -> Vec<Difference> {
+    let mut out = Vec::new();
+    let connections = connections();
+    for rules in box_rules() {
+        let today = compiled_egress(rules.policy.as_ref(), SUBNET, lease(), None);
+        let shared = SharedRules::new(rules.policy.as_ref(), SUBNET, lease(), false)
+            .expect("the default subnet holds the switch's addresses");
+        for connection in &connections {
+            let today = answer(egress::verdict(
+                &egress::summarize(&connection.frame),
+                &today,
+            ));
+            let shared = answer(shared_verdict(&shared, &connection.frame));
+            if today != shared {
+                out.push(Difference {
+                    rules: rules.name,
+                    policy: format!("{:?}", rules.policy),
+                    connection: connection.words.clone(),
+                    today,
+                    shared,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// One entry of the list of expected differences.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expected {
+    rules: Vec<String>,
+    connections: Vec<String>,
+    today: String,
+    shared: String,
+    requirement: String,
+    why: String,
+}
+
+impl Expected {
+    fn covers(&self, difference: &Difference) -> bool {
+        self.rules.iter().any(|rules| rules == difference.rules)
+            && self.connections.contains(&difference.connection)
+            && self.today == difference.today
+            && self.shared == difference.shared
+    }
+
+    /// Whether `difference` is the one this entry states for the box rules `rules` and the
+    /// connection `connection`.
+    fn covers_pair(&self, rules: &str, connection: &str, difference: &Difference) -> bool {
+        difference.rules == rules
+            && difference.connection == connection
+            && self.today == difference.today
+            && self.shared == difference.shared
+    }
+}
+
+/// One pairing of box rules and a connection that an entry states, and that no difference shows.
+struct StalePair<'a> {
+    entry: &'a Expected,
+    rules: &'a str,
+    connection: &'a str,
+}
+
+fn expected() -> Vec<Expected> {
+    serde_json_lenient::from_str(EXPECTED).expect("the list of expected differences reads as JSON")
+}
+
+/// The differences no entry covers, and each pairing of box rules and a connection that an entry
+/// states and no difference shows.
+fn unnamed<'a>(
+    found: &'a [Difference],
+    expected: &'a [Expected],
+) -> (Vec<&'a Difference>, Vec<StalePair<'a>>) {
+    let unnamed = found
+        .iter()
+        .filter(|difference| !expected.iter().any(|entry| entry.covers(difference)))
+        .collect();
+    let mut stale = Vec::new();
+    for entry in expected {
+        for rules in &entry.rules {
+            for connection in &entry.connections {
+                let shown = found
+                    .iter()
+                    .any(|difference| entry.covers_pair(rules, connection, difference));
+                if !shown {
+                    stale.push(StalePair {
+                        entry,
+                        rules,
+                        connection,
+                    });
+                }
+            }
+        }
+    }
+    (unnamed, stale)
+}
+
+fn report(unnamed: &[&Difference], stale: &[StalePair<'_>]) -> String {
+    let mut text = String::new();
+    for difference in unnamed {
+        text.push_str(&format!(
+            "a difference no expected entry names:\n{difference}\n"
+        ));
+    }
+    for pair in stale {
+        text.push_str(&format!(
+            "an expected entry states {:?} with {:?}, and no difference shows it: {:?}\n",
+            pair.rules, pair.connection, pair.entry
+        ));
+    }
+    text
+}
+
+#[test]
+fn decision_comparison_lists_each_difference() {
+    let found = differences();
+    for difference in &found {
+        println!("{difference}");
+    }
+    let expected = expected();
+    let (unnamed, stale) = unnamed(&found, &expected);
+    assert!(
+        unnamed.is_empty() && stale.is_empty(),
+        "{}",
+        report(&unnamed, &stale)
+    );
+}
+
+#[test]
+fn decision_comparison_fails_on_an_unnamed_difference() {
+    let found = differences();
+    let mut expected = expected();
+    let unnamed_before: Vec<Difference> =
+        unnamed(&found, &expected).0.into_iter().cloned().collect();
+    let Some(dropped) = expected.pop() else {
+        panic!("the list of expected differences is empty, so no difference can go unnamed");
+    };
+    let (unnamed, _) = unnamed(&found, &expected);
+    let unnamed: Vec<&Difference> = unnamed
+        .into_iter()
+        .filter(|difference| !unnamed_before.contains(*difference))
+        .collect();
+    assert!(
+        !unnamed.is_empty(),
+        "dropping the entry {dropped:?} left every difference named"
+    );
+    assert!(unnamed.iter().all(|difference| dropped.covers(difference)));
+    let text = report(&unnamed, &[]);
+    let first = unnamed.first().expect("checked not empty");
+    for part in [
+        first.rules,
+        &first.policy,
+        &first.connection,
+        &first.today,
+        &first.shared,
+    ] {
+        assert!(
+            text.contains(part),
+            "the report leaves out {part:?}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn expected_differences_each_name_one_requirement() {
+    let expected = expected();
+    let rule_names: BTreeSet<&str> = box_rules().iter().map(|rules| rules.name).collect();
+    let connection_words: BTreeSet<String> = connections().into_iter().map(|c| c.words).collect();
+    for entry in &expected {
+        assert!(
+            !entry.rules.is_empty() && !entry.connections.is_empty(),
+            "{entry:?} covers nothing"
+        );
+        for rules in &entry.rules {
+            assert!(
+                rule_names.contains(rules.as_str()),
+                "{entry:?} names unknown box rules {rules:?}"
+            );
+        }
+        for connection in &entry.connections {
+            assert!(
+                connection_words.contains(connection),
+                "{entry:?} names an unknown connection {connection:?}"
+            );
+        }
+        assert_ne!(entry.today, entry.shared, "{entry:?} states no difference");
+        assert!(!entry.why.trim().is_empty(), "{entry:?} gives no reason");
+        let id = entry.requirement.as_str();
+        let well_formed = id
+            .strip_prefix("ORP-")
+            .is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()));
+        assert!(well_formed, "{entry:?} names {id:?}, not one requirement");
+        assert!(
+            SPEC.contains(&format!("**{id}**")),
+            "{entry:?} names {id:?}, which the spec does not state"
+        );
+    }
+}

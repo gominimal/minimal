@@ -357,6 +357,12 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::NetworkFlagRefusal>().is_some() {
         return minimal::NetworkFlagRefusal::EXIT_CODE;
     }
+    if e.downcast_ref::<minimal::FileIngressRefusal>().is_some() {
+        return minimal::FileIngressRefusal::EXIT_CODE;
+    }
+    if e.downcast_ref::<minimal::AddSessionRefusal>().is_some() {
+        return minimal::AddSessionRefusal::EXIT_CODE;
+    }
     if e.downcast_ref::<minimal::task::ProjectFileNotFound>()
         .is_some()
     {
@@ -2291,6 +2297,13 @@ mod tests {
                     .context(minimal::OutputWriteError),
                 "output_failed",
                 1,
+            ),
+            (
+                anyhow::Error::new(minimal::AddSessionRefusal {
+                    message: "min add --session is now --box. Run min add --box jq".into(),
+                }),
+                "unspecified",
+                2,
             ),
             (anyhow::anyhow!("something else"), "unspecified", 1),
         ];

@@ -2318,6 +2318,125 @@ fn wire_number(proto: IpProto) -> Option<u8> {
     }
 }
 
+/// Boxes and frames for tests that write to the gate what a box sends when the check inside the VM
+/// never ran. The frames go straight onto the gate's guest socket, so nothing but the box's
+/// registered rules decides them.
+#[cfg(test)]
+pub(crate) mod unchecked {
+    use std::net::Ipv4Addr;
+
+    use boxes::EgressPolicy;
+    use switch::SwitchSubnet;
+
+    use crate::box_registry::{BoxRegistration, BoxRegistry};
+
+    pub(crate) const TCP: u8 = 6;
+    pub(crate) const UDP: u8 = 17;
+
+    /// An allow list that names every IPv4 and every IPv6 address.
+    pub(crate) fn allow_everything() -> EgressPolicy {
+        EgressPolicy {
+            allow_subnets: Some(vec!["0.0.0.0/0".to_string(), "::/0".to_string()]),
+            ..EgressPolicy::default()
+        }
+    }
+
+    /// Registers `name` at `lease` with `policy` as its rules, and nothing a guest daemon would
+    /// add: no publish, no control request, no mark.
+    pub(crate) fn register(
+        registry: &BoxRegistry,
+        name: &str,
+        lease: [u8; 4],
+        policy: EgressPolicy,
+    ) {
+        registry.register(
+            BoxRegistration::new(name, Ipv4Addr::from(lease), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(policy),
+        );
+    }
+
+    /// IPv4 destinations a box with an address of its own never reaches: link-local, loopback,
+    /// and the shared range `100.64.0.0/10` outside `network`, at both ends of each range.
+    pub(crate) fn always_refused(network: SwitchSubnet) -> Vec<[u8; 4]> {
+        let shared_last = u32::from(Ipv4Addr::new(100, 127, 255, 254));
+        let after_network = u32::from(network.broadcast()) + 1;
+        let mut refused = vec![
+            [169, 254, 0, 1],
+            [169, 254, 169, 254],
+            [169, 254, 255, 254],
+            [127, 0, 0, 1],
+            [127, 255, 255, 254],
+            shared_last.to_be_bytes(),
+        ];
+        if after_network < shared_last {
+            refused.push((after_network + 1).to_be_bytes());
+        }
+        refused
+    }
+
+    /// An Ethernet frame that opens a connection from `src` to `dst`:`port`: a bare TCP SYN, or a
+    /// UDP datagram carrying `payload`. TCP carries no payload.
+    pub(crate) fn connection(
+        src: [u8; 4],
+        proto: u8,
+        dst: [u8; 4],
+        port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut transport = Vec::new();
+        transport.extend_from_slice(&40000u16.to_be_bytes());
+        transport.extend_from_slice(&port.to_be_bytes());
+        if proto == TCP {
+            transport
+                .extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xff, 0xff, 0, 0, 0, 0]);
+        } else {
+            let length = u16::try_from(8 + payload.len()).unwrap();
+            transport.extend_from_slice(&length.to_be_bytes());
+            transport.extend_from_slice(&[0, 0]);
+            transport.extend_from_slice(payload);
+        }
+        let total = u16::try_from(20 + transport.len()).unwrap();
+        let mut frame = vec![0x52, 0x54, 0, 0, 0, 1, 0x52, 0x54, 0, 0, 0, 2, 0x08, 0x00];
+        frame.extend_from_slice(&[0x45, 0]);
+        frame.extend_from_slice(&total.to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0, 64, proto, 0, 0]);
+        frame.extend_from_slice(&src);
+        frame.extend_from_slice(&dst);
+        frame.extend_from_slice(&transport);
+        frame
+    }
+
+    /// An Ethernet frame carrying an IPv6 TCP SYN to `dst`:`port`.
+    pub(crate) fn ipv6_connection(dst: [u8; 16], port: u16) -> Vec<u8> {
+        let mut frame = vec![0x52, 0x54, 0, 0, 0, 1, 0x52, 0x54, 0, 0, 0, 2, 0x86, 0xdd];
+        frame.extend_from_slice(&[0x60, 0, 0, 0]);
+        frame.extend_from_slice(&20u16.to_be_bytes());
+        frame.extend_from_slice(&[TCP, 64]);
+        frame.extend_from_slice(&[0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+        frame.extend_from_slice(&dst);
+        frame.extend_from_slice(&40000u16.to_be_bytes());
+        frame.extend_from_slice(&port.to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xff, 0xff, 0, 0, 0, 0]);
+        frame
+    }
+
+    /// A standard DNS query with one A question for `name`, written in dotted form.
+    pub(crate) fn a_query(name: &str) -> Vec<u8> {
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            query.push(u8::try_from(label.len()).unwrap());
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        query
+    }
+
+    /// The name the shared table of refusal reasons gives `rule`.
+    pub(crate) fn table_name(rule: u8) -> &'static str {
+        netcore::report::NAMES[usize::from(rule)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

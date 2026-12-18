@@ -903,7 +903,7 @@ pub(crate) fn declared_task(
         bail!(untrimmed_task_message(task));
     }
     crate::human_errors::note_project_dir(dir.as_std_path());
-    let file = match mfile::File::from_dir_recursive(dir.as_std_path()) {
+    let file = match crate::project_file(dir) {
         Ok(f) => f,
         Err(mfile::Error::NotFound) => {
             return Err(ProjectFileNotFound {
@@ -1482,6 +1482,10 @@ pub(crate) async fn run_entry_with(
     args: RunEntry,
     proxy: crate::ProxyHost,
 ) -> Result<boxes::SessionId, anyhow::Error> {
+    if !crate::in_one_project_reading() {
+        return crate::with_one_project_reading(Box::pin(run_entry_with(global, args, proxy)))
+            .await;
+    }
     // A network flag typed after the task's first argument would reach the
     // task and leave the box's network unset, so the run refuses it.
     let typed = std::env::args_os()
@@ -1511,7 +1515,7 @@ pub(crate) async fn run_entry_with(
     // creates anything. A lifetime other than `until_complete` from any
     // layer of the entry's expansion is one of them. A broken file is left
     // to `declared_task`, which names it.
-    match mfile::File::from_dir_recursive(utf8_path.as_std_path()) {
+    match crate::project_file(&utf8_path) {
         Ok(file) => {
             // The load prints nothing. Its deprecation hints and
             // unknown-field warnings print here, on stderr, each once.
@@ -3045,18 +3049,18 @@ mod tests {
         .expect_err("an egress flag on a none box is refused");
     }
 
-    /// A more specific `mode` spelled `no-net` clears the `ingress` of an
-    /// earlier layer as `none` does, so that ingress does not refuse the
-    /// run. An `ingress` with no such mode still does.
+    /// A more specific `mode = "none"` clears the `ingress` of an earlier
+    /// layer, so that ingress does not refuse the run. An `ingress` with no
+    /// such mode still refuses.
     #[test]
-    fn task_legacy_no_net_mode_clears_inherited_ingress() {
+    fn task_none_mode_clears_inherited_ingress() {
         let (_dir, project) = project_with(
             "[defaults.network]\nmode = \"own_ip\"\ningress = [{ port = 8080 }]\n\n\
-             [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"no-net\"\n\n\
+             [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"none\"\n\n\
              [tasks.online]\nexec = 'true'\n",
         );
         let offline = box_network(&project, "offline", None, &crate::EgressArgs::default())
-            .expect("no-net clears the inherited ingress");
+            .expect("none clears the inherited ingress");
         assert_eq!(offline.mode, boxes::NetworkMode::NoNet);
         assert_eq!(offline.policy.ingress, None);
         let online = box_network(&project, "online", None, &crate::EgressArgs::default())
@@ -3101,15 +3105,13 @@ mod tests {
         assert_eq!(net.mode, boxes::NetworkMode::HostNet);
         assert_eq!(net.mode_layer, None);
 
-        // A legacy spelling in `[defaults.task]` reads as the current mode,
-        // with its hint.
+        // A mode in `[defaults.task]` names that table as its layer.
         let (_dir, defaults) = project_with(
-            "[defaults.task.network]\nmode = \"own-ip\"\n\n[tasks.lint]\nexec = 'true'\n",
+            "[defaults.task.network]\nmode = \"own_ip\"\n\n[tasks.lint]\nexec = 'true'\n",
         );
         let net = box_network(&defaults, "lint", None, &crate::EgressArgs::default()).unwrap();
         assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
         assert_eq!(net.mode_layer.as_deref(), Some("[defaults.task]"));
-        assert_eq!(net.hints.len(), 1, "{:?}", net.hints);
 
         // On a host that runs boxes in a VM, a box with no terminal and no
         // written name refuses the file's own_ip.
@@ -3606,7 +3608,7 @@ mod tests {
             "[defaults.session.network]\nquic443 = \"block\"\n\n\
              [tasks.build]\nexec = 'true'\n\n\
              [tasks.build.network]\nmode = \"own_ip\"\n\
-             egress_allow_dns = [\"build.example\"]\n\n\
+             egress = { allow_dns_hosts = [\"build.example\"] }\n\n\
              [tasks.lint]\nexec = 'true'\n",
         );
         let net = box_network(&applied, "build", None, &crate::EgressArgs::default())
