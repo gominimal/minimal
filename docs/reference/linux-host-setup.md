@@ -141,4 +141,12 @@ carries a line that starts with `minimal-classifier: refused`.
 The rules read the DNS servers in `/etc/resolv.conf` when they are
 installed. Run `min finalize-install` again after those servers change.
 Run it again after you upgrade Minimal too. `min finalize-install --show`
-names rules from an older version as missing their current version.
+names rules from an older version as missing their current version. It
+also names rules whose DNS servers in a refused range are not the ones
+`/etc/resolv.conf` names now.
+
+While the rules are out of date, boxes still start. A box that shares
+this machine's address is not refused link-local addresses and
+`100.64.0.0/10` by rules from an older version. The create of each such
+box prints a note that the rules are out of date, with
+`min finalize-install` as the command that updates them.
