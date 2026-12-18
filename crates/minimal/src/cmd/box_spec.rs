@@ -1289,6 +1289,9 @@ fn expand_entry(
     for layer in &loadout_layers {
         mfile::expand::check_loadout_vars(layer).map_err(invalid)?;
     }
+    // The entry's grants as the start reads them, for the start's checks below.
+    let start_grants =
+        super::box_verbs::project_bep_and_grants(&root, Some(&entry.name), &selected)?;
     let loadouts = Some(
         selected
             .loadouts
@@ -1389,84 +1392,83 @@ fn expand_entry(
             }
         }
     }
-    // The network that `min box start` sends with the same
-    // flags, from the functions it calls.
+    // The network that `min box start` sends with the same flags, from the functions it calls,
+    // with its refusals.
     let network_label = sources.get("network").cloned();
     let network_source = |key: &str| network_origins.get(key).cloned().unwrap_or_default();
-    let ingress_sources: Vec<String>;
-    let none_flag_cleared: bool;
-    let (mode, mode_source, egress, ingress, service_hosts, loadout_items, uses_layer) = {
-        let mut activate = crate::ActivateArgs::unflagged();
-        activate.network = overrides.network;
-        activate.ingress.clone_from(&overrides.ingress);
-        activate.egress.clone_from(&overrides.egress);
-        let (port_mappings, flags) = super::box_verbs::flag_network_overrides(&activate)?;
-        let mut project_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
-        // As the start does, `--network none` drops the
-        // entry's `network.egress` and `network.ingress`.
-        none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
-            &mut project_egress,
-            overrides.network,
-        );
-        // As `min box start` sends them, the entry's `network.mode`
-        // applies when no `--network` replaces it, and each `--ingress` adds
-        // a mapping after the entry's `network.ingress`.
-        let file_ingress = project_egress.ingress.take();
-        let (mode, source) = match (overrides.network, project_egress.mode) {
-            (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
-            (None, Some(mode)) => (mode, network_source("mode")),
-            (None, None) => (
-                activate.network_mode().into(),
-                vec![DEFAULT_SOURCE.to_owned()],
-            ),
-        };
-        let mut ingress_source = Vec::new();
-        if file_ingress.is_some() {
-            ingress_source.extend(network_source("ingress"));
-        }
-        if file_ingress.is_none() || !overrides.ingress.is_empty() {
-            ingress_source.push(COMMAND_LINE.to_owned());
-        }
-        let port_mappings = match file_ingress {
-            Some(file_mappings) => super::box_verbs::union_ingress(file_mappings, port_mappings),
-            None => port_mappings,
-        };
-        let mut egress = super::box_verbs::effective_egress(
-            project_egress.policy,
-            flags,
-            activate.egress.deny_all_egress,
-        );
-        // As `min box start` resolves them.
-        super::box_verbs::resolve_services(
-            &project_egress.uses,
-            mode,
-            activate.egress.deny_all_egress,
-            &mut egress,
-        );
-        // What the selected loadouts bring, as the start
-        // joins it after the box's own `uses`.
-        super::box_verbs::resolve_loadout_network(
-            &loadout_network,
-            &loadout_services,
-            mode,
-            activate.egress.deny_all_egress,
-            &mut egress,
-        );
-        let service_hosts = std::mem::take(&mut egress.service_hosts);
-        let loadout_items = std::mem::take(&mut egress.loadout_items);
-        let policy =
-            super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
-        ingress_sources = ingress_source;
-        (
-            mode,
-            source,
-            policy.egress,
-            policy.ingress,
-            service_hosts,
-            loadout_items,
-            project_egress.uses_layer,
-        )
+    let mut activate = crate::ActivateArgs::unflagged();
+    activate.network = overrides.network;
+    activate.ingress.clone_from(&overrides.ingress);
+    activate.egress.clone_from(&overrides.egress);
+    let (port_mappings, flags) = super::box_verbs::flag_network_overrides(&activate)?;
+    let mut project_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
+    // `--network none` drops the entry's `network.egress` and `network.ingress`.
+    let none_flag_cleared = overrides.network == Some(crate::cli::CliNetworkMode::NoNet);
+    let file_ingress = !none_flag_cleared && project_egress.ingress.is_some();
+    let mode_source = match (overrides.network, project_egress.mode) {
+        (Some(_), _) => vec![COMMAND_LINE.to_owned()],
+        (None, Some(_)) => network_source("mode"),
+        (None, None) => vec![DEFAULT_SOURCE.to_owned()],
     };
+    let mode_layer = project_egress
+        .mode_layer
+        .clone()
+        .filter(|_| overrides.network.is_none() && project_egress.mode.is_some());
+    let (cli_mode, port_mappings) =
+        super::box_verbs::created_box_network(&activate, &mut project_egress, port_mappings)?;
+    activate.network = Some(cli_mode);
+    let mode: boxes::NetworkMode = cli_mode.into();
+    // As `min box start` sends them, each `--ingress` adds a mapping after the entry's
+    // `network.ingress`.
+    let mut ingress_sources = Vec::new();
+    if file_ingress {
+        ingress_sources.extend(network_source("ingress"));
+    }
+    if !file_ingress || !overrides.ingress.is_empty() {
+        ingress_sources.push(COMMAND_LINE.to_owned());
+    }
+    let uses_layer = project_egress.uses_layer.clone();
+    let mut egress =
+        super::box_verbs::box_effective_egress(project_egress, flags, mode, &activate.egress)?;
+    // What the selected loadouts bring, as the start joins it after the box's own `uses`.
+    super::box_verbs::resolve_loadout_network(
+        &loadout_network,
+        &loadout_services,
+        mode,
+        activate.egress.deny_all_egress,
+        &mut egress,
+    );
+    let service_hosts = std::mem::take(&mut egress.service_hosts);
+    let loadout_items = std::mem::take(&mut egress.loadout_items);
+    let policy = super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
+    let (egress, ingress) = (policy.egress, policy.ingress);
+    // An entry with no terminal runs as `min box run` runs it, which needs a written name for an
+    // own-address box on a host that runs boxes in a VM.
+    let kind = crate::daemon_host_kind(global);
+    if !super::box_verbs::entry_spec_io(&root, Some(&entry.name))?.pty_enabled {
+        super::box_verbs::refuse_unnamed_own_ip_run_on_vm_host(
+            mode,
+            kind,
+            mode_layer.as_deref(),
+            super::box_verbs::expanded_box_name(&spec).is_some(),
+            &entry.name,
+        )?;
+    }
+    // The grant and store checks of `min box start`, with the same network, egress and host
+    // facts. A store rule that asks counts as a yes, because a start at a terminal asks it. The
+    // store holds every item, so what this host's store holds does not change the preview.
+    let (start_bep, start_secrets, start_env, _) = &start_grants;
+    super::box_verbs::check_box_grants(
+        global,
+        &root,
+        Some(&entry.name),
+        super::box_verbs::creation_host(kind, &activate),
+        egress.as_ref(),
+        (start_bep, start_secrets, start_env),
+        true,
+        &mut |_| Ok(true),
+        &super::box_verbs::EveryItemStore,
+    )?;
     let mut left_out: Vec<LeftOut> = loadout_services
         .iter()
         .filter_map(|service| {
