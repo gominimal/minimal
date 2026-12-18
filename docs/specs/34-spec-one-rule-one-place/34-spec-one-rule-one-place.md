@@ -272,6 +272,11 @@ After this ships, the command line, the dashboard, the daemon, the VM program, t
   verify:   cargo nextest run -p minimald-rpc message_encodings_are_unchanged
   <!-- epic hard constraint; ubiquitous -->
 
+- **ORP-037** THE SYSTEM SHALL encode the ConfigureLoadout request, the ConfigureLoadout response and the SubmitVerdict request with the field `attachments` where release 0.8.0 encoded the field `patches`, and refuse an encoding of these messages that carries `patches`.
+  tier:     T0
+  verify:   cargo nextest run -p minimald-rpc message_encodings_are_unchanged
+  <!-- accepted 0.8.0 wire break; ubiquitous -->
+
 ## Non-goals
 
 - Removal of the two commands that use a remote build server: they stay, because a remote build server is in use.

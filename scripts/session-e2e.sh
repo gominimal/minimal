@@ -92,6 +92,12 @@
 #                                    restart` of an until_stopped box ends it
 #                                    with 254 and the restart line, on the
 #                                    first try (#3635).
+#   attached_box_runs_past_its_timeout
+#                                    a box runs past its timeout while
+#                                    attached: the terminal names the
+#                                    timeout and `min box attach`, the
+#                                    attach exits 0, and `min ls` lists the
+#                                    box as exited (timeout)
 #   session_rename                   `min box rename`; rename-to-self refused
 #   session_outbound_request         an outbound request from inside the session (NET-107)
 #   own_ip                           `--network own_ip` tap + switch attach
@@ -561,6 +567,7 @@ PK_SEED_DIR="" # seeded by the project task Box Type proof below; removed on tea
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
 AE_SEED_DIR="" # seeded by the attach-end proof's restart step; removed on teardown
+ATO_SEED_DIR="" # seeded by the attached-timeout proof; removed on teardown
 ATTACHMENT_SRC_DIR="" # attachment sources for the attachment-modes proof; removed on teardown
 SKIP_SEED_DIR="" # seeded by the skip-lane scaffold proof below; removed on teardown
 OWNIP_SEED_DIR="" # seeded by the own-IP proof below; removed on teardown
@@ -1438,6 +1445,7 @@ teardown() {
   fi
   [ -n "$HOOK_SEED_DIR" ] && rm -rf "$HOOK_SEED_DIR"
   [ -n "$AE_SEED_DIR" ] && rm -rf "$AE_SEED_DIR"
+  [ -n "$ATO_SEED_DIR" ] && rm -rf "$ATO_SEED_DIR"
   [ -n "$ATTACHMENT_SRC_DIR" ] && rm -rf "$ATTACHMENT_SRC_DIR"
   [ -n "$SKIP_SEED_DIR" ] && rm -rf "$SKIP_SEED_DIR"
   [ -n "$OWNIP_SEED_DIR" ] && rm -rf "$OWNIP_SEED_DIR"
@@ -2739,6 +2747,147 @@ echo "stop while attached: exit 254, one line that names the stop"
 
 mnl box rm --force "$ae_sid" </dev/null >/dev/null 2>&1 || true
 echo "attach-end proof OK"
+echo "::endgroup::"
+}
+
+# ---------------------------------------------------------------------------
+# Attached-timeout proof: a box whose entry sets a timeout runs past it while
+# a terminal is attached. The attached terminal says once that the box ran
+# past its timeout and kept its files, and names `min box attach <name>` to
+# start it again. `min box attach` exits 0, because the box ended as
+# `exited`. `min ls` lists the box as `exited (timeout)`, and `min ls --json`
+# gives state `exited` with reason `timeout`. On a native lane the daemon log
+# holds one line that the box ran past its timeout. Each failure names its
+# step: the terminal, the exit code, the listing or the daemon log.
+ato_restore_log() {
+  if hook_log_readable; then
+    if [ -n "$ATO_SAVED_RUST_LOG" ]; then export RUST_LOG="$ATO_SAVED_RUST_LOG"; else unset RUST_LOG; fi
+  fi
+}
+ato_fail() {
+  mnl box rm --force "$ato_name" </dev/null >/dev/null 2>&1 || true
+  rm -rf "$ATO_SEED_DIR"; ATO_SEED_DIR=""
+  ato_restore_log
+  fail
+}
+
+proof_attached_box_runs_past_its_timeout() {
+if ! command -v python3 >/dev/null 2>&1; then
+  not_run attached_box_runs_past_its_timeout "python3 is not on PATH, and the attach needs it to drive a real pty"
+  return 0
+fi
+echo "::group::attached-timeout proof (a box runs past its timeout while attached)"
+ato_name="e2e-attach-timeout"
+ato_secs=30
+ATO_SEED_DIR="$(hook_mktemp /tmp/mnlato.XXXXXX)"
+{
+  hook_seed_preamble
+  printf '\n[sessions.ato]\ntimeout = %s\n' "$ato_secs"
+} > "$ATO_SEED_DIR/minimal.toml"
+mkdir "$ATO_SEED_DIR/.git"
+# The timeout record is INFO from minimald::box_actor, and the lane filter
+# keeps only warn and minimald::exec=info. A daemon reads its filter once at
+# spawn, so stop the daemon here and let the start below spawn one that
+# keeps the record.
+if hook_log_readable; then
+  mnl host stop "$E2E_HOST" >/dev/null 2>&1 || true # a standalone run has no daemon yet
+  ATO_SAVED_RUST_LOG="${RUST_LOG:-}"
+  export RUST_LOG="warn,minimald::exec=info,minimald::box_actor=info"
+fi
+# The timeout starts when the box's entrypoint starts, which is after this
+# clock reading, so an attach that the timeout ends takes at least the
+# timeout measured from here.
+ato_t0=$(date +%s)
+# shellcheck disable=SC2086
+out="$(cd "$ATO_SEED_DIR" && mnl session start ato --detach --name "$ato_name" ${E2E_ACTIVATE_ARGS:-} 2>"$WORK/ato-start.err")" || {
+  echo "::error::'min session start ato --detach --name $ato_name' failed for the attached-timeout proof"
+  echo "--- stderr ---"; cat "$WORK/ato-start.err" 2>/dev/null || true
+  ato_fail
+}
+ato_sid="$(printf '%s\n' "$out" | tail -n1 | tr -d '\r')"
+
+# The shell sleeps longer than the timeout, so only the timeout ends the
+# attach. The driver kills an attach at its own deadline of 240 s, and it
+# exits 0 only when `min box attach` exits 0.
+ato_rc=0
+# shellcheck disable=SC2086 # E2E_MINIMAL_ARGS must word-split.
+E2E_PTY_COMMANDS="sleep 600" E2E_PTY_EXPECT_EXIT=0 \
+  python3 "$ROOT/scripts/e2e-attach-pty.py" - min ${E2E_MINIMAL_ARGS:-} box attach "$ato_name" \
+  >"$WORK/ato.out" 2>"$WORK/ato.err" || ato_rc=$?
+ato_t1=$(date +%s)
+if [ "$((ato_t1 - ato_t0))" -lt "$ato_secs" ]; then
+  echo "::error::the terminal: the attach to $ato_name ended $((ato_t1 - ato_t0)) s after the box was started, before its timeout of $ato_secs s"
+  echo "--- transcript ---"; cat "$WORK/ato.out" 2>/dev/null || true
+  echo "--- stderr ---"; cat "$WORK/ato.err" 2>/dev/null || true
+  ato_fail
+fi
+
+ato_line="$ato_name ran past its timeout and ended. Its files are kept."
+ato_lines="$(grep -cF "$ato_line" "$WORK/ato.out" || true)"
+if [ "$ato_lines" != 1 ]; then
+  echo "::error::the terminal: the attach printed '$ato_line' $ato_lines times (expected once)"
+  echo "--- transcript ---"; cat "$WORK/ato.out" 2>/dev/null || true
+  echo "--- stderr ---"; cat "$WORK/ato.err" 2>/dev/null || true
+  ato_fail
+fi
+if ! grep -qF "min box attach $ato_name" "$WORK/ato.out"; then
+  echo "::error::the terminal: the attach did not name 'min box attach $ato_name' to start the box again"
+  echo "--- transcript ---"; cat "$WORK/ato.out" 2>/dev/null || true
+  ato_fail
+fi
+if grep -qF "Exit, leaving the session filesystem" "$WORK/ato.out" \
+  || grep -qF "No files changed since activation." "$WORK/ato.out"; then
+  echo "::error::the terminal: the attach that the timeout ended showed the shell-exit prompt"
+  echo "--- transcript ---"; cat "$WORK/ato.out" 2>/dev/null || true
+  ato_fail
+fi
+if [ "$ato_rc" != 0 ]; then
+  echo "::error::the exit code: 'min box attach $ato_name' did not exit 0 after the timeout (the box ended as exited), or the driver killed it at its deadline"
+  echo "--- driver stderr ---"; cat "$WORK/ato.err" 2>/dev/null || true
+  ato_fail
+fi
+
+ato_json="$(mnl ls --json </dev/null 2>"$WORK/ato-ls-json.err")" || ato_json=""
+if ! printf '%s' "$ato_json" | jq -e --arg name "$ato_name" \
+  'map(select(.name == $name)) | length == 1 and .[0].state == "exited" and .[0].reason == "timeout" and .[0].exit_code == null' \
+  >/dev/null 2>&1; then
+  echo "::error::the listing: 'min ls --json' does not show $ato_name as exited with reason timeout and no exit code"
+  echo "--- min ls --json ---"; printf '%s\n' "$ato_json"
+  cat "$WORK/ato-ls-json.err" 2>/dev/null || true
+  ato_fail
+fi
+ato_ls="$(mnl ls -o wide </dev/null 2>"$WORK/ato-ls.err")" || ato_ls=""
+ato_row="$(printf '%s\n' "$ato_ls" | grep -F " $ato_name " || true)"
+if ! grep -qF "exited (timeout)" <<<"$ato_row"; then
+  echo "::error::the listing: 'min ls -o wide' does not list $ato_name as 'exited (timeout)'"
+  echo "--- min ls -o wide ---"; printf '%s\n' "$ato_ls"
+  cat "$WORK/ato-ls.err" 2>/dev/null || true
+  ato_fail
+fi
+
+if hook_log_readable; then
+  ato_logged="$(find "$XDG_STATE_HOME/minimal/logs" -name 'minimald.log.*' -type f \
+    -exec grep -h -- "the box ran past its timeout; ending it" {} + 2>/dev/null \
+    | grep -cF "$ato_sid" || true)"
+  if [ "$ato_logged" != 1 ]; then
+    echo "::error::the daemon log: it records the timeout of box $ato_sid $ato_logged times (expected once)"
+    ato_fail
+  fi
+else
+  not_run attached_box_runs_past_its_timeout_daemon_log "the daemon log is inside the VM on this lane"
+fi
+
+mnl box rm --force "$ato_name" </dev/null >/dev/null 2>&1 || true
+rm -rf "$ATO_SEED_DIR"; ATO_SEED_DIR=""
+ato_restore_log
+# The daemon stop above also stopped the shared session, and a stopped box
+# runs no command. Replace it with a running one for the proofs after this.
+if hook_log_readable && [ -n "${sid:-}" ]; then
+  mnl box rm --force "$SESSION_NAME" </dev/null >/dev/null 2>&1 || true
+  sid=""
+  proof_shared_session
+fi
+echo "attached-timeout proof OK (the attach ended $((ato_t1 - ato_t0)) s after the start with exit 0, listed as exited (timeout))"
 echo "::endgroup::"
 }
 
@@ -9491,6 +9640,154 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   echo "min box run --detach e2e-pt-check: box $pk_id ended 0, network mode none"
   pk_cleanup
   echo "project task Box Type proof OK (min task run and min box run run a [boxes] entry of a type that extends task; its box takes the type's defaults.network)"
+  echo "::endgroup::"
+fi
+}
+
+# ---------------------------------------------------------------------------
+# A started box has the network settings that `min box spec` previewed for
+# its entry. The seed declares a session entry with own_ip and one allowed
+# name, and a task entry with no network. Each entry is previewed with
+# `min box spec <entry> -o json`, then started from every command that
+# starts it: `min session start` and `min box start` for the session entry,
+# `min task run` and `min box run` for the task entry. The stored spec of
+# each box must have the preview's network mode and egress. The session
+# entry needs a switch for its own address, so without one only the task
+# entry runs.
+proof_started_box_matches_its_preview() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  echo "::group::started box matches its preview"
+  sp_switch=""
+  if [ -n "${MINVMD_GVPROXY_BIN:-}" ] || [ -n "$E2E_NATIVE_SWITCH" ]; then
+    sp_switch=1
+    native_switch_daemon
+  fi
+  SP_SEED_DIR="$(hook_mktemp /tmp/mnlsp.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[sessions.e2e-sp-web.network]\nmode = "own_ip"\negress = { allow_dns_hosts = ["example.com"] }\n'
+    printf '\n[tasks.e2e-sp-build]\necho = "SP_TASK_OK"\nnetwork = { mode = "none" }\n'
+  } > "$SP_SEED_DIR/minimal.toml"
+  mkdir "$SP_SEED_DIR/.git"
+  SP_SIDS=""
+  sp_cleanup() {
+    for sp_sid in $SP_SIDS; do mnl box rm --force "$sp_sid" </dev/null >/dev/null 2>&1 || true; done
+    SP_SIDS=""
+    rm -rf "$SP_SEED_DIR"; SP_SEED_DIR=""
+  }
+  # sp_network <json>: the network mode and egress of a spec, as one sorted
+  # JSON line per setting. A stored spec writes each unset egress list as
+  # null, and a preview leaves the key out because it renders through TOML,
+  # so null keys are dropped before the two are compared.
+  sp_network() {
+    jq -c -S '.spec.network
+      | {mode: .mode},
+        {egress: (.egress | if . == null then null else del(.. | nulls) end)}' <<<"$1"
+  }
+  # sp_preview <entry>: the network settings `min box spec` previews. It runs
+  # inside a command substitution, where `fail` would end only the subshell,
+  # so it reports on stderr and returns 1, and the caller calls `fail`.
+  sp_preview() {
+    local sp_text sp_lines
+    sp_text="$(cd "$SP_SEED_DIR" && mnl box spec "$1" -o json </dev/null 2>"$WORK/sp-preview.err")" || {
+      echo "::error::'min box spec $1 -o json' failed for the entry $1" >&2
+      cat "$WORK/sp-preview.err" >&2 2>/dev/null || true
+      return 1
+    }
+    sp_lines="$(sp_network "$sp_text")" && [ -n "$sp_lines" ] || {
+      echo "::error::'min box spec $1 -o json' printed no network settings for the entry $1" >&2
+      printf '%s\n' "$sp_text" >&2
+      return 1
+    }
+    printf '%s\n' "$sp_lines"
+  }
+  # sp_check <entry> <command> <box> <preview>: the stored spec of the box
+  # that <command> started has the preview's settings. A difference names
+  # each setting, its previewed value and its started value.
+  sp_check() {
+    local sp_stored sp_started sp_line sp_key sp_differ=""
+    if [ -z "$4" ]; then
+      echo "::error::entry $1, started from '$2': the preview is empty, so there is nothing to compare"
+      sp_cleanup
+      fail
+    fi
+    sp_stored="$(mnl box spec "$3" -o json </dev/null 2>"$WORK/sp-stored.err")" || {
+      echo "::error::'min box spec $3 -o json' failed for the box that '$2 $1' started"
+      cat "$WORK/sp-stored.err" 2>/dev/null || true
+      sp_cleanup
+      fail
+    }
+    sp_started="$(sp_network "$sp_stored")"
+    while IFS= read -r sp_line; do
+      sp_key="$(jq -r 'keys[0]' <<<"$sp_line")"
+      if ! grep -qxF "$sp_line" <<<"$sp_started"; then
+        echo "::error::entry $1, started from '$2': network.$sp_key differs from its preview"
+        echo "  preview: $sp_line"
+        echo "  started: $(grep -F "\"$sp_key\"" <<<"$sp_started" || echo '(absent)')"
+        sp_differ=1
+      fi
+    done <<<"$4"
+    if [ -n "$sp_differ" ]; then
+      echo "--- stored spec of box $3 ---"; printf '%s\n' "$sp_stored"
+      sp_cleanup
+      fail
+    fi
+    echo "$2 $1: box $3 has the previewed settings $(tr '\n' ' ' <<<"$4")"
+  }
+
+  if [ -n "$sp_switch" ]; then
+    sp_web="$(sp_preview e2e-sp-web)" || { sp_cleanup; fail; }
+    for sp_noun in session box; do
+      sp_sid="$(cd "$SP_SEED_DIR" && mnl "$sp_noun" start e2e-sp-web --detach --no-input \
+        --name "e2e-sp-$sp_noun" 2>"$WORK/sp-$sp_noun.err")" || {
+        echo "::error::'min $sp_noun start e2e-sp-web' did not start the entry"
+        echo "--- stderr ---"; cat "$WORK/sp-$sp_noun.err" 2>/dev/null || true
+        sp_cleanup
+        fail
+      }
+      sp_sid="$(printf '%s\n' "$sp_sid" | tail -n1 | tr -d '\r')"
+      SP_SIDS="$SP_SIDS $sp_sid"
+      sp_check e2e-sp-web "min $sp_noun start" "$sp_sid" "$sp_web"
+    done
+  else
+    not_run started_box_matches_its_preview_own_ip "no switch staged: neither MINVMD_GVPROXY_BIN (VM) nor E2E_NATIVE_SWITCH (native) is set, so the own_ip session entry is not started"
+  fi
+
+  sp_build="$(sp_preview e2e-sp-build)" || { sp_cleanup; fail; }
+  sp_out="$(cd "$SP_SEED_DIR" && mnl task run --name e2e-sp-task e2e-sp-build \
+    </dev/null 2>"$WORK/sp-task.err")" || {
+    echo "::error::'min task run e2e-sp-build' did not run the entry"
+    echo "--- stderr ---"; cat "$WORK/sp-task.err" 2>/dev/null || true
+    sp_cleanup
+    fail
+  }
+  SP_SIDS="$SP_SIDS e2e-sp-task"
+  if [[ "$sp_out" != *SP_TASK_OK* ]]; then
+    echo "::error::'min task run e2e-sp-build' printed no SP_TASK_OK"
+    printf '%s\n' "$sp_out"
+    sp_cleanup
+    fail
+  fi
+  sp_check e2e-sp-build "min task run" e2e-sp-task "$sp_build"
+
+  sp_id="$(cd "$SP_SEED_DIR" && mnl box run --detach --name e2e-sp-run e2e-sp-build \
+    </dev/null 2>"$WORK/sp-run.err")" || {
+    echo "::error::'min box run --detach e2e-sp-build' did not run the entry"
+    echo "--- stderr ---"; cat "$WORK/sp-run.err" 2>/dev/null || true
+    sp_cleanup
+    fail
+  }
+  sp_id="$(printf '%s\n' "$sp_id" | tail -n1 | tr -d '\r')"
+  SP_SIDS="$SP_SIDS $sp_id"
+  if ! mnl box wait "$sp_id" </dev/null >/dev/null 2>"$WORK/sp-wait.err"; then
+    echo "::error::'min box wait $sp_id' did not end 0 for the task box of e2e-sp-build"
+    cat "$WORK/sp-wait.err" 2>/dev/null || true
+    sp_cleanup
+    fail
+  fi
+  sp_check e2e-sp-build "min box run" "$sp_id" "$sp_build"
+  sp_cleanup
+  echo "started box matches its preview OK (each box a start command created has the network mode and egress that 'min box spec' previewed for its entry)"
   echo "::endgroup::"
 fi
 }
@@ -35611,6 +35908,7 @@ case "${1:-}" in
     proof_exec_reattach
     proof_box_exec
     proof_attach_ends_on_stop
+    proof_attached_box_runs_past_its_timeout
     proof_session_rename
     proof_session_outbound_request
     proof_own_ip
@@ -35627,6 +35925,7 @@ case "${1:-}" in
     proof_box_start_attaches_a_box_entry
     proof_box_exit_names_the_exit
     proof_project_task_box_type
+    proof_started_box_matches_its_preview
     proof_hooks
     proof_skip_scaffold
     proof_tty_relay
@@ -35751,8 +36050,9 @@ case "${1:-}" in
     # rely on the lane's daemon or the host's packet filter as it found them.
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
-  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
+  lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | attached_box_runs_past_its_timeout | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_run_parity | in_box_task_run_interrupt | box_rm_refuses_commits_made_in_the_box | box_stop_while_creating_is_refused | task_network_inherits_session | hooks \
     | project_box_type_network | allowed_xn_name_connects | box_start_attaches_a_box_entry | box_exit_names_the_exit | project_task_box_type \
+    | started_box_matches_its_preview \
     | shell_exit_keeps_unpushed_commits \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
@@ -35836,8 +36136,9 @@ case "${1:-}" in
   *)
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
-    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
+    echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop attached_box_runs_past_its_timeout session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_run_parity in_box_task_run_interrupt box_rm_refuses_commits_made_in_the_box box_stop_while_creating_is_refused task_network_inherits_session hooks"
     echo "         project_box_type_network allowed_xn_name_connects box_start_attaches_a_box_entry box_exit_names_the_exit project_task_box_type"
+    echo "         started_box_matches_its_preview"
     echo "         shell_exit_keeps_unpushed_commits"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"

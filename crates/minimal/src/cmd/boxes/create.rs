@@ -4068,16 +4068,7 @@ pub(crate) fn box_entry(
     whole.service_facts = selected.service_facts;
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
-    // A grant that a create that cannot ask leaves out is not in
-    // the box's spec. The service's hosts stay.
-    if !selected.left_out_grants.is_empty()
-        && let Some(toml::Value::Table(secrets)) = full.spec.get_mut("secrets")
-    {
-        secrets.retain(|variable, _| !selected.left_out_grants.contains(variable));
-        if secrets.is_empty() {
-            full.spec.remove("secrets");
-        }
-    }
+    remove_left_out_grants(&mut full.spec, &selected.left_out_grants);
     if !hooks_enabled {
         full.spec.remove("lifecycle_hooks");
     }
@@ -4483,8 +4474,7 @@ fn put_store_upstreams(policy: &mut boxes::BoxPolicy, accepted: &boxes::core::be
 }
 
 /// Checks the settings whether or not they declare a credentialed upstream, so a contradiction in
-/// `[session.network.bep]` alone is still refused. Prints and returns the warnings of a spec it
-/// accepts.
+/// `[session.network.bep]` alone is still refused. Returns the warnings of a spec it accepts.
 #[allow(clippy::too_many_arguments)]
 fn refuse_unhonourable_grants(
     network: boxes::NetworkMode,
@@ -4527,9 +4517,6 @@ fn refuse_unhonourable_grants(
     let mut plan = checked?;
     // A spec that sets a trust variable keeps its value, and says so.
     plan.warn_spec_trust_env(spec_env.iter().map(String::as_str), trusted_cas);
-    for warning in &plan.warnings {
-        eprintln!("warning: {warning}");
-    }
     Ok(plan.warnings)
 }
 
@@ -4566,12 +4553,14 @@ pub(crate) fn creation_host(
 
 /// Reads no configuration for a box with no store reference. Otherwise the rules come from
 /// [`crate::config::read_client_config_and_store_rules`], which fails closed.
+#[allow(clippy::too_many_arguments)]
 fn check_store_grants(
     global: &GlobalArgs,
     secrets: &boxes::core::bep::SecretGrants,
     network: boxes::NetworkMode,
     egress: Option<&boxes::EgressPolicy>,
     can_ask: bool,
+    ask: &mut dyn FnMut(&str) -> Result<bool, anyhow::Error>,
     store: &dyn bep::store::SecretStore,
     table: &str,
 ) -> Result<boxes::core::bep::StoreRules, anyhow::Error> {
@@ -4579,40 +4568,40 @@ fn check_store_grants(
         return Ok(boxes::core::bep::StoreRules::new());
     }
     let (_, rules) = crate::config::read_client_config_and_store_rules(global)?;
-    accept_store_references_in(
-        secrets,
-        network,
-        egress,
-        &rules,
-        can_ask,
-        &mut |question| crate::cmd::confirm(question, false),
-        store,
-        table,
-    )
+    accept_store_references_in(secrets, network, egress, &rules, can_ask, ask, store, table)
 }
 
-#[cfg(test)]
+/// A native store that this host can use and that holds every item. `min box spec` checks the
+/// store references against it, so the preview refuses what the entry's settings refuse and does
+/// not depend on what this host's store holds. It writes nothing.
 pub(crate) struct EveryItemStore;
 
-#[cfg(test)]
 impl bep::store::SecretStore for EveryItemStore {
     fn name(&self) -> &'static str {
         bep::store::NATIVE_STORE
     }
     fn set(&self, _: &str, _: &[u8], _: &std::path::Path) -> Result<(), bep::store::StoreError> {
-        panic!("set was called")
+        Err(every_item_store_writes_nothing("write"))
     }
     fn list(
         &self,
         _: &std::path::Path,
     ) -> Result<Vec<bep::store::ItemInfo>, bep::store::StoreError> {
-        panic!("list was called")
+        Err(every_item_store_writes_nothing("list"))
     }
     fn remove(&self, _: &str) -> Result<bool, bep::store::StoreError> {
-        panic!("remove was called")
+        Err(every_item_store_writes_nothing("remove"))
     }
     fn holds(&self, _: &str) -> Result<bool, bep::store::StoreError> {
         Ok(true)
+    }
+}
+
+fn every_item_store_writes_nothing(action: &'static str) -> bep::store::StoreError {
+    bep::store::StoreError::Refused {
+        store: bep::store::NATIVE_STORE,
+        action,
+        detail: "the preview reads no store item".to_owned(),
     }
 }
 
@@ -7366,6 +7355,90 @@ pub(crate) struct ProjectChecks {
     pub(crate) left_out: LeftOutGrants,
 }
 
+/// What [`check_box_grants`] accepts: the warnings of the grants, the store rules that admit
+/// the store references, and the minimal.toml table that declares the grants.
+pub(crate) struct GrantChecks {
+    pub(crate) warnings: Vec<boxes::core::bep::BepWarning>,
+    pub(crate) accepted_store_rules: boxes::core::bep::StoreRules,
+    pub(crate) secrets_table: String,
+}
+
+/// Refuses a box whose grants the host cannot honour, for the entry `entry` of the project at
+/// `project`, a box of the network and the name resolver `host` gives, and the effective
+/// `egress`. `grants` holds the entry's `network.bep`, its `secrets` and the names of its
+/// `env_vars`, as [`project_bep_and_grants`] reads them. `can_ask` and `ask` answer a store rule
+/// whose action is `ask`. `min box start` and `min box spec` both run it, so they refuse an
+/// entry with the same message.
+///
+/// # Errors
+///
+/// The refusal of a grant, of a store reference, or of a configuration file that does not load.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_box_grants(
+    global: &GlobalArgs,
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+    host: (boxes::NetworkMode, bool),
+    egress: Option<&boxes::EgressPolicy>,
+    grants: (
+        &boxes::core::bep::BepSettings,
+        &boxes::core::bep::SecretGrants,
+        &[String],
+    ),
+    can_ask: bool,
+    ask: &mut dyn FnMut(&str) -> Result<bool, anyhow::Error>,
+    store: &dyn bep::store::SecretStore,
+) -> Result<GrantChecks, anyhow::Error> {
+    let (network, box_zone_resolver) = host;
+    let (project_bep, project_secrets, project_env) = grants;
+    // The client configuration is read only when a grant needs the acknowledgement, so a box with
+    // no narrow grant never depends on it.
+    let full_breadth_acknowledged = project_secrets
+        .values()
+        .any(boxes::core::bep::SecretGrant::is_narrower_than_full)
+        && crate::config::full_breadth_acknowledged(global)?;
+    // Whether the box trusts CAs of its own, from the project or the client configuration, read
+    // only when the spec sets a trust variable that could shadow them.
+    let sets_trust_variable = project_env
+        .iter()
+        .any(|name| boxes::core::bep::TRUST_ENV_VARIABLES.contains(&name.as_str()));
+    let trusted_cas = sets_trust_variable
+        && (!crate::config::client_trusted_cas(global)?.is_empty()
+            || box_entry_expansion(project, entry, true, &SelectedLoadouts::default())?
+                .is_some_and(|expanded| !crate::trusted_cas::spec_pems(&expanded.spec).is_empty()));
+    let secrets_table = project_secrets_table(project, entry);
+    let network_bep_table = project_network_bep_table(project, entry);
+    let warnings = refuse_unhonourable_grants(
+        network,
+        egress,
+        project_bep,
+        project_secrets,
+        full_breadth_acknowledged,
+        box_zone_resolver,
+        project_env,
+        trusted_cas,
+        boxes::core::bep::BepTables {
+            secrets: &secrets_table,
+            network_bep: network_bep_table.as_deref(),
+        },
+    )?;
+    let accepted_store_rules = check_store_grants(
+        global,
+        project_secrets,
+        network,
+        egress,
+        can_ask,
+        ask,
+        store,
+        &secrets_table,
+    )?;
+    Ok(GrantChecks {
+        warnings,
+        accepted_store_rules,
+        secrets_table,
+    })
+}
+
 /// Sets `args.network` to the box's mode, so a later [`ActivateArgs::network_mode`] gives it.
 /// Every refusal comes before anything is created.
 #[allow(clippy::too_many_arguments)]
@@ -7599,50 +7672,27 @@ pub(crate) fn check_project_with(
     };
 
     // A box spec with a grant it cannot honour is refused here, before the daemon starts and
-    // before anything is created. The client configuration is read only when a grant needs the
-    // acknowledgement, so a box with no narrow grant never depends on it.
-    let full_breadth_acknowledged = project_secrets
-        .values()
-        .any(boxes::core::bep::SecretGrant::is_narrower_than_full)
-        && crate::config::full_breadth_acknowledged(global)?;
-    let (network, box_zone_resolver) = creation_host(kind, args);
-    // Whether the box trusts CAs of its own, from the project or the client configuration, read
-    // only when the spec sets a trust variable that could shadow them.
-    let sets_trust_variable = project_env
-        .iter()
-        .any(|name| boxes::core::bep::TRUST_ENV_VARIABLES.contains(&name.as_str()));
-    let trusted_cas = sets_trust_variable
-        && (!crate::config::client_trusted_cas(global)?.is_empty()
-            || box_entry_expansion(project, entry, true, &SelectedLoadouts::default())?
-                .is_some_and(|expanded| !crate::trusted_cas::spec_pems(&expanded.spec).is_empty()));
-    let secrets_table = project_secrets_table(project, entry);
-    let network_bep_table = project_network_bep_table(project, entry);
-    refuse_unhonourable_grants(
-        network,
-        policy.egress.as_ref(),
-        &project_bep,
-        &project_secrets,
-        full_breadth_acknowledged,
-        box_zone_resolver,
-        &project_env,
-        trusted_cas,
-        boxes::core::bep::BepTables {
-            secrets: &secrets_table,
-            network_bep: network_bep_table.as_deref(),
-        },
-    )?;
-    // Each store reference needs a rule that admits it, inside the box's egress, before anything
-    // is created. Each accepted reference gets a store handle, sealed as a `store` member at the
+    // before anything is created. Each store reference needs a rule that admits it, inside the
+    // box's egress. Each accepted reference gets a store handle, sealed as a `store` member at the
     // mint below.
-    let accepted_store_rules = check_store_grants(
+    let GrantChecks {
+        warnings,
+        accepted_store_rules,
+        secrets_table,
+    } = check_box_grants(
         global,
-        &project_secrets,
-        network,
+        project,
+        entry,
+        creation_host(kind, args),
         policy.egress.as_ref(),
+        (&project_bep, &project_secrets, &project_env),
         can_ask,
+        &mut |question| crate::cmd::confirm(question, false),
         store,
-        &secrets_table,
     )?;
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
     let store_grants = store_grants(&project_secrets, &accepted_store_rules)?;
     // A `dns` or `both` box resolves each accepted rule's upstream to the proxy, so the gate needs
     // the authorities.
@@ -7874,6 +7924,22 @@ pub(crate) struct LeftOutGrants {
     pub(crate) note: Vec<String>,
 }
 
+/// Removes from `spec` each grant of `left_out`, the grants that a create that cannot ask leaves
+/// out, and `secrets` when none is left. The service's hosts stay.
+pub(crate) fn remove_left_out_grants(
+    spec: &mut toml::Table,
+    left_out: &std::collections::BTreeSet<String>,
+) {
+    if !left_out.is_empty()
+        && let Some(toml::Value::Table(secrets)) = spec.get_mut("secrets")
+    {
+        secrets.retain(|variable, _| !left_out.contains(variable));
+        if secrets.is_empty() {
+            spec.remove("secrets");
+        }
+    }
+}
+
 /// The grants of the box of a run that cannot ask that the run leaves out. A credential is left
 /// out when no rule or default decides it for the project and each variable that holds it comes
 /// from a service: one that a selected loadout names, or one of the box's own `network.uses`, which
@@ -7881,7 +7947,7 @@ pub(crate) struct LeftOutGrants {
 /// is not left out, so the approval refuses the run. The service's hosts stay.
 ///
 /// A policy that does not read leaves every grant in, so the approval reports the error.
-fn undecided_grants_left_out(
+pub(crate) fn undecided_grants_left_out(
     global: &GlobalArgs,
     project: &camino::Utf8Path,
     entry: Option<&str>,
@@ -13252,6 +13318,7 @@ mod tests {
             boxes::NetworkMode::OwnIp,
             Some(&egress),
             false,
+            &mut |_| Ok(false),
             &EveryItemStore,
             boxes::core::bep::SESSION_SECRETS_TABLE,
         )
@@ -13280,6 +13347,7 @@ mod tests {
             boxes::NetworkMode::OwnIp,
             None,
             false,
+            &mut |_| Ok(false),
             &EveryItemStore,
             boxes::core::bep::SESSION_SECRETS_TABLE,
         )
@@ -13814,6 +13882,7 @@ mod tests {
                 network,
                 policy.egress.as_ref(),
                 false,
+                &mut |_| Ok(false),
                 &EveryItemStore,
                 boxes::core::bep::SESSION_SECRETS_TABLE,
             )
