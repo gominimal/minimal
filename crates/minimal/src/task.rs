@@ -1343,7 +1343,7 @@ fn gate_host_entries(
     anyhow::Error,
 > {
     use boxes::core::decision::ItemDecision;
-    use boxes::core::hooks::{HookResult, PolicyHooks as _, Unapproved};
+    use boxes::core::hooks::HookResult;
     use mfile::task_attachment_policy as judge;
 
     let refused = |error: anyhow::Error| attachments_refused(under_vm(in_vm, error));
@@ -1414,13 +1414,13 @@ fn gate_host_entries(
     let source = boxes::core::source::Source::Project {
         path: paths::HostPath::try_new(project.to_owned()).context("Invalid project path")?,
     };
-    let asked: Vec<&camino::Utf8Path> = first.undecided.iter().map(camino::Utf8Path::new).collect();
-    let items: Vec<_> = asked
+    let asked: Vec<(&camino::Utf8Path, mfile::AttachmentSetting)> = first
+        .undecided
         .iter()
-        .map(|path| Unapproved::new(*path, &source))
+        .map(|path| (camino::Utf8Path::new(path), asked_setting(&outside, path)))
         .collect();
     let hooks = crate::prompt::InteractivePrompt::new(policy_path, user_policy.clone());
-    let answer = hooks.on_attachment_unapproved(user_policy.attachments().clone(), &items);
+    let answer = hooks.on_host_entry_unapproved(&source, &asked);
     // Persist before propagating a refusal, as `gate_task_env` does.
     let after = hooks.into_final_policy();
     save_amended_policy(policy_path, &user_policy, &after);
@@ -1433,7 +1433,7 @@ fn gate_host_entries(
     // judged once more and never saved.
     let mut allow = after.attachments().allow().to_vec();
     let mut ignore = after.attachments().ignore().to_vec();
-    for (path, decision) in asked.iter().zip(decisions) {
+    for ((path, _), decision) in asked.iter().zip(decisions) {
         let pattern = boxes::core::expansion::literal_policy_pattern(path.as_str());
         match decision {
             ItemDecision::AllowOnce => allow.push(pattern),
@@ -1461,6 +1461,28 @@ fn gate_host_entries(
     // Print what was not saved, and fail for a write that failed.
     crate::client_file::finish_after_attach(Ok(()))?;
     Ok((report(&kept, &ignored)?, after))
+}
+
+/// The setting of the entry of `outside` that `asked` names, a path the prompt asks about:
+/// the declared path, or the path it resolves to through a symbolic link. Read-write when
+/// any entry that names it is, and when none does, so the question never understates
+/// the access.
+fn asked_setting(outside: &mfile::EnvAttachments, asked: &str) -> mfile::AttachmentSetting {
+    let asked = std::path::Path::new(asked);
+    let names = |declared: &str| {
+        std::path::Path::new(declared) == asked
+            || std::fs::canonicalize(declared).is_ok_and(|resolved| resolved == asked)
+    };
+    let mut setting = None;
+    for (declared, declared_setting) in outside.dir.iter().chain(&outside.file) {
+        if names(declared.as_str()) {
+            if *declared_setting == mfile::AttachmentSetting::ReadWrite {
+                return mfile::AttachmentSetting::ReadWrite;
+            }
+            setting = Some(mfile::AttachmentSetting::ReadOnly);
+        }
+    }
+    setting.unwrap_or(mfile::AttachmentSetting::ReadWrite)
 }
 
 /// The non-interactive lane's hook: records what the policy could not
@@ -3529,6 +3551,41 @@ mod tests {
         );
         assert!(refuse_host_entries_under_skew("cache", &held, false).is_ok());
         assert!(refuse_host_entries_under_skew("cache", &[], true).is_ok());
+    }
+
+    /// The prompt asks about a path with the setting of the entry that names it, as declared or
+    /// through a symbolic link, and as read-write when no entry or a read-write one does.
+    #[test]
+    fn the_prompt_asks_with_the_setting_of_the_entry_that_names_the_path() {
+        use mfile::AttachmentSetting::{ReadOnly, ReadWrite};
+        let host = tempfile::tempdir().unwrap();
+        let host = host.path().canonicalize().unwrap();
+        let target = host.join("target");
+        let link = host.join("link");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let p = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+        let mut outside = mfile::EnvAttachments::default();
+        outside.dir.insert(p(&link), ReadOnly);
+        outside.dir.insert("/no/such/rw".to_owned(), ReadWrite);
+        assert_eq!(asked_setting(&outside, &p(&link)), ReadOnly);
+        assert_eq!(
+            asked_setting(&outside, &p(&target)),
+            ReadOnly,
+            "the link's target"
+        );
+        assert_eq!(asked_setting(&outside, "/no/such/rw"), ReadWrite);
+        assert_eq!(
+            asked_setting(&outside, "/elsewhere"),
+            ReadWrite,
+            "no entry names it"
+        );
+        outside.file.insert(p(&target), ReadWrite);
+        assert_eq!(
+            asked_setting(&outside, &p(&target)),
+            ReadWrite,
+            "a read-write entry names it too"
+        );
     }
 
     #[test]
