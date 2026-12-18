@@ -116,7 +116,8 @@ fn net_of(entry: &str) -> Net {
 /// The shared kernel's answer for one frame the box sent, in the relay's terms.
 ///
 /// A frame from a source other than the lease is dropped first. A frame the kernel cannot read is
-/// dropped as the relay names the same family or the same short read. Every other frame is
+/// dropped as the relay names the same family or the same short read. A frame to the node address
+/// is dropped as an infrastructure destination, whatever the box's rules allow. Every other frame is
 /// decided by the kernel's stateless arms, and each drop arm is named by the relay's drop reason
 /// for the same destination.
 #[must_use]
@@ -145,6 +146,13 @@ pub fn shared_verdict(rules: &SharedRules, frame: &[u8]) -> FrameVerdict {
     let Dest::V4 { dst, proto, .. } = dest else {
         return FrameVerdict::Admit;
     };
+    // The node address is one of the switch's own addresses, and `decide_row` has no arm for it.
+    if dst == rules.plan.node() {
+        return FrameVerdict::Drop(DropReason::InfrastructureDestination {
+            dst: dst.to_be_bytes(),
+            proto,
+        });
+    }
     let dst = dst.to_be_bytes();
     match arm {
         RowArm::Arp | RowArm::LaneAdmit | RowArm::Resolver | RowArm::Rules => FrameVerdict::Admit,
