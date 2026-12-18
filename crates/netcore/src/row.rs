@@ -25,7 +25,10 @@
 //!       it;
 //!   V8  a frame the row's denied subnets cover is admitted only by an arm
 //!       that does not read the row's subnet lists: ARP, the lane or the
-//!       resolver.
+//!       resolver;
+//!   V10 a frame to 169.254.0.0/16, 127.0.0.0/8, or 100.64.0.0/10 outside
+//!       the plan's block is never admitted, unless it goes to the host alias
+//!       while the alias is open.
 //!
 //! Not here: replies to inbound flows, refusals, DNS admissions and box
 //! names. Those read tables. A reply or a refusal is tried before this table
@@ -307,6 +310,25 @@ pub proof fn theorem_v8(plan: Plan, rules: RowRules, alias_open: bool, dst: u32,
 {
 }
 
+/// V10: a frame to 169.254.0.0/16, to 127.0.0.0/8, or to 100.64.0.0/10
+/// outside the plan's block is never admitted, whatever the row's rules,
+/// unless it goes to the host alias while the alias is open to this row.
+pub proof fn theorem_always_refused_is_never_admitted(
+    plan: Plan,
+    rules: RowRules,
+    alias_open: bool,
+    dst: u32,
+    proto: u8,
+    port: u16,
+)
+    requires
+        in_fixed(dst) || (in_plane(dst) && !spec_contains(plan, dst as int)),
+        !(alias_open && dst as int == spec_host_alias(plan)),
+    ensures
+        !admits(row_spec(plan, rules, alias_open, Dest::V4 { dst, proto, port })),
+{
+}
+
 /// V9: a row that declares no protocol and has no lane. Its table admits an
 /// ARP packet and a UDP datagram to the resolver at port 53, and nothing
 /// else; and it never answers `UndeclaredSubnet`, the one arm a lift is
@@ -550,6 +572,47 @@ mod tests {
             decide_row(&p, &open(), true, v4(0x7f00_0001, 6, 80)),
             RowArm::InfraFixed
         );
+    }
+
+    #[test]
+    fn always_refused_ranges_refuse_at_their_edges() {
+        let p = plan();
+        let refused = [
+            (0xa9fe_0000, RowArm::InfraFixed),
+            (0xa9fe_ffff, RowArm::InfraFixed),
+            (0x7f00_0000, RowArm::InfraFixed),
+            (0x7fff_ffff, RowArm::InfraFixed),
+            (NET + 0x100, RowArm::InfraPlane),
+            (0x647f_ffff, RowArm::InfraPlane),
+        ];
+        let outside = [
+            0xa9fd_ffff,
+            0xa9ff_0000,
+            0x7eff_ffff,
+            0x8000_0000,
+            0x643f_ffff,
+            0x6480_0000,
+        ];
+        for (proto, port) in [
+            (PROTO_TCP, 80),
+            (PROTO_UDP, DNS_PORT),
+            (PROTO_TCP, PROXY_PORT),
+        ] {
+            for alias_open in [false, true] {
+                let mut laned = open();
+                laned.laned = true;
+                for rules in [open(), laned] {
+                    for (dst, arm) in refused {
+                        let got = decide_row(&p, &rules, alias_open, v4(dst, proto, port));
+                        assert_eq!(got, arm, "{dst:#010x} {proto}/{port}");
+                    }
+                    for dst in outside {
+                        let got = decide_row(&p, &rules, alias_open, v4(dst, proto, port));
+                        assert_eq!(got, RowArm::Rules, "{dst:#010x} {proto}/{port}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
