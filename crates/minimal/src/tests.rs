@@ -35046,12 +35046,21 @@ async fn project_and_box_from_0_8_open_in_0_9() {
     );
     let text = String::from_utf8(out).unwrap();
     let rows: Vec<&str> = table_lines(&text).skip(1).collect();
+    let project_cell = format!(
+        "session  default  proj ({})",
+        display_with_home_tilde(
+            camino::Utf8Path::new("/home/alice/proj"),
+            std::env::home_dir()
+                .and_then(|home| camino::Utf8PathBuf::from_path_buf(home).ok())
+                .as_deref(),
+        )
+    );
     for name in ["webapp", "notes"] {
         assert!(
             rows.iter().any(|row| {
                 let cells: Vec<&str> = row.split_whitespace().collect();
                 cells.get(1..3) == Some(&[name, "stopped"][..])
-                    && row.contains("session  default  proj (/home/alice/proj)")
+                    && row.contains(&project_cell)
             }),
             "the 0.8 box record: {name} is not listed as a stopped session of proj:\n{text}"
         );
