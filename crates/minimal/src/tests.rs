@@ -27688,8 +27688,6 @@ async fn box_spec_render_carries_client_store_rules() {
     let (_project, global) = spec_project(
         "[sessions.default.secrets.NPM]\nsource = \"store\"\nstore = \"keychain\"\n\
          id = \"npm-token\"\n\n\
-         [sessions.default.secrets.OTHER]\nsource = \"store\"\nstore = \"keychain\"\n\
-         id = \"no-rule\"\n\n\
          [sessions.default.network.bep]\nsteering = \"proxy_env\"\n\n\
          [sessions.default.network.egress]\nallow_dns_hosts = [\"registry.npmjs.org\"]\n",
     );
@@ -27715,7 +27713,6 @@ async fn box_spec_render_carries_client_store_rules() {
         toml.contains("# secrets.NPM.inject: from [secret-store-rules]\n"),
         "{toml}"
     );
-    assert!(!toml.contains("secrets.OTHER.authorities"), "{toml}");
     let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
     let npm = &parsed["secrets"]["NPM"];
     assert_eq!(
@@ -27724,9 +27721,6 @@ async fn box_spec_render_carries_client_store_rules() {
     );
     assert_eq!(npm["inject"]["header"].as_str(), Some("Authorization"));
     assert_eq!(npm["inject"]["prefix"].as_str(), Some("Bearer "));
-    let other = parsed["secrets"]["OTHER"].as_table().unwrap();
-    assert!(!other.contains_key("authorities"), "{toml}");
-    assert!(!other.contains_key("inject"), "{toml}");
 
     let mut json_argv = argv.to_vec();
     json_argv.extend(["-o", "json"]);
@@ -35057,4 +35051,221 @@ async fn an_edit_of_a_hook_during_a_dashboard_create_changes_no_hook_of_the_box(
     let hooks = doc["spec"]["lifecycle_hooks"].to_string();
     assert!(hooks.contains("30"), "{stored}");
     assert!(!hooks.contains("90"), "{stored}");
+}
+
+/// The network mode and policy the start of `argv` sends when every check passes, or the
+/// refusal it gives before it creates a box, as the command prints it. `min box start` and `min session start` go
+/// through the checks `activate_box` runs, and `min box run` and `min task run` through the
+/// checks of the box their run creates.
+fn start_outcome(
+    global: &GlobalArgs,
+    argv: &[&str],
+) -> Result<(boxes::NetworkMode, boxes::BoxPolicy), String> {
+    let root = camino::Utf8PathBuf::from_path_buf(global.repo_dir.clone().unwrap()).unwrap();
+    if argv[2] == "run" {
+        return match run_network(&root, &parsed_run(argv), crate::daemon_host_kind(global)) {
+            Ok(network) => Ok((network.mode, network.policy)),
+            Err(error) => Err(format!("{error:#}")),
+        };
+    }
+    let start = parsed_start(argv);
+    let bytes = std::fs::read(root.join(mfile::MFILE_NAME)).unwrap();
+    let entries = mfile::entry::read_entries(&bytes).unwrap();
+    let StartPlan::Session {
+        entry,
+        mut args,
+        options,
+        ..
+    } = plan_start_with(&start, &entries, true, Some(&bytes)).expect("the entry starts");
+    let checked = flag_network_overrides(&args).and_then(|flag_overrides| {
+        check_project_with(
+            global,
+            &mut args,
+            &root,
+            options.entry.as_deref(),
+            options.quic443,
+            flag_overrides,
+            ProjectPrompts::Terminal,
+            &EveryItemStore,
+            &SelectedLoadouts::default(),
+            None,
+            &ProxyHost::at(None, None),
+        )
+    });
+    match checked {
+        Ok(checks) => Ok((args.network_mode().into(), checks.policy)),
+        Err(error) => Err(format!(
+            "{:#}",
+            crate::start_refusal(error, start.verb, &entry)
+        )),
+    }
+}
+
+/// An entry that cannot start because of its settings gets one refusal: `min box spec` prints
+/// the words the command that starts the entry prints.
+#[tokio::test]
+async fn unstartable_entry_gets_one_refusal_message() {
+    let cases: [(&str, &str, &[&str]); 7] = [
+        (
+            "file ingress on a host_ip session",
+            "[sessions.default.network]\nmode = \"host_ip\"\ningress = [{ port = 8080 }]\n",
+            &["default"],
+        ),
+        (
+            "--ingress on a host_ip session",
+            "[sessions.default]\npackages = [\"git\"]\n",
+            &["default", "--network", "host_ip", "--ingress", "8080:80"],
+        ),
+        (
+            "egress flags on a box with no network",
+            "[sessions.default]\npackages = [\"git\"]\n",
+            &[
+                "default",
+                "--network",
+                "none",
+                "--allow-dns-hosts",
+                "a.example",
+            ],
+        ),
+        (
+            "a store reference with no rule",
+            "[sessions.default.secrets.NPM]\nsource = \"store\"\nstore = \"keychain\"\n\
+             id = \"npm-token\"\n\n\
+             [sessions.default.network.bep]\nsteering = \"proxy_env\"\n\n\
+             [sessions.default.network.egress]\nallow_dns_hosts = [\"registry.npmjs.org\"]\n",
+            &["default", "--network", "own_ip"],
+        ),
+        (
+            "a store reference in a Box Type's defaults",
+            "[box_types.dev]\nextends = \"session\"\n\n\
+             [box_types.dev.defaults.secrets.NPM]\nsource = \"store\"\nstore = \"keychain\"\n\
+             id = \"npm-token\"\n\n\
+             [box_types.dev.defaults.network]\n\
+             egress = { allow_dns_hosts = [\"registry.npmjs.org\"] }\n\n\
+             [boxes.work]\ntype = \"dev\"\n",
+            &["work", "--network", "own_ip"],
+        ),
+        (
+            "a GitHub grant narrower than full",
+            "[sessions.default.secrets.GH]\nsource = \"broker\"\nscopes = [\"github:repo:read\"]\n",
+            &["default", "--network", "own_ip"],
+        ),
+        (
+            "file ingress on a host_ip task",
+            "[tasks.build]\nexec = [\"make\"]\n\
+             network = { mode = \"host_ip\", ingress = [{ port = 8080 }] }\n",
+            &["build"],
+        ),
+    ];
+    for (kind, file, words) in cases {
+        let (_project, global) = spec_project(file);
+        let verb = if file.contains("[tasks.") {
+            "run"
+        } else {
+            "start"
+        };
+        let start_argv: Vec<&str> = ["min", "box", verb].iter().chain(words).copied().collect();
+        let start = match start_outcome(&global, &start_argv) {
+            Ok(settings) => panic!("{kind}: the start accepts {settings:?}"),
+            Err(refusal) => refusal,
+        };
+        let spec_argv: Vec<&str> = ["min", "box", "spec"]
+            .iter()
+            .chain(words)
+            .copied()
+            .collect();
+        let spec = match box_spec_text(&global, &spec_argv).await {
+            Ok(text) => panic!("{kind}: min box spec shows the entry\n{text}\nthe start: {start}"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert_eq!(spec, start, "{kind}");
+    }
+}
+
+/// `min box spec` shows the network the start sends for each kind of entry: a session entry, a
+/// task entry, an entry of a project Box Type, and the network flags of each.
+#[tokio::test]
+async fn preview_and_start_build_one_spec() {
+    let cases: [(&str, &str, &str, &[&str]); 6] = [
+        (
+            "a session entry",
+            "[sessions.default.network]\nmode = \"own_ip\"\ningress = [{ port = 8080 }]\n\
+             egress = { allow_dns_hosts = [\"a.example\"] }\n",
+            "start",
+            &["default"],
+        ),
+        (
+            "a session entry with flags",
+            "[sessions.default.network]\nmode = \"own_ip\"\ningress = [{ port = 8080 }]\n\
+             egress = { allow_dns_hosts = [\"a.example\"] }\n",
+            "start",
+            &[
+                "default",
+                "--ingress",
+                "9090:90",
+                "--allow-dns-hosts",
+                "b.example",
+            ],
+        ),
+        (
+            "a session entry with --network none",
+            "[sessions.default.network]\nmode = \"own_ip\"\ningress = [{ port = 8080 }]\n\
+             egress = { allow_dns_hosts = [\"a.example\"] }\n",
+            "start",
+            &["default", "--network", "none"],
+        ),
+        (
+            "a session entry with a service",
+            "[sessions.default.network]\nmode = \"host_ip\"\nuses = [\"claude-code\"]\n",
+            "start",
+            &["default", "--deny-subnets", "10.0.0.0/8"],
+        ),
+        (
+            "a task entry",
+            "[tasks.build]\nexec = [\"make\"]\n\
+             network = { mode = \"host_ip\", egress = { allow_dns_hosts = [\"t.example\"] } }\n",
+            "run",
+            &["build"],
+        ),
+        (
+            "an entry of a project Box Type",
+            "[box_types.ci]\nextends = \"session\"\n\n\
+             [box_types.ci.defaults.network]\nmode = \"own_ip\"\n\
+             egress = { allow_dns_hosts = [\"c.example\"] }\n\n\
+             [boxes.check]\ntype = \"ci\"\n",
+            "start",
+            &["check", "--ingress", "8080:80"],
+        ),
+    ];
+    for (kind, file, verb, words) in cases {
+        let (_project, global) = spec_project(file);
+        let start_argv: Vec<&str> = ["min", "box", verb].iter().chain(words).copied().collect();
+        let (mode, policy) = match start_outcome(&global, &start_argv) {
+            Ok(settings) => settings,
+            Err(refusal) => panic!("{kind}: the start refuses: {refusal}"),
+        };
+        let spec_argv: Vec<&str> = ["min", "box", "spec"]
+            .iter()
+            .chain(words)
+            .copied()
+            .collect();
+        let text = box_spec_text(&global, &spec_argv)
+            .await
+            .unwrap_or_else(|error| panic!("{kind}: min box spec refuses: {error:#}"));
+        let parsed: toml::Table = toml::from_str(&text).expect("the render is TOML");
+        let network = parsed["network"].as_table().expect("a network table");
+        assert_eq!(
+            network["mode"].as_str(),
+            Some(mode.word()),
+            "{kind}\n{text}"
+        );
+        let egress: Option<boxes::EgressPolicy> = network
+            .get("egress")
+            .map(|egress| egress.clone().try_into().expect("an egress policy"));
+        assert_eq!(egress, policy.egress, "{kind}\n{text}");
+        let ingress: Option<boxes::IngressPolicy> = network
+            .get("ingress")
+            .map(|ingress| ingress.clone().try_into().expect("an ingress policy"));
+        assert_eq!(ingress, policy.ingress, "{kind}\n{text}");
+    }
 }
