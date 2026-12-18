@@ -1684,30 +1684,24 @@ mod connect_tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_name_that_does_not_exist_is_looked_up_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = storage_waiting(tmp.path(), LONG_WAITS).await;
-
-        let started = std::time::Instant::now();
-        // `.invalid` never resolves (RFC 6761), so the resolver answers that the name does not
-        // exist.
-        let e = storage
-            .download_web_with_verification_and_caching(
-                "http://no-such-host.invalid/pkg.tar.gz",
-                SHA,
-                &OpTracker::new_root(),
-            )
-            .await
-            .expect_err("the name does not exist");
-
-        assert!(started.elapsed() < LONG_WAITS[0], "{:?}", started.elapsed());
-        let text = e.to_string();
-        assert!(
-            text.starts_with("could not connect to no-such-host.invalid:80: ")
-                && !text.ends_with("attempts)"),
-            "{text}"
-        );
+    /// The texts are those the standard library gives a failed `getaddrinfo`, so each platform's
+    /// is checked on every platform without a lookup, whose answer depends on the machine.
+    #[test]
+    fn only_a_name_that_does_not_exist_is_settled() {
+        let lookup = |text: &str| {
+            std::io::Error::other(format!("failed to lookup address information: {text}"))
+        };
+        for text in NO_SUCH_NAME.iter().copied() {
+            assert!(no_such_name(&lookup(text)), "{text}");
+        }
+        // `EAI_AGAIN` from glibc, musl and macOS: a lookup that failed for the moment.
+        for text in [
+            "Temporary failure in name resolution",
+            "Try again",
+            "temporary failure in name resolution",
+        ] {
+            assert!(!no_such_name(&lookup(text)), "{text}");
+        }
     }
 
     #[cfg(target_os = "linux")]
