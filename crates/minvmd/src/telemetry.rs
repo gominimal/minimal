@@ -4,8 +4,8 @@
 //! Everything here is a no-op when telemetry is off.
 
 use minimald_rpc::trace::{TRACEPARENT_ENV, TraceContext};
-pub use vmhost::stop::traceparent;
 pub(crate) use vmhost::stop::ErrorUnlessOk;
+pub use vmhost::stop::traceparent;
 
 /// The root span of one minvmd process, a child of the caller's `TRACEPARENT` when telemetry is on
 /// and one was passed. The span exists with telemetry off too, for the file log's span fields.

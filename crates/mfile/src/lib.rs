@@ -1048,10 +1048,15 @@ fn misplaced_top_level_key(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Hash the raw bytes of an mfile so warning dedup can key on the content
-/// that actually produced the parsed `File`, rather than re-reading the path
-/// (which may have been replaced between parse and validate).
-fn hash_bytes(bytes: &[u8]) -> u64 {
+/// The hash of the raw bytes of an mfile, as `File::content_hash` records it
+/// for the bytes a load parsed.
+///
+/// Warning dedup keys on this hash of the content that produced the parsed
+/// `File`, rather than re-reading the path, which may have been replaced
+/// between parse and validate. A caller that reads the file again compares
+/// this hash of its bytes with `File::content_hash`.
+#[must_use]
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
