@@ -9684,22 +9684,33 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
       | {mode: .mode},
         {egress: (.egress | if . == null then null else del(.. | nulls) end)}' <<<"$1"
   }
-  # sp_preview <entry>: the network settings `min box spec` previews.
+  # sp_preview <entry>: the network settings `min box spec` previews. It runs
+  # inside a command substitution, where `fail` would end only the subshell,
+  # so it reports on stderr and returns 1, and the caller calls `fail`.
   sp_preview() {
-    local sp_text
+    local sp_text sp_lines
     sp_text="$(cd "$SP_SEED_DIR" && mnl box spec "$1" -o json </dev/null 2>"$WORK/sp-preview.err")" || {
-      echo "::error::'min box spec $1 -o json' failed for the entry $1"
-      cat "$WORK/sp-preview.err" 2>/dev/null || true
-      sp_cleanup
-      fail
+      echo "::error::'min box spec $1 -o json' failed for the entry $1" >&2
+      cat "$WORK/sp-preview.err" >&2 2>/dev/null || true
+      return 1
     }
-    sp_network "$sp_text"
+    sp_lines="$(sp_network "$sp_text")" && [ -n "$sp_lines" ] || {
+      echo "::error::'min box spec $1 -o json' printed no network settings for the entry $1" >&2
+      printf '%s\n' "$sp_text" >&2
+      return 1
+    }
+    printf '%s\n' "$sp_lines"
   }
   # sp_check <entry> <command> <box> <preview>: the stored spec of the box
   # that <command> started has the preview's settings. A difference names
   # each setting, its previewed value and its started value.
   sp_check() {
     local sp_stored sp_started sp_line sp_key sp_differ=""
+    if [ -z "$4" ]; then
+      echo "::error::entry $1, started from '$2': the preview is empty, so there is nothing to compare"
+      sp_cleanup
+      fail
+    fi
     sp_stored="$(mnl box spec "$3" -o json </dev/null 2>"$WORK/sp-stored.err")" || {
       echo "::error::'min box spec $3 -o json' failed for the box that '$2 $1' started"
       cat "$WORK/sp-stored.err" 2>/dev/null || true
@@ -9725,7 +9736,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   }
 
   if [ -n "$sp_switch" ]; then
-    sp_web="$(sp_preview e2e-sp-web)"
+    sp_web="$(sp_preview e2e-sp-web)" || { sp_cleanup; fail; }
     for sp_noun in session box; do
       sp_sid="$(cd "$SP_SEED_DIR" && mnl "$sp_noun" start e2e-sp-web --detach --no-input \
         --name "e2e-sp-$sp_noun" 2>"$WORK/sp-$sp_noun.err")" || {
@@ -9742,7 +9753,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     not_run started_box_matches_its_preview_own_ip "no switch staged: neither MINVMD_GVPROXY_BIN (VM) nor E2E_NATIVE_SWITCH (native) is set, so the own_ip session entry is not started"
   fi
 
-  sp_build="$(sp_preview e2e-sp-build)"
+  sp_build="$(sp_preview e2e-sp-build)" || { sp_cleanup; fail; }
   sp_out="$(cd "$SP_SEED_DIR" && mnl task run --name e2e-sp-task e2e-sp-build \
     </dev/null 2>"$WORK/sp-task.err")" || {
     echo "::error::'min task run e2e-sp-build' did not run the entry"
